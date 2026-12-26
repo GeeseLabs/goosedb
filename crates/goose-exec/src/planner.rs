@@ -19,7 +19,7 @@ pub(crate) mod demand;
 mod display;
 pub use cost_profile::CostProfile;
 mod join;
-mod join_keys;
+pub(crate) mod join_keys;
 mod order;
 mod physical;
 pub(crate) mod prune;

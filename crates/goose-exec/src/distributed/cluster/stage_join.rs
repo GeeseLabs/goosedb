@@ -604,7 +604,6 @@ fn compatible_hash_fallback_keys(
     {
         return None;
     }
-    let exact_key_types = join_type == JoinType::LeftMarkIn;
     let ls = left.schema();
     let rs = right.schema();
     let mut left_keys = Vec::with_capacity(join_keys.len());
@@ -615,20 +614,7 @@ fn compatible_hash_fallback_keys(
         }
         let lt = lk.data_type(&ls).ok()?;
         let rt = rk.data_type(&rs).ok()?;
-        let compat = if exact_key_types {
-            lt == rt
-        } else {
-            lt == rt
-                || (lt.is_integer() && rt.is_integer())
-                || matches!(
-                    (&lt, &rt),
-                    (
-                        goose_ir::DataType::Decimal(..),
-                        goose_ir::DataType::Decimal(..)
-                    )
-                )
-        };
-        if !compat {
+        if !crate::planner::join_keys::join_key_types_hash_compatible(&lt, &rt, join_type) {
             return None;
         }
         left_keys.push(lk.clone());

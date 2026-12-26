@@ -12,36 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
-
-use exn::Exn;
-use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorReport;
-use goose_ir::IrError;
-use goose_vector::IoError;
-use goose_vector::VectorError;
-use goose_vector::report_from_exn_frame;
-
-use crate::error::ExecError;
-
 pub mod cluster;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod dispatch;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod dispatch;
-pub mod event_dag;
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub mod partition_store;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod partition_store;
 pub mod protocol;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub mod pull_stream;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod pull_stream;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub mod range_sort;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod range_sort;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod result_stream;
+#[cfg(not(feature = "test-utils"))]
 pub(crate) mod result_stream;
-pub mod runtime_filter_codec;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use protocol::key_range_codec as runtime_filter_codec;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub mod shuffle_reservoir;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod shuffle_reservoir;
 pub(crate) mod slots;
-pub use slots::SlotAction;
 pub use slots::worker_capacity;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -49,146 +56,26 @@ pub mod stage_sessions;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod stage_sessions;
 pub mod transport;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub mod work_lease;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod work_lease;
 
 pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
 pub use cluster::WorkerTunnelDispatcher;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub use cluster::verify_plan_layouts;
 pub use dispatch::DispatchEvent;
 pub use dispatch::DispatchObserver;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) use protocol::key_range_codec as runtime_filter_codec;
 
-pub(crate) mod inbox;
+pub(crate) mod job_registry;
 pub(crate) mod packed;
 pub(crate) mod shuffle;
 
-/// Typed error for distributed stage execution and wire RPCs, carrying an optional
-/// bounded `ErrorReport` so `exn` cause chains and execution origin survive wire/thread boundaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DistributedError {
-    pub code: ErrorCode,
-    pub message: String,
-    pub report: Option<Box<ErrorReport>>,
-}
-
-impl DistributedError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            report: None,
-        }
-    }
-
-    pub fn with_report(mut self, mut report: ErrorReport) -> Self {
-        report.enforce_bounds();
-        self.report = Some(Box::new(report));
-        self
-    }
-
-    pub fn with_context(mut self, context: ErrorContext) -> Self {
-        let report = self
-            .report
-            .get_or_insert_with(|| Box::new(ErrorReport::new(self.code, self.message.clone())));
-        report.context.merge_missing(&context);
-        self
-    }
-
-    pub fn error_report(&self) -> ErrorReport {
-        self.report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()))
-    }
-
-    pub fn transport(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Transport, message)
-    }
-
-    pub fn memory_limit(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::MemoryLimitExceeded, message)
-    }
-
-    pub fn cancelled(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Cancelled, message)
-    }
-
-    pub fn data_corruption(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::DataCorruption, message)
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Internal, message)
-    }
-
-    pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = err
-            .report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
-        err.raise(Self::new(code, message).with_report(report))
-    }
-
-    pub fn from_io(err: Exn<IoError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
-        err.raise(Self::new(code, message).with_report(report))
-    }
-
-    pub fn from_vector(err: Exn<VectorError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
-        err.raise(Self::new(code, message).with_report(report))
-    }
-
-    pub fn from_exec_value(err: &ExecError) -> Self {
-        let mut out = Self::new(err.code, err.message.clone());
-        out.report = err.report.clone();
-        out
-    }
-
-    pub fn from_exec_exn(err: &Exn<ExecError>) -> Self {
-        let report =
-            err.report.as_deref().cloned().unwrap_or_else(|| {
-                report_from_exn_frame(err.code, err.message.clone(), err.frame())
-            });
-        Self::new(err.code, err.message.clone()).with_report(report)
-    }
-
-    pub fn from_io_value(err: &IoError) -> Self {
-        Self::new(err.code, err.message.clone())
-    }
-
-    pub fn from_io_exn(err: &Exn<IoError>) -> Self {
-        let report = report_from_exn_frame(err.code, err.message.clone(), err.frame());
-        Self::new(err.code, err.message.clone()).with_report(report)
-    }
-
-    pub fn from_vector_value(err: &VectorError) -> Self {
-        Self::new(err.code, err.message.clone())
-    }
-
-    pub fn from_vector_exn(err: &Exn<VectorError>) -> Self {
-        let report = report_from_exn_frame(err.code, err.message.clone(), err.frame());
-        Self::new(err.code, err.message.clone()).with_report(report)
-    }
-}
-
-impl From<IrError> for DistributedError {
-    fn from(err: IrError) -> Self {
-        Self::new(err.code(), err.to_string())
-    }
-}
-
-impl fmt::Display for DistributedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for DistributedError {}
+/// Distributed stage execution and wire RPC error type (unified with [`crate::error::ExecError`]).
+pub type DistributedError = crate::error::ExecError;

@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -23,14 +24,53 @@ use goose_vector::RowVector;
 use super::DriverAggState;
 use super::HashAggExec;
 use super::HashAggMode;
-pub use super::exec::Aggregation;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::OperatorMetrics;
+use crate::error::ExecError;
+
+/// Prepared aggregation shared by the component and operator benchmarks.
+pub struct Aggregation {
+    pub(super) exec: HashAggExec,
+    pub(super) pool: Option<Arc<MemoryPool>>,
+}
 
 pub struct Driver {
     state: DriverAggState,
     budget: Option<MemoryReservation>,
+}
+
+impl HashAggMode {
+    /// Replay a single grouping component without adaptive promotion or parallel scheduling.
+    #[doc(hidden)]
+    pub fn utf8_aggregation(
+        self,
+        schema: &Arc<Schema>,
+        pool: Arc<MemoryPool>,
+        drivers: usize,
+        partitions: usize,
+    ) -> exn::Result<Aggregation, ExecError> {
+        if schema.fields.len() != 1 || schema.fields[0].data_type != DataType::Utf8 {
+            exn::bail!(ExecError::type_mismatch(
+                "expected one UTF-8 grouping column"
+            ));
+        }
+        let mut exec = HashAggExec::new(
+            vec![goose_ir::col(&schema.fields[0].name)],
+            &[],
+            schema,
+            self,
+            schema.clone(),
+            partitions,
+            OperatorMetrics::new_arc(),
+        )?
+        .with_memory_pool(Some(&pool));
+        exec.enable_shared_partitions(schema, drivers, None, false);
+        Ok(Aggregation {
+            exec,
+            pool: Some(pool),
+        })
+    }
 }
 
 impl Aggregation {
@@ -98,6 +138,42 @@ impl Aggregation {
 
     pub fn note(&self) -> Option<String> {
         self.exec.radix_finalize_note()
+    }
+
+    /// Count copied pages including the live tail just before emission resets each arena.
+    pub fn replay_utf8(
+        &self,
+        batches: &[RowVector],
+    ) -> exn::Result<(Vec<RowVector>, Vec<u32>), ExecError> {
+        let mut state = self.exec.new_driver_state();
+        if self.exec.num_partitions > 1 {
+            state.force_promote(self.exec.num_partitions);
+        }
+        let mut budget = MemoryReservation::new(self.pool.clone(), "benchmark");
+        for batch in batches {
+            self.exec.ingest_batch_impl(
+                &mut state,
+                batch,
+                false,
+                false,
+                false,
+                Some(&mut budget),
+            )?;
+            state.charge_to(&mut budget)?;
+        }
+        state.finish_ingest(&mut budget)?;
+        let DriverAggState::Utf8(utf8) = &state else {
+            exn::bail!(ExecError::type_mismatch("expected a UTF-8 table"));
+        };
+        let pages = super::index_budget::tables(utf8)
+            .iter()
+            .map(|table| {
+                let arena = &table.keys.arena;
+                arena.owned_pages() + u32::from(!arena.tail.is_empty())
+            })
+            .collect();
+        let output = self.exec.finalize_parallel(vec![state], 1, 4096)?;
+        Ok((output, pages))
     }
 }
 

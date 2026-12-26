@@ -212,7 +212,7 @@ fn pop_ready_wakes_when_any_distinct_deferred_signal_fires() {
                     QuantumStep::Done
                 }
                 ReadyPop::Blocked(ticket) => {
-                    QuantumStep::Blocked(local, DriverBlock::ScanIo(ticket))
+                    QuantumStep::Blocked(local, DriverBlock::scan_io(ticket))
                 }
                 ReadyPop::Empty => QuantumStep::Done,
             },

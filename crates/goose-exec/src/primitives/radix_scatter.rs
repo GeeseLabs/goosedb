@@ -362,18 +362,24 @@ impl SkewDetector {
                 max_count = cnt;
             }
         }
-        let s_obs = observed_distinct as f64;
-        let f1 = singletons as f64;
-        let f2 = doubletons as f64;
-        let chao1_distinct = if doubletons > 0 {
-            s_obs + (f1 * f1) / (2.0 * f2)
-        } else {
-            s_obs + (f1 * (f1 - 1.0).max(0.0)) / 2.0
-        };
+        let chao1_distinct = chao1_distinct(observed_distinct, singletons, doubletons);
         SkewReport {
             sample_rows,
             chao1_distinct,
             max_key_freq: max_count as f64 / sample_rows as f64,
         }
+    }
+}
+
+/// Chao1 lower bound on true distinct cardinality from sample `observed`, singletons `f1`, and
+/// doubletons `f2`.
+#[inline]
+pub(crate) fn chao1_distinct(observed: usize, singletons: usize, doubletons: usize) -> f64 {
+    let s_obs = observed as f64;
+    let f1 = singletons as f64;
+    if doubletons > 0 {
+        s_obs + (f1 * f1) / (2.0 * (doubletons as f64))
+    } else {
+        s_obs + f1 * (singletons.saturating_sub(1) as f64) / 2.0
     }
 }

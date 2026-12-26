@@ -13,15 +13,30 @@
 // limitations under the License.
 
 //! Bypass grouped hashing only after checking a whole local join result.
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
+
 use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_vector::Vector;
 
-use super::*;
+use crate::ExecError;
+use crate::ExecutionContext;
+use crate::HashAggMode;
+use crate::PhysicalPlan;
+use crate::engine::Expr;
+use crate::engine::Schema;
+use crate::engine::StreamStep;
+use crate::engine::bare_column_index;
+use crate::engine::grouping::ScalarValue;
+use crate::engine::steps::PipelineSource;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::project::ProjectOp;
+use crate::planner::cardinality::key_ndv;
+use crate::planner::cardinality::plan_base_rows;
+use crate::spill_buffer::BatchStream;
 
 /// A grouped build creates an opportunity for singleton groups, never a uniqueness proof.
 fn grouped_build_key(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, String)> {
@@ -147,14 +162,10 @@ impl Candidate {
             .memory_pool
             .as_ref()
             .is_some_and(|pool| pool.is_bounded())
-        {
-            use crate::planner::cardinality::key_ndv;
-            use crate::planner::cardinality::plan_base_rows;
-            if key_ndv(probe_source, &column, ctx.catalog)?
+            && key_ndv(probe_source, &column, ctx.catalog)?
                 < plan_base_rows(probe_source, ctx.catalog)?
-            {
-                return None;
-            }
+        {
+            return None;
         }
         let key = groups.into_iter().find(|&i| {
             matches!(schema.field(i).data_type, DataType::Int32 | DataType::Int64)
@@ -311,10 +322,7 @@ const ABORT_CANCEL: u8 = 3;
 
 #[inline(always)]
 fn mix_u64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+    goose_ir::hash::hash_u64(x)
 }
 
 /// Verifies whether every active row in a materialized build column (`0..num_rows`) has a
@@ -484,9 +492,6 @@ where
     HashRow: Fn(usize) -> u64 + Sync,
     EqRow: Fn(usize, usize) -> bool + Sync,
 {
-    use std::sync::atomic::AtomicU8;
-    use std::sync::atomic::Ordering;
-
     // Row IDs are stored as `u32` and `row + 1` marks an occupied slot, so every
     // row and its successor must fit without wrapping to the empty marker.
     if num_rows >= u32::MAX as usize {
@@ -647,9 +652,6 @@ fn verify_int_slice_unique<Val>(
 where
     Val: Fn(usize) -> u64 + Sync,
 {
-    use std::sync::atomic::AtomicU8;
-    use std::sync::atomic::Ordering;
-
     // 1. Cheap single-thread prefix check.
     let prefix = num_rows.min(BUILD_UNIQUE_PREFIX_ROWS);
     let prefix_cap = (prefix * 2).next_power_of_two().max(64);

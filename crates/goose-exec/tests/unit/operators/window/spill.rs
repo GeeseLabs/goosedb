@@ -43,6 +43,35 @@ mod spill_tests {
     use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
+
+    fn run_window_stage(
+        input: BatchStream,
+        (input_schema, schema): (Arc<Schema>, Arc<Schema>),
+        (exprs, limit): (&[WindowExpr], Option<usize>),
+        config: &ExecutionConfig,
+        (pool, runtime): (
+            Option<Arc<MemoryPool>>,
+            Option<Arc<dyn goose_vector::SpillRuntime>>,
+        ),
+        (metrics, post_filter): (Arc<OperatorMetrics>, Option<&FilterOp>),
+    ) -> exn::Result<BatchStream, goose_exec::ExecError> {
+        let ok = || Ok(());
+        WindowStage {
+            input_schema,
+            exprs,
+            limit,
+            schema,
+            config,
+            pool,
+            runtime,
+            metrics,
+            post_filter,
+            cancelled: None,
+            parent_cancelled: None,
+            check_cancelled: &ok,
+        }
+        .execute(input)
+    }
     use goose_ir::WindowFrame;
     use goose_ir::WindowFunc;
     use goose_ir::col;
@@ -248,21 +277,18 @@ mod spill_tests {
         };
         let expected = execute_batches(&source, &input, &exprs, None, &schema, &config).unwrap();
         let metrics = OperatorMetrics::new_arc();
-        let actual = execute_stream(
+        let actual = run_window_stage(
             BatchStream::from_references(source),
-            input.clone(),
-            &exprs,
-            None,
-            schema,
+            (input.clone(), schema),
+            (&exprs, None),
             &config,
-            Some(MemoryPool::new(192 * 1024)),
-            Some(Arc::new(goose_io::DiskSpillRuntime::new(
-                std::env::temp_dir(),
-            ))),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (
+                Some(MemoryPool::new(192 * 1024)),
+                Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                    std::env::temp_dir(),
+                ))),
+            ),
+            (metrics.clone(), None),
         )
         .unwrap()
         .into_batches()
@@ -521,19 +547,13 @@ mod spill_tests {
         };
         let pool = MemoryPool::new(1 << 20);
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(batches),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (OperatorMetrics::new_arc(), None),
         )
         .unwrap();
         // Each cast key is unique. The first row of each input batch shares key 1.
@@ -643,19 +663,13 @@ mod spill_tests {
                 let pool = MemoryPool::new(3 * cap);
                 let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
                 let metrics = OperatorMetrics::new_arc();
-                let err = execute_stream(
+                let err = run_window_stage(
                     BatchStream::from_references(batches.clone()),
-                    input.clone(),
-                    &exprs,
-                    None,
-                    schema,
+                    (input.clone(), schema),
+                    (&exprs, None),
                     &config,
-                    Some(pool.clone()),
-                    Some(runtime.clone()),
-                    metrics.clone(),
-                    None,
-                    None,
-                    &|| Ok(()),
+                    (Some(pool.clone()), Some(runtime.clone())),
+                    (metrics.clone(), None),
                 )
                 .err()
                 .expect("partition validation must fail before routing");
@@ -746,7 +760,7 @@ mod spill_tests {
         let ready = parking_lot::Condvar::new();
         // Hold the first partition writer until another driver enters a different writer.
         let check = || {
-            if goose_exec::pool::current_pipeline_driver().is_some() {
+            if goose_exec::test_utils::pool::current_pipeline_driver().is_some() {
                 let mut entries = entries.lock();
                 *entries += 1;
                 if *entries == 1 {
@@ -875,19 +889,13 @@ mod spill_tests {
             batch_size: 8192,
             ..Default::default()
         };
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(vec![source]),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics.clone(), None),
         )
         .unwrap();
         let mut seen = 0;
@@ -924,19 +932,13 @@ mod spill_tests {
         let schema = Arc::new(stage_schema(&exprs, None, &input));
         let dir = std::env::temp_dir().join(goose_io::new_run_id());
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
-        let result = execute_stream(
+        let result = run_window_stage(
             BatchStream::from_references(vec![source]),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &ExecutionConfig::default(),
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (OperatorMetrics::new_arc(), None),
         );
         assert_eq!(result.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -979,19 +981,13 @@ mod spill_tests {
             batch_size: 256,
             ..Default::default()
         };
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(vec![source]),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics.clone(), None),
         )
         .unwrap();
         let mut seen = 0;
@@ -1069,21 +1065,18 @@ mod spill_tests {
             num_drivers: 1,
             ..Default::default()
         };
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(source),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(Arc::new(goose_io::DiskSpillRuntime::new(
-                std::env::temp_dir(),
-            ))),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (
+                Some(pool.clone()),
+                Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                    std::env::temp_dir(),
+                ))),
+            ),
+            (metrics.clone(), None),
         )
         .unwrap()
         .into_batches()
@@ -1273,19 +1266,13 @@ mod spill_tests {
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
         let pool = MemoryPool::new(192 * 1024);
         let metrics = OperatorMetrics::new_arc();
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(source.clone()),
-            input.clone(),
-            &exprs,
-            None,
-            schema.clone(),
+            (input.clone(), schema.clone()),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics.clone(), None),
         )
         .unwrap();
         let mut actual = Vec::new();
@@ -1297,19 +1284,13 @@ mod spill_tests {
         drop(output);
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(pool.peak_bytes() <= pool.limit_bytes());
-        let check_no_spill = execute_stream(
+        let check_no_spill = run_window_stage(
             BatchStream::from_references(source),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            None,
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), None),
+            (OperatorMetrics::new_arc(), None),
         );
         assert_eq!(
             check_no_spill.err().unwrap().code,
@@ -1342,19 +1323,13 @@ mod spill_tests {
         let execute = |exprs: &[WindowExpr], limit| {
             let bound = bind_window_exprs(exprs, &input);
             let schema = Arc::new(stage_schema(&bound, limit, &input));
-            execute_stream(
+            run_window_stage(
                 BatchStream::from_references(source.clone()),
-                input.clone(),
-                &bound,
-                limit,
-                schema,
+                (input.clone(), schema),
+                (&bound, limit),
                 &config,
-                Some(pool.clone()),
-                Some(runtime.clone()),
-                OperatorMetrics::new_arc(),
-                None,
-                None,
-                &|| Ok(()),
+                (Some(pool.clone()), Some(runtime.clone())),
+                (OperatorMetrics::new_arc(), None),
             )
         };
         let limit = Some(2);
@@ -1447,19 +1422,13 @@ mod spill_tests {
 
     #[test]
     fn empty_window_does_not_open_a_spill_file() {
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::default(),
-            Arc::new(Schema::empty()),
-            &[],
-            None,
-            Arc::new(Schema::empty()),
+            (Arc::new(Schema::empty()), Arc::new(Schema::empty())),
+            (&[], None),
             &ExecutionConfig::default(),
-            Some(MemoryPool::new(0)),
-            Some(Arc::new(EmptyRuntime)),
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(MemoryPool::new(0)), Some(Arc::new(EmptyRuntime))),
+            (OperatorMetrics::new_arc(), None),
         )
         .unwrap();
         assert!(output.next_batch().unwrap().is_none());
@@ -1548,19 +1517,13 @@ mod spill_tests {
         let limit = Some(10);
         let out_schema = Arc::new(stage_schema(&exprs, limit, &input_schema));
         let config = ExecutionConfig::default().with_num_drivers(2);
-        let actual = execute_stream(
+        let actual = run_window_stage(
             stream,
-            Arc::clone(&input_schema),
-            &exprs,
-            limit,
-            Arc::clone(&out_schema),
+            (Arc::clone(&input_schema), Arc::clone(&out_schema)),
+            (&exprs, limit),
             &config,
-            Some(pool.clone()),
-            Some(Arc::new(EmptyRuntime)),
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(Arc::new(EmptyRuntime))),
+            (OperatorMetrics::new_arc(), None),
         )
         .unwrap()
         .into_batches()
@@ -1881,20 +1844,13 @@ mod spill_tests {
         for b in &batches {
             buf.push(b.clone()).unwrap();
         }
-        let out_stream = execute_stream_filtered(
+        let out_stream = run_window_stage(
             buf.finish().unwrap(),
-            input.clone(),
-            &exprs,
-            None,
-            schema.clone(),
+            (input.clone(), schema.clone()),
+            (&exprs, None),
             &config,
-            None,
-            None,
-            win_metrics.clone(),
-            Some(&filter_op),
-            None,
-            None,
-            &|| Ok(()),
+            (None, None),
+            (win_metrics.clone(), Some(&filter_op)),
         )
         .unwrap();
         let mut actual_inmem = Vec::new();
@@ -1924,20 +1880,13 @@ mod spill_tests {
         for b in &batches {
             buf.push(b.clone()).unwrap();
         }
-        let out_stream = execute_stream_filtered(
+        let out_stream = run_window_stage(
             buf.finish().unwrap(),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            win_metrics_spill.clone(),
-            Some(&filter_op_spill),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (win_metrics_spill.clone(), Some(&filter_op_spill)),
         )
         .unwrap();
         let mut actual_spill = Vec::new();
@@ -2030,19 +1979,13 @@ mod spill_tests {
         let mut ref_buf =
             SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "ref_in");
         ref_buf.push(batch.clone()).unwrap();
-        let ref_stream = execute_stream(
+        let ref_stream = run_window_stage(
             ref_buf.finish().unwrap(),
-            Arc::clone(&input_schema),
-            &exprs,
-            None,
-            Arc::clone(&out_schema),
+            (Arc::clone(&input_schema), Arc::clone(&out_schema)),
+            (&exprs, None),
             &config,
-            None,
-            None,
-            OperatorMetrics::new_arc(),
-            None,
-            None,
-            &|| Ok(()),
+            (None, None),
+            (OperatorMetrics::new_arc(), None),
         )
         .unwrap();
         let expected = collect_rows(ref_stream);
@@ -2063,19 +2006,13 @@ mod spill_tests {
                 "bounded_in",
             );
             buf.push(batch.clone()).unwrap();
-            let res = execute_stream(
+            let res = run_window_stage(
                 buf.finish().unwrap(),
-                Arc::clone(&input_schema),
-                &exprs,
-                None,
-                Arc::clone(&out_schema),
+                (Arc::clone(&input_schema), Arc::clone(&out_schema)),
+                (&exprs, None),
                 &config,
-                Some(pool.clone()),
-                None,
-                OperatorMetrics::new_arc(),
-                None,
-                None,
-                &|| Ok(()),
+                (Some(pool.clone()), None),
+                (OperatorMetrics::new_arc(), None),
             );
             match res {
                 Ok(stream) => {
@@ -2243,19 +2180,13 @@ mod spill_tests {
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
         let pool = MemoryPool::new(192 * 1024);
         let metrics = OperatorMetrics::new_arc();
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(source),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            metrics.clone(),
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics.clone(), None),
         )
         .unwrap();
         let mut actual = Vec::new();
@@ -2367,19 +2298,13 @@ mod spill_tests {
             let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
             let pool = MemoryPool::new(128 * 1024);
             let metrics = OperatorMetrics::new_arc();
-            let output = execute_stream(
+            let output = run_window_stage(
                 BatchStream::from_references(source.clone()),
-                input.clone(),
-                &exprs,
-                None,
-                schema,
+                (input.clone(), schema),
+                (&exprs, None),
                 &config,
-                Some(pool.clone()),
-                Some(runtime.clone()),
-                metrics.clone(),
-                None,
-                None,
-                &|| Ok(()),
+                (Some(pool.clone()), Some(runtime.clone())),
+                (metrics.clone(), None),
             )
             .unwrap();
             let mut actual = Vec::new();
@@ -2488,19 +2413,13 @@ mod spill_tests {
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
         let pool = MemoryPool::new(96 * 1024);
         let metrics = OperatorMetrics::new_arc();
-        let output = execute_stream(
+        let output = run_window_stage(
             BatchStream::from_references(vec![batch]),
-            input,
-            &exprs,
-            None,
-            schema,
+            (input, schema),
+            (&exprs, None),
             &config,
-            Some(pool.clone()),
-            Some(runtime.clone()),
-            metrics,
-            None,
-            None,
-            &|| Ok(()),
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics, None),
         );
         let spill_err = match output {
             Ok(stream) => {

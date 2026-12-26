@@ -704,7 +704,7 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
         .plan(&logical)
         .unwrap();
     let err = coord
-        .execute_plan_typed(&phys_tight, &tight_cfg, &cat, None)
+        .execute_plan_cancellable(&phys_tight, &tight_cfg, &cat, None)
         .expect_err("coordinator memory limit must propagate to remote TCP worker");
     assert_eq!(
         err.code,
@@ -716,7 +716,7 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
     let ok_cfg = tight_cfg.with_memory_limit_bytes(Some(64 * 1024 * 1024));
     let phys_ok = PhysicalPlanner::new(&ok_cfg, &cat).plan(&logical).unwrap();
     let (out, _) = coord
-        .execute_plan_typed(&phys_ok, &ok_cfg, &cat, None)
+        .execute_plan_cancellable(&phys_ok, &ok_cfg, &cat, None)
         .unwrap();
     assert_eq!(
         out.iter().map(|b| b.active_rows()).sum::<usize>(),

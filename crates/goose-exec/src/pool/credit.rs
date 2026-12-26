@@ -139,7 +139,7 @@ pub fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
         None => CreditWait::Blocking,
         Some(c) => {
             let _wait = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::Credit);
-            if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) {
+            if c.suspend(Event::Blocked(DriverBlock::output_credit(ticket))) {
                 CreditWait::Resumed
             } else {
                 CreditWait::Stopped

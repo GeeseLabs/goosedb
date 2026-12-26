@@ -2294,14 +2294,15 @@ impl SessionContext {
                     let _deadline = config.query_deadline.enter();
                     let _budget = config.scan_byte_budget.enter();
                     let (batches, profile) = coordinator
-                        .execute_plan_with_output(
+                        .execute_plan_with_options(
                             &plan,
                             &config,
                             &catalog,
-                            Some(cancelled),
-                            None,
-                            None,
-                            Some(&output),
+                            goose_exec::distributed::cluster::ExecuteOptions {
+                                cancel: Some(cancelled),
+                                output: Some(&output),
+                                ..Default::default()
+                            },
                         )
                         .map_err(DataFrameError::from_distributed)?;
                     for batch in batches {

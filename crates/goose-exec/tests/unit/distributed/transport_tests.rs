@@ -204,11 +204,11 @@ fn cleanup_rpcs_survive_an_expired_query_deadline() {
         WireMessage::ClearJob { job_id: 42 },
     ] {
         assert!(matches!(
-            send_rpc_typed(&addr.to_string(), &message).unwrap(),
+            send_rpc(&addr.to_string(), &message).unwrap(),
             WireMessage::Ack
         ));
     }
-    let error = send_rpc_typed(&addr.to_string(), &WireMessage::ping()).unwrap_err();
+    let error = send_rpc(&addr.to_string(), &WireMessage::ping()).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
     peer.join().unwrap();
 }
@@ -304,7 +304,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
     };
     // The listener accepts connections in its backlog but sends no response.
     let t = Instant::now();
-    let error = send_rpc_typed(&addr, &msg).unwrap_err();
+    let error = send_rpc(&addr, &msg).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
     assert!(t.elapsed() < Duration::from_secs(1));
 }
@@ -608,7 +608,7 @@ fn transient_failures_exclude_peer_replies_cancellation_and_local_errors() {
         .err()
         .expect("an oversized frame must be rejected");
     assert!(!is_transient_failure(&oversized));
-    let unresolvable = send_rpc_typed("not-an-address", &WireMessage::ping()).unwrap_err();
+    let unresolvable = send_rpc("not-an-address", &WireMessage::ping()).unwrap_err();
     assert!(!is_transient_failure(&unresolvable));
 }
 
@@ -640,7 +640,7 @@ fn an_interrupt_scope_stops_a_blocked_reply_wait() {
             // A backstop: a broken interrupt fails the assertions below instead of hanging.
             let _backstop = goose_vector::QueryDeadline::after_ms(Some(30_000)).enter();
             let _interrupt = InterruptScope::enter(&[&stop]);
-            send_rpc_typed(&addr, &WireMessage::ping())
+            send_rpc(&addr, &WireMessage::ping())
         });
         waiting
             .recv_timeout(TEST_STEP)
@@ -1483,7 +1483,7 @@ fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
     // Use a fresh endpoint so the pooled keep-alive socket from `addr1` cannot race
     // server-side close (`ErrorCode::Transport`) before reading the oversized reply.
     let (addr2, server2) = serve_once(payload);
-    let err = send_rpc_typed(&addr2, &WireMessage::ping()).unwrap_err();
+    let err = send_rpc(&addr2, &WireMessage::ping()).unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     drop(pinned);
     server2.join().unwrap();
@@ -1896,14 +1896,14 @@ fn a_stalled_transfer_body_fails_at_its_idle_deadline() {
 
 #[test]
 fn fetch_batch_frame_overflow_and_local_abort_preserve_consume_once_chunks() {
-    use crate::distributed::inbox::WorkerInbox;
+    use crate::distributed::job_registry::WorkerJobRegistry;
     use crate::distributed::partition_store::FetchChunkRequest;
     use crate::distributed::partition_store::FetchStatus;
     use crate::distributed::partition_store::ShufflePartitionStore;
     use crate::distributed::protocol::WireMessage;
 
     let store = ShufflePartitionStore::new(goose_exec::MemoryPool::new(16 * 1024 * 1024), false);
-    let inbox = WorkerInbox::default();
+    let inbox = WorkerJobRegistry::default();
     let job_id = 4242u64;
     let attempt_id = 77u64;
     let cancelled = Arc::new(AtomicBool::new(false));

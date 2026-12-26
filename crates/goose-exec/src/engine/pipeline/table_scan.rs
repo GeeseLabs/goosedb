@@ -18,7 +18,9 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use goose_ir::GlobalContext;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
 use goose_vector::LocalScanPrefetcher;
@@ -34,18 +36,77 @@ use super::ScanTopN;
 use super::scheduling::run_sink_driver_tasks_quanta;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
-use crate::engine::pipeline::scan_timer::ScanReadTimer;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::metrics::ScanTiming;
 use crate::morsel::MorselDispatcher;
 use crate::morsel::ReadyPop;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 use crate::pool::DriverTicket;
+
+// Shift the sampled interval across morsels. Typical short morsels get at most
+// one pair of CPU clock reads; long morsels get one pair per 32 intervals.
+pub const INTERVAL_STRIDE: u64 = 32;
+
+pub struct ScanReadTimer {
+    phase: u64,
+    /// Under a simulation runtime this is virtual time, so a simulated profile
+    /// never carries a host timestamp.
+    since: ProfileStart,
+    cpu_start: Option<u64>,
+    pub timing: ScanTiming,
+}
+
+impl ScanReadTimer {
+    pub fn new(sequence: u64) -> Self {
+        let phase = sequence.wrapping_mul(13);
+        Self {
+            phase,
+            since: ProfileStart::now(),
+            cpu_start: Self::sample_cpu(phase),
+            timing: ScanTiming::default(),
+        }
+    }
+
+    fn sample_cpu(phase: u64) -> Option<u64> {
+        if phase.is_multiple_of(INTERVAL_STRIDE) {
+            GlobalContext::current().thread_cpu_time_ns()
+        } else {
+            None
+        }
+    }
+
+    pub fn start(&mut self) {
+        self.since = ProfileStart::now();
+        self.cpu_start = Self::sample_cpu(self.phase);
+    }
+
+    pub fn stop(&mut self) -> u64 {
+        let wall_ns = self.since.elapsed_ns();
+        self.timing.read_intervals += 1;
+        if self.phase.is_multiple_of(INTERVAL_STRIDE) {
+            let cpu = self.cpu_start.take().and_then(|start| {
+                GlobalContext::current()
+                    .thread_cpu_time_ns()?
+                    .checked_sub(start)
+            });
+            if let Some(ns) = cpu {
+                self.timing.cpu_samples += 1;
+                self.timing.sampled_cpu_ns += ns;
+                self.timing.sampled_wall_ns += wall_ns;
+            } else {
+                self.timing.unavailable_samples += 1;
+            }
+        }
+        self.phase = self.phase.wrapping_add(1);
+        wall_ns
+    }
+}
 
 type LookaheadMorsel = (
     IoMorsel,
@@ -142,59 +203,75 @@ pub(crate) fn compute_scan_slot_bytes(
     (max_bytes, scan_slot)
 }
 
+/// Inputs to `compute_scan_headroom_and_rows`.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanHeadroomInput {
+    pub target_bytes: usize,
+    pub max_bytes: usize,
+    pub decoder_slot: usize,
+    pub pool_available_bytes: Option<usize>,
+    pub charge_bytes: usize,
+    pub effective_drivers: usize,
+    pub scan_width: usize,
+    pub batch_size: usize,
+}
+
 /// Computes `(headroom, read_rows)` for opening a scan morsel, avoiding premature sub-vectorized
 /// batch fragmentation under high driver counts while still contracting smoothly to 1 row under
 /// genuine tight-memory pressure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Pure sizing helper takes explicit scan memory inputs for deterministic unit testing"
-)]
-pub(crate) fn compute_scan_headroom_and_rows(
-    target_bytes: usize,
-    max_bytes: usize,
-    decoder_slot: usize,
-    pool_available_bytes: Option<usize>,
-    charge_bytes: usize,
-    effective_drivers: usize,
-    scan_width: usize,
-    batch_size: usize,
-) -> (usize, usize) {
-    let drivers = effective_drivers.max(1);
-    let width = scan_width.max(1);
-    let min_vec_rows = batch_size.clamp(1, MIN_VECTORIZED_SCAN_ROWS);
-    let min_vec_bytes = min_vec_rows.saturating_mul(width).min(target_bytes);
-    let headroom = if decoder_slot > 0 {
-        (decoder_slot / 2).max(1)
-    } else if let Some(available_bytes) = pool_available_bytes {
-        let per_driver_half = (available_bytes / drivers / 2).saturating_add(charge_bytes);
-        let base = max_bytes.min(per_driver_half.max(1));
+pub(crate) fn compute_scan_headroom_and_rows(input: ScanHeadroomInput) -> (usize, usize) {
+    let drivers = input.effective_drivers.max(1);
+    let width = input.scan_width.max(1);
+    let min_vec_rows = input.batch_size.clamp(1, MIN_VECTORIZED_SCAN_ROWS);
+    let min_vec_bytes = min_vec_rows.saturating_mul(width).min(input.target_bytes);
+    let headroom = if input.decoder_slot > 0 {
+        (input.decoder_slot / 2).max(1)
+    } else if let Some(available_bytes) = input.pool_available_bytes {
+        let per_driver_half = (available_bytes / drivers / 2).saturating_add(input.charge_bytes);
+        let base = input.max_bytes.min(per_driver_half.max(1));
         let floored = min_vec_bytes.min(per_driver_half);
         base.max(floored).max(1)
     } else {
-        max_bytes
+        input.max_bytes
     };
-    let read_rows = batch_size.min((headroom / width).max(1));
+    let read_rows = input.batch_size.min((headroom / width).max(1));
     (headroom, read_rows)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Table source execution takes decoded schema override, claimer, metrics, steps, and sink specification"
-)]
+pub(super) struct TableSourceSpec {
+    pub(super) source: Arc<dyn TableSource>,
+    pub(super) morsels: ScanMorsels,
+    pub(super) scan_schema_override: Option<Arc<Schema>>,
+    pub(super) scan_pass: Option<goose_vector::ScanPass>,
+    pub(super) topn: Option<ScanTopN>,
+}
+
+pub(super) struct TableScanRunOptions {
+    pub(super) ordered: bool,
+    pub(super) has_limit: bool,
+    pub(super) num_drivers: usize,
+}
+
 pub(super) fn run_table_source<'a>(
-    tbl_src: Arc<dyn TableSource>,
-    morsels: ScanMorsels,
-    scan_schema_override: Option<Arc<Schema>>,
-    scan_pass: Option<goose_vector::ScanPass>,
-    topn: Option<ScanTopN>,
+    spec: TableSourceSpec,
+    opts: TableScanRunOptions,
     source_metrics: &Arc<OperatorMetrics>,
     steps: &[StreamStep],
-    ordered: bool,
-    has_limit: bool,
-    num_drivers: usize,
     sink_kind: &PipelineSinkKind<'a>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    let TableSourceSpec {
+        source: tbl_src,
+        morsels,
+        scan_schema_override,
+        scan_pass,
+        topn,
+    } = spec;
+    let TableScanRunOptions {
+        ordered,
+        has_limit,
+        num_drivers,
+    } = opts;
     let budget = &ctx.config.scan_byte_budget;
     let batch_size = ctx.config.batch_size;
     let grain = batch_size.max(1);
@@ -317,16 +394,16 @@ pub(super) fn run_table_source<'a>(
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
         let _scan = source_metrics.enter_compute("Scan", || 0);
         let mut timer = ScanReadTimer::new(sequence);
-        let (headroom, read_rows) = compute_scan_headroom_and_rows(
+        let (headroom, read_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
             target_bytes,
             max_bytes,
             decoder_slot,
-            ctx.memory_pool.as_ref().map(|p| p.available_bytes()),
-            charge.bytes(),
+            pool_available_bytes: ctx.memory_pool.as_ref().map(|p| p.available_bytes()),
+            charge_bytes: charge.bytes(),
             effective_drivers,
             scan_width,
             batch_size,
-        );
+        });
         let planned_bytes = morsel.planned_scan_bytes();
 
         let cursor = if let Some(p) = prefetcher {
@@ -572,7 +649,7 @@ pub(super) fn run_table_source<'a>(
                             (morsel, input)
                         };
                         if let goose_vector::MorselIoState::Pending(sig) = morsel.io_state() {
-                            state.blocked = Some(DriverBlock::ScanIo(
+                            state.blocked = Some(DriverBlock::scan_io(
                                 sig.map(|(s, o)| DriverTicket::from_io(s, o)),
                             ));
                             *pending = Some((morsel, input));
@@ -592,7 +669,7 @@ pub(super) fn run_table_source<'a>(
                         MorselStep::EmittedBatch => return Ok(true),
                         MorselStep::LimitReached => return Ok(false),
                         MorselStep::Blocked(ticket) => {
-                            state.blocked = Some(DriverBlock::ScanIo(ticket));
+                            state.blocked = Some(DriverBlock::scan_io(ticket));
                             return Ok(true);
                         }
                         MorselStep::FinishedMorsel => continue,
@@ -637,7 +714,7 @@ pub(super) fn run_table_source<'a>(
                     };
                     ctx.check_cancelled()?;
                     if let goose_vector::MorselIoState::Pending(sig) = front.io_state() {
-                        state.blocked = Some(DriverBlock::ScanIo(
+                        state.blocked = Some(DriverBlock::scan_io(
                             sig.map(|(s, o)| DriverTicket::from_io(s, o)),
                         ));
                         return Ok(true);
@@ -661,7 +738,7 @@ pub(super) fn run_table_source<'a>(
                     MorselStep::EmittedBatch => return Ok(true),
                     MorselStep::LimitReached => return Ok(false),
                     MorselStep::Blocked(ticket) => {
-                        state.blocked = Some(DriverBlock::ScanIo(ticket));
+                        state.blocked = Some(DriverBlock::scan_io(ticket));
                         return Ok(true);
                     }
                     MorselStep::FinishedMorsel => continue,
@@ -692,7 +769,6 @@ pub(super) fn run_table_source<'a>(
         |worker: &crossbeam_deque::Worker<(IoMorsel, Option<MemoryReservation>)>,
          driver: usize|
          -> exn::Result<ClaimedSplit, ExecError> {
-            use std::sync::atomic::Ordering;
             let started = ProfileStart::now();
             // A split the TopN cutoff skips is ready: it is never read.
             let next = dispatcher.pop_ready(worker, driver, |(m, _)| {
@@ -798,7 +874,6 @@ pub(super) fn run_table_source<'a>(
             )
         },
         |state| {
-            use std::sync::atomic::Ordering;
             // Splits skipped by the TopN cutoff before this step yields to the scheduler.
             const SKIPS_PER_STEP: usize = 64;
             let mut skipped = 0;
@@ -820,13 +895,13 @@ pub(super) fn run_table_source<'a>(
                                     (morsel, prepaid, None, None)
                                 }
                                 ClaimedSplit::Blocked(ticket) => {
-                                    state.blocked = Some(DriverBlock::ScanIo(ticket));
+                                    state.blocked = Some(DriverBlock::scan_io(ticket));
                                     return Ok(true);
                                 }
                                 ClaimedSplit::Empty => {
                                     state.blocked = (allow_tail
                                         && unclaimed.load(Ordering::Acquire) != 0)
-                                        .then_some(DriverBlock::ScanIo(None));
+                                        .then_some(DriverBlock::scan_io(None));
                                     guard.finished = state.blocked.is_none();
                                     return Ok(state.blocked.is_some());
                                 }
@@ -854,7 +929,7 @@ pub(super) fn run_table_source<'a>(
                         if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
                             p.discard(h);
                         }
-                        state.blocked = Some(DriverBlock::ScanIo(
+                        state.blocked = Some(DriverBlock::scan_io(
                             sig.map(|(s, o)| DriverTicket::from_io(s, o)),
                         ));
                         *pending = Some((morsel, prepaid));
@@ -929,7 +1004,7 @@ pub(super) fn run_table_source<'a>(
                         return Ok(false);
                     }
                     MorselStep::Blocked(ticket) => {
-                        state.blocked = Some(DriverBlock::ScanIo(ticket));
+                        state.blocked = Some(DriverBlock::scan_io(ticket));
                         return Ok(true);
                     }
                     MorselStep::FinishedMorsel => continue,

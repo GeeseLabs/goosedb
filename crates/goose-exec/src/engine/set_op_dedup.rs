@@ -54,7 +54,6 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;
-use crate::operators::hash_join::EMPTY_BUCKET;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::planner::BuildSide;
@@ -710,26 +709,22 @@ fn probe_semi_lookup_dedup(
     );
     let mut kept = 0usize;
     let sel = batch.selection.as_ref();
-    if let (Some((build_vals, buckets, links)), Some((probe_vals, valid))) =
-        (index.hashed_u64_info(), probe.hashed_u64_slices())
+    if let (Some((entries, directory, overflow)), Some((probe_vals, valid))) =
+        (index.salted_u64_info(), probe.hashed_u64_slices())
     {
-        let mask = buckets.len() - 1;
         let mut check_row = |row: usize| {
             if valid.is_some_and(|v| !v.is_set(row)) {
                 return;
             }
-            let key = probe_vals[row];
-            let mut hit = buckets[hash_u64(key) as usize & mask];
-            while hit != EMPTY_BUCKET {
-                let i = hit as usize;
-                if build_vals[i] == key {
-                    if claim_build_row(hit, claimed_build) {
-                        out_bits.set(row);
-                        kept += 1;
-                    }
-                    break;
-                }
-                hit = links[i];
+            if let Some(hit) = crate::operators::hash_join::lookup::find_salted_u64_first(
+                probe_vals[row],
+                entries,
+                directory,
+                overflow,
+            ) && claim_build_row(hit, claimed_build)
+            {
+                out_bits.set(row);
+                kept += 1;
             }
         };
         match sel {
@@ -792,25 +787,23 @@ fn probe_anti_lookup_int_dedup(
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         )
     });
-    let packed_u64 = table.index.as_ref().and_then(|index| {
-        let (build_vals, buckets, links) = index.hashed_u64_info()?;
+    let salted_u64 = table.index.as_ref().and_then(|index| {
+        let (entries, directory, overflow) = index.salted_u64_info()?;
         let (probe_vals, valid) = probe.as_ref()?.hashed_u64_slices()?;
-        Some((build_vals, buckets, links, probe_vals, valid))
+        Some((entries, directory, overflow, probe_vals, valid))
     });
-    let matched = |row: usize| match packed_u64 {
-        Some((build_vals, buckets, links, probe_vals, probe_valid)) => {
+    let matched = |row: usize| match salted_u64 {
+        Some((entries, directory, overflow, probe_vals, probe_valid)) => {
             if probe_valid.is_some_and(|valid| !valid.is_set(row)) {
                 return false;
             }
-            let key = probe_vals[row];
-            let mut hit = buckets[hash_u64(key) as usize & (buckets.len() - 1)];
-            while hit != EMPTY_BUCKET {
-                if build_vals[hit as usize] == key {
-                    return true;
-                }
-                hit = links[hit as usize];
-            }
-            false
+            crate::operators::hash_join::lookup::find_salted_u64_first(
+                probe_vals[row],
+                entries,
+                directory,
+                overflow,
+            )
+            .is_some()
         }
         None => probe.as_ref().is_some_and(|probe| probe.contains(row)),
     };

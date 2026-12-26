@@ -14,8 +14,36 @@
 
 //! Disk run partitioning, slice materialization, and streaming external sort for window spills.
 
-use super::*;
+use super::ordered::input_allocations;
+use crate::ExecError;
+use crate::MemoryPool;
+use crate::MemoryReservation;
+use crate::OperatorMetrics;
 use crate::operators::sort;
+use crate::operators::window::Arc;
+use crate::operators::window::CompiledKeys;
+use crate::operators::window::Expr;
+use crate::operators::window::FlatVector;
+use crate::operators::window::OnceLock;
+use crate::operators::window::PreparedFilter;
+use crate::operators::window::PreparedValue;
+use crate::operators::window::RowVector;
+use crate::operators::window::ScalarValue;
+use crate::operators::window::SelectivityVector;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowStage;
+use crate::operators::window::competing_partition_keys;
+use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::Field;
+use crate::operators::window::spill::FinishSortParams;
+use crate::operators::window::spill::LocalSortState;
+use crate::operators::window::spill::MutableBuffer;
+use crate::operators::window::spill::Mutex;
+use crate::operators::window::spill::SortExpr;
+use crate::operators::window::spill::SpillFileReader;
+use crate::operators::window::spill::SpillFileWriter;
+use crate::operators::window::spill::finish_sort_states;
+use crate::pool::MorselThreadPool;
 
 fn materialization_bytes(slice: &RowVector) -> usize {
     slice

@@ -26,6 +26,8 @@ use goose_vector::TableSource;
 use parking_lot::Mutex;
 
 use super::PipelineSinkKind;
+use super::join_filters::ElisionCandidate;
+use super::join_filters::ElisionTarget;
 use super::join_filters::collect_join_advisory_filters;
 use super::join_filters::try_build_elided_exact_rf;
 use super::run_pipeline_with_filters;
@@ -322,15 +324,19 @@ pub fn build_one_join(
                 .fast_paths
                 .try_attempt(FastPath::JoinElidedExactFilter, || {
                     try_build_elided_exact_rf(
-                        scan_table_source,
-                        scan_proj_schema,
-                        keys,
-                        right,
-                        &on[0].1,
-                        *join_type,
-                        &build_batches,
-                        &join_metrics,
-                        &right_prof,
+                        ElisionTarget {
+                            scan_table_source,
+                            scan_proj_schema,
+                            keys,
+                        },
+                        ElisionCandidate {
+                            right,
+                            right_key: &on[0].1,
+                            join_type: *join_type,
+                            build_batches: &build_batches,
+                            join_metrics: &join_metrics,
+                            right_profile: &right_prof,
+                        },
                         ctx,
                     )
                 })?
@@ -352,23 +358,25 @@ pub fn build_one_join(
     };
     let build_result = {
         let _op = join_metrics.enter_compute("HashJoinBuild", || build_rows);
-        HashJoinTable::build_with_input_charge(
+        HashJoinTable::build_with_spec(
             build_input,
-            Arc::new(right_schema),
-            &build_keys,
-            *join_type,
-            right_output_indices,
-            Arc::clone(&join_metrics),
-            ctx.config.num_drivers,
-            build_pool,
+            crate::operators::hash_join::HashJoinBuildSpec {
+                build_schema: Arc::new(right_schema),
+                build_key_exprs: &build_keys,
+                join_type: *join_type,
+                right_output_indices,
+                metrics: Arc::clone(&join_metrics),
+                drivers: ctx.config.num_drivers,
+                memory_pool: build_pool,
+                null_equals_null,
+                fast_paths: &ctx.config.fast_paths,
+            },
             input_charge
                 .as_mut()
                 .map(|reservation| crate::operators::hash_join::InputCharge {
                     reservation,
                     retained: retain_for_grace,
                 }),
-            null_equals_null,
-            &ctx.config.fast_paths,
         )
     };
     let mut ht = match build_result {

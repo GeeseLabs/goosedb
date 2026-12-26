@@ -45,7 +45,11 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::spill_partitions;
+use crate::operators::distinct::SetOperation;
 use crate::operators::hash_join::spill::StagedSpillPartition;
+use crate::operators::sort::FinishSortParams;
+use crate::operators::sort::LocalSortState;
+use crate::operators::sort::finish_sort_states_with_spill_output;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
@@ -64,13 +68,7 @@ pub fn check_cancelled(
     cancelled: Option<&AtomicBool>,
     parent_cancelled: Option<&AtomicBool>,
 ) -> exn::Result<(), ExecError> {
-    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-        || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
-        || parent_cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
-    {
-        return Err(exn::Exn::new(ExecError::cancelled("Query cancelled")));
-    }
-    Ok(())
+    crate::operators::check_cancelled(cancelled, parent_cancelled, "Query cancelled")
 }
 
 fn slice_partition_rows(batch: &RowVector, rows: &[u32]) -> RowVector {
@@ -548,11 +546,13 @@ impl AggSpillCoordinator {
                 .split_budget(count);
                 if let Some(reader) = self.process_partition(
                     reader,
-                    0,
-                    parallel,
-                    memory_pool.clone(),
-                    cancelled,
-                    parent_cancelled,
+                    SpillReplayCtx {
+                        depth: 0,
+                        parallel,
+                        memory_pool: memory_pool.clone(),
+                        cancelled,
+                        parent_cancelled,
+                    },
                     &mut |batch| {
                         let batch = match completed {
                             Some(consume) => consume(batch)?,
@@ -576,20 +576,19 @@ impl AggSpillCoordinator {
         Ok(result)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Partition replay shares the query budget, cancellation and output"
-    )]
     fn process_partition(
         &self,
         reader: Box<dyn SpillFileReader>,
-        depth: u8,
-        parallel: bool,
-        memory_pool: Option<Arc<MemoryPool>>,
-        cancelled: Option<&AtomicBool>,
-        parent_cancelled: Option<&AtomicBool>,
+        ctx: SpillReplayCtx<'_>,
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
+        let SpillReplayCtx {
+            depth,
+            parallel,
+            memory_pool,
+            cancelled,
+            parent_cancelled,
+        } = ctx;
         let attempt = || -> exn::Result<_, ExecError> {
             let mut state = self.exec.new_spill_partition_state();
             let mut reservation =
@@ -749,11 +748,13 @@ impl AggSpillCoordinator {
                     .split_budget(sub_count);
                     if let Some(sub_reader) = self.process_partition(
                         sub_reader,
-                        next_depth,
-                        parallel,
-                        memory_pool.clone(),
-                        cancelled,
-                        parent_cancelled,
+                        SpillReplayCtx {
+                            depth: next_depth,
+                            parallel,
+                            memory_pool: memory_pool.clone(),
+                            cancelled,
+                            parent_cancelled,
+                        },
                         &mut |batch| out.push(batch),
                     )? {
                         return Ok(PartitionResult::Retry(sub_reader));
@@ -773,17 +774,27 @@ impl AggSpillCoordinator {
                 check_cancelled(cancelled, parent_cancelled)?;
                 self.process_partition(
                     sub_reader,
-                    next_depth,
-                    false,
-                    memory_pool.clone(),
-                    cancelled,
-                    parent_cancelled,
+                    SpillReplayCtx {
+                        depth: next_depth,
+                        parallel: false,
+                        memory_pool: memory_pool.clone(),
+                        cancelled,
+                        parent_cancelled,
+                    },
                     emit,
                 )?;
             }
         }
         Ok(())
     }
+}
+
+struct SpillReplayCtx<'a> {
+    depth: u8,
+    parallel: bool,
+    memory_pool: Option<Arc<MemoryPool>>,
+    cancelled: Option<&'a AtomicBool>,
+    parent_cancelled: Option<&'a AtomicBool>,
 }
 
 /// Replayable raw input is necessary because independently finalized DISTINCT
@@ -1003,7 +1014,6 @@ impl DistinctAggregation<'_> {
         raw: &BatchStream,
         key: &[goose_ir::ScalarValue],
     ) -> exn::Result<RowVector, ExecError> {
-        use crate::operators::distinct::SetOperation;
         let mut columns = key
             .iter()
             .map(|v| Vector::new_constant(v.clone(), 1))
@@ -1165,10 +1175,6 @@ impl DistinctAggregation<'_> {
         raw: &BatchStream,
         spec: &super::AggSpec,
     ) -> exn::Result<ScalarValue, ExecError> {
-        use crate::operators::sort::FinishSortParams;
-        use crate::operators::sort::LocalSortState;
-        use crate::operators::sort::finish_sort_states_with_spill_output;
-
         let null = ScalarValue::Null(spec.output_type.clone());
         let q = spec.quantile();
         if spec.func == goose_ir::AggFunc::PercentileDisc && q.is_none() {

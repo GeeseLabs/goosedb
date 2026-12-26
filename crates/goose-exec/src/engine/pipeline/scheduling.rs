@@ -16,6 +16,8 @@
 //! and retire sibling drivers after the first error.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
@@ -31,6 +33,7 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 use crate::pool::MorselThreadPool;
+use crate::pool::QuantumStep;
 
 pub(super) fn run_driver_tasks<T: Send>(
     count: usize,
@@ -164,10 +167,6 @@ pub fn run_driver_tasks_quanta<'a, S: Send>(
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     advance: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
-    use crate::pool::QuantumStep;
     let results: Vec<_> = (0..count).map(|_| Mutex::new(None)).collect();
     // The first failure retires every sibling at its next step, so no driver keeps
     // producing into, or waiting on, a pipeline whose result is already an error.

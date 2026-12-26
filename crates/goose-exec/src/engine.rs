@@ -13,15 +13,39 @@
 // limitations under the License.
 
 pub(crate) mod affinity;
+mod context;
 pub(crate) mod grouping;
-mod not_in;
 pub(crate) mod pipeline;
 pub(crate) mod pull;
 pub(crate) mod result_worker;
+mod sort_exec;
+mod subquery_join;
+pub(crate) use context::CancelFlag;
+pub(crate) use context::CteResults;
+pub use context::ExchangeBatchStream;
+pub(crate) use context::ExchangeStreamOverride;
+pub use context::ExecutionContext;
+pub(crate) use context::LocalFlowScope;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use context::ProfileStart;
+pub(crate) use context::RemoteSinkAbortCleanup;
+pub(crate) use context::SinkStagingCleanup;
+pub(crate) use context::StagedSinkContext;
+pub(crate) use context::ensure_tracked_flow_budget;
+pub(crate) use context::flow_sampling_enabled;
+pub use context::sink_summary_to_batch;
+use context::spill_guidance;
 pub use pull::RootOutput;
 pub(crate) use pull::execute_to_output;
+use sort_exec::execute_ordered_sort;
+use sort_exec::execute_ordered_topn;
+use sort_exec::execute_sort_node;
+use sort_exec::execute_sort_node_with_spill_output;
+use sort_exec::open_ordered_sort_bypass;
+use sort_exec::ordered_range;
+pub(crate) use sort_exec::run_sort;
 mod recursive_union;
-mod semi;
 mod set_op_dedup;
 pub(crate) mod steps;
 mod variant_projection;
@@ -29,24 +53,19 @@ pub(crate) mod witness;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use fastant::Instant;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) use context::ProfileStart;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::JoinType;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkSpec;
-use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_vector::RowVector;
-use goose_vector::RuntimeFilter;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkRuntime;
-use goose_vector::TableSource;
 use goose_vector::Vector;
 use grouping::GroupingRequest;
 use grouping::bare_column_index;
@@ -57,7 +76,6 @@ use parking_lot::Mutex;
 use pipeline::PipelineSinkKind;
 use pipeline::decompose_pipeline;
 use pipeline::run_decomposed_pipeline;
-use pipeline::run_pipeline_with_filters;
 use pipeline::run_streaming_pipeline;
 pub use pull::BoundedBatchCollector;
 pub use pull::LocalStreamContext;
@@ -65,13 +83,10 @@ pub use pull::PhysicalPlanStream;
 pub use pull::StreamCancelHandle;
 pub use pull::execute_physical_plan_stream;
 use steps::GlobalSinkResult;
-use steps::PipelineSource;
 use steps::StreamStep;
 
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
-use crate::config::ExecutionConfig;
 use crate::config::FastPath;
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::error::ExecError;
@@ -83,469 +98,14 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::CompiledPartitioning;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::rollup;
-use crate::operators::hash_join;
 use crate::operators::limit::LimitOp;
-use crate::operators::ordering::concat_batches;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::SortOutput;
-use crate::operators::sort::SortPrograms;
-use crate::operators::sort::finish_sort_states_for_output;
 use crate::operators::sort::merge_topn_states;
-use crate::operators::sort::split_row_vector;
-use crate::operators::subquery_join;
 use crate::operators::window;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
-use crate::spill_buffer::ReplayableBatches;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::spill_buffer::charge_batch;
-
-pub type ExchangeOverride = Arc<dyn Fn(&PhysicalPlan) -> Option<Vec<RowVector>> + Send + Sync>;
-
-/// Incremental pull stream over incoming shuffle batches (in-memory hot chunks, spilled runs,
-/// packed object-store segments, or live credit-windowed stream chunks).
-pub trait ExchangeBatchStream: Send + Sync {
-    fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError>;
-
-    /// A live stream may return Pending after a bounded wait so producer drivers
-    /// sharing the pool can run. Finished and buffered streams return Ready.
-    fn poll_batch(&self) -> exn::Result<std::task::Poll<Option<RowVector>>, ExecError> {
-        self.next_batch().map(std::task::Poll::Ready)
-    }
-
-    /// An input-ready generation, when the source supports notified driver suspension.
-    fn input_signal(&self) -> Option<&Arc<crate::pool::DriverSignal>> {
-        None
-    }
-
-    /// Returns `(spilled_bytes, spill_files)` recorded by this stream since the previous call.
-    fn take_spill_stats(&self) -> (u64, u64) {
-        (0, 0)
-    }
-}
-
-pub type ExchangeStreamOverride = Arc<
-    dyn Fn(&PhysicalPlan) -> exn::Result<Option<Arc<dyn ExchangeBatchStream>>, ExecError>
-        + Send
-        + Sync,
->;
-
-pub(crate) struct SinkStagingCleanup {
-    pub(crate) runtime: Arc<dyn SinkRuntime>,
-    pub(crate) staging_dir: PathBuf,
-}
-
-impl Drop for SinkStagingCleanup {
-    fn drop(&mut self) {
-        self.runtime.cleanup_staging_dir(&self.staging_dir);
-    }
-}
-
-pub(crate) struct RemoteSinkAbortCleanup<'a> {
-    runtime: &'a dyn SinkRuntime,
-    spec: &'a SinkSpec,
-    run_id: &'a str,
-    armed: bool,
-}
-
-impl<'a> RemoteSinkAbortCleanup<'a> {
-    pub(crate) fn new(runtime: &'a dyn SinkRuntime, spec: &'a SinkSpec, run_id: &'a str) -> Self {
-        Self {
-            runtime,
-            spec,
-            run_id,
-            armed: true,
-        }
-    }
-
-    pub(crate) fn observe_commit<T>(&mut self, result: &exn::Result<T, goose_vector::IoError>) {
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(goose_vector::IoError::sink_output_published)
-        {
-            self.armed = false;
-        }
-    }
-}
-
-impl Drop for RemoteSinkAbortCleanup<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.runtime
-                .cleanup_aborted_remote_sink(self.spec, self.run_id);
-        }
-    }
-}
-
-type CteResultCell = Arc<std::sync::OnceLock<Result<ReplayableBatches, ExecError>>>;
-
-#[derive(Default)]
-pub(crate) struct CteResults {
-    defs: Mutex<HashMap<u64, Arc<PhysicalPlan>>>,
-    results: Mutex<HashMap<u64, CteResultCell>>,
-}
-
-impl CteResults {
-    /// Starts an iteration of recursive CTE `id` over `rows`, forgetting the results in `stale`.
-    fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
-        let mut results = self.results.lock();
-        results.retain(|cte, _| !stale.contains(cte));
-        results.insert(id, Arc::new(std::sync::OnceLock::from(Ok(rows))));
-    }
-
-    pub(super) fn materialized_rows(&self, id: u64) -> Option<u64> {
-        let cell = self.results.lock().get(&id).cloned()?;
-        cell.get()
-            .and_then(|res| res.as_ref().ok())
-            .map(|batches| batches.num_rows() as u64)
-    }
-
-    fn register_root_ctes<'a>(
-        &self,
-        mut plan: &'a PhysicalPlan,
-        flow_registry: Option<&crate::flow::FlowRegistry>,
-    ) -> &'a PhysicalPlan {
-        if matches!(plan, PhysicalPlan::WithCtes { .. }) {
-            let mut defs = self.defs.lock();
-            while let PhysicalPlan::WithCtes { ctes, body } = plan {
-                for cte in ctes {
-                    let cloned = Arc::new(cte.plan.clone());
-                    if let Some(reg) = flow_registry {
-                        reg.register_cloned_subtree(&cte.plan, &cloned);
-                    }
-                    defs.insert(cte.id, cloned);
-                }
-                plan = body;
-            }
-        }
-        plan
-    }
-}
-
-#[derive(Clone)]
-pub struct ExecutionContext<'a> {
-    /// Boxed physical scan addresses distinguish occurrences, including self-joins.
-    pub(crate) scan_occurrences: Option<Arc<goose_vector::ScanOccurrences>>,
-    pub(crate) cancelled: Option<&'a std::sync::atomic::AtomicBool>,
-    pub(crate) parent_cancelled: Option<&'a std::sync::atomic::AtomicBool>,
-    pub(crate) shared_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub(crate) cte_results: Option<&'a CteResults>,
-    pub config: &'a ExecutionConfig,
-    pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    /// Pluggable sink runtime injected by the storage layer (`goose-io`) when executing
-    /// `PhysicalPlan::Sink`.
-    pub sink_runtime: Option<Arc<dyn SinkRuntime>>,
-    /// Optional per-query memory pool enforcing `ExecutionConfig::memory_limit_bytes`.
-    pub memory_pool: Option<Arc<MemoryPool>>,
-    /// Optional opt-in local-disk spill runtime (`None` by default for zero-disk execution).
-    pub spill_runtime: Option<Arc<dyn goose_vector::SpillRuntime>>,
-    /// Optional worker shard `(worker_id, num_workers)` for partitioned distributed table scans.
-    pub worker_shard: Option<(usize, usize)>,
-    /// `(num_virtual_buckets, assigned_buckets)` of each non-broadcast incoming exchange, keyed
-    /// by exchange ID (used to synthesize missing `GROUPING SETS` default rows on exact owners).
-    pub virtual_bucket_assignments: Arc<HashMap<u64, (usize, Vec<u16>)>>,
-    /// Two sealed inputs with the same virtual bucket ownership and no skew slices.
-    pub(crate) paired_exchanges: Option<[u64; 2]>,
-    /// Every worker derives this from the common stage plan, before a join can spill.
-    pub(crate) stage_can_subdivide_scan_ranges: bool,
-    /// Shared split enumeration policy for distributed scans.
-    #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
-    pub stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
-    #[cfg(not(feature = "test-utils"))]
-    pub(crate) stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
-    /// Pre-materialized exchange inputs keyed by an explicit identifier if provided by a
-    /// distributed worker.
-    pub exchange_override: Option<ExchangeOverride>,
-    /// Streaming exchange pull provider allowing morsel drivers to consume shuffle batches
-    /// incrementally with `O(num_drivers)` memory.
-    pub exchange_stream_override: Option<ExchangeStreamOverride>,
-    /// Globally reduced empty/NULL facts for hash-partitioned uncorrelated `LeftMarkIn` exchanges.
-    pub exchange_membership_facts:
-        Arc<HashMap<u64, crate::operators::subquery_join::MembershipFacts>>,
-    /// When `Some(run_id)`, `PhysicalPlan::Sink` writes staged shards under this shared run ID
-    /// and stores opaque driver outcomes in `staged_sink_outcomes` instead of committing locally.
-    pub(crate) staged_sink_run_id: Option<String>,
-    pub(crate) staged_sink_outcomes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
-    /// Optional per-query live operator metrics registry for `GOOSE_FLOW_SAMPLE_MS`.
-    pub(crate) flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
-    /// Set by downstream order-consuming operators (`Sort` bypass, `OrderedAgg`, outer
-    /// `SortMergeJoin`) so a `SortMergeJoin`-eligible `HashJoin` preserves output ordering even
-    /// under multi-driver wide-memory execution.
-    pub(crate) require_merge_join_order: bool,
-}
-
-impl<'a> ExecutionContext<'a> {
-    fn effective_cancelled(&self) -> Option<&std::sync::atomic::AtomicBool> {
-        self.cancelled.or(self.shared_cancelled.as_deref())
-    }
-
-    pub(crate) fn check_cancelled(&self) -> exn::Result<(), ExecError> {
-        if self.config.query_deadline.remaining_ms() == Some(0)
-            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-        {
-            exn::bail!(ExecError::cancelled("Query deadline expired"));
-        }
-        if self
-            .parent_cancelled
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-            || self
-                .shared_cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
-            return Err(exn::Exn::new(ExecError::cancelled("Job cancelled")));
-        }
-        if self
-            .cancelled
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
-            return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
-        }
-        goose_vector::maybe_flush_active_query_cpu();
-        Ok(())
-    }
-
-    pub fn local(
-        config: &'a ExecutionConfig,
-        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    ) -> Self {
-        Self {
-            scan_occurrences: config.scan_byte_budget.is_tracked().then(Arc::default),
-            config,
-            catalog,
-            sink_runtime: None,
-            memory_pool: None,
-            spill_runtime: None,
-            cancelled: None,
-            parent_cancelled: None,
-            shared_cancelled: None,
-            cte_results: None,
-            worker_shard: None,
-            virtual_bucket_assignments: Arc::default(),
-            paired_exchanges: None,
-
-            stage_can_subdivide_scan_ranges: false,
-            stage_split_policy: None,
-            exchange_override: None,
-            exchange_stream_override: None,
-            exchange_membership_facts: Arc::default(),
-            staged_sink_run_id: None,
-            staged_sink_outcomes: None,
-            flow_registry: None,
-            require_merge_join_order: false,
-        }
-    }
-
-    pub(crate) fn with_require_merge_join_order(&self, require: bool) -> Self {
-        let mut cloned = self.clone();
-        cloned.require_merge_join_order = require;
-        cloned
-    }
-
-    #[inline]
-    pub(crate) fn flow_sampling_active(&self) -> bool {
-        self.flow_registry.is_some()
-    }
-
-    pub(crate) fn register_flow_plan(&self, plan: &PhysicalPlan, metrics: &Arc<OperatorMetrics>) {
-        if let Some(reg) = &self.flow_registry {
-            reg.register_plan(plan, metrics);
-        }
-    }
-
-    pub(crate) fn register_flow_scan(
-        &self,
-        spec: &goose_ir::TableScanSpec,
-        metrics: &Arc<OperatorMetrics>,
-    ) {
-        if let Some(reg) = &self.flow_registry {
-            reg.register_scan(spec, metrics);
-        }
-    }
-
-    pub fn with_sink_runtime(mut self, runtime: Arc<dyn SinkRuntime>) -> Self {
-        self.sink_runtime = Some(runtime);
-        self
-    }
-
-    pub fn with_memory_pool(mut self, pool: Arc<MemoryPool>) -> Self {
-        self.memory_pool = Some(pool);
-        self
-    }
-
-    pub fn with_spill_runtime(mut self, runtime: Arc<dyn goose_vector::SpillRuntime>) -> Self {
-        self.spill_runtime = Some(runtime);
-        self
-    }
-
-    pub fn with_cancelled(mut self, flag: &'a std::sync::atomic::AtomicBool) -> Self {
-        self.cancelled = Some(flag);
-        self
-    }
-
-    pub fn with_shared_cancelled(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.shared_cancelled = Some(flag);
-        self
-    }
-}
-
-/// Builds the canonical 1-row ETL summary `RowVector` emitted by `PhysicalPlan::Sink`.
-pub fn sink_summary_to_batch(summary: &SinkCommitInfo) -> exn::Result<RowVector, ExecError> {
-    let schema = Arc::new(SinkSpec::output_schema());
-    let cols = [
-        (
-            DataType::Int64,
-            ScalarValue::Int64(summary.rows_written as i64),
-        ),
-        (
-            DataType::Int64,
-            ScalarValue::Int64(summary.files_written as i64),
-        ),
-        (
-            DataType::Int64,
-            ScalarValue::Int64(summary.bytes_written as i64),
-        ),
-        (
-            DataType::Utf8,
-            ScalarValue::Utf8(summary.target_path.clone()),
-        ),
-    ]
-    .into_iter()
-    .map(|(dt, sv)| Vector::from_scalars(&dt, &[sv]))
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(ExecError::from_vector)?;
-    RowVector::new(schema, cols).map_err(ExecError::from_vector)
-}
-
-fn spill_guidance(err: exn::Exn<ExecError>, ctx: &ExecutionContext<'_>) -> exn::Exn<ExecError> {
-    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
-        && ctx.spill_runtime.is_none()
-        && !err.message.contains("--scratch-dir")
-    {
-        let message = format!(
-            "{}; pass --scratch-dir <DIR> to enable external disk spill",
-            err.message
-        );
-        return err.raise(ExecError::memory_limit_exceeded(message));
-    }
-    err
-}
-
-/// Whether a local execution may start a flow sampler. The sampler is a host thread
-/// that reads host time, so no execution under a simulation runtime starts one.
-pub(crate) fn flow_sampling_enabled() -> bool {
-    !crate::pool::simulation_active() && crate::flow::resolve_config().is_some()
-}
-
-pub(crate) mod profile_time {
-    use super::*;
-    /// The start of a profiled interval. The clock is chosen before any timestamp is
-    /// read: under a simulation runtime a profile reads and reports only virtual time,
-    /// and the host clock is never consulted.
-    #[derive(Clone, Copy)]
-    pub enum ProfileStart {
-        Host(Instant),
-        Virtual(u64),
-    }
-
-    impl ProfileStart {
-        pub fn now() -> Self {
-            match virtual_now_ns() {
-                Some(start) => Self::Virtual(start),
-                None => Self::Host(Instant::now()),
-            }
-        }
-
-        pub fn elapsed_ns(self) -> u64 {
-            match self {
-                Self::Virtual(start) => virtual_now_ns().unwrap_or(start).saturating_sub(start),
-                Self::Host(start) => start.elapsed().as_nanos() as u64,
-            }
-        }
-    }
-}
-pub(crate) use profile_time::ProfileStart;
-fn virtual_now_ns() -> Option<u64> {
-    goose_ir::runtime::simulation_installed()
-        .then(goose_ir::GlobalContext::current)
-        .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
-}
-
-/// Manages an optional local [`crate::flow::FlowSampler`] alongside its scan-budget and
-/// query-CPU tracking guards so all local execution entry points share one lifecycle.
-pub(crate) struct LocalFlowScope {
-    sampler: Option<crate::flow::FlowSampler>,
-    _scan_guard: Option<goose_vector::ScanBudgetScope>,
-    _cpu_scope: Option<goose_vector::QueryCpuScope>,
-    registry: Option<Arc<crate::flow::FlowRegistry>>,
-}
-
-impl LocalFlowScope {
-    pub(crate) fn start(
-        plan: &PhysicalPlan,
-        ctx: &ExecutionContext<'_>,
-        memory_pool: &Arc<MemoryPool>,
-        enter_fallback_cpu: bool,
-    ) -> Self {
-        if ctx.flow_registry.is_none() && ctx.worker_shard.is_none() && flow_sampling_enabled() {
-            let budget =
-                ensure_tracked_flow_budget(&ctx.config.scan_byte_budget, ctx.config.num_drivers);
-            // Enter query CPU tracking on the caller thread before spawning the sampler so the
-            // coordinator thread is already visible on the t_ms=0 baseline sample.
-            let cpu_scope = budget.enter_query_cpu();
-            if let Some(sampler) = crate::flow::FlowSampler::start_local(
-                plan,
-                Arc::clone(memory_pool),
-                ctx.spill_runtime.clone(),
-                budget.clone(),
-                ctx.config.query_hash.as_deref(),
-                ctx.config.build_commit.as_deref(),
-            ) {
-                let registry = Some(sampler.registry());
-                let scan_guard = Some(budget.enter());
-                return Self {
-                    sampler: Some(sampler),
-                    _scan_guard: scan_guard,
-                    _cpu_scope: Some(cpu_scope),
-                    registry,
-                };
-            }
-        }
-        Self {
-            sampler: None,
-            _scan_guard: None,
-            _cpu_scope: enter_fallback_cpu.then(|| ctx.config.scan_byte_budget.enter_query_cpu()),
-            registry: ctx.flow_registry.clone(),
-        }
-    }
-
-    pub(crate) fn registry(&self) -> Option<Arc<crate::flow::FlowRegistry>> {
-        self.registry.clone()
-    }
-
-    pub(crate) fn finish(&mut self) {
-        if let Some(sampler) = &mut self.sampler {
-            sampler.finish();
-        }
-    }
-}
-
-pub(crate) fn ensure_tracked_flow_budget(
-    budget: &goose_vector::ScanByteBudget,
-    num_drivers: usize,
-) -> goose_vector::ScanByteBudget {
-    let tracked = if budget.is_tracked() {
-        budget.clone()
-    } else {
-        goose_vector::ScanByteBudget::tracked(budget.remaining())
-    };
-    if tracked.query_cpu().is_none() {
-        tracked.set_cpu_capacity(num_drivers.max(1));
-    }
-    tracked
-}
 
 pub fn execute_physical_plan(
     plan: &PhysicalPlan,
@@ -686,6 +246,8 @@ fn root_streams_through_pipeline(plan: &PhysicalPlan) -> bool {
 
 /// Convenience helper that executes a `PhysicalPlan::Sink` and returns the committed
 /// [`SinkCommitInfo`] alongside [`ExecutionProfile`].
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub fn execute_sink_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -696,14 +258,6 @@ pub fn execute_sink_plan(
         .clone()
         .ok_or_else(|| ExecError::internal("PhysicalPlan did not produce a SinkCommitInfo"))?;
     Ok((summary, profile))
-}
-
-pub fn split_batches_for_output(batches: Vec<RowVector>, batch_size: usize) -> Vec<RowVector> {
-    let mut out = Vec::new();
-    for b in batches {
-        out.extend(split_row_vector(b, batch_size));
-    }
-    out
 }
 
 fn can_append_streaming_limit(plan: &PhysicalPlan) -> bool {
@@ -727,7 +281,7 @@ fn can_append_streaming_limit(plan: &PhysicalPlan) -> bool {
     }
 }
 
-fn execute_uncorrelated_single_build(
+pub(super) fn execute_uncorrelated_single_build(
     right: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
@@ -763,867 +317,6 @@ fn execute_uncorrelated_single_build(
     Ok((batches, pipe_res.profile))
 }
 
-fn subquery_key_vector_has_null(vec: &goose_vector::Vector) -> bool {
-    match vec {
-        goose_vector::Vector::Flat(f) => f.nulls().is_some_and(|bm| bm.count_ones() < f.len()),
-        goose_vector::Vector::Constant(c) => c.len > 0 && c.value().is_null(),
-        goose_vector::Vector::Dictionary(d) => {
-            if d.nulls
-                .as_ref()
-                .is_some_and(|bm| bm.count_ones() < d.indices.len())
-            {
-                return true;
-            }
-            if let Some(vnulls) = d.values.nulls() {
-                for (i, &idx) in d.indices.iter().enumerate() {
-                    if d.nulls.as_ref().is_none_or(|bm| bm.is_set(i))
-                        && !vnulls.is_set(idx as usize)
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-    }
-}
-
-struct SubqueryFactTracker<'a> {
-    track_uncorrelated_mark_in: bool,
-    key_col_index: Option<usize>,
-    key_expr: Option<&'a Expr>,
-    key_programs: Option<crate::operators::exchange::KeyPrograms>,
-    total_rows: usize,
-    saw_null_key: bool,
-}
-
-impl<'a> SubqueryFactTracker<'a> {
-    fn new(
-        join_type: JoinType,
-        build_keys: &'a [Expr],
-        right_schema: &Arc<Schema>,
-        pool: Option<&Arc<MemoryPool>>,
-    ) -> Self {
-        let track_uncorrelated_mark_in = join_type == JoinType::LeftMarkIn && build_keys.len() == 1;
-        let key_expr = track_uncorrelated_mark_in.then(|| &build_keys[0]);
-        let key_col_index = key_expr.and_then(|e| match e {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => right_schema.resolve_column(*id, qualifier.as_deref(), name),
-            _ => None,
-        });
-        let key_programs = key_expr.filter(|_| key_col_index.is_none()).map(|e| {
-            crate::operators::exchange::KeyPrograms::new(std::slice::from_ref(e), right_schema)
-                .with_pool(pool)
-        });
-        Self {
-            track_uncorrelated_mark_in,
-            key_col_index,
-            key_expr,
-            key_programs,
-            total_rows: 0,
-            saw_null_key: false,
-        }
-    }
-
-    fn observe_batch(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
-        let active = batch.active_rows();
-        if active == 0 {
-            return Ok(());
-        }
-        self.total_rows = self.total_rows.saturating_add(active);
-        if !self.track_uncorrelated_mark_in || self.saw_null_key {
-            return Ok(());
-        }
-        let compact = batch.compact();
-        if let Some(col_idx) = self.key_col_index {
-            if let Some(col) = compact.columns.get(col_idx)
-                && subquery_key_vector_has_null(col)
-            {
-                self.saw_null_key = true;
-            }
-        } else if let (Some(expr), Some(progs)) = (self.key_expr, &self.key_programs) {
-            let key_vec = progs.eval_one(0, expr, &compact)?;
-            if subquery_key_vector_has_null(&key_vec) {
-                self.saw_null_key = true;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(
-        &self,
-        global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
-    ) -> Option<hash_join::spill::SubqueryGraceFacts> {
-        if !self.track_uncorrelated_mark_in {
-            return None;
-        }
-        Some(match global_facts {
-            Some(gf) => hash_join::spill::SubqueryGraceFacts {
-                build_is_empty: gf.right_is_empty,
-                build_has_null: gf.right_has_null,
-            },
-            None => hash_join::spill::SubqueryGraceFacts {
-                build_is_empty: self.total_rows == 0,
-                build_has_null: self.saw_null_key,
-            },
-        })
-    }
-}
-
-struct SpilledSubqueryBuild {
-    build_readers: Vec<Option<Box<dyn goose_vector::SpillFileReader>>>,
-    subquery_facts: Option<hash_join::spill::SubqueryGraceFacts>,
-}
-
-enum SubqueryBuildOutcome {
-    InMemory(RowVector, MemoryReservation),
-    Spilled(SpilledSubqueryBuild),
-}
-
-fn collect_subquery_build(
-    build: BatchStream,
-    right_schema: Arc<Schema>,
-    max_rows: Option<usize>,
-    metrics: &Arc<OperatorMetrics>,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
-    match collect_subquery_build_or_spill(
-        build,
-        right_schema,
-        JoinType::LeftMark,
-        &[],
-        max_rows,
-        false,
-        None,
-        metrics,
-        ctx,
-    )? {
-        SubqueryBuildOutcome::InMemory(batch, charge) => Ok((batch, charge)),
-        SubqueryBuildOutcome::Spilled(_) => {
-            unreachable!("collect_subquery_build disables spill")
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Streams buffered and remaining subquery build batches into Grace spill partitions"
-)]
-fn spill_subquery_build_batches(
-    buffered: Vec<RowVector>,
-    remaining: Option<&BatchStream>,
-    join_type: JoinType,
-    build_keys: &[Expr],
-    right_schema: &Arc<Schema>,
-    global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
-    metrics: &Arc<OperatorMetrics>,
-    spill_rt: Arc<dyn goose_vector::SpillRuntime>,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<SpilledSubqueryBuild, ExecError> {
-    let buffered_bytes: usize = buffered.iter().map(RowVector::approx_memory_bytes).sum();
-    let num_parts = crate::primitives::radix_scatter::choose_level1_fanout(
-        buffered_bytes,
-        ctx.memory_pool.as_deref(),
-        ctx.config.num_drivers,
-    );
-    let part_keys = hash_join::spill::grace_partition_keys(join_type, build_keys).to_vec();
-    let writers = hash_join::spill::GracePartitionWriters::new(
-        "grace_subquery_build",
-        part_keys,
-        spill_rt,
-        Arc::clone(metrics),
-        0,
-        num_parts,
-    )
-    .with_memory_pool(ctx.memory_pool.clone())
-    .with_drivers(ctx.config.num_drivers);
-
-    let mut tracker = SubqueryFactTracker::new(
-        join_type,
-        build_keys,
-        right_schema,
-        ctx.memory_pool.as_ref(),
-    );
-    let check = || ctx.check_cancelled();
-    for batch in buffered {
-        if batch.active_rows() == 0 {
-            continue;
-        }
-        tracker.observe_batch(&batch)?;
-        writers.write_batch_checking(batch, &check)?;
-    }
-    if let Some(stream) = remaining {
-        while let Some((batch, existing_charge)) = stream.next_batch_preserving_charge(&check)? {
-            drop(existing_charge);
-            let rows = batch.active_rows();
-            if rows == 0 {
-                continue;
-            }
-            metrics.add_batches_in(1);
-            metrics.add_rows_in(rows as u64);
-            tracker.observe_batch(&batch)?;
-            writers.write_batch_checking(batch, &check)?;
-        }
-    }
-    let build_readers = writers.finish()?;
-    let subquery_facts = tracker.finish(global_facts);
-    Ok(SpilledSubqueryBuild {
-        build_readers,
-        subquery_facts,
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Coordinates in-memory subquery build collection with optional Grace spill fallback"
-)]
-fn collect_subquery_build_or_spill(
-    build: BatchStream,
-    right_schema: Arc<Schema>,
-    join_type: JoinType,
-    build_keys: &[Expr],
-    max_rows: Option<usize>,
-    can_spill: bool,
-    global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
-    metrics: &Arc<OperatorMetrics>,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<SubqueryBuildOutcome, ExecError> {
-    let mut batches = Vec::new();
-    let mut charges = Vec::new();
-    let mut collected = 0usize;
-    let check = || ctx.check_cancelled();
-    while let Some((mut batch, existing_charge)) = build.next_batch_preserving_charge(&check)? {
-        let active = batch.active_rows();
-        if active == 0 {
-            continue;
-        }
-        if let Some(limit) = max_rows {
-            let remaining = limit.saturating_sub(collected);
-            if remaining == 0 {
-                break;
-            }
-            if active > remaining {
-                batch = batch.compact().slice(0, remaining);
-            }
-        }
-        let rows = batch.active_rows();
-        metrics.add_batches_in(1);
-        metrics.add_rows_in(rows as u64);
-        collected = collected.saturating_add(rows);
-        let same_pool = existing_charge.as_ref().is_some_and(|c| {
-            c.pool().is_some_and(|p| {
-                ctx.memory_pool
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(p, cur))
-            })
-        });
-        let charge_res = if same_pool {
-            Ok(existing_charge.expect("checked is_some"))
-        } else {
-            drop(existing_charge);
-            charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinBuild", None)
-        };
-        match charge_res {
-            Ok(charge) => {
-                batches.push(batch);
-                charges.push(charge);
-            }
-            Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                drop(charges);
-                batches.push(batch);
-                let spill_rt = Arc::clone(
-                    ctx.spill_runtime
-                        .as_ref()
-                        .expect("can_spill requires SpillRuntime"),
-                );
-                let spilled = spill_subquery_build_batches(
-                    batches,
-                    Some(&build),
-                    join_type,
-                    build_keys,
-                    &right_schema,
-                    global_facts,
-                    metrics,
-                    spill_rt,
-                    ctx,
-                )?;
-                return Ok(SubqueryBuildOutcome::Spilled(spilled));
-            }
-            Err(err) => return Err(err),
-        }
-        if max_rows.is_some_and(|limit| collected >= limit) {
-            break;
-        }
-    }
-    let mut concat_charge = MemoryReservation::new(ctx.memory_pool.clone(), "SubqueryJoinConcat");
-    if batches.len() > 1 {
-        // Concatenation shares string payloads but allocates fresh flat columns.
-        let rows = batches.iter().map(RowVector::active_rows).sum::<usize>();
-        let bytes = right_schema
-            .fields
-            .iter()
-            .map(|field| match field.data_type {
-                DataType::Boolean => rows.div_ceil(8),
-                DataType::Null => 0,
-                DataType::Utf8 | DataType::Binary => {
-                    rows.saturating_mul(size_of::<goose_vector::StringView>())
-                }
-                DataType::Variant => rows.saturating_mul(size_of::<goose_vector::VariantSlice>()),
-                ref dtype => rows.saturating_mul(dtype.nominal_byte_width()),
-            })
-            .fold(0usize, usize::saturating_add);
-        if let Err(err) = concat_charge.try_grow(bytes) {
-            if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
-                drop(charges);
-                drop(concat_charge);
-                let spill_rt = Arc::clone(
-                    ctx.spill_runtime
-                        .as_ref()
-                        .expect("can_spill requires SpillRuntime"),
-                );
-                let spilled = spill_subquery_build_batches(
-                    batches,
-                    None,
-                    join_type,
-                    build_keys,
-                    &right_schema,
-                    global_facts,
-                    metrics,
-                    spill_rt,
-                    ctx,
-                )?;
-                return Ok(SubqueryBuildOutcome::Spilled(spilled));
-            }
-            return Err(err);
-        }
-    }
-    let batch = concat_batches(Arc::clone(&right_schema), &batches, ctx.config.num_drivers)?;
-    match charge_batch(
-        &batch,
-        ctx.memory_pool.clone(),
-        "SubqueryJoinBuild",
-        Some(&mut concat_charge),
-    ) {
-        Ok(charge) => Ok(SubqueryBuildOutcome::InMemory(batch, charge)),
-        Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-            drop(charges);
-            drop(concat_charge);
-            drop(batches);
-            let spill_rt = Arc::clone(
-                ctx.spill_runtime
-                    .as_ref()
-                    .expect("can_spill requires SpillRuntime"),
-            );
-            let spilled = spill_subquery_build_batches(
-                vec![batch],
-                None,
-                join_type,
-                build_keys,
-                &right_schema,
-                global_facts,
-                metrics,
-                spill_rt,
-                ctx,
-            )?;
-            Ok(SubqueryBuildOutcome::Spilled(spilled))
-        }
-        Err(err) => Err(err),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Executes spilled subquery Grace join across probe partitioning and partition probing"
-)]
-fn execute_subquery_grace_spill(
-    initial_probe: Vec<RowVector>,
-    probe: BatchStream,
-    build_readers: Vec<Option<Box<dyn goose_vector::SpillFileReader>>>,
-    subquery_facts: Option<hash_join::spill::SubqueryGraceFacts>,
-    prior_output: Option<SpillableBatchBuffer>,
-    left_schema: Arc<Schema>,
-    right_schema: Arc<Schema>,
-    output_schema: Arc<Schema>,
-    join_type: JoinType,
-    probe_keys: Vec<Expr>,
-    build_keys: Vec<Expr>,
-    null_equals_null: Vec<bool>,
-    filter: Option<Expr>,
-    output_projection: Option<(Vec<usize>, Vec<usize>)>,
-    metrics: Arc<OperatorMetrics>,
-    lp: ExecutionProfileNode,
-    rp: ExecutionProfileNode,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let spill_rt = Arc::clone(
-        ctx.spill_runtime
-            .as_ref()
-            .expect("Grace subquery spill requires SpillRuntime"),
-    );
-    let probe_part_keys = hash_join::spill::grace_partition_keys(join_type, &probe_keys).to_vec();
-    let probe_writers = hash_join::spill::GracePartitionWriters::new(
-        "grace_subquery_probe",
-        probe_part_keys,
-        Arc::clone(&spill_rt),
-        Arc::clone(&metrics),
-        0,
-        build_readers.len(),
-    )
-    .with_memory_pool(ctx.memory_pool.clone())
-    .with_drivers(ctx.config.num_drivers);
-
-    let check = || ctx.check_cancelled();
-    for batch in initial_probe {
-        if batch.active_rows() == 0 {
-            continue;
-        }
-        probe_writers.write_batch_checking(batch, &check)?;
-    }
-    while let Some((batch, existing_charge)) = probe.next_batch_preserving_charge(&check)? {
-        drop(existing_charge);
-        let rows = batch.active_rows();
-        if rows == 0 {
-            continue;
-        }
-        metrics.add_batches_in(1);
-        metrics.add_rows_in(rows as u64);
-        probe_writers.write_batch_checking(batch, &check)?;
-    }
-    let probe_readers = probe_writers.finish()?;
-
-    let partitions: Vec<_> = build_readers
-        .into_iter()
-        .zip(probe_readers)
-        .filter(|(b, p)| b.is_some() || p.is_some())
-        .collect();
-    let grace = hash_join::spill::GraceSource {
-        partitions: Vec::new(),
-        join_type,
-        probe_schema: left_schema,
-        build_schema: right_schema,
-        output_schema,
-        probe_keys: probe_keys.into(),
-        build_keys: build_keys.into(),
-        null_equals_null,
-        residual_filter: filter,
-        output_projection,
-        subquery_facts,
-        metrics: Arc::clone(&metrics),
-        spill_runtime: spill_rt,
-    };
-    let part_ctx = hash_join::spill::GracePartitionContext {
-        batch_size: ctx.config.batch_size,
-        num_drivers: ctx.config.num_drivers,
-        memory_pool: ctx.memory_pool.clone(),
-        cancelled: ctx.effective_cancelled(),
-        parent_cancelled: ctx.parent_cancelled,
-        fast_paths: &ctx.config.fast_paths,
-    };
-    let mut output = prior_output.unwrap_or_else(|| {
-        SpillableBatchBuffer::new(
-            ctx.memory_pool.clone(),
-            ctx.spill_runtime.clone(),
-            Arc::clone(&metrics),
-            "SubqueryJoinOutput",
-        )
-    });
-    let mut emit = |batch: RowVector| -> exn::Result<(), ExecError> {
-        if batch.active_rows() == 0 {
-            return Ok(());
-        }
-        output.extend(vec![batch])
-    };
-    for partition in partitions {
-        let _ = grace.push_partition(partition, &part_ctx, false, &mut emit)?;
-    }
-    let result = output.finish()?;
-    Ok((
-        result,
-        ExecutionProfileNode {
-            kind: Kind::HashJoin,
-            rf_meta: RfMeta {
-                join_id: metrics.join_id,
-                ..Default::default()
-            },
-            operator: format!("{join_type} (grace-spill)"),
-            metrics: metrics.snapshot(),
-            children: vec![lp, rp],
-        },
-    ))
-}
-
-fn flush_subquery_output_for_grace(
-    output: SpillableBatchBuffer,
-    prior_batches_out: u64,
-    metrics: &Arc<OperatorMetrics>,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<SpillableBatchBuffer, ExecError> {
-    if prior_batches_out == 0 || output.is_spilling() {
-        return Ok(output);
-    }
-    // Spill already-emitted in-memory probe batches to disk before Grace partitioning so they
-    // do not pin `MemoryPool` headroom during build/probe spill writers.
-    let prior_stream = output.finish()?;
-    let mut spilled = SpillableBatchBuffer::new(
-        ctx.memory_pool.clone(),
-        ctx.spill_runtime.clone(),
-        Arc::clone(metrics),
-        "SubqueryJoinOutput",
-    )
-    .spill_output(true);
-    let check = || ctx.check_cancelled();
-    while let Some((batch, charge)) = prior_stream.next_batch_preserving_charge(&check)? {
-        drop(charge);
-        spilled.push(batch)?;
-    }
-    Ok(spilled)
-}
-
-fn execute_subquery_join(
-    plan: &PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
-    sink_summary: &mut Option<SinkCommitInfo>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let PhysicalPlan::HashJoin {
-        left,
-        right,
-        join_type,
-        on,
-        null_equals_null,
-        filter,
-        output_projection,
-        schema,
-        ..
-    } = plan
-    else {
-        unreachable!()
-    };
-    let (probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
-    let uncorrelated_single = *join_type == JoinType::Single && on.is_empty() && filter.is_none();
-    let (build, rp) = if uncorrelated_single {
-        execute_uncorrelated_single_build(right, ctx, sink_summary)?
-    } else {
-        execute_node_stream(right, ctx, sink_summary)?
-    };
-    let metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(plan, &metrics);
-    let start = Instant::now();
-    let left_schema = Arc::new(left.schema());
-    let right_schema = Arc::new(right.schema());
-    let (probe_keys, build_keys): (Vec<Expr>, Vec<Expr>) = on.iter().cloned().unzip();
-    let global_facts = crate::planner::can_partition_uncorrelated_mark_in(
-        *join_type,
-        on,
-        filter.as_ref(),
-        null_equals_null,
-    )
-    .then(|| match right.as_ref() {
-        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-            ctx.exchange_membership_facts.get(exchange_id).copied()
-        }
-        _ => None,
-    })
-    .flatten();
-    let can_spill = !uncorrelated_single
-        && ctx.spill_runtime.is_some()
-        && hash_join::spill::can_grace_spill(
-            *join_type,
-            on,
-            filter.as_ref(),
-            &left_schema,
-            &right_schema,
-            &probe_keys,
-            &build_keys,
-        );
-
-    let (build, build_charge) = match collect_subquery_build_or_spill(
-        build,
-        Arc::clone(&right_schema),
-        *join_type,
-        &build_keys,
-        uncorrelated_single.then_some(2),
-        can_spill,
-        global_facts,
-        &metrics,
-        ctx,
-    )? {
-        SubqueryBuildOutcome::InMemory(batch, charge) => (batch, charge),
-        SubqueryBuildOutcome::Spilled(SpilledSubqueryBuild {
-            build_readers,
-            subquery_facts,
-        }) => {
-            return execute_subquery_grace_spill(
-                Vec::new(),
-                probe,
-                build_readers,
-                subquery_facts,
-                None,
-                left_schema,
-                right_schema,
-                Arc::new(schema.clone()),
-                *join_type,
-                probe_keys,
-                build_keys,
-                null_equals_null.clone(),
-                filter.clone(),
-                output_projection.clone(),
-                metrics,
-                lp,
-                rp,
-                ctx,
-            );
-        }
-    };
-    let join = match subquery_join::SubqueryJoin::build(
-        &left_schema,
-        &build,
-        *join_type,
-        on,
-        null_equals_null,
-        filter.as_ref(),
-        Arc::new(schema.clone()),
-        ctx.config.num_drivers,
-        ctx.config.batch_size,
-        ctx.memory_pool.clone(),
-        &ctx.config.fast_paths,
-        global_facts,
-    ) {
-        Ok(join) => join,
-        Err(err)
-            if can_spill
-                && matches!(
-                    err.code,
-                    goose_ir::ErrorCode::MemoryLimitExceeded | goose_ir::ErrorCode::Overflow
-                ) =>
-        {
-            drop(build_charge);
-            let spill_rt = Arc::clone(
-                ctx.spill_runtime
-                    .as_ref()
-                    .expect("can_spill requires SpillRuntime"),
-            );
-            let SpilledSubqueryBuild {
-                build_readers,
-                subquery_facts,
-            } = spill_subquery_build_batches(
-                vec![build],
-                None,
-                *join_type,
-                &build_keys,
-                &right_schema,
-                global_facts,
-                &metrics,
-                spill_rt,
-                ctx,
-            )?;
-            return execute_subquery_grace_spill(
-                Vec::new(),
-                probe,
-                build_readers,
-                subquery_facts,
-                None,
-                left_schema,
-                right_schema,
-                Arc::new(schema.clone()),
-                *join_type,
-                probe_keys,
-                build_keys,
-                null_equals_null.clone(),
-                filter.clone(),
-                output_projection.clone(),
-                metrics,
-                lp,
-                rp,
-                ctx,
-            );
-        }
-        Err(err) => return Err(err),
-    };
-    let mut output = SpillableBatchBuffer::new(
-        ctx.memory_pool.clone(),
-        ctx.spill_runtime.clone(),
-        metrics.clone(),
-        "SubqueryJoinOutput",
-    );
-    let mut prior_batches_out = 0u64;
-    let mut prior_rows_out = 0u64;
-    loop {
-        let mut batches = Vec::new();
-        let mut charges = Vec::new();
-        let mut probe_oom = false;
-        for _ in 0..ctx.config.num_drivers.max(1) {
-            let Some((batch, existing_charge)) =
-                probe.next_batch_preserving_charge(&|| ctx.check_cancelled())?
-            else {
-                break;
-            };
-            metrics.add_batches_in(1);
-            metrics.add_rows_in(batch.active_rows() as u64);
-            let same_pool = existing_charge.as_ref().is_some_and(|c| {
-                c.pool().is_some_and(|p| {
-                    ctx.memory_pool
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(p, cur))
-                })
-            });
-            let charge_res = if same_pool {
-                Ok(existing_charge.expect("checked is_some"))
-            } else {
-                drop(existing_charge);
-                charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinProbe", None)
-            };
-            match charge_res {
-                Ok(charge) => {
-                    batches.push(batch);
-                    charges.push(charge);
-                }
-                Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                    batches.push(batch);
-                    probe_oom = true;
-                    break;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if probe_oom {
-            drop(charges);
-            drop(join);
-            drop(build_charge);
-            let prior_output =
-                flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
-            if prior_batches_out > 0 {
-                metrics.add_batches_out(prior_batches_out);
-                metrics.add_rows_out(prior_rows_out);
-            }
-            let spill_rt = Arc::clone(
-                ctx.spill_runtime
-                    .as_ref()
-                    .expect("can_spill requires SpillRuntime"),
-            );
-            let SpilledSubqueryBuild {
-                build_readers,
-                subquery_facts,
-            } = spill_subquery_build_batches(
-                vec![build],
-                None,
-                *join_type,
-                &build_keys,
-                &right_schema,
-                global_facts,
-                &metrics,
-                spill_rt,
-                ctx,
-            )?;
-            return execute_subquery_grace_spill(
-                batches,
-                probe,
-                build_readers,
-                subquery_facts,
-                Some(prior_output),
-                left_schema,
-                right_schema,
-                Arc::new(schema.clone()),
-                *join_type,
-                probe_keys,
-                build_keys,
-                null_equals_null.clone(),
-                filter.clone(),
-                output_projection.clone(),
-                metrics,
-                lp,
-                rp,
-                ctx,
-            );
-        }
-        if batches.is_empty() {
-            break;
-        }
-        match join.probe(&batches) {
-            Ok(out) => {
-                for b in &out {
-                    if b.active_rows() > 0 {
-                        prior_batches_out += 1;
-                        prior_rows_out += b.active_rows() as u64;
-                    }
-                }
-                output.extend(out)?;
-            }
-            Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                drop(charges);
-                drop(join);
-                drop(build_charge);
-                let prior_output =
-                    flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
-                if prior_batches_out > 0 {
-                    metrics.add_batches_out(prior_batches_out);
-                    metrics.add_rows_out(prior_rows_out);
-                }
-                let spill_rt = Arc::clone(
-                    ctx.spill_runtime
-                        .as_ref()
-                        .expect("can_spill requires SpillRuntime"),
-                );
-                let SpilledSubqueryBuild {
-                    build_readers,
-                    subquery_facts,
-                } = spill_subquery_build_batches(
-                    vec![build],
-                    None,
-                    *join_type,
-                    &build_keys,
-                    &right_schema,
-                    global_facts,
-                    &metrics,
-                    spill_rt,
-                    ctx,
-                )?;
-                return execute_subquery_grace_spill(
-                    batches,
-                    probe,
-                    build_readers,
-                    subquery_facts,
-                    Some(prior_output),
-                    left_schema,
-                    right_schema,
-                    Arc::new(schema.clone()),
-                    *join_type,
-                    probe_keys,
-                    build_keys,
-                    null_equals_null.clone(),
-                    filter.clone(),
-                    output_projection.clone(),
-                    metrics,
-                    lp,
-                    rp,
-                    ctx,
-                );
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let result = output.finish()?;
-    metrics.add_batches_out(result.num_batches() as u64);
-    metrics.add_rows_out(result.num_rows() as u64);
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-    Ok((
-        result,
-        ExecutionProfileNode {
-            kind: Kind::HashJoin,
-            rf_meta: RfMeta {
-                join_id: metrics.join_id,
-                ..Default::default()
-            },
-            operator: join_type.to_string(),
-            metrics: metrics.snapshot(),
-            children: vec![lp, rp],
-        },
-    ))
-}
-
 fn execute_window(
     plan: &PhysicalPlan,
     input: &PhysicalPlan,
@@ -1646,23 +339,24 @@ fn execute_window(
     let GlobalSinkResult::Batches(batches) = pipe.sink_result else {
         return Err(ExecError::internal("Window input did not produce batches").into());
     };
-    let start = Instant::now();
-    let result = window::execute_stream_filtered(
-        batches,
-        Arc::new(input.schema()),
-        window_exprs,
-        partition_limit,
-        Arc::new(schema.clone()),
-        ctx.config,
-        ctx.memory_pool.clone(),
-        ctx.spill_runtime.clone(),
-        metrics.clone(),
-        post_filter.as_ref().map(|(op, _)| op),
-        ctx.effective_cancelled(),
-        ctx.parent_cancelled,
-        &|| ctx.check_cancelled(),
-    )?;
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+    let start = ProfileStart::now();
+    let check_cancel = || ctx.check_cancelled();
+    let result = window::WindowStage {
+        input_schema: Arc::new(input.schema()),
+        exprs: window_exprs,
+        limit: partition_limit,
+        schema: Arc::new(schema.clone()),
+        config: ctx.config,
+        pool: ctx.memory_pool.clone(),
+        runtime: ctx.spill_runtime.clone(),
+        metrics: metrics.clone(),
+        post_filter: post_filter.as_ref().map(|(op, _)| op),
+        cancelled: ctx.effective_cancelled(),
+        parent_cancelled: ctx.parent_cancelled,
+        check_cancelled: &check_cancel,
+    }
+    .execute(batches)?;
+    metrics.add_wall_ns(start.elapsed_ns());
     let operator = match plan {
         PhysicalPlan::Window { partial: true, .. } => "WindowExec (Partial)".into(),
         _ => "WindowExec".into(),
@@ -1708,7 +402,7 @@ fn execute_cte_ref(
                 def.ok_or_else(|| ExecError::internal(format!("Missing CTE definition {id}")))?;
             let (stream, profile) =
                 execute_node_stream(&def, ctx, sink_summary).map_err(|error| (*error).clone())?;
-            let start = Instant::now();
+            let start = ProfileStart::now();
             let buffer = SpillableBatchBuffer::new(
                 ctx.memory_pool.clone(),
                 ctx.spill_runtime.clone(),
@@ -1718,7 +412,7 @@ fn execute_cte_ref(
             let batches = stream
                 .into_replayable(buffer, &|| ctx.check_cancelled())
                 .map_err(|error| (*error).clone())?;
-            metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+            metrics.add_wall_ns(start.elapsed_ns());
             children.push(profile);
             Ok(batches)
         })
@@ -1750,24 +444,28 @@ fn execute_cte_ref(
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Cascading rollup requires input plan, expressions, default groups, mode, schema, and context"
-)]
 fn execute_cascading_rollup(
     plan: &PhysicalPlan,
-    expand_input: &PhysicalPlan,
-    group_exprs: &[Expr],
-    aggr_exprs: &[Expr],
-    mode: &HashAggMode,
-    default_groups: &[Vec<ScalarValue>],
-    schema: &Schema,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    let PhysicalPlan::HashAgg {
+        input: expand_input,
+        group_exprs,
+        aggr_exprs,
+        mode,
+        default_groups,
+        schema,
+        ..
+    } = plan
+    else {
+        return Err(exn::Exn::new(ExecError::internal(
+            "Cascading rollup requires a HashAgg plan",
+        )));
+    };
     let PhysicalPlan::Expand {
         input, projections, ..
-    } = expand_input
+    } = expand_input.as_ref()
     else {
         return Err(exn::Exn::new(ExecError::internal(
             "Cascading rollup needs an Expand layout",
@@ -1831,7 +529,7 @@ fn execute_cascading_rollup(
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
-    let start = Instant::now();
+    let start = ProfileStart::now();
 
     let mut rollup_input_schema = input.schema();
     let mut kept_dicts = Vec::new();
@@ -1930,22 +628,26 @@ fn execute_cascading_rollup(
     rollup::execute(
         input,
         rollup_input_schema,
-        projections,
-        group_exprs,
-        aggr_exprs,
-        schema,
-        default_groups,
-        partial_result_types,
-        prune_spec,
-        &decode_slots,
-        level0_grouped,
-        ctx.config,
-        ctx.worker_shard,
-        ctx.memory_pool.as_ref(),
-        ctx.spill_runtime.as_ref(),
-        rollup::RollupCancel {
-            cancelled: ctx.effective_cancelled(),
-            parent_cancelled: ctx.parent_cancelled,
+        rollup::RollupPlan {
+            sets: projections,
+            groups: group_exprs,
+            args: aggr_exprs,
+            schema,
+            defaults: default_groups,
+            partial_result_types,
+            prune: prune_spec,
+            decode_slots: &decode_slots,
+            level0_grouped,
+        },
+        rollup::RollupResources {
+            config: ctx.config,
+            shard: ctx.worker_shard,
+            pool: ctx.memory_pool.as_ref(),
+            spill_runtime: ctx.spill_runtime.as_ref(),
+            cancel: rollup::RollupCancel {
+                cancelled: ctx.effective_cancelled(),
+                parent_cancelled: ctx.parent_cancelled,
+            },
         },
         &mut output,
     )?;
@@ -1954,7 +656,7 @@ fn execute_cascading_rollup(
     drop(unified_reservations);
     let out = output.finish()?;
     metrics.add_rows_out(out.num_rows() as u64);
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+    metrics.add_wall_ns(start.elapsed_ns());
     Ok((
         out,
         ExecutionProfileNode {
@@ -2063,216 +765,13 @@ impl RootBatches {
     }
 }
 
-fn execute_sort_node(
-    plan: &PhysicalPlan,
-    input: &PhysicalPlan,
-    exprs: &[SortExpr],
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    execute_ordered_sort(Some(plan), input, exprs, ctx, false, 0, None)
-}
-
-fn execute_sort_node_with_spill_output(
-    input: &PhysicalPlan,
-    exprs: &[SortExpr],
-    ctx: &ExecutionContext<'_>,
-    spill_output: bool,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    execute_ordered_sort(None, input, exprs, ctx, spill_output, 0, None)
-}
-
-fn execute_ordered_sort(
-    plan: Option<&PhysicalPlan>,
-    input: &PhysicalPlan,
-    exprs: &[SortExpr],
-    ctx: &ExecutionContext<'_>,
-    spill_output: bool,
-    skip: usize,
-    fetch: Option<usize>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let output = if spill_output {
-        SortOutput::Spill
-    } else {
-        SortOutput::Buffer
-    };
-    let metrics = OperatorMetrics::new_arc();
-    if let Some(plan) = plan {
-        ctx.register_flow_plan(plan, &metrics);
-    }
-    run_sort(
-        input,
-        exprs,
-        ctx,
-        output,
-        false,
-        skip..fetch.unwrap_or(usize::MAX),
-        metrics,
-    )
-}
-
-#[inline(never)]
-fn open_ordered_sort_bypass(
-    input: &PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
-    summary: &mut Option<SinkCommitInfo>,
-) -> exn::Result<RootBatches, ExecError> {
-    let ordered_ctx = ctx.with_require_merge_join_order(true);
-    let (rows, profile) = execute_node_stream(input, &ordered_ctx, summary)?;
-    Ok(RootBatches {
-        rows,
-        profile,
-        sort_metrics: None,
-    })
-}
-
-#[inline(never)]
-fn execute_ordered_sort_bypass(
-    input: &PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let ordered_ctx = ctx.with_require_merge_join_order(true);
-    execute_node_stream(input, &ordered_ctx, &mut None)
-}
-
-fn run_sort(
-    input: &PhysicalPlan,
-    exprs: &[SortExpr],
-    ctx: &ExecutionContext<'_>,
-    output: SortOutput,
-    stable_ties: bool,
-    rows: std::ops::Range<usize>,
-    metrics: Arc<OperatorMetrics>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    if !stable_ties && rows.start == 0 && rows.end == usize::MAX && input.ordered_on(exprs) {
-        return execute_ordered_sort_bypass(input, ctx);
-    }
-    let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
-    let schema = Arc::new(input.schema());
-    let sink = PipelineSinkKind::Sort(Arc::clone(&schema), programs, Arc::clone(&metrics));
-    let (source, steps) = pipeline::decompose_pipeline(input, ctx, vec![])?;
-    let pipe_res = pipeline::run_decomposed_pipeline(source, steps, stable_ties, sink, ctx)?;
-    let GlobalSinkResult::SortStates(states) = pipe_res.sink_result else {
-        unreachable!()
-    };
-    let _flow_op = crate::flow::enter_op(&metrics);
-    let out = finish_sort_states_for_output(
-        states,
-        FinishSortParams {
-            schema,
-            sort_exprs: exprs,
-            batch_size: ctx.config.batch_size,
-            drivers: ctx.config.num_drivers,
-            fetch: (rows.end != usize::MAX).then_some(rows.end),
-            skip: rows.start,
-            memory_pool: ctx.memory_pool.clone(),
-            spill_runtime: ctx.spill_runtime.clone(),
-            cancelled: ctx.effective_cancelled(),
-            parent_cancelled: ctx.parent_cancelled,
-            metrics: &metrics,
-        },
-        output,
-    )?;
-    let node_prof = ExecutionProfileNode {
-        kind: Kind::Sort,
-        rf_meta: Default::default(),
-        operator: "SortExec".to_string(),
-        metrics: metrics.snapshot(),
-        children: vec![pipe_res.profile],
-    };
-    Ok((out, node_prof))
-}
-
-fn execute_ordered_topn(
-    plan: &PhysicalPlan,
-    input: &PhysicalPlan,
-    exprs: &[SortExpr],
-    fetch: usize,
-    skip: usize,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    // A heap that covers the entire scan cannot discard candidates. With
-    // external sorting available, merge the requested page directly instead.
-    if skip > 0
-        && fetch > ctx.config.batch_size
-        && ctx.spill_runtime.is_some()
-        && matches!(input, PhysicalPlan::Scan { spec } if ctx.catalog.get(&spec.table_name)
-            .and_then(|src| src.row_count_upper_bound()).is_some_and(|rows| rows <= fetch as u64))
-    {
-        return execute_ordered_sort(Some(plan), input, exprs, ctx, false, skip, Some(fetch));
-    }
-    let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
-    let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
-    let schema = Arc::new(input.schema());
-    let cutoff = crate::operators::sort::TopNCutoff::new(exprs, fetch, ctx.memory_pool.clone());
-    let pipe_res = run_streaming_pipeline(
-        input,
-        PipelineSinkKind::TopN(
-            fetch,
-            Arc::clone(&schema),
-            programs,
-            Arc::clone(&metrics),
-            cutoff.clone(),
-        ),
-        ctx,
-    )?;
-    // Ingestion is over. Release the published cutoff before the merge, which may need its
-    // memory; the drivers drop their own handles as the merge starts.
-    if let Some(cutoff) = cutoff {
-        metrics.record_topn(&crate::metrics::TopNCounters {
-            pruned_splits: cutoff.pruned_splits(),
-            ..Default::default()
-        });
-        cutoff.retire();
-    }
-    let GlobalSinkResult::TopNStates(states) = pipe_res.sink_result else {
-        unreachable!()
-    };
-    let _flow_op = crate::flow::enter_op(&metrics);
-    let out_batches = merge_topn_states(
-        states,
-        FinishSortParams {
-            schema,
-            sort_exprs: exprs,
-            batch_size: ctx.config.batch_size,
-            drivers: ctx.config.num_drivers,
-            fetch: Some(fetch),
-            skip,
-            memory_pool: ctx.memory_pool.clone(),
-            spill_runtime: ctx.spill_runtime.clone(),
-            cancelled: ctx.effective_cancelled(),
-            parent_cancelled: ctx.parent_cancelled,
-            metrics: &metrics,
-        },
-    )?;
-    let node_prof = ExecutionProfileNode {
-        kind: Kind::TopN,
-        rf_meta: Default::default(),
-        operator: format!("TopNExec (fetch={fetch})"),
-        metrics: metrics.snapshot(),
-        children: vec![pipe_res.profile],
-    };
-    Ok((out_batches, node_prof))
-}
-
-fn ordered_range(plan: &PhysicalPlan) -> bool {
-    let PhysicalPlan::Limit { input, skip, fetch } = plan else {
-        return false;
-    };
-    match input.as_ref() {
-        PhysicalPlan::Sort { .. } => *skip > 0 || fetch.is_some_and(|n| n > 0),
-        PhysicalPlan::TopN { .. } if *skip > 0 => true,
-        _ => false,
-    }
-}
-
 fn configure_sink_writer(
     writer: &mut dyn goose_vector::SinkDriverWriter,
     ctx: &ExecutionContext<'_>,
 ) {
-    writer.set_cancelled(ctx.shared_cancelled.clone());
+    writer.set_cancelled(ctx.shared_cancelled());
     writer.set_io_wait(|signal, observed| {
-        let block = crate::pool::DriverBlock::SinkIo(Some(crate::pool::DriverTicket::from_io(
+        let block = crate::pool::DriverBlock::sink_io(Some(crate::pool::DriverTicket::from_io(
             signal, observed,
         )));
         if crate::pool::credit::in_continuation() {
@@ -2324,15 +823,16 @@ fn execute_sink_node(
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let worker_id = ctx.worker_shard.map_or(0, |(w, _)| w);
-    let is_staged = ctx.staged_sink_run_id.is_some();
+    let is_staged = ctx.staged_sink.is_some();
     if !is_staged {
         runtime
             .prepare_remote_sink(spec, &input_schema)
             .map_err(ExecError::from_io)?;
     }
     let run_id = ctx
-        .staged_sink_run_id
-        .clone()
+        .staged_sink
+        .as_ref()
+        .map(|s| s.run_id.clone())
         .unwrap_or_else(|| runtime.new_run_id());
     let staging_dir = runtime.staging_dir_for(&spec.target_path, &run_id);
     let _staging_cleanup = (!is_staged).then(|| SinkStagingCleanup {
@@ -2374,10 +874,8 @@ fn execute_sink_node(
         spec.write_mode.as_str(),
         spec.options.profile.as_str()
     );
-    if is_staged {
-        if let Some(ref collector) = ctx.staged_sink_outcomes {
-            collector.lock().extend(outcomes);
-        }
+    if let Some(staged) = &ctx.staged_sink {
+        staged.outcomes.lock().extend(outcomes);
         return Ok((
             vec![],
             ExecutionProfileNode {
@@ -2391,7 +889,7 @@ fn execute_sink_node(
     }
 
     ctx.check_cancelled()?;
-    let t_commit = Instant::now();
+    let t_commit = ProfileStart::now();
     let result = runtime.commit_sink_local(spec, &input_schema, &outcomes);
     if let Some(cleanup) = &mut remote_abort_cleanup {
         cleanup.observe_commit(&result);
@@ -2399,7 +897,7 @@ fn execute_sink_node(
     let summary = result.map_err(ExecError::from_io)?;
     metrics.add_rows_out(1);
     metrics.add_batches_out(1);
-    metrics.add_wall_ns(t_commit.elapsed().as_nanos() as u64);
+    metrics.add_wall_ns(t_commit.elapsed_ns());
 
     let batch = sink_summary_to_batch(&summary)?;
     *sink_summary = Some(summary);
@@ -2467,7 +965,7 @@ fn with_ordered_producer<T>(
     })
 }
 
-fn execute_node_stream(
+pub(super) fn execute_node_stream(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
@@ -2478,7 +976,7 @@ fn execute_node_stream(
             with_ordered_producer(ctx, |ctx| execute_node_stream(input, ctx, sink_summary))
         }
         PhysicalPlan::HashJoin { join_type, .. } if join_type.appends_subquery_value() => {
-            execute_subquery_join(plan, ctx, sink_summary)
+            subquery_join::execute_subquery_join(plan, ctx, sink_summary)
         }
         PhysicalPlan::Window {
             input,
@@ -2565,27 +1063,12 @@ fn execute_node_stream(
             Ok((batches, pipe_res.profile))
         }
         PhysicalPlan::HashAgg {
-            input,
-            group_exprs,
-            aggr_exprs,
             mode:
-                mode @ (HashAggMode::Rollup
+                HashAggMode::Rollup
                 | HashAggMode::RollupPartial(_)
-                | HashAggMode::RollupPrunedPartial(_)),
-            default_groups,
-            schema,
+                | HashAggMode::RollupPrunedPartial(_),
             ..
-        } => execute_cascading_rollup(
-            plan,
-            input,
-            group_exprs,
-            aggr_exprs,
-            mode,
-            default_groups,
-            schema,
-            ctx,
-            sink_summary,
-        ),
+        } => execute_cascading_rollup(plan, ctx, sink_summary),
         PhysicalPlan::HashAgg {
             default_key_positions,
             default_groups,
@@ -2643,7 +1126,7 @@ fn execute_node_stream(
         } => {
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(plan, &metrics);
-            let t0 = Instant::now();
+            let t0 = ProfileStart::now();
             let (in_batches, child_prof) = execute_node_stream(input, ctx, sink_summary)?;
             let rr = AtomicUsize::new(0);
             let mut out = SpillableBatchBuffer::new(
@@ -2668,7 +1151,7 @@ fn execute_node_stream(
             }
             metrics.add_rows_in(in_rows);
             metrics.add_rows_out(in_rows);
-            metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            metrics.add_wall_ns(t0.elapsed_ns());
             Ok((
                 out.finish()?,
                 ExecutionProfileNode {

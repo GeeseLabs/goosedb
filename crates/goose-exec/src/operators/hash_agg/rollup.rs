@@ -21,12 +21,25 @@ use std::sync::atomic::Ordering;
 use goose_ir::Field;
 use goose_ir::hash::TableSet;
 
-use super::*;
+use super::spill;
+use crate::HashAggMode;
+use crate::OperatorMetrics;
 use crate::config::ExecutionConfig;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::AggSlot;
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::Expr;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::RollupPruneSpec;
+use crate::operators::hash_agg::RowVector;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Schema;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::run_partition_merge_tasks;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PrechargedBatch;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -180,24 +193,47 @@ fn project_grouped_level(
     Ok((out.finish()?, rows))
 }
 
+/// Execution resources shared across all levels of a cascading rollup.
+#[derive(Clone, Copy)]
+pub struct RollupResources<'a> {
+    pub config: &'a ExecutionConfig,
+    pub shard: Option<(usize, usize)>,
+    pub pool: Option<&'a Arc<MemoryPool>>,
+    pub spill_runtime: Option<&'a Arc<dyn goose_vector::SpillRuntime>>,
+    pub cancel: RollupCancel<'a>,
+}
+
+/// Logical layout and expression metadata for a cascading prefix rollup.
+pub struct RollupPlan<'a> {
+    pub sets: &'a [Vec<Expr>],
+    pub groups: &'a [Expr],
+    pub args: &'a [Expr],
+    pub schema: &'a Schema,
+    pub defaults: &'a [Vec<ScalarValue>],
+    pub partial_result_types: Option<&'a [DataType]>,
+    pub prune: Option<&'a RollupPruneSpec>,
+    pub decode_slots: &'a [Option<Vector>],
+    pub level0_grouped: bool,
+}
+
 /// Merges one level's input states into combined partial states for the next level and
 /// this level's output. Under a bounded pool with a spill runtime, drivers flush their
 /// tables to radix partitions whenever a batch would exceed the budget.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "A rollup level combines its layout with the driver budget, spill and cancellation"
-)]
 fn aggregate_level(
     mut agg: HashAggExec,
     input: BatchStream,
     partial_schema: &Arc<Schema>,
     indices: &[usize],
     count: usize,
-    config: &ExecutionConfig,
-    pool: Option<&Arc<MemoryPool>>,
-    spill_runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
-    cancel: RollupCancel<'_>,
+    res: RollupResources<'_>,
 ) -> exn::Result<(BatchStream, usize), ExecError> {
+    let RollupResources {
+        config,
+        pool,
+        spill_runtime,
+        cancel,
+        ..
+    } = res;
     agg.enable_shared_partitions(
         partial_schema,
         config.num_drivers,
@@ -274,29 +310,31 @@ fn aggregate_level(
     Ok((partials, rows.into_inner()))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The executor consumes the grouping operator inputs and driver configuration"
-)]
 pub fn execute(
     mut current: BatchStream,
     mut input: Schema,
-    sets: &[Vec<Expr>],
-    groups: &[Expr],
-    args: &[Expr],
-    schema: &Schema,
-    defaults: &[Vec<ScalarValue>],
-    partial_result_types: Option<&[DataType]>,
-    prune: Option<&RollupPruneSpec>,
-    decode_slots: &[Option<Vector>],
-    level0_grouped: bool,
-    config: &ExecutionConfig,
-    shard: Option<(usize, usize)>,
-    pool: Option<&Arc<MemoryPool>>,
-    spill_runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
-    cancel: RollupCancel<'_>,
+    plan: RollupPlan<'_>,
+    res: RollupResources<'_>,
     output: &mut SpillableBatchBuffer,
 ) -> exn::Result<(), ExecError> {
+    let RollupPlan {
+        sets,
+        groups,
+        args,
+        schema,
+        defaults,
+        partial_result_types,
+        prune,
+        decode_slots,
+        level0_grouped,
+    } = plan;
+    let RollupResources {
+        config,
+        shard,
+        pool,
+        spill_runtime,
+        cancel,
+    } = res;
     let n = groups.len();
     if !prefix_chain(sets, n)
         || partial_result_types.map_or(schema.len() != n + args.len(), |ts| {
@@ -438,17 +476,7 @@ pub fn execute(
             );
             project_grouped_level(current, &partial_schema, &indices, input.len(), out, cancel)?
         } else {
-            aggregate_level(
-                agg,
-                current,
-                &partial_schema,
-                &indices,
-                count,
-                config,
-                pool,
-                spill_runtime,
-                cancel,
-            )?
+            aggregate_level(agg, current, &partial_schema, &indices, count, res)?
         };
         if rows == 0 {
             if partial_result_types.is_some() || shard.is_some_and(|(id, _)| id != 0) {
@@ -581,12 +609,14 @@ pub fn execute(
             if need_compact {
                 let compacted = crate::operators::window::execute_batches_with_cancel(
                     candidates,
-                    eval_schema,
-                    &spec.window_exprs,
-                    Some(spec.partition_limit),
-                    win_out_schema,
-                    config,
-                    pool.cloned(),
+                    crate::operators::window::WindowBatchSpec {
+                        input: eval_schema,
+                        exprs: &spec.window_exprs,
+                        limit: Some(spec.partition_limit),
+                        schema: win_out_schema,
+                        config,
+                        memory_pool: pool.cloned(),
+                    },
                     &|| cancel.check(),
                 )?;
                 candidates.clear();

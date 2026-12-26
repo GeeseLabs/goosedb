@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::mem::MaybeUninit;
+mod payload;
+mod rf;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -21,29 +23,41 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableMap;
-use goose_vector::Bitmap;
-use goose_vector::BloomFilter;
-use goose_vector::EXACT_BITSET_MAX_SPAN;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
-use goose_vector::RuntimeFilterKind;
-use goose_vector::StringBuffer;
-use goose_vector::StringView;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
+use self::payload::KeyMemory;
+use self::payload::RightOutputPlan;
+#[cfg(feature = "test-utils")]
+pub use self::payload::build_pruned_right_batch;
+use self::payload::compact_batches_fast;
+use self::payload::concat_column_fast;
+use self::payload::concat_projected_columns_owned;
+#[cfg(feature = "test-utils")]
+pub use self::payload::concat_utf8_parallel;
+use self::payload::deduplicated_vector_bytes;
+pub use self::payload::estimate_column_concat_bytes;
+use self::payload::optional_build;
+#[cfg(feature = "test-utils")]
+pub use self::payload::parallel_copy_slices;
+use self::payload::plan_right_output_columns;
+pub use self::payload::retained_key_bytes;
+use self::payload::shared_string_buffer_bytes;
+use self::payload::should_use_column_parallel;
+use self::payload::transpose_needed_columns;
+use self::rf::ExistenceBitsetBudgets;
+use self::rf::ExistenceBitsetSpec;
+use self::rf::try_build_existence_int_bitset;
 use super::HashJoinTable;
 use super::RF_DEFAULT_SELECTIVITY;
 use super::direct_memory_budget_from_pool;
 use super::filter::IntKeyChunk;
 use super::filter::IntKeySource;
-use super::filter::fill_exact_bitset_chunks;
 use super::filter::visit_int_chunk;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
@@ -70,1071 +84,27 @@ use crate::pool::MorselThreadPool;
 
 type BuildKeyStats = exn::Result<Option<(Option<Vector>, i64, i64, usize)>, ExecError>;
 
-fn partition_row_groups(
-    lens: &[usize],
-    total_rows: usize,
-    workers: usize,
-) -> Vec<(usize, usize, usize)> {
-    let target = total_rows.div_ceil(workers);
-    let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(workers);
-    let mut g_start = 0usize;
-    let mut g_rows = 0usize;
-    for (i, &len) in lens.iter().enumerate() {
-        g_rows += len;
-        if g_rows >= target && groups.len() + 1 < workers && i + 1 < lens.len() {
-            groups.push((g_start, i + 1, g_rows));
-            g_start = i + 1;
-            g_rows = 0;
-        }
-    }
-    if g_start < lens.len() {
-        groups.push((g_start, lens.len(), g_rows));
-    }
-    groups
+/// Configuration for building a [`HashJoinTable`] via [`HashJoinTable::build_with_spec`].
+pub struct HashJoinBuildSpec<'a> {
+    pub build_schema: Arc<Schema>,
+    pub build_key_exprs: &'a [Expr],
+    pub join_type: JoinType,
+    pub right_output_indices: Option<&'a [usize]>,
+    pub metrics: Arc<OperatorMetrics>,
+    pub drivers: usize,
+    pub memory_pool: Option<Arc<MemoryPool>>,
+    pub null_equals_null: &'a [bool],
+    pub fast_paths: &'a FastPathSwitches,
 }
 
-pub fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
-    slices: &[&[T]],
-    total_rows: usize,
-    drivers: usize,
-) -> MutableBuffer<T> {
-    let mut out = MutableBuffer::<T>::with_capacity(total_rows);
-    if total_rows == 0 {
-        return out;
-    }
-    let pool = MorselThreadPool::global();
-    let eff_drivers =
-        MorselThreadPool::effective_workers(total_rows, std::mem::size_of::<T>().max(4), drivers);
-    let workers = eff_drivers.min(slices.len()).max(1);
-    if workers <= 1 {
-        let dst = &mut out.spare_capacity_mut()[..total_rows];
-        let mut off = 0usize;
-        for s in slices {
-            dst[off..off + s.len()].write_copy_of_slice(s);
-            off += s.len();
-        }
-        assert_eq!(off, total_rows, "parallel_copy_slices row count mismatch");
-        // SAFETY: Every slot in `0..total_rows` was initialized by `write_copy_of_slice`.
-        unsafe {
-            out.set_len(total_rows);
-        }
-        return out;
-    }
-
-    // Partition slices into `workers` contiguous groups so each worker owns a disjoint
-    // `&mut [MaybeUninit<T>]` and faults its own pages in parallel without pre-zeroing.
-    let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
-    let groups = partition_row_groups(&lens, total_rows, workers);
-
-    let mut rem: &mut [MaybeUninit<T>] = &mut out.spare_capacity_mut()[..total_rows];
-    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(groups.len());
-    for &(_, _, rows) in &groups {
-        let (head, tail) = rem.split_at_mut(rows);
-        dst_chunks.push(Mutex::new(head));
-        rem = tail;
-    }
-    assert!(
-        rem.is_empty(),
-        "parallel_copy_slices partition row mismatch"
-    );
-
-    pool.scope(groups.len(), &|gid| {
-        let (s_start, s_end, rows) = groups[gid];
-        let mut dst = dst_chunks[gid].lock();
-        let mut off = 0usize;
-        for s in &slices[s_start..s_end] {
-            dst[off..off + s.len()].write_copy_of_slice(s);
-            off += s.len();
-        }
-        assert_eq!(off, rows, "parallel_copy_slices chunk row mismatch");
-    });
-    // SAFETY: `groups` partitioned `0..total_rows` into disjoint slices and every worker
-    // initialized every element of its assigned slice before `scope` returned.
-    unsafe {
-        out.set_len(total_rows);
-    }
-    out
+/// Probe-side column target and selectivity estimate for exact runtime-filter elision.
+pub struct ExactRfTarget<'a> {
+    pub probe_col_name: &'a str,
+    pub probe_col_type: &'a DataType,
+    pub estimated_selectivity: f64,
 }
 
-enum PreparedUtf8Chunk<'a> {
-    Flat {
-        views: &'a [StringView],
-        nulls: Option<&'a Bitmap>,
-        mapping: Vec<u32>,
-        identity: bool,
-    },
-    Dict {
-        values: &'a [StringView],
-        val_nulls: Option<&'a Bitmap>,
-        indices: &'a [u32],
-        dict_nulls: Option<&'a Bitmap>,
-        mapping: Vec<u32>,
-        identity: bool,
-    },
-    Const {
-        view: Option<StringView>,
-        len: usize,
-    },
-}
-
-/// Parallel concatenation for `DataType::Utf8` columns combining `Flat` (inline or out-of-line,
-/// nullable or non-null), `Dictionary(Flat(Utf8))`, and `Constant` inputs while preserving exact
-/// row order, bit-identical null bitmaps, and `StringBuffer` deduplication. Returns `Ok(None)` for
-/// rare shapes (nested dictionaries, empty-value dictionaries, or sparse >64 KiB dictionary slabs)
-/// so the caller falls back to `Vector::concat`.
-pub fn concat_utf8_parallel(
-    col_vecs: &[&Vector],
-    total_rows: usize,
-    drivers: usize,
-) -> exn::Result<Option<Vector>, ExecError> {
-    const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
-    let eff_drivers =
-        MorselThreadPool::effective_workers(total_rows, std::mem::size_of::<StringView>(), drivers);
-    let workers = eff_drivers.min(col_vecs.len()).max(1);
-    if workers <= 1 || total_rows == 0 {
-        return Ok(None);
-    }
-
-    let mut backing: Vec<StringBuffer> = Vec::new();
-    let mut known: TableMap<(usize, usize), u32> = TableMap::default();
-    let mut register_buffers =
-        |buffers: &[StringBuffer]| -> exn::Result<(Vec<u32>, bool), ExecError> {
-            let mut mapping = Vec::with_capacity(buffers.len());
-            let mut identity = true;
-            for (i, buf) in buffers.iter().enumerate() {
-                let id = match known.entry(buf.identity_key()) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let id = u32::try_from(backing.len()).map_err(|_| {
-                            ExecError::overflow(
-                                "Too many UTF-8 backing buffers during build concat",
-                            )
-                        })?;
-                        backing.push(buf.clone());
-                        *e.insert(id)
-                    }
-                };
-                if id as usize != i {
-                    identity = false;
-                }
-                mapping.push(id);
-            }
-            Ok((mapping, identity))
-        };
-
-    let mut prepared: Vec<PreparedUtf8Chunk<'_>> = Vec::with_capacity(col_vecs.len());
-    let mut lens: Vec<usize> = Vec::with_capacity(col_vecs.len());
-    for &v in col_vecs {
-        match v {
-            Vector::Flat(FlatVector::Utf8 {
-                views,
-                buffers,
-                nulls,
-            }) => {
-                let (mapping, identity) = register_buffers(buffers)?;
-                lens.push(views.len());
-                prepared.push(PreparedUtf8Chunk::Flat {
-                    views: views.as_slice(),
-                    nulls: nulls.as_ref(),
-                    mapping,
-                    identity,
-                });
-            }
-            Vector::Dictionary(dict) => {
-                let FlatVector::Utf8 {
-                    views,
-                    buffers,
-                    nulls: val_nulls,
-                } = dict.values.as_ref()
-                else {
-                    return Ok(None);
-                };
-                if !dict.indices.is_empty() && views.is_empty() {
-                    return Ok(None);
-                }
-                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                if slab_bytes > SPARSE_DICT_SLAB_LIMIT && dict.indices.len() < views.len() {
-                    return Ok(None);
-                }
-                let (mapping, identity) = register_buffers(buffers)?;
-                lens.push(dict.indices.len());
-                prepared.push(PreparedUtf8Chunk::Dict {
-                    values: views.as_slice(),
-                    val_nulls: val_nulls.as_ref(),
-                    indices: dict.indices.as_slice(),
-                    dict_nulls: dict.nulls.as_ref(),
-                    mapping,
-                    identity,
-                });
-            }
-            Vector::Constant(cv) => {
-                let view = if cv.value().is_null() {
-                    None
-                } else if let ScalarValue::Utf8(s) = cv.value() {
-                    let bytes = s.as_bytes();
-                    if bytes.len() <= StringView::INLINE_MAX {
-                        Some(StringView::new_inline(bytes))
-                    } else {
-                        let buf = StringBuffer::from(bytes.to_vec());
-                        let (mapping, _) = register_buffers(std::slice::from_ref(&buf))?;
-                        Some(
-                            StringView::try_new_out_of_line(bytes, mapping[0], 0)
-                                .map_err(ExecError::from_vector)?,
-                        )
-                    }
-                } else {
-                    return Ok(None);
-                };
-                lens.push(cv.len);
-                prepared.push(PreparedUtf8Chunk::Const { view, len: cv.len });
-            }
-            _ => return Ok(None),
-        }
-    }
-
-    let _phase = goose_ir::timeline::phase("parallel utf8 build copy");
-    let any_null = col_vecs.iter().any(|v| v.may_have_nulls());
-    let groups = partition_row_groups(&lens, total_rows, workers);
-
-    let mut out = MutableBuffer::<StringView>::with_capacity(total_rows);
-    let mut rem: &mut [MaybeUninit<StringView>] = &mut out.spare_capacity_mut()[..total_rows];
-    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<StringView>]>> =
-        Vec::with_capacity(groups.len());
-    let mut null_chunks: Vec<Mutex<Option<Bitmap>>> = Vec::with_capacity(groups.len());
-    for &(_, _, rows) in &groups {
-        let (head, tail) = rem.split_at_mut(rows);
-        dst_chunks.push(Mutex::new(head));
-        null_chunks.push(Mutex::new(None));
-        rem = tail;
-    }
-    assert!(
-        rem.is_empty(),
-        "concat_utf8_parallel partition row mismatch"
-    );
-
-    MorselThreadPool::global().scope(groups.len(), &|gid| {
-        let (s_start, s_end, rows) = groups[gid];
-        let mut dst = dst_chunks[gid].lock();
-        let mut local_nulls = any_null.then(|| MutableBitmap::with_capacity(rows));
-        let mut off = 0usize;
-        for chunk in &prepared[s_start..s_end] {
-            match chunk {
-                PreparedUtf8Chunk::Flat {
-                    views,
-                    nulls,
-                    mapping,
-                    identity,
-                } => {
-                    let n = views.len();
-                    if *identity {
-                        dst[off..off + n].write_copy_of_slice(views);
-                    } else {
-                        for (d, &v) in dst[off..off + n].iter_mut().zip(views.iter()) {
-                            let mut view = v;
-                            if !view.is_inline() {
-                                let (id, _) = view.out_of_line_loc();
-                                view.set_buf_idx(mapping[id as usize]);
-                            }
-                            d.write(view);
-                        }
-                    }
-                    if let Some(nmb) = &mut local_nulls {
-                        nmb.append_range(*nulls, n);
-                    }
-                    off += n;
-                }
-                PreparedUtf8Chunk::Dict {
-                    values,
-                    val_nulls,
-                    indices,
-                    dict_nulls,
-                    mapping,
-                    identity,
-                } => {
-                    let n = indices.len();
-                    if dict_nulls.is_none() && val_nulls.is_none() {
-                        if *identity {
-                            for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
-                                d.write(values[idx as usize]);
-                            }
-                        } else {
-                            for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
-                                let mut view = values[idx as usize];
-                                if !view.is_inline() {
-                                    let (id, _) = view.out_of_line_loc();
-                                    view.set_buf_idx(mapping[id as usize]);
-                                }
-                                d.write(view);
-                            }
-                        }
-                        if let Some(nmb) = &mut local_nulls {
-                            nmb.append_range(None, n);
-                        }
-                    } else {
-                        for (r, (d, &idx)) in
-                            dst[off..off + n].iter_mut().zip(indices.iter()).enumerate()
-                        {
-                            let outer_valid = dict_nulls.is_none_or(|bm| bm.is_set(r));
-                            let valid =
-                                outer_valid && val_nulls.is_none_or(|bm| bm.is_set(idx as usize));
-                            if valid {
-                                let mut view = values[idx as usize];
-                                if !*identity && !view.is_inline() {
-                                    let (id, _) = view.out_of_line_loc();
-                                    view.set_buf_idx(mapping[id as usize]);
-                                }
-                                d.write(view);
-                            } else {
-                                d.write(StringView::default());
-                            }
-                            if let Some(nmb) = &mut local_nulls {
-                                nmb.push(valid);
-                            }
-                        }
-                    }
-                    off += n;
-                }
-                PreparedUtf8Chunk::Const { view, len } => {
-                    let n = *len;
-                    dst[off..off + n].fill(MaybeUninit::new(view.unwrap_or_default()));
-                    if let Some(nmb) = &mut local_nulls {
-                        if view.is_some() {
-                            nmb.append_range(None, n);
-                        } else {
-                            let all_unset = Bitmap::new_all_unset(n);
-                            nmb.append_range(Some(&all_unset), n);
-                        }
-                    }
-                    off += n;
-                }
-            }
-        }
-        assert_eq!(off, rows, "concat_utf8_parallel chunk row mismatch");
-        if let Some(nmb) = local_nulls {
-            *null_chunks[gid].lock() = Some(nmb.freeze());
-        }
-    });
-    // SAFETY: `groups` partitioned `0..total_rows` into disjoint slices and every worker
-    // initialized every element of its assigned slice before `scope` returned.
-    unsafe {
-        out.set_len(total_rows);
-    }
-
-    let nulls = any_null.then(|| {
-        let mut out_nulls = MutableBitmap::with_capacity(total_rows);
-        for chunk in null_chunks {
-            if let Some(bm) = chunk.into_inner() {
-                out_nulls.append_range(Some(&bm), bm.len());
-            }
-        }
-        out_nulls.freeze()
-    });
-
-    Ok(Some(Vector::Flat(FlatVector::Utf8 {
-        views: out.freeze(),
-        buffers: Arc::new(backing),
-        nulls,
-    })))
-}
-
-fn supports_within_column_parallel(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int32
-            | DataType::Int64
-            | DataType::Date32
-            | DataType::TimestampMicros
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal(..)
-            | DataType::Utf8
-    )
-}
-
-fn concat_column_fast(
-    dt: &DataType,
-    col_vecs: &[&Vector],
-    total_rows: usize,
-    drivers: usize,
-) -> exn::Result<Vector, ExecError> {
-    // Match the encoded concat paths used by the workspace estimate.
-    if dt == &DataType::Utf8
-        && (col_vecs.iter().all(|v| matches!(v, Vector::Constant(_)))
-            || col_vecs.iter().all(|v| matches!(v, Vector::Dictionary(_))))
-    {
-        return Vector::concat(dt, col_vecs).map_err(ExecError::from_vector);
-    }
-    if col_vecs.len() >= 2 && MorselThreadPool::effective_workers(total_rows, 8, drivers) > 1 {
-        if col_vecs.iter().any(|v| v.data_type() != *dt) {
-            return Err(exn::Exn::new(ExecError::type_mismatch(
-                "Type mismatch during hash join column concat",
-            )));
-        }
-        macro_rules! primitive {
-            ($variant:ident $(, $field:ident = $value:expr)*) => {{
-                let mut slices = Vec::with_capacity(col_vecs.len());
-                let mut nullable = false;
-                for v in col_vecs {
-                    if let Vector::Flat(FlatVector::$variant { values, nulls, .. }) = v {
-                        nullable |= nulls.is_some();
-                        slices.push(values.as_slice());
-                    } else {
-                        return Vector::concat(dt, col_vecs).map_err(ExecError::from_vector);
-                    }
-                }
-                let nulls = nullable.then(|| {
-                    let mut out = MutableBitmap::with_capacity(total_rows);
-                    for v in col_vecs {
-                        if let Vector::Flat(FlatVector::$variant { nulls, .. }) = v {
-                            out.append_range(nulls.as_ref(), v.len());
-                        }
-                    }
-                    out.freeze()
-                });
-                let values = parallel_copy_slices(&slices, total_rows, drivers).freeze();
-                return Ok(Vector::Flat(FlatVector::$variant { values, nulls, $($field: $value,)* }));
-            }}
-        }
-        match dt {
-            DataType::Int32 => primitive!(Int32),
-            DataType::Int64 => primitive!(Int64),
-            DataType::Date32 => primitive!(Date32),
-            DataType::TimestampMicros => primitive!(TimestampMicros),
-            DataType::Float32 => primitive!(Float32),
-            DataType::Float64 => primitive!(Float64),
-            DataType::Decimal(p, s) => primitive!(Decimal128, precision = *p, scale = *s),
-            DataType::Utf8 => {
-                if let Some(vec) = concat_utf8_parallel(col_vecs, total_rows, drivers)? {
-                    return Ok(vec);
-                }
-            }
-            _ => {}
-        }
-    }
-    Vector::concat(dt, col_vecs).map_err(ExecError::from_vector)
-}
-
-fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVector> {
-    let total_raw: usize = batches.iter().map(|b| b.num_rows).sum();
-    let needs_compact = batches.iter().any(|b| b.selection.is_some());
-    if !needs_compact {
-        return batches.into_iter().filter(|b| b.num_rows > 0).collect();
-    }
-    let workers = MorselThreadPool::effective_workers(total_raw, 8, drivers);
-    if workers <= 1 || batches.len() < 4 {
-        return batches
-            .into_iter()
-            .map(RowVector::into_compact)
-            .filter(|b| b.num_rows > 0)
-            .collect();
-    }
-    // Move each batch out of its slot before compacting so uncompacted backing buffers
-    // are released as each worker finishes rather than remaining pinned until the whole map ends.
-    let slots: Vec<Mutex<Option<RowVector>>> =
-        batches.into_iter().map(|b| Mutex::new(Some(b))).collect();
-    MorselThreadPool::global()
-        .map(slots.len(), workers, |i| {
-            slots[i]
-                .lock()
-                .take()
-                .expect("each batch slot visited once")
-                .into_compact()
-        })
-        .into_iter()
-        .filter(|b| b.num_rows > 0)
-        .collect()
-}
-
-fn should_use_column_parallel(
-    col_vecs: &[Vec<Vector>],
-    out_schema: &Schema,
-    orig_cols: &[usize],
-    num_batches: usize,
-    total_rows: usize,
-    drivers: usize,
-) -> bool {
-    let workers = MorselThreadPool::effective_workers(total_rows, 8, drivers).min(orig_cols.len());
-    let all_within_parallel = (0..orig_cols.len())
-        .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
-    workers > 1
-        && (!all_within_parallel || num_batches < workers)
-        && orig_cols
-            .iter()
-            .all(|&col| col_vecs[col].iter().all(|v| matches!(v, Vector::Flat(_))))
-}
-
-pub fn estimate_column_concat_bytes(
-    dt: &DataType,
-    col_vecs: &[Vector],
-    total_rows: usize,
-) -> usize {
-    if total_rows == 0 || col_vecs.is_empty() {
-        return 0;
-    }
-    debug_assert_eq!(col_vecs[0].data_type(), *dt);
-    crate::operators::window::concat_workspace_bytes(col_vecs)
-}
-
-fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
-    let mut seen = goose_ir::hash::TableSet::default();
-    let mut total = 0usize;
-    for vec in vecs {
-        if let Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) =
-            vec
-        {
-            for buf in buffers.iter() {
-                buf.visit_allocation(&mut |id, bytes| {
-                    if seen.insert(id) {
-                        total = total.saturating_add(bytes);
-                    }
-                });
-            }
-        }
-    }
-    total
-}
-
-fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
-    let mut seen = goose_ir::hash::TableSet::default();
-    let mut total = 0usize;
-    for vec in vecs {
-        vec.visit_allocations(&mut |id, bytes| {
-            if seen.insert(id) {
-                total = total.saturating_add(bytes);
-            }
-        });
-    }
-    total
-}
-
-fn concat_projected_columns_owned(
-    col_vecs: &mut [Vec<Vector>],
-    out_schema: Arc<Schema>,
-    orig_cols: &[usize],
-    num_batches: usize,
-    total_rows: usize,
-    drivers: usize,
-) -> exn::Result<RowVector, ExecError> {
-    let workers = MorselThreadPool::effective_workers(total_rows, 8, drivers).min(orig_cols.len());
-    // Prefer full within-column parallelism across all `drivers` when there are enough batches and
-    // every column type supports `concat_column_fast` (saturating all cores even for 2-7 column
-    // tables with mixed Flat/Dictionary inputs without multiplying dictionary workspaces). This
-    // also frees each column's input buffers immediately after concatenation so peak memory adds
-    // only one column in flight instead of duplicating the entire build table.
-    let use_column_parallel = should_use_column_parallel(
-        col_vecs,
-        &out_schema,
-        orig_cols,
-        num_batches,
-        total_rows,
-        drivers,
-    );
-    let cols = if use_column_parallel {
-        let slots: Vec<Mutex<Vec<Vector>>> = orig_cols
-            .iter()
-            .map(|&col| Mutex::new(std::mem::take(&mut col_vecs[col])))
-            .collect();
-        MorselThreadPool::global()
-            .map(orig_cols.len(), workers, |slot| {
-                let dt = &out_schema.field(slot).data_type;
-                let inputs = std::mem::take(&mut *slots[slot].lock());
-                let refs: Vec<&Vector> = inputs.iter().collect();
-                let out = concat_column_fast(dt, &refs, total_rows, 1);
-                drop(refs);
-                drop(inputs);
-                out
-            })
-            .into_iter()
-            .collect::<exn::Result<_, _>>()?
-    } else {
-        let col_drivers = if MorselThreadPool::effective_workers(total_rows, 8, drivers) > 1 {
-            drivers
-        } else {
-            1
-        };
-        let mut cols = Vec::with_capacity(orig_cols.len());
-        for (slot, &orig) in orig_cols.iter().enumerate() {
-            let dt = &out_schema.field(slot).data_type;
-            let inputs = std::mem::take(&mut col_vecs[orig]);
-            let refs: Vec<&Vector> = inputs.iter().collect();
-            let out = concat_column_fast(dt, &refs, total_rows, col_drivers)?;
-            drop(refs);
-            drop(inputs);
-            cols.push(out);
-        }
-        cols
-    };
-    RowVector::new_with_rows(out_schema, cols, total_rows).map_err(ExecError::from_vector)
-}
-
-struct RightOutputPlan {
-    kept_orig: Vec<usize>,
-    right_col_map: Option<Vec<usize>>,
-    kept_schema: Arc<Schema>,
-}
-
-fn plan_right_output_columns(
-    build_schema: &Arc<Schema>,
-    right_output_indices: Option<&[usize]>,
-) -> exn::Result<RightOutputPlan, ExecError> {
-    let Some(r_idxs) = right_output_indices else {
-        let all_cols: Vec<usize> = (0..build_schema.len()).collect();
-        return Ok(RightOutputPlan {
-            kept_orig: all_cols,
-            right_col_map: None,
-            kept_schema: Arc::clone(build_schema),
-        });
-    };
-    let mut slot_map = vec![usize::MAX; build_schema.len()];
-    let mut kept_orig = Vec::new();
-    for &orig in r_idxs {
-        if orig < build_schema.len() && slot_map[orig] == usize::MAX {
-            slot_map[orig] = kept_orig.len();
-            kept_orig.push(orig);
-        }
-    }
-    let kept_schema = Arc::new(build_schema.project(&kept_orig).map_err(ExecError::from)?);
-    Ok(RightOutputPlan {
-        kept_orig,
-        right_col_map: Some(slot_map),
-        kept_schema,
-    })
-}
-
-fn transpose_needed_columns(
-    compacted: Vec<RowVector>,
-    num_cols: usize,
-    kept_orig: &[usize],
-    extra_key_cols: &[usize],
-) -> Vec<Vec<Vector>> {
-    let num_batches = compacted.len();
-    let mut needed = vec![false; num_cols];
-    for &c in kept_orig {
-        needed[c] = true;
-    }
-    for &c in extra_key_cols {
-        needed[c] = true;
-    }
-    let mut col_vecs: Vec<Vec<Vector>> = (0..num_cols)
-        .map(|c| {
-            if needed[c] {
-                Vec::with_capacity(num_batches)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    for batch in compacted {
-        for (c, vec) in batch.columns.into_iter().enumerate() {
-            if needed[c] {
-                col_vecs[c].push(vec);
-            }
-        }
-    }
-    col_vecs
-}
-
-#[cfg(feature = "test-utils")]
-pub fn build_pruned_right_batch(
-    compacted: &[RowVector],
-    build_schema: &Arc<Schema>,
-    right_output_indices: Option<&[usize]>,
-    drivers: usize,
-) -> exn::Result<(RowVector, Option<Vec<usize>>, usize), ExecError> {
-    let total_rows = compacted.iter().try_fold(0usize, |rows, batch| {
-        rows.checked_add(batch.num_rows)
-            .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
-    })?;
-    if total_rows > super::EMPTY_BUCKET as usize {
-        return Err(exn::Exn::new(ExecError::overflow(
-            "Hash join build has too many rows for its row IDs",
-        )));
-    }
-    let RightOutputPlan {
-        kept_orig,
-        right_col_map,
-        kept_schema,
-    } = plan_right_output_columns(build_schema, right_output_indices)?;
-    let num_batches = compacted.len();
-    let build_batch = if total_rows == 0 {
-        RowVector::empty(kept_schema)
-    } else if kept_orig.is_empty() {
-        RowVector::new_with_rows(kept_schema, vec![], total_rows).map_err(ExecError::from_vector)?
-    } else if num_batches == 1 {
-        let cols: Vec<Vector> = kept_orig
-            .iter()
-            .map(|&ci| compacted[0].columns[ci].clone())
-            .collect();
-        RowVector::new_with_rows(kept_schema, cols, total_rows).map_err(ExecError::from_vector)?
-    } else {
-        let mut col_vecs =
-            transpose_needed_columns(compacted.to_vec(), build_schema.len(), &kept_orig, &[]);
-        concat_projected_columns_owned(
-            &mut col_vecs,
-            kept_schema,
-            &kept_orig,
-            num_batches,
-            total_rows,
-            drivers,
-        )?
-    };
-    Ok((build_batch, right_col_map, total_rows))
-}
-
-// Track only non-borrowed outputs, so unrelated input slabs cannot grow
-// the bookkeeping. A sorted list has a known capacity before allocation.
-pub fn retained_key_bytes(batch: &RowVector, keys: &[Vector]) -> exn::Result<usize, ExecError> {
-    let owned = || {
-        keys.iter().filter(|key| {
-            let id = key.storage_identity();
-            !batch
-                .columns
-                .iter()
-                .any(|col| id.is_some() && col.storage_identity() == id)
-        })
-    };
-    let mut count = 0usize;
-    for key in owned() {
-        key.visit_allocations(&mut |_, _| count += 1);
-    }
-    if count == 0 {
-        return Ok(0);
-    }
-    let mut guard = goose_vector::eval_memory::EvalScratchGuard::default();
-    guard
-        .try_reserve_total(count.saturating_mul(size_of::<(usize, usize)>()))
-        .map_err(ExecError::from_vector)?;
-    let mut allocations = Vec::with_capacity(count);
-    for key in owned() {
-        key.visit_allocations(&mut |id, bytes| allocations.push((id, bytes)));
-    }
-    allocations.sort_unstable_by_key(|a| a.0);
-    allocations.dedup_by_key(|a| a.0);
-    batch.visit_allocations(|id, _| {
-        if let Ok(i) = allocations.binary_search_by_key(&id, |a| a.0) {
-            allocations[i].1 = 0;
-        }
-    });
-    Ok(allocations.into_iter().map(|a| a.1).sum())
-}
-
-// Kernel scopes are thread-local. Transfer each worker's live output charge
-// to the key owner before returning the vector to the collecting thread.
-struct KeyMemory {
-    pool: Option<Arc<MemoryPool>>,
-    charge: Mutex<MemoryReservation>,
-}
-
-impl KeyMemory {
-    pub fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
-        Self {
-            pool: pool.cloned(),
-            charge: Mutex::new(MemoryReservation::new(pool.cloned(), "HashJoin keys")),
-        }
-    }
-
-    pub fn eval(
-        &self,
-        batch: &RowVector,
-        f: impl FnOnce() -> exn::Result<Vector, ExecError>,
-    ) -> exn::Result<Vector, ExecError> {
-        let scope = self
-            .pool
-            .as_ref()
-            .and_then(MemoryPool::enter_eval_memory_scope);
-        let key = f()?;
-        if scope.is_some() {
-            let retained = retained_key_bytes(batch, std::slice::from_ref(&key))?;
-            self.charge.lock().absorb_eval_scope(scope, retained)?;
-        }
-        Ok(key)
-    }
-}
-
-fn optional_build<T>(
-    result: exn::Result<Option<T>, ExecError>,
-) -> exn::Result<Option<T>, ExecError> {
-    match result {
-        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
-        other => other,
-    }
-}
-
-fn try_build_typed_exact_rf(
-    batches: &[RowVector],
-    build_key_expr: &Expr,
-    join_type: JoinType,
-    probe_col: (&str, &DataType),
-    estimated_selectivity: f64,
-    metrics: &Arc<OperatorMetrics>,
-    charge: &mut MemoryReservation,
-) -> exn::Result<Option<RuntimeFilter>, ExecError> {
-    let (probe_col_name, probe_col_type) = probe_col;
-    let start = Instant::now();
-    let rows = batches.iter().map(RowVector::active_rows).sum::<usize>();
-    let budget = rf_memory_budget_from_pool(charge.pool());
-    if BloomFilter::estimated_bytes(rows) > budget {
-        return Ok(None);
-    }
-    let scratch = rows.saturating_mul(16);
-    let max_filter = BloomFilter::estimated_bytes(rows)
-        .saturating_mul(4)
-        .max(8192)
-        .min(((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8))
-        .min(budget);
-    if charge
-        .try_resize(scratch.saturating_add(max_filter))
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let program = PreparedValue::new(charge.pool());
-    let memory = KeyMemory::new(charge.pool());
-    let vectors = batches
-        .iter()
-        .filter(|b| b.active_rows() > 0)
-        .map(|b| {
-            let key = memory.eval(b, || program.eval(build_key_expr, &b.compact(), None))?;
-            memory
-                .charge
-                .lock()
-                .try_grow(crate::operators::window::flatten_workspace_bytes(&key))?;
-            key.try_to_flat_shared().map_err(ExecError::from_vector)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some(rf) = RuntimeFilter::from_key_vectors_with_budget(
-        probe_col_name,
-        probe_col_type,
-        &vectors,
-        budget,
-    )
-    .filter(RuntimeFilter::is_exact) else {
-        charge.clear();
-        return Ok(None);
-    };
-    if join_type == JoinType::Inner {
-        let valid = vectors
-            .iter()
-            .map(|v| v.nulls().map_or(v.len(), Bitmap::count_ones))
-            .sum::<usize>();
-        let distinct = match &rf.kind {
-            RuntimeFilterKind::Empty => 0,
-            RuntimeFilterKind::Int {
-                width: goose_vector::IntFilterWidth::Int64,
-                membership: goose_vector::IntMembership::Exact(set),
-                ..
-            } => set.cardinality(),
-            _ => {
-                charge.clear();
-                return Ok(None);
-            }
-        };
-        if valid != distinct {
-            charge.clear();
-            return Ok(None);
-        }
-    }
-    metrics.add_rows_in(rows as u64);
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-    charge.try_resize(rf.allocated_bytes())?;
-    Ok(Some(rf.with_selectivity(estimated_selectivity)))
-}
-
-/// Builds an existence-only exact integer bitset lookup for residual-free `LeftSemi` /
-/// `LeftAnti` joins directly from incoming build batches, bypassing `compact_batches_fast`,
-/// `build_pruned_right_batch`, `concat_column_fast`, and hash bucket/chain allocation.
-/// Returns `Ok(None)` when the key is not a supported integer type or its domain is too
-/// sparse for a compact bitset, allowing the caller to fall back to the general hash table.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Constructs HashJoinTable directly when the existence-only bitset path succeeds"
-)]
-fn try_build_existence_int_bitset(
-    batches: &[RowVector],
-    build_schema: &Arc<Schema>,
-    build_key_expr: &Expr,
-    join_type: JoinType,
-    null_eq: bool,
-    drivers: usize,
-    max_direct_bytes: usize,
-    input_bytes: usize,
-    flow_build_bytes: u64,
-    rf_memory_budget: usize,
-    memory_pool: &Option<Arc<MemoryPool>>,
-    metrics: &Arc<OperatorMetrics>,
-    reservation: &mut BuildCharge<'_>,
-    t0: Instant,
-) -> exn::Result<Option<HashJoinTable>, ExecError> {
-    let Ok(key_dt) = build_key_expr.data_type(build_schema) else {
-        return Ok(None);
-    };
-    if !matches!(
-        key_dt,
-        DataType::Int32 | DataType::Date32 | DataType::Int64 | DataType::TimestampMicros
-    ) {
-        return Ok(None);
-    }
-    let total_active: usize = batches.iter().map(RowVector::active_rows).sum();
-    if total_active == 0 {
-        return Ok(None);
-    }
-
-    let program = PreparedValue::new(memory_pool.as_ref());
-    let memory = KeyMemory::new(memory_pool.as_ref());
-    let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
-        if b.active_rows() == 0 {
-            return Ok(Some((None, i64::MAX, i64::MIN, 0)));
-        }
-        let kv = memory.eval(b, || program.eval(build_key_expr, b, b.selection.as_ref()))?;
-        if kv.data_type() != key_dt {
-            return Ok(None);
-        }
-        let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-        let chunk = IntKeyChunk::new(
-            IntKeySource::Vector(&kv),
-            b.selection.as_ref(),
-            0..b.num_rows,
-        );
-        if visit_int_chunk(&chunk, false, |v| {
-            lo = lo.min(v);
-            hi = hi.max(v);
-            cnt += 1;
-            true
-        })
-        .is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some((Some(kv), lo, hi, cnt)))
-    };
-
-    let use_parallel_scan =
-        batches.len() >= 2 && MorselThreadPool::effective_workers(total_active, 8, drivers) > 1;
-    let batch_stats: Vec<BuildKeyStats> = if use_parallel_scan {
-        MorselThreadPool::global().map(batches.len(), drivers.min(batches.len()), |bi| {
-            eval_batch_minmax(&batches[bi])
-        })
-    } else {
-        batches.iter().map(eval_batch_minmax).collect()
-    };
-
-    let mut eval_keys = Vec::with_capacity(batches.len());
-    let mut min_k = i64::MAX;
-    let mut max_k = i64::MIN;
-    let mut valid_cnt = 0usize;
-    for (bi, stat) in batch_stats.into_iter().enumerate() {
-        let Some((kv, lo, hi, cnt)) = stat? else {
-            return Ok(None);
-        };
-        if cnt > 0 {
-            min_k = min_k.min(lo);
-            max_k = max_k.max(hi);
-            valid_cnt += cnt;
-            eval_keys.push((
-                kv.expect("non-empty batch key"),
-                batches[bi].selection.clone(),
-            ));
-        }
-    }
-
-    let empty_batch = RowVector::empty(Arc::new(Schema::empty()));
-    let placeholder_res = MemoryReservation::new(None, "Placeholder");
-    let null_matches = null_eq && valid_cnt < total_active;
-    if valid_cnt == 0 {
-        if flow_build_bytes != 0 {
-            metrics.add_bytes_in(flow_build_bytes);
-        }
-        metrics.add_rows_in(total_active as u64);
-        metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        let index = if null_matches {
-            Lookup::null_only_existence(key_dt, total_active)
-        } else {
-            Lookup::empty_existence(total_active)
-        };
-        return Ok(Some(HashJoinTable {
-            build_batch: empty_batch,
-            tuple_store: None,
-            right_col_map: None,
-            index: Some(index),
-            composite_bloom: None,
-            range: None,
-            probe_programs: Default::default(),
-            probe_pool: memory_pool.clone(),
-            residual: PreparedFilter::new(memory_pool.as_ref()),
-            rf_reservation: Mutex::new(MemoryReservation::new(
-                memory_pool.clone(),
-                "RuntimeFilter",
-            )),
-            rf_pool: memory_pool.clone(),
-            build_key_col: None,
-            matched_build: Vec::new(),
-            unmatched_build: None,
-            drivers,
-            rf_memory_budget,
-            fast_paths: FastPathSwitches::default(),
-            join_type,
-            metrics: Arc::clone(metrics),
-            _reservation: placeholder_res,
-        }));
-    }
-
-    let Some(bitset_bytes) =
-        super::lookup::existence_bitset_bytes(min_k.abs_diff(max_k), valid_cnt, max_direct_bytes)
-    else {
-        return Ok(None);
-    };
-
-    reservation.resize(input_bytes.saturating_add(bitset_bytes))?;
-    let parallel_fill = use_parallel_scan && eval_keys.len() >= 2 && valid_cnt >= 16_384;
-
-    let chunks: Vec<_> = eval_keys
-        .iter()
-        .map(|(kv, sel)| IntKeyChunk::new(IntKeySource::Vector(kv), sel.as_ref(), 0..kv.len()))
-        .collect();
-    let Some(words) =
-        fill_exact_bitset_chunks(&chunks, (min_k, max_k), false, false, parallel_fill, None)
-    else {
-        let _ = reservation.resize(input_bytes);
-        return Ok(None);
-    };
-
-    if flow_build_bytes != 0 {
-        metrics.add_bytes_in(flow_build_bytes);
-    }
-    metrics.add_rows_in(total_active as u64);
-    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-    Ok(Some(HashJoinTable {
-        build_batch: empty_batch,
-        tuple_store: None,
-        right_col_map: None,
-        index: Some(Lookup::from_int_bitset(
-            min_k,
-            max_k,
-            key_dt,
-            Arc::new(words),
-            total_active,
-            null_matches,
-        )),
-        composite_bloom: None,
-        range: None,
-        probe_programs: Default::default(),
-        probe_pool: memory_pool.clone(),
-        residual: PreparedFilter::new(memory_pool.as_ref()),
-        rf_reservation: Mutex::new(MemoryReservation::new(memory_pool.clone(), "RuntimeFilter")),
-        rf_pool: memory_pool.clone(),
-        build_key_col: None,
-        matched_build: Vec::new(),
-        unmatched_build: None,
-        drivers,
-        rf_memory_budget,
-        fast_paths: FastPathSwitches::default(),
-        join_type,
-        metrics: Arc::clone(metrics),
-        _reservation: placeholder_res,
-    }))
-}
-
-/// Caller's build-input memory reservation passed into `HashJoinTable::build_with_input_charge`.
+/// Caller's build-input memory reservation passed into `HashJoinTable::build_with_spec`.
 ///
 /// Set `retained = true` when the caller keeps its own handle to `batches` (e.g., for Grace-spill
 /// fallback if the in-memory build exceeds the pool limit) so transient copies and the lookup
@@ -1146,7 +116,7 @@ pub struct InputCharge<'a> {
 
 /// Borrows a collector's charge while attempting to build an index. Keeping the
 /// loan reserved until success makes rollback atomic even under parallel builds.
-struct BuildCharge<'a> {
+pub(super) struct BuildCharge<'a> {
     reservation: Option<MemoryReservation>,
     lender: Option<&'a mut MemoryReservation>,
     loan_bytes: usize,
@@ -1183,11 +153,11 @@ impl<'a> BuildCharge<'a> {
         })
     }
 
-    fn retains_input(&self) -> bool {
+    pub(super) fn retains_input(&self) -> bool {
         self.input_retained
     }
 
-    fn resize(&mut self, bytes: usize) -> exn::Result<(), ExecError> {
+    pub(super) fn resize(&mut self, bytes: usize) -> exn::Result<(), ExecError> {
         self.reservation
             .as_mut()
             .expect("build charge")
@@ -1247,36 +217,30 @@ impl HashJoinTable {
         metrics: Arc<OperatorMetrics>,
         drivers: usize,
     ) -> exn::Result<Self, ExecError> {
-        Self::build_with_drivers_and_pool(
+        let fast_paths = FastPathSwitches::default();
+        Self::build_with_spec(
             batches,
-            build_schema,
-            build_key_exprs,
-            join_type,
-            right_output_indices,
-            metrics,
-            drivers,
+            HashJoinBuildSpec {
+                build_schema,
+                build_key_exprs,
+                join_type,
+                right_output_indices,
+                metrics,
+                drivers,
+                memory_pool: None,
+                null_equals_null: &[],
+                fast_paths: &fast_paths,
+            },
             None,
-            &[],
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Mirrors HashJoinTable::build_with_drivers plus the optional query MemoryPool"
-    )]
-    pub fn build_with_drivers_and_pool(
+    pub fn build_with_spec(
         batches: Vec<RowVector>,
-        build_schema: Arc<Schema>,
-        build_key_exprs: &[Expr],
-        join_type: JoinType,
-        right_output_indices: Option<&[usize]>,
-        metrics: Arc<OperatorMetrics>,
-        drivers: usize,
-        memory_pool: Option<Arc<MemoryPool>>,
-        null_equals_null: &[bool],
+        spec: HashJoinBuildSpec<'_>,
+        input_charge: Option<InputCharge<'_>>,
     ) -> exn::Result<Self, ExecError> {
-        Self::build_with_input_charge(
-            batches,
+        let HashJoinBuildSpec {
             build_schema,
             build_key_exprs,
             join_type,
@@ -1284,29 +248,9 @@ impl HashJoinTable {
             metrics,
             drivers,
             memory_pool,
-            None,
             null_equals_null,
-            &FastPathSwitches::default(),
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Transfer the previous build-side charge into the join table"
-    )]
-    pub fn build_with_input_charge(
-        batches: Vec<RowVector>,
-        build_schema: Arc<Schema>,
-        build_key_exprs: &[Expr],
-        join_type: JoinType,
-        right_output_indices: Option<&[usize]>,
-        metrics: Arc<OperatorMetrics>,
-        drivers: usize,
-        memory_pool: Option<Arc<MemoryPool>>,
-        input_charge: Option<InputCharge<'_>>,
-        null_equals_null: &[bool],
-        fast_paths: &FastPathSwitches,
-    ) -> exn::Result<Self, ExecError> {
+            fast_paths,
+        } = spec;
         let drivers = drivers.max(1).min(MorselThreadPool::global().num_workers());
         let t0 = Instant::now();
         if join_type.appends_subquery_value() {
@@ -1332,15 +276,19 @@ impl HashJoinTable {
             && fast_paths.enabled(FastPath::JoinExistenceBitset)
             && let Some(table) = optional_build(try_build_existence_int_bitset(
                 &batches,
-                &build_schema,
-                &build_key_exprs[0],
-                join_type,
-                null_equals_null.first().copied().unwrap_or(false),
-                drivers,
-                max_direct_bytes,
-                input_bytes,
-                flow_build_bytes,
-                rf_memory_budget,
+                ExistenceBitsetSpec {
+                    build_schema: &build_schema,
+                    build_key_expr: &build_key_exprs[0],
+                    join_type,
+                    null_eq: null_equals_null.first().copied().unwrap_or(false),
+                },
+                ExistenceBitsetBudgets {
+                    drivers,
+                    max_direct_bytes,
+                    input_bytes,
+                    flow_build_bytes,
+                    rf_memory_budget,
+                },
                 &memory_pool,
                 &metrics,
                 &mut reservation,
@@ -2228,209 +1176,6 @@ impl HashJoinTable {
     ///
     /// For `JoinType::Inner`, strictly verifies key uniqueness (returning `Ok(None)` immediately
     /// on any duplicate key so caller falls back to full hash table build).
-    #[cfg(feature = "test-utils")]
-    pub fn try_build_exact_rf_only(
-        batches: &[RowVector],
-        build_key_expr: &Expr,
-        join_type: JoinType,
-        probe_col_name: &str,
-        probe_col_type: &DataType,
-        estimated_selectivity: f64,
-        metrics: &Arc<OperatorMetrics>,
-    ) -> exn::Result<Option<RuntimeFilter>, ExecError> {
-        let mut charge = MemoryReservation::new(None, "RuntimeFilter");
-        Self::try_build_reserved_exact_rf(
-            batches,
-            build_key_expr,
-            join_type,
-            probe_col_name,
-            probe_col_type,
-            estimated_selectivity,
-            metrics,
-            &mut charge,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The elision proof shares the join's runtime-filter reservation"
-    )]
-    pub fn try_build_reserved_exact_rf(
-        batches: &[RowVector],
-        build_key_expr: &Expr,
-        join_type: JoinType,
-        probe_col_name: &str,
-        probe_col_type: &DataType,
-        estimated_selectivity: f64,
-        metrics: &Arc<OperatorMetrics>,
-        charge: &mut MemoryReservation,
-    ) -> exn::Result<Option<RuntimeFilter>, ExecError> {
-        if matches!(join_type, JoinType::Inner | JoinType::LeftSemi)
-            && matches!(
-                probe_col_type,
-                DataType::TimestampMicros | DataType::Decimal(..)
-            )
-        {
-            let result = optional_build(try_build_typed_exact_rf(
-                batches,
-                build_key_expr,
-                join_type,
-                (probe_col_name, probe_col_type),
-                estimated_selectivity,
-                metrics,
-                charge,
-            ))?;
-            if result.is_none() {
-                charge.clear();
-            }
-            return Ok(result);
-        }
-        if !matches!(join_type, JoinType::Inner | JoinType::LeftSemi)
-            || !matches!(
-                probe_col_type,
-                DataType::Int32 | DataType::Date32 | DataType::Int64
-            )
-        {
-            return Ok(None);
-        }
-
-        let t0 = Instant::now();
-        let total_active: usize = batches.iter().map(|b| b.active_rows()).sum();
-        if total_active == 0 {
-            metrics.add_rows_in(0);
-            metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            return Ok(Some(RuntimeFilter::empty(probe_col_name)));
-        }
-
-        let probe_is_i32 = matches!(probe_col_type, DataType::Int32 | DataType::Date32);
-        let check_unique = join_type == JoinType::Inner;
-
-        let program = PreparedValue::new(charge.pool());
-        let memory = KeyMemory::new(charge.pool());
-        let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
-            if b.active_rows() == 0 {
-                return Ok(Some((None, i64::MAX, i64::MIN, 0)));
-            }
-            let kv = memory.eval(b, || program.eval(build_key_expr, b, b.selection.as_ref()))?;
-            if (kv.data_type() == DataType::Date32) != (*probe_col_type == DataType::Date32)
-                || !matches!(
-                    kv.data_type(),
-                    DataType::Int32 | DataType::Date32 | DataType::Int64
-                )
-            {
-                return Ok(None);
-            }
-            let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let chunk = IntKeyChunk::new(
-                IntKeySource::Vector(&kv),
-                b.selection.as_ref(),
-                0..b.num_rows,
-            );
-            if visit_int_chunk(&chunk, probe_is_i32, |v| {
-                lo = lo.min(v);
-                hi = hi.max(v);
-                cnt += 1;
-                true
-            })
-            .is_none()
-            {
-                return Ok(None);
-            }
-            Ok(Some((Some(kv), lo, hi, cnt)))
-        };
-
-        let use_parallel = batches.len() >= 2
-            && MorselThreadPool::effective_workers(
-                total_active,
-                8,
-                MorselThreadPool::global().num_workers(),
-            ) > 1;
-        let batch_stats: Vec<BuildKeyStats> = if use_parallel {
-            MorselThreadPool::global().map(
-                batches.len(),
-                MorselThreadPool::global().num_workers(),
-                |bi| eval_batch_minmax(&batches[bi]),
-            )
-        } else {
-            batches.iter().map(eval_batch_minmax).collect()
-        };
-
-        let mut eval_keys = Vec::with_capacity(batches.len());
-        let mut min_k = i64::MAX;
-        let mut max_k = i64::MIN;
-        let mut valid_cnt = 0usize;
-        for (bi, stat) in batch_stats.into_iter().enumerate() {
-            let Some((kv, lo, hi, cnt)) = optional_build(stat)? else {
-                return Ok(None);
-            };
-            if cnt > 0 {
-                min_k = min_k.min(lo);
-                max_k = max_k.max(hi);
-                valid_cnt += cnt;
-                eval_keys.push((
-                    kv.expect("non-empty batch key"),
-                    batches[bi].selection.clone(),
-                ));
-            }
-        }
-
-        if valid_cnt == 0 {
-            metrics.add_rows_in(total_active as u64);
-            metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            return Ok(Some(RuntimeFilter::empty(probe_col_name)));
-        }
-
-        let span = (max_k as i128) - (min_k as i128);
-        let budget = rf_memory_budget_from_pool(charge.pool());
-        if !goose_vector::exact_bitset_allowed_with_budget(span, valid_cnt, budget) {
-            // A chained single-integer lookup retains a packed u64 per row
-            // (Storage::DomainU64) as well as the buckets and next links.
-            // Credit only valid rows and exclude key buffers and build scratch.
-            let lookup_bytes = super::hash_bucket_count(valid_cnt).ok().map_or(0, |slots| {
-                slots
-                    .saturating_mul(size_of::<u32>())
-                    .saturating_add(valid_cnt.saturating_mul(size_of::<u32>() + size_of::<u64>()))
-            });
-            if (span + 1 + 63) / 64 * 8 > budget.min(lookup_bytes) as i128 {
-                return Ok(None);
-            }
-        }
-
-        let num_words = ((span as usize) + 1).div_ceil(64);
-        if charge.try_resize(num_words.saturating_mul(8)).is_err() {
-            return Ok(None);
-        }
-        let chunks: Vec<_> = eval_keys
-            .iter()
-            .map(|(kv, sel)| IntKeyChunk::new(IntKeySource::Vector(kv), sel.as_ref(), 0..kv.len()))
-            .collect();
-        let Some(bitset) = fill_exact_bitset_chunks(
-            &chunks,
-            (min_k, max_k),
-            probe_is_i32,
-            check_unique,
-            use_parallel,
-            None,
-        ) else {
-            charge.clear();
-            return Ok(None);
-        };
-        let Some(rf) = RuntimeFilter::from_int_domain(
-            probe_col_name,
-            probe_col_type,
-            min_k,
-            max_k,
-            Some(bitset.into()),
-            estimated_selectivity,
-        ) else {
-            charge.clear();
-            return Ok(None);
-        };
-        metrics.add_rows_in(total_active as u64);
-        metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        Ok(Some(rf))
-    }
-
     #[cfg(feature = "test-utils")]
     pub fn build_runtime_filter(
         &self,

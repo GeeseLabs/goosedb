@@ -30,10 +30,20 @@ use self::encode::encode_with_drivers;
 pub(in crate::engine) use self::rollup::drain_and_unify_rollup_input;
 use super::deferred_keys::map_group_output;
 use super::deferred_keys::through_single_int_probes;
-use super::*;
+use crate::ExecError;
+use crate::ExecutionContext;
+use crate::HashAggMode;
+use crate::PhysicalPlan;
+use crate::engine::Expr;
+use crate::engine::GroupingRequest;
+use crate::engine::HashSet;
+use crate::engine::Schema;
+use crate::engine::StreamStep;
+use crate::engine::bare_column_index;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::planner::properties::join_input_slots;
+use crate::spill_buffer::BatchStream;
 
 // Price one pass over the build, then require reuse on both sides of the join.
 const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;

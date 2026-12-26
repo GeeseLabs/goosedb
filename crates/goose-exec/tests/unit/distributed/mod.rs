@@ -322,7 +322,6 @@ pub(crate) mod transport {
     pub(crate) use client::send_data_rpc;
     pub(crate) use client::send_result_stage;
     pub(crate) use client::send_rpc;
-    pub(crate) use client::send_rpc_typed;
     pub(crate) use client::send_rpc_typed_in_pool;
     pub(crate) use framing::TimeoutCache;
     pub(crate) use framing::host_cpus;

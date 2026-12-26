@@ -41,22 +41,23 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use parking_lot::Mutex;
 
 use super::PackedCol;
 use super::PreparedWindow;
-use super::frames;
+/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
+pub(super) use super::ordered_prefix_packed::build_packed_one;
+pub(super) use super::ordered_prefix_packed::compute_packed_prefix;
+pub(super) use super::ordered_prefix_packed::is_identity_order;
+pub(super) use super::ordered_prefix_packed::radix_sort_packed;
+pub(super) use super::ordered_prefix_packed::scatter_packed_rows;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
 use crate::pool::MorselThreadPool;
 
-/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
-type PackedSlot = MaybeUninit<(u64, u32)>;
-
-const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
-const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
+pub(super) const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
+pub(super) const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PrefixKind {
@@ -73,7 +74,7 @@ pub(super) enum PrefixKind {
 
 impl PrefixKind {
     #[inline]
-    fn is_float(self) -> bool {
+    pub(super) fn is_float(self) -> bool {
         matches!(self, Self::SumFloat | Self::AvgFloat)
     }
 
@@ -165,15 +166,15 @@ impl PrefixSpec {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ExactAcc {
-    count: i64,
-    integer: i128,
-    decimal: WideDecimal,
+pub(super) struct ExactAcc {
+    pub(super) count: i64,
+    pub(super) integer: i128,
+    pub(super) decimal: WideDecimal,
 }
 
 impl ExactAcc {
     #[inline]
-    fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: Self) {
         self.count += other.count;
         self.integer += other.integer;
         self.decimal.merge(other.decimal);
@@ -181,7 +182,7 @@ impl ExactAcc {
 }
 
 #[derive(Clone, Copy)]
-enum ValReader<'a> {
+pub(super) enum ValReader<'a> {
     None,
     CountOnly(Option<&'a Bitmap>),
     I8(&'a [i8], Option<&'a Bitmap>),
@@ -198,7 +199,7 @@ enum ValReader<'a> {
 }
 
 impl<'a> ValReader<'a> {
-    fn from_flat(kind: PrefixKind, flat: Option<&'a FlatVector>) -> Option<Self> {
+    pub(super) fn from_flat(kind: PrefixKind, flat: Option<&'a FlatVector>) -> Option<Self> {
         match (kind, flat) {
             (PrefixKind::CountAll, None) => Some(Self::None),
             (PrefixKind::CountCol, Some(v)) => Some(Self::CountOnly(v.nulls())),
@@ -251,7 +252,7 @@ impl<'a> ValReader<'a> {
     }
 
     #[inline(always)]
-    fn add_exact(&self, acc: &mut ExactAcc, row: usize) {
+    pub(super) fn add_exact(&self, acc: &mut ExactAcc, row: usize) {
         match *self {
             Self::None => acc.count += 1,
             Self::CountOnly(nulls) => {
@@ -318,7 +319,7 @@ impl<'a> ValReader<'a> {
     }
 
     #[inline(always)]
-    fn add_float(&self, sum: &mut f64, count: &mut i64, row: usize) {
+    pub(super) fn add_float(&self, sum: &mut f64, count: &mut i64, row: usize) {
         match *self {
             Self::F32(vals, nulls) => {
                 if nulls.is_none_or(|b| b.is_set(row)) {
@@ -390,7 +391,7 @@ struct NullableOrderKey<'a> {
 }
 
 impl<'a> NullableOrderKey<'a> {
-    fn from_flat(flat: &'a FlatVector, asc: bool, nulls_first: bool) -> Option<Self> {
+    pub(super) fn from_flat(flat: &'a FlatVector, asc: bool, nulls_first: bool) -> Option<Self> {
         let packed = PackedCol::from_flat_values(flat, asc)?;
         Some(Self {
             packed,
@@ -438,7 +439,7 @@ fn check_batch_sorted(ok: &NullableOrderKey<'_>, len: usize) -> Option<((u8, u64
 }
 
 #[inline]
-fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Option<i64>, ExecError> {
+pub(super) fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Option<i64>, ExecError> {
     match kind {
         PrefixKind::CountAll | PrefixKind::CountCol => Ok(Some(acc.count)),
         PrefixKind::SumInt => {
@@ -455,7 +456,7 @@ fn finalize_i64(acc: ExactAcc, kind: PrefixKind) -> exn::Result<Option<i64>, Exe
 }
 
 #[inline]
-fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError> {
+pub(super) fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError> {
     if acc.count == 0 {
         Ok(None)
     } else {
@@ -466,7 +467,7 @@ fn finalize_u64(acc: ExactAcc) -> exn::Result<Option<u64>, ExecError> {
 }
 
 #[inline]
-fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
+pub(super) fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
     if acc.count == 0 {
         return None;
     }
@@ -483,7 +484,10 @@ fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
 }
 
 #[inline]
-fn finalize_decimal(acc: ExactAcc, precision: u8) -> exn::Result<Option<i128>, ExecError> {
+pub(super) fn finalize_decimal(
+    acc: ExactAcc,
+    precision: u8,
+) -> exn::Result<Option<i128>, ExecError> {
     if acc.count == 0 {
         return Ok(None);
     }
@@ -497,23 +501,31 @@ fn finalize_decimal(acc: ExactAcc, precision: u8) -> exn::Result<Option<i128>, E
     Ok(Some(sum))
 }
 
-/// Evaluates an exact prefix scan on a contiguous slice `0..len` whose keys and values are
-/// accessed by `key_at(i)` and `row_at(i)` and writes the results into `dst[0..len]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "generic exact prefix emitter shares key, row, reader, accumulator and output slice"
-)]
-fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
-    len: usize,
-    is_range: bool,
-    initial: ExactAcc,
-    trailing_extra: ExactAcc,
-    reader: ValReader<'_>,
+#[derive(Clone, Copy)]
+pub(super) struct ExactSliceSpec<'a> {
+    pub(super) len: usize,
+    pub(super) is_range: bool,
+    pub(super) initial: ExactAcc,
+    pub(super) trailing_extra: ExactAcc,
+    pub(super) reader: ValReader<'a>,
+}
+
+/// Evaluates an exact prefix scan on a contiguous slice `0..spec.len` whose keys and values are
+/// accessed by `key_at(i)` and `row_at(i)` and writes the results into `dst[0..spec.len]`.
+pub(super) fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
+    spec: ExactSliceSpec<'_>,
     key_at: impl Fn(usize) -> K,
     row_at: impl Fn(usize) -> usize,
     finalize: impl Fn(ExactAcc) -> exn::Result<Option<T>, ExecError>,
     dst: &mut [MaybeUninit<T>],
 ) -> exn::Result<Option<Bitmap>, ExecError> {
+    let ExactSliceSpec {
+        len,
+        is_range,
+        initial,
+        trailing_extra,
+        reader,
+    } = spec;
     let mut acc = initial;
     let mut valid: Option<MutableBitmap> = None;
     let mut mark_run = |start: usize, end: usize, val: Option<T>| match val {
@@ -575,7 +587,7 @@ fn fill_exact_slice<K: Copy + Eq, T: Copy + Default>(
 
 /// Fast specialized `SumInt` loop for non-null `i64` values with non-null `PackedCol` keys
 /// (contiguous batch rows `0..len`).
-fn fill_sum_i64_contiguous_non_null(
+pub(super) fn fill_sum_i64_contiguous_non_null(
     vals: &[i64],
     ord: &PackedCol<'_>,
     is_range: bool,
@@ -619,7 +631,7 @@ fn fill_sum_i64_contiguous_non_null(
 }
 
 /// Fast specialized `SumInt` loop for non-null `i64` values over an indexed `&[(K, u32)]` slice.
-fn fill_sum_i64_indexed_non_null<K: Copy + Eq>(
+pub(super) fn fill_sum_i64_indexed_non_null<K: Copy + Eq>(
     packed: &[(K, u32)],
     vals: &[i64],
     is_range: bool,
@@ -699,17 +711,20 @@ fn build_exact_batch_vector(
         }));
     }
 
+    let slice_spec = ExactSliceSpec {
+        len,
+        is_range: spec.is_range,
+        initial,
+        trailing_extra,
+        reader,
+    };
     let key_at = |r: usize| ord.key(r);
     let row_at = |r: usize| r;
     match spec.kind {
         PrefixKind::SumInt | PrefixKind::CountAll | PrefixKind::CountCol => {
             let mut buf = MutableBuffer::<i64>::with_capacity(len);
             let nulls = fill_exact_slice(
-                len,
-                spec.is_range,
-                initial,
-                trailing_extra,
-                reader,
+                slice_spec,
                 key_at,
                 row_at,
                 |acc| finalize_i64(acc, spec.kind),
@@ -725,11 +740,7 @@ fn build_exact_batch_vector(
         PrefixKind::SumUInt => {
             let mut buf = MutableBuffer::<u64>::with_capacity(len);
             let nulls = fill_exact_slice(
-                len,
-                spec.is_range,
-                initial,
-                trailing_extra,
-                reader,
+                slice_spec,
                 key_at,
                 row_at,
                 finalize_u64,
@@ -745,11 +756,7 @@ fn build_exact_batch_vector(
         PrefixKind::AvgInt | PrefixKind::AvgDecimal { .. } => {
             let mut buf = MutableBuffer::<f64>::with_capacity(len);
             let nulls = fill_exact_slice(
-                len,
-                spec.is_range,
-                initial,
-                trailing_extra,
-                reader,
+                slice_spec,
                 key_at,
                 row_at,
                 |acc| Ok(finalize_f64_exact(acc, spec.kind)),
@@ -765,11 +772,7 @@ fn build_exact_batch_vector(
         PrefixKind::SumDecimal { precision, scale } => {
             let mut buf = MutableBuffer::<i128>::with_capacity(len);
             let nulls = fill_exact_slice(
-                len,
-                spec.is_range,
-                initial,
-                trailing_extra,
-                reader,
+                slice_spec,
                 key_at,
                 row_at,
                 |acc| finalize_decimal(acc, precision),
@@ -1211,621 +1214,4 @@ pub(super) fn try_execute_ordered_batches(
         });
     }
     Ok(Some(result))
-}
-
-/// Builds `(packed_key, row)` pairs in parallel while tracking key bounds, sortedness, and
-/// whether input row indices are already strictly ascending.
-pub(super) fn build_packed_one(
-    rows: &[u32],
-    col: &PackedCol<'_>,
-    workers: usize,
-) -> (Vec<(u64, u32)>, u64, u64, bool, bool) {
-    let n = rows.len();
-    let mut buf: Vec<(u64, u32)> = Vec::with_capacity(n);
-    if n == 0 {
-        return (buf, 0, 0, true, true);
-    }
-    let eff = MorselThreadPool::effective_workers(n, 16, workers);
-    if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS {
-        let dst = &mut buf.spare_capacity_mut()[..n];
-        let first_row = rows[0];
-        let first_key = col.key(first_row as usize);
-        dst[0].write((first_key, first_row));
-        let mut min_key = first_key;
-        let mut max_key = first_key;
-        let mut prev_key = first_key;
-        let mut prev_row = first_row;
-        let mut sorted = true;
-        let mut rows_asc = true;
-        for i in 1..n {
-            let r = rows[i];
-            let k = col.key(r as usize);
-            dst[i].write((k, r));
-            min_key = min_key.min(k);
-            max_key = max_key.max(k);
-            sorted &= prev_key < k || (prev_key == k && prev_row <= r);
-            rows_asc &= prev_row < r;
-            prev_key = k;
-            prev_row = r;
-        }
-        // SAFETY: every slot in `0..n` was written above.
-        unsafe { buf.set_len(n) };
-        return (buf, min_key, max_key, sorted, rows_asc);
-    }
-
-    let chunk_size = n.div_ceil(eff);
-    let num_chunks = n.div_ceil(chunk_size);
-    let mut rem = &mut buf.spare_capacity_mut()[..n];
-    let mut dst_chunks: Vec<Mutex<&mut [PackedSlot]>> = Vec::with_capacity(num_chunks);
-    for ci in 0..num_chunks {
-        let len = chunk_size.min(n - ci * chunk_size);
-        let (head, tail) = rem.split_at_mut(len);
-        dst_chunks.push(Mutex::new(head));
-        rem = tail;
-    }
-    let stats = MorselThreadPool::global().map(num_chunks, eff, |ci| {
-        let start = ci * chunk_size;
-        let end = (start + chunk_size).min(n);
-        let src = &rows[start..end];
-        let mut dst = dst_chunks[ci].lock();
-        let first_row = src[0];
-        let first_key = col.key(first_row as usize);
-        dst[0].write((first_key, first_row));
-        let mut min_key = first_key;
-        let mut max_key = first_key;
-        let mut prev_key = first_key;
-        let mut prev_row = first_row;
-        let mut sorted = true;
-        let mut rows_asc = true;
-        for i in 1..src.len() {
-            let r = src[i];
-            let k = col.key(r as usize);
-            dst[i].write((k, r));
-            min_key = min_key.min(k);
-            max_key = max_key.max(k);
-            sorted &= prev_key < k || (prev_key == k && prev_row <= r);
-            rows_asc &= prev_row < r;
-            prev_key = k;
-            prev_row = r;
-        }
-        (
-            min_key, max_key, first_key, prev_key, first_row, prev_row, sorted, rows_asc,
-        )
-    });
-    drop(dst_chunks);
-    // SAFETY: disjoint chunk slices covered `0..n` and every worker wrote every slot.
-    unsafe { buf.set_len(n) };
-
-    let mut min_key = stats[0].0;
-    let mut max_key = stats[0].1;
-    let mut sorted = stats[0].6;
-    let mut rows_asc = stats[0].7;
-    for w in stats.windows(2) {
-        let (_, _, _, prev_last_key, _, prev_last_row, _, _) = w[0];
-        let (cmin, cmax, cur_first_key, _, cur_first_row, _, csorted, crows_asc) = w[1];
-        min_key = min_key.min(cmin);
-        max_key = max_key.max(cmax);
-        sorted &= csorted
-            && (prev_last_key < cur_first_key
-                || (prev_last_key == cur_first_key && prev_last_row <= cur_first_row));
-        rows_asc &= crows_asc && prev_last_row < cur_first_row;
-    }
-    (buf, min_key, max_key, sorted, rows_asc)
-}
-
-fn lsd_sort_bucket(bucket: &mut [(u64, u32)], top_shift: u32) {
-    let n = bucket.len();
-    if n <= 1 {
-        return;
-    }
-    // A byte needs a pass only when some keys differ in it; the bucket's minimum and
-    // maximum can agree in a byte that keys between them do not share.
-    let mut all_and = bucket[0].0;
-    let mut all_or = all_and;
-    let mut prev = all_and;
-    let mut sorted = true;
-    for &(k, _) in &bucket[1..] {
-        all_and &= k;
-        all_or |= k;
-        sorted &= prev <= k;
-        prev = k;
-    }
-    let diff = all_and ^ all_or;
-    if sorted || diff == 0 {
-        return;
-    }
-    if n <= 256 {
-        bucket.sort_unstable();
-        return;
-    }
-    let mut passes = [0u32; 8];
-    let mut num_passes = 0usize;
-    let mut shift = 0u32;
-    while shift < top_shift {
-        if ((diff >> shift) & 0xFF) != 0 {
-            passes[num_passes] = shift;
-            num_passes += 1;
-        }
-        shift += 8;
-    }
-    if num_passes == 0 {
-        return;
-    }
-    let mut tmp = vec![(0u64, 0u32); n];
-    let mut src_is_bucket = true;
-    for &pass_shift in &passes[..num_passes] {
-        let (src, dst) = if src_is_bucket {
-            (&*bucket, tmp.as_mut_slice())
-        } else {
-            (tmp.as_slice(), &mut *bucket)
-        };
-        let mut counts = [0usize; 256];
-        for &(k, _) in src {
-            counts[((k >> pass_shift) & 0xFF) as usize] += 1;
-        }
-        let mut offsets = [0usize; 256];
-        let mut sum = 0usize;
-        for b in 0..256 {
-            offsets[b] = sum;
-            sum += counts[b];
-        }
-        for &item in src {
-            let b = ((item.0 >> pass_shift) & 0xFF) as usize;
-            dst[offsets[b]] = item;
-            offsets[b] += 1;
-        }
-        src_is_bucket = !src_is_bucket;
-    }
-    if !src_is_bucket {
-        bucket.copy_from_slice(&tmp);
-    }
-}
-
-/// Sorts packed `(u64, u32)` pairs in ascending `(key, row)` order using an adaptive-shift
-/// parallel 8-bit MSD scatter followed by cache-local per-bucket LSD radix sort.
-pub(super) fn radix_sort_packed(
-    mut packed: Vec<(u64, u32)>,
-    min_key: u64,
-    max_key: u64,
-    is_sorted: bool,
-    rows_ascending: bool,
-    workers: usize,
-) -> Vec<(u64, u32)> {
-    let n = packed.len();
-    if n <= 1 || is_sorted {
-        return packed;
-    }
-    if min_key == max_key && rows_ascending {
-        return packed;
-    }
-    let eff = MorselThreadPool::effective_workers(n, 32, workers);
-    if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS || !rows_ascending || min_key == max_key {
-        crate::operators::ordering::sort_row_indices(&mut packed, workers, |a, b| a.cmp(b));
-        return packed;
-    }
-
-    let diff = min_key ^ max_key;
-    let top_bit = 63 - diff.leading_zeros();
-    let shift = top_bit.saturating_sub(7);
-
-    let pool = MorselThreadPool::global();
-    let num_chunks = eff.min(n / 4096).max(1);
-    let chunk_size = n.div_ceil(num_chunks);
-    let active_chunks = n.div_ceil(chunk_size);
-
-    let hists: Vec<[usize; 256]> = pool.map(active_chunks, eff, |ci| {
-        let start = ci * chunk_size;
-        let end = (start + chunk_size).min(n);
-        let mut h = [0usize; 256];
-        for &(k, _) in &packed[start..end] {
-            h[((k >> shift) & 0xFF) as usize] += 1;
-        }
-        h
-    });
-
-    let mut bucket_lens = [0usize; 256];
-    for h in &hists {
-        for b in 0..256 {
-            bucket_lens[b] += h[b];
-        }
-    }
-
-    let mut spare: Vec<(u64, u32)> = Vec::with_capacity(n);
-    {
-        let mut rem = &mut spare.spare_capacity_mut()[..n];
-        let mut chunk_targets: Vec<Vec<&mut [PackedSlot]>> = (0..active_chunks)
-            .map(|_| Vec::with_capacity(256))
-            .collect();
-        for b in 0..256 {
-            let (mut b_rem, rest) = rem.split_at_mut(bucket_lens[b]);
-            rem = rest;
-            for ci in 0..active_chunks {
-                let len = hists[ci][b];
-                let (part, tail) = b_rem.split_at_mut(len);
-                chunk_targets[ci].push(part);
-                b_rem = tail;
-            }
-        }
-        let target_locks: Vec<Mutex<Vec<&mut [PackedSlot]>>> =
-            chunk_targets.into_iter().map(Mutex::new).collect();
-        pool.scope(active_chunks, &|ci| {
-            let start = ci * chunk_size;
-            let end = (start + chunk_size).min(n);
-            let mut targets = target_locks[ci].lock();
-            let mut pos = [0usize; 256];
-            for &item in &packed[start..end] {
-                let b = ((item.0 >> shift) & 0xFF) as usize;
-                let idx = pos[b];
-                targets[b][idx].write(item);
-                pos[b] = idx + 1;
-            }
-        });
-    }
-    // SAFETY: histograms partitioned `0..n` exactly and every chunk wrote all of its bucket slots.
-    unsafe { spare.set_len(n) };
-    drop(packed);
-
-    if shift == 0 {
-        return spare;
-    }
-
-    let mut normal: Vec<Mutex<&mut [(u64, u32)]>> = Vec::with_capacity(256);
-    let mut heavy: Vec<&mut [(u64, u32)]> = Vec::new();
-    let heavy_threshold = (n / 2).max(131_072);
-    let mut rem = spare.as_mut_slice();
-    for &blen in &bucket_lens {
-        let (head, tail) = rem.split_at_mut(blen);
-        rem = tail;
-        if blen <= 1 {
-            continue;
-        }
-        if blen >= heavy_threshold {
-            heavy.push(head);
-        } else {
-            normal.push(Mutex::new(head));
-        }
-    }
-    if !normal.is_empty() {
-        pool.scope(normal.len(), &|i| {
-            lsd_sort_bucket(&mut normal[i].lock(), shift);
-        });
-    }
-    drop(normal);
-    for bucket in heavy {
-        crate::operators::ordering::sort_row_indices(bucket, workers, |a, b| a.cmp(b));
-    }
-    spare
-}
-
-/// Evaluates prefix-scannable window expressions directly over a sorted `&[(K, u32)]` partition
-/// into `cols`, skipping `Vec<Range<usize>>` peer materialization and parallelizing exact
-/// associative aggregates across `workers`.
-pub(super) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
-    packed: &[(K, u32)],
-    prepared: &[PreparedWindow<'_>],
-    specs: &[PrefixSpec],
-    cols: &mut [frames::Column],
-    workers: usize,
-    check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
-) -> exn::Result<(), ExecError> {
-    let m = packed.len();
-    if m == 0 {
-        return Ok(());
-    }
-    for ((w, &spec), col) in prepared.iter().zip(specs).zip(cols.iter_mut()) {
-        check()?;
-        let reader = ValReader::from_flat(spec.kind, w.values.as_ref())
-            .ok_or_else(|| ExecError::internal("Unsupported packed prefix reader"))?;
-        if spec.kind.is_float() {
-            let frames::Output::Double(buf) = &mut col.values else {
-                unreachable!("float prefix output must be Double")
-            };
-            buf.reserve(m);
-            let old_len = buf.len();
-            let dst = &mut buf.spare_capacity_mut()[..m];
-            let mut sum = 0.0f64;
-            let mut count = 0i64;
-            let mut valid: Option<MutableBitmap> = None;
-            let mut emit = |start: usize, end: usize, s: f64, c: i64| {
-                if c == 0 {
-                    for slot in &mut dst[start..end] {
-                        slot.write(0.0);
-                    }
-                    let bm = valid.get_or_insert_with(|| {
-                        let mut bm = MutableBitmap::with_capacity(m);
-                        if start > 0 {
-                            bm.append_range(None, start);
-                        }
-                        bm
-                    });
-                    for _ in start..end {
-                        bm.push(false);
-                    }
-                } else {
-                    let v = if matches!(spec.kind, PrefixKind::AvgFloat) {
-                        s / c as f64
-                    } else {
-                        s
-                    };
-                    for slot in &mut dst[start..end] {
-                        slot.write(v);
-                    }
-                    if let Some(bm) = &mut valid {
-                        bm.append_range(None, end - start);
-                    }
-                }
-            };
-            if !spec.is_range {
-                for (i, &(_, row)) in packed[..m].iter().enumerate() {
-                    reader.add_float(&mut sum, &mut count, row as usize);
-                    emit(i, i + 1, sum, count);
-                }
-            } else {
-                let mut pos = 0;
-                while pos < m {
-                    let start = pos;
-                    let k = packed[start].0;
-                    reader.add_float(&mut sum, &mut count, packed[start].1 as usize);
-                    pos += 1;
-                    while pos < m && packed[pos].0 == k {
-                        reader.add_float(&mut sum, &mut count, packed[pos].1 as usize);
-                        pos += 1;
-                    }
-                    emit(start, pos, sum, count);
-                }
-            }
-            // SAFETY: every slot in `old_len..old_len + m` was initialized above.
-            unsafe { buf.set_len(old_len + m) };
-            let chunk_bm = valid.map(MutableBitmap::freeze);
-            col.append_validity_chunks(&[chunk_bm], &[m]);
-            continue;
-        }
-
-        let eff = MorselThreadPool::effective_workers(m, 16, workers);
-        let num_chunks = if eff > 1 && m >= PARALLEL_PREFIX_MIN_ROWS {
-            eff.saturating_mul(4).min(m / 4096).max(1)
-        } else {
-            1
-        };
-        let chunk_size = m.div_ceil(num_chunks);
-        let active_chunks = m.div_ceil(chunk_size);
-        let chunk_lens: Vec<usize> = (0..active_chunks)
-            .map(|ci| chunk_size.min(m - ci * chunk_size))
-            .collect();
-
-        let (prefix_before, trailing_extra) = if active_chunks == 1 {
-            (vec![ExactAcc::default()], vec![ExactAcc::default()])
-        } else {
-            let summaries: Vec<(ExactAcc, ExactAcc, bool)> =
-                MorselThreadPool::global().map(active_chunks, eff, |ci| {
-                    let start = ci * chunk_size;
-                    let end = start + chunk_lens[ci];
-                    let slice = &packed[start..end];
-                    let first_k = slice[0].0;
-                    let all_same = first_k == slice[slice.len() - 1].0;
-                    let mut total = ExactAcc::default();
-                    let mut leading = ExactAcc::default();
-                    let mut in_leading = spec.is_range && !all_same;
-                    for &(k, row) in slice {
-                        if in_leading && k != first_k {
-                            leading = total;
-                            in_leading = false;
-                        }
-                        reader.add_exact(&mut total, row as usize);
-                    }
-                    if spec.is_range && all_same {
-                        leading = total;
-                    }
-                    (total, leading, all_same)
-                });
-            let mut prefix_before = vec![ExactAcc::default(); active_chunks];
-            let mut running = ExactAcc::default();
-            for ci in 0..active_chunks {
-                prefix_before[ci] = running;
-                running.merge(summaries[ci].0);
-            }
-            let mut trailing_extra = vec![ExactAcc::default(); active_chunks];
-            if spec.is_range {
-                for ci in (0..active_chunks - 1).rev() {
-                    let cur_last = packed[ci * chunk_size + chunk_lens[ci] - 1].0;
-                    let next_first = packed[(ci + 1) * chunk_size].0;
-                    if cur_last == next_first {
-                        if summaries[ci + 1].2 {
-                            let mut acc = summaries[ci + 1].0;
-                            acc.merge(trailing_extra[ci + 1]);
-                            trailing_extra[ci] = acc;
-                        } else {
-                            trailing_extra[ci] = summaries[ci + 1].1;
-                        }
-                    }
-                }
-            }
-            (prefix_before, trailing_extra)
-        };
-
-        macro_rules! run_parallel_fill {
-            ($buf:expr, $T:ty, $fill_chunk:expr) => {{
-                $buf.reserve(m);
-                let old_len = $buf.len();
-                let chunk_bms = if active_chunks == 1 {
-                    let dst = &mut $buf.spare_capacity_mut()[..m];
-                    vec![($fill_chunk)(0, 0, m, dst)?]
-                } else {
-                    let mut rem = &mut $buf.spare_capacity_mut()[..m];
-                    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<$T>]>> =
-                        Vec::with_capacity(active_chunks);
-                    for &len in &chunk_lens {
-                        let (head, tail) = rem.split_at_mut(len);
-                        dst_chunks.push(Mutex::new(head));
-                        rem = tail;
-                    }
-                    let results: Vec<exn::Result<Option<Bitmap>, ExecError>> =
-                        MorselThreadPool::global().map(active_chunks, eff, |ci| {
-                            check()?;
-                            let start = ci * chunk_size;
-                            let len = chunk_lens[ci];
-                            let mut dst = dst_chunks[ci].lock();
-                            ($fill_chunk)(ci, start, len, &mut dst)
-                        });
-                    drop(dst_chunks);
-                    let mut bms = Vec::with_capacity(active_chunks);
-                    for res in results {
-                        bms.push(res?);
-                    }
-                    bms
-                };
-                // SAFETY: every chunk wrote all `len` slots in its disjoint slice of `0..m`.
-                unsafe { $buf.set_len(old_len + m) };
-                col.append_validity_chunks(&chunk_bms, &chunk_lens);
-            }};
-        }
-
-        match spec.kind {
-            PrefixKind::SumInt | PrefixKind::CountAll | PrefixKind::CountCol => {
-                let frames::Output::Int(buf) = &mut col.values else {
-                    unreachable!("int prefix output must be Int")
-                };
-                if matches!(spec.kind, PrefixKind::SumInt)
-                    && let ValReader::I64(vals, None) = reader
-                {
-                    run_parallel_fill!(
-                        buf,
-                        i64,
-                        |ci: usize, start: usize, len: usize, dst: &mut [MaybeUninit<i64>]| {
-                            fill_sum_i64_indexed_non_null(
-                                &packed[start..start + len],
-                                vals,
-                                spec.is_range,
-                                prefix_before[ci],
-                                trailing_extra[ci],
-                                dst,
-                            )?;
-                            Ok::<_, exn::Exn<ExecError>>(None)
-                        }
-                    );
-                } else {
-                    run_parallel_fill!(
-                        buf,
-                        i64,
-                        |ci: usize, start: usize, len: usize, dst: &mut [MaybeUninit<i64>]| {
-                            let slice = &packed[start..start + len];
-                            fill_exact_slice(
-                                len,
-                                spec.is_range,
-                                prefix_before[ci],
-                                trailing_extra[ci],
-                                reader,
-                                |i| slice[i].0,
-                                |i| slice[i].1 as usize,
-                                |acc| finalize_i64(acc, spec.kind),
-                                dst,
-                            )
-                        }
-                    );
-                }
-            }
-            PrefixKind::SumUInt => {
-                let frames::Output::UInt(buf) = &mut col.values else {
-                    unreachable!("uint prefix output must be UInt")
-                };
-                run_parallel_fill!(
-                    buf,
-                    u64,
-                    |ci: usize, start: usize, len: usize, dst: &mut [MaybeUninit<u64>]| {
-                        let slice = &packed[start..start + len];
-                        fill_exact_slice(
-                            len,
-                            spec.is_range,
-                            prefix_before[ci],
-                            trailing_extra[ci],
-                            reader,
-                            |i| slice[i].0,
-                            |i| slice[i].1 as usize,
-                            finalize_u64,
-                            dst,
-                        )
-                    }
-                );
-            }
-            PrefixKind::AvgInt | PrefixKind::AvgDecimal { .. } => {
-                let frames::Output::Double(buf) = &mut col.values else {
-                    unreachable!("avg prefix output must be Double")
-                };
-                run_parallel_fill!(
-                    buf,
-                    f64,
-                    |ci: usize, start: usize, len: usize, dst: &mut [MaybeUninit<f64>]| {
-                        let slice = &packed[start..start + len];
-                        fill_exact_slice(
-                            len,
-                            spec.is_range,
-                            prefix_before[ci],
-                            trailing_extra[ci],
-                            reader,
-                            |i| slice[i].0,
-                            |i| slice[i].1 as usize,
-                            |acc| Ok(finalize_f64_exact(acc, spec.kind)),
-                            dst,
-                        )
-                    }
-                );
-            }
-            PrefixKind::SumDecimal { precision, .. } => {
-                let frames::Output::Decimal(buf, ..) = &mut col.values else {
-                    unreachable!("decimal prefix output must be Decimal")
-                };
-                run_parallel_fill!(
-                    buf,
-                    i128,
-                    |ci: usize, start: usize, len: usize, dst: &mut [MaybeUninit<i128>]| {
-                        let slice = &packed[start..start + len];
-                        fill_exact_slice(
-                            len,
-                            spec.is_range,
-                            prefix_before[ci],
-                            trailing_extra[ci],
-                            reader,
-                            |i| slice[i].0,
-                            |i| slice[i].1 as usize,
-                            |acc| finalize_decimal(acc, precision),
-                            dst,
-                        )
-                    }
-                );
-            }
-            PrefixKind::SumFloat | PrefixKind::AvgFloat => unreachable!(),
-        }
-    }
-    Ok(())
-}
-
-/// Returns `true` when `rows` is the identity permutation `[0, 1, ..., rows.len() - 1]`.
-pub(super) fn is_identity_order(rows: &[u32]) -> bool {
-    rows.iter().enumerate().all(|(i, &r)| r as usize == i)
-}
-
-/// Copies row indices out of a sorted packed slice in parallel for large partitions.
-pub(super) fn scatter_packed_rows<K: Copy + Send + Sync>(
-    packed: &[(K, u32)],
-    dst: &mut [u32],
-    workers: usize,
-) {
-    let n = packed.len();
-    let eff = MorselThreadPool::effective_workers(n, 16, workers);
-    if eff <= 1 || n < PARALLEL_PREFIX_MIN_ROWS {
-        for (d, &(_, r)) in dst[..n].iter_mut().zip(packed) {
-            *d = r;
-        }
-        return;
-    }
-    let chunk_size = n.div_ceil(eff);
-    let chunks: Vec<Mutex<&mut [u32]>> = dst[..n].chunks_mut(chunk_size).map(Mutex::new).collect();
-    MorselThreadPool::global().scope(chunks.len(), &|ci| {
-        let start = ci * chunk_size;
-        let mut out = chunks[ci].lock();
-        let src = &packed[start..start + out.len()];
-        for (d, &(_, r)) in out.iter_mut().zip(src) {
-            *d = r;
-        }
-    });
 }

@@ -76,7 +76,7 @@ fn failure_of(payload: Box<dyn Any + Send>) -> SimFailure {
 }
 
 fn blocked_on(signal: &Arc<DriverSignal>) -> DriverBlock {
-    DriverBlock::ExchangeInput(Some(DriverTicket::new(signal, signal.generation())))
+    DriverBlock::exchange_input(Some(DriverTicket::new(signal, signal.generation())))
 }
 
 /// Runs `drivers` logical drivers over real morsel queues and returns the trace digest,
@@ -375,7 +375,7 @@ fn polling_without_progress_exhausts_the_event_budget() {
     let sim = simulate(SimConfig::new(7).max_events(200), 1);
     let payload = catch_unwind(AssertUnwindSafe(|| {
         sim.pool.scope_quanta(1, &|_| (), &|_, (), _| {
-            QuantumStep::Blocked((), DriverBlock::ScanIo(None))
+            QuantumStep::Blocked((), DriverBlock::scan_io(None))
         });
     }))
     .unwrap_err();
@@ -387,7 +387,7 @@ fn polling_without_progress_exhausts_the_event_budget() {
     let sim = simulate(SimConfig::new(7).max_events(10), 1);
     let payload = catch_unwind(AssertUnwindSafe(|| {
         loop {
-            DriverBlock::OutputCredit(None).wait_local();
+            DriverBlock::output_credit(None).wait_local();
         }
     }))
     .unwrap_err();
@@ -617,7 +617,7 @@ fn a_driver_panic_ends_the_scope_before_a_polling_sibling_exhausts_the_budget() 
                 if driver == 0 && polls == 3 {
                     panic!("driver failure");
                 }
-                QuantumStep::Blocked((held, polls + 1), DriverBlock::ScanIo(None))
+                QuantumStep::Blocked((held, polls + 1), DriverBlock::scan_io(None))
             },
         );
     }))
@@ -650,7 +650,7 @@ fn deadlines_are_exact_virtual_instants_and_cap_every_wait() {
     sim.runtime.advance_to(250_000);
     let deadline = goose_vector::QueryDeadline::after_ms(Some(1));
     let _deadline = deadline.enter();
-    DriverBlock::OutputCredit(None).wait_local();
+    DriverBlock::output_credit(None).wait_local();
     assert_eq!(sim.runtime.now_ns(), 250_000 + MS);
     let sim = simulate(SimConfig::new(16), 1);
     let deadline = goose_vector::QueryDeadline::after_ms(Some(1));
@@ -661,7 +661,7 @@ fn deadlines_are_exact_virtual_instants_and_cap_every_wait() {
         if deadline.remaining_ns() == Some(0) {
             return QuantumStep::Done;
         }
-        QuantumStep::Blocked((), DriverBlock::ScanIo(None))
+        QuantumStep::Blocked((), DriverBlock::scan_io(None))
     });
     assert_eq!(polls.into_inner().last(), Some(&MS));
 }

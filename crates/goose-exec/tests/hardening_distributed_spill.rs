@@ -284,14 +284,15 @@ fn interrupt_live_tcp_results() {
         });
         let (done, result) = mpsc::channel();
         let query = std::thread::spawn(move || {
-            let res = coord.execute_plan_with_output(
+            let res = coord.execute_plan_with_options(
                 &plan,
                 &cfg,
                 &catalog,
-                Some(flag),
-                None,
-                None,
-                Some(&output),
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    cancel: Some(flag),
+                    output: Some(&output),
+                    ..Default::default()
+                },
             );
             done.send(res.map_err(|e| e.code)).unwrap();
         });

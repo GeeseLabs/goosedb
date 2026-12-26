@@ -34,7 +34,7 @@ test-utils = []
 exn = { workspace = true }
 fastant = { workspace = true }
 goose-dataframe = { workspace = true }
-goose-exec = { workspace = true }
+goose-exec = { workspace = true, features = ["bench-internals"] }
 # Benchmarks model object-store latency with the simulated store.
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }

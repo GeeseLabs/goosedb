@@ -872,20 +872,24 @@ pub(super) fn validate_profile_node(
     Ok(())
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_datatype(w: &mut BufWriter, dt: &DataType) {
     encode_rkyv_into(w, dt);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_datatype(r: &mut BufReader) -> exn::Result<DataType, DistributedError> {
     let dt: DataType = decode_rkyv_from(r)?;
     validate_datatype(&dt)?;
     Ok(dt)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_schema(w: &mut BufWriter, s: &Schema) {
     encode_rkyv_into(w, s);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_schema(r: &mut BufReader) -> exn::Result<Schema, DistributedError> {
     let schema: Schema = decode_rkyv_from(r)?;
     validate_schema(&schema)?;
@@ -902,50 +906,60 @@ pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedE
     Ok(sv)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
     encode_rkyv_into(w, e);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
     let expr: Expr = decode_rkyv_from(r)?;
     validate_expr(&expr, 0)?;
     Ok(expr)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_partitioning(w: &mut BufWriter, p: &Partitioning) {
     encode_rkyv_into(w, p);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_partitioning(r: &mut BufReader) -> exn::Result<Partitioning, DistributedError> {
     let p: Partitioning = decode_rkyv_from(r)?;
     validate_partitioning(&p)?;
     Ok(p)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
     encode_rkyv_into(w, spec);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedError> {
     let spec: SinkSpec = decode_rkyv_from(r)?;
     validate_sink_spec(&spec)?;
     Ok(spec)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
     encode_rkyv_into(w, plan);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_physical_plan(r: &mut BufReader) -> exn::Result<PhysicalPlan, DistributedError> {
     let plan: PhysicalPlan = decode_rkyv_from(r)?;
     validate_physical_plan(&plan, 0)?;
     Ok(plan)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     encode_rkyv_into(w, p);
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_profile_node(
     r: &mut BufReader,
 ) -> exn::Result<ExecutionProfileNode, DistributedError> {

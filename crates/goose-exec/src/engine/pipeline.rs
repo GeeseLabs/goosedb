@@ -28,12 +28,14 @@ mod driver_source;
 pub(crate) mod join_build;
 mod join_filters;
 pub(crate) mod output;
-pub(crate) mod scan_timer;
+mod scan_bloom;
+mod scan_topn;
 pub(crate) mod scheduling;
 pub(crate) mod sink;
+mod sorted_join_source;
 pub(crate) mod source;
 pub(crate) mod stage;
-mod table_scan;
+pub(crate) mod table_scan;
 
 pub(crate) mod union;
 
@@ -58,6 +60,8 @@ pub(super) use self::sink::topn_state;
 pub(super) use self::source::ScanTopN;
 pub(super) use self::stage::run_decomposed_pipeline;
 #[cfg(feature = "test-utils")]
+pub use self::table_scan::ScanHeadroomInput;
+#[cfg(feature = "test-utils")]
 pub(crate) use self::table_scan::compute_scan_headroom_and_rows;
 #[cfg(feature = "test-utils")]
 pub(crate) use self::table_scan::compute_scan_slot_bytes;
@@ -74,7 +78,6 @@ use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_join::spill::GraceBuildCollector;
 use crate::operators::hash_join::spill::GracePartitionWriters;
-use crate::operators::project::ProjectOp;
 use crate::operators::sort::SortPrograms;
 use crate::operators::sort::TopNCutoff;
 use crate::planner::PhysicalPlan;
@@ -122,10 +125,6 @@ pub enum PipelineSinkKind<'a> {
         Option<Arc<TopNCutoff>>,
     ),
     Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
-    SetInput(
-        crate::operators::distinct::SetResources,
-        Option<Arc<ProjectOp>>,
-    ),
     GraceBuild(Arc<GraceBuildCollector>),
     GracePartition(Arc<GracePartitionWriters>),
     TableSink {
@@ -173,7 +172,6 @@ impl PipelineSinkKind<'_> {
             Self::Collect
             | Self::SpillBoundary
             | Self::WindowInput(..)
-            | Self::SetInput(..)
             | Self::Sort(..)
             | Self::TopN(..)
             | Self::Witness(..)

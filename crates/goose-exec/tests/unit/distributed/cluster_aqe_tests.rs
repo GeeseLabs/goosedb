@@ -127,9 +127,13 @@ fn stub_exchange(is_broadcast: bool, is_single: bool, rows: u64, bytes: u64) -> 
         pull_directory: None,
         has_local_chunks: true,
         has_remote_overflow: false,
-        is_single,
-        is_broadcast,
-        is_hash: !is_broadcast && !is_single,
+        kind: if is_broadcast {
+            crate::distributed::cluster::exchange_stream::ExchangeKind::Broadcast
+        } else if is_single {
+            crate::distributed::cluster::exchange_stream::ExchangeKind::Single
+        } else {
+            crate::distributed::cluster::exchange_stream::ExchangeKind::Hash
+        },
         num_buckets: 8,
         total_rows: rows,
         total_bytes: bytes,
@@ -771,9 +775,11 @@ fn completed_scale_exchange(is_broadcast: bool) -> CompletedExchange {
         pull_directory: None,
         has_local_chunks: true,
         has_remote_overflow: false,
-        is_single: false,
-        is_broadcast,
-        is_hash: !is_broadcast,
+        kind: if is_broadcast {
+            crate::distributed::cluster::exchange_stream::ExchangeKind::Broadcast
+        } else {
+            crate::distributed::cluster::exchange_stream::ExchangeKind::Hash
+        },
         num_buckets: SCALE_BUCKETS,
         total_rows: 0,
         total_bytes: 0,
@@ -921,9 +927,7 @@ fn hash_exchange_with_buckets(
         pull_directory: None,
         has_local_chunks: true,
         has_remote_overflow: false,
-        is_single: false,
-        is_broadcast: false,
-        is_hash: true,
+        kind: crate::distributed::cluster::exchange_stream::ExchangeKind::Hash,
         num_buckets,
         total_rows,
         total_bytes,
@@ -2189,7 +2193,7 @@ fn bucket_coalescing_uses_effective_worker_memory_limit_not_coordinator_limit() 
         aqe_target_stage_bytes_per_worker: 16 << 20,
         morsel_size: 4_096,
         memory_limit_bytes: Some(4 << 20),
-        distributed_worker_memory_limit_bytes: Some(Some(64 << 20)),
+        distributed_worker_memory_limit_bytes: goose_exec::WorkerMemoryCeiling::Bytes(64 << 20),
         ..ExecutionConfig::default()
     };
     let (plan, aqe) = with_test_tcp_env(

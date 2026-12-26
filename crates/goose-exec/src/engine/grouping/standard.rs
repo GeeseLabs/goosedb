@@ -46,7 +46,7 @@ use crate::spill_buffer::SpillableBatchBuffer;
 pub(super) fn execute_raw_spill_grouping(
     mut agg_exec_inner: HashAggExec,
     source: PipelineSource,
-    steps: Vec<StreamStep>,
+    mut steps: Vec<StreamStep>,
     metrics: &Arc<OperatorMetrics>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
@@ -100,22 +100,21 @@ pub(super) fn execute_raw_spill_grouping(
     let projected_schema = Arc::new(Schema::new(fields));
     agg_exec_inner.recompile_inputs(&projected_schema);
     let projected = OperatorMetrics::new_arc();
-    let op = Arc::new(ProjectOp::new(exprs, projected_schema, projected.clone()));
+    steps.push(StreamStep::Project {
+        op: ProjectOp::new(exprs, projected_schema, projected.clone()),
+        name: "ProjectExec".to_owned(),
+    });
     let resources = SetResources {
         pool: ctx.memory_pool.clone(),
         spill: ctx.spill_runtime.clone(),
         metrics: metrics.clone(),
     };
-    let result = run_decomposed_pipeline(
-        source,
-        steps,
-        false,
-        PipelineSinkKind::SetInput(resources.clone(), Some(op)),
-        ctx,
-    )?;
-    let GlobalSinkResult::SetInput(input) = result.sink_result else {
+    let result = run_decomposed_pipeline(source, steps, false, PipelineSinkKind::Collect, ctx)?;
+    let GlobalSinkResult::Batches(input) = result.sink_result else {
         unreachable!()
     };
+    let mut profile = result.profile;
+    let profile = profile.children.pop().unwrap_or(profile);
     let out = if nonowner_global && input.num_rows() == 0 {
         BatchStream::default()
     } else {
@@ -133,7 +132,7 @@ pub(super) fn execute_raw_spill_grouping(
     metrics.add_batches_in(raw.batches_in);
     metrics.add_rows_out(out.num_rows() as u64);
     metrics.add_batches_out(out.num_batches() as u64);
-    Ok((result.profile, out, Arc::new(agg_exec_inner)))
+    Ok((profile, out, Arc::new(agg_exec_inner)))
 }
 
 pub(in crate::engine) fn configure_parallel_groups(

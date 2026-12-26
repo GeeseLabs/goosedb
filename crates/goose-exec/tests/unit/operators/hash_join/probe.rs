@@ -41,7 +41,7 @@ fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection()
         Field::new("k2", DataType::Int32, true),
     ]));
     // Include duplicate keys (rows 0,1,2 share (10,20); rows 3,4 share (30,40)) and
-    // 100K unique rows so `buckets.len()` = 262,144 >= PACKED_BLOCK_MIN_BUCKETS.
+    // 100K unique rows so the salted directory exceeds `SALTED_BLOCK_MIN_BUCKETS`.
     let mut bk1 = Vec::with_capacity(build_rows);
     let mut bk2 = Vec::with_capacity(build_rows);
     for i in 0..build_rows as i32 {
@@ -169,8 +169,7 @@ fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection()
             )
             .unwrap();
             let index_pref = table_pref.index.as_ref().unwrap();
-            let (build_u64, buckets, links) = index_pref.hashed_u64_info().unwrap();
-            assert!(buckets.len() >= PACKED_BLOCK_MIN_BUCKETS);
+            assert!(index_pref.salted_directory().len() >= SALTED_BLOCK_MIN_BUCKETS);
 
             let flat = vec![
                 probe_batch.column(0).to_flat(),
@@ -180,14 +179,14 @@ fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection()
             let mut w_buf = Vec::new();
             let probe_view =
                 index_pref.probe(&flat, probe_batch.num_rows, (&mut h_buf, &mut w_buf));
-            let (probe_u64, valid) = probe_view.hashed_u64_slices().unwrap();
-            let packed = PackedRows {
-                build: build_u64,
-                buckets,
-                links,
-                probe: probe_u64,
-                valid,
-            };
+            struct SerialProbe<'a>(
+                &'a goose_exec::test_utils::operators::hash_join::lookup::Probe<'a>,
+            );
+            impl MatchRows for SerialProbe<'_> {
+                fn visit(&self, row: usize, next: impl FnMut(u32) -> bool) {
+                    self.0.visit(row, next);
+                }
+            }
 
             // Use chunk_limit = 13 (< BLOCK=64) to exercise mid-block flushes.
             let spec = ProbeSpec {
@@ -197,26 +196,21 @@ fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection()
                 batch_size: 13,
                 residual_filter: None,
             };
-            let mut pref_batches = Vec::new();
+            let pref_batches = table_pref
+                .probe_chunks(probe_batch, &join_keys, None, &out_schema, None, 13)
+                .unwrap();
             let mut ser_batches = Vec::new();
-            let mut ep = ProbeEmitter::new(&table_pref, probe_batch, &spec, |b| {
-                pref_batches.push(b);
-                Ok(())
-            });
             let mut es = ProbeEmitter::new(&table_ser, probe_batch, &spec, |b| {
                 ser_batches.push(b);
                 Ok(())
             });
-            let (mut p1, mut b1) = (Vec::new(), Vec::new());
             let (mut p2, mut b2) = (Vec::new(), Vec::new());
-            let id1 = ep.probe_packed_u64(&packed, &mut p1, &mut b1).unwrap();
-            let full1 = id1 && p1.len() == probe_batch.num_rows;
-            ep.flush(&mut p1, &mut b1, full1).unwrap();
-            let id2 = es.probe_matches(&packed, &mut p2, &mut b2).unwrap();
+            let id2 = es
+                .probe_matches(&SerialProbe(&probe_view), &mut p2, &mut b2)
+                .unwrap();
             let full2 = id2 && p2.len() == probe_batch.num_rows;
             es.flush(&mut p2, &mut b2, full2).unwrap();
 
-            assert_eq!(id1, id2, "join_type={join_type:?} use_sel={use_sel}");
             let collect_rows = |batches: &[RowVector]| -> Vec<Vec<ScalarValue>> {
                 let mut rows = Vec::new();
                 for b in batches {
@@ -291,8 +285,7 @@ fn mark_matching_rows_prefetch_matches_generic() {
     )
     .unwrap();
     let index = table.index.as_ref().unwrap();
-    let (_, buckets, _) = index.hashed_u64_info().unwrap();
-    assert!(buckets.len() >= PACKED_BLOCK_MIN_BUCKETS);
+    assert!(index.salted_directory().len() >= SALTED_BLOCK_MIN_BUCKETS);
 
     let n = 256usize;
     let mut pk1 = Vec::with_capacity(n);

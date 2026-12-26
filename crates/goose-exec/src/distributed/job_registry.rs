@@ -124,14 +124,14 @@ impl JobsInner {
 /// Per-worker registry tracking open distributed jobs, cancellation flags, active stages,
 /// shared spill arbiters, resource snapshots, and pipelined-stage admission leases.
 #[derive(Default)]
-pub struct WorkerInbox {
+pub struct WorkerJobRegistry {
     pipeline_changed: Condvar,
     inner: Mutex<JobsInner>,
     stage_done_cv: Condvar,
 }
 
 pub struct WorkerStageGuard<'a> {
-    inbox: &'a WorkerInbox,
+    inbox: &'a WorkerJobRegistry,
     job_id: u64,
 }
 
@@ -153,7 +153,7 @@ impl Drop for WorkerStageGuard<'_> {
 
 /// Keeps one attempt addressable by `CancelAttempt` while its stage runs.
 pub(super) struct AttemptGuard<'a> {
-    inbox: &'a WorkerInbox,
+    inbox: &'a WorkerJobRegistry,
     job_id: u64,
     attempt: Option<u64>,
     cancelled: Arc<AtomicBool>,
@@ -176,7 +176,7 @@ impl Drop for AttemptGuard<'_> {
     }
 }
 
-impl WorkerInbox {
+impl WorkerJobRegistry {
     /// Registers a fragment execution of an open job. An execution without an identity stops
     /// only with its job.
     pub(super) fn enter_attempt(

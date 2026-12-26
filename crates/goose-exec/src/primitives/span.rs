@@ -195,42 +195,8 @@ impl Wide192 {
 
     #[inline(always)]
     pub fn to_wide_decimal(self) -> crate::operators::hash_agg::numeric::WideDecimal {
-        let mut wd = crate::operators::hash_agg::numeric::WideDecimal::default();
         let low128 = ((self.mid as u128) << 64) | (self.lo as u128);
-        let low_signed = low128 as i128;
-        if self.hi == (low_signed >> 127) as i64 {
-            wd.add(low_signed);
-            return wd;
-        }
-        // General 192-bit path via decimal radix `10^19` division into `(low, high)`.
-        const RADIX: u128 = 10_000_000_000_000_000_000;
-        let negative = self.hi < 0;
-        let mag = if negative { self.negated() } else { self };
-        let limbs = [mag.hi as u64, mag.mid, mag.lo];
-        let mut rem = 0u128;
-        let mut q = [0u64; 3];
-        for (i, &limb) in limbs.iter().enumerate() {
-            let word = (rem << 64) | u128::from(limb);
-            q[i] = (word / RADIX) as u64;
-            rem = word % RADIX;
-        }
-        let high_u128 = (u128::from(q[1]) << 64) | u128::from(q[2]);
-        let sign = if negative { -1i128 } else { 1i128 };
-        crate::operators::hash_agg::numeric::WideDecimal::from_parts(
-            (rem as i128) * sign,
-            (high_u128 as i128) * sign,
-        )
-    }
-
-    #[inline(always)]
-    fn negated(self) -> Self {
-        let (lo, b0) = 0u64.overflowing_sub(self.lo);
-        let (m1, b1) = 0u64.overflowing_sub(self.mid);
-        let (mid, b2) = m1.overflowing_sub(b0 as u64);
-        let hi = 0i64
-            .wrapping_sub(self.hi)
-            .wrapping_sub((b1 as i64) + (b2 as i64));
-        Self { lo, mid, hi }
+        crate::operators::hash_agg::numeric::WideDecimal::from_raw(low128, self.hi)
     }
 
     #[inline(always)]

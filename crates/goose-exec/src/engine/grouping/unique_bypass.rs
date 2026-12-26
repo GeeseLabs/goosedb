@@ -474,7 +474,7 @@ pub(super) fn build_speculative_pruned_unique_input(
     ctx: &ExecutionContext<'_>,
 ) -> Option<(PhysicalPlan, usize)> {
     // Never risk consuming a one-shot distributed exchange stream twice on fallback.
-    if ctx.exchange_stream_override.is_some() || ctx.exchange_override.is_some() {
+    if ctx.exchange_stream_override.is_some() {
         return None;
     }
     let needed = req.needed_output_cols?;

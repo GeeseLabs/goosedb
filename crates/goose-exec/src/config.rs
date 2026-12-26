@@ -343,6 +343,39 @@ pub struct PlanOverrides {
     pub aggregate_phases: AggregatePhases,
 }
 
+/// Authoritative per-worker memory ceiling for distributed stage planning heuristics
+/// (AQE broadcast promotion, skew replication, auto-offload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerMemoryCeiling {
+    /// Fall back to `TcpExecEnv.memory_limit_bytes` (direct coordinator calls).
+    #[default]
+    InheritLocal,
+    /// Selected workers do not advertise a memory budget; do not throttle them with a
+    /// smaller coordinator's local `memory_limit_bytes`.
+    Unbounded,
+    /// Minimum per-worker memory budget advertised by the selected workers.
+    Bytes(u64),
+}
+
+impl WorkerMemoryCeiling {
+    /// Constructs a ceiling from the minimum budget advertised by selected workers.
+    pub const fn from_advertised(limit: Option<u64>) -> Self {
+        match limit {
+            Some(bytes) => Self::Bytes(bytes),
+            None => Self::Unbounded,
+        }
+    }
+
+    /// Resolves this ceiling against `local_fallback` when set to [`Self::InheritLocal`].
+    pub const fn resolve(self, local_fallback: Option<u64>) -> Option<u64> {
+        match self {
+            Self::InheritLocal => local_fallback,
+            Self::Unbounded => None,
+            Self::Bytes(bytes) => Some(bytes),
+        }
+    }
+}
+
 /// When a distributed stage runs a second copy of a straggling fragment on another worker.
 ///
 /// A fragment of a stage with `n` fragments qualifies once `c` of them have completed with
@@ -465,11 +498,7 @@ pub struct ExecutionConfig {
     pub distributed_worker_cores: Option<usize>,
     /// Authoritative per-worker memory ceiling for distributed stage planning heuristics
     /// (AQE broadcast promotion, skew replication, auto-offload).
-    /// - `None`: fall back to `TcpExecEnv.memory_limit_bytes` (direct coordinator calls).
-    /// - `Some(limit)`: supplied by the control plane from selected workers' advertised budgets
-    ///   (`Some(bytes)` when workers report one, or `None` when workers do not, preventing a
-    ///   smaller coordinator's local `memory_limit_bytes` from throttling workers).
-    pub distributed_worker_memory_limit_bytes: Option<Option<u64>>,
+    pub distributed_worker_memory_limit_bytes: WorkerMemoryCeiling,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
     /// Iterations a recursive CTE may run before the query fails. The planner stores the limit
@@ -673,7 +702,7 @@ impl Default for ExecutionConfig {
             },
             query_hash: None,
             distributed_worker_cores: None,
-            distributed_worker_memory_limit_bytes: None,
+            distributed_worker_memory_limit_bytes: WorkerMemoryCeiling::InheritLocal,
             build_commit: None,
             max_recursion_iterations: DEFAULT_MAX_RECURSION_ITERATIONS,
             plan_overrides: PlanOverrides::default(),

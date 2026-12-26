@@ -20,32 +20,52 @@ pub mod stores;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::Bitmap;
-use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
-use goose_vector::Vector;
 
-pub use self::arena::*;
-pub use self::key_col::*;
+#[cfg(feature = "test-utils")]
+pub use self::arena::MAX_UTF8_PAGE_BYTES;
+#[cfg(feature = "test-utils")]
+pub use self::arena::MIN_UTF8_PAGE_BYTES;
+pub use self::arena::StringArena;
+use self::arena::eq_bytes_fast;
+pub(super) use self::arena::eq_stored_str_view;
+pub(super) use self::arena::rebase;
+pub use self::arena::store_str_bytes;
+pub use self::arena::store_str_bytes_paged;
+pub use self::arena::store_str_view_with_base;
+pub use self::arena::store_str_view_with_base_paged;
+pub(super) use self::arena::stored_variant;
+pub use self::arena::stored_view_bytes;
+pub use self::key_col::GroupKeyStore;
+pub use self::key_col::KeyColReader;
+pub use self::key_col::ResolvedKeyVec;
+pub use self::key_col::StoredKeyCol;
+pub(super) use self::key_col::narrow_keys;
+pub(super) use self::key_col::scalar_integer_bits;
 pub use self::row_store::RowTupleStore;
 pub use self::stores::GenericAggTable;
-pub use self::stores::*;
+pub use self::stores::I64AggTable;
+pub use self::stores::I64KeyStore;
+pub use self::stores::RowKeyStore;
+#[cfg(feature = "test-utils")]
+pub use self::stores::RowMergeCtx;
+pub use self::stores::Utf8AggTable;
+pub use self::stores::Utf8KeyStore;
+pub(in crate::operators) use self::stores::Utf8ProbeCtx;
+#[cfg(feature = "test-utils")]
+pub use self::stores::integer_group_ids;
+pub(in crate::operators) use self::stores::integral_group_key;
 use super::packed;
-use super::probe;
 use super::slot::AggSpec;
 use super::slot::ColumnarAccs;
 use super::slot::HashAggMode;

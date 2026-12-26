@@ -200,11 +200,8 @@ impl UnnestOp {
             && condition.is_none()
             && let Vector::Dictionary(dict) = &vectors[0]
             && self.try_process_dictionary(
-                &batch,
-                active,
-                dict,
-                &schema,
-                fixed,
+                (&batch, active, dict),
+                (&schema, fixed),
                 &mut charge,
                 &mut emit,
             )?
@@ -372,17 +369,10 @@ impl UnnestOp {
     /// each referenced dictionary array is expanded once into a deduplicated element dictionary,
     /// avoiding per-row Variant re-encoding and letting downstream operators (e.g. `CAST`,
     /// `HashAgg`) keep operating on compact dictionary codes.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal fast path shares caller-owned schema, reservation, and emit closure"
-    )]
     fn try_process_dictionary(
         &self,
-        batch: &RowVector,
-        active: usize,
-        dict: &DictionaryVector,
-        schema: &Arc<Schema>,
-        fixed: usize,
+        (batch, active, dict): (&RowVector, usize, &DictionaryVector),
+        (schema, fixed): (&Arc<Schema>, usize),
         charge: &mut MemoryReservation,
         emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<bool, ExecError> {

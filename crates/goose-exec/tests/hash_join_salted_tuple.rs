@@ -84,7 +84,7 @@ fn salted_bloom_tag_rejects_over_95_percent_of_false_bucket_collisions() {
     };
     let lookup = Lookup::build_with_budget(vec![key], build_rows, 4, 0).unwrap();
     assert!(!lookup.is_direct_int());
-    assert!(lookup.next.is_empty());
+    assert!(!lookup.has_direct_links());
 
     let dir = lookup.salted_directory();
     assert!(dir.len().is_power_of_two() && dir.len() >= build_rows);
@@ -482,16 +482,21 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
     // 1. Small multi-batch / filtered dimension tables (<= 16_384 rows) must remain columnar so
     //    downstream dictionary-encoding and uniqueness fast paths stay active.
     let (small_schema, small_batches, _) = make_wide_build_batches(4, 64, 40);
-    let small_table = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let small_table = HashJoinTable::build_with_spec(
         small_batches,
-        small_schema,
-        &[col("bk")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: small_schema,
+            build_key_exprs: &[col("bk")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(MemoryPool::new(64 * 1024 * 1024)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(MemoryPool::new(64 * 1024 * 1024)),
-        &[false],
     )
     .unwrap();
     assert!(
@@ -572,16 +577,20 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
             JoinType::LeftAnti,
             JoinType::RightSemi,
         ] {
-            let table = HashJoinTable::build_with_drivers_and_pool(
+            let table = HashJoinTable::build_with_spec(
                 build_batches.clone(),
-                Arc::clone(&build_schema),
-                &[col("bk")],
-                join_type,
+                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                    build_schema: Arc::clone(&build_schema),
+                    build_key_exprs: &[col("bk")],
+                    join_type,
+                    right_output_indices: None,
+                    metrics: OperatorMetrics::new_arc(),
+                    drivers: 4,
+                    memory_pool: Some(Arc::clone(&pool)),
+                    null_equals_null: &[null_eq],
+                    fast_paths: &fast_paths,
+                },
                 None,
-                OperatorMetrics::new_arc(),
-                4,
-                Some(Arc::clone(&pool)),
-                &[null_eq],
             )
             .unwrap();
             assert!(
@@ -1006,32 +1015,36 @@ fn assert_block_vs_serial_parity(
             _ => Arc::clone(&out_both),
         };
         for p_batch in [probe_batch, &sparse_probe] {
-            let t_block = HashJoinTable::build_with_input_charge(
+            let t_block = HashJoinTable::build_with_spec(
                 build_batches.clone(),
-                Arc::clone(schema),
-                keys,
-                join_type,
+                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                    build_schema: Arc::clone(schema),
+                    build_key_exprs: keys,
+                    join_type,
+                    right_output_indices: None,
+                    metrics: OperatorMetrics::new_arc(),
+                    drivers: 4,
+                    memory_pool: None,
+                    null_equals_null: &[],
+                    fast_paths: &block_fp,
+                },
                 None,
-                OperatorMetrics::new_arc(),
-                4,
-                None,
-                None,
-                &[],
-                &block_fp,
             )
             .unwrap();
-            let t_serial = HashJoinTable::build_with_input_charge(
+            let t_serial = HashJoinTable::build_with_spec(
                 build_batches.clone(),
-                Arc::clone(schema),
-                keys,
-                join_type,
+                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                    build_schema: Arc::clone(schema),
+                    build_key_exprs: keys,
+                    join_type,
+                    right_output_indices: None,
+                    metrics: OperatorMetrics::new_arc(),
+                    drivers: 4,
+                    memory_pool: None,
+                    null_equals_null: &[],
+                    fast_paths: &serial_fp,
+                },
                 None,
-                OperatorMetrics::new_arc(),
-                4,
-                None,
-                None,
-                &[],
-                &serial_fp,
             )
             .unwrap();
 
@@ -1267,16 +1280,21 @@ fn salted_serial_fallback_accounts_transient_memory_and_triggers_grace_spill() {
 
     // 1. Measure steady-state retained bytes with an ample pool.
     let ample_pool = MemoryPool::new(128 * 1024 * 1024);
-    let ample_table = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let ample_table = HashJoinTable::build_with_spec(
         vec![build_batch.clone()],
-        Arc::clone(&build_schema),
-        &[col("bk")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(Arc::clone(&ample_pool)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(Arc::clone(&ample_pool)),
-        &[false],
     )
     .unwrap();
     let retained_bytes = ample_pool.reserved_bytes();
@@ -1288,16 +1306,20 @@ fn salted_serial_fallback_accounts_transient_memory_and_triggers_grace_spill() {
     //    reservations (0 leaked bytes), enabling Grace external spill.
     let too_tight_limit = retained_bytes.saturating_sub(512 * 1024);
     let tight_pool = MemoryPool::new(too_tight_limit);
-    let err = HashJoinTable::build_with_drivers_and_pool(
+    let err = HashJoinTable::build_with_spec(
         vec![build_batch.clone()],
-        Arc::clone(&build_schema),
-        &[col("bk")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(Arc::clone(&tight_pool)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(Arc::clone(&tight_pool)),
-        &[false],
     )
     .err()
     .expect("build below retained footprint must fail with MemoryLimitExceeded");
@@ -1309,16 +1331,20 @@ fn salted_serial_fallback_accounts_transient_memory_and_triggers_grace_spill() {
     //    heap), succeeding without overshooting the tight budget and settling at `retained_bytes`.
     let serial_fit_limit = retained_bytes + 256 * 1024;
     let serial_pool = MemoryPool::new(serial_fit_limit);
-    let serial_table = HashJoinTable::build_with_drivers_and_pool(
+    let serial_table = HashJoinTable::build_with_spec(
         vec![build_batch],
-        Arc::clone(&build_schema),
-        &[col("bk")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(Arc::clone(&serial_pool)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(Arc::clone(&serial_pool)),
-        &[false],
     )
     .unwrap();
     assert_eq!(

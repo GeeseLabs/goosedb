@@ -15,7 +15,11 @@
 pub mod frames;
 pub mod keys;
 pub mod ordered_prefix;
+mod ordered_prefix_packed;
+mod partition_sort;
+mod prefilter;
 pub mod rank_cutoffs;
+mod segtree;
 pub mod spill;
 pub mod unordered;
 
@@ -23,6 +27,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::FrameBound;
 use goose_ir::ScalarValue;
@@ -34,7 +39,21 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-pub use spill::execute_stream_filtered;
+use partition_sort::OrderPartitionOpts;
+pub use partition_sort::PackedCol;
+use partition_sort::PackedOrder;
+use partition_sort::order_partition;
+pub use prefilter::DriverRankPrefix;
+pub use prefilter::RankPrefix;
+use prefilter::competing_partition_keys;
+pub use prefilter::concat_workspace_bytes;
+pub use prefilter::flatten_workspace_bytes;
+pub(crate) use prefilter::peeled_constant_payload_bytes;
+pub use prefilter::prefilter_with_keys;
+pub(crate) use prefilter::slice_referenced_columns;
+pub(crate) use prefilter::slice_selectivity;
+pub use prefilter::streaming_bounded_rank_prefilter;
+pub use spill::WindowStage;
 
 use super::ordering::comparator;
 use super::ordering::concat_batches;
@@ -205,497 +224,6 @@ impl WindowKeys {
 
 // A local rank prefix may evaluate later partition operations before
 // earlier ones have seen rows owned by other batches or drivers.
-fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
-    keys.iter()
-        .map(|key| super::sort::count_fallible_ops(key, schema))
-        .sum::<usize>()
-        > 1
-}
-
-/// Reduces each driver's output before the window input buffer takes ownership.
-#[derive(Clone)]
-pub struct RankPrefix {
-    keys: Arc<WindowKeys>,
-    exprs: Arc<[WindowExpr]>,
-    limit: usize,
-    function: WindowFunc,
-}
-
-impl RankPrefix {
-    pub fn new(exprs: &[WindowExpr], limit: Option<usize>) -> Option<Self> {
-        let limit = limit.filter(|&k| k > 0)?;
-        if exprs.is_empty() || !exprs.iter().all(|w| w.func.is_rank()) {
-            return None;
-        }
-        Some(Self {
-            limit,
-            keys: Default::default(),
-            function: WindowExpr::prefix_function(exprs)?,
-            exprs: exprs.into(),
-        })
-    }
-
-    pub(crate) fn driver(&self) -> DriverRankPrefix {
-        DriverRankPrefix {
-            prefix: self.clone(),
-            cutoffs: None,
-        }
-    }
-}
-
-pub struct DriverRankPrefix {
-    prefix: RankPrefix,
-    cutoffs: Option<Box<rank_cutoffs::GeneralPartitionCutoffs>>,
-}
-
-impl DriverRankPrefix {
-    pub(crate) fn reduce(
-        &mut self,
-        batch: RowVector,
-        pool: Option<&Arc<MemoryPool>>,
-    ) -> exn::Result<RowVector, ExecError> {
-        let prefix = &self.prefix;
-        if competing_partition_keys(&prefix.exprs[0].partition_by, &batch.schema) {
-            return Ok(batch);
-        }
-        let shared_spec = prefix.exprs.iter().all(|w| {
-            w.partition_by == prefix.exprs[0].partition_by && w.order_by == prefix.exprs[0].order_by
-        });
-        let (batch, all_tracked) = if shared_spec {
-            rank_cutoffs::filter_general(
-                batch,
-                &prefix.exprs[0],
-                &prefix.keys,
-                prefix.limit,
-                prefix.function,
-                pool,
-                &mut self.cutoffs,
-            )?
-        } else {
-            (batch, false)
-        };
-        // When every partition in this batch was pruned against its persistent top-K cutoff,
-        // the batch already holds at most K (or K + ties) rows per partition.
-        if all_tracked || batch.active_rows() <= prefix.limit {
-            return Ok(batch);
-        }
-        let candidates = prefilter_with_keys(
-            std::slice::from_ref(&batch),
-            (&prefix.exprs[0], &prefix.keys),
-            &prefix.exprs,
-            prefix.limit,
-            prefix.function,
-            1,
-            pool,
-        )?;
-        Ok(candidates
-            .and_then(|mut batches| batches.pop())
-            .unwrap_or(batch))
-    }
-}
-
-/// A row outside a batch's partition prefix cannot enter the global prefix. Keep
-/// only local candidates and let the exact window combine them across batches.
-pub fn streaming_bounded_rank_prefilter(
-    batches: &[RowVector],
-    first: &WindowExpr,
-    exprs: &[WindowExpr],
-    k: usize,
-    bound_func: WindowFunc,
-    workers: usize,
-    memory_pool: Option<&Arc<MemoryPool>>,
-) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
-    prefilter_with_keys(
-        batches,
-        (first, &WindowKeys::default()),
-        exprs,
-        k,
-        bound_func,
-        workers,
-        memory_pool,
-    )
-}
-
-fn constant_payload_bytes(vec: &Vector) -> usize {
-    let Vector::Constant(c) = vec else {
-        return 0;
-    };
-    match c.value() {
-        ScalarValue::Utf8(s) if s.len() > 12 => s.len(),
-        ScalarValue::Binary(b) if b.len() > 12 => b.len(),
-        ScalarValue::Variant(v) => v.as_bytes().len(),
-        _ => 0,
-    }
-}
-
-pub(crate) fn peeled_constant_payload_bytes(vec: &Vector) -> usize {
-    constant_payload_bytes(vec)
-}
-
-pub fn flatten_workspace_bytes(vec: &Vector) -> usize {
-    match vec {
-        Vector::Flat(_) => 0,
-        Vector::Constant(c) => {
-            let desc = super::sort::descriptor_bytes(&c.value().data_type(), c.len);
-            let nulls = if c.value().is_null() {
-                c.len.div_ceil(8)
-            } else {
-                0
-            };
-            desc.saturating_add(nulls)
-                .saturating_add(constant_payload_bytes(vec))
-        }
-        Vector::Dictionary(_) => vec.dictionary_decode_bytes(vec.len().div_ceil(8)),
-    }
-}
-
-pub fn concat_workspace_bytes(parts: &[Vector]) -> usize {
-    if parts.is_empty() {
-        return 0;
-    }
-    let total_len: usize = parts.iter().map(|p| p.len()).sum();
-    let ty = parts[0].data_type();
-    if let Vector::Constant(first) = &parts[0]
-        && parts
-            .iter()
-            .all(|p| matches!(p, Vector::Constant(c) if first.same_value(c)))
-    {
-        return 0;
-    }
-    if let Vector::Dictionary(first) = &parts[0]
-        && parts
-            .iter()
-            .all(|p| matches!(p, Vector::Dictionary(d) if Arc::ptr_eq(&first.values, &d.values)))
-    {
-        return total_len
-            .saturating_mul(size_of::<u32>())
-            .saturating_add(total_len.div_ceil(8));
-    }
-    let desc = super::sort::descriptor_bytes(&ty, total_len);
-    let any_null = parts.iter().any(|p| p.may_have_nulls());
-    let nulls = if any_null { total_len.div_ceil(8) } else { 0 };
-    let peak_part_flat = parts
-        .iter()
-        .map(|p| {
-            let flat = flatten_workspace_bytes(p);
-            // Byte-view concat retains these copies in the output slabs
-            // accounted for below. Only descriptors are temporary.
-            if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
-                flat.saturating_sub(peeled_constant_payload_bytes(p))
-            } else {
-                flat
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    if ty == goose_ir::DataType::Variant {
-        // `VariantVectorBuilder::finish` copies its arena once during finalization.
-        let variant_payload = parts
-            .iter()
-            .fold(0usize, |n, p| n.saturating_add(p.decoded_bytes()));
-        return desc
-            .saturating_add(nulls)
-            .saturating_add(variant_payload.saturating_mul(3))
-            .saturating_add(peak_part_flat);
-    }
-    // Byte-view concatenation remaps every source buffer, even if only
-    // one view in the branch is selected. Include mapping, backing Vec
-    // growth and the identity table with spare buckets during a rehash.
-    let mut remap = 0usize;
-    if matches!(ty, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary) {
-        let per_buffer = size_of::<u32>()
-            + 4 * size_of::<goose_vector::StringBuffer>()
-            + 4 * (size_of::<((usize, usize), u32)>() + 1);
-        for part in parts {
-            let count = match part {
-                Vector::Flat(
-                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
-                ) => buffers.len(),
-                Vector::Dictionary(dict) => match dict.values.as_ref() {
-                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. } => {
-                        buffers.len()
-                    }
-                    _ => 0,
-                },
-                Vector::Constant(_) => usize::from(constant_payload_bytes(part) != 0),
-                _ => 0,
-            };
-            remap = remap.saturating_add(count.saturating_mul(per_buffer));
-        }
-    }
-    let const_payload: usize = parts.iter().map(peeled_constant_payload_bytes).sum();
-    desc.saturating_add(nulls)
-        .saturating_add(remap)
-        .saturating_add(const_payload)
-        .saturating_add(peak_part_flat)
-}
-
-// Keep physical column indices stable without cloning unrelated broadcasts.
-pub(super) fn slice_referenced_columns(
-    batch: &RowVector,
-    start: usize,
-    len: usize,
-    referenced: &[bool],
-    memory: &mut MemoryReservation,
-) -> exn::Result<RowVector, ExecError> {
-    if len == batch.num_rows {
-        return Ok(batch.clone());
-    }
-    let mut columns = Vec::with_capacity(batch.columns.len());
-    for (idx, col) in batch.columns.iter().enumerate() {
-        let used = referenced.get(idx).copied().unwrap_or(false);
-        columns.push(if used {
-            memory.try_grow(constant_payload_bytes(col))?;
-            col.slice(start, len)
-        } else {
-            Vector::new_null(col.data_type(), len)
-        });
-    }
-    Ok(RowVector {
-        schema: batch.schema.clone(),
-        columns,
-        num_rows: len,
-        selection: batch
-            .selection
-            .as_ref()
-            .map(|s| s.slice(start, len))
-            .filter(|s| !s.is_all_selected()),
-    })
-}
-
-fn slice_selectivity(
-    sel: &goose_vector::SelectivityVector,
-    start: usize,
-    len: usize,
-) -> goose_vector::SelectivityVector {
-    if sel.is_all_selected() {
-        return goose_vector::SelectivityVector::all(len);
-    }
-    let mut bits = goose_vector::MutableBitmap::new_all_unset(len);
-    for i in 0..len {
-        if sel.is_selected(start + i) {
-            bits.set(i);
-        }
-    }
-    goose_vector::SelectivityVector::from_bitmap(bits.freeze())
-}
-
-pub fn prefilter_with_keys(
-    batches: &[RowVector],
-    (first, programs): (&WindowExpr, &WindowKeys),
-    exprs: &[WindowExpr],
-    k: usize,
-    bound_func: WindowFunc,
-    workers: usize,
-    memory_pool: Option<&Arc<MemoryPool>>,
-) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
-    if k == 0
-        || batches.is_empty()
-        || !exprs.iter().all(|w| {
-            matches!(
-                w.func,
-                WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
-            ) && w.partition_by == first.partition_by
-                && w.order_by == first.order_by
-        })
-    {
-        return Ok(None);
-    }
-    let fallback = std::sync::atomic::AtomicBool::new(false);
-    let candidates = MorselThreadPool::global()
-        .map(
-            batches.len(),
-            workers,
-            |i| -> exn::Result<Option<_>, ExecError> {
-                use std::sync::atomic::Ordering::Relaxed;
-                if fallback.load(Relaxed) {
-                    return Ok(None);
-                }
-                let batch = &batches[i];
-                let n = batch.num_rows;
-                // Hashes, collision chains, group offsets, scatter indices, peers, and candidates.
-                let mut scratch =
-                    MemoryReservation::new(memory_pool.cloned(), "WindowExec top-k candidates");
-                if scratch.try_grow(n.saturating_mul(128)).is_err() {
-                    fallback.store(true, Relaxed);
-                    return Ok(None);
-                }
-                let mut allocations = goose_ir::hash::TableSet::default();
-                batch.visit_allocations(|id, _| {
-                    allocations.insert(id);
-                });
-                let bounded = memory_pool.is_some_and(|p| p.is_bounded());
-                let (partition, ordering) = if bounded {
-                    let count = first.partition_by.len() + first.order_by.len();
-                    let mut all_keys = Vec::with_capacity(count);
-                    let mut oom = false;
-                    for index in 0..count {
-                        let key_expr = WindowKeys::key_expr(first, index);
-                        let referenced = super::sort::exprs_referenced_columns(
-                            std::iter::once(key_expr),
-                            &batch.schema,
-                        );
-                        let base = scratch.bytes();
-                        let mut temp_seen = allocations.clone();
-                        let compacted = match super::sort::compact_dictionary_columns(
-                            batch,
-                            batch.selection.as_ref(),
-                            &referenced,
-                            &mut scratch,
-                            &mut temp_seen,
-                            None,
-                        ) {
-                            Ok(c) => c,
-                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                                oom = true;
-                                break;
-                            }
-                            Err(err) => return Err(err),
-                        };
-                        let eval_scope =
-                            scratch.pool().and_then(MemoryPool::enter_eval_memory_scope);
-                        let val = match programs.get(first)[index].eval_preserving_dictionaries(
-                            key_expr,
-                            &compacted,
-                            compacted.selection.as_ref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                                oom = true;
-                                break;
-                            }
-                            Err(err) => return Err(err),
-                        };
-                        let mut extra = 0usize;
-                        val.visit_allocations(&mut |id, bytes| {
-                            if temp_seen.insert(id) {
-                                extra = extra.saturating_add(bytes);
-                            }
-                        });
-                        if let Err(err) = scratch.absorb_eval_scope(eval_scope, extra) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
-                                oom = true;
-                                break;
-                            }
-                            return Err(err);
-                        }
-                        if let Err(err) = scratch.try_grow(flatten_workspace_bytes(&val)) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
-                                oom = true;
-                                break;
-                            }
-                            return Err(err);
-                        }
-                        let flat = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
-                        let mut retained = 0usize;
-                        flat.visit_allocations(&mut |id, bytes| {
-                            if allocations.insert(id) {
-                                retained = retained.saturating_add(bytes);
-                            }
-                        });
-                        if let Err(err) = scratch.try_resize(base.saturating_add(retained)) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
-                                oom = true;
-                                break;
-                            }
-                            return Err(err);
-                        }
-                        all_keys.push(flat);
-                    }
-                    if oom {
-                        fallback.store(true, Relaxed);
-                        return Ok(None);
-                    }
-                    let ordering = all_keys.split_off(first.partition_by.len());
-                    (all_keys, ordering)
-                } else {
-                    match programs.evaluate(
-                        first,
-                        None,
-                        |index| programs.eval_one(first, index, batch),
-                        |col| {
-                            let mut new_bytes = 0usize;
-                            col.visit_allocations(&mut |id, bytes| {
-                                if allocations.insert(id) {
-                                    new_bytes = new_bytes.saturating_add(bytes);
-                                }
-                            });
-                            scratch.try_grow(new_bytes)
-                        },
-                    ) {
-                        Ok(pair) => pair,
-                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                            fallback.store(true, Relaxed);
-                            return Ok(None);
-                        }
-                        Err(err) => return Err(err),
-                    }
-                };
-                let hashes = if keys::is_single_int(&partition) {
-                    Vec::new()
-                } else {
-                    let mut h = vec![0; n];
-                    for (i, v) in partition.iter().enumerate() {
-                        goose_function::hash_key_column(
-                            &Vector::Flat(v.clone()),
-                            &mut h,
-                            i,
-                            partition.len(),
-                        );
-                    }
-                    h
-                };
-                let (mut rows, offsets) =
-                    keys::groups((0..n as u32).collect(), &hashes, &partition);
-                let compare = comparator(&ordering, &first.order_by);
-                let mut peers = Vec::new();
-                let mut kept = Vec::new();
-                let mut no_scratch = MemoryReservation::new(None, "WindowExec prefilter");
-                for part in offsets.windows(2) {
-                    let group = &mut rows[part[0]..part[1]];
-                    let count = order_partition(
-                        group,
-                        first,
-                        Some(bound_func),
-                        Some(k),
-                        &compare,
-                        None,
-                        &mut peers,
-                        1,
-                        &mut no_scratch,
-                        false,
-                    );
-                    kept.extend_from_slice(&group[..count]);
-                }
-                if n >= 256 && kept.len() >= n - n / 4 {
-                    fallback.store(true, Relaxed);
-                    return Ok(None);
-                }
-                kept.sort_unstable();
-                scratch.try_resize(kept.capacity() * size_of::<u32>())?;
-                Ok(Some((kept, scratch)))
-            },
-        )
-        .into_iter()
-        .collect::<exn::Result<Option<Vec<_>>, ExecError>>()?;
-    let Some(candidates) = candidates else {
-        return Ok(None);
-    };
-    let kept = candidates.iter().map(|(rows, _)| rows.len()).sum::<usize>();
-    let total = batches.iter().map(|b| b.num_rows).sum::<usize>();
-    if kept >= total - total / 4 {
-        return Ok(None);
-    }
-    Ok(Some(
-        batches
-            .iter()
-            .zip(candidates)
-            .filter(|(_, (rows, _))| !rows.is_empty())
-            .map(|(batch, (rows, _charge))| batch.take(&rows))
-            .collect(),
-    ))
-}
-
 #[cfg(feature = "test-utils")]
 pub fn execute_batches_with_pool(
     batches: &[RowVector],
@@ -708,12 +236,14 @@ pub fn execute_batches_with_pool(
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     execute_batches_with_cancel(
         batches,
-        input,
-        exprs,
-        limit,
-        schema,
-        config,
-        memory_pool,
+        WindowBatchSpec {
+            input,
+            exprs,
+            limit,
+            schema,
+            config,
+            memory_pool,
+        },
         &|| {
             config
                 .query_deadline
@@ -725,32 +255,26 @@ pub fn execute_batches_with_pool(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "A window stage shares execution resources with its input pipeline"
-)]
+/// Shared schema, expression, and memory configuration for evaluating a window stage.
+pub struct WindowBatchSpec<'a> {
+    pub input: &'a Schema,
+    pub exprs: &'a [WindowExpr],
+    pub limit: Option<usize>,
+    pub schema: &'a Schema,
+    pub config: &'a ExecutionConfig,
+    pub memory_pool: Option<Arc<MemoryPool>>,
+}
+
 pub fn execute_batches_with_cancel(
     batches: &[RowVector],
-    input: &Schema,
-    exprs: &[WindowExpr],
-    limit: Option<usize>,
-    schema: &Schema,
-    config: &ExecutionConfig,
-    memory_pool: Option<Arc<MemoryPool>>,
+    spec: WindowBatchSpec<'_>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Vec<RowVector>, ExecError> {
-    let mut reservation = MemoryReservation::new(memory_pool.clone(), "WindowExec");
+    let mut reservation = MemoryReservation::new(spec.memory_pool.clone(), "WindowExec");
     let mut owned = batches.to_vec();
     Ok(execute_charged(
-        &mut owned,
-        0,
-        false,
-        input,
-        exprs,
-        limit,
-        schema,
-        config,
-        memory_pool,
+        (&mut owned, 0, false),
+        &spec,
         &mut reservation,
         None,
         check_cancelled,
@@ -765,7 +289,6 @@ pub(super) struct WindowOutput {
 }
 
 fn uses_values_output(dt: &goose_ir::DataType, expr: &WindowExpr) -> bool {
-    use goose_ir::DataType;
     !matches!(dt, DataType::Null) && expr.func.is_offset() && expr.args.len() == 3
 }
 
@@ -829,24 +352,22 @@ fn apply_post_filter(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "A window stage shares execution resources with its input pipeline"
-)]
 fn execute_charged(
-    input_batches: &mut Vec<RowVector>,
-    input_bytes: usize,
-    drop_input_early: bool,
-    input: &Schema,
-    exprs: &[WindowExpr],
-    limit: Option<usize>,
-    schema: &Schema,
-    config: &ExecutionConfig,
-    memory_pool: Option<Arc<MemoryPool>>,
+    (input_batches, input_bytes, drop_input_early): (&mut Vec<RowVector>, usize, bool),
+    spec: &WindowBatchSpec<'_>,
     reservation: &mut MemoryReservation,
     post_filter: Option<&FilterOp>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<WindowOutput, ExecError> {
+    let WindowBatchSpec {
+        input,
+        exprs,
+        limit,
+        schema,
+        config,
+        ..
+    } = *spec;
+    let memory_pool = spec.memory_pool.clone();
     check_cancelled()?;
     let first = exprs
         .first()
@@ -1678,15 +1199,17 @@ fn execute_charged(
             }
             let len = order_partition(
                 group,
-                first,
-                bound_func,
-                limit,
+                OrderPartitionOpts {
+                    first,
+                    bound_func,
+                    limit,
+                    packed: packed.as_ref(),
+                    workers: shard_workers,
+                    radix_sort: prefix_specs_enabled,
+                },
                 &compare,
-                packed.as_ref(),
                 &mut peers,
-                shard_workers,
                 &mut packed_scratch,
-                prefix_specs_enabled,
             );
             let kept = &group[..len];
             for (w, col) in prepared.iter().zip(&mut cols) {
@@ -1809,276 +1332,6 @@ fn execute_charged(
     })
 }
 
-/// Order-preserving fixed-width column encoder for cache-local window partition sorting.
-/// Only constructed for non-null fixed-width columns so each row encodes directly into a `u64`
-/// matching the exact canonical SQL ordering (`OrderedF32`/`OrderedF64` for floats).
-#[derive(Clone, Copy)]
-pub enum PackedCol<'a> {
-    Int8(&'a [i8], bool),
-    Int16(&'a [i16], bool),
-    Int32(&'a [i32], bool),
-    Int64(&'a [i64], bool),
-    UInt8(&'a [u8], bool),
-    UInt16(&'a [u16], bool),
-    UInt32(&'a [u32], bool),
-    UInt64(&'a [u64], bool),
-    Float32(&'a [f32], bool),
-    Float64(&'a [f64], bool),
-}
-
-impl<'a> PackedCol<'a> {
-    pub fn from_flat(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        if v.nulls().is_some() {
-            return None;
-        }
-        Self::from_flat_values(v, asc)
-    }
-
-    pub(super) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
-        Some(match v {
-            FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
-            FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                Self::Int32(values.as_slice(), asc)
-            }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                Self::Int64(values.as_slice(), asc)
-            }
-            FlatVector::UInt8 { values, .. } => Self::UInt8(values.as_slice(), asc),
-            FlatVector::UInt16 { values, .. } => Self::UInt16(values.as_slice(), asc),
-            FlatVector::UInt32 { values, .. } => Self::UInt32(values.as_slice(), asc),
-            FlatVector::UInt64 { values, .. } => Self::UInt64(values.as_slice(), asc),
-            FlatVector::Float32 { values, .. } => Self::Float32(values.as_slice(), asc),
-            FlatVector::Float64 { values, .. } => Self::Float64(values.as_slice(), asc),
-            _ => return None,
-        })
-    }
-
-    #[inline]
-    pub fn key(&self, row: usize) -> u64 {
-        let (k, asc) = match *self {
-            Self::Int8(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int16(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int32(s, asc) => ((s[row] as i64 as u64) ^ (1u64 << 63), asc),
-            Self::Int64(s, asc) => ((s[row] as u64) ^ (1u64 << 63), asc),
-            Self::UInt8(s, asc) => (s[row] as u64, asc),
-            Self::UInt16(s, asc) => (s[row] as u64, asc),
-            Self::UInt32(s, asc) => (s[row] as u64, asc),
-            Self::UInt64(s, asc) => (s[row], asc),
-            Self::Float32(s, asc) => {
-                let bits = goose_ir::types::canonical_f32_bits(s[row]);
-                let ord = if (bits >> 31) != 0 {
-                    !bits
-                } else {
-                    bits ^ (1u32 << 31)
-                };
-                (ord as u64, asc)
-            }
-            Self::Float64(s, asc) => {
-                let bits = goose_ir::types::canonical_f64_bits(s[row]);
-                let ord = if (bits >> 63) != 0 {
-                    !bits
-                } else {
-                    bits ^ (1u64 << 63)
-                };
-                (ord, asc)
-            }
-        };
-        if asc { k } else { !k }
-    }
-}
-
-enum PackedOrder<'a> {
-    One(PackedCol<'a>),
-    Two(PackedCol<'a>, PackedCol<'a>),
-}
-
-impl<'a> PackedOrder<'a> {
-    fn try_new(keys: &'a [FlatVector], specs: &[goose_ir::SortExpr]) -> Option<Self> {
-        match (keys, specs) {
-            ([v0], [s0]) => Some(Self::One(PackedCol::from_flat(v0, s0.asc)?)),
-            ([v0, v1], [s0, s1]) => Some(Self::Two(
-                PackedCol::from_flat(v0, s0.asc)?,
-                PackedCol::from_flat(v1, s1.asc)?,
-            )),
-            _ => None,
-        }
-    }
-}
-
-fn order_partition_packed<K: Copy + Ord + Send + Sync>(
-    rows: &mut [u32],
-    mut packed: Vec<(K, u32)>,
-    bound_func: Option<WindowFunc>,
-    limit: Option<usize>,
-    peers: &mut Vec<std::ops::Range<usize>>,
-    workers: usize,
-) -> usize {
-    let mut len = packed.len();
-    if let Some(k) = limit.filter(|k| *k > 0 && *k < packed.len())
-        && matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber))
-    {
-        let (_, boundary, _) = packed.select_nth_unstable(k - 1);
-        let boundary_key = boundary.0;
-        if bound_func == Some(WindowFunc::RowNumber) {
-            len = k;
-        } else {
-            let mut kept = 0;
-            for pos in 0..packed.len() {
-                if packed[pos].0 <= boundary_key {
-                    packed.swap(kept, pos);
-                    kept += 1;
-                }
-            }
-            len = kept;
-        }
-    }
-    let slice = &mut packed[..len];
-    super::ordering::sort_row_indices(slice, workers, |a, b| a.cmp(b));
-    peers.clear();
-    let mut pos = 0;
-    while pos < slice.len() {
-        if bound_func == Some(WindowFunc::DenseRank) && limit.is_some_and(|k| peers.len() >= k) {
-            len = pos;
-            break;
-        }
-        let start = pos;
-        let key = slice[start].0;
-        pos += 1;
-        while pos < slice.len() && slice[pos].0 == key {
-            pos += 1;
-        }
-        peers.push(start..pos);
-    }
-    for (dst, &(_, row)) in rows[..len].iter_mut().zip(&slice[..len]) {
-        *dst = row;
-    }
-    len
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal partition ordering helper threads limit, comparators, pool, and worker count"
-)]
-fn order_partition(
-    rows: &mut [u32],
-    first: &WindowExpr,
-    bound_func: Option<WindowFunc>,
-    limit: Option<usize>,
-    compare: &(impl Fn(usize, usize) -> Ordering + Sync),
-    packed: Option<&PackedOrder<'_>>,
-    peers: &mut Vec<std::ops::Range<usize>>,
-    workers: usize,
-    packed_scratch: &mut MemoryReservation,
-    radix_sort: bool,
-) -> usize {
-    if rows.len() >= 16
-        && !first.order_by.is_empty()
-        && let Some(order) = packed
-    {
-        let scratch_factor = if workers > 1 && rows.len() >= 512 {
-            2
-        } else {
-            1
-        };
-        match order {
-            PackedOrder::One(c0) => {
-                let bytes = rows
-                    .len()
-                    .saturating_mul(size_of::<(u64, u32)>())
-                    .saturating_mul(scratch_factor);
-                if packed_scratch.try_resize(bytes).is_ok() {
-                    if rows.len() >= 512 && radix_sort && limit.is_none() {
-                        let (buf, min_key, max_key, is_sorted, rows_asc) =
-                            ordered_prefix::build_packed_one(rows, c0, workers);
-                        let sorted = ordered_prefix::radix_sort_packed(
-                            buf, min_key, max_key, is_sorted, rows_asc, workers,
-                        );
-                        peers.clear();
-                        let mut pos = 0;
-                        while pos < sorted.len() {
-                            let start = pos;
-                            let key = sorted[start].0;
-                            pos += 1;
-                            while pos < sorted.len() && sorted[pos].0 == key {
-                                pos += 1;
-                            }
-                            peers.push(start..pos);
-                        }
-                        ordered_prefix::scatter_packed_rows(&sorted, rows, workers);
-                        return sorted.len();
-                    }
-                    let buf: Vec<(u64, u32)> =
-                        rows.iter().map(|&r| (c0.key(r as usize), r)).collect();
-                    return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
-                }
-            }
-            PackedOrder::Two(c0, c1) => {
-                let bytes = rows
-                    .len()
-                    .saturating_mul(size_of::<((u64, u64), u32)>())
-                    .saturating_mul(scratch_factor);
-                if packed_scratch.try_resize(bytes).is_ok() {
-                    let buf: Vec<((u64, u64), u32)> = rows
-                        .iter()
-                        .map(|&r| {
-                            let ru = r as usize;
-                            ((c0.key(ru), c1.key(ru)), r)
-                        })
-                        .collect();
-                    return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
-                }
-            }
-        }
-    }
-    let mut len = rows.len();
-    let total_order = |a: &u32, b: &u32| compare(*a as usize, *b as usize).then_with(|| a.cmp(b));
-    // The Kth row bounds RANK as well as ROW_NUMBER. RANK retains every peer
-    // of that boundary. DENSE_RANK instead stops after K distinct keys.
-    if let Some(k) = limit.filter(|k| *k > 0 && *k < rows.len())
-        && matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber))
-    {
-        let (_, boundary, _) = rows.select_nth_unstable_by(k - 1, total_order);
-        let boundary = *boundary as usize;
-        if bound_func == Some(WindowFunc::RowNumber) {
-            len = k;
-        } else {
-            let mut kept = 0;
-            for pos in 0..rows.len() {
-                if compare(rows[pos] as usize, boundary).is_le() {
-                    rows.swap(kept, pos);
-                    kept += 1;
-                }
-            }
-            len = kept;
-        }
-    }
-    let rows = &mut rows[..len];
-    if !first.order_by.is_empty() || limit.is_some() {
-        super::ordering::sort_row_indices(rows, workers, total_order);
-    }
-    peers.clear();
-    let mut pos = 0;
-    while pos < rows.len() {
-        if bound_func == Some(WindowFunc::DenseRank) && limit.is_some_and(|k| peers.len() >= k) {
-            len = pos;
-            break;
-        }
-        let start = pos;
-        pos += 1;
-        while pos < rows.len()
-            && compare(rows[start] as usize, rows[pos] as usize) == Ordering::Equal
-        {
-            pos += 1;
-        }
-        peers.push(start..pos);
-    }
-
-    len
-}
-
-// Return a clamped, half-open endpoint for ROWS bounds. Apply the exclusive-end
-// adjustment before clamping so a frame entirely before the partition stays empty.
 fn endpoint(bound: FrameBound<u64>, row: usize, len: usize, end: bool) -> usize {
     let adjust = usize::from(end);
     match bound {

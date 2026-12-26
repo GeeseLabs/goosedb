@@ -1471,7 +1471,8 @@ impl ControlPlane {
                     .iter()
                     .filter_map(|w| w.memory_budget_bytes.filter(|&b| b > 0))
                     .min();
-                exec_cfg.distributed_worker_memory_limit_bytes = Some(min_worker_mem);
+                exec_cfg.distributed_worker_memory_limit_bytes =
+                    goose_exec::WorkerMemoryCeiling::from_advertised(min_worker_mem);
             }
             if goose_io::execution_log::enabled() {
                 exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
@@ -1833,17 +1834,19 @@ impl ControlPlane {
             let planning_ns = t0.elapsed().as_nanos() as u64;
             let budget = &exec_cfg.scan_byte_budget;
             let before = budget.stage_progress().2;
-            let result = self.coordinator.execute_plan_with_output(
+            let result = self.coordinator.execute_plan_with_options(
                 &phys_plan,
                 &exec_cfg,
                 &catalog_snapshot,
-                cancel,
-                sink_runtime_override,
-                Some(goose_exec::distributed::cluster::StageMembership {
-                    capacity,
-                    discover: &stage_members,
-                }),
-                output.as_ref(),
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    cancel,
+                    sink_runtime: sink_runtime_override,
+                    membership: Some(goose_exec::distributed::cluster::StageMembership {
+                        capacity,
+                        discover: &stage_members,
+                    }),
+                    output: output.as_ref(),
+                },
             );
             // Worker samples are cumulative per execution. Local drivers already
             // charge their own pool, so only retire CPU from remote executions.

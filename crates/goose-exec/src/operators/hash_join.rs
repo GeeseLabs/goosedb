@@ -29,6 +29,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub use assemble::take_with_null_sentinel;
+pub use build::ExactRfTarget;
+pub use build::HashJoinBuildSpec;
 pub use build::InputCharge;
 use goose_ir::DataType;
 use goose_ir::Expr;

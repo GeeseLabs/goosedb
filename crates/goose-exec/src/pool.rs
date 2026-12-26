@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::task_path::Wait;
 pub(crate) mod credit;
 pub(crate) mod profiling;
 pub(crate) mod sim;
@@ -48,7 +49,8 @@ thread_local! {
 /// Returns the active `(pipeline_id, driver_id)` on the current worker thread, even when
 /// timeline profiling is not enabled.
 #[inline]
-pub fn current_pipeline_driver() -> Option<(usize, usize)> {
+#[cfg(feature = "test-utils")]
+pub(crate) fn current_pipeline_driver() -> Option<(usize, usize)> {
     CURRENT_PIPELINE_DRIVER.get()
 }
 
@@ -104,7 +106,7 @@ impl CpuCharge {
     }
 }
 
-pub const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
+pub(crate) const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
 
 /// A producer advances this generation when input or output credit changes.
 /// A generation observed before polling closes the check-to-park race.
@@ -261,29 +263,59 @@ impl DriverTicket {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverBlockKind {
+    ScanIo,
+    SinkIo,
+    ExchangeInput,
+    OutputCredit,
+}
+
 #[derive(Clone)]
-pub enum DriverBlock {
-    ScanIo(Option<DriverTicket>),
-    SinkIo(Option<DriverTicket>),
-    ExchangeInput(Option<DriverTicket>),
-    OutputCredit(Option<DriverTicket>),
+pub struct DriverBlock {
+    pub kind: DriverBlockKind,
+    pub ticket: Option<DriverTicket>,
 }
 
 impl DriverBlock {
+    pub fn scan_io(ticket: Option<DriverTicket>) -> Self {
+        Self {
+            kind: DriverBlockKind::ScanIo,
+            ticket,
+        }
+    }
+
+    pub fn sink_io(ticket: Option<DriverTicket>) -> Self {
+        Self {
+            kind: DriverBlockKind::SinkIo,
+            ticket,
+        }
+    }
+
+    pub fn exchange_input(ticket: Option<DriverTicket>) -> Self {
+        Self {
+            kind: DriverBlockKind::ExchangeInput,
+            ticket,
+        }
+    }
+
+    pub fn output_credit(ticket: Option<DriverTicket>) -> Self {
+        Self {
+            kind: DriverBlockKind::OutputCredit,
+            ticket,
+        }
+    }
+
     fn state(&self) -> &'static str {
-        match self {
-            Self::ScanIo(_) => "scan IO",
-            Self::SinkIo(_) => "sink IO",
-            Self::ExchangeInput(_) => "exchange input",
-            Self::OutputCredit(_) => "output credit",
+        match self.kind {
+            DriverBlockKind::ScanIo => "scan IO",
+            DriverBlockKind::SinkIo => "sink IO",
+            DriverBlockKind::ExchangeInput => "exchange input",
+            DriverBlockKind::OutputCredit => "output credit",
         }
     }
     fn ticket(&self) -> Option<&DriverTicket> {
-        match self {
-            Self::SinkIo(t) | Self::ScanIo(t) | Self::ExchangeInput(t) | Self::OutputCredit(t) => {
-                t.as_ref()
-            }
-        }
+        self.ticket.as_ref()
     }
     fn timeout(&self) -> Duration {
         // A source without notifications must be polled. Notified drivers
@@ -297,11 +329,10 @@ impl DriverBlock {
         }
     }
     fn task_wait(&self) -> goose_ir::task_path::Wait {
-        use goose_ir::task_path::Wait;
-        match self {
-            Self::ScanIo(_) => Wait::ScanIo,
-            Self::ExchangeInput(_) => Wait::Input,
-            Self::SinkIo(_) | Self::OutputCredit(_) => Wait::Credit,
+        match self.kind {
+            DriverBlockKind::ScanIo => Wait::ScanIo,
+            DriverBlockKind::ExchangeInput => Wait::Input,
+            DriverBlockKind::SinkIo | DriverBlockKind::OutputCredit => Wait::Credit,
         }
     }
     fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {

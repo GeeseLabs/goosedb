@@ -58,6 +58,7 @@ libc = { workspace = true }
 
 [dev-dependencies]
 goose-control = { workspace = true, features = ["test-utils"] }
+goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-test-utils = { workspace = true }
 s1 = { workspace = true }

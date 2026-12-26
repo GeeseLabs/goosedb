@@ -18,6 +18,8 @@ use std::sync::Arc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
+use goose_ir::tree::Transformed;
+use goose_ir::tree::transform_expr_down_infallible;
 use goose_vector::IoMorsel;
 
 use super::pipeline::PipelineSinkKind;
@@ -177,8 +179,6 @@ pub(super) fn apply(
             }
         };
     if fused {
-        use goose_ir::tree::Transformed;
-        use goose_ir::tree::transform_expr_down_infallible;
         if siblings {
             name.push_str(&format!(" [projected {} Variant leaves]", leaves.len()));
         }

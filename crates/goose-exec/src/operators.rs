@@ -24,6 +24,7 @@ pub mod sort;
 pub mod asof_join;
 pub(crate) mod copartition_join;
 pub mod ie_join;
+pub(crate) mod join_emit;
 pub mod merge_join;
 pub(crate) mod not_in;
 pub mod ordered_agg;
@@ -37,6 +38,51 @@ pub mod unnest;
 pub mod window;
 
 pub mod ordering;
+pub(crate) mod row_layout;
+
+/// Returns a cancellation error when either cancellation flag is set or the active
+/// `QueryDeadline` has expired.
+#[inline]
+pub(crate) fn check_cancelled(
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
+    message: &'static str,
+) -> exn::Result<(), crate::error::ExecError> {
+    if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        || parent_cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        exn::bail!(crate::error::ExecError::cancelled(message));
+    }
+    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+        exn::bail!(crate::error::ExecError::cancelled(message));
+    }
+    Ok(())
+}
+
+/// Extracts the distinct non-null dictionary codes referenced by active rows in `batch`.
+pub(crate) fn active_dict_codes(
+    dict: &goose_vector::DictionaryVector,
+    batch: &goose_vector::RowVector,
+) -> Vec<u32> {
+    let dict_len = dict.values.len();
+    let mut seen = vec![0u64; dict_len.div_ceil(64)];
+    let mut used = Vec::new();
+    let indices = dict.indices.as_slice();
+    for row in batch.active_indices() {
+        if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+            continue;
+        }
+        let code = indices[row] as usize;
+        if code < dict_len {
+            let bit = 1u64 << (code & 63);
+            if (seen[code >> 6] & bit) == 0 {
+                seen[code >> 6] |= bit;
+                used.push(code as u32);
+            }
+        }
+    }
+    used
+}
 
 /// A short input sample chooses whether to combine adjacent equal keys. The
 /// chosen kernel must still compare the actual key before folding a row.

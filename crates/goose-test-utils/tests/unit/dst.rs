@@ -190,7 +190,7 @@ fn failures_report_the_replay_fields() {
             .unwrap();
         let pool = goose_exec::pool::MorselThreadPool::simulated(runtime.clone(), 2);
         pool.scope_quanta(2, &|_| (), &|_, (), _| {
-            goose_exec::pool::QuantumStep::Blocked((), goose_exec::pool::DriverBlock::ScanIo(None))
+            goose_exec::pool::QuantumStep::Blocked((), goose_exec::pool::DriverBlock::scan_io(None))
         });
         Ok(0)
     })

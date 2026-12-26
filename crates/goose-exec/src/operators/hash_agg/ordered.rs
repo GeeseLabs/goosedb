@@ -27,10 +27,10 @@ use goose_ir::types::canonical_f64_bits;
 use super::extended::value_bytes;
 use crate::distributed::protocol::BufReader;
 use crate::distributed::protocol::BufWriter;
-use crate::distributed::protocol::decode_scalar;
-use crate::distributed::protocol::encode_scalar;
+use crate::distributed::protocol::plan_codec::decode_scalar;
+use crate::distributed::protocol::plan_codec::encode_scalar;
 use crate::error::ExecError;
-use crate::operators::sort::compare_scalars_with_sort;
+use crate::operators::ordering::compare_scalars_with_sort;
 
 // Find the first cumulative fraction at least as large as the requested quantile.
 // Multiplication followed by ceil can round an exact CDF boundary into the next row.
@@ -344,8 +344,8 @@ impl ModeState {
     pub fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
         let mut r = BufReader::new(bytes);
         while r.remaining() != 0 {
-            let val = decode_scalar(&mut r).map_err(ExecError::from_distributed)?;
-            let count = r.u64().map_err(ExecError::from_distributed)?;
+            let val = decode_scalar(&mut r)?;
+            let count = r.u64()?;
             self.add_scalar_count(val, count);
         }
         Ok(())
@@ -533,7 +533,7 @@ impl PercentileDiscState {
     pub fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
         let mut r = BufReader::new(bytes);
         while r.remaining() != 0 {
-            let val = decode_scalar(&mut r).map_err(ExecError::from_distributed)?;
+            let val = decode_scalar(&mut r)?;
             self.add_scalar(val);
         }
         Ok(())
@@ -713,14 +713,14 @@ impl OrderedCollection {
         let mut r = BufReader::new(bytes);
         let mut key_buf = Vec::with_capacity(self.order.len());
         while r.remaining() != 0 {
-            let sequence = r.u64().map_err(ExecError::from_distributed)?;
+            let sequence = r.u64()?;
             key_buf.clear();
             for _ in 0..self.order.len() {
-                key_buf.push(decode_scalar(&mut r).map_err(ExecError::from_distributed)?);
+                key_buf.push(decode_scalar(&mut r)?);
             }
-            let value = decode_scalar(&mut r).map_err(ExecError::from_distributed)?;
-            let separator = if r.bool().map_err(ExecError::from_distributed)? {
-                Some(decode_scalar(&mut r).map_err(ExecError::from_distributed)?)
+            let value = decode_scalar(&mut r)?;
+            let separator = if r.bool()? {
+                Some(decode_scalar(&mut r)?)
             } else {
                 None
             };

@@ -151,7 +151,7 @@ fn always_on_pipeline_and_driver_ids_work_without_timeline_observer() {
 
     let seen = parking_lot::Mutex::new(Vec::new());
     goose_exec::pool::MorselThreadPool::global().scope(2, &|driver| {
-        let current = goose_exec::pool::current_pipeline_driver();
+        let current = goose_exec::test_utils::pool::current_pipeline_driver();
         seen.lock().push((driver, current));
     });
     let seen = seen.into_inner();

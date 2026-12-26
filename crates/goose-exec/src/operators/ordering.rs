@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_vector::FlatVector;
@@ -156,12 +157,258 @@ pub fn encode_f64_ord(v: f64) -> u64 {
     }
 }
 
+/// Compares two non-null cells across identically typed `FlatVector` columns using GooseDB's
+/// canonical SQL total order (`OrderedF32` / `OrderedF64` with `-0.0 == +0.0` and `NaN > +inf`).
+#[inline]
+pub(crate) fn cmp_flat_nonnull(a: &FlatVector, ra: usize, b: &FlatVector, rb: usize) -> Ordering {
+    goose_vector::for_each_ord_int_flat_pair!(
+        (a, b),
+        |va, vb| va[ra].cmp(&vb[rb]),
+        match (a, b) {
+            (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
+                va.is_set(ra).cmp(&vb.is_set(rb))
+            }
+            (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
+                sql_cmp_f32(va[ra], vb[rb])
+            }
+            (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
+                sql_cmp_f64(va[ra], vb[rb])
+            }
+            (
+                FlatVector::Decimal128 {
+                    values: va,
+                    scale: sa,
+                    ..
+                },
+                FlatVector::Decimal128 {
+                    values: vb,
+                    scale: sb,
+                    ..
+                },
+            ) => {
+                if sa == sb {
+                    va[ra].cmp(&vb[rb])
+                } else {
+                    goose_ir::decimal::compare(va[ra], *sa, vb[rb], *sb)
+                }
+            }
+            (
+                FlatVector::Utf8 {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Utf8 {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => va[ra].cmp_view(&vb[rb], bufs_a, bufs_b),
+            (
+                FlatVector::Binary {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Binary {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => va[ra].0.cmp_view(&vb[rb].0, bufs_a, bufs_b),
+            (
+                FlatVector::Variant {
+                    slices: sa,
+                    arena: aa,
+                    ..
+                },
+                FlatVector::Variant {
+                    slices: sb,
+                    arena: ab,
+                    ..
+                },
+            ) => sa[ra]
+                .as_variant(aa.as_slice())
+                .cmp(&sb[rb].as_variant(ab.as_slice())),
+            _ => a.get_scalar(ra).cmp(&b.get_scalar(rb)),
+        }
+    )
+}
+
+#[inline]
+pub fn compare_scalars_with_sort(a: &ScalarValue, b: &ScalarValue, s: &SortExpr) -> Ordering {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if s.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if s.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let base = match (a, b) {
+                (ScalarValue::Float32(x), ScalarValue::Float32(y)) => sql_cmp_f32(*x, *y),
+                (ScalarValue::Float64(x), ScalarValue::Float64(y)) => sql_cmp_f64(*x, *y),
+                _ => a.sql_partial_cmp(b).unwrap_or_else(|| a.cmp(b)),
+            };
+            if s.asc { base } else { base.reverse() }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn compare_flat_rows(
+    a: &FlatVector,
+    row_a: usize,
+    b: &FlatVector,
+    row_b: usize,
+    spec: &SortExpr,
+) -> Ordering {
+    match (a.is_null(row_a), b.is_null(row_b)) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => {
+            return if spec.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        (false, true) => {
+            return if spec.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        (false, false) => {}
+    }
+    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+        let sa = a.get_scalar(row_a);
+        let sb = b.get_scalar(row_b);
+        return compare_scalars_with_sort(&sa, &sb, spec);
+    }
+    let base = cmp_flat_nonnull(a, row_a, b, row_b);
+    if spec.asc { base } else { base.reverse() }
+}
+
+#[inline]
+pub fn compare_vector_row_to_scalar(
+    vec: &Vector,
+    row: usize,
+    other: &ScalarValue,
+    s: &SortExpr,
+) -> Ordering {
+    match (vec.is_null(row), other.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if s.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if s.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            // Compare the stored value in place: a dictionary row resolves to its value, and
+            // variable-width values are compared as borrowed bytes rather than copied.
+            let base = match (vec.decoded_row(row), other) {
+                (Some(goose_vector::DecodedRow::Constant(constant)), _) => {
+                    return compare_scalars_with_sort(constant, other, s);
+                }
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Int32 { values, .. }, row)),
+                    ScalarValue::Int32(b),
+                )
+                | (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Date32 { values, .. }, row)),
+                    ScalarValue::Date32(b),
+                ) => values[row].cmp(b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Int64 { values, .. }, row)),
+                    ScalarValue::Int64(b),
+                )
+                | (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::TimestampMicros { values, .. },
+                        row,
+                    )),
+                    ScalarValue::TimestampMicros(b),
+                ) => values[row].cmp(b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Decimal128 { values, scale, .. },
+                        row,
+                    )),
+                    ScalarValue::Decimal128(b, _, b_scale),
+                ) => {
+                    if *scale == *b_scale {
+                        values[row].cmp(b)
+                    } else {
+                        goose_ir::decimal::compare(values[row], *scale, *b, *b_scale)
+                    }
+                }
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Float32 { values, .. }, row)),
+                    ScalarValue::Float32(b),
+                ) => sql_cmp_f32(values[row], *b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Float64 { values, .. }, row)),
+                    ScalarValue::Float64(b),
+                ) => sql_cmp_f64(values[row], *b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(FlatVector::Boolean { values, .. }, row)),
+                    ScalarValue::Boolean(b),
+                ) => values.is_set(row).cmp(b),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Utf8 { views, buffers, .. },
+                        row,
+                    )),
+                    ScalarValue::Utf8(b),
+                ) => views[row].as_bytes(buffers).cmp(b.as_bytes()),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Binary { views, buffers, .. },
+                        row,
+                    )),
+                    ScalarValue::Binary(b),
+                ) => views[row].0.as_bytes(buffers).cmp(b.as_slice()),
+                (
+                    Some(goose_vector::DecodedRow::Flat(
+                        FlatVector::Variant { slices, arena, .. },
+                        row,
+                    )),
+                    ScalarValue::Variant(b),
+                ) => slices[row].as_variant(arena.as_slice()).cmp(&b.as_ref()),
+                _ => {
+                    let a = vec.get_scalar(row);
+                    return compare_scalars_with_sort(&a, other, s);
+                }
+            };
+            if s.asc { base } else { base.reverse() }
+        }
+    }
+}
+
 // Resolve the physical type once per key. Use the canonical SQL float contract:
 // signed zeros are peers, and all NaNs compare equal and greater than +inf.
 pub type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
 
 pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) -> Compare<'_> {
-    use FlatVector::*;
     macro_rules! wrap {
         ($cmp:expr) => {{
             let compare = $cmp;
@@ -193,29 +440,37 @@ pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) ->
         }};
     }
     match v {
-        Int8 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        Int16 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        UInt8 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        UInt16 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        UInt32 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        UInt64 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        Int32 { values, .. } | Date32 { values, .. } => {
+        FlatVector::Int8 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::Int16 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::UInt8 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::UInt16 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::UInt32 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::UInt64 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
+        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
             wrap!(|a: usize, b: usize| values[a].cmp(&values[b]))
         }
-        Int64 { values, .. } | TimestampMicros { values, .. } => {
+        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
             wrap!(|a: usize, b: usize| values[a].cmp(&values[b]))
         }
-        Decimal128 { values, .. } => wrap!(|a: usize, b: usize| values[a].cmp(&values[b])),
-        Float64 { values, .. } => wrap!(|a: usize, b: usize| sql_cmp_f64(values[a], values[b])),
-        Float32 { values, .. } => wrap!(|a: usize, b: usize| sql_cmp_f32(values[a], values[b])),
-        Boolean { values, .. } => wrap!(|a, b| values.is_set(a).cmp(&values.is_set(b))),
-        Utf8 { views, buffers, .. } => {
+        FlatVector::Decimal128 { values, .. } => {
+            wrap!(|a: usize, b: usize| values[a].cmp(&values[b]))
+        }
+        FlatVector::Float64 { values, .. } => {
+            wrap!(|a: usize, b: usize| sql_cmp_f64(values[a], values[b]))
+        }
+        FlatVector::Float32 { values, .. } => {
+            wrap!(|a: usize, b: usize| sql_cmp_f32(values[a], values[b]))
+        }
+        FlatVector::Boolean { values, .. } => {
+            wrap!(|a, b| values.is_set(a).cmp(&values.is_set(b)))
+        }
+        FlatVector::Utf8 { views, buffers, .. } => {
             wrap!(|a: usize, b: usize| views[a].as_bytes(buffers).cmp(views[b].as_bytes(buffers)))
         }
-        Binary { views, buffers, .. } => {
+        FlatVector::Binary { views, buffers, .. } => {
             wrap!(|a: usize, b: usize| views[a].0.cmp_view(&views[b].0, buffers, buffers))
         }
-        Variant { slices, arena, .. } => {
+        FlatVector::Variant { slices, arena, .. } => {
             let arena_s = arena.as_slice();
             wrap!(|a: usize, b: usize| slices[a]
                 .as_variant(arena_s)

@@ -15,10 +15,39 @@
 //! Concrete `GroupKeyStore` implementations (`I64KeyStore`, `Utf8KeyStore`, `RowKeyStore`)
 //! and their specialized `AggHashTable` batch ingest/merge methods.
 
-use super::*;
-
 // ---- I64KeyStore -----------------------------------------------------------
 
+#[cfg(feature = "test-utils")]
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::Bitmap;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::FlatVector;
+use crate::operators::hash_agg::MutableBuffer;
+use crate::operators::hash_agg::RowVector;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Schema;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::table::AggHashTable;
+use crate::operators::hash_agg::table::AlignedBuffer;
+use crate::operators::hash_agg::table::GroupKeyStore;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::ResolvedKeyVec;
+use crate::operators::hash_agg::table::RowTupleStore;
+use crate::operators::hash_agg::table::SharedSlabs;
+use crate::operators::hash_agg::table::StoredKeyCol;
+use crate::operators::hash_agg::table::StringArena;
+use crate::operators::hash_agg::table::StringBuffer;
+use crate::operators::hash_agg::table::StringView;
+use crate::operators::hash_agg::table::Weak;
+use crate::operators::hash_agg::table::eq_stored_str_view;
+use crate::operators::hash_agg::table::next_group_id;
+use crate::operators::hash_agg::table::null_group_bitmap;
+use crate::operators::hash_agg::table::rebase;
+use crate::operators::hash_agg::table::store_str_view_with_base_paged;
+use crate::operators::hash_agg::table::stored_view_bytes;
 pub struct I64KeyStore {
     key_type: DataType,
     pub(in crate::operators) keys: Vec<i64>,
@@ -512,42 +541,37 @@ impl Utf8AggTable {
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Slab adoption uses global headroom while page growth also needs the fanout"
-    )]
     pub(in crate::operators) fn probe_utf8_batch(
         &mut self,
         flat: &FlatVector,
-        hashes: &[u64],
-        selected: Option<&[usize]>,
-        check_nulls: bool,
-        headroom: usize,
-        active_partitions: usize,
+        ctx: Utf8ProbeCtx<'_>,
         out: &mut Vec<u32>,
     ) {
-        #[inline(always)]
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "Monomorphized probe loop avoids per-row branch overhead"
-        )]
-        fn probe(
-            table: &mut Utf8AggTable,
-            buffers: &[StringBuffer],
-            nulls: Option<&Bitmap>,
-            hashes: &[u64],
+        struct ProbeSlice<'a> {
+            buffers: &'a [StringBuffer],
+            nulls: Option<&'a Bitmap>,
+            hashes: &'a [u64],
             base: Option<u32>,
             page_bytes: usize,
+        }
+        #[inline(always)]
+        fn probe(
+            table: &mut Utf8AggTable,
+            slice: &ProbeSlice<'_>,
             rows: impl ExactSizeIterator<Item = (usize, StringView)>,
             out: &mut Vec<u32>,
         ) {
             out.clear();
             out.reserve(rows.len());
-            match nulls {
+            match slice.nulls {
                 None => {
                     for (r, v) in rows {
                         out.push(table.find_or_insert_view_with_base_paged(
-                            v, buffers, base, hashes[r], page_bytes,
+                            v,
+                            slice.buffers,
+                            slice.base,
+                            slice.hashes[r],
+                            slice.page_bytes,
                         ));
                     }
                 }
@@ -555,7 +579,11 @@ impl Utf8AggTable {
                     for (r, v) in rows {
                         out.push(if bm.is_set(r) {
                             table.find_or_insert_view_with_base_paged(
-                                v, buffers, base, hashes[r], page_bytes,
+                                v,
+                                slice.buffers,
+                                slice.base,
+                                slice.hashes[r],
+                                slice.page_bytes,
                             )
                         } else {
                             table.find_or_insert_null()
@@ -573,35 +601,33 @@ impl Utf8AggTable {
             unreachable!()
         };
         let views = views.as_slice();
-        let nulls = nulls.as_ref().filter(|_| check_nulls);
-        let base = self.keys.arena.prepare_shared_input(buffers, headroom);
+        let nulls = nulls.as_ref().filter(|_| ctx.check_nulls);
+        let base = self.keys.arena.prepare_shared_input(buffers, ctx.headroom);
         let page_bytes = self
             .keys
             .arena
-            .target_page_bytes(headroom, active_partitions);
-        match selected {
-            None => probe(
-                self,
-                buffers,
-                nulls,
-                hashes,
-                base,
-                page_bytes,
-                views.iter().copied().enumerate(),
-                out,
-            ),
-            Some(rows) => probe(
-                self,
-                buffers,
-                nulls,
-                hashes,
-                base,
-                page_bytes,
-                rows.iter().map(|&r| (r, views[r])),
-                out,
-            ),
+            .target_page_bytes(ctx.headroom, ctx.active_partitions);
+        let slice = ProbeSlice {
+            buffers,
+            nulls,
+            hashes: ctx.hashes,
+            base,
+            page_bytes,
+        };
+        match ctx.selected {
+            None => probe(self, &slice, views.iter().copied().enumerate(), out),
+            Some(rows) => probe(self, &slice, rows.iter().map(|&r| (r, views[r])), out),
         }
     }
+}
+
+/// Batch probing parameters for [`Utf8AggTable::probe_utf8_batch`].
+pub(in crate::operators) struct Utf8ProbeCtx<'a> {
+    pub(in crate::operators) hashes: &'a [u64],
+    pub(in crate::operators) selected: Option<&'a [usize]>,
+    pub(in crate::operators) check_nulls: bool,
+    pub(in crate::operators) headroom: usize,
+    pub(in crate::operators) active_partitions: usize,
 }
 
 // ---- RowKeyStore (multi-column + packed fixed-width fast path) -------------

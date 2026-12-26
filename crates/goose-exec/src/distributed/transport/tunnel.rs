@@ -32,7 +32,6 @@ use super::MAX_FRAME_BYTES;
 use super::client::ResultReceiver;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
-use crate::distributed::result_stream;
 
 /// Logical address scheme for workers connected via an outbound control-plane channel.
 pub const TUNNEL_ADDR_PREFIX: &str = "tunnel://";
@@ -124,14 +123,14 @@ impl PendingCall {
             return Ok(None);
         };
         let mut res = crate::MemoryReservation::new(Some(Arc::clone(pool)), "Tunnel RPC reply");
-        res.try_grow(len)
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+        res.try_grow(len).map_err(|e| (*e).clone())?;
         Ok(Some(res))
     }
 
-    pub fn push(&self, payload: Vec<u8>) {
-        match self.reserve_ingress(payload.len()) {
+    fn push_with(&self, len: usize, materialize: impl FnOnce() -> Vec<u8>) {
+        match self.reserve_ingress(len) {
             Ok(reservation) => {
+                let payload = materialize();
                 let mut state = self.state.lock();
                 if state.closed.is_none() {
                     state.queue.push_back(Ok(AdmittedFrame {
@@ -146,7 +145,6 @@ impl PendingCall {
                 }
             }
             Err(err) => {
-                drop(payload);
                 let mut state = self.state.lock();
                 if state.closed.is_none() {
                     state.queue.push_back(Err(err));
@@ -156,33 +154,15 @@ impl PendingCall {
         }
     }
 
+    pub fn push(&self, payload: Vec<u8>) {
+        let len = payload.len();
+        self.push_with(len, move || payload);
+    }
+
     /// Reserves receive-pool budget from `payload.len()` before allocating a heap copy
     /// or enqueuing it on this call.
     pub fn push_slice(&self, payload: &[u8]) {
-        match self.reserve_ingress(payload.len()) {
-            Ok(reservation) => {
-                let owned = payload.to_vec();
-                let mut state = self.state.lock();
-                if state.closed.is_none() {
-                    state.queue.push_back(Ok(AdmittedFrame {
-                        payload: owned,
-                        reservation,
-                    }));
-                    self.wake.notify_one();
-                } else {
-                    drop(state);
-                    drop(owned);
-                    drop(reservation);
-                }
-            }
-            Err(err) => {
-                let mut state = self.state.lock();
-                if state.closed.is_none() {
-                    state.queue.push_back(Err(err));
-                    self.wake.notify_one();
-                }
-            }
-        }
+        self.push_with(payload.len(), || payload.to_vec());
     }
 
     pub fn close(&self, reason: String) {
@@ -362,23 +342,7 @@ impl TunnelSession {
     pub(super) fn probe(&self, addr: &str) -> exn::Result<(), DistributedError> {
         let payload = WireMessage::ping().encode();
         let reply = self.call_rpc(addr, &payload, CONNECT_TIMEOUT, None, None)?;
-        match reply {
-            WireMessage::Pong { .. } => Ok(()),
-            WireMessage::Error {
-                code,
-                message,
-                report,
-            } => {
-                let mut err = DistributedError::new(code, message);
-                if let Some(rep) = report {
-                    err = err.with_report(*rep);
-                }
-                Err(err.into())
-            }
-            _ => exn::bail!(DistributedError::transport(
-                "Unexpected health check response"
-            )),
-        }
+        super::client::check_probe_reply(reply)
     }
 
     pub(super) fn call_rpc(
@@ -454,33 +418,15 @@ impl TunnelSession {
             let WireMessage::StageResultBatch { bytes } = reply else {
                 return Ok(reply);
             };
-            let Some(receiver) = output.as_mut() else {
-                exn::bail!(DistributedError::data_corruption(
-                    "Unrequested result stream"
-                ));
-            };
-            if let Err(err) =
-                result_stream::deliver(receiver.sink, Arc::clone(&receiver.pool), bytes)
-            {
-                (receiver.on_failure)(&err);
-                let stop = encode_tunnel_frame(
-                    call_id,
-                    TUNNEL_FRAME_REPLY,
-                    &WireMessage::StopResultStream.encode(),
-                );
-                let _ = (self.send_tx)(stop);
-                return Err(err);
-            }
-            let credit = encode_tunnel_frame(
-                call_id,
-                TUNNEL_FRAME_REPLY,
-                &WireMessage::ResultCredit.encode(),
-            );
-            if !(self.send_tx)(credit) {
-                exn::bail!(DistributedError::transport(format!(
-                    "Worker {addr}: control tunnel closed while streaming results"
-                )));
-            }
+            super::client::deliver_stream_batch(&mut output, bytes, |ctrl| {
+                let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &ctrl.encode());
+                if !(self.send_tx)(frame) {
+                    exn::bail!(DistributedError::transport(format!(
+                        "Worker {addr}: control tunnel closed while streaming results"
+                    )));
+                }
+                Ok(())
+            })?;
         }
     }
 }

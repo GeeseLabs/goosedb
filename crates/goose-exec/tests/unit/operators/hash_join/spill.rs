@@ -834,16 +834,21 @@ fn grace_admits_matchers_before_buffering_and_meters_build_keys() {
         goose_ir::ScalarFunc::Repeat,
         vec![goose_ir::lit("x"), goose_ir::col("k")],
     );
-    let result = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let result = HashJoinTable::build_with_spec(
         vec![int_batch(&schema, 65536..65664)],
-        schema,
-        &[key],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: schema,
+            build_key_exprs: &[key],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 2,
+            memory_pool: Some(pool.clone()),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        2,
-        Some(pool.clone()),
-        &[false],
     );
     assert_eq!(result.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(pool.reserved_bytes(), 0);
@@ -1105,16 +1110,21 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
     let frame = build.read_batch(0).unwrap();
     let limit = frame.approx_memory_bytes() * 7 / 4;
     let pool = MemoryPool::new(1 << 30);
-    HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    HashJoinTable::build_with_spec(
         vec![frame.slice(0, 1)],
-        build_schema.clone(),
-        &[goose_ir::col("b0")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: build_schema.clone(),
+            build_key_exprs: &[goose_ir::col("b0")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 1,
+            memory_pool: Some(pool.clone()),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(pool.clone()),
-        &[false],
     )
     .unwrap();
     assert!(pool.peak_bytes() > limit);
@@ -1213,16 +1223,21 @@ fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
         probe_frame.approx_memory_bytes() + ROWS * (size_of::<i64>() + size_of::<bool>());
     drop(probe_frame);
     let full_build_pool = MemoryPool::new(1 << 30);
-    let full_table = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let full_table = HashJoinTable::build_with_spec(
         vec![build.read_batch(0).unwrap()],
-        build_schema.clone(),
-        &[goose_ir::col("b0")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: build_schema.clone(),
+            build_key_exprs: &[goose_ir::col("b0")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 1,
+            memory_pool: Some(full_build_pool.clone()),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        1,
-        Some(full_build_pool.clone()),
-        &[false],
     )
     .unwrap();
     let full_peak = full_build_pool.peak_bytes();

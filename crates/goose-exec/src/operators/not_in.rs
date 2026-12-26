@@ -52,27 +52,39 @@ pub struct Membership {
     right_profile: ExecutionProfileNode,
 }
 
+pub(crate) struct NotInBuildSpec<'a> {
+    pub(crate) batch: &'a RowVector,
+    pub(crate) member_slot: usize,
+    pub(crate) probe: usize,
+    pub(crate) schema: Arc<Schema>,
+    pub(crate) num_drivers: usize,
+    pub(crate) memory_pool: Option<Arc<MemoryPool>>,
+    pub(crate) metrics: Arc<OperatorMetrics>,
+    pub(crate) fast_paths: &'a crate::FastPathSwitches,
+    pub(crate) right_profile: ExecutionProfileNode,
+    pub(crate) global_facts: Option<subquery_join::BuildDomainFacts>,
+}
+
 impl Membership {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct operator construction from materialized build batch"
-    )]
-    pub(crate) fn build_from_batch(
-        batch: &RowVector,
-        member_slot: usize,
-        probe: usize,
-        schema: Arc<Schema>,
-        num_drivers: usize,
-        memory_pool: Option<Arc<MemoryPool>>,
-        metrics: Arc<OperatorMetrics>,
-        fast_paths: &crate::FastPathSwitches,
-        right_profile: ExecutionProfileNode,
-        global_facts: Option<subquery_join::MembershipFacts>,
-    ) -> exn::Result<Self, ExecError> {
+    pub(crate) fn build_from_batch(spec: NotInBuildSpec<'_>) -> exn::Result<Self, ExecError> {
+        let NotInBuildSpec {
+            batch,
+            member_slot,
+            probe,
+            schema,
+            num_drivers,
+            memory_pool,
+            metrics,
+            fast_paths,
+            right_profile,
+            global_facts,
+        } = spec;
         let state = match global_facts {
-            Some(facts) if facts.right_is_empty => State::Empty,
-            Some(facts) if facts.right_has_null => State::ContainsNull,
-            Some(_) if batch.num_rows == 0 => State::NonEmptyNoKeys,
+            Some(subquery_join::BuildDomainFacts::Empty) => State::Empty,
+            Some(subquery_join::BuildDomainFacts::NonEmptyWithNull) => State::ContainsNull,
+            Some(subquery_join::BuildDomainFacts::NonEmptyNoNull) if batch.num_rows == 0 => {
+                State::NonEmptyNoKeys
+            }
             None if batch.num_rows == 0 => State::Empty,
             _ => {
                 let column = batch.column(member_slot);

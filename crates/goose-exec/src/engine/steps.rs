@@ -166,7 +166,7 @@ pub enum StreamStep {
         name: String,
         right_profile: ExecutionProfileNode,
     },
-    NotIn(Box<super::not_in::Membership>),
+    NotIn(Box<super::subquery_join::NotInMembership>),
     SetOpDedup(Box<super::set_op_dedup::SetOpDedup>),
     CandidateJoin(Box<super::witness::CandidateJoin>),
     ElidedJoinProject {
@@ -244,7 +244,6 @@ pub enum DriverSink<'a> {
         Arc<Mutex<LocalSortState>>,
         Arc<OperatorMetrics>,
     ),
-    SetInput(SpillableBatchBuffer, Option<Arc<ProjectOp>>),
     GraceBuild(Arc<crate::operators::hash_join::spill::GraceBuildCollector>),
     GracePartition(Arc<crate::operators::hash_join::spill::GracePartitionWriters>),
     TableSink(Box<dyn SinkDriverWriter>, Arc<OperatorMetrics>),
@@ -253,7 +252,6 @@ pub enum DriverSink<'a> {
 
 pub enum GlobalSinkResult {
     Batches(BatchStream),
-    SetInput(BatchStream),
     AggStates(Vec<(DriverAggState, MemoryReservation)>),
     FusedPrimitives(Vec<crate::primitives::pipeline::FusedDriverOutcome>),
     TopNStates(Vec<LocalTopNState>),
@@ -273,7 +271,7 @@ pub(super) fn try_push_simple_step(
     node: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
-    if let Some(spec) = super::not_in::Spec::new(node)
+    if let Some(spec) = super::subquery_join::NotInSpec::new(node)
         && spec.admitted(ctx)
         && ctx.config.fast_paths.select(FastPath::JoinNotInFused)
     {
@@ -933,7 +931,6 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
             DriverSink::TopN(..) => "TopN",
             DriverSink::Sort(_) | DriverSink::SpillableSort(..) => "Sort",
-            DriverSink::SetInput(..) => "SetInput",
             DriverSink::GraceBuild(_) => "HashJoinBuild",
             DriverSink::GracePartition(_) => "GracePartition",
             DriverSink::TableSink(..) | DriverSink::SharedTableSink(..) => "TableSink",
@@ -1003,21 +1000,10 @@ pub(super) fn feed_sink_with_bytes(
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);
             topn_m.add_batches_in(1);
-            st.ingest_with(
-                &batch,
-                ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
-                ctx.parent_cancelled,
-            )?;
+            st.ingest_with(&batch, ctx.effective_cancelled(), ctx.parent_cancelled)?;
         }
         DriverSink::Sort(st) => st.ingest(batch)?,
         DriverSink::SpillableSort(_, state, _) => state.lock().ingest(batch)?,
-        DriverSink::SetInput(c, op) => {
-            let batch = match op {
-                Some(op) => op.process(batch)?,
-                None => batch,
-            };
-            c.push(batch)?;
-        }
         DriverSink::GraceBuild(collector) => {
             let overhead = donor.as_ref().map_or(0, |charge| charge.bytes());
             collector.ingest_batch_checking(batch, overhead, &|| ctx.check_cancelled())?;
@@ -1052,7 +1038,7 @@ pub(super) fn feed_sink_with_bytes(
                             }
                             ctx.check_cancelled()?;
                             crate::pool::credit::checkpoint(Some(
-                                crate::pool::DriverBlock::SinkIo(None),
+                                crate::pool::DriverBlock::sink_io(None),
                             ))?;
                         }
                     } else {
