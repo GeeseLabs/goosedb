@@ -152,7 +152,7 @@ impl IcebergTableWriter {
                 .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name)),
         };
         crate::iceberg::metadata::validate_iceberg_write_options(options, schema, fallback_fmt)?;
-        if let Some(idempotency_key) = options.iceberg_idempotency_key()
+        if let Some(idempotency_key) = options.idempotency_key()
             && let Some((existing_ver, _, existing_meta)) = &existing_uri
         {
             check_write_origin(Some(existing_meta), &table_uri, options)?;
@@ -248,12 +248,13 @@ impl IcebergTableWriter {
 
         let prior_log = state.prior_meta_log_entry.clone();
         let next_ver = state.next_version;
+        let commit_summary_props = options.effective_commit_properties();
         let (metadata, result) = build_snapshot_artifacts(
             state,
             &commit_id,
             prepared,
             committed_files,
-            &options.iceberg_summary_properties,
+            &commit_summary_props,
             |rel, bytes| {
                 let abs = table_dir.join(rel);
                 if let Some(parent) = abs.parent() {

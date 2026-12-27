@@ -160,7 +160,23 @@ pub(super) fn table_format_and_read_only(
     };
     let read_only = ctx.is_read_only() || mount.read_only;
     let format = match mount.kind {
-        MountKind::Iceberg | MountKind::IcebergRest => "iceberg".into(),
+        MountKind::IcebergRest => "iceberg".into(),
+        MountKind::Iceberg => {
+            let ns = (!namespaces.is_empty()).then(|| namespaces.join("\x1f"));
+            let id = super::runtime::directory_table_id(ns.as_deref(), table);
+            ctx.mount_credentials(mount, &mount.source)
+                .and_then(|creds| {
+                    goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                        &mount.source,
+                        creds,
+                    )
+                })
+                .and_then(|cat| cat.load_table_pointer(&id.namespace, &id.name))
+                .ok()
+                .flatten()
+                .map(|(_, ptr)| ptr.format().to_ascii_lowercase())
+                .unwrap_or_else(|| "iceberg".into())
+        }
         MountKind::Sample => "sample".into(),
         MountKind::Directory => {
             let ns = (!namespaces.is_empty()).then(|| namespaces.join("."));
@@ -335,6 +351,30 @@ pub(super) fn table_properties_rows(
             "\x1f"
         };
         let ns = (!namespaces.is_empty()).then(|| namespaces.join(sep));
+        if mount.kind == MountKind::Iceberg {
+            let id = super::runtime::directory_table_id(ns.as_deref(), table);
+            if let Ok(Some((
+                _,
+                goose_io::iceberg::s3_cas_catalog::CatalogTablePointer::Generic(generic),
+            ))) = ctx
+                .mount_credentials(mount, &mount.source)
+                .and_then(|creds| {
+                    goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                        &mount.source,
+                        creds,
+                    )
+                })
+                .and_then(|cat| cat.load_table_pointer(&id.namespace, &id.name))
+            {
+                for (k, v) in generic.properties {
+                    entries.insert(
+                        (catalog.to_owned(), schema_name.clone(), table.to_owned(), k),
+                        v,
+                    );
+                }
+                continue;
+            }
+        }
         let full = parts.join(".");
         let Ok(Some(resolved)) =
             ctx.inspect_mount_table(catalog_alias, ns.as_deref(), table, &full)

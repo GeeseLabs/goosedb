@@ -57,9 +57,9 @@ pub struct ControlPlaneConfig {
     pub shuffle_mode: goose_exec::ShuffleMode,
     /// Inter-worker TCP shuffle wire compression policy (`Auto` / `Always` / `Never`).
     pub shuffle_wire_compression: goose_exec::ShuffleWireCompression,
-    /// Optional object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`). When `None`
-    /// and `warehouse_location` is a remote URI, defaults to
-    /// `<warehouse_location>/_goose_shuffle`.
+    /// Optional explicit remote object-store shuffle root URI (e.g. `s3://bucket/shuffle`).
+    /// Required when object-store shuffle is used; never implicitly derived from
+    /// `warehouse_location`.
     pub shuffle_uri: Option<String>,
     /// Optional operator-only storage credentials used exclusively for distributed object-store
     /// shuffle. Never exposed to user SQL sessions or catalog mounts.

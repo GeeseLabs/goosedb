@@ -217,12 +217,18 @@ pub fn resolve_serve_config(
         .shuffle_uri
         .clone()
         .or_else(|| config::non_empty_env("GOOSE_SHUFFLE_URI"))
-        .or_else(|| file.server.shuffle_uri.clone());
+        .or_else(|| file.server.shuffle_uri.clone())
+        .filter(|uri| !uri.trim().is_empty());
     if let Some(uri) = shuffle_uri.as_deref()
         && !goose_io::is_remote_uri(uri)
     {
         exn::bail!(CliError::invalid_arg(
-            "--shuffle-uri must be a remote object-store URI (for example s3://bucket/_goose_shuffle); use --scratch-dir for local node spill and cache"
+            "--shuffle-uri must be a remote object-store URI (for example s3://bucket/shuffle); use --scratch-dir for local node spill and cache"
+        ));
+    }
+    if shuffle_mode == ShuffleModeArg::ObjectStore && shuffle_uri.is_none() {
+        exn::bail!(CliError::invalid_arg(
+            "--shuffle-mode object-store requires an explicit --shuffle-uri <s3://...> (or GOOSE_SHUFFLE_URI / [server].shuffle_uri), or use --shuffle-mode direct-tcp"
         ));
     }
     let remote_spill_uri = args

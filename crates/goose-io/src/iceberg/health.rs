@@ -62,10 +62,10 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-// Keep `goose-ir`'s `SinkOptions::ICEBERG_IDEMPOTENCY_KEY` locked at compile time to
+// Keep `goose-ir`'s `SinkOptions::IDEMPOTENCY_KEY` locked at compile time to
 // `goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY` without violating the core-crate DAG.
 const _: () = assert!(const_str_eq(
-    SinkOptions::ICEBERG_IDEMPOTENCY_KEY,
+    SinkOptions::IDEMPOTENCY_KEY,
     SUMMARY_IDEMPOTENCY_KEY,
 ));
 

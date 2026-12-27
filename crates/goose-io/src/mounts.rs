@@ -51,7 +51,7 @@ pub enum AuthMode {
 }
 
 impl MountKind {
-    pub(crate) const EXPECTED: &str = "'directory', 'iceberg', 'iceberg_rest', or 'sample'";
+    pub(crate) const EXPECTED: &str = "'cas', 'directory', 'iceberg', 'iceberg_rest', or 'sample'";
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -76,7 +76,7 @@ impl MountKind {
                 Self::Iceberg
             }
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
-            Some("iceberg-s3" | "iceberg_s3") => Self::Iceberg,
+            Some("cas" | "iceberg-s3" | "iceberg_s3") => Self::Iceberg,
             Some("sample") => Self::Sample,
             Some(other) => {
                 let kind: String = other

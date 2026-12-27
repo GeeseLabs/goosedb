@@ -211,7 +211,7 @@ fn build_empty_table_metadata(
     existing: Option<(u64, String, IcebergTableMetadata)>,
     spec: EmptyTableBuildSpec<'_>,
 ) -> exn::Result<BuiltTableMetadata, IoError> {
-    if !spec.options.iceberg_summary_properties.is_empty() {
+    if !spec.options.commit_properties.is_empty() {
         exn::bail!(IoError::invalid_sql(
             "Iceberg snapshot summary properties require a snapshot commit"
         ));
@@ -219,7 +219,7 @@ fn build_empty_table_metadata(
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), spec.options)?;
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        spec.options.iceberg_expected_snapshot,
+        spec.options.expected_version,
     )?;
     if let Some((prev_ver, prev_uri, prev_meta)) = existing {
         if !spec.replace {

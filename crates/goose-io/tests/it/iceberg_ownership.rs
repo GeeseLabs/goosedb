@@ -78,7 +78,7 @@ impl ManagedTable {
             &[],
             &SinkOptions::default()
                 .with_write_origin(WriteOriginWire::Managed(OWNER.into()))
-                .with_iceberg_table_property(MANAGED_BY, OWNER),
+                .with_table_property(MANAGED_BY, OWNER),
             false,
             &StorageCredentials::default(),
         )
@@ -302,17 +302,13 @@ fn managed_writers_own_the_tables_they_create() {
 
     create(
         "explicit",
-        &managed
-            .clone()
-            .with_iceberg_table_property(MANAGED_BY, OWNER),
+        &managed.clone().with_table_property(MANAGED_BY, OWNER),
     )
     .unwrap();
 
     let error = create(
         "foreign",
-        &managed
-            .clone()
-            .with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &managed.clone().with_table_property(MANAGED_BY, "gooseflow"),
     )
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::AccessDenied, "{}", error.message);
@@ -333,7 +329,7 @@ fn managed_writers_own_the_tables_they_create() {
         "override_managed",
         &SinkOptions::default()
             .with_write_origin(WriteOriginWire::Override)
-            .with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+            .with_table_property(MANAGED_BY, "gooseflow"),
     )
     .unwrap();
     let overridden =
@@ -361,7 +357,7 @@ fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
             table.to_str().unwrap(),
             &schema(),
             &[],
-            &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, value),
+            &SinkOptions::default().with_table_property(MANAGED_BY, value),
             false,
             &creds,
         )
@@ -390,7 +386,7 @@ fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
         &[],
         std::slice::from_ref(&staged),
         SinkWriteMode::Overwrite,
-        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &SinkOptions::default().with_table_property(MANAGED_BY, "gooseflow"),
         &creds,
     )
     .unwrap_err();
@@ -406,7 +402,7 @@ fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
             &[],
             &SinkOptions::default()
                 .with_write_origin(WriteOriginWire::Managed("gooseflow".into()))
-                .with_iceberg_table_property(MANAGED_BY, bad_owner),
+                .with_table_property(MANAGED_BY, bad_owner),
             false,
             &creds,
         )
@@ -435,7 +431,7 @@ fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
         unmanaged.to_str().unwrap(),
         &schema(),
         &[],
-        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &SinkOptions::default().with_table_property(MANAGED_BY, "gooseflow"),
         true,
         &creds,
     )
@@ -448,7 +444,7 @@ fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
         &[],
         &[staged],
         SinkWriteMode::Overwrite,
-        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &SinkOptions::default().with_table_property(MANAGED_BY, "gooseflow"),
         &creds,
     )
     .unwrap_err();

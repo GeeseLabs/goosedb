@@ -332,7 +332,7 @@ fn resolve_object_store_shuffle(
             let uri = configured_uri.ok_or_else(|| {
                 Exn::new(DistributedError::new(
                     ErrorCode::InvalidSql,
-                    "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)",
+                    "ShuffleMode::ObjectStore requires an explicit shuffle_uri (--shuffle-uri <s3://...>, GOOSE_SHUFFLE_URI, or [server].shuffle_uri), or use direct-tcp",
                 ))
             })?;
             Ok(ResolvedShuffleSpec::Always(ObjectStoreShuffleSpec {
@@ -349,7 +349,7 @@ fn resolve_object_store_shuffle(
             } else if tunnel_only_multi {
                 exn::bail!(DistributedError::new(
                     ErrorCode::InvalidSql,
-                    "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle",
+                    "Multi-worker queries on tunnel-only workers require an explicit --shuffle-uri <s3://...> (GOOSE_SHUFFLE_URI or [server].shuffle_uri) for object-store shuffle, or use direct-tcp",
                 ));
             } else if let Some(uri) = configured_uri {
                 Ok(ResolvedShuffleSpec::AutoMemoryOffload(

@@ -265,6 +265,30 @@ pub struct IcebergCatalogWrite {
     pub base: Option<(String, String)>,
 }
 
+/// Prior revision of an existing generic table entry in a CAS catalog (`_catalog/tables/`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CasGenericCatalogBase {
+    pub etag: String,
+    pub table_uuid: String,
+    pub format: String,
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
+    pub properties: BTreeMap<String, String>,
+}
+
+/// Bound CAS catalog publication target for non-Iceberg generic format tables
+/// (`_catalog/tables/<ns>/<table>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CasGenericCatalogWrite {
+    pub warehouse: String,
+    pub namespace: Vec<String>,
+    pub name: String,
+    pub base: Option<CasGenericCatalogBase>,
+    /// `true` for `INSERT` / `INSERT OVERWRITE` against an existing generic table (enforces
+    /// `goose.managed_by` ownership without rewriting the pointer); `false` for `CREATE` /
+    /// `CREATE OR REPLACE` (publishes or CAS-replaces the pointer in `_catalog/tables/`).
+    pub is_dml_write: bool,
+}
+
 /// Bound partition spec and table identity inherited from an existing Iceberg table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct IcebergBaseSpec {
@@ -274,7 +298,7 @@ pub struct IcebergBaseSpec {
     pub table_uuid: Box<str>,
 }
 
-/// Optimistic concurrency precondition checked against an Iceberg table's current snapshot.
+/// Optimistic concurrency precondition checked against a table's current version at commit.
 #[derive(
     Debug,
     Clone,
@@ -287,17 +311,17 @@ pub struct IcebergBaseSpec {
     rkyv::Serialize,
     rkyv::Deserialize,
 )]
-pub enum IcebergSnapshotPrecondition {
-    /// No snapshot precondition is checked.
+pub enum CommitPrecondition {
+    /// No version precondition is checked.
     #[default]
     Unchecked,
-    /// Require the table to have no current snapshot (new or empty table).
+    /// Require the table to have no current version (new or empty table).
     RequireEmpty,
-    /// Require `current_snapshot_id == Some(id)`.
-    RequireSnapshot(i64),
+    /// Require `current_version == Some(version)`.
+    RequireVersion(i64),
 }
 
-impl IcebergSnapshotPrecondition {
+impl CommitPrecondition {
     pub fn is_checked(self) -> bool {
         !matches!(self, Self::Unchecked)
     }
@@ -306,19 +330,38 @@ impl IcebergSnapshotPrecondition {
         matches!(self, Self::Unchecked)
     }
 
-    pub fn expected_snapshot(self) -> Option<Option<i64>> {
+    pub fn expected_version(self) -> Option<Option<i64>> {
         match self {
             Self::Unchecked => None,
             Self::RequireEmpty => Some(None),
-            Self::RequireSnapshot(id) => Some(Some(id)),
+            Self::RequireVersion(id) => Some(Some(id)),
         }
     }
 
     pub fn from_expected(expected: Option<i64>) -> Self {
         match expected {
             None => Self::RequireEmpty,
-            Some(id) => Self::RequireSnapshot(id),
+            Some(id) => Self::RequireVersion(id),
         }
+    }
+}
+
+/// Format-neutral commit governance attached to a mutating table write.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitGovernance {
+    pub write_origin: WriteOriginWire,
+    pub expected_version: CommitPrecondition,
+    pub commit_properties: BTreeMap<String, String>,
+    pub idempotency_key: Option<String>,
+}
+
+impl CommitGovernance {
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref().or_else(|| {
+            self.commit_properties
+                .get(SinkOptions::IDEMPOTENCY_KEY)
+                .map(String::as_str)
+        })
     }
 }
 
@@ -358,7 +401,7 @@ impl IcebergTemporalType {
     }
 }
 
-/// Identity of the writer of an Iceberg table mutation. Storage checks it against the
+/// Identity of the writer of a table mutation. Storage checks it against the
 /// `goose.managed_by` property of the table before every commit or maintenance action.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -423,11 +466,12 @@ pub struct SinkOptions {
     /// A named SQL table bound to an explicit LOCATION follows that path across writes.
     pub explicit_location: bool,
     pub iceberg_catalog: Option<Box<IcebergCatalogWrite>>,
+    pub cas_generic_catalog: Option<Box<CasGenericCatalogWrite>>,
     /// Complete spec for transformed or renamed fields. Plain identity partitions use
     /// partition_by.
     pub iceberg_partitions: Vec<crate::PartitionConfig>,
     /// Bound partition spec and table identity inherited from an existing Iceberg table.
-    pub iceberg_base_spec: Option<IcebergBaseSpec>,
+    pub iceberg_base_spec: Option<Box<IcebergBaseSpec>>,
     /// Explicit declarations and inherited types. An inferred timestamp has no entry.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
@@ -443,22 +487,25 @@ pub struct SinkOptions {
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub column_options: BTreeMap<String, ColumnWriteOptions>,
     /// Table selected inside a Goose container by COPY. Catalog writes use SinkSpec::table_name.
-    pub goose_table: Option<String>,
+    pub goose_table: Option<Box<str>>,
     /// Iceberg format version when `SinkFormat::Iceberg` (None defaults to v3; supports 2 or 3).
     pub format_version: Option<u8>,
-    /// Optimistic concurrency precondition for Iceberg commits.
-    pub iceberg_expected_snapshot: IcebergSnapshotPrecondition,
-    /// Custom key/value entries merged into the committed Iceberg `snapshot.summary`.
+    /// Optimistic concurrency precondition checked at commit.
+    pub expected_version: CommitPrecondition,
+    /// Custom key/value entries attached to a table commit (for example Iceberg
+    /// `snapshot.summary`).
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
-    pub iceberg_summary_properties: BTreeMap<String, String>,
+    pub commit_properties: BTreeMap<String, String>,
+    /// Optional caller-supplied commit idempotency token (`goose.idempotency_key`).
+    pub idempotency_key: Option<Box<str>>,
     /// Driver-specific options for a registered custom format.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub format_options: BTreeMap<String, String>,
-    /// Writer identity checked against the ownership of an existing Iceberg table.
+    /// Writer identity checked against `goose.managed_by` ownership on existing or created tables.
     pub write_origin: WriteOriginWire,
-    /// Iceberg property updates. A missing value removes the key on replacement.
+    /// Catalog table property updates. A missing value removes the key on replacement.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
-    pub iceberg_table_properties: BTreeMap<String, Option<String>>,
+    pub table_properties: BTreeMap<String, Option<String>>,
 }
 
 impl SinkOptions {
@@ -510,67 +557,84 @@ impl SinkOptions {
         self
     }
 
-    /// Requires the Iceberg table's current snapshot to satisfy `precondition` atomically at
-    /// commit.
-    pub fn with_iceberg_expected_snapshot(
-        mut self,
-        precondition: IcebergSnapshotPrecondition,
-    ) -> Self {
-        self.iceberg_expected_snapshot = precondition;
+    /// Requires the table's current version to satisfy `precondition` atomically at commit.
+    pub fn with_expected_version(mut self, precondition: CommitPrecondition) -> Self {
+        self.expected_version = precondition;
         self
     }
 
-    /// Adds a custom key/value property to the committed Iceberg `snapshot.summary`.
-    pub fn with_iceberg_summary_property(
+    /// Adds a custom key/value property to the commit metadata (such as Iceberg
+    /// `snapshot.summary`).
+    pub fn with_commit_property(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.iceberg_summary_properties
-            .insert(key.into(), value.into());
+        let key = key.into();
+        let value = value.into();
+        if key == Self::IDEMPOTENCY_KEY {
+            self.idempotency_key = Some(value.as_str().into());
+        }
+        self.commit_properties.insert(key, value);
         self
     }
 
-    /// Sets the storage-level Iceberg snapshot idempotency token (`goose.idempotency_key`).
+    /// Sets the storage-level commit idempotency token (`goose.idempotency_key`).
     ///
-    /// Commits carrying a token that already exists in recent table snapshot history return the
-    /// committed snapshot cleanly instead of double-appending.
-    pub fn with_iceberg_idempotency_key(mut self, key: impl Into<String>) -> Self {
-        self.iceberg_summary_properties
-            .insert(Self::ICEBERG_IDEMPOTENCY_KEY.to_owned(), key.into());
+    /// Commits carrying a token that already exists in recent table commit history return the
+    /// committed version cleanly instead of double-appending.
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into().into_boxed_str());
         self
     }
 
-    /// Returns the optional storage-level Iceberg snapshot idempotency token, if configured.
-    pub fn iceberg_idempotency_key(&self) -> Option<&str> {
-        self.iceberg_summary_properties
-            .get(Self::ICEBERG_IDEMPOTENCY_KEY)
-            .map(String::as_str)
+    /// Returns the optional storage-level commit idempotency token, if configured.
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref().or_else(|| {
+            self.commit_properties
+                .get(Self::IDEMPOTENCY_KEY)
+                .map(String::as_str)
+        })
     }
 
-    /// Identifies the writer for the Iceberg table ownership check.
+    /// Returns all commit properties including `goose.idempotency_key` when set.
+    pub fn effective_commit_properties(&self) -> BTreeMap<String, String> {
+        let mut out = self.commit_properties.clone();
+        if let Some(key) = self.idempotency_key.as_deref() {
+            out.entry(Self::IDEMPOTENCY_KEY.to_owned())
+                .or_insert_with(|| key.to_owned());
+        }
+        out
+    }
+
+    /// Snapshots format-neutral commit governance settings carried by this sink.
+    pub fn commit_governance(&self) -> CommitGovernance {
+        CommitGovernance {
+            write_origin: self.write_origin.clone(),
+            expected_version: self.expected_version,
+            commit_properties: self.commit_properties.clone(),
+            idempotency_key: self.idempotency_key.as_deref().map(str::to_owned),
+        }
+    }
+
+    /// Identifies the writer for the `goose.managed_by` table ownership check.
     pub fn with_write_origin(mut self, origin: WriteOriginWire) -> Self {
         self.write_origin = origin;
         self
     }
 
-    /// Adds a property applied when creating or replacing an Iceberg table.
-    pub fn with_iceberg_table_property(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
-        self.iceberg_table_properties
-            .insert(key.into(), Some(value.into()));
+    /// Adds a property applied when creating or replacing a catalog table.
+    pub fn with_table_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.table_properties.insert(key.into(), Some(value.into()));
         self
     }
 
-    /// Adds properties applied when creating or replacing an Iceberg table.
-    pub fn with_iceberg_table_properties(
+    /// Adds properties applied when creating or replacing a catalog table.
+    pub fn with_table_properties(
         mut self,
         properties: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        self.iceberg_table_properties.extend(
+        self.table_properties.extend(
             properties
                 .into_iter()
                 .map(|(key, value)| (key, Some(value))),
@@ -587,15 +651,17 @@ impl SinkOptions {
     pub const MAX_FORMAT_OPTION_KEY_BYTES: usize = 1024;
     pub const MAX_FORMAT_OPTION_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_FORMAT_OPTION_TOTAL_BYTES: usize = 1024 * 1024;
-    pub const MAX_ICEBERG_SUMMARY_PROPERTIES: usize = 128;
-    pub const MAX_ICEBERG_SUMMARY_KEY_BYTES: usize = 1024;
-    pub const MAX_ICEBERG_SUMMARY_VALUE_BYTES: usize = 64 * 1024;
-    pub const MAX_ICEBERG_SUMMARY_TOTAL_BYTES: usize = 256 * 1024;
-    /// Custom snapshot summary key recording a caller-supplied commit idempotency token.
-    pub const ICEBERG_IDEMPOTENCY_KEY: &'static str = "goose.idempotency_key";
-    pub const MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES: usize = 1024;
+    pub const MAX_COMMIT_PROPERTIES: usize = 128;
+    pub const MAX_COMMIT_PROPERTY_KEY_BYTES: usize = 1024;
+    pub const MAX_COMMIT_PROPERTY_VALUE_BYTES: usize = 64 * 1024;
+    pub const MAX_COMMIT_PROPERTY_TOTAL_BYTES: usize = 256 * 1024;
+    /// Table property key recording a managed writer component (`goose.managed_by`).
+    pub const MANAGED_BY_PROPERTY: &'static str = "goose.managed_by";
+    /// Commit metadata key recording a caller-supplied commit idempotency token.
+    pub const IDEMPOTENCY_KEY: &'static str = "goose.idempotency_key";
+    pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 1024;
 
-    pub fn is_reserved_iceberg_summary_key(key: &str) -> bool {
+    pub fn is_reserved_commit_property_key(key: &str) -> bool {
         matches!(
             key,
             "operation"
@@ -636,63 +702,90 @@ impl SinkOptions {
         )
     }
 
-    pub fn validate_iceberg_expected_snapshot(&self) -> Result<(), IrError> {
-        if let IcebergSnapshotPrecondition::RequireSnapshot(id) = self.iceberg_expected_snapshot
+    pub fn unsupported_expected_version_error(
+        table_name: Option<&str>,
+        format: &SinkFormat,
+    ) -> IrError {
+        match table_name.filter(|name| !name.is_empty()) {
+            Some(name) => IrError::invalid_sql(format!(
+                "Table '{name}' (format '{}') does not support expected_version commit preconditions",
+                format.as_str()
+            )),
+            None => IrError::invalid_sql(format!(
+                "Format '{}' does not support expected_version commit preconditions",
+                format.as_str()
+            )),
+        }
+    }
+
+    pub fn validate_expected_version(&self) -> Result<(), IrError> {
+        if let CommitPrecondition::RequireVersion(id) = self.expected_version
             && id < 0
         {
             return Err(IrError::invalid_sql(format!(
-                "Option 'expected_snapshot_id' must be >= 0 or NULL, got {id}"
+                "Option 'expected_version' must be >= 0 or NULL, got {id}"
             )));
         }
         Ok(())
     }
 
-    pub fn validate_iceberg_summary_entry(key: &str, value: &str) -> Result<(), IrError> {
+    pub fn validate_idempotency_key_value(value: &str) -> Result<(), IrError> {
+        if value.is_empty()
+            || value.trim() != value
+            || value.len() > Self::MAX_IDEMPOTENCY_KEY_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(IrError::invalid_sql(format!(
+                "Invalid commit idempotency key value for '{}'",
+                Self::IDEMPOTENCY_KEY
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_commit_property_entry(key: &str, value: &str) -> Result<(), IrError> {
         if key.is_empty()
             || key.trim() != key
-            || key.len() > Self::MAX_ICEBERG_SUMMARY_KEY_BYTES
+            || key.len() > Self::MAX_COMMIT_PROPERTY_KEY_BYTES
             || key.chars().any(char::is_control)
         {
             return Err(IrError::invalid_sql(format!(
-                "Invalid Iceberg snapshot summary key '{key}'"
+                "Invalid commit property key '{key}'"
             )));
         }
-        if Self::is_reserved_iceberg_summary_key(key) {
+        if Self::is_reserved_commit_property_key(key) {
             return Err(IrError::invalid_sql(format!(
-                "Cannot overwrite reserved Iceberg snapshot summary key '{key}'"
+                "Cannot overwrite reserved commit summary key '{key}'"
             )));
         }
-        if value.is_empty() || value.len() > Self::MAX_ICEBERG_SUMMARY_VALUE_BYTES {
+        if value.is_empty() || value.len() > Self::MAX_COMMIT_PROPERTY_VALUE_BYTES {
             return Err(IrError::invalid_sql(format!(
-                "Invalid Iceberg snapshot summary value for key '{key}'"
+                "Invalid commit property value for key '{key}'"
             )));
         }
-        if key == Self::ICEBERG_IDEMPOTENCY_KEY
-            && (value.trim() != value
-                || value.len() > Self::MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES
-                || value.chars().any(char::is_control))
-        {
-            return Err(IrError::invalid_sql(format!(
-                "Invalid Iceberg idempotency key value for '{key}'"
-            )));
+        if key == Self::IDEMPOTENCY_KEY {
+            Self::validate_idempotency_key_value(value)?;
         }
         Ok(())
     }
 
-    pub fn validate_iceberg_summary_properties(&self) -> Result<(), IrError> {
-        if self.iceberg_summary_properties.len() > Self::MAX_ICEBERG_SUMMARY_PROPERTIES {
+    pub fn validate_commit_properties(&self) -> Result<(), IrError> {
+        if let Some(key) = self.idempotency_key.as_deref() {
+            Self::validate_idempotency_key_value(key)?;
+        }
+        if self.commit_properties.len() > Self::MAX_COMMIT_PROPERTIES {
             return Err(IrError::invalid_sql(format!(
-                "Iceberg commit supports at most {} custom snapshot summary properties",
-                Self::MAX_ICEBERG_SUMMARY_PROPERTIES
+                "Commit supports at most {} custom commit properties",
+                Self::MAX_COMMIT_PROPERTIES
             )));
         }
         let mut total_bytes = 0usize;
-        for (key, value) in &self.iceberg_summary_properties {
-            Self::validate_iceberg_summary_entry(key, value)?;
+        for (key, value) in &self.commit_properties {
+            Self::validate_commit_property_entry(key, value)?;
             total_bytes = total_bytes.saturating_add(key.len() + value.len());
-            if total_bytes > Self::MAX_ICEBERG_SUMMARY_TOTAL_BYTES {
+            if total_bytes > Self::MAX_COMMIT_PROPERTY_TOTAL_BYTES {
                 return Err(IrError::invalid_sql(
-                    "Iceberg custom snapshot summary properties exceed total byte limit",
+                    "Custom commit properties exceed total byte limit",
                 ));
             }
         }
@@ -785,6 +878,14 @@ impl SinkOptions {
     }
 
     pub fn validate_format_options(&self, format: &SinkFormat) -> Result<(), IrError> {
+        self.validate_format_options_for_table(None, format)
+    }
+
+    pub fn validate_format_options_for_table(
+        &self,
+        table_name: Option<&str>,
+        format: &SinkFormat,
+    ) -> Result<(), IrError> {
         if self.page_rows.is_some()
             && !matches!(format, SinkFormat::Goose | SinkFormat::Iceberg)
             && format.custom_driver().is_none()
@@ -793,21 +894,28 @@ impl SinkOptions {
                 "Option 'page_rows' is only supported for FORMAT GOOSE or ICEBERG",
             ));
         }
-        if self.iceberg_expected_snapshot.is_checked() {
+        if self.expected_version.is_checked() {
+            self.validate_expected_version()?;
             if *format != SinkFormat::Iceberg {
-                return Err(IrError::invalid_sql(
-                    "Option 'expected_snapshot_id' requires FORMAT ICEBERG",
-                ));
+                return Err(Self::unsupported_expected_version_error(table_name, format));
             }
-            self.validate_iceberg_expected_snapshot()?;
         }
-        if !self.iceberg_summary_properties.is_empty() {
+        if !self.commit_properties.is_empty() {
+            self.validate_commit_properties()?;
             if *format != SinkFormat::Iceberg {
-                return Err(IrError::invalid_sql(
-                    "Iceberg snapshot summary options ('summary.*') require FORMAT ICEBERG",
-                ));
+                return Err(match table_name.filter(|name| !name.is_empty()) {
+                    Some(name) => IrError::invalid_sql(format!(
+                        "Table '{name}' (format '{}') does not support commit.* summary properties",
+                        format.as_str()
+                    )),
+                    None => IrError::invalid_sql(format!(
+                        "Commit summary options ('commit.*' / 'summary.*') are not supported for format '{}'",
+                        format.as_str()
+                    )),
+                });
             }
-            self.validate_iceberg_summary_properties()?;
+        } else if self.idempotency_key.is_some() {
+            self.validate_commit_properties()?;
         }
         if self.format_options.is_empty() {
             return Ok(());

@@ -258,3 +258,73 @@ internal=true"#,
         );
     }
 }
+
+#[test]
+fn remote_warehouse_never_derives_implicit_goose_shuffle_uri() {
+    // 1. Remote warehouse with shuffle_uri: None never derives `<warehouse>/_goose_shuffle`, and
+    //    direct-TCP multi-worker Auto execution runs without shuffle_credentials.
+    let auto_control = ControlPlane::new(ControlPlaneConfig {
+        warehouse_location: Some("s3://prod-lake/warehouse".into()),
+        shuffle_mode: goose_exec::ShuffleMode::Auto,
+        shuffle_uri: None,
+        ..Default::default()
+    });
+    let auto_session = auto_control.session_overlay();
+    let mut tcp_cfg = auto_session
+        .catalog
+        .read_session()
+        .config()
+        .clone()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+        });
+    assert_eq!(tcp_cfg.shuffle_uri, None);
+    auto_session
+        .configure_shuffle_for_test(&mut tcp_cfg)
+        .unwrap();
+    assert_eq!(tcp_cfg.shuffle_uri, None);
+    assert!(tcp_cfg.shuffle_credentials.is_empty());
+
+    // 2. Explicit ShuffleMode::ObjectStore without shuffle_uri fails with an actionable error.
+    let obj_control = ControlPlane::new(ControlPlaneConfig {
+        warehouse_location: Some("s3://prod-lake/warehouse".into()),
+        shuffle_mode: goose_exec::ShuffleMode::ObjectStore,
+        shuffle_uri: None,
+        ..Default::default()
+    });
+    let obj_session = obj_control.session_overlay();
+    let mut obj_cfg = obj_session
+        .catalog
+        .read_session()
+        .config()
+        .clone()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+        });
+    let obj_err = obj_session
+        .configure_shuffle_for_test(&mut obj_cfg)
+        .unwrap_err();
+    assert!(
+        obj_err.message.contains("--shuffle-uri") && obj_err.message.contains("direct-tcp"),
+        "expected actionable shuffle_uri error, got: {}",
+        obj_err.message
+    );
+
+    // 3. Multi-worker tunnel topology under ShuffleMode::Auto without shuffle_uri also fails fast.
+    let mut tunnel_cfg = auto_session
+        .catalog
+        .read_session()
+        .config()
+        .clone()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec!["tunnel://tw-1#1".into(), "tunnel://tw-2#2".into()],
+        });
+    let tunnel_err = auto_session
+        .configure_shuffle_for_test(&mut tunnel_cfg)
+        .unwrap_err();
+    assert!(
+        tunnel_err.message.contains("--shuffle-uri") && tunnel_err.message.contains("direct-tcp"),
+        "expected actionable multi-worker tunnel shuffle_uri error, got: {}",
+        tunnel_err.message
+    );
+}

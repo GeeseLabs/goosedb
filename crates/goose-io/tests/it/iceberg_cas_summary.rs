@@ -25,10 +25,10 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::IcebergCommitMode;
 use goose_io::iceberg::IcebergStagedFile;
 use goose_io::write_parquet_file;
+use goose_ir::CommitPrecondition;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
-use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
@@ -108,9 +108,9 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     // 1. Initial commit on non-existent table requires expected_snapshot_id = None.
     let f1 = stage_parquet(&staging, "part-1.parquet", &[1, 2], &["a", "b"]);
     let opts1 = SinkOptions::default()
-        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-        .with_iceberg_summary_property("my.checkpoint", "100")
-        .with_iceberg_summary_property("my.source", "src-a");
+        .with_expected_version(CommitPrecondition::RequireEmpty)
+        .with_commit_property("my.checkpoint", "100")
+        .with_commit_property("my.source", "src-a");
     let res1 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
         &schema,
@@ -144,8 +144,7 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_stale_none],
         IcebergCommitMode::Append,
-        &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireEmpty),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
@@ -162,9 +161,8 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_wrong],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_expected_snapshot(
-            IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id + 999),
-        ),
+        &SinkOptions::default()
+            .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id + 999)),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
@@ -172,10 +170,8 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     // 4. Matching expected_snapshot_id appends and updates custom summary properties.
     let f2 = stage_parquet(&staging, "part-2.parquet", &[3, 4, 5], &["c", "d", "e"]);
     let opts2 = SinkOptions::default()
-        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-            res1.snapshot_id,
-        ))
-        .with_iceberg_summary_property("my.checkpoint", "200");
+        .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id))
+        .with_commit_property("my.checkpoint", "200");
     let res2 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
         &schema,
@@ -206,19 +202,16 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_ov_stale],
         IcebergCommitMode::Overwrite,
-        &SinkOptions::default().with_iceberg_expected_snapshot(
-            IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id),
-        ),
+        &SinkOptions::default()
+            .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id)),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
 
     let f3 = stage_parquet(&staging, "part-3.parquet", &[10], &["z"]);
     let opts3 = SinkOptions::default()
-        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-            res2.snapshot_id,
-        ))
-        .with_iceberg_summary_property("my.checkpoint", "300");
+        .with_expected_version(CommitPrecondition::RequireVersion(res2.snapshot_id))
+        .with_commit_property("my.checkpoint", "300");
     let res3 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
         &schema,
@@ -257,8 +250,8 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[f1],
         IcebergCommitMode::Overwrite,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-            .with_iceberg_summary_property("watermark.v", "10"),
+            .with_expected_version(CommitPrecondition::RequireEmpty)
+            .with_commit_property("watermark.v", "10"),
     )
     .unwrap();
 
@@ -270,10 +263,8 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                res1.snapshot_id,
-            ))
-            .with_iceberg_summary_property("watermark.v", "20"),
+            .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id))
+            .with_commit_property("watermark.v", "20"),
     )
     .unwrap();
     assert_ne!(res2.snapshot_id, res1.snapshot_id);
@@ -307,10 +298,8 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                res1.snapshot_id,
-            ))
-            .with_iceberg_summary_property("watermark.v", "30"),
+            .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id))
+            .with_commit_property("watermark.v", "30"),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
@@ -340,7 +329,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
             &[],
             &[],
             IcebergCommitMode::Overwrite,
-            &SinkOptions::default().with_iceberg_summary_property(reserved, "fake"),
+            &SinkOptions::default().with_commit_property(reserved, "fake"),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSql, "reserved key '{reserved}'");
@@ -358,7 +347,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
             &[],
             &[],
             IcebergCommitMode::Overwrite,
-            &SinkOptions::default().with_iceberg_summary_property(bad_k, bad_v),
+            &SinkOptions::default().with_commit_property(bad_k, bad_v),
         )
         .unwrap_err();
         assert_eq!(
@@ -374,8 +363,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &[],
         &[],
         IcebergCommitMode::Overwrite,
-        &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(-1)),
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireVersion(-1)),
     )
     .unwrap_err();
     assert_eq!(neg_err.code, ErrorCode::InvalidSql);
@@ -385,7 +373,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &table_dir.to_string_lossy(),
         &schema,
         &[],
-        &SinkOptions::default().with_iceberg_summary_property("k", "v"),
+        &SinkOptions::default().with_commit_property("k", "v"),
         false,
         &StorageCredentials::default(),
     )
@@ -397,8 +385,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &table_dir.to_string_lossy(),
         &schema,
         &[],
-        &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(42)),
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireVersion(42)),
         false,
         &StorageCredentials::default(),
     )
@@ -409,8 +396,7 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &table_dir.to_string_lossy(),
         &schema,
         &[],
-        &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireEmpty),
         false,
         &StorageCredentials::default(),
     )
@@ -420,20 +406,20 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
 #[test]
 fn sink_config_serde_roundtrips_expected_snapshot_and_summary() {
     for expected in [
-        IcebergSnapshotPrecondition::Unchecked,
-        IcebergSnapshotPrecondition::RequireEmpty,
-        IcebergSnapshotPrecondition::RequireSnapshot(42),
+        CommitPrecondition::Unchecked,
+        CommitPrecondition::RequireEmpty,
+        CommitPrecondition::RequireVersion(42),
     ] {
         let mut cfg = SinkConfig::new("/tmp/tbl");
-        cfg.iceberg_expected_snapshot = expected;
-        cfg.iceberg_summary_properties
+        cfg.expected_version = expected;
+        cfg.commit_properties
             .insert("cursor.id".into(), "77".into());
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: SinkConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.iceberg_expected_snapshot, expected);
+        assert_eq!(decoded.expected_version, expected);
         assert_eq!(
             decoded
-                .iceberg_summary_properties
+                .commit_properties
                 .get("cursor.id")
                 .map(String::as_str),
             Some("77")
@@ -464,8 +450,8 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f1],
             SinkWriteMode::Overwrite,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-                .with_iceberg_summary_property("cursor.offset", "10"),
+                .with_expected_version(CommitPrecondition::RequireEmpty)
+                .with_commit_property("cursor.offset", "10"),
             &creds,
         )
         .unwrap();
@@ -499,7 +485,7 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[],
             &[f_stale],
             SinkWriteMode::Append,
-            &SinkOptions::default().with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id + 7)),
+            &SinkOptions::default().with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id + 7)),
             &creds,
         )
         .unwrap_err();
@@ -519,8 +505,8 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f2],
             SinkWriteMode::Append,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id))
-                .with_iceberg_summary_property("cursor.offset", "20"),
+                .with_expected_version(CommitPrecondition::RequireVersion(res1.snapshot_id))
+                .with_commit_property("cursor.offset", "20"),
             &creds,
         )
         .unwrap();
@@ -550,8 +536,8 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f3],
             SinkWriteMode::Append,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res2.snapshot_id))
-                .with_iceberg_summary_property("cursor.offset", "30"),
+                .with_expected_version(CommitPrecondition::RequireVersion(res2.snapshot_id))
+                .with_commit_property("cursor.offset", "30"),
             &creds,
         )
         .unwrap_err();
@@ -721,9 +707,9 @@ fn compaction_and_manifest_rewrite_preserve_custom_summary_and_strip_stale_metri
         &[stage_parquet(&staging, "p1.parquet", &[1, 2], &["a", "b"])],
         IcebergCommitMode::Overwrite,
         &SinkOptions::default()
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:10")
-            .with_iceberg_summary_property("gooseflow.refresh_mode", "full")
-            .with_iceberg_summary_property("custom.owner", "team-a"),
+            .with_commit_property("gooseflow.upstream_watermarks", "raw:10")
+            .with_commit_property("gooseflow.refresh_mode", "full")
+            .with_commit_property("custom.owner", "team-a"),
     )
     .unwrap();
     let _s2 = IcebergTableWriter::commit_parquet_files_with_options(
@@ -733,12 +719,10 @@ fn compaction_and_manifest_rewrite_preserve_custom_summary_and_strip_stale_metri
         &[stage_parquet(&staging, "p2.parquet", &[3, 4], &["c", "d"])],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                s1.snapshot_id,
-            ))
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:20")
-            .with_iceberg_summary_property("gooseflow.refresh_mode", "incremental")
-            .with_iceberg_summary_property("custom.owner", "team-a"),
+            .with_expected_version(CommitPrecondition::RequireVersion(s1.snapshot_id))
+            .with_commit_property("gooseflow.upstream_watermarks", "raw:20")
+            .with_commit_property("gooseflow.refresh_mode", "incremental")
+            .with_commit_property("custom.owner", "team-a"),
     )
     .unwrap();
 
@@ -826,8 +810,7 @@ fn compaction_and_manifest_rewrite_preserve_custom_summary_and_strip_stale_metri
         &[],
         &[stage_parquet(&staging, "p3.parquet", &[5], &["e"])],
         IcebergCommitMode::Append,
-        &SinkOptions::default()
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:30"),
+        &SinkOptions::default().with_commit_property("gooseflow.upstream_watermarks", "raw:30"),
     )
     .unwrap();
     let config = goose_io::DataCompactionConfig::default();
@@ -865,8 +848,7 @@ fn compaction_and_manifest_rewrite_preserve_custom_summary_and_strip_stale_metri
         &[],
         &[stage_parquet(&staging, "p4.parquet", &[6], &["f"])],
         IcebergCommitMode::Append,
-        &SinkOptions::default()
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:40"),
+        &SinkOptions::default().with_commit_property("gooseflow.upstream_watermarks", "raw:40"),
     )
     .unwrap();
     let rebased = goose_io::commit_data_compaction(&stale_plan, outcomes).unwrap();
@@ -898,8 +880,7 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[],
         &[stage_parquet(&staging, "a1.parquet", &[1, 2], &["a", "b"])],
         IcebergCommitMode::Overwrite,
-        &SinkOptions::default()
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:1"),
+        &SinkOptions::default().with_commit_property("gooseflow.upstream_watermarks", "src:1"),
     )
     .unwrap();
     let s2 = IcebergTableWriter::commit_parquet_files_with_options(
@@ -909,10 +890,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[stage_parquet(&staging, "a2.parquet", &[3, 4], &["c", "d"])],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                s1.snapshot_id,
-            ))
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:2"),
+            .with_expected_version(CommitPrecondition::RequireVersion(s1.snapshot_id))
+            .with_commit_property("gooseflow.upstream_watermarks", "src:2"),
     )
     .unwrap();
 
@@ -931,8 +910,7 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[],
         &[stage_parquet(&staging, "empty_err.parquet", &[99], &["x"])],
         IcebergCommitMode::Append,
-        &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireEmpty),
     )
     .unwrap_err();
     assert_eq!(empty_err.code, ErrorCode::CasConflict);
@@ -944,9 +922,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[],
         &[stage_parquet(&staging, "stale_s1.parquet", &[99], &["x"])],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_expected_snapshot(
-            IcebergSnapshotPrecondition::RequireSnapshot(s1.snapshot_id),
-        ),
+        &SinkOptions::default()
+            .with_expected_version(CommitPrecondition::RequireVersion(s1.snapshot_id)),
     )
     .unwrap_err();
     assert_eq!(stale_append_err.code, ErrorCode::CasConflict);
@@ -960,10 +937,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[stage_parquet(&staging, "a3.parquet", &[5], &["e"])],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                s2.snapshot_id,
-            ))
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:3"),
+            .with_expected_version(CommitPrecondition::RequireVersion(s2.snapshot_id))
+            .with_commit_property("gooseflow.upstream_watermarks", "src:3"),
     )
     .unwrap();
     let meta3 = load_local_metadata(&table_dir);
@@ -1000,9 +975,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         &[],
         &[stage_parquet(&staging, "schema_err.parquet", &[6], &["f"])],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_expected_snapshot(
-            IcebergSnapshotPrecondition::RequireSnapshot(s3.snapshot_id),
-        ),
+        &SinkOptions::default()
+            .with_expected_version(CommitPrecondition::RequireVersion(s3.snapshot_id)),
     )
     .unwrap_err();
     assert_eq!(schema_err.code, ErrorCode::CasConflict);
@@ -1102,9 +1076,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
                 &["b"],
             )],
             IcebergCommitMode::Append,
-            &SinkOptions::default().with_iceberg_expected_snapshot(
-                IcebergSnapshotPrecondition::RequireSnapshot(base.snapshot_id),
-            ),
+            &SinkOptions::default()
+                .with_expected_version(CommitPrecondition::RequireVersion(base.snapshot_id)),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::CasConflict, "case={case}");
@@ -1148,7 +1121,7 @@ async fn s3_cas_catalog_expected_snapshot_survives_compaction_and_rejects_append
             &[],
             &[stage_parquet(&staging, "c1.parquet", &[1, 2], &["a", "b"])],
             SinkWriteMode::Overwrite,
-            &bind(false).with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:1"),
+            &bind(false).with_commit_property("gooseflow.upstream_watermarks", "u:1"),
             &creds,
         )
         .unwrap();
@@ -1159,20 +1132,16 @@ async fn s3_cas_catalog_expected_snapshot_survives_compaction_and_rejects_append
             &[stage_parquet(&staging, "c2.parquet", &[3, 4], &["c", "d"])],
             SinkWriteMode::Append,
             &bind(true)
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                    s1.snapshot_id,
-                ))
-                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:2"),
+                .with_expected_version(CommitPrecondition::RequireVersion(s1.snapshot_id))
+                .with_commit_property("gooseflow.upstream_watermarks", "u:2"),
             &creds,
         )
         .unwrap();
 
         // Bind BEFORE compaction runs, then compact the catalog table.
         let bound_at_s2 = bind(true)
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                s2.snapshot_id,
-            ))
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:3");
+            .with_expected_version(CommitPrecondition::RequireVersion(s2.snapshot_id))
+            .with_commit_property("gooseflow.upstream_watermarks", "u:3");
 
         let target = goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
             warehouse: warehouse.clone(),
@@ -1264,9 +1233,7 @@ async fn s3_cas_catalog_expected_snapshot_survives_compaction_and_rejects_append
             &[],
             &[stage_parquet(&staging, "c4.parquet", &[6], &["f"])],
             SinkWriteMode::Append,
-            &bind(true).with_iceberg_expected_snapshot(
-                IcebergSnapshotPrecondition::RequireSnapshot(s2.snapshot_id),
-            ),
+            &bind(true).with_expected_version(CommitPrecondition::RequireVersion(s2.snapshot_id)),
             &creds,
         )
         .unwrap_err();
@@ -1288,7 +1255,7 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
     let schema = sample_schema();
 
     // 1. Invalid idempotency tokens are rejected with InvalidSql.
-    let too_long = "k".repeat(SinkOptions::MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES + 1);
+    let too_long = "k".repeat(SinkOptions::MAX_IDEMPOTENCY_KEY_BYTES + 1);
     for bad in ["", " leading", "trailing ", "bad\nkey", too_long.as_str()] {
         let err = IcebergTableWriter::commit_parquet_files_with_options(
             &table_dir,
@@ -1296,7 +1263,7 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
             &[],
             &[],
             IcebergCommitMode::Overwrite,
-            &SinkOptions::default().with_iceberg_idempotency_key(bad),
+            &SinkOptions::default().with_idempotency_key(bad),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSql, "bad={bad:?}");
@@ -1306,9 +1273,9 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
     //    up the uncommitted newly staged file instead of failing with AlreadyExists.
     let f1 = stage_parquet(&staging, "init.parquet", &[1, 2], &["a", "b"]);
     let opts1 = SinkOptions::default()
-        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-        .with_iceberg_idempotency_key("req-create-1")
-        .with_iceberg_table_property("goose.managed_by", "gooseflow")
+        .with_expected_version(CommitPrecondition::RequireEmpty)
+        .with_idempotency_key("req-create-1")
+        .with_table_property("goose.managed_by", "gooseflow")
         .with_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
     let r1 = IcebergTableWriter::commit_parquet_files_location_with_options(
         table_dir.to_str().unwrap(),
@@ -1329,7 +1296,7 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
         &[],
         &[f_unauth],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_idempotency_key("req-create-1"),
+        &SinkOptions::default().with_idempotency_key("req-create-1"),
     )
     .unwrap_err();
     assert_eq!(unauth_err.code, ErrorCode::AccessDenied);
@@ -1359,10 +1326,8 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
     //    append and compaction still returns the exact original snapshot without double-appending.
     let managed_origin = goose_ir::WriteOriginWire::Managed("gooseflow".into());
     let opts2 = SinkOptions::default()
-        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-            r1.snapshot_id,
-        ))
-        .with_iceberg_idempotency_key("req-app-2")
+        .with_expected_version(CommitPrecondition::RequireVersion(r1.snapshot_id))
+        .with_idempotency_key("req-app-2")
         .with_write_origin(managed_origin.clone());
     let r2 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
@@ -1381,7 +1346,7 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_idempotency_key("req-zero-3")
+            .with_idempotency_key("req-zero-3")
             .with_write_origin(managed_origin.clone()),
     )
     .unwrap();
@@ -1392,7 +1357,7 @@ fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_owner
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_idempotency_key("req-zero-3")
+            .with_idempotency_key("req-zero-3")
             .with_write_origin(managed_origin),
     )
     .unwrap();
@@ -1465,8 +1430,8 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
             .unwrap()
             .to_owned();
         let opts_w1 = SinkOptions::default()
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-            .with_iceberg_idempotency_key("remote-worker-1");
+            .with_expected_version(CommitPrecondition::RequireEmpty)
+            .with_idempotency_key("remote-worker-1");
         let committed = IcebergTableWriter::commit_parquet_files_location_with_options(
             &location,
             &schema,
@@ -1560,7 +1525,7 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
                             iceberg_catalog: Some(Box::new(binding)),
                             ..Default::default()
                         }
-                        .with_iceberg_idempotency_key("race-create-token");
+                        .with_idempotency_key("race-create-token");
                         barrier.wait();
                         IcebergTableWriter::commit_parquet_files_location_with_options(
                             cat_loc,
@@ -1598,8 +1563,8 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
         let sink_loc = format!("s3://{BUCKET}/idem-sink");
         let mut sink_cfg = SinkConfig::new(&sink_loc)
             .with_credentials(creds.clone())
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "sink-idem-1");
+            .with_expected_version(CommitPrecondition::RequireEmpty)
+            .with_commit_property(SinkOptions::IDEMPOTENCY_KEY, "sink-idem-1");
         sink_cfg.format = goose_io::SinkFormat::Iceberg;
         sink_cfg.write_mode = SinkWriteMode::ErrorIfExists;
         let run_sink = |cfg: &SinkConfig, loc: &str, run_name: &str| {
@@ -1632,7 +1597,7 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
         // Different idempotency key on ErrorIfExists must still fail prepare_remote_sink.
         let mut other_key_cfg = SinkConfig::new(&sink_loc)
             .with_credentials(creds.clone())
-            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "sink-idem-2");
+            .with_commit_property(SinkOptions::IDEMPOTENCY_KEY, "sink-idem-2");
         other_key_cfg.format = goose_io::SinkFormat::Iceberg;
         other_key_cfg.write_mode = SinkWriteMode::ErrorIfExists;
         assert_eq!(
@@ -1645,8 +1610,8 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
         // Local SinkConfig ErrorIfExists replay also passes commit_sink cleanly.
         let local_sink_dir = dir.path().join("local-idem-sink");
         let mut local_cfg = SinkConfig::new(&local_sink_dir)
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "local-sink-1");
+            .with_expected_version(CommitPrecondition::RequireEmpty)
+            .with_commit_property(SinkOptions::IDEMPOTENCY_KEY, "local-sink-1");
         local_cfg.format = goose_io::SinkFormat::Iceberg;
         local_cfg.write_mode = SinkWriteMode::ErrorIfExists;
         let run_local_sink = |run_name: &str| {
@@ -1683,11 +1648,8 @@ async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
         let ov_binding = catalog.bind_write(&ns, "events", &cat_loc, true).unwrap();
         let mut ov_cfg = SinkConfig::new(&cat_loc)
             .with_credentials(creds.clone())
-            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
-            .with_iceberg_summary_property(
-                SinkOptions::ICEBERG_IDEMPOTENCY_KEY,
-                "race-create-token",
-            );
+            .with_expected_version(CommitPrecondition::RequireEmpty)
+            .with_commit_property(SinkOptions::IDEMPOTENCY_KEY, "race-create-token");
         ov_cfg.format = goose_io::SinkFormat::Iceberg;
         ov_cfg.write_mode = SinkWriteMode::Overwrite;
         ov_cfg.iceberg_catalog = Some(ov_binding);
@@ -1749,7 +1711,7 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
                     iceberg_catalog: Some(Box::new(b1)),
                     ..Default::default()
                 }
-                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:1"),
+                .with_commit_property("gooseflow.upstream_watermarks", "raw:1"),
                 &creds,
             )
             .unwrap();
@@ -1764,10 +1726,8 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
                     iceberg_catalog: Some(Box::new(b2)),
                     ..Default::default()
                 }
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
-                    s1.snapshot_id,
-                ))
-                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:2"),
+                .with_expected_version(CommitPrecondition::RequireVersion(s1.snapshot_id))
+                .with_commit_property("gooseflow.upstream_watermarks", "raw:2"),
                 &creds,
             )
             .unwrap();
@@ -1777,7 +1737,7 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
     .await
     .unwrap();
 
-    // 1. Pause a pinned RequireSnapshot(s2) writer right at its S3-CAS pointer PUT; while paused,
+    // 1. Pause a pinned RequireVersion(s2) writer right at its S3-CAS pointer PUT; while paused,
     //    commit an OPTIMIZE pure `replace` compaction (`r1`). Releasing the writer must reload onto
     //    `r1` and commit cleanly instead of failing with CasConflict!
     let gate = state.pause_next("PUT", pointer_key);
@@ -1805,8 +1765,8 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
                     iceberg_catalog: Some(Box::new(binding)),
                     ..Default::default()
                 }
-                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(s2_id))
-                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:3"),
+                .with_expected_version(CommitPrecondition::RequireVersion(s2_id))
+                .with_commit_property("gooseflow.upstream_watermarks", "raw:3"),
                 &creds,
             )
         }
@@ -1893,7 +1853,7 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
     .await
     .unwrap();
 
-    // 2. Contrast: pause a RequireSnapshot(s3) writer at its pointer PUT; while paused, commit a
+    // 2. Contrast: pause a RequireVersion(s3) writer at its pointer PUT; while paused, commit a
     //    competing logical `Append` (`s4`). Releasing the writer MUST fail with CasConflict and
     //    clean up all uncommitted objects!
     let gate_append = state.pause_next("PUT", pointer_key);
@@ -1921,9 +1881,7 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
                     iceberg_catalog: Some(Box::new(binding)),
                     ..Default::default()
                 }
-                .with_iceberg_expected_snapshot(
-                    IcebergSnapshotPrecondition::RequireSnapshot(s3_id),
-                ),
+                .with_expected_version(CommitPrecondition::RequireVersion(s3_id)),
                 &creds,
             )
         }
@@ -1956,9 +1914,7 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
                     iceberg_catalog: Some(Box::new(binding)),
                     ..Default::default()
                 }
-                .with_iceberg_expected_snapshot(
-                    IcebergSnapshotPrecondition::RequireSnapshot(s3_id),
-                ),
+                .with_expected_version(CommitPrecondition::RequireVersion(s3_id)),
                 &creds,
             )
             .unwrap();
@@ -2010,16 +1966,13 @@ fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
     use goose_io::rewrite_manifests;
 
     // 1. SSOT parity between `goose-ir` and `goose-iceberg-spec`.
-    assert_eq!(
-        SinkOptions::ICEBERG_IDEMPOTENCY_KEY,
-        SUMMARY_IDEMPOTENCY_KEY
-    );
+    assert_eq!(SinkOptions::IDEMPOTENCY_KEY, SUMMARY_IDEMPOTENCY_KEY);
     for key in HEALTH_SUMMARY_KEYS {
         assert!(
-            SinkOptions::is_reserved_iceberg_summary_key(key),
+            SinkOptions::is_reserved_commit_property_key(key),
             "missing reserved health key: {key}"
         );
-        assert!(SinkOptions::validate_iceberg_summary_entry(key, "0").is_err());
+        assert!(SinkOptions::validate_commit_property_entry(key, "0").is_err());
     }
 
     let dir = TestDir::new("iceberg_health_lifecycle");
@@ -2039,7 +1992,7 @@ fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
             &[],
             &[f],
             IcebergCommitMode::Overwrite,
-            &SinkOptions::default().with_iceberg_summary_property(key, "99"),
+            &SinkOptions::default().with_commit_property(key, "99"),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSql, "{key}: {}", err.message);
@@ -2056,7 +2009,7 @@ fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
         );
         let opts = SinkOptions::default()
             .with_format_version(3)
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:4");
+            .with_commit_property("gooseflow.upstream_watermarks", "raw:4");
         let mode = if i == 0 {
             IcebergCommitMode::Overwrite
         } else {
@@ -2186,7 +2139,7 @@ fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
         IcebergCommitMode::Append,
         &SinkOptions::default()
             .with_format_version(3)
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:5"),
+            .with_commit_property("gooseflow.upstream_watermarks", "raw:5"),
     )
     .unwrap();
     let meta_after_append5 = load_local_metadata(&table_dir);
@@ -2300,7 +2253,7 @@ fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
         IcebergCommitMode::Append,
         &SinkOptions::default()
             .with_format_version(3)
-            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:6"),
+            .with_commit_property("gooseflow.upstream_watermarks", "raw:6"),
     )
     .unwrap();
     let rm = rewrite_manifests(&table_dir, 1 << 20).unwrap();

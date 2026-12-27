@@ -262,7 +262,10 @@ impl SessionContext {
         sink: &SinkSpec,
     ) -> exn::Result<(), DataFrameError> {
         let mut reserve = |destination| -> exn::Result<(), DataFrameError> {
-            let key = (destination, sink.options.goose_table.clone());
+            let key = (
+                destination,
+                sink.options.goose_table.as_deref().map(str::to_owned),
+            );
             if let Some(previous) = destinations.insert(key, name.to_owned()) {
                 exn::bail!(DataFrameError::invalid_sql(format!(
                     "Sample tables '{previous}' and '{name}' resolve to the same physical destination"
@@ -385,11 +388,10 @@ impl SessionContext {
             if overwrite {
                 sink.options.goose_table = provider
                     .goose_table_for_overwrite(name, &sink.target_path)
-                    .map_err(DataFrameError::from_sql)?;
+                    .map_err(DataFrameError::from_sql)?
+                    .map(Into::into);
             }
-            sink.options
-                .goose_table
-                .get_or_insert_with(|| leaf.to_owned());
+            sink.options.goose_table.get_or_insert_with(|| leaf.into());
         }
         if !temporary && sink.format != SinkFormat::Memory && sink.options.iceberg_catalog.is_none()
         {

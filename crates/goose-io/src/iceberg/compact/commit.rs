@@ -1192,7 +1192,7 @@ fn rewrite_manifests_once(
 fn carry_forward_custom_summary(prev: &HashMap<String, String>) -> HashMap<String, String> {
     prev.iter()
         .filter(|(key, _)| {
-            !goose_ir::SinkOptions::is_reserved_iceberg_summary_key(key)
+            !goose_ir::SinkOptions::is_reserved_commit_property_key(key)
                 && !goose_iceberg_spec::HEALTH_SUMMARY_KEYS.contains(&key.as_str())
                 && !key.starts_with("partitions.")
         })

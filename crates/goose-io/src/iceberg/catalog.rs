@@ -14,7 +14,7 @@
 
 //! Publication of table writes and maintenance actions through the catalog they are bound to.
 
-use goose_ir::IcebergSnapshotPrecondition;
+use goose_ir::CommitPrecondition;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
@@ -38,7 +38,7 @@ pub(crate) struct CatalogRebasePolicy<'a> {
     /// spec (used by unpinned `Append` writes).
     pub(crate) same_layout: bool,
     /// Optional optimistic CAS precondition allowing pure physical `replace` compaction chains.
-    pub(crate) expected_snapshot: IcebergSnapshotPrecondition,
+    pub(crate) expected_snapshot: CommitPrecondition,
     /// Optional `goose.idempotency_key` allowing an already-landed commit to resolve idempotently.
     pub(crate) idempotency_key: Option<&'a str>,
 }
@@ -46,7 +46,7 @@ pub(crate) struct CatalogRebasePolicy<'a> {
 impl CatalogRebasePolicy<'_> {
     pub(crate) const STRICT: Self = Self {
         same_layout: false,
-        expected_snapshot: IcebergSnapshotPrecondition::Unchecked,
+        expected_snapshot: CommitPrecondition::Unchecked,
         idempotency_key: None,
     };
 }

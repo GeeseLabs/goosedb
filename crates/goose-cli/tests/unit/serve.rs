@@ -48,3 +48,70 @@ fn parse_shuffle_compression_env_accepts_aliases_and_rejects_invalid() {
     );
     assert!(parse_shuffle_compression_env("lz4").is_err());
 }
+
+#[test]
+fn resolve_serve_config_requires_explicit_shuffle_uri_for_object_store_mode() {
+    use api::cli::Command;
+    use api::cli::parse_cli_from;
+    use api::config::ServerConfigFile;
+
+    // 1. `--shuffle-mode object-store` with a remote `--catalog` but no `--shuffle-uri` fails fast
+    //    without deriving `<warehouse>/_goose_shuffle`.
+    let cli = parse_cli_from([
+        "goose",
+        "serve",
+        "--insecure-no-auth",
+        "--catalog",
+        "s3://prod-lake/warehouse",
+        "--shuffle-mode",
+        "object-store",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected Serve command");
+    };
+    let err = match resolve_serve_config(&args, &ServerConfigFile::default()) {
+        Ok(_) => panic!("expected --shuffle-mode object-store without --shuffle-uri to fail"),
+        Err(err) => err,
+    };
+    let rendered = format!("{err}");
+    assert!(
+        rendered.contains("--shuffle-uri") && rendered.contains("direct-tcp"),
+        "expected actionable --shuffle-uri error, got: {rendered}"
+    );
+
+    // 2. `--shuffle-mode auto` with a remote `--catalog` succeeds and leaves `shuffle_uri` unset.
+    let auto_cli = parse_cli_from([
+        "goose",
+        "serve",
+        "--insecure-no-auth",
+        "--catalog",
+        "s3://prod-lake/warehouse",
+        "--shuffle-mode",
+        "auto",
+    ])
+    .unwrap();
+    let Command::Serve(auto_args) = auto_cli.command else {
+        panic!("expected Serve command");
+    };
+    let auto_resolved = resolve_serve_config(&auto_args, &ServerConfigFile::default()).unwrap();
+    assert!(auto_resolved.bearer.is_none());
+
+    // 3. `--shuffle-mode object-store --shuffle-uri s3://...` succeeds cleanly.
+    let ok_cli = parse_cli_from([
+        "goose",
+        "serve",
+        "--insecure-no-auth",
+        "--catalog",
+        "s3://prod-lake/warehouse",
+        "--shuffle-mode",
+        "object-store",
+        "--shuffle-uri",
+        "s3://prod-lake/shuffle-scratch",
+    ])
+    .unwrap();
+    let Command::Serve(ok_args) = ok_cli.command else {
+        panic!("expected Serve command");
+    };
+    assert!(resolve_serve_config(&ok_args, &ServerConfigFile::default()).is_ok());
+}

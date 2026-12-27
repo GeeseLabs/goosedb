@@ -105,54 +105,11 @@ impl SessionContext {
                     };
                     let name = self.write_temp_table(&name, schema, Vec::new(), mode)?;
                     format!("Created temporary table '{name}'")
-                } else if format == SinkFormat::Goose {
-                    let credentials = self
-                        .credentials_for_sink(&location, Some(&name))
-                        .map_err(DataFrameError::from_io)?;
-                    let goose_opts = goose_io::GooseWriteOptions::from_sink_options(&options);
-                    goose_opts
-                        .validate_for_schema(&schema)
-                        .map_err(DataFrameError::from_io)?;
-                    let mut config = goose_io::sink::SinkConfig::new(&location)
-                        .with_credentials(credentials.clone());
-                    config.format = goose_io::sink::SinkFormat::Goose;
-                    config.goose_options = Some(goose_opts);
-                    config.write_mode = if or_replace {
-                        goose_io::sink::SinkWriteMode::Overwrite
-                    } else {
-                        goose_io::sink::SinkWriteMode::ErrorIfExists
-                    };
-                    let created = goose_io::sink::commit_sink(&config, &schema, Vec::new());
-                    let msg = match created {
-                        Ok(_) => format!("Created table '{name}' at {location}"),
-                        Err(e) if if_not_exists && e.code == goose_ir::ErrorCode::CasConflict => {
-                            let _ = goose_io::BuiltinFileFormat::Goose
-                                .open(
-                                    &name,
-                                    &location,
-                                    credentials,
-                                    None,
-                                    None,
-                                    Default::default(),
-                                )
-                                .map_err(DataFrameError::from_io)?;
-                            format!("Table '{name}' already exists; registered")
-                        }
-                        Err(e) => return Err(DataFrameError::from_io(e)),
-                    };
-                    let mut spec =
-                        SinkSpec::new(&location, format, goose_ir::SinkWriteMode::Append);
-                    spec.table_name = Some(name);
-                    spec.options = options;
-                    let result = self.record_sink_commit(&spec);
-                    self.flush_pending_tables();
-                    result?;
-                    msg
-                } else if matches!(format, SinkFormat::Custom(_)) {
+                } else if format != SinkFormat::Iceberg {
                     let spec = SinkSpec {
                         target_path: location.clone(),
                         table_name: Some(name.clone()),
-                        format,
+                        format: format.clone(),
                         write_mode: if or_replace {
                             goose_ir::SinkWriteMode::Overwrite
                         } else {
@@ -166,17 +123,42 @@ impl SessionContext {
                         .credentials_for_sink(&location, Some(&name))
                         .map_err(DataFrameError::from_io)?;
                     let cfg = goose_io::sink::sink_spec_to_config(&spec)
-                        .with_credentials(credentials)
+                        .with_credentials(credentials.clone())
                         .with_format_registry(Arc::clone(self.format_registry()));
                     let msg = match goose_io::commit_sink(&cfg, &schema, Vec::new()) {
                         Ok(_) => format!("Created table '{name}' at {location}"),
                         Err(err)
                             if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict =>
                         {
+                            if spec.options.cas_generic_catalog.is_some() {
+                                if self
+                                    .mounted_table(&name)
+                                    .map_err(DataFrameError::from_io)?
+                                    .is_some()
+                                {
+                                    return ddl_status_output(&format!(
+                                        "Table '{name}' already exists; skipped"
+                                    ));
+                                }
+                                return Err(DataFrameError::from_io(err));
+                            }
+                            if format == SinkFormat::Goose {
+                                let _ = goose_io::BuiltinFileFormat::Goose
+                                    .open(
+                                        &name,
+                                        &location,
+                                        credentials,
+                                        None,
+                                        None,
+                                        Default::default(),
+                                    )
+                                    .map_err(DataFrameError::from_io)?;
+                            }
                             format!("Table '{name}' already exists; registered")
                         }
                         Err(err) => return Err(DataFrameError::from_io(err)),
                     };
+                    self.storage_committed(&location);
                     let result = self.record_sink_commit(&spec);
                     self.flush_pending_tables();
                     result?;
@@ -377,7 +359,7 @@ impl SessionContext {
             Ok(_) => {}
             Err(err)
                 if if_not_exists
-                    && options.iceberg_expected_snapshot.is_unchecked()
+                    && options.expected_version.is_unchecked()
                     && err.code == goose_ir::ErrorCode::CasConflict =>
             {
                 if options.iceberg_catalog.is_some() {
@@ -449,31 +431,57 @@ impl SessionContext {
             )
             .map_err(DataFrameError::from_io)?;
             let id = super::runtime::directory_table_id(namespace, table);
-            let Some(loaded) = catalog
-                .load_table(&id.namespace, &id.name)
+            let Some(entry) = catalog
+                .load_table_entry(&id.namespace, &id.name)
                 .map_err(DataFrameError::from_io)?
             else {
                 return Ok(None);
             };
-            self.check_owner(
-                name,
-                loaded
-                    .metadata
-                    .json()
-                    .pointer("/properties/goose.managed_by")
-                    .and_then(|o| o.as_str()),
-            )
-            .map_err(DataFrameError::from_io)?;
-            let table_loc = loaded
-                .metadata
-                .json()
-                .get("location")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&mount.source)
-                .to_owned();
-            catalog
-                .drop_table_with_origin(&id.namespace, &id.name, purge, &self.write_origin)
-                .map_err(DataFrameError::from_io)?;
+            let table_loc = match entry {
+                goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(loaded) => {
+                    self.check_owner(
+                        name,
+                        loaded
+                            .metadata
+                            .json()
+                            .pointer("/properties/goose.managed_by")
+                            .and_then(|o| o.as_str()),
+                    )
+                    .map_err(DataFrameError::from_io)?;
+                    let loc = loaded
+                        .metadata
+                        .json()
+                        .get("location")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&mount.source)
+                        .to_owned();
+                    catalog
+                        .drop_table_with_origin(&id.namespace, &id.name, purge, &self.write_origin)
+                        .map_err(DataFrameError::from_io)?;
+                    loc
+                }
+                goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(loaded) => {
+                    self.check_owner(
+                        name,
+                        loaded
+                            .pointer
+                            .properties
+                            .get(goose_io::governance::MANAGED_BY_PROPERTY)
+                            .map(String::as_str),
+                    )
+                    .map_err(DataFrameError::from_io)?;
+                    let loc = loaded.pointer.location.clone();
+                    catalog
+                        .drop_generic_table_with_origin(
+                            &id.namespace,
+                            &id.name,
+                            purge,
+                            &self.write_origin,
+                        )
+                        .map_err(DataFrameError::from_io)?;
+                    loc
+                }
+            };
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &table_loc));
             self.clear_adhoc_sources();
             self.storage_committed(&table_loc);
@@ -654,9 +662,9 @@ impl SessionContext {
     /// Mounted databases discover their own tables. Preserve a registered
     /// mapping even when its name also resolves through that mount.
     pub fn sink_registration_name<'a>(&self, spec: &'a SinkSpec) -> Option<&'a str> {
-        spec.table_name
-            .as_deref()
-            .filter(|_| spec.options.iceberg_catalog.is_none())
+        spec.table_name.as_deref().filter(|_| {
+            spec.options.iceberg_catalog.is_none() && spec.options.cas_generic_catalog.is_none()
+        })
     }
 
     pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {

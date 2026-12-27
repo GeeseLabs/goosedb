@@ -162,7 +162,7 @@ pub(crate) struct SubmissionOptions {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobEnvelope {
-    #[serde(default, with = "goose_io::iceberg::ownership::WriteOriginDef")]
+    #[serde(default, with = "goose_io::governance::WriteOriginDef")]
     write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
@@ -394,7 +394,7 @@ pub struct JobRecord {
     #[serde(default = "crate::history::default_tenant_weight", skip_serializing)]
     pub tenant_weight: u32,
     pub job_id: String,
-    #[serde(default, with = "goose_io::iceberg::ownership::WriteOriginDef")]
+    #[serde(default, with = "goose_io::governance::WriteOriginDef")]
     pub write_origin: goose_ir::WriteOriginWire,
     pub sql: String,
     pub params: BTreeMap<String, Value>,

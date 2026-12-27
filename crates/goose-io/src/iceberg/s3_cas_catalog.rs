@@ -30,9 +30,15 @@ pub(crate) use commit::goose_metadata;
 pub(crate) use commit::pinned_write_metadata;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::CatalogError;
+pub use goose_iceberg_catalog::CatalogMeta;
+pub use goose_iceberg_catalog::CatalogTableEntry;
+pub use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
+pub use goose_iceberg_catalog::GenericTablePointer;
+pub use goose_iceberg_catalog::GenericTablePropertiesUpdate;
+pub use goose_iceberg_catalog::LoadedGenericTable;
 use goose_iceberg_catalog::LoadedView;
 use goose_iceberg_catalog::ReplaceViewRequest;
 use goose_iceberg_catalog::S3CasCatalog;
@@ -44,6 +50,8 @@ use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::NamespacePropertiesUpdate;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_spec::TableMetadata;
+use goose_ir::CasGenericCatalogBase;
+use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
@@ -311,16 +319,16 @@ impl S3CasCatalogAdapter {
         name: &str,
     ) -> exn::Result<String, IoError> {
         let location = Self::default_location(&self.warehouse, namespace, name)?;
-        let metadata = format!("{location}/metadata/");
         let occupied = if crate::is_remote_uri(&location) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
-            match run_io(async move { store.list_entries(&metadata, false).await }) {
+            let loc_check = location.clone();
+            match run_io(async move { store.list_entries(&loc_check, false).await }) {
                 Ok(entries) => !entries.is_empty(),
                 Err(error) if error.code == ErrorCode::TableNotFound => false,
                 Err(error) => return Err(error),
             }
         } else {
-            crate::local_path_from_location(&metadata)?.is_dir()
+            crate::local_path_from_location(&location)?.exists()
         };
         if !occupied {
             return Ok(location);
@@ -328,17 +336,27 @@ impl S3CasCatalogAdapter {
         // Files alone may be left over from DROP TABLE. Only a live table keeps its location.
         for ns in self.registered_namespaces()? {
             for table in self.list_tables(&ns)? {
-                let Some(loaded) = self.load_table(&ns, &table)? else {
+                let Some(entry) = self.load_table_entry(&ns, &table)? else {
                     continue;
                 };
-                let used = loaded.metadata.json()["location"].as_str();
-                if used.is_some_and(|used| crate::same_storage_location(used, &location)) {
+                if let Ok(used) = entry.location()
+                    && crate::same_storage_location(&used, &location)
+                {
                     let suffix = super::writer::prepare::new_table_uuid();
                     return Ok(format!("{location}-{suffix}"));
                 }
             }
         }
         Ok(location)
+    }
+
+    pub fn load_catalog_meta(&self) -> exn::Result<Option<CatalogMeta>, IoError> {
+        self.with_cas_err(|inner| inner.load_catalog_meta())
+    }
+
+    pub fn ensure_catalog_meta(&self) -> exn::Result<CatalogMeta, IoError> {
+        self.verify_s3_cas_write_support()?;
+        self.with_cas_err(|inner| inner.ensure_catalog_meta())
     }
 
     pub fn create_namespace(
@@ -592,19 +610,44 @@ impl S3CasCatalogAdapter {
         map_cas_error(err)
     }
 
-    pub fn load_table(
+    pub fn load_table_pointer(
         &self,
         namespace: &[String],
         name: &str,
-    ) -> exn::Result<Option<LoadedTable>, IoError> {
+    ) -> exn::Result<Option<(String, CatalogTablePointer)>, IoError> {
         let ident = build_ident(namespace, name)?;
         if self.with_cas_err(|inner| inner.view_exists(&ident))? {
             self.with_cas_err(|inner| inner.resolve_object(&ident))?;
             return Ok(None);
         }
         let _guard = ClearLastIoError::enter();
-        match self.inner.load_table(&ident) {
-            Ok(loaded) => Ok(Some(loaded)),
+        match self.inner.load_table_pointer(&ident) {
+            Ok(found) => Ok(Some(found)),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_cas_error(err)),
+        }
+    }
+
+    pub fn load_table_entry(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<Option<CatalogTableEntry>, IoError> {
+        let ident = build_ident(namespace, name)?;
+        if self.with_cas_err(|inner| inner.view_exists(&ident))? {
+            self.with_cas_err(|inner| inner.resolve_object(&ident))?;
+            return Ok(None);
+        }
+        let _guard = ClearLastIoError::enter();
+        match self.inner.load_table_entry(&ident) {
+            Ok(entry) => Ok(Some(entry)),
             Err(err)
                 if matches!(
                     err.downcast_ref::<S3CasError>(),
@@ -614,6 +657,33 @@ impl S3CasCatalogAdapter {
                 Ok(None)
             }
             Err(err) => Err(self.map_table_error(&ident, err, true)),
+        }
+    }
+
+    pub fn load_generic_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<Option<LoadedGenericTable>, IoError> {
+        let ident = build_ident(namespace, name)?;
+        match self.load_table_pointer(namespace, name)? {
+            Some((etag, CatalogTablePointer::Generic(pointer))) => Ok(Some(LoadedGenericTable {
+                ident,
+                pointer,
+                etag,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn load_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<Option<LoadedTable>, IoError> {
+        match self.load_table_entry(namespace, name)? {
+            Some(CatalogTableEntry::Iceberg(loaded)) => Ok(Some(loaded)),
+            _ => Ok(None),
         }
     }
 
@@ -1045,17 +1115,17 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<IcebergCatalogWrite, IoError> {
         let canonical = canonical_s3_warehouse(location)?;
         self.check_warehouse_child(&canonical)?;
-        let existing = self.load_table(namespace, name)?;
         if self.view_exists(namespace, name)? {
             exn::bail!(IoError::cas_conflict("View already exists"))
         }
-        if existing.is_none() && self.discover(namespace, name)?.is_some() {
+        let existing_entry = self.load_table_entry(namespace, name)?;
+        if existing_entry.is_none() && self.discover(namespace, name)?.is_some() {
             exn::bail!(IoError::invalid_sql(
                 "REGISTER TABLE before writing a discovered Iceberg table"
             ))
         }
-        let base = match existing {
-            Some(loaded) => {
+        let base = match existing_entry {
+            Some(CatalogTableEntry::Iceberg(loaded)) => {
                 if !replace {
                     exn::bail!(IoError::cas_conflict(format!(
                         "Table '{}.{name}' already exists in Iceberg catalog",
@@ -1076,6 +1146,19 @@ impl S3CasCatalogAdapter {
                 }
                 Some((loaded.etag, loaded.pointer.metadata_location))
             }
+            Some(CatalogTableEntry::Generic(loaded)) => {
+                if !replace {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Table '{}.{name}' already exists in catalog",
+                        namespace.join(".")
+                    )));
+                }
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Cannot replace existing '{}' table '{}.{name}' with Iceberg; run DROP TABLE first",
+                    loaded.pointer.format,
+                    namespace.join(".")
+                )));
+            }
             None => None,
         };
         Ok(IcebergCatalogWrite {
@@ -1085,6 +1168,387 @@ impl S3CasCatalogAdapter {
             name: name.to_owned(),
             base,
         })
+    }
+
+    pub fn create_generic_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        pointer: &GenericTablePointer,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedGenericTable, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
+        self.with_cas_err(|inner| {
+            inner.create_generic_table_with_origin(
+                &ident,
+                pointer,
+                &crate::governance::write_origin(origin),
+            )
+        })
+    }
+
+    pub fn replace_generic_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        expected_etag: &str,
+        next: &GenericTablePointer,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedGenericTable, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
+        self.with_cas_err(|inner| {
+            inner.replace_generic_table_with_origin(
+                &ident,
+                expected_etag,
+                next,
+                &crate::governance::write_origin(origin),
+            )
+        })
+    }
+
+    pub fn update_generic_table_properties_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        expected_etag: Option<&str>,
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+        origin: &WriteOriginWire,
+    ) -> exn::Result<GenericTablePropertiesUpdate, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
+        self.with_cas_err(|inner| {
+            inner.update_generic_table_properties_with_origin(
+                &ident,
+                expected_etag,
+                updates,
+                removals,
+                &crate::governance::write_origin(origin),
+            )
+        })
+    }
+
+    pub fn rename_generic_table_with_origin(
+        &self,
+        from_namespace: &[String],
+        from_name: &str,
+        to_namespace: &[String],
+        to_name: &str,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedGenericTable, IoError> {
+        let from = build_ident(from_namespace, from_name)?;
+        let to = build_ident(to_namespace, to_name)?;
+        self.verify_s3_cas_write_support()?;
+        self.with_cas_err(|inner| {
+            inner.rename_generic_table_with_origin(
+                &from,
+                &to,
+                &crate::governance::write_origin(origin),
+            )
+        })
+    }
+
+    pub fn drop_generic_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        purge: bool,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        let ident = build_ident(namespace, name)?;
+        let mut local_purge_dir = None;
+        if purge && let Some(loaded) = self.load_generic_table(namespace, name)? {
+            crate::governance::check_managed_write(
+                &ident.to_string(),
+                &loaded.pointer.properties,
+                origin,
+            )?;
+            if self
+                .check_warehouse_child(&loaded.pointer.location)
+                .is_err()
+            {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "DROP TABLE '{ident}' PURGE is not supported for external table locations outside the catalog warehouse"
+                )));
+            }
+            if !crate::is_remote_uri(&loaded.pointer.location)
+                && let Ok(path) = crate::local_path_from_location(&loaded.pointer.location)
+                && path.is_dir()
+            {
+                local_purge_dir = Some(path);
+            }
+        }
+        self.with_cas_err(|inner| {
+            inner.drop_generic_table_with_origin(
+                &ident,
+                purge,
+                &crate::governance::write_origin(origin),
+            )
+        })?;
+        if let Some(dir) = local_purge_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for [`S3CasCatalogAdapter::register_generic_table`].
+pub struct GenericTableRegistration<'a> {
+    pub format: &'a str,
+    pub location: &'a str,
+    pub credentials: StorageCredentials,
+    pub origin: &'a WriteOriginWire,
+}
+
+impl S3CasCatalogAdapter {
+    /// Registers an existing non-Iceberg dataset (`parquet`, `goose`, `csv`, `jsonl`, etc.) at
+    /// `reg.location` into `_catalog/tables/<ns>/<table>.json` after verifying it is readable.
+    pub fn register_generic_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+        reg: GenericTableRegistration<'_>,
+        registry: &crate::FormatRegistry,
+    ) -> exn::Result<LoadedGenericTable, IoError> {
+        let ident = build_ident(namespace, name)?;
+        let canonical = canonical_generic_table_location(reg.location)?;
+        self.check_not_catalog_metadata(&canonical)?;
+        let normalized_format = reg.format.trim().to_ascii_lowercase();
+        let effective_credentials =
+            if reg.credentials.is_empty() && self.check_warehouse_child(&canonical).is_ok() {
+                self.credentials.clone()
+            } else {
+                reg.credentials
+            };
+        let _ = crate::open_with_format(
+            name,
+            &canonical,
+            &normalized_format,
+            &BTreeMap::new(),
+            effective_credentials,
+            registry,
+        )?;
+        if let Some(existing) = self.load_generic_table(namespace, name)?
+            && existing.pointer.format == normalized_format
+            && existing.pointer.location == canonical
+        {
+            crate::governance::check_managed_write(
+                &ident.to_string(),
+                &existing.pointer.properties,
+                reg.origin,
+            )?;
+            return Ok(existing);
+        }
+        let properties = crate::governance::build_created_table_properties(
+            &ident.to_string(),
+            &BTreeMap::new(),
+            reg.origin,
+        )?;
+        self.ensure_namespace_path(namespace)?;
+        let pointer =
+            GenericTablePointer::with_generated_uuid(normalized_format, canonical, properties)
+                .map_err(map_cas_error)?;
+        self.create_generic_table_with_origin(namespace, name, &pointer, reg.origin)
+    }
+}
+
+impl S3CasCatalogAdapter {
+    /// Binds a non-Iceberg `CREATE [OR REPLACE] TABLE` target against `_catalog/tables/`.
+    pub fn bind_generic_write(
+        &self,
+        namespace: &[String],
+        name: &str,
+        location: &str,
+        format: &str,
+        replace: bool,
+    ) -> exn::Result<CasGenericCatalogWrite, IoError> {
+        let _ = build_ident(namespace, name)?;
+        let canonical = canonical_generic_table_location(location)?;
+        self.check_warehouse_child(&canonical)?;
+        if self.view_exists(namespace, name)? {
+            exn::bail!(IoError::cas_conflict("View already exists"));
+        }
+        let existing = self.load_table_entry(namespace, name)?;
+        if existing.is_none() && self.discover(namespace, name)?.is_some() {
+            exn::bail!(IoError::invalid_sql(
+                "REGISTER TABLE before writing a discovered Iceberg table"
+            ));
+        }
+        let base = match existing {
+            Some(CatalogTableEntry::Generic(loaded)) => {
+                if !replace {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Table '{}.{name}' already exists in catalog",
+                        namespace.join(".")
+                    )));
+                }
+                if loaded.pointer.format == format && loaded.pointer.location != canonical {
+                    exn::bail!(IoError::invalid_sql(
+                        "CREATE OR REPLACE TABLE cannot change the location of a catalog table"
+                    ));
+                }
+                Some(CasGenericCatalogBase {
+                    etag: loaded.etag,
+                    table_uuid: loaded.pointer.table_uuid,
+                    format: loaded.pointer.format,
+                    properties: loaded.pointer.properties,
+                })
+            }
+            Some(CatalogTableEntry::Iceberg(_)) => {
+                if !replace {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Table '{}.{name}' already exists in catalog",
+                        namespace.join(".")
+                    )));
+                }
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Cannot replace existing Iceberg table '{}.{name}' with format '{format}'; run DROP TABLE first",
+                    namespace.join(".")
+                )));
+            }
+            None => None,
+        };
+        Ok(CasGenericCatalogWrite {
+            warehouse: self.warehouse.clone(),
+            namespace: namespace.to_vec(),
+            name: name.to_owned(),
+            base,
+            is_dml_write: false,
+        })
+    }
+
+    /// Validates `goose.managed_by` ownership and catalog revision before a generic CAS sink
+    /// writes any data files.
+    pub fn preflight_generic_sink(
+        &self,
+        bound: &CasGenericCatalogWrite,
+        table_properties: &BTreeMap<String, Option<String>>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        let ident = build_ident(&bound.namespace, &bound.name)?;
+        let label = ident.to_string();
+        let current = self.load_table_entry(&bound.namespace, &bound.name)?;
+        if bound.is_dml_write {
+            let Some(CatalogTableEntry::Generic(loaded)) = current else {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Catalog table '{label}' was dropped or replaced during write"
+                )));
+            };
+            if let Some(base) = &bound.base
+                && loaded.pointer.table_uuid != base.table_uuid
+            {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Catalog table '{label}' was replaced during write"
+                )));
+            }
+            crate::governance::check_managed_write(&label, &loaded.pointer.properties, origin)?;
+            return Ok(());
+        }
+        match (&bound.base, current) {
+            (None, None) => {
+                let _ = crate::governance::build_created_table_properties(
+                    &label,
+                    table_properties,
+                    origin,
+                )?;
+                Ok(())
+            }
+            (None, Some(_)) => Err(IoError::cas_conflict(format!(
+                "Table '{label}' already exists in catalog"
+            ))
+            .into()),
+            (Some(base), Some(CatalogTableEntry::Generic(loaded))) => {
+                if loaded.etag != base.etag {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Catalog table '{label}' changed since binding"
+                    )));
+                }
+                let _ = crate::governance::build_replaced_table_properties(
+                    &label,
+                    &loaded.pointer.properties,
+                    table_properties,
+                    origin,
+                )?;
+                Ok(())
+            }
+            (Some(_), _) => Err(IoError::cas_conflict(format!(
+                "Catalog table '{label}' changed since binding"
+            ))
+            .into()),
+        }
+    }
+
+    /// Publishes or CAS-replaces the `_catalog/tables/<ns>/<table>.json` generic table pointer
+    /// after dataset files have been committed.
+    pub fn publish_generic_sink(
+        &self,
+        bound: &CasGenericCatalogWrite,
+        format: &str,
+        location: &str,
+        table_properties: &BTreeMap<String, Option<String>>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        let ident = build_ident(&bound.namespace, &bound.name)?;
+        let label = ident.to_string();
+        if bound.is_dml_write {
+            return self.preflight_generic_sink(bound, table_properties, origin);
+        }
+        let canonical = canonical_generic_table_location(location)?;
+        self.check_warehouse_child(&canonical)?;
+        match &bound.base {
+            None => {
+                let props = crate::governance::build_created_table_properties(
+                    &label,
+                    table_properties,
+                    origin,
+                )?;
+                self.ensure_namespace_path(&bound.namespace)?;
+                let pointer = GenericTablePointer::with_generated_uuid(format, canonical, props)
+                    .map_err(map_cas_error)?;
+                self.create_generic_table_with_origin(
+                    &bound.namespace,
+                    &bound.name,
+                    &pointer,
+                    origin,
+                )
+                .map(drop)
+            }
+            Some(base) => {
+                let next_props = crate::governance::build_replaced_table_properties(
+                    &label,
+                    &base.properties,
+                    table_properties,
+                    origin,
+                )?;
+                let pointer =
+                    GenericTablePointer::new(format, &base.table_uuid, canonical, next_props)
+                        .map_err(map_cas_error)?;
+                self.replace_generic_table_with_origin(
+                    &bound.namespace,
+                    &bound.name,
+                    &base.etag,
+                    &pointer,
+                    origin,
+                )
+                .map(drop)
+            }
+        }
+    }
+
+    fn check_not_catalog_metadata(&self, location: &str) -> exn::Result<(), IoError> {
+        let catalog_root = format!("{}/_catalog", self.warehouse);
+        if location == self.warehouse
+            || location == catalog_root
+            || location.starts_with(&format!("{catalog_root}/"))
+            || catalog_root.starts_with(&format!("{location}/"))
+        {
+            exn::bail!(IoError::access_denied(
+                "Table location cannot overlap the warehouse root or _catalog metadata directory"
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn check_warehouse_child(&self, location: &str) -> exn::Result<(), IoError> {
@@ -1106,6 +1570,16 @@ impl S3CasCatalogAdapter {
         ));
         IcebergTableMetadata::load_from_store(&store, metadata_location)
     }
+}
+
+pub(crate) fn canonical_generic_table_location(uri: &str) -> exn::Result<String, IoError> {
+    if !crate::is_remote_uri(uri) {
+        let p = crate::LocalPathPolicy::resolve_path(&crate::local_path_from_location(uri)?)?;
+        return super::metadata::path_to_file_uri(&p);
+    }
+    Ok(crate::canonicalize_remote_uri(uri)?
+        .trim_end_matches('/')
+        .to_owned())
 }
 
 fn strip_uuid_v4_suffix(path: &str) -> &str {

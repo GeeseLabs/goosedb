@@ -377,7 +377,7 @@ fn explain_workspace_error(message: &str) -> String {
         return message.to_owned();
     }
     format!(
-        "{message}\n  hint: valid catalog `type` values are \"iceberg\", \"iceberg_rest\", \"directory\", \"sample\" and \"remote\"; omit `type` to mount a local directory or .goose file"
+        "{message}\n  hint: valid catalog `type` values are \"cas\", \"iceberg\", \"iceberg_rest\", \"directory\", \"sample\" and \"remote\"; omit `type` to mount a local directory or .goose file"
     )
 }
 

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use goose_iceberg_catalog::s3_cas::LoadedTable;
 use goose_iceberg_spec::TableMetadata;
-use goose_ir::IcebergSnapshotPrecondition;
+use goose_ir::CommitPrecondition;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
@@ -132,7 +132,7 @@ impl S3CasCommit {
                     || policy.idempotency_key.is_some()
                     || matches!(
                         policy.expected_snapshot,
-                        IcebergSnapshotPrecondition::RequireSnapshot(_)
+                        CommitPrecondition::RequireVersion(_)
                     );
                 if table_loc == canonical && !current && may_inspect {
                     // The binding names a revision. Its metadata file identifies the table.
@@ -163,7 +163,7 @@ impl S3CasCommit {
                             ));
                         }
                         stale = true;
-                    } else if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
+                    } else if let CommitPrecondition::RequireVersion(expected_id) =
                         policy.expected_snapshot
                     {
                         check_rebase(&bound, &latest)?;

@@ -3859,7 +3859,7 @@ fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
     config.write_mode = SinkWriteMode::Append;
     config.iceberg_partitions = options.iceberg_partitions;
     config.iceberg_temporal_columns = options.iceberg_temporal_columns;
-    config.iceberg_base_spec = options.iceberg_base_spec;
+    config.iceberg_base_spec = options.iceberg_base_spec.map(|b| *b);
     let append = |rows: &[Vec<ScalarValue>]| {
         let columns = schema
             .fields

@@ -268,6 +268,24 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
             .iceberg_catalog_for_create(name, location, format, replace)
     }
 
+    fn cas_generic_catalog_for_create(
+        &self,
+        name: &str,
+        location: &str,
+        format: &SinkFormat,
+        replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::CasGenericCatalogWrite>, goose_sql::SqlError> {
+        self.control
+            .check_output(self.session, Some(name), location)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        self.session
+            .cas_generic_catalog_for_create(name, location, format, replace)
+    }
+
+    fn supports_catalog_table_properties(&self, name: &str) -> bool {
+        self.session.supports_catalog_table_properties(name)
+    }
+
     fn new_table_location(
         &self,
         name: &str,

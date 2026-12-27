@@ -516,8 +516,7 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
             &[],
             &SinkOptions {
                 iceberg_catalog: target(false),
-                ..SinkOptions::default()
-                    .with_iceberg_table_property(MANAGED_BY_PROPERTY, "postberg")
+                ..SinkOptions::default().with_table_property(MANAGED_BY_PROPERTY, "postberg")
             },
             false,
             &creds,
@@ -534,7 +533,7 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
                 iceberg_catalog: target(false),
                 ..SinkOptions::default()
                     .with_write_origin(WriteOriginWire::Managed("postberg".into()))
-                    .with_iceberg_table_property(MANAGED_BY_PROPERTY, "postberg")
+                    .with_table_property(MANAGED_BY_PROPERTY, "postberg")
             },
             false,
             &creds,
@@ -992,9 +991,12 @@ async fn s3_cas_conflicts_exhaust_attempts_without_changing_the_table() {
         let before = table.state.keys_with_prefix("rebase/");
         let pointer = || table.state.objects.read().unwrap()[REBASE_POINTER].clone();
         let pointer_before = pointer();
-        let pinned = table.bound(true).with_iceberg_expected_snapshot(
-            goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(committed.snapshot_id),
-        );
+        let pinned =
+            table
+                .bound(true)
+                .with_expected_version(goose_ir::CommitPrecondition::RequireVersion(
+                    committed.snapshot_id,
+                ));
         // Only an unpinned append may repeat its pointer update.
         for (mode, options, attempts) in [
             (SinkWriteMode::Append, table.bound(true), 5),
@@ -1205,18 +1207,19 @@ fn directory_catalog_append_rebases_on_stale_binding_and_rejects_spec_change() {
     .unwrap_err();
     assert_eq!(overwrite_err.code, ErrorCode::CasConflict);
 
-    let pinned_err = IcebergTableWriter::commit_parquet_files_location_with_options(
-        &location,
-        &schema,
-        &[],
-        &[stage(4)],
-        SinkWriteMode::Append,
-        &stale_append.clone().with_iceberg_expected_snapshot(
-            goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(first.snapshot_id),
-        ),
-        &creds,
-    )
-    .unwrap_err();
+    let pinned_err =
+        IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage(4)],
+            SinkWriteMode::Append,
+            &stale_append.clone().with_expected_version(
+                goose_ir::CommitPrecondition::RequireVersion(first.snapshot_id),
+            ),
+            &creds,
+        )
+        .unwrap_err();
     assert_eq!(pinned_err.code, ErrorCode::CasConflict);
 
     // Changing the partition spec must prevent a stale append from rebasing.

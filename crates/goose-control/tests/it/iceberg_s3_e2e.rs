@@ -842,11 +842,20 @@ async fn iceberg_s3_cas_sequential_single_row_inserts_o1_s3_gets() {
             "expected each live manifest to be read at most once on commit #15, \
              got {commit_15_manifest_gets:?}"
         );
+        let catalog_meta_gets = commit_15_log
+            .iter()
+            .filter(|k| k.as_str() == "warehouse/_catalog/catalog_meta.json")
+            .count();
+        assert_eq!(
+            catalog_meta_gets, 3,
+            "expected O(1) _catalog/catalog_meta.json version guards (3 per SQL INSERT), \
+             got {catalog_meta_gets} in {commit_15_log:?}"
+        );
         assert!(
-            commit_15_gets <= 32,
-            "expected Tier-2b O(M_cur + ΔM) (<= 32) total SQL INSERT S3 GETs on commit #15, \
-             got {commit_15_gets}; gets={gets_per_commit:?}, heads={heads_per_commit:?}, \
-             puts={puts_per_commit:?}"
+            commit_15_gets <= 35,
+            "expected Tier-2b O(M_cur + ΔM) (<= 35, including 3 O(1) _catalog/catalog_meta.json guards) \
+             total SQL INSERT S3 GETs on commit #15, got {commit_15_gets}; \
+             gets={gets_per_commit:?}, heads={heads_per_commit:?}, puts={puts_per_commit:?}"
         );
         assert_eq!(
             commit_15_gets - commit_5_gets,
@@ -871,6 +880,206 @@ async fn iceberg_s3_cas_sequential_single_row_inserts_o1_s3_gets() {
     })
     .await
     .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cas_s3_control_plane_multi_format_governance_e2e() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let ws = workspace_toml(addr, "cas", false);
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let apply_ctrl = control.clone();
+    tokio::task::spawn_blocking(move || {
+        apply_ctrl.reload_workspace(None, Some(&spec)).unwrap();
+        apply_ctrl
+            .apply_workspace(&spec, TrustPosture::TrustedHost)
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let http_server = common::TestHttpServer::start(control.clone()).await;
+    let jobs_url = format!("http://{}/api/v1/jobs", http_server.addr);
+
+    // 1. Managed HTTP jobs create Parquet, Goose, and default Iceberg tables inside
+    //    `[catalogs.lake] type = "cas"`, exercising `write_origin` (`goose.managed_by`) and
+    //    `idempotency_key` across formats.
+    for (idx, sql) in [
+        "CREATE TABLE lake.analytics.events_pq (id BIGINT, tag VARCHAR) USING parquet WITH ('team' = 'core')",
+        "INSERT INTO lake.analytics.events_pq VALUES (1, 'alpha'), (2, 'beta')",
+        "CREATE TABLE lake.analytics.events_goose USING goose AS SELECT id, tag FROM lake.analytics.events_pq",
+        "CREATE TABLE lake.analytics.events_ice (id BIGINT, tag VARCHAR)",
+        "INSERT INTO lake.analytics.events_ice WITH ('expected_version' = 0, 'commit.pipeline' = 'daily') VALUES (10, 'ice')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = goose_control::http_post_json(
+            &jobs_url,
+            &json!({
+                "sql": sql,
+                "write_origin": { "managed": "gooseflow" },
+                "idempotency_key": format!("cas-gov-step-{idx}"),
+                "wait_ms": 5000
+            }),
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["state"], "SUCCEEDED", "sql={sql} body={body}");
+    }
+
+    // Verify `_catalog/catalog_meta.json` and generic `_catalog/tables/...` pointers exist on S3.
+    assert!(
+        state
+            .keys_with_prefix("warehouse/_catalog/catalog_meta.json")
+            .len()
+            == 1,
+        "expected _catalog/catalog_meta.json on S3"
+    );
+    assert_eq!(
+        state
+            .keys_with_prefix("warehouse/_catalog/tables/analytics/")
+            .len(),
+        3
+    );
+
+    // 2. `system.tables` and `system.table_properties` report format-accurate metadata and
+    //    `goose.managed_by`.
+    let verify_ctrl = control.clone();
+    tokio::task::spawn_blocking(move || {
+        let formats = verify_ctrl
+            .execute_sql(
+                "SELECT table_name, format FROM system.tables \
+                 WHERE catalog_name = 'lake' AND schema_name = 'analytics' \
+                 ORDER BY table_name",
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(
+            formats.rows,
+            vec![
+                vec![json!("events_goose"), json!("goose")],
+                vec![json!("events_ice"), json!("iceberg")],
+                vec![json!("events_pq"), json!("parquet")],
+            ]
+        );
+
+        let props = verify_ctrl
+            .execute_sql(
+                "SELECT key, value FROM system.table_properties \
+                 WHERE catalog_name = 'lake' AND schema_name = 'analytics' \
+                   AND table_name = 'events_pq' AND key IN ('goose.managed_by', 'team') \
+                 ORDER BY key",
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(
+            props.rows,
+            vec![
+                vec![json!("goose.managed_by"), json!("gooseflow")],
+                vec![json!("team"), json!("core")],
+            ]
+        );
+
+        // Non-Iceberg `expected_version` fails with the format-neutral capability error.
+        let cap_err = verify_ctrl
+            .execute_sql(
+                "INSERT INTO lake.analytics.events_pq WITH ('expected_version' = 0) VALUES (3, 'gamma')",
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            cap_err
+                .message
+                .contains("does not support expected_version commit preconditions"),
+            "unexpected error: {}",
+            cap_err.message
+        );
+
+        // Unmanaged direct session cannot mutate or drop `gooseflow`-managed generic CAS tables.
+        let fence_err = verify_ctrl
+            .execute_sql("INSERT INTO lake.analytics.events_pq VALUES (3, 'unmanaged')", None)
+            .unwrap_err();
+        assert!(
+            fence_err.message.contains("goose.managed_by"),
+            "expected managed_by ownership error, got: {}",
+            fence_err.message
+        );
+        assert!(
+            verify_ctrl
+                .execute_sql(
+                    "ALTER TABLE lake.analytics.events_pq SET PROPERTIES ('team' = 'hijack')",
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            verify_ctrl
+                .execute_sql("DROP TABLE lake.analytics.events_pq", None)
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+
+    // 3. Managed owner (`gooseflow`) can ALTER PROPERTIES, REGISTER TABLE, query, and DROP TABLE.
+    let pq_key = state
+        .keys_with_prefix("warehouse/analytics/events_pq")
+        .into_iter()
+        .find(|k| k.ends_with(".parquet"))
+        .expect("events_pq parquet data file must exist on S3");
+    let pq_dir = pq_key.rsplit_once('/').unwrap().0;
+    let register_sql = format!(
+        "REGISTER TABLE lake.analytics.ext_pq USING parquet LOCATION 's3://{BUCKET}/{pq_dir}'"
+    );
+    for (idx, sql) in [
+        "ALTER TABLE lake.analytics.events_pq SET PROPERTIES ('retention' = '30d')",
+        register_sql.as_str(),
+        "DROP TABLE lake.analytics.events_goose PURGE",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = goose_control::http_post_json(
+            &jobs_url,
+            &json!({
+                "sql": sql,
+                "write_origin": { "managed": "gooseflow" },
+                "idempotency_key": format!("cas-gov-admin-{idx}"),
+                "wait_ms": 5000
+            }),
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["state"], "SUCCEEDED", "sql={sql} body={body}");
+    }
+
+    let final_ctrl = control.clone();
+    tokio::task::spawn_blocking(move || {
+        let ext = final_ctrl
+            .execute_sql(
+                "SELECT id, tag FROM lake.analytics.ext_pq ORDER BY id",
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(
+            ext.rows,
+            vec![
+                vec![json!(1), json!("alpha")],
+                vec![json!(2), json!("beta")]
+            ]
+        );
+    })
+    .await
+    .unwrap();
+
+    http_server.stop().await;
     shutdown.request_shutdown();
     let _ = handle.await;
 }

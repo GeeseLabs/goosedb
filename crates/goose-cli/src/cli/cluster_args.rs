@@ -417,9 +417,9 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub shuffle_compression: Option<ShuffleCompressionArg>,
-    /// Remote object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`; env:
-    /// GOOSE_SHUFFLE_URI; defaults to `<warehouse>/_goose_shuffle` for remote warehouses; use
-    /// --scratch-dir for local node spill and cache)
+    /// Remote object-store shuffle root URI (e.g. `s3://bucket/shuffle`; env: GOOSE_SHUFFLE_URI;
+    /// required when object-store shuffle is used; use --scratch-dir for local node spill and
+    /// cache)
     #[arg(
         help_heading = "Advanced Tuning",
         long,

@@ -418,7 +418,7 @@ impl JobManager {
         {
             let session = &mut control.catalog.write_state().session;
             session.set_write_origin(req.write_origin.clone());
-            session.set_iceberg_idempotency_key(
+            session.set_commit_idempotency_key(
                 req.idempotency_key
                     .as_deref()
                     .filter(|key| !key.is_empty())

@@ -121,9 +121,9 @@ exn = "0.4.0-rc.1"
 fastant = "0.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-core = "0.3"
-goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161", version = "0.1.0", default-features = false }
-goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161", version = "0.1.0" }
-goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161", version = "0.1.0" }
+goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e", version = "0.1.0", default-features = false }
+goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e", version = "0.1.0" }
+goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e", version = "0.1.0" }
 hashcrew = { version = "0.3", features = ["xxhash"] }
 http = "1"
 insta = { version = "1", default-features = false }

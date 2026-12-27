@@ -81,15 +81,20 @@ impl SqlBinder<'_> {
         self.validate_registered_format(&options.format)?;
         if !matches!(
             options.format,
-            SinkFormat::Iceberg | SinkFormat::Goose | SinkFormat::Custom(_)
+            SinkFormat::Iceberg
+                | SinkFormat::Goose
+                | SinkFormat::Parquet
+                | SinkFormat::Csv
+                | SinkFormat::Jsonl
+                | SinkFormat::Custom(_)
         ) {
             exn::bail!(SqlError::invalid_sql(
-                "Empty CREATE TABLE requires Iceberg, Goose, or a custom format"
+                "Empty CREATE TABLE requires a persistent table format"
             ));
         }
-        if !options.options.iceberg_summary_properties.is_empty() {
+        if !options.options.commit_properties.is_empty() {
             exn::bail!(SqlError::invalid_sql(
-                "Iceberg snapshot summary options ('summary.*') require a snapshot commit (use COPY or CREATE TABLE ... AS SELECT)"
+                "Commit summary options ('commit.*' / 'summary.*') require a snapshot commit (use COPY or CREATE TABLE ... AS SELECT)"
             ));
         }
         if conflict == CreateConflict::Ignore && already_exists {
@@ -142,13 +147,25 @@ impl SqlBinder<'_> {
             .provider
             .iceberg_catalog_for_create(&table_name, &target_path, &opts.format, or_replace)?
             .map(Box::new);
+        if opts.options.iceberg_catalog.is_none() {
+            opts.options.cas_generic_catalog = self
+                .provider
+                .cas_generic_catalog_for_create(
+                    &table_name,
+                    &target_path,
+                    &opts.format,
+                    or_replace,
+                )?
+                .map(Box::new);
+        }
         if opts.format == SinkFormat::Goose
             && opts.options.goose_table.is_none()
             && (or_replace || opts.write_mode == SinkWriteMode::Overwrite)
         {
             opts.options.goose_table = self
                 .provider
-                .goose_table_for_overwrite(&table_name, &target_path)?;
+                .goose_table_for_overwrite(&table_name, &target_path)?
+                .map(Into::into);
         }
         opts.format
             .validate_persistent_target(&target_path, !opts.partition_by.is_empty())
@@ -205,8 +222,10 @@ impl SqlBinder<'_> {
             if !opts.format_explicit && target.format == SinkFormat::Goose {
                 opts.format = SinkFormat::Goose;
             }
-            opts.options.explicit_location = target.options.explicit_location;
-            return Ok(target.path);
+            if target.format == opts.format {
+                opts.options.explicit_location = target.options.explicit_location;
+                return Ok(target.path);
+            }
         }
         if let Some(alias) = self.provider.read_only_catalog_for_table(table_name) {
             exn::bail!(SqlError::invalid_sql(format!(
@@ -366,13 +385,16 @@ impl SqlBinder<'_> {
         {
             options.format = SinkFormat::Iceberg;
         }
-        if options.format == SinkFormat::Iceberg {
+        let accepts_table_properties = options.format == SinkFormat::Iceberg
+            || (options.format.custom_driver().is_none()
+                && self.provider.supports_catalog_table_properties(&table_name));
+        if accepts_table_properties {
             // Deferred entries were partitioned away from every sink option and legacy alias.
             options.table_properties(deferred)?;
             if !or_replace
                 && options
                     .options
-                    .iceberg_table_properties
+                    .table_properties
                     .values()
                     .any(Option::is_none)
             {
@@ -380,8 +402,8 @@ impl SqlBinder<'_> {
                     "Removing properties requires CREATE OR REPLACE TABLE"
                 ));
             }
-            if or_replace && explicit_profile {
-                options.options.iceberg_table_properties.insert(
+            if options.format == SinkFormat::Iceberg && or_replace && explicit_profile {
+                options.options.table_properties.insert(
                     "goose.write.profile".into(),
                     Some(options.options.profile.as_str().into()),
                 );
@@ -390,7 +412,7 @@ impl SqlBinder<'_> {
             options.apply(deferred, "CREATE TABLE")?;
         }
         let declared = bind_declared_schema(&source, &partition_columns, &mut options)?;
-        options.finish_format_options("CREATE TABLE")?;
+        options.finish_format_options_for_table(Some(&table_name), "CREATE TABLE")?;
         let already_exists = self.provider.catalog_table_exists(&table_name)?;
         if temporary && if_not_exists && already_exists && !explaining {
             return Ok(SqlStatement::NoOp {
@@ -444,9 +466,9 @@ impl SqlBinder<'_> {
                         "CREATE TABLE ... CLONE inherits the source partition specification and does not accept PARTITION BY"
                     ));
                 }
-                if !options.options.iceberg_summary_properties.is_empty() {
+                if !options.options.commit_properties.is_empty() {
                     exn::bail!(SqlError::invalid_sql(
-                        "CREATE TABLE ... CLONE does not accept snapshot summary options ('summary.*')"
+                        "CREATE TABLE ... CLONE does not accept snapshot summary options ('commit.*' / 'summary.*')"
                     ));
                 }
                 self.provider.validate_source_read()?;

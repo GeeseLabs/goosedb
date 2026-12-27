@@ -20,7 +20,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::IcebergSnapshotPrecondition;
+use goose_ir::CommitPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
@@ -218,12 +218,11 @@ impl IcebergTableWriter {
         };
         // An append adds rows to whatever the table holds. Other writes replace the state
         // their statement was bound to.
-        let rebase =
-            mode == IcebergCommitMode::Append && options.iceberg_expected_snapshot.is_unchecked();
+        let rebase = mode == IcebergCommitMode::Append && options.expected_version.is_unchecked();
         let rebase_policy = CatalogRebasePolicy {
             same_layout: rebase,
-            expected_snapshot: options.iceberg_expected_snapshot,
-            idempotency_key: options.iceberg_idempotency_key(),
+            expected_snapshot: options.expected_version,
+            idempotency_key: options.idempotency_key(),
         };
         let mut catalog = options
             .iceberg_catalog
@@ -252,7 +251,7 @@ impl IcebergTableWriter {
             && let Some((existing_ver, _, existing_meta)) =
                 find_latest_metadata_location_in_store(&store, &base_uri)?
         {
-            if let Some(idempotency_key) = options.iceberg_idempotency_key() {
+            if let Some(idempotency_key) = options.idempotency_key() {
                 check_write_origin(Some(&existing_meta), &base_uri, options)?;
                 validate_bound_table(Some(&existing_meta), options)?;
                 if let Some(existing_snap) =
@@ -285,8 +284,8 @@ impl IcebergTableWriter {
         let mut uploaded = None;
         let can_retry_cas = rebase
             || matches!(
-                options.iceberg_expected_snapshot,
-                IcebergSnapshotPrecondition::RequireSnapshot(_)
+                options.expected_version,
+                CommitPrecondition::RequireVersion(_)
             );
         let max_attempts = match &catalog {
             None if can_retry_cas => MAX_REMOTE_CAS_ATTEMPTS,
@@ -306,7 +305,7 @@ impl IcebergTableWriter {
             } else {
                 find_latest_metadata_location_in_store(&store, &base_uri)?
             };
-            if let Some(idempotency_key) = options.iceberg_idempotency_key()
+            if let Some(idempotency_key) = options.idempotency_key()
                 && let Some((existing_ver, _, existing_meta)) = &existing
             {
                 check_write_origin(Some(existing_meta), &base_uri, options)?;
@@ -360,7 +359,7 @@ impl IcebergTableWriter {
                 },
             )
             .inspect_err(|_| {
-                if options.iceberg_expected_snapshot.is_checked() {
+                if options.expected_version.is_checked() {
                     crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                 }
             })?;
@@ -389,12 +388,13 @@ impl IcebergTableWriter {
             let prior_log = state.prior_meta_log_entry.clone();
             let next_ver = state.next_version;
             let meta_loc = state.metadata.location.clone();
+            let commit_summary_props = options.effective_commit_properties();
             let (metadata, result) = build_snapshot_artifacts(
                 state,
                 &attempt_id,
                 prepared,
                 committed_files.clone(),
-                &options.iceberg_summary_properties,
+                &commit_summary_props,
                 |rel, bytes| {
                     let uri = child_uri(&meta_loc, rel);
                     let len = bytes.len() as i64;
@@ -464,8 +464,8 @@ impl IcebergTableWriter {
                                 uploaded_data_artifacts.keys = uploads;
                                 return Err(rebased.unwrap_err());
                             }
-                            if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
-                                options.iceberg_expected_snapshot
+                            if let CommitPrecondition::RequireVersion(expected_id) =
+                                options.expected_version
                             {
                                 let reloaded = commit
                                     .reload_if_pure_replace(expected_id, attempt_base_snapshot_id);
@@ -594,8 +594,8 @@ impl IcebergTableWriter {
                             }
                             continue;
                         }
-                        if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
-                            options.iceberg_expected_snapshot
+                        if let CommitPrecondition::RequireVersion(expected_id) =
+                            options.expected_version
                         {
                             let can_retry_replace = match &mut catalog {
                                 Some(CatalogCommit::Rest(rest)) => {
@@ -636,7 +636,7 @@ impl IcebergTableWriter {
                             }
                         }
                     }
-                    if error_if_exists || options.iceberg_expected_snapshot.is_checked() {
+                    if error_if_exists || options.expected_version.is_checked() {
                         retain_worker_files(worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;
@@ -699,7 +699,7 @@ fn try_resolve_idempotent_after_conflict(
     ctx: &IdempotentConflictCtx<'_>,
     uploads: &mut Vec<String>,
 ) -> exn::Result<PostConflictIdempotency, IoError> {
-    let Some(idempotency_key) = ctx.options.iceberg_idempotency_key() else {
+    let Some(idempotency_key) = ctx.options.idempotency_key() else {
         return Ok(PostConflictIdempotency::NotMatched);
     };
     let latest = if let Some(commit) = ctx.s3_cas {

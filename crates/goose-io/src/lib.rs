@@ -47,6 +47,7 @@ pub mod execution_log;
 pub mod format_spi;
 pub mod glob_hive;
 pub mod goose_db;
+pub mod governance;
 pub mod http_client;
 pub mod iceberg;
 mod io_channel;

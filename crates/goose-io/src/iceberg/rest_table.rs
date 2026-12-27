@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use goose_ir::CommitPrecondition;
 use goose_ir::ErrorCode;
-use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 use goose_vector::QueryDeadline;
@@ -488,7 +488,7 @@ impl RestCommit {
                         })
                         || matches!(
                             policy.expected_snapshot,
-                            IcebergSnapshotPrecondition::RequireSnapshot(expected_id)
+                            CommitPrecondition::RequireVersion(expected_id)
                                 if is_pure_replace_chain(&loaded.metadata, expected_id)
                         ))
             }
