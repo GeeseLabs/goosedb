@@ -204,6 +204,7 @@ fn eval_inset_fast(
             views,
             buffers,
             nulls,
+            ..
         } => {
             let mut targets: Vec<&str> = Vec::with_capacity(vals.len());
             for sv in vals {

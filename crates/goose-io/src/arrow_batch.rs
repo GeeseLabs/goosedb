@@ -298,6 +298,7 @@ pub fn to_record_batch(
                 views,
                 buffers,
                 nulls,
+                ..
             } if *field.data_type() == ArrowDataType::FixedSizeBinary(16) => fixed_binary(
                 16,
                 views.len(),
@@ -309,6 +310,7 @@ pub fn to_record_batch(
                 views,
                 buffers,
                 nulls,
+                ..
             } => {
                 let (offsets, data) = byte_buffers(
                     views.len(),

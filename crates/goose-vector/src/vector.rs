@@ -1052,6 +1052,7 @@ impl Vector {
                                 views: AlignedBuffer::new_filled(StringView::default(), len),
                                 buffers: Arc::new(Vec::new()),
                                 nulls,
+                                is_ascii: true,
                             },
                             DataType::Binary => FlatVector::Binary {
                                 views: AlignedBuffer::new_filled(BinaryView::default(), len),
@@ -1099,6 +1100,7 @@ impl Vector {
                                 views: AlignedBuffer::new_filled(view, len),
                                 buffers: Arc::new(buffers),
                                 nulls: None,
+                                is_ascii: s.is_ascii(),
                             }
                         }
                         ScalarValue::Binary(bytes) => {
@@ -1134,6 +1136,7 @@ impl Vector {
     fn flatten_single_owned(value: ScalarValue) -> exn::Result<FlatVector, VectorError> {
         match value {
             ScalarValue::Utf8(s) => {
+                let is_ascii = s.is_ascii();
                 let bytes = s.into_bytes();
                 let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
                     (StringView::new_inline(&bytes), Vec::new())
@@ -1147,6 +1150,7 @@ impl Vector {
                     views: AlignedBuffer::new_filled(view, 1),
                     buffers: Arc::new(buffers),
                     nulls: None,
+                    is_ascii,
                 })
             }
             ScalarValue::Binary(bytes) => {

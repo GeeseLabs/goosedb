@@ -680,6 +680,7 @@ impl ColOutput {
                 views: views.freeze(),
                 buffers: Arc::clone(shared_var_buffers),
                 nulls: freeze_nulls(nulls),
+                is_ascii: false,
             }),
             Self::Utf8Repack { builder } => Vector::Flat(builder.finish()),
             Self::BinaryShared { views, nulls } => Vector::Flat(FlatVector::Binary {

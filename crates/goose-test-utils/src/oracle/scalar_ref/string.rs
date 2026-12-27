@@ -65,9 +65,21 @@ pub(super) fn concat(func: ScalarFunc, values: &[ScalarValue], target: &DataType
         return Ok(None);
     };
     match (func, parts.as_slice()) {
-        // `||` propagates NULLs.
-        (ScalarFunc::ConcatStrict, [Some(a), Some(b)]) => bounded(format!("{a}{b}")),
-        (ScalarFunc::ConcatStrict, [_, _]) => null(target),
+        // `||` propagates NULLs; flattened N-ary chains preserve left-to-right overflow before
+        // any later NULL.
+        (ScalarFunc::ConcatStrict, parts) if parts.len() >= 2 => {
+            let mut out = String::new();
+            for part in parts {
+                let Some(s) = part else {
+                    return null(target);
+                };
+                if out.len().saturating_add(s.len()) > goose_function::MAX_STRING_BYTES {
+                    return bounded(format!("{out}{s}"));
+                }
+                out.push_str(s);
+            }
+            bounded(out)
+        }
         // CONCAT_WS returns NULL only for a NULL separator and skips NULL values.
         (ScalarFunc::ConcatWs, [None, ..]) => null(&DataType::Utf8),
         (ScalarFunc::ConcatWs, [Some(separator), rest @ ..]) => {

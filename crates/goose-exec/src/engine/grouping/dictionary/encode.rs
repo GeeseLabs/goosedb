@@ -74,6 +74,7 @@ pub(super) fn build_label_vector(
         views: label_views.freeze(),
         buffers: Arc::new(vec![StringBuffer::from(payload)]),
         nulls: None,
+        is_ascii: false,
     }))
 }
 
@@ -489,6 +490,7 @@ pub fn encode_with_drivers(
             views,
             buffers,
             nulls,
+            ..
         }) => {
             if num_drivers > 1 && views.len() >= PARALLEL_ENCODE_MIN_ROWS {
                 return encode_flat_utf8_parallel(
@@ -548,6 +550,7 @@ pub fn encode_with_drivers(
                 views,
                 buffers,
                 nulls: val_nulls,
+                ..
             } = dict.values.as_ref()
             else {
                 return None;

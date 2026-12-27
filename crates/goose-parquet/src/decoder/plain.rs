@@ -250,15 +250,22 @@ pub(super) fn plain_text_views(
     rows: usize,
     valid: Option<&Bitmap>,
     page_offset: usize,
-) -> exn::Result<(MutableBuffer<StringView>, usize), IoError> {
+) -> exn::Result<(MutableBuffer<StringView>, usize, bool), IoError> {
     let mut live_bytes = 0;
+    let mut all_ascii = true;
     let mut views = MutableBuffer::with_capacity(rows);
     visit_plain_utf8(buf, rows, valid, 0..rows, |value| {
         let view = match value {
             Some((_, text)) if text.len() <= StringView::INLINE_MAX => {
+                if all_ascii && !text.is_ascii() {
+                    all_ascii = false;
+                }
                 StringView::new_inline(text.as_bytes())
             }
             Some((pos, text)) => {
+                if all_ascii && !text.is_ascii() {
+                    all_ascii = false;
+                }
                 live_bytes += text.len();
                 let offset = u32::try_from(page_offset + pos).map_err(|_| {
                     IoError::data_corruption("Parquet string offset exceeds 32 bits")
@@ -271,7 +278,7 @@ pub(super) fn plain_text_views(
         views.push(view);
         Ok(())
     })?;
-    Ok((views, live_bytes))
+    Ok((views, live_bytes, all_ascii))
 }
 
 /// Keep the decompression allocation only when at least half of its capacity
@@ -284,7 +291,8 @@ pub fn dense_text_page(
     nulls: Option<Bitmap>,
 ) -> exn::Result<Vector, IoError> {
     let payload = &page[values.clone()];
-    let (mut views, live_bytes) = plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
+    let (mut views, live_bytes, is_ascii) =
+        plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
     let buffers = if live_bytes == 0 {
         Vec::new()
     } else if live_bytes < page.capacity().div_ceil(2) {
@@ -312,6 +320,7 @@ pub fn dense_text_page(
         views: views.freeze(),
         buffers: Arc::new(buffers),
         nulls,
+        is_ascii,
     }))
 }
 
@@ -427,13 +436,17 @@ pub fn expand_plain_with_nulls(
                 nulls: Some(valid_bm.clone()),
             }))
         }
-        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
-            Ok(Vector::Flat(FlatVector::Utf8 {
-                views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
-                buffers: Arc::clone(buffers),
-                nulls: Some(valid_bm.clone()),
-            }))
-        }
+        Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            is_ascii,
+            ..
+        }) => Ok(Vector::Flat(FlatVector::Utf8 {
+            views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
+            buffers: Arc::clone(buffers),
+            nulls: Some(valid_bm.clone()),
+            is_ascii: *is_ascii,
+        })),
         _ => unreachable!(),
     }
 }

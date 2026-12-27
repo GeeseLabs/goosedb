@@ -61,12 +61,14 @@ pub(super) fn execute(
     ctx.register_flow_plan(plan, &metrics);
     let mut fixpoint = Fixpoint::new(*distinct, schema, ctx, Arc::clone(&metrics));
 
-    let cache = CteResults::default();
-    let (rows, base_profile) = execute_node_stream(base, &scoped(ctx, &cache), sink_summary)?;
+    let base_excluded = HashSet::from([*id]);
+    let base_cache = CteResults::scoped_from(ctx.cte_results, &base_excluded);
+    let (rows, base_profile) = execute_node_stream(base, &scoped(ctx, &base_cache), sink_summary)?;
     let mut added = fixpoint.absorb(rows)?;
-    drop(cache);
+    drop(base_cache);
 
-    let cache = CteResults::default();
+    let stale = dependent_ctes(step, *id);
+    let cache = CteResults::scoped_from(ctx.cte_results, &stale);
     let step_ctx = scoped(ctx, &cache);
     let step_cte_refs = (!step_has_table_scan(step)).then(|| non_self_cte_refs(step, *id));
     let single_driver_config = (ctx.config.num_drivers > 1 && step_cte_refs.is_some()).then(|| {
@@ -74,7 +76,6 @@ pub(super) fn execute(
         config.num_drivers = 1;
         config
     });
-    let stale = dependent_ctes(step, *id);
     let mut step_profile: Option<ExecutionProfileNode> = None;
     let mut iterations = 0;
     while added.num_rows() > 0 {
@@ -205,27 +206,37 @@ impl<'a> Fixpoint<'a> {
             spill: ctx.spill_runtime.clone(),
             metrics,
         };
+        let output = Self::buffer(&resources, "RecursiveUnionOutput", ctx.config.batch_size);
         Self {
             ctx,
             schema: Arc::new(schema.clone()),
             seen: distinct.then(|| (GenericAggTable::for_set(schema), resources.charge())),
-            output: Self::buffer(&resources, "RecursiveUnionOutput"),
+            output,
             resources,
         }
     }
 
-    fn buffer(resources: &SetResources, label: &'static str) -> SpillableBatchBuffer {
+    fn buffer(
+        resources: &SetResources,
+        label: &'static str,
+        batch_size: usize,
+    ) -> SpillableBatchBuffer {
         SpillableBatchBuffer::new(
             resources.pool.clone(),
             resources.spill.clone(),
             Arc::clone(&resources.metrics),
             label,
         )
+        .coalesce(batch_size)
     }
 
     fn materialize(&self, rows: BatchStream) -> exn::Result<ReplayableBatches, ExecError> {
         rows.into_replayable(
-            Self::buffer(&self.resources, "RecursiveWorkingTable"),
+            Self::buffer(
+                &self.resources,
+                "RecursiveWorkingTable",
+                self.ctx.config.batch_size,
+            ),
             &|| self.ctx.check_cancelled(),
         )
     }
@@ -233,8 +244,7 @@ impl<'a> Fixpoint<'a> {
     /// Appends `rows` to the output, without rows already present for UNION, and returns what was
     /// added as the next working table.
     fn absorb(&mut self, rows: BatchStream) -> exn::Result<ReplayableBatches, ExecError> {
-        let mut added = self.materialize(rows)?;
-        if let Some((seen, charge)) = &mut self.seen {
+        let added = if let Some((seen, charge)) = &mut self.seen {
             let operation = SetOperation {
                 resources: self.resources.clone(),
                 schema: Arc::clone(&self.schema),
@@ -244,12 +254,16 @@ impl<'a> Fixpoint<'a> {
                 parent_cancelled: self.ctx.parent_cancelled,
                 batch_size: self.ctx.config.batch_size,
             };
-            let mut fresh = Self::buffer(&self.resources, "RecursiveWorkingTable");
-            operation.visit(&added.reader(Arc::clone(&self.schema)), |batch, hashes| {
-                let rows: Vec<_> = (0..batch.num_rows as u32).collect();
+            let mut fresh = Self::buffer(
+                &self.resources,
+                "RecursiveWorkingTable",
+                self.ctx.config.batch_size,
+            );
+            operation.visit(&rows, |batch, hashes| {
+                let row_ids: Vec<_> = (0..batch.num_rows as u32).collect();
                 let mut selected = Vec::new();
                 let mut known = seen.num_groups;
-                seen.visit_set_keys::<true>(batch, &rows, hashes, |row, group| {
+                seen.visit_set_keys::<true>(batch, &row_ids, hashes, |row, group| {
                     if group == Some(known) {
                         known += 1;
                         selected.push(row);
@@ -261,8 +275,10 @@ impl<'a> Fixpoint<'a> {
                 }
                 fresh.push(batch.take(&selected))
             })?;
-            added = self.materialize(fresh.finish()?)?;
-        }
+            self.materialize(fresh.finish()?)?
+        } else {
+            self.materialize(rows)?
+        };
         added.reader(Arc::clone(&self.schema)).visit_batches(
             self.resources.pool.as_ref(),
             |batch| {

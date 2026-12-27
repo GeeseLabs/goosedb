@@ -1890,6 +1890,7 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
         }),
         buffers: Arc::new(buffers),
         nulls: None,
+        is_ascii: true,
     });
     let mask = every(n, 2);
     let flags = Vector::Flat(FlatVector::Boolean {
@@ -4604,4 +4605,78 @@ fn early_predicates_match_sql_on_encoded_numeric_vectors() {
             );
         }
     }
+}
+
+#[test]
+fn concat_strict_chain_flattens_without_crossing_try() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Utf8, true),
+        Field::new("b", DataType::Utf8, true),
+        Field::new("c", DataType::Utf8, true),
+        Field::new("d", DataType::Utf8, true),
+    ]));
+    let concat2 = |l: Expr, r: Expr| Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::ConcatStrict,
+        args: vec![l, r],
+        data_type: DataType::Utf8,
+    };
+    let chain = concat2(concat2(concat2(col("a"), col("b")), col("c")), col("d"));
+    let compiled = ExprCompiler::compile(std::slice::from_ref(&chain), &schema, None).unwrap();
+    let unspec =
+        ExprCompiler::compile_unspecialized(std::slice::from_ref(&chain), Arc::clone(&schema))
+            .unwrap();
+    // Flattened chain collapses 3 binary ConcatStrict nodes into 1 four-input node.
+    let concat_nodes: Vec<_> = compiled
+        .block_ref()
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.op.as_ref(),
+                dag::Op::ScalarFn(entry) if entry.func == goose_ir::ScalarFunc::ConcatStrict
+            )
+        })
+        .collect();
+    assert_eq!(concat_nodes.len(), 1);
+    assert_eq!(concat_nodes[0].inputs.len(), 4);
+
+    let mk = |vals: &[Option<&str>]| {
+        let mut b = goose_vector::StringViewBuilder::with_capacity(vals.len());
+        for v in vals {
+            match v {
+                Some(s) => b.append_str(s),
+                None => b.append_null(),
+            }
+        }
+        Vector::Flat(b.finish())
+    };
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            mk(&[Some("a"), Some("long_prefix_01_"), Some("x"), None]),
+            mk(&[Some("b"), Some("long_middle_02_"), None, Some("y")]),
+            mk(&[Some("c"), Some("long_suffix_03_"), Some("z"), Some("w")]),
+            mk(&[Some("d"), Some("_tail_é"), Some("!"), Some("?")]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(compiled.eval(&batch).unwrap(), unspec.eval(&batch).unwrap());
+
+    // Flattening must never cross `Expr::Try`, preserving inner TRY recovery before outer NULL.
+    let with_try = concat2(Expr::Try(Box::new(concat2(col("a"), col("b")))), col("c"));
+    let try_compiled =
+        ExprCompiler::compile(std::slice::from_ref(&with_try), &schema, None).unwrap();
+    let outer_concats: Vec<_> = try_compiled
+        .block_ref()
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.op.as_ref(),
+                dag::Op::ScalarFn(entry) if entry.func == goose_ir::ScalarFunc::ConcatStrict
+            )
+        })
+        .collect();
+    assert_eq!(outer_concats.len(), 1);
+    assert_eq!(outer_concats[0].inputs.len(), 2);
 }

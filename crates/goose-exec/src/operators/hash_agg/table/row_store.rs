@@ -1289,6 +1289,7 @@ impl RowTupleStore {
                         views: views.freeze(),
                         buffers: Arc::clone(backing),
                         nulls,
+                        is_ascii: false,
                     })
                 }
                 RowKeyKind::Binary => {

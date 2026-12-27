@@ -479,6 +479,7 @@ pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<
                 views,
                 buffers,
                 nulls,
+                ..
             },
             DataType::Variant,
         ) => {

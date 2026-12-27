@@ -519,8 +519,7 @@ impl Coordinator {
             (ce.total_rows, ce.num_buckets, ce.sort_samples.clone())
         };
         let workers = env.worker_addrs.len();
-        let splitters = if env.output.is_none()
-            && workers > 1
+        let splitters = if workers > 1
             && total_rows >= crate::distributed::range_sort::PARALLEL_SORT_MIN_ROWS
         {
             crate::distributed::range_sort::compute_range_splitters(
@@ -532,7 +531,7 @@ impl Coordinator {
             Vec::new()
         };
         if splitters.is_empty() {
-            // Small input, identical sort keys, single worker, or streaming callback:
+            // Small input, identical sort keys, or single worker:
             // gather all upstream buckets directly on worker 0 and run a single local sort.
             let mut single_inputs = StageInputPlan {
                 reserved_stage: None,

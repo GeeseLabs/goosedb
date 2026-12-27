@@ -106,7 +106,7 @@ pub(super) fn check_scalar_function(
                 if matches!(ty, DataType::Utf8 | DataType::Null) {
                     continue;
                 }
-                let other = 1 - index;
+                let other = if index == 0 { 1 } else { 0 };
                 let (id, help) = if ty == DataType::Variant {
                     (
                         goose_ir::TypeDiagnostic::VariantExtractionRequired,

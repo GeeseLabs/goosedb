@@ -165,6 +165,7 @@ macro_rules! dispatch_flat_hashes {
                 views,
                 buffers,
                 nulls,
+                ..
             } => {
                 $on_slice!(views.as_slice(), nulls, |view: &StringView| {
                     hash_bytes(view.as_bytes(buffers))

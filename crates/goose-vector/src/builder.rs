@@ -513,6 +513,7 @@ macro_rules! columns {
                         views,
                         buffers,
                         nulls,
+                        ..
                     } => {
                         let nulls = nulls.as_ref();
                         for (target, rows) in targets.iter_mut().zip(part_rows) {

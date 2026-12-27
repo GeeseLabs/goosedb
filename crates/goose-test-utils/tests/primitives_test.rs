@@ -144,6 +144,7 @@ fn string_view_multi_buffer_consolidates_into_single_aligned_slab() {
             views,
             buffers,
             nulls: Some(nulls),
+            is_ascii: true,
         })],
     )
     .unwrap();

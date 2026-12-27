@@ -435,6 +435,7 @@ pub(crate) fn eval_parse_json(
         views,
         buffers,
         nulls,
+        ..
     } = &flat
     else {
         exn::bail!(FunctionError::type_mismatch(format!(

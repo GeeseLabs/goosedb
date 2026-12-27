@@ -700,6 +700,7 @@ fn eval_cmp_bitmaps_inner(
                     views,
                     buffers,
                     nulls: None,
+                    ..
                 }) if active_bm.is_none() => {
                     eval_prim_slice_words(views.as_slice(), None, None, true, |view| {
                         compare(view.as_bytes(buffers))
@@ -910,6 +911,7 @@ fn eval_cmp_bitmaps_inner(
                     views,
                     buffers,
                     nulls,
+                    ..
                 }) => (views, buffers, nulls),
                 _ => {
                     l_holder = lhs_cast.to_flat();
@@ -917,6 +919,7 @@ fn eval_cmp_bitmaps_inner(
                         views,
                         buffers,
                         nulls,
+                        ..
                     } = &l_holder
                     else {
                         unreachable!()
@@ -939,6 +942,7 @@ fn eval_cmp_bitmaps_inner(
                     views,
                     buffers,
                     nulls,
+                    ..
                 }) => (views, buffers, nulls),
                 _ => {
                     r_holder = rhs_cast.to_flat();
@@ -946,6 +950,7 @@ fn eval_cmp_bitmaps_inner(
                         views,
                         buffers,
                         nulls,
+                        ..
                     } = &r_holder
                     else {
                         unreachable!()

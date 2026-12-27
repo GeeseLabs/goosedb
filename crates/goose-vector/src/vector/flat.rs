@@ -93,6 +93,10 @@ pub enum FlatVector {
         views: AlignedBuffer<StringView>,
         buffers: Arc<Vec<StringBuffer>>,
         nulls: Option<Bitmap>,
+        /// Monotone sound invariant: when `true`, every non-null string in this vector is
+        /// guaranteed to consist exclusively of ASCII bytes (`< 0x80`). `false` means unknown or
+        /// contains non-ASCII UTF-8.
+        is_ascii: bool,
     },
     Binary {
         views: AlignedBuffer<BinaryView>,
@@ -187,6 +191,7 @@ pub(crate) fn repack_sparse_utf8_opt(
     views: &AlignedBuffer<StringView>,
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
+    is_ascii: bool,
 ) -> Option<FlatVector> {
     repack_sparse_byte_views_opt(
         views,
@@ -197,6 +202,7 @@ pub(crate) fn repack_sparse_utf8_opt(
             views,
             buffers,
             nulls,
+            is_ascii,
         },
         |slice, live_ool_bytes| {
             let mut builder =
@@ -219,11 +225,13 @@ pub(crate) fn repack_sparse_utf8(
     views: AlignedBuffer<StringView>,
     buffers: Arc<Vec<StringBuffer>>,
     nulls: Option<Bitmap>,
+    is_ascii: bool,
 ) -> FlatVector {
-    repack_sparse_utf8_opt(&views, &buffers, nulls.as_ref()).unwrap_or(FlatVector::Utf8 {
+    repack_sparse_utf8_opt(&views, &buffers, nulls.as_ref(), is_ascii).unwrap_or(FlatVector::Utf8 {
         views,
         buffers,
         nulls,
+        is_ascii,
     })
 }
 
@@ -389,13 +397,15 @@ impl FlatVector {
                     views,
                     buffers,
                     nulls,
-                } => repack_sparse_utf8_opt(views, buffers, nulls.as_ref()).or_else(|| {
+                    is_ascii,
+                } => repack_sparse_utf8_opt(views, buffers, nulls.as_ref(), *is_ascii).or_else(|| {
                     let v = views.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
                     let n = shrink_nulls(nulls);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Utf8 {
                         views: v.unwrap_or_else(|| views.clone()),
                         buffers: Arc::clone(buffers),
                         nulls: n.unwrap_or_else(|| nulls.clone()),
+                        is_ascii: *is_ascii,
                     })
                 }),
                 FlatVector::Binary {
@@ -612,10 +622,12 @@ impl FlatVector {
                         views,
                         buffers,
                         nulls,
+                        is_ascii,
                     } => FlatVector::Utf8 {
                         views: views.slice(offset, len),
                         buffers: Arc::clone(buffers),
                         nulls: nulls.as_ref().map(|n| n.slice(offset, len)),
+                        is_ascii: *is_ascii,
                     },
                     FlatVector::Binary {
                         views,
@@ -688,15 +700,21 @@ impl FlatVector {
                         scale: *scale,
                         nulls,
                     },
-                    FlatVector::Utf8 { views, buffers, .. } => {
+                    FlatVector::Utf8 {
+                        views,
+                        buffers,
+                        is_ascii,
+                        ..
+                    } => {
                         let gathered = take_aligned(views, indices);
                         if repack {
-                            repack_sparse_utf8(gathered, Arc::clone(buffers), nulls)
+                            repack_sparse_utf8(gathered, Arc::clone(buffers), nulls, *is_ascii)
                         } else {
                             FlatVector::Utf8 {
                                 views: gathered,
                                 buffers: Arc::clone(buffers),
                                 nulls,
+                                is_ascii: *is_ascii,
                             }
                         }
                     }

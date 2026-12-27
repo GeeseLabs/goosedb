@@ -382,7 +382,7 @@ fn encode_flat_meta_and_body(
             #(FlatVector::Kind { values, .. } => write_buf_desc(meta, body.push_pod_slice(values.as_slice())),)*
             FlatVector::Boolean { values, .. } => write_buf_desc(meta, body.push_bitmap(values)),
             FlatVector::Decimal128 { values, .. } => write_buf_desc(meta, body.push_pod_slice(values.as_slice())),
-            FlatVector::Utf8 { views, buffers, nulls } => write_arena(
+            FlatVector::Utf8 { views, buffers, nulls, .. } => write_arena(
                 meta, body, views.as_slice(), nulls.as_ref(), "UTF-8", |v| v.len, |v| v.as_bytes(buffers),
             )?,
             FlatVector::Binary { views, buffers, nulls } => write_arena(
@@ -409,6 +409,8 @@ fn unicode_suffix(bytes: &[u8]) -> exn::Result<Option<(usize, &str)>, VectorErro
     })?;
     Ok(Some((prefix, suffix)))
 }
+
+type MountedByteViews<V> = (AlignedBuffer<V>, Arc<Vec<StringBuffer>>, bool);
 
 struct BodyMount<'a> {
     slab: &'a AlignedSlab,
@@ -518,7 +520,7 @@ impl<'a> BodyMount<'a> {
         num_rows: usize,
         payload_repetitions: usize,
         nulls: Option<&Bitmap>,
-    ) -> exn::Result<(AlignedBuffer<V>, Arc<Vec<StringBuffer>>), VectorError> {
+    ) -> exn::Result<MountedByteViews<V>, VectorError> {
         let slices_desc = read_buf_desc(meta, pos)?;
         let data_desc = read_buf_desc(meta, pos)?;
         let slices = self.mount_pod::<VariantSlice>(slices_desc, num_rows)?;
@@ -574,7 +576,11 @@ impl<'a> BodyMount<'a> {
         } else {
             Vec::new()
         };
-        Ok((views.freeze(), Arc::new(buffers)))
+        Ok((
+            views.freeze(),
+            Arc::new(buffers),
+            validate_utf8 && utf8.is_none(),
+        ))
     }
 
     fn mount_flat(
@@ -643,7 +649,7 @@ impl<'a> BodyMount<'a> {
                 }
             }
             DataType::Utf8 => {
-                let (views, buffers) = self.mount_byte_views::<StringView>(
+                let (views, buffers, is_ascii) = self.mount_byte_views::<StringView>(
                     meta,
                     pos,
                     true,
@@ -655,10 +661,11 @@ impl<'a> BodyMount<'a> {
                     views,
                     buffers,
                     nulls,
+                    is_ascii,
                 }
             }
             DataType::Binary => {
-                let (views, buffers) = self.mount_byte_views::<BinaryView>(
+                let (views, buffers, _) = self.mount_byte_views::<BinaryView>(
                     meta,
                     pos,
                     false,

@@ -475,3 +475,86 @@ fn recursive_sudoku_decorrelates_directly_to_left_anti_and_preserves_fallibility
         check(&mut ctx, sudoku, expected);
     }
 }
+
+#[test]
+fn recursive_union_coalesces_tiny_iteration_batches_and_shares_dependency_ctes() {
+    let mut ctx = session(
+        ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(512),
+    );
+    let sql = "WITH RECURSIVE seq(n) AS ( \
+                   VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2000 \
+               ) SELECT n FROM seq";
+    let goose_dataframe::internal::SqlOutput::Rows {
+        batches, profile, ..
+    } = ctx.execute_etl_sql(sql).unwrap()
+    else {
+        panic!("expected rows");
+    };
+    let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
+    assert_eq!(total_rows, 2000);
+    // Coalescing collapses 2,000 1-row iteration outputs into <= 4 dense 512-row batches.
+    fn find_recursive_batches_out(node: &goose_exec::ExecutionProfileNode) -> Option<u64> {
+        if node.operator.starts_with("RecursiveUnionExec") {
+            return Some(node.metrics.batches_out);
+        }
+        node.children.iter().find_map(find_recursive_batches_out)
+    }
+    let rec_batches = profile
+        .root
+        .as_ref()
+        .and_then(find_recursive_batches_out)
+        .expect("RecursiveUnionExec profile node");
+    assert!(
+        rec_batches <= 8,
+        "expected coalesced dense batches from RecursiveUnionExec, got batches_out={rec_batches}"
+    );
+    assert!(
+        batches.len() <= 8,
+        "expected coalesced result batches, got {}",
+        batches.len()
+    );
+    check(
+        &mut ctx,
+        "WITH RECURSIVE seq(n) AS ( \
+             VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2000 \
+         ) SELECT COUNT(*), SUM(n) FROM seq",
+        "2000 2001000",
+    );
+
+    // Chained recursive CTEs (`a` referenced in both `b`'s base and step):
+    // local plan (`workers=1`) keeps a single `RecursiveUnionExec` per CTE (no cloning into
+    // `b`'s branches) while evaluating accurately via inherited `CteResults`.
+    let chained = "WITH RECURSIVE \
+        a(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM a WHERE n < 5), \
+        b(n) AS (SELECT n FROM a WHERE n = 1 UNION ALL SELECT a.n FROM b JOIN a ON a.n = b.n + 1) \
+        SELECT b.n, a.n AS a_n FROM b JOIN a ON a.n = b.n ORDER BY b.n";
+    let local_plan = ctx
+        .physical_query_plan(&ctx.query_logical_plan(chained).unwrap())
+        .unwrap();
+    let local_tree = local_plan.display_tree();
+    assert_eq!(
+        local_tree.matches("RecursiveUnionExec").count(),
+        2,
+        "local plan should not duplicate dependency recursive CTEs:\n{local_tree}"
+    );
+    check(&mut ctx, chained, "1 1,2 2,3 3,4 4,5 5");
+
+    // Distributed plan (`workers=2`): `b`'s `OrderedProducer` attaches `a` once in its `WithCtes`
+    // rather than cloning `a` separately into `b`'s `base` and `step`.
+    let dist_ctx = session(ExecutionConfig {
+        execution_mode: goose_exec::ExecutionMode::DistributedInProcess { num_workers: 2 },
+        num_drivers: 1,
+        ..ExecutionConfig::default()
+    });
+    let dist_plan = dist_ctx
+        .physical_query_plan(&dist_ctx.query_logical_plan(chained).unwrap())
+        .unwrap();
+    let dist_tree = dist_plan.display_tree();
+    assert_eq!(
+        dist_tree.matches("RecursiveUnionExec").count(),
+        3,
+        "distributed plan should have outer a, outer b, and a single shared a inside b's stage:\n{dist_tree}"
+    );
+}

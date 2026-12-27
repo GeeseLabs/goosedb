@@ -3232,6 +3232,7 @@ fn packed_to_row_store_transition_does_not_rebase_stale_adopted_slab() {
         views: views0.freeze(),
         buffers: Arc::clone(&arc_a),
         nulls: None,
+        is_ascii: true,
     });
     let key0_i32 =
         Vector::from_scalars(&DataType::Int32, &[1, 2, 3].map(ScalarValue::Int32)).unwrap();
@@ -3270,6 +3271,7 @@ fn packed_to_row_store_transition_does_not_rebase_stale_adopted_slab() {
         views: views1.freeze(),
         buffers: Arc::clone(&arc_b),
         nulls: None,
+        is_ascii: true,
     });
     let key1_i32 =
         Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();

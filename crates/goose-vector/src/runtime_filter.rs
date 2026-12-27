@@ -858,6 +858,7 @@ impl RuntimeFilter {
                     views,
                     buffers,
                     nulls,
+                    ..
                 },
             ) => {
                 let v_slice = views.as_slice();

@@ -190,13 +190,16 @@ pub fn concat_utf8_parallel(
 
     let mut prepared: Vec<PreparedUtf8Chunk<'_>> = Vec::with_capacity(col_vecs.len());
     let mut lens: Vec<usize> = Vec::with_capacity(col_vecs.len());
+    let mut all_ascii = true;
     for &v in col_vecs {
         match v {
             Vector::Flat(FlatVector::Utf8 {
                 views,
                 buffers,
                 nulls,
+                is_ascii,
             }) => {
+                all_ascii &= *is_ascii;
                 let (mapping, identity) = register_buffers(buffers)?;
                 lens.push(views.len());
                 prepared.push(PreparedUtf8Chunk::Flat {
@@ -211,10 +214,12 @@ pub fn concat_utf8_parallel(
                     views,
                     buffers,
                     nulls: val_nulls,
+                    is_ascii,
                 } = dict.values.as_ref()
                 else {
                     return Ok(None);
                 };
+                all_ascii &= *is_ascii;
                 if !dict.indices.is_empty() && views.is_empty() {
                     return Ok(None);
                 }
@@ -400,6 +405,7 @@ pub fn concat_utf8_parallel(
         views: out.freeze(),
         buffers: Arc::new(backing),
         nulls,
+        is_ascii: all_ascii,
     })))
 }
 

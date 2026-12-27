@@ -202,6 +202,7 @@ impl ArenaStringTable {
             views: views.freeze(),
             buffers,
             nulls: None,
+            is_ascii: false,
         });
         if reservation.pool().is_some() {
             let mut slabs = crate::memory_pool::SharedSlabs::default();

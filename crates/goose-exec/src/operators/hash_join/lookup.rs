@@ -256,27 +256,19 @@ impl Lookup {
         exact
             || match &self.storage {
                 Storage::IntBitset { dt, .. } => {
-                    len == 1 && {
-                        let pt = probe_type(0);
-                        pt == *dt
-                            || matches!(
-                                (&pt, dt),
-                                (DataType::Int32, DataType::Int64)
-                                    | (DataType::Int64, DataType::Int32)
-                            )
-                    }
+                    len == 1
+                        && crate::operators::hash_join::lookup_pack::i64_domain_compatible(
+                            &probe_type(0),
+                            dt,
+                        )
                 }
                 Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                     len == self.key_types.len()
                         && (0..len).all(|i| {
-                            let pt = probe_type(i);
-                            let bt = &self.key_types[i];
-                            pt == *bt
-                                || matches!(
-                                    (&pt, bt),
-                                    (DataType::Int32, DataType::Int64)
-                                        | (DataType::Int64, DataType::Int32)
-                                )
+                            crate::operators::hash_join::lookup_pack::i64_domain_compatible(
+                                &probe_type(i),
+                                &self.key_types[i],
+                            )
                         })
                 }
                 Storage::Generic { .. } => {

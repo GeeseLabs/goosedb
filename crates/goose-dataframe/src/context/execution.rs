@@ -729,14 +729,19 @@ impl SessionContext {
         let pruning = phys
             .scan_pruning(&catalog)
             .map_err(DataFrameError::from_exec)?;
-        let (batches, mut profile) = self.with_statement_config(None, sink_meta, |config| {
-            self.execute_physical_with_catalog(config, &phys, catalog)
-        })?;
-        let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
-        if let Some(spec) = temp {
+        let (total_rows, profile) = if let Some(spec) = temp {
+            let (batches, mut profile) = self.with_statement_config(None, sink_meta, |config| {
+                self.execute_physical_with_catalog(config, &phys, catalog)
+            })?;
+            let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
             let (_, info) = self.commit_temp_sink(&spec, plan.schema(), batches)?;
             profile.sink_summary = Some(info);
-        }
+            (total_rows, profile)
+        } else {
+            self.with_statement_config(None, sink_meta, |config| {
+                self.execute_physical_counting_with_catalog(config, &phys, catalog)
+            })?
+        };
         let mut tree = estimates.explain_tree(&profile, verbose, format, &pruning, |out, scans| {
             trace.append_to(out, scans)
         });
@@ -852,6 +857,44 @@ impl SessionContext {
             self.record_sink_commit(spec)?;
         }
         Ok(output)
+    }
+
+    /// Executes a physical plan and counts active output rows without retaining result batches
+    /// in memory (used by `EXPLAIN ANALYZE` when no temporary table sink requires materialization).
+    pub(crate) fn execute_physical_counting_with_catalog(
+        &self,
+        config: &ExecutionConfig,
+        plan: &goose_exec::PhysicalPlan,
+        catalog: HashMap<String, Arc<dyn TableSource>>,
+    ) -> exn::Result<(usize, ExecutionProfile), DataFrameError> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let _context = self.enter_context();
+        let PhysicalResources { catalog, runtime } = self.execution_resources(plan, catalog)?;
+        let counted = Arc::new(AtomicUsize::new(0));
+        let counter_ref = Arc::clone(&counted);
+        let counting_sink: goose_exec::engine::RootOutput = Arc::new(move |batch: RowVector| {
+            counter_ref.fetch_add(batch.active_rows(), Ordering::Relaxed);
+            Ok(())
+        });
+        let (batches, profile) = Coordinator::with_sink_runtime(runtime)
+            .execute_plan_with_options(
+                plan,
+                config,
+                &catalog,
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    cancel: self.cancel_flag.clone(),
+                    output: Some(&counting_sink),
+                    ..Default::default()
+                },
+            )
+            .map_err(DataFrameError::from_distributed)?;
+        if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
+            self.record_sink_commit(spec)?;
+        }
+        let residual: usize = batches.iter().map(|b| b.active_rows()).sum();
+        Ok((counted.load(Ordering::Relaxed) + residual, profile))
     }
 
     fn execution_resources(

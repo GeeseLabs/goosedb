@@ -414,6 +414,7 @@ fn verify_flat_unique(
             views,
             buffers,
             nulls,
+            ..
         } => verify_view_slice_unique(
             num_rows,
             nulls.as_ref(),

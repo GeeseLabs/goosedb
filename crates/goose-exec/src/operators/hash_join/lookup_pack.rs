@@ -47,6 +47,14 @@ fn to_i64<T: Into<i64>>(v: T) -> i64 {
 macro_rules! with_int_slice {
     ($key:expr, |$slice:ident| $body:expr) => {
         match $key {
+            FlatVector::Int8 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            FlatVector::Int16 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
             FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
                 let $slice = values.as_slice();
                 $body
@@ -55,11 +63,78 @@ macro_rules! with_int_slice {
                 let $slice = values.as_slice();
                 $body
             }
+            FlatVector::UInt8 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            FlatVector::UInt16 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            FlatVector::UInt32 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
             _ => unreachable!(),
         }
     };
 }
 pub(super) use with_int_slice;
+
+/// Returns true for every integer type whose values embed losslessly in `i64`.
+#[inline]
+pub(crate) fn is_i64_integer(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+    )
+}
+
+/// Returns true when `probe` can be packed directly into an `i64` build domain of type `build`
+/// without precision loss or cross-domain aliasing (e.g. `Date32` stays separate from integers).
+#[inline]
+pub(crate) fn i64_domain_compatible(probe: &DataType, build: &DataType) -> bool {
+    probe == build || (is_i64_integer(probe) && is_i64_integer(build))
+}
+
+/// Single source of truth for strictly lossless equijoin key widening across all integer widths
+/// and `Float32 <-> Float64`. Returns `None` when types are already equal or have no lossless
+/// primitive common type (e.g. `Int64 <-> Float64`, `Int* <-> UInt64`, `Decimal`, `Utf8 <->
+/// Date32`).
+pub(crate) fn lossless_common_join_key_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    if left == right {
+        return None;
+    }
+    use DataType::*;
+    match (left, right) {
+        // Signed integer family
+        (Int8, Int16) | (Int16, Int8) => Some(Int16),
+        (Int8 | Int16, Int32) | (Int32, Int8 | Int16) => Some(Int32),
+        (Int8 | Int16 | Int32, Int64) | (Int64, Int8 | Int16 | Int32) => Some(Int64),
+        // Unsigned integer family
+        (UInt8, UInt16) | (UInt16, UInt8) => Some(UInt16),
+        (UInt8 | UInt16, UInt32) | (UInt32, UInt8 | UInt16) => Some(UInt32),
+        (UInt8 | UInt16 | UInt32, UInt64) | (UInt64, UInt8 | UInt16 | UInt32) => Some(UInt64),
+        // Strictly lossless signed + unsigned promotions
+        (Int8 | Int16, UInt8) | (UInt8, Int8 | Int16) => Some(Int16),
+        (Int32, UInt8) | (UInt8, Int32) => Some(Int32),
+        (Int64, UInt8) | (UInt8, Int64) => Some(Int64),
+        (Int8 | Int16 | Int32, UInt16) | (UInt16, Int8 | Int16 | Int32) => Some(Int32),
+        (Int64, UInt16) | (UInt16, Int64) => Some(Int64),
+        (Int8 | Int16 | Int32 | Int64, UInt32) | (UInt32, Int8 | Int16 | Int32 | Int64) => {
+            Some(Int64)
+        }
+        // Floating-point family
+        (Float32, Float64) | (Float64, Float32) => Some(Float64),
+        _ => None,
+    }
+}
 
 /// Microseconds in one calendar day, used to align `Date32` and `TimestampMicros` keys.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -116,10 +191,15 @@ pub(super) fn pack_cross_type_int_probe(
         let probe = key.get_scalar(row);
         let matched = integer_candidate(&probe, build).filter(|&v| {
             let build_value = match build {
+                DataType::Int8 => i8::try_from(v).ok().map(S::Int8),
+                DataType::Int16 => i16::try_from(v).ok().map(S::Int16),
                 DataType::Int32 => i32::try_from(v).ok().map(S::Int32),
                 DataType::Date32 => i32::try_from(v).ok().map(S::Date32),
                 DataType::Int64 => Some(S::Int64(v)),
                 DataType::TimestampMicros => Some(S::TimestampMicros(v)),
+                DataType::UInt8 => u8::try_from(v).ok().map(S::UInt8),
+                DataType::UInt16 => u16::try_from(v).ok().map(S::UInt16),
+                DataType::UInt32 => u32::try_from(v).ok().map(S::UInt32),
                 _ => None,
             };
             build_value.is_some_and(|b| probe.sql_partial_cmp(&b).is_some_and(|o| o.is_eq()))
@@ -138,7 +218,9 @@ pub(super) fn pack_cross_type_int_probe(
 
 pub fn width(t: &DataType) -> Option<u32> {
     match t {
-        DataType::Int32 | DataType::Date32 => Some(32),
+        DataType::Int8 | DataType::UInt8 => Some(8),
+        DataType::Int16 | DataType::UInt16 => Some(16),
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 => Some(32),
         DataType::Int64 | DataType::TimestampMicros => Some(64),
         _ => None,
     }

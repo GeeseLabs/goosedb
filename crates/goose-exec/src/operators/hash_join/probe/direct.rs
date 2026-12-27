@@ -225,8 +225,13 @@ impl HashJoinTable {
             };
         }
         match dkey {
+            DirectIntKey::I8(values, valid) => probe_as!(values, valid),
+            DirectIntKey::I16(values, valid) => probe_as!(values, valid),
             DirectIntKey::I32(values, valid) => probe_as!(values, valid),
             DirectIntKey::I64(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U8(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U16(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U32(values, valid) => probe_as!(values, valid),
         }
         emitter.flush(out_p, out_b, sel.is_none() && out_p.len() == probe_rows)?;
         emitter.finish_wall(t0);
@@ -261,8 +266,13 @@ impl HashJoinTable {
             };
         }
         match dkey {
+            DirectIntKey::I8(values, valid) => probe_as!(values, valid),
+            DirectIntKey::I16(values, valid) => probe_as!(values, valid),
             DirectIntKey::I32(values, valid) => probe_as!(values, valid),
             DirectIntKey::I64(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U8(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U16(values, valid) => probe_as!(values, valid),
+            DirectIntKey::U32(values, valid) => probe_as!(values, valid),
         }
         emitter.flush(out_p, out_b, sel.is_none() && out_p.len() == probe_rows)?;
         emitter.finish_wall(t0);

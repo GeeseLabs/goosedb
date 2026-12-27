@@ -171,6 +171,7 @@ fn parallel_sketch_domains_match_serial_int_and_utf8() {
         views,
         buffers,
         nulls,
+        ..
     } = &utf8
     else {
         unreachable!()

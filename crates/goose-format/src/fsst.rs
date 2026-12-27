@@ -690,6 +690,7 @@ pub(crate) fn decode_utf8_fsst_to_vector(
         views: views.freeze(),
         buffers,
         nulls,
+        is_ascii: false,
     }))
 }
 
@@ -769,6 +770,7 @@ pub(crate) fn decode_utf8_fsst_selected_to_vector(
         views: views.freeze(),
         buffers,
         nulls: selected_nulls,
+        is_ascii: false,
     }))
 }
 

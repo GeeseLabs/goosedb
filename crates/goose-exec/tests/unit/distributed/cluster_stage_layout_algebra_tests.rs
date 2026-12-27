@@ -258,7 +258,7 @@ proptest! {
         for (left,right,kind) in [(schema,&other,if left_outer {JoinType::Left} else {JoinType::Inner}),
             (&other,schema,if left_outer {JoinType::Right} else {JoinType::Inner})] {
             for positions in [&keys,&reversed] {
-                let layouts=Layouts::new(None,0);
+                let layouts=Layouts::strict(None,0);
                 let catalog=HashMap::new();
                 let state=StageExchanges::new(&catalog,None);
                 let matching=Layout::Hash(positions.clone());
@@ -276,4 +276,39 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn mirrored_join_rejects_permuted_keys_in_release_and_debug() {
+    let schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, false),
+        Field::new("k1", DataType::Int64, false),
+    ]);
+    let other = compatible_schema(&schema);
+    let keys = vec![1, 0];
+    let layouts = Layouts::strict(None, 0);
+    let catalog = HashMap::new();
+    let state = StageExchanges::new(&catalog, None);
+    register(
+        &layouts,
+        &state,
+        1000,
+        &schema,
+        &Layout::Hash(keys.clone()),
+        2,
+    );
+    register(&layouts, &state, 1001, &other, &Layout::Hash(vec![0, 1]), 2);
+    let mut plan = join(
+        source(1000, &schema),
+        source(1001, &other),
+        &keys,
+        JoinType::Inner,
+        false,
+    );
+    let err = layouts
+        .check_fragment(&mut plan, 2, &state, &mut |_, _, _, _| {
+            panic!("strict validation must reject permuted keys without dispatching")
+        })
+        .unwrap_err();
+    assert!(err.message.contains("Join requires"), "{}", err.message);
 }

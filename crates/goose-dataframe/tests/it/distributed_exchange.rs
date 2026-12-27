@@ -1257,3 +1257,69 @@ fn object_store_two_tier_shuffle_coalescing_4w_e2e_parity_and_cleanup() {
         w.stop();
     }
 }
+
+#[test]
+fn streaming_distributed_global_order_by_uses_sampled_range_parallel_sort() {
+    ensure_wire_chunk_compression();
+    let dir = TestDir::new("stream_global_sort");
+    let path = dir.path().join("unsorted.parquet");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 12_000usize;
+    let ks: Vec<_> = (0..n)
+        .map(|i| ScalarValue::Int64(((i * 7_919 + 13) % n) as i64))
+        .collect();
+    let vs: Vec<_> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    write_parquet_file(&path, &schema, 2_048, &[make_batch(&schema, vec![ks, vs])]);
+
+    let worker_cfg = ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 1_024,
+        morsel_size: 2_048,
+        pipeline_overlap_enabled: true,
+        ..ExecutionConfig::default()
+    };
+    let mut w1 = local_worker(worker_cfg.clone());
+    let mut w2 = local_worker(worker_cfg.clone());
+
+    let mut dist = SessionContext::with_config(ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: vec![w1.addr(), w2.addr()],
+        },
+        ..worker_cfg
+    });
+    dist.register_parquet("unsorted", vec![path]).unwrap();
+
+    use crate::sql_fixture::SqlFixture as _;
+    let planned = dist
+        .fixture_query("SELECT k, v FROM unsorted ORDER BY k ASC, v ASC")
+        .unwrap();
+    let mut streamed = Vec::with_capacity(n);
+    for batch in planned.execute_stream().unwrap() {
+        let batch = batch.unwrap();
+        for r in 0..batch.active_rows() {
+            let ScalarValue::Int64(k) = batch.column(0).get_scalar(r) else {
+                panic!("expected Int64 k");
+            };
+            let ScalarValue::Int64(v) = batch.column(1).get_scalar(r) else {
+                panic!("expected Int64 v");
+            };
+            streamed.push((k, v));
+        }
+    }
+    assert_eq!(streamed.len(), n);
+    assert!(
+        streamed.windows(2).all(|w| w[0] <= w[1]),
+        "streaming distributed ORDER BY output must be globally sorted"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..n)
+        .map(|i| (((i * 7_919 + 13) % n) as i64, i as i64))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(streamed, expected);
+
+    w1.stop();
+    w2.stop();
+}

@@ -703,6 +703,7 @@ fn export_flat_column(
             views,
             buffers,
             nulls,
+            ..
         } => {
             return export_utf8_buffers(
                 total_bytes,

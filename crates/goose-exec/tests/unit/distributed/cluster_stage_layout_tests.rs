@@ -51,7 +51,7 @@ fn window_distinct_and_set_require_colocated_rows() {
         partial: false,
     };
     for (mut plan, operator) in [(window, "Window"), (distinct, "Distinct")] {
-        let layouts = Layouts::new(None, 0);
+        let layouts = Layouts::strict(None, 0);
         let catalog = HashMap::new();
         let state = StageExchanges::new(&catalog, None);
         let mut run = |_: &P, _: u64, _: Partitioning, _: bool| panic!("unexpected dispatch");
@@ -87,7 +87,7 @@ fn missing_probe_exchange_needs_the_build_key_position() {
         build_side: Default::default(),
         schema: schema.merge(&schema),
     };
-    let layouts = Layouts::new(None, 0);
+    let layouts = Layouts::strict(None, 0);
     let part = Partitioning::Hash(vec![col("k")], 4);
     layouts.publish(1, &Partitioning::RoundRobin(4), &source(1));
     layouts.publish(2, &part, &source(2));
@@ -133,7 +133,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         has_filter_or_reduction: false,
         estimated_base_rows: None,
     };
-    let layouts = Layouts::new(None, 0);
+    let layouts = Layouts::strict(None, 0);
     let catalog = HashMap::new();
     let state = StageExchanges::new(&catalog, None);
     let mut run = |_: &P, _: u64, _: Partitioning, _: bool| panic!("unexpected dispatch");

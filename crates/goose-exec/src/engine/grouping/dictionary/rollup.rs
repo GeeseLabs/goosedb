@@ -103,6 +103,7 @@ impl RollupDictCandidate {
                     views,
                     buffers,
                     nulls: val_nulls,
+                    ..
                 } = d.values.as_ref()
                 else {
                     self.abort();
@@ -150,6 +151,7 @@ impl RollupDictCandidate {
                 views,
                 buffers,
                 nulls,
+                ..
             }) => {
                 // Skip unifying purely flat columns that never arrive dictionary-encoded.
                 if !self.saw_dict && self.rows_seen > 8_192 {
@@ -255,6 +257,7 @@ impl UnifiedRollupColumn {
                     views,
                     buffers,
                     nulls: val_nulls,
+                    ..
                 } = d.values.as_ref()
                 else {
                     return Err(exn::Exn::new(ExecError::internal(
@@ -351,6 +354,7 @@ impl UnifiedRollupColumn {
                 views,
                 buffers,
                 nulls,
+                ..
             }) => {
                 let views_slice = views.as_slice();
                 for (row, view) in views_slice.iter().enumerate() {

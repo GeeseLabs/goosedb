@@ -248,6 +248,7 @@ impl StageCol {
                         views: views.freeze(),
                         buffers,
                         nulls,
+                        is_ascii: false,
                     }
                 })
             }
@@ -856,6 +857,7 @@ pub(super) fn scatter_column(
                 views,
                 buffers,
                 nulls,
+                ..
             } => (views.as_slice(), nulls.as_ref(), buffers),
             FlatVector::Binary {
                 views,

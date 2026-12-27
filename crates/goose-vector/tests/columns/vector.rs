@@ -162,6 +162,7 @@ fn test_string_view_inline_and_out_of_line() {
         views,
         buffers,
         nulls,
+        ..
     } = &flat
     else {
         panic!("Expected Utf8")

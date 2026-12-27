@@ -1655,8 +1655,10 @@ mod topn_budget_tests {
                 scalar_fn(Left, vec![repeat.clone(), lit(0_i64)]),
             ],
         );
-        // REPEAT fits, but its aliased result, CONCAT scratch and output must coexist.
-        let err = eval_in_pool(&concat, vec![("s", text())], 5 << 19).unwrap_err();
+        // REPEAT (1 MiB) fits, and direct-write CONCAT avoids a scratch copy so 2.5 MiB fits,
+        // while 1.5 MiB still rejects when REPEAT's aliased result and CONCAT's output coexist.
+        eval_in_pool(&concat, vec![("s", text())], 5 << 19).unwrap();
+        let err = eval_in_pool(&concat, vec![("s", text())], 3 << 19).unwrap_err();
         assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
 
         let dict = Vector::Dictionary(goose_vector::DictionaryVector {
@@ -1733,6 +1735,7 @@ mod topn_budget_tests {
                     .collect(),
             ),
             nulls: None,
+            is_ascii: true,
         });
         let case = goose_ir::Expr::Case {
             operand: None,
