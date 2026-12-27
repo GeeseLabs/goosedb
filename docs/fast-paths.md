@@ -33,7 +33,7 @@ A selection point lists every line that consults the switch. Paths are grouped b
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
 | `agg-pair-count` | `crates/goose-exec/src/planner/aggregate.rs:352` | Every aggregate is a decomposable single-argument `DISTINCT` over the same key expression (with optional identical `FILTER`). With groups, the plan is distributed, the input is at least half the memory limit, or a non-`COUNT` distinct aggregate has an estimated 65,536 or more distinct keys. Without groups, the plan is local and the key has an estimated 65,536 or more distinct values. | A single aggregate with a distinct set per group, or one set per driver merged on one thread. | TPC-H Q16 under a memory limit or distributed. TPC-DS Q16, Q94, Q95 (distributed). |
-| `agg-distributed-distinct` | `crates/goose-exec/src/planner/aggregate.rs:176` | A distributed aggregate has DISTINCT arguments that can be split across an exchange. | A single-phase aggregate after gathering the input. | Distributed only. TPC-DS Q16, Q94, Q95. |
+| `agg-distributed-distinct` | `crates/goose-exec/src/planner/aggregate.rs:459` | A distributed aggregate has DISTINCT arguments that can be split across an exchange. A local one needs two DISTINCT arguments, or one beside plain aggregates with small states. It also needs an argument with an estimated 65,536 or more distinct values, or an input whose size times the number of DISTINCT arguments reaches half the memory limit. | A single-phase aggregate, after gathering the input when distributed. | TPC-DS Q16, Q94, Q95 (distributed). |
 | `agg-eager` | `crates/goose-exec/src/planner/aggregate.rs:196` | Decomposable aggregates over an inner-join tree are cheaper to pre-aggregate below the joins. | Aggregate above the joins. | SF5 Parquet: TPC-H Q10; 25 TPC-DS queries (including DS04, DS11, DS22, DS67). |
 
 ### Aggregation: grouping dispatcher
@@ -43,14 +43,12 @@ The dispatcher is `execute_grouping_filtered_inner` in `engine/grouping/execute.
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
 | `agg-unique-final` | `crates/goose-exec/src/engine/grouping/execute.rs:226,242,317,328` | A Final aggregate reads partial groups that are unique through filters and unique-key inner joins. | Final hash aggregation. | SF5 Parquet: TPC-DS DS04, DS11, DS23, DS66, DS74, DS77. |
-| `agg-extrema-witness` | `crates/goose-exec/src/engine/grouping/execute.rs:283` | Ungrouped MIN/MAX of scanned columns whose table proves exact endpoints. | A full scan. | Expected: native `.goose` scans with exact min/max metadata. |
-| `agg-union-semi-filter` | `crates/goose-exec/src/engine/grouping/execute.rs:291,296` | An aggregate over two or more left joins on the same probe key, followed by a filter that rejects rows unmatched on every side. | No pre-filter; the later filter removes the same groups. | SF5 Parquet: TPC-DS DS78. |
 | `agg-deferred-keys` | `crates/goose-exec/src/engine/grouping/execute.rs:371` | Group keys that are build-side columns of a unique-key join and unused by aggregates. | Group on every key. | Observed: TPC-H Q03, Q18. SF5 Parquet: TPC-H Q03, Q18; TPC-DS DS23, DS46. |
 | `agg-group-dictionary` | `crates/goose-exec/src/engine/grouping/execute.rs:388` | A text group key comes from a unique integer-key join build at least four times smaller than the probe. | Group on the text values. | Observed: TPC-H Q16. SF5 Parquet: TPC-H Q16; 21 TPC-DS queries. |
-| `agg-unique-key-passthrough` | `crates/goose-exec/src/engine/grouping/execute.rs:427,469` | The input joins a grouped aggregate on a group key and the collected input proves the key unique. | The collected input is replayed into hash grouping. | SF5 Parquet: TPC-H Q10. |
-| `agg-partial-passthrough` | `crates/goose-exec/src/engine/grouping/execute.rs:487` | A distributed Partial aggregate over a scan whose sampled keys are at least 90% unique. | Partial hash aggregation. | Expected: distributed only (e.g., TPC-H Q18 subquery). |
 | `agg-scan-pushdown` | `crates/goose-exec/src/engine/grouping/execute.rs:604,619` | Ungrouped COUNT, MIN, MAX and SUM forms over a plain scan that every morsel can compute. | Scan rows into a global aggregate. | Expected: native `.goose` scans (e.g., TPC-H Q06). |
 | `agg-narrow-decimal-scan` | `crates/goose-exec/src/engine/grouping/execute.rs:651,654` | Decimal columns of precision 18 or less read by an aggregate directly over a scan. | Decode to 128-bit decimals. | Expected: native `.goose` scans (e.g., TPC-H Q01). |
+| `agg-ordered-stream` | `crates/goose-exec/src/engine/grouping/execute.rs:409` | The input is already ordered on every group key. Under a memory budget the output has no variable-width column and every aggregate keeps a fixed-size state. | Hash grouping of the ordered input. | Not yet measured. |
+| `agg-perfect-hash` | `crates/goose-exec/src/engine/grouping/execute.rs:540,684` | Two or more group keys whose table bounds, types or first-batch dictionaries give at most 65,536 key combinations, within a quarter of the memory limit. | Hash all the keys. | Not yet measured. |
 
 ### Aggregation: other engine selection points
 
@@ -68,6 +66,7 @@ These run inside `HashAggExec` (`operators/hash_agg/`). The generic path is the 
 | `agg-fused-decimal` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1785,1802,1827` | Every aggregate is SUM/AVG of a decimal product form or COUNT(*), there are at most 16 groups, and the state is global or keyed by two dictionary columns. | Evaluate arguments, then update each accumulator. | Observed: TPC-H Q19. SF5 Parquet: TPC-H Q01, Q19. |
 | `agg-radix` | `crates/goose-exec/src/operators/hash_agg/exec.rs:792,1542,1632` | Several drivers group on many distinct keys: at least 75% of rows start a group, or memory runs short. | Per-driver partitioned tables merged at the end. | SF5 Parquet: TPC-H Q11, Q13; 23 TPC-DS queries. |
 | `agg-dictionary-pairs` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1198,1203` | Two dictionary-encoded keys with at most 64 code pairs. | Hash both keys. | SF5 Parquet: TPC-H Q01 when `agg-fused-decimal` is disabled. |
+| `agg-run-collapse` | `crates/goose-exec/src/operators/hash_agg/exec/ingest.rs:1230,1243` | One integer group key whose adjacent rows repeat enough to halve a batch of at least 32 rows, with only integer or narrow decimal SUM, MIN and MAX. | Hash and update every row. | Observed: TPC-H Q18. |
 
 ### Joins
 

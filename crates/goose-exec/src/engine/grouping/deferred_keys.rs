@@ -18,9 +18,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
@@ -29,6 +27,10 @@ use goose_vector::Vector;
 
 use super::GroupingRequest;
 use super::bare_column_index;
+use super::lineage::Hop;
+use super::lineage::single_integer_inner_keys;
+use super::lineage::slots;
+use super::lineage::trace;
 use crate::engine::ExecutionContext;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
@@ -48,29 +50,6 @@ pub struct DeferredFdRecovery {
     pub(super) reduced_group_len: usize,
 }
 
-/// O(1) structural check for a single-integer inner join whose build key can
-/// stand in for an equal, losslessly comparable probe column once verified unique.
-pub(super) fn single_integer_inner_keys(
-    table: &HashJoinTable,
-    probe_keys: &[Expr],
-    probe_schema: &Schema,
-) -> Option<(usize, Option<usize>)> {
-    let [probe] = probe_keys else { return None };
-    if table.join_type != JoinType::Inner {
-        return None;
-    }
-    let (build, build_type) = table.single_integer_key_col()?;
-    let probe = bare_column_index(probe, probe_schema).filter(|&i| {
-        let ty = &probe_schema.field(i).data_type;
-        *ty == build_type
-            || matches!(
-                (ty, &build_type),
-                (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32)
-            )
-    });
-    Some((build, probe))
-}
-
 pub(super) struct BuildLineage<'a> {
     pub(super) group_input: &'a Schema,
     pub(super) columns: Vec<Option<usize>>,
@@ -83,21 +62,21 @@ pub(super) struct BuildLineage<'a> {
 /// be verified before committing deferral.
 pub(super) fn through_single_int_probes<'a>(
     steps: &'a [StreamStep],
-    mut schema: &'a Schema,
+    schema: &'a Schema,
 ) -> Option<BuildLineage<'a>> {
-    let mut columns: Vec<_> = (0..schema.len()).map(Some).collect();
     let mut protected = HashSet::new();
     let mut suffix_joins = Vec::new();
-    for (step_idx, step) in steps.iter().enumerate() {
-        match step {
-            StreamStep::Project { op, .. } => {
-                columns = op
-                    .exprs
-                    .iter()
-                    .map(|e| columns.get(bare_column_index(e, schema)?).copied())
-                    .collect::<Option<_>>()?;
-                schema = &op.output_schema;
-            }
+    let (group_input, columns) = trace(
+        steps.iter().enumerate(),
+        schema,
+        slots(schema),
+        |(step_idx, step), schema, columns| match step {
+            // A computed column could read a deferred one, which arrives as NULL.
+            StreamStep::Project { op, .. } => Some(Hop::Project {
+                exprs: &op.exprs,
+                output: &op.output_schema,
+                allow_computed: false,
+            }),
             StreamStep::HashJoinProbe {
                 table,
                 probe_keys,
@@ -109,26 +88,19 @@ pub(super) fn through_single_int_probes<'a>(
             } if probe_schema == schema => {
                 let (_, probe) = single_integer_inner_keys(table, probe_keys, schema)?;
                 suffix_joins.push(step_idx);
-                if let Some(slot) = *columns.get(probe?)? {
-                    protected.insert(slot);
-                }
-                columns = (0..output_schema.len())
-                    .map(|i| {
-                        let (left, _) = crate::planner::properties::join_input_slots(
-                            i,
-                            schema.len(),
-                            output_projection.as_ref(),
-                        );
-                        left.and_then(|j| columns[j])
-                    })
-                    .collect();
-                schema = output_schema;
+                protected.extend(columns[probe?]);
+                Some(Hop::Probe {
+                    probe: probe_schema,
+                    projection: output_projection.as_ref(),
+                    output: output_schema,
+                    build: Vec::new(),
+                })
             }
-            _ => return None,
-        }
-    }
+            _ => None,
+        },
+    )?;
     Some(BuildLineage {
-        group_input: schema,
+        group_input,
         columns,
         protected,
         suffix_joins,

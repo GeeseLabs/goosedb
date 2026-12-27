@@ -16,8 +16,6 @@
 
 #[path = "grouping_tests/deferred_keys.rs"]
 mod deferred_keys;
-#[path = "grouping_tests/extrema.rs"]
-mod extrema;
 #[path = "grouping_tests/standard.rs"]
 mod standard;
 

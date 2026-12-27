@@ -281,7 +281,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
         0,
     ),
-    ("crates/goose-exec/src/engine/grouping/execute.rs", 1, 0, 0),
     ("crates/goose-exec/src/engine/grouping/partial.rs", 1, 0, 0),
     (
         "crates/goose-exec/src/engine/grouping/unique_bypass.rs",
@@ -305,7 +304,7 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/engine/pipeline/stage.rs", 2, 0, 0),
     ("crates/goose-exec/src/engine/pipeline/union.rs", 1, 0, 0),
     ("crates/goose-exec/src/engine/result_worker.rs", 0, 0, 1),
-    ("crates/goose-exec/src/engine/steps.rs", 6, 0, 0),
+    ("crates/goose-exec/src/engine/steps.rs", 4, 0, 0),
     ("crates/goose-exec/src/flow.rs", 1, 0, 1),
     ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/filter.rs", 1, 0, 0),

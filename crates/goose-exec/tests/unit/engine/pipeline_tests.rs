@@ -22,8 +22,6 @@ mod join_build;
 mod join_filters;
 #[path = "pipeline_tests/scheduling.rs"]
 mod scheduling;
-#[path = "pipeline_tests/semi_filter.rs"]
-mod semi_filter;
 #[path = "pipeline_tests/stage.rs"]
 mod stage;
 #[path = "pipeline_tests/topn_scan.rs"]

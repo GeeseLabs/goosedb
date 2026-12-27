@@ -38,7 +38,6 @@ use goose_vector::source::PrefetchLimit;
 use parking_lot::Mutex;
 
 use super::Rank;
-use super::join_filters::UnionSemiFilterSpec;
 use super::scan_bloom::BloomFilteredTableSource;
 use super::scan_bloom::CompiledScanBloom;
 pub(crate) use super::scan_bloom::runtime_filter_from_scan_key_set;
@@ -1105,7 +1104,6 @@ pub(super) fn build_pipeline_source<'plan>(
     runtime_filters: Vec<RuntimeFilter>,
     grouped: Option<&std::collections::HashMap<String, String>>,
     rank: Option<Rank<'_>>,
-    semi_filter: Option<UnionSemiFilterSpec>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'plan>, ExecError> {
     match plan {
@@ -1273,7 +1271,6 @@ pub(super) fn build_pipeline_source<'plan>(
                         filters,
                         steps,
                         rank.map(|rank| (rank.fetch, rank.order)),
-                        semi_filter,
                     )? {
                         crate::engine::grouping::GroupingOutput::Complete(rows, profile) => {
                             (rows, profile)

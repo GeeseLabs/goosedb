@@ -268,8 +268,8 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
         assert!(tree.contains("build scan filtered=true"), "{tree}");
         assert_eq!(tree.contains("unique-passthrough"), unique, "{tree}");
 
-        // A selective fact predicate puts the partial on the build side. Prove
-        // uniqueness across the actual joined rows, including the last duplicate.
+        // A selective fact predicate puts the partial on the build side, where only
+        // final grouping merges the last duplicate.
         for spill in [false, true] {
             let config = ExecutionConfig::default()
                 .with_num_drivers(2)
@@ -283,7 +283,7 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
             let sql = format!(
                 "SELECT dk, label, COUNT(fk) FROM {table} JOIN fact ON dk = fk WHERE seq < 2000 GROUP BY dk, label ORDER BY dk"
             );
-            let (rows, profile) = local
+            let (rows, _) = local
                 .fixture_query(&sql)
                 .unwrap()
                 .collect_with_profile()
@@ -294,12 +294,6 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
                 .collect();
             let first = if unique { 400 } else { 800 };
             assert_eq!(counts, [first, 400, 400, 400].map(ScalarValue::Int64));
-            let tree = profile.format_tree();
-            assert_eq!(
-                tree.contains("unique-passthrough"),
-                unique && spill,
-                "spill={spill} {tree}"
-            );
         }
     }
 }

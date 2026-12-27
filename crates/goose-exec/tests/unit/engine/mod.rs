@@ -82,12 +82,9 @@ pub(crate) mod grouping {
         pub(crate) use goose_exec::test_utils::engine::grouping::partial::*;
         pub(crate) use goose_ir::Schema;
         pub(crate) use goose_vector::RowVector;
-        pub(crate) use goose_vector::ScanMorsels;
 
         pub(crate) use crate::engine::ExecutionContext;
         pub(crate) use crate::engine::pull::PhysicalPullSink;
-        pub(crate) use crate::engine::steps::PipelineSource;
-        pub(crate) use crate::engine::steps::StreamStep;
         pub(crate) use crate::operators::hash_agg::HashAggExec;
         pub(crate) use crate::operators::hash_agg::HashAggMode;
         #[path = "grouping_partial_tests.rs"]
@@ -111,9 +108,9 @@ pub(crate) mod grouping {
         mod tests;
     }
     #[path = "."]
-    pub(crate) mod unique {
+    pub(crate) mod unique_bypass {
         pub(crate) use goose_exec::metrics::OperatorMetrics;
-        pub(crate) use goose_exec::test_utils::engine::grouping::unique::*;
+        pub(crate) use goose_exec::test_utils::engine::grouping::unique_bypass::*;
         pub(crate) use goose_ir::DataType;
         pub(crate) use goose_ir::JoinType;
         pub(crate) use goose_vector::Vector;

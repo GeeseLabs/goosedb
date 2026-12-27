@@ -54,18 +54,10 @@ fast_paths! {
     AggEager => "agg-eager",
     /// Final aggregate over provably unique partial groups finalizes row by row.
     AggUniqueFinal => "agg-unique-final",
-    /// Ungrouped MIN/MAX answered from column endpoints the table proves.
-    AggExtremaWitness => "agg-extrema-witness",
-    /// Group-key semi-filter ahead of several left joins sharing a probe key.
-    AggUnionSemiFilter => "agg-union-semi-filter",
     /// Group keys functionally dependent on a unique join key are recovered after grouping.
     AggDeferredKeys => "agg-deferred-keys",
     /// Text group keys from a unique join build are grouped as integer codes.
     AggGroupDictionary => "agg-group-dictionary",
-    /// Input collected and grouped by projection once its key is proven unique.
-    AggUniqueKeyPassthrough => "agg-unique-key-passthrough",
-    /// Distributed partial aggregate over near-unique keys forwards rows unaggregated.
-    AggPartialPassthrough => "agg-partial-passthrough",
     /// Ungrouped aggregates computed by the scan.
     AggScanPushdown => "agg-scan-pushdown",
     /// Narrow decimal columns delivered to an aggregate as 64-bit integers.
@@ -80,6 +72,12 @@ fast_paths! {
     AggRadix => "agg-radix",
     /// Two dictionary-encoded keys grouped by code pair.
     AggDictionaryPairs => "agg-dictionary-pairs",
+    /// Several small-domain keys index a direct-mapped group table.
+    AggPerfectHash => "agg-perfect-hash",
+    /// Runs of equal adjacent integer keys folded into one row before hashing.
+    AggRunCollapse => "agg-run-collapse",
+    /// Input ordered on the group keys aggregated one group at a time without a hash table.
+    AggOrderedStream => "agg-ordered-stream",
     /// Single integer build key stored in a direct-mapped array.
     JoinDirectLookup => "join-direct-lookup",
     /// Vectorized probe of a unique direct-mapped build.

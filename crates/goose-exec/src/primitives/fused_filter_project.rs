@@ -665,7 +665,6 @@ impl FusedFilterProjectOp {
 pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
     match step {
         StreamStep::RuntimeFilter { .. }
-        | StreamStep::UnionSemiFilter { .. }
         | StreamStep::Filter { .. }
         | StreamStep::Limit { .. }
         | StreamStep::CandidateJoin(_) => Some(cur.clone()),
@@ -673,15 +672,9 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
         StreamStep::Project { op, .. } => Some(op.output_schema.as_ref().clone()),
         StreamStep::FusedFilterProject(op) => Some(op.output_schema().as_ref().clone()),
         StreamStep::ElidedJoinProject { output_schema, .. }
-        | StreamStep::HashJoinProbe { output_schema, .. }
-        | StreamStep::PartialPassthrough { output_schema, .. } => {
-            Some(output_schema.as_ref().clone())
-        }
+        | StreamStep::HashJoinProbe { output_schema, .. } => Some(output_schema.as_ref().clone()),
         StreamStep::RowNumbers { schema, .. } => Some(schema.as_ref().clone()),
-        StreamStep::UniqueGroup { agg, project, .. } => Some(match project {
-            Some(p) => p.output_schema.as_ref().clone(),
-            None => agg.output_schema.as_ref().clone(),
-        }),
+        StreamStep::UniqueGroup { agg, .. } => Some(agg.output_schema.as_ref().clone()),
         StreamStep::Expand(_) | StreamStep::Unnest(_) | StreamStep::SetOpDedup(_) => None,
     }
 }

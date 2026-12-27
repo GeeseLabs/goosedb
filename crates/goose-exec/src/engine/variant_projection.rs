@@ -112,13 +112,6 @@ pub(super) fn apply(
                     }
                 }
             }
-            StreamStep::UnionSemiFilter { key_slots, .. } => {
-                for &slot in key_slots {
-                    if let Some(usage) = uses.get_mut(slot) {
-                        usage.whole = true;
-                    }
-                }
-            }
             StreamStep::Filter { op, .. } if record(&op.predicate, output_schema, &mut uses) => {}
             StreamStep::Limit { .. } => {}
             StreamStep::Project { op, .. }

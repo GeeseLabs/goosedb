@@ -344,7 +344,7 @@ fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
 }
 
 #[test]
-fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_attempts() {
+fn high_cardinality_partial_shuffle_preserves_reproducible_bucket_digests_across_attempts() {
     use std::collections::HashMap;
 
     use goose_exec::config::ExecutionConfig;
@@ -362,7 +362,7 @@ fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_atte
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Decimal(10, 2), false),
     ]));
-    // 300k distinct rows across 6 chunks (> 256k min threshold).
+    // 300k distinct rows across 6 chunks.
     let chunk_rows = 50_000usize;
     let batches: Vec<RowVector> = (0..6usize)
         .map(|c| {
@@ -442,22 +442,13 @@ fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_atte
     let (p1, s1) = run_attempt(1, 1);
     let (p2, s2) = run_attempt(2, 4);
     for (p, n) in [(&p1, 1), (&p2, 4)] {
-        let schedule = p.metrics.output_schedule.as_ref().expect("stream finish");
-        assert_eq!(schedule.finish_only_runs, 1);
+        let schedule = p.metrics.output_schedule.as_ref().expect("group drain");
+        assert_eq!(schedule.finish_only_runs, 0);
+        assert!(schedule.batches > 0);
         assert_eq!(schedule.requested, n);
         assert!(schedule.finishes > 0 && schedule.finishes <= n);
         assert!(schedule.active > 0 && schedule.active <= schedule.admitted);
     }
-    assert!(
-        p1.operator.contains("PartialPassthrough"),
-        "expected PartialPassthrough, got {}",
-        p1.operator
-    );
-    assert!(
-        p2.operator.contains("PartialPassthrough"),
-        "expected PartialPassthrough, got {}",
-        p2.operator
-    );
     let summary = |stats: &[BucketStat]| -> Vec<(u16, u64, u64)> {
         stats
             .iter()

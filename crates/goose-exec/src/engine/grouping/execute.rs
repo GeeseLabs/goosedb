@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use fastant::Instant;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -36,7 +35,9 @@ use super::deferred_keys::rank_before_recovery;
 use super::deferred_keys::reconstruct_deferred_fd_batches;
 use super::deferred_keys::try_defer_unique_join_group_keys;
 use super::dictionary::GroupDictionary;
-use super::semi_filter::try_insert_group_semi_filter;
+use super::lineage::Hop;
+use super::lineage::slots;
+use super::lineage::trace;
 use super::standard::certified_multi_int_group_bounds;
 use super::standard::certified_single_int_group_domain;
 use super::standard::configure_parallel_groups_with_domain;
@@ -51,7 +52,6 @@ use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
-use crate::engine::pipeline::UnionSemiFilterSpec;
 use crate::engine::pipeline::decompose_pipeline;
 use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
@@ -68,22 +68,17 @@ use crate::spill_buffer::SpillableBatchBuffer;
 /// Trace a direct ORDER BY back through pure projections. No other expressions or
 /// pipeline steps may bypass evaluation for rows removed from the prefix.
 fn order_slots(steps: &[StreamStep], original: &Schema, order: &[SortExpr]) -> Option<Vec<usize>> {
-    let mut source = original;
-    let mut slots: Vec<_> = (0..original.len()).collect();
-    for step in steps {
-        let StreamStep::Project { op, .. } = step else {
-            return None;
-        };
-        slots = op
-            .exprs
-            .iter()
-            .map(|e| slots.get(bare_column_index(e, source)?).copied())
-            .collect::<Option<_>>()?;
-        source = &op.output_schema;
-    }
+    let (output, columns) = trace(steps, original, slots(original), |step, _, _| match step {
+        StreamStep::Project { op, .. } => Some(Hop::Project {
+            exprs: &op.exprs,
+            output: &op.output_schema,
+            allow_computed: false,
+        }),
+        _ => None,
+    })?;
     order
         .iter()
-        .map(|s| slots.get(bare_column_index(&s.expr, source)?).copied())
+        .map(|s| columns[bare_column_index(&s.expr, output)?])
         .collect()
 }
 
@@ -156,7 +151,6 @@ pub(super) struct GroupingOptions<'a> {
     pub(super) filters: Vec<goose_vector::RuntimeFilter>,
     pub(super) output_steps: &'a [StreamStep],
     pub(super) rank: Option<(usize, &'a [SortExpr])>,
-    pub(super) semi_filter: Option<UnionSemiFilterSpec>,
     pub(super) keep_dictionaries: Option<&'a mut Vec<GroupDictionary>>,
     pub(super) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
 }
@@ -223,7 +217,6 @@ fn try_finish_unique_final_agg(
 fn unique_group_step(agg: HashAggExec, kind: Kind, name: String) -> StreamStep {
     StreamStep::UniqueGroup {
         agg: Arc::new(agg),
-        project: None,
         kind,
         name,
     }
@@ -364,7 +357,6 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     filters: Vec<goose_vector::RuntimeFilter>,
     output_steps: &[StreamStep],
     rank: Option<(usize, &[SortExpr])>,
-    semi_filter: Option<UnionSemiFilterSpec>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
     execute_grouping_filtered_inner(
         req,
@@ -373,7 +365,6 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
             filters,
             output_steps,
             rank,
-            semi_filter,
             ..GroupingOptions::default()
         },
     )
@@ -388,7 +379,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         filters,
         output_steps,
         rank,
-        semi_filter,
         keep_dictionaries,
         shuffle_stream,
     } = opts;
@@ -413,7 +403,8 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         keep_dictionaries.is_some(),
         shuffle_stream.is_some(),
         ctx,
-    ) {
+    ) && ctx.config.fast_paths.select(FastPath::AggOrderedStream)
+    {
         return execute_ordered_agg_branch(req, agg_kind, metrics, ctx);
     }
 
@@ -471,25 +462,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         None
     };
 
-    let witness = ctx
-        .config
-        .fast_paths
-        .try_attempt(FastPath::AggExtremaWitness, || {
-            super::extrema::witness_source(&req, &filters, ctx)
-        })?;
-    let (source, mut steps) = match witness {
-        Some(witness) => (witness, Vec::new()),
-        None => decompose_pipeline(req.input, ctx, filters)?,
-    };
-    if let Some(semi) = semi_filter
-        && ctx.config.fast_paths.enabled(FastPath::AggUnionSemiFilter)
-    {
-        let before = steps.len();
-        try_insert_group_semi_filter(&source, &mut steps, &req, semi);
-        if steps.len() > before {
-            ctx.config.fast_paths.record(FastPath::AggUnionSemiFilter);
-        }
-    }
+    let (mut source, mut steps) = decompose_pipeline(req.input, ctx, filters)?;
     let rank = rank.and_then(|(fetch, order)| {
         (req.mode == HashAggMode::Single
             && req.group_exprs.len() >= 2
@@ -549,87 +522,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     .with_memory_pool(ctx.memory_pool.as_ref())
     .with_fast_paths(&ctx.config.fast_paths);
     agg_exec_inner.positional_groups = req.positional_input.is_some();
-    let candidate = if deferred_fd.is_some()
-        || !dictionaries.is_empty()
-        || !req.default_groups.is_empty()
-        || unique_bypass_fallback.is_some()
-        || !ctx
-            .config
-            .fast_paths
-            .enabled(FastPath::AggUniqueKeyPassthrough)
-    {
-        None
-    } else if req.positional_input.is_none() {
-        super::unique::Candidate::new(
-            req.input,
-            req.aggr_exprs,
-            &agg_exec_inner,
-            &eff_input_schema,
-            ctx,
-        )
-        .filter(|_| {
-            super::unique::can_collect(
-                &source,
-                &steps,
-                &eff_input_schema,
-                final_unique_eligible,
-                ctx,
-            )
-        })
-    } else {
-        None
-    };
-    let mut source = source;
-    if let Some(candidate) = candidate {
-        let collected = run_decomposed_pipeline(
-            source,
-            std::mem::take(&mut steps),
-            false,
-            PipelineSinkKind::Collect,
-            ctx,
-        )?;
-        let GlobalSinkResult::Batches(input) = collected.sink_result else {
-            unreachable!()
-        };
-        let start = Instant::now();
-        let proven = candidate.proven(&input, ctx)?;
-        metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-        source = PipelineSource::replay(input, eff_input_schema.clone(), collected.profile);
-        if proven {
-            ctx.config
-                .fast_paths
-                .record(FastPath::AggUniqueKeyPassthrough);
-            steps.push(StreamStep::UniqueGroup {
-                agg: Arc::new(agg_exec_inner),
-                project: candidate.into_project(),
-                kind: agg_kind,
-                name: format!("{} (unique-passthrough)", req.operator),
-            });
-            return Ok(GroupingOutput::Pipeline(source, steps));
-        }
-    }
-    if shuffle_stream.is_some()
-        && deferred_fd.is_none()
-        && req.default_groups.is_empty()
-        && keep_dictionaries.is_none()
-        && unique_bypass_fallback.is_none()
-        && let Some(passthrough) =
-            ctx.config
-                .fast_paths
-                .try_attempt(FastPath::AggPartialPassthrough, || {
-                    super::partial::try_bypass_partial_for_shuffle(
-                        &agg_exec_inner,
-                        &mut dictionaries,
-                        req.schema,
-                        &source,
-                        &steps,
-                        ctx,
-                    )
-                })?
-    {
-        steps.push(passthrough);
-        return Ok(GroupingOutput::Pipeline(source, steps));
-    }
     let unencoded_keys = dictionaries.is_empty() && deferred_fd.is_none();
     let certified_max_groups = if unencoded_keys {
         certified_single_int_group_domain(
@@ -642,6 +534,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         None
     };
     let static_perfect_enabled = if unencoded_keys
+        && ctx.config.fast_paths.enabled(FastPath::AggPerfectHash)
         && agg_exec_inner.group_exprs.len() >= 2
         && !agg_exec_inner.needs_raw_spill()
         && matches!(
@@ -785,6 +678,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         operator_label.push_str(&format!(" [{note}]"));
     }
     if agg_exec.used_perfect_hash() {
+        ctx.config.fast_paths.record(FastPath::AggPerfectHash);
         operator_label.push_str(" [perfect_hash]");
     }
     if let Some(note) = agg_exec.radix_finalize_note() {

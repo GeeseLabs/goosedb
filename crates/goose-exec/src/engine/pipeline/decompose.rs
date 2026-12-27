@@ -27,7 +27,6 @@ use super::join_build::attach_built_join;
 use super::join_build::build_one_join;
 use super::join_build::execute_grace_join_step;
 use super::join_build::full_join_step;
-use super::join_filters::detect_disjunctive_left_semi_filter;
 use super::join_filters::sibling_filters;
 use super::plan_is_simple_single_stage;
 use super::scheduling::run_driver_tasks;
@@ -687,12 +686,6 @@ pub(super) fn decompose_for_sink<'plan>(
         pre_materialized_source = Some(empty_source);
     }
 
-    let semi_filter = if preserved_build.is_none() && pre_materialized_source.is_none() {
-        detect_disjunctive_left_semi_filter(plan, &rev_nodes, &built_joins)
-    } else {
-        None
-    };
-
     let mut steps = Vec::with_capacity(rev_nodes.len());
     for (rev_idx, node) in rev_nodes.into_iter().enumerate() {
         if let Some(fused) = rev_set_ops[rev_idx].take() {
@@ -788,7 +781,6 @@ pub(super) fn decompose_for_sink<'plan>(
             runtime_filters,
             grouped.as_ref().map(|g| &g.names),
             rank,
-            semi_filter,
             ctx,
         )?
     };
