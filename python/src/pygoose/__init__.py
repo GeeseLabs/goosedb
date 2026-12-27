@@ -82,7 +82,15 @@ def __getattr__(name: str):
 
             return _dist_version("pygoose")
         except PackageNotFoundError:
-            return "0.1.0"
+            from pathlib import Path
+
+            pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+            try:
+                text = pyproject.read_text(encoding="utf-8")
+            except OSError:
+                return "0.0.0+unknown"
+            match = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+            return match.group(1) if match else "0.0.0+unknown"
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -199,20 +207,27 @@ class _Handle:
     def close(self):
         self._close(cancel=True)
 
-    def _close(self, *, cancel):
+    def _on_closed(self, *, cancel: bool) -> None:
+        pass
+
+    def _close(self, *, cancel) -> bool:
         with self._condition:
             handle, self._handle = self._handle, None
             if not handle:
-                return
+                return False
             while self._calls:
                 if self._cancel_native is not None:
                     self._cancel_native(handle)
                 self._condition.wait(timeout=0.02 if self._cancel_native else None)
         # Returning an Arrow stream ends the handle borrow. The query can still
         # be running, including one that started during the last borrow.
-        if cancel and self._cancel_native is not None:
-            self._cancel_native(handle)
-        self._close_native(handle)
+        try:
+            if cancel and self._cancel_native is not None:
+                self._cancel_native(handle)
+            self._close_native(handle)
+        finally:
+            self._on_closed(cancel=cancel)
+        return True
 
 
 def _timeout_ms(timeout: float | int | None) -> int | None:
@@ -335,22 +350,31 @@ class Session(_Handle):
             handle = lib.goose_session_open(db, _C.byref(options), _C.byref(error))
             if not handle:
                 raise _open_error(lib, error, "Session open failed")
-            database._acquire_ref()
-        self = cls.__new__(cls)
-        self._db = database
-        self._read_only = effective_read_only
-        self._memory_limit_bytes = (
-            memory_limit_bytes if memory_limit_bytes is not None else database._memory_limit_bytes
-        )
-        self._num_threads = num_threads if num_threads is not None else database._num_threads
-        self._scratch_dir = database._scratch_dir
-        self._compute = database._compute
-        self._last_remote = None
-        self._job_gate = _RLock()
-        self._active_job = None
-        self._tenant_id = resolved_tenant
-        self._init_handle(lib, handle, lib.goose_session_close, lib.goose_session_cancel)
-        return self
+            try:
+                database._acquire_ref()
+            except BaseException:
+                lib.goose_session_close(handle)
+                raise
+        try:
+            self = cls.__new__(cls)
+            self._db = database
+            self._read_only = effective_read_only
+            self._memory_limit_bytes = (
+                memory_limit_bytes if memory_limit_bytes is not None else database._memory_limit_bytes
+            )
+            self._num_threads = num_threads if num_threads is not None else database._num_threads
+            self._scratch_dir = database._scratch_dir
+            self._compute = database._compute
+            self._last_remote = None
+            self._job_gate = _RLock()
+            self._active_job = None
+            self._tenant_id = resolved_tenant
+            self._init_handle(lib, handle, lib.goose_session_close, lib.goose_session_cancel)
+            return self
+        except BaseException:
+            lib.goose_session_close(handle)
+            database._release_ref(cancel=False)
+            raise
 
     def __repr__(self) -> str:
         return (
@@ -361,10 +385,8 @@ class Session(_Handle):
             f"tenant_id={self._tenant_id!r})"
         )
 
-    def _close(self, *, cancel):
-        super()._close(cancel=cancel)
-        with self._condition:
-            db, self._db = getattr(self, "_db", None), None
+    def _on_closed(self, *, cancel: bool) -> None:
+        db, self._db = getattr(self, "_db", None), None
         if db is not None:
             db._release_ref(cancel=cancel)
 

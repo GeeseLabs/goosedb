@@ -582,7 +582,7 @@ class RemoteJob(Job):
         return remote._submit(sql, params, None, stream=True, inputs={alias: self.job_id}).result()
 
     def to_local(self, target, alias, *, max_bytes=64 << 20, max_rows=None):
-        """Explicitly materialize a bounded retained result into an embedded Database or Session."""
+        """Explicitly materialize a bounded retained result into an embedded Session."""
         if not isinstance(alias, str) or not _WORD.fullmatch(alias):
             raise ValueError("Expected an SQL identifier as the local table alias")
         if type(max_bytes) is not int or max_bytes < 1:

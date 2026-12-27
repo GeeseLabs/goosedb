@@ -122,7 +122,7 @@ class UnifiedContractsTest(unittest.TestCase):
         cyclic["self"] = cyclic
         with self.assertRaisesRegex(ValueError, "Circular"):
             goose.connect("http://127.0.0.1:8080", workspace=cyclic)
-        for bad_type in (123, ["defaults"], {"defaults": object()}):
+        for bad_type in (123, ["defaults"], {"defaults": object()}, {1: "a"}, {None: {}}, {True: {}}, {"defaults": {1: "x"}}):
             with self.subTest(bad_type=bad_type), self.assertRaises(TypeError):
                 goose.connect("http://127.0.0.1:8080", workspace=bad_type)
 
@@ -257,6 +257,63 @@ class UnifiedContractsTest(unittest.TestCase):
             self.assertIsInstance(conn, goose.Session)
             cur.execute("SELECT $1 + 1", [41])
             self.assertEqual(cur.fetchone(), (42,))
+
+    def test_concurrent_close_waits_for_borrow_before_releasing_database(self):
+        if goose._ffi.find_library_path() is None:
+            self.skipTest("Native library not built")
+        import threading
+
+        sess = goose.connect()
+        db = sess._db
+        close_order = []
+        orig_session_close = sess._close_native
+        orig_db_close = db._close_native
+        borrow_entered = threading.Event()
+        release_borrow = threading.Event()
+        first_close_waiting = threading.Event()
+
+        def tracked_session_close(handle):
+            close_order.append("session_close")
+            return orig_session_close(handle)
+
+        def tracked_db_close(handle):
+            close_order.append("db_close")
+            return orig_db_close(handle)
+
+        sess._close_native = tracked_session_close
+        db._close_native = tracked_db_close
+        orig_cancel = sess._cancel_native
+
+        def notify_waiting(handle):
+            first_close_waiting.set()
+            return orig_cancel(handle)
+
+        sess._cancel_native = notify_waiting
+
+        def hold_borrow():
+            with sess._borrow():
+                borrow_entered.set()
+                self.assertTrue(release_borrow.wait(5))
+
+        borrower = threading.Thread(target=hold_borrow)
+        borrower.start()
+        try:
+            self.assertTrue(borrow_entered.wait(5))
+            closer_a = threading.Thread(target=sess.close)
+            closer_a.start()
+            self.assertTrue(first_close_waiting.wait(5))
+            # Concurrent close() must return without prematurely closing the backing _Database.
+            sess.close()
+            self.assertEqual(close_order, [])
+            self.assertIsNotNone(db._handle)
+            release_borrow.set()
+            closer_a.join(5)
+            borrower.join(5)
+        finally:
+            release_borrow.set()
+            borrower.join(5)
+        self.assertEqual(close_order, ["session_close", "db_close"])
+        self.assertIsNone(db._handle)
 
 
 if __name__ == "__main__":

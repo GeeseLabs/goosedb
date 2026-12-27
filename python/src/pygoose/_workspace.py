@@ -35,7 +35,9 @@ def _normalize_mapping(obj, active: set[int]):
         try:
             out = {}
             for key, value in obj.items():
-                if isinstance(key, str) and "\x00" in key:
+                if not isinstance(key, str):
+                    raise TypeError("workspace keys must be strings")
+                if "\x00" in key:
                     raise ValueError("workspace cannot contain NUL")
                 out[key] = _normalize_mapping(value, active)
             return out

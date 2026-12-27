@@ -1082,10 +1082,14 @@ class Relation:
             raise TypeError("overwrite must be a bool")
         opts = [f"FORMAT {fmt}", "OVERWRITE TRUE" if overwrite else "OVERWRITE FALSE"]
         for key, value in options.items():
-            if value is None:
-                continue
             if not isinstance(key, str) or not _OPTION_KEY_RE.fullmatch(key):
                 raise ValueError(f"Invalid write option name: {key!r}")
+            if key.lower() in ("format", "overwrite"):
+                raise ValueError(
+                    f"Use the explicit {key.lower()}= keyword argument instead of {key!r}"
+                )
+            if value is None:
+                continue
             opts.append(f"{key.upper()} {_format_option_value(key, value)}")
         copy_sql = f"COPY ({self.sql()}) TO {_format_path(path)} ({', '.join(opts)})"
         self._run(copy_sql, timeout=timeout).fetchall()

@@ -221,6 +221,9 @@ class RelationSqlCompilationTest(unittest.TestCase):
                 rel.write("out.dat", format=bad_fmt)
         with self.assertRaises(TypeError):
             rel.write("out.parquet", format=123)  # type: ignore[arg-type]
+        for dup_kwargs in ({"OVERWRITE": False}, {"FORMAT": "csv"}, {"Format": None}):
+            with self.subTest(dup_kwargs=dup_kwargs), self.assertRaisesRegex(ValueError, "explicit"):
+                rel.write("out.parquet", **dup_kwargs)
 
     def test_immutability_and_chaining_sql(self):
         base = goose.table("sales")
