@@ -15,15 +15,18 @@
 //! The next table state of a commit, derived from the current metadata and the write mode.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_ir::WriteOriginWire;
 
 use super::IcebergCommitMode;
+use super::IcebergCommitResult;
 use super::allocate_snapshot_id;
 use super::schema::build_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
@@ -33,12 +36,15 @@ use super::schema::validate_inherited_schema;
 use super::schema::validate_type_versions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::catalog::CatalogRebasePolicy;
+use crate::iceberg::dml::occ_rebase::is_pure_replace;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::map_manifest_files;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
@@ -46,6 +52,9 @@ use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::temporal_columns;
 use crate::object_store::ObjectStore;
+
+/// Maximum number of recent snapshots scanned when matching `goose.idempotency_key`.
+pub(crate) const MAX_IDEMPOTENCY_HISTORY_SCAN: usize = 1024;
 
 /// Running totals that a snapshot summary reports for the whole table.
 #[derive(Clone, Copy)]
@@ -480,7 +489,17 @@ pub(crate) fn preflight_existing_overwrite(
 ) -> exn::Result<bool, IoError> {
     let remote = crate::is_remote_uri(location);
     let existing = if let Some(target) = options.iceberg_catalog.as_deref() {
-        crate::iceberg::catalog::CatalogCommit::open(target, location, credentials)?.existing()?
+        crate::iceberg::catalog::CatalogCommit::open_with_policy(
+            target,
+            location,
+            credentials,
+            CatalogRebasePolicy {
+                same_layout: false,
+                expected_snapshot: options.iceberg_expected_snapshot,
+                idempotency_key: options.iceberg_idempotency_key(),
+            },
+        )?
+        .existing()?
     } else if remote {
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
         find_latest_metadata_location_in_store(&store, location)?
@@ -497,6 +516,9 @@ pub(crate) fn preflight_existing_overwrite(
         schema,
         Some(meta.write_data_format()?),
     )?;
+    if preflight_idempotent_replay(meta, location, options)? {
+        return Ok(true);
+    }
     let state = prepare_commit_state(
         existing,
         None,
@@ -559,21 +581,155 @@ pub(super) fn validate_bound_table(
     Ok(())
 }
 
+/// Returns the earliest snapshot within the recent history window whose summary carries
+/// `goose.idempotency_key == idempotency_key`.
+pub(crate) fn find_idempotent_snapshot<'a>(
+    metadata: &'a IcebergTableMetadata,
+    idempotency_key: &str,
+) -> Option<&'a IcebergSnapshot> {
+    let start = metadata
+        .snapshots
+        .len()
+        .saturating_sub(MAX_IDEMPOTENCY_HISTORY_SCAN);
+    metadata.snapshots[start..].iter().find(|snap| {
+        snap.summary
+            .get(SinkOptions::ICEBERG_IDEMPOTENCY_KEY)
+            .is_some_and(|existing| existing == idempotency_key)
+    })
+}
+
+/// Builds an [`IcebergCommitResult`] representing an already-committed snapshot returned on an
+/// idempotent replay.
+pub(crate) fn idempotent_commit_result(
+    metadata_version: u64,
+    metadata: &IcebergTableMetadata,
+    snap: &IcebergSnapshot,
+) -> IcebergCommitResult {
+    let next_row_id = snap
+        .first_row_id
+        .zip(snap.added_rows)
+        .and_then(|(first, added)| first.checked_add(added))
+        .or_else(|| {
+            (metadata.current_snapshot_id == Some(snap.snapshot_id))
+                .then_some(metadata.next_row_id)
+                .flatten()
+        });
+    IcebergCommitResult {
+        format_version: metadata.format_version as u8,
+        snapshot_id: snap.snapshot_id,
+        sequence_number: snap.sequence_number,
+        metadata_version,
+        first_row_id: snap.first_row_id,
+        next_row_id,
+        committed_files: Vec::new(),
+    }
+}
+
+/// Returns `true` if `expected_id` equals the table's current snapshot or is an ancestor of
+/// `current_snapshot_id` connected exclusively through pure physical `replace` snapshots
+/// (data-file compaction or manifest rewrite) with zero schema evolution.
+pub(crate) fn is_pure_replace_chain(metadata: &IcebergTableMetadata, expected_id: i64) -> bool {
+    let Some(current_id) = metadata.current_snapshot_id.filter(|&id| id >= 0) else {
+        return false;
+    };
+    if current_id == expected_id {
+        return true;
+    }
+    let Some(expected_snap) = metadata
+        .snapshots
+        .iter()
+        .find(|snap| snap.snapshot_id == expected_id)
+    else {
+        return false;
+    };
+    let Some(expected_schema_id) = expected_snap.schema_id else {
+        return false;
+    };
+    if metadata.current_schema_id != expected_schema_id {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut cursor = Some(current_id);
+    while let Some(snap_id) = cursor {
+        if snap_id == expected_id {
+            return true;
+        }
+        if !visited.insert(snap_id) {
+            return false;
+        }
+        let Some(snap) = metadata
+            .snapshots
+            .iter()
+            .find(|snap| snap.snapshot_id == snap_id)
+        else {
+            return false;
+        };
+        if snap.schema_id != Some(expected_schema_id) || !is_pure_replace(snap) {
+            return false;
+        }
+        cursor = snap.parent_snapshot_id;
+    }
+    false
+}
+
 /// Checks an optional optimistic concurrency precondition against the table's current snapshot.
+///
+/// When `expected` requires snapshot `E` and the table head is `C != E`, the precondition still
+/// holds if `E` is an ancestor of `C` and every intervening snapshot in `(E, ..., C]` is a pure
+/// physical `replace` maintenance snapshot with the exact same `schema_id` (and unchanged table
+/// `current_schema_id`).
 pub(crate) fn validate_expected_snapshot_id(
     metadata: Option<&IcebergTableMetadata>,
-    expected: goose_ir::IcebergSnapshotPrecondition,
+    expected: IcebergSnapshotPrecondition,
 ) -> exn::Result<(), IoError> {
     let Some(expected_id) = expected.expected_snapshot() else {
         return Ok(());
     };
     let actual_id = metadata.and_then(|meta| meta.current_snapshot_id.filter(|&id| id >= 0));
-    if actual_id != expected_id {
-        exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg CAS precondition failed: expected current snapshot {expected_id:?}, found {actual_id:?}"
-        )));
+    if actual_id == expected_id {
+        return Ok(());
     }
-    Ok(())
+    if let (Some(meta), Some(expected_snap_id)) = (metadata, expected_id)
+        && is_pure_replace_chain(meta, expected_snap_id)
+    {
+        return Ok(());
+    }
+    exn::bail!(IoError::cas_conflict(format!(
+        "Iceberg CAS precondition failed: expected current snapshot {expected_id:?}, found {actual_id:?}"
+    )));
+}
+
+/// Validates write origin and table binding for an existing table and returns `true` if
+/// `options.iceberg_idempotency_key()` already matches a snapshot in recent table history.
+pub(crate) fn preflight_idempotent_replay(
+    metadata: &IcebergTableMetadata,
+    location: &str,
+    options: &SinkOptions,
+) -> exn::Result<bool, IoError> {
+    let Some(idempotency_key) = options.iceberg_idempotency_key() else {
+        return Ok(false);
+    };
+    check_write_origin(Some(metadata), location, options)?;
+    validate_bound_table(Some(metadata), options)?;
+    Ok(find_idempotent_snapshot(metadata, idempotency_key).is_some())
+}
+
+/// Returns `true` when `metadata`'s head strictly advanced past `prev_head` solely through pure
+/// physical `replace` snapshots while preserving the `expected_id` logical CAS chain.
+pub(crate) fn advanced_by_pure_replace(
+    metadata: &IcebergTableMetadata,
+    expected_id: i64,
+    prev_head: Option<i64>,
+) -> bool {
+    let Some(current_id) = metadata.current_snapshot_id.filter(|&id| id >= 0) else {
+        return false;
+    };
+    let Some(prev_id) = prev_head else {
+        return false;
+    };
+    current_id != prev_id
+        && is_pure_replace_chain(metadata, prev_id)
+        && is_pure_replace_chain(metadata, expected_id)
 }
 
 /// Checks `options.iceberg_expected_snapshot` against a remote Iceberg location before
@@ -588,12 +744,24 @@ pub(crate) fn preflight_expected_snapshot_id(
         return Ok(());
     }
     let existing = match options.iceberg_catalog.as_deref() {
-        Some(target) => {
-            crate::iceberg::catalog::CatalogCommit::open(target, location, credentials)?
-                .existing()?
-        }
+        Some(target) => crate::iceberg::catalog::CatalogCommit::open_with_policy(
+            target,
+            location,
+            credentials,
+            CatalogRebasePolicy {
+                same_layout: false,
+                expected_snapshot: options.iceberg_expected_snapshot,
+                idempotency_key: options.iceberg_idempotency_key(),
+            },
+        )?
+        .existing()?,
         None => find_latest_metadata_location_in_store(store, location)?,
     };
+    if let Some((_, _, meta)) = &existing
+        && preflight_idempotent_replay(meta, location, options)?
+    {
+        return Ok(());
+    }
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
         options.iceberg_expected_snapshot,

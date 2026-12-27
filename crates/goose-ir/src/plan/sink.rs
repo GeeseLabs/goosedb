@@ -531,6 +531,23 @@ impl SinkOptions {
         self
     }
 
+    /// Sets the storage-level Iceberg snapshot idempotency token (`goose.idempotency_key`).
+    ///
+    /// Commits carrying a token that already exists in recent table snapshot history return the
+    /// committed snapshot cleanly instead of double-appending.
+    pub fn with_iceberg_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.iceberg_summary_properties
+            .insert(Self::ICEBERG_IDEMPOTENCY_KEY.to_owned(), key.into());
+        self
+    }
+
+    /// Returns the optional storage-level Iceberg snapshot idempotency token, if configured.
+    pub fn iceberg_idempotency_key(&self) -> Option<&str> {
+        self.iceberg_summary_properties
+            .get(Self::ICEBERG_IDEMPOTENCY_KEY)
+            .map(String::as_str)
+    }
+
     /// Identifies the writer for the Iceberg table ownership check.
     pub fn with_write_origin(mut self, origin: WriteOriginWire) -> Self {
         self.write_origin = origin;
@@ -574,8 +591,11 @@ impl SinkOptions {
     pub const MAX_ICEBERG_SUMMARY_KEY_BYTES: usize = 1024;
     pub const MAX_ICEBERG_SUMMARY_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_ICEBERG_SUMMARY_TOTAL_BYTES: usize = 256 * 1024;
+    /// Custom snapshot summary key recording a caller-supplied commit idempotency token.
+    pub const ICEBERG_IDEMPOTENCY_KEY: &'static str = "goose.idempotency_key";
+    pub const MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES: usize = 1024;
 
-    fn is_reserved_iceberg_summary_key(key: &str) -> bool {
+    pub fn is_reserved_iceberg_summary_key(key: &str) -> bool {
         matches!(
             key,
             "operation"
@@ -602,6 +622,13 @@ impl SinkOptions {
                 | "removed-position-delete-files"
                 | "added-equality-delete-files"
                 | "removed-equality-delete-files"
+                | "added-dvs"
+                | "removed-dvs"
+                | "manifests-replaced"
+                | "manifests-created"
+                | "manifests-kept"
+                | "manifests-deleted"
+                | "manifests-added"
         )
     }
 
@@ -634,6 +661,15 @@ impl SinkOptions {
         if value.is_empty() || value.len() > Self::MAX_ICEBERG_SUMMARY_VALUE_BYTES {
             return Err(IrError::invalid_sql(format!(
                 "Invalid Iceberg snapshot summary value for key '{key}'"
+            )));
+        }
+        if key == Self::ICEBERG_IDEMPOTENCY_KEY
+            && (value.trim() != value
+                || value.len() > Self::MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES
+                || value.chars().any(char::is_control))
+        {
+            return Err(IrError::invalid_sql(format!(
+                "Invalid Iceberg idempotency key value for '{key}'"
             )));
         }
         Ok(())

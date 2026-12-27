@@ -653,3 +653,1337 @@ async fn orphan_scan_reads_each_shared_manifest_once() {
     shutdown.request_shutdown();
     handle.await.unwrap();
 }
+
+fn run_local_compaction(table_dir: &Path) -> goose_io::DataCompactionReport {
+    let config = goose_io::DataCompactionConfig::default();
+    let plan = goose_io::plan_data_compaction(table_dir, &config).unwrap();
+    let run = goose_io::iceberg::compact::CompactionRun::start(table_dir, true)
+        .unwrap()
+        .unwrap();
+    let outcomes = plan
+        .groups
+        .iter()
+        .map(|group| {
+            goose_io::execute_compaction_group(&goose_io::CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
+                storage_credentials: Vec::new(),
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: config.target_file_size_bytes,
+                sort_by: config.sort_by.clone(),
+                encoder: config.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().to_owned(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    goose_io::commit_data_compaction(&plan, outcomes).unwrap()
+}
+
+fn read_table_ids(table_dir: &Path) -> Vec<i64> {
+    use goose_io::TableSource as _;
+    let source = goose_io::IcebergTableSource::open("tbl", table_dir, None).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut ids = Vec::new();
+    for morsel in morsels {
+        for batch in source.read_morsel(&morsel, 1024).unwrap() {
+            for row in 0..batch.num_rows {
+                if let ScalarValue::Int64(id) = batch.column(0).get_scalar(row) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+#[test]
+fn compaction_and_manifest_rewrite_preserve_custom_summary_and_strip_stale_metrics() {
+    let dir = TestDir::new("iceberg_compact_summary_preserve");
+    let staging = dir.path().join("staging");
+    let table_dir = dir.path().join("tbl");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = sample_schema();
+
+    let s1 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "p1.parquet", &[1, 2], &["a", "b"])],
+        IcebergCommitMode::Overwrite,
+        &SinkOptions::default()
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:10")
+            .with_iceberg_summary_property("gooseflow.refresh_mode", "full")
+            .with_iceberg_summary_property("custom.owner", "team-a"),
+    )
+    .unwrap();
+    let _s2 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "p2.parquet", &[3, 4], &["c", "d"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                s1.snapshot_id,
+            ))
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:20")
+            .with_iceberg_summary_property("gooseflow.refresh_mode", "incremental")
+            .with_iceberg_summary_property("custom.owner", "team-a"),
+    )
+    .unwrap();
+
+    // 1. Manifest rewrite preserves custom summary entries and strips stale append delta keys.
+    let rw = goose_io::rewrite_manifests(&table_dir, 1 << 20).unwrap();
+    assert!(rw.committed);
+    let rw_meta = load_local_metadata(&table_dir);
+    let rw_snap = rw_meta.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        rw_snap.summary.get("operation").map(String::as_str),
+        Some("replace")
+    );
+    assert_eq!(
+        rw_snap
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("raw:20")
+    );
+    assert_eq!(
+        rw_snap
+            .summary
+            .get("gooseflow.refresh_mode")
+            .map(String::as_str),
+        Some("incremental")
+    );
+    assert_eq!(
+        rw_snap.summary.get("custom.owner").map(String::as_str),
+        Some("team-a")
+    );
+    assert_eq!(
+        rw_snap.summary.get("total-records").map(String::as_str),
+        Some("4")
+    );
+    assert!(!rw_snap.summary.contains_key("added-data-files"));
+    assert!(!rw_snap.summary.contains_key("added-records"));
+    assert!(!rw_snap.summary.contains_key("added-files-size"));
+    assert!(!rw_snap.summary.contains_key("added-delete-files"));
+
+    // 2. Data compaction (`OPTIMIZE`) preserves custom summary entries and freshly computes data
+    //    compaction metrics without leaking `manifests-replaced` / `manifests-created`.
+    let compacted = run_local_compaction(&table_dir);
+    assert!(compacted.committed);
+    assert_eq!(compacted.data_files_after, 1);
+    let opt_meta = load_local_metadata(&table_dir);
+    let opt_snap = opt_meta.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        opt_snap.summary.get("operation").map(String::as_str),
+        Some("replace")
+    );
+    assert_eq!(
+        opt_snap
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("raw:20")
+    );
+    assert_eq!(
+        opt_snap
+            .summary
+            .get("gooseflow.refresh_mode")
+            .map(String::as_str),
+        Some("incremental")
+    );
+    assert_eq!(
+        opt_snap.summary.get("custom.owner").map(String::as_str),
+        Some("team-a")
+    );
+    assert_eq!(
+        opt_snap.summary.get("total-data-files").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        opt_snap.summary.get("total-records").map(String::as_str),
+        Some("4")
+    );
+    assert!(!opt_snap.summary.contains_key("manifests-replaced"));
+    assert!(!opt_snap.summary.contains_key("manifests-created"));
+
+    // 3. Rebased compaction inherits the latest head snapshot's custom watermarks, never the stale
+    //    planned snapshot's watermarks.
+    let _s3 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "p3.parquet", &[5], &["e"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:30"),
+    )
+    .unwrap();
+    let config = goose_io::DataCompactionConfig::default();
+    let stale_plan = goose_io::plan_data_compaction(&table_dir, &config).unwrap();
+    let run = goose_io::iceberg::compact::CompactionRun::start(&table_dir, true)
+        .unwrap()
+        .unwrap();
+    let outcomes: Vec<_> = stale_plan
+        .groups
+        .iter()
+        .map(|group| {
+            goose_io::execute_compaction_group(&goose_io::CompactionGroupTask {
+                table_dir: stale_plan.table_dir.clone(),
+                table_location: stale_plan.table_location.clone(),
+                base_metadata_location: stale_plan.base_metadata_location.clone(),
+                storage_credentials: Vec::new(),
+                base_snapshot_id: stale_plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: config.target_file_size_bytes,
+                sort_by: config.sort_by.clone(),
+                encoder: config.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().to_owned(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    // Concurrent append advances watermark raw:30 -> raw:40 before compaction commits.
+    let _s4 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "p4.parquet", &[6], &["f"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:40"),
+    )
+    .unwrap();
+    let rebased = goose_io::commit_data_compaction(&stale_plan, outcomes).unwrap();
+    assert!(rebased.committed);
+    let rebased_meta = load_local_metadata(&table_dir);
+    let rebased_snap = rebased_meta.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        rebased_snap
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("raw:40")
+    );
+    assert_eq!(read_table_ids(&table_dir), vec![1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutations() {
+    let dir = TestDir::new("iceberg_logical_cas_matrix");
+    let staging = dir.path().join("staging");
+    let table_dir = dir.path().join("tbl");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = sample_schema();
+
+    // Base state: two appends so both manifest rewrite and data compaction have work to do.
+    let s1 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "a1.parquet", &[1, 2], &["a", "b"])],
+        IcebergCommitMode::Overwrite,
+        &SinkOptions::default()
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:1"),
+    )
+    .unwrap();
+    let s2 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "a2.parquet", &[3, 4], &["c", "d"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                s1.snapshot_id,
+            ))
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:2"),
+    )
+    .unwrap();
+
+    // Multi-hop pure physical replace chain: s2 -> r1 (rewrite_manifests) -> r2 (OPTIMIZE).
+    let r1 = goose_io::rewrite_manifests(&table_dir, 1 << 20).unwrap();
+    assert!(r1.committed);
+    let r2 = run_local_compaction(&table_dir);
+    assert!(r2.committed);
+    let r2_id = r2.new_snapshot_id.unwrap();
+    assert_ne!(r2_id, s2.snapshot_id);
+
+    // RequireEmpty must still reject a compacted non-empty table.
+    let empty_err = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "empty_err.parquet", &[99], &["x"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
+    )
+    .unwrap_err();
+    assert_eq!(empty_err.code, ErrorCode::CasConflict);
+
+    // Expected s1 has an intervening `append` (s2) -> must reject with CasConflict.
+    let stale_append_err = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "stale_s1.parquet", &[99], &["x"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_iceberg_expected_snapshot(
+            IcebergSnapshotPrecondition::RequireSnapshot(s1.snapshot_id),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(stale_append_err.code, ErrorCode::CasConflict);
+
+    // Expected s2 has ONLY pure `replace` snapshots (r1, r2) with identical schema_id -> succeeds
+    // cleanly against r2!
+    let s3 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "a3.parquet", &[5], &["e"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                s2.snapshot_id,
+            ))
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "src:3"),
+    )
+    .unwrap();
+    let meta3 = load_local_metadata(&table_dir);
+    let snap3 = meta3.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(snap3.parent_snapshot_id, Some(r2_id));
+    assert_eq!(read_table_ids(&table_dir), vec![1, 2, 3, 4, 5]);
+
+    // Compact s3 -> r3, then evolve schema via ALTER TABLE ADD COLUMN (bumps current_schema_id
+    // without creating a new snapshot). Expected s3 MUST now fail with CasConflict!
+    let r3 = run_local_compaction(&table_dir);
+    assert!(r3.committed);
+    let altered = goose_io::iceberg::writer::alter_table(
+        table_dir.to_str().unwrap(),
+        &goose_ir::TableChange::AddColumn {
+            name: goose_ir::ColumnName {
+                name: "extra".to_owned(),
+                quoted: false,
+            },
+            ty: goose_ir::ColumnType {
+                data_type: DataType::Int64,
+                temporal: None,
+            },
+            comment: None,
+            if_not_exists: false,
+        },
+        &SinkOptions::default(),
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    assert!(altered);
+    let schema_err = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "schema_err.parquet", &[6], &["f"])],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_iceberg_expected_snapshot(
+            IcebergSnapshotPrecondition::RequireSnapshot(s3.snapshot_id),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(schema_err.code, ErrorCode::CasConflict);
+
+    // Negative boundary matrix on synthetic metadata mutations (delete, overwrite, schema_id
+    // mismatch, replace adding deletes, expired ancestor, cycle, non-ancestor, missing schema_id).
+    let cases = [
+        "delete_op",
+        "overwrite_op",
+        "replace_schema_changed",
+        "replace_adds_deletes",
+        "expired_expected",
+        "cyclic_parents",
+        "non_ancestor",
+        "missing_expected_schema_id",
+    ];
+    for case in cases {
+        let case_dir = dir.path().join(format!("case_{case}"));
+        let base = IcebergTableWriter::commit_parquet_files_with_options(
+            &case_dir,
+            &schema,
+            &[],
+            &[stage_parquet(
+                &staging,
+                &format!("{case}_0.parquet"),
+                &[1],
+                &["a"],
+            )],
+            IcebergCommitMode::Overwrite,
+            &SinkOptions::default(),
+        )
+        .unwrap();
+        let hint_path = case_dir.join("metadata/version-hint.text");
+        let ver: u64 = std::fs::read_to_string(&hint_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let meta_path = case_dir.join(format!("metadata/v{ver}.metadata.json"));
+        let mut meta = IcebergTableMetadata::load_from_file(&meta_path).unwrap();
+        let base_snap = meta.snapshots[0].clone();
+        let mut child = base_snap.clone();
+        child.snapshot_id = base_snap.snapshot_id + 100;
+        child.parent_snapshot_id = Some(base_snap.snapshot_id);
+        child.sequence_number = base_snap.sequence_number + 1;
+        child.summary = HashMap::from([("operation".to_owned(), "replace".to_owned())]);
+        match case {
+            "delete_op" => {
+                child
+                    .summary
+                    .insert("operation".to_owned(), "delete".to_owned());
+            }
+            "overwrite_op" => {
+                child
+                    .summary
+                    .insert("operation".to_owned(), "overwrite".to_owned());
+            }
+            "replace_schema_changed" => {
+                child.schema_id = Some(99);
+            }
+            "replace_adds_deletes" => {
+                child
+                    .summary
+                    .insert("added-delete-files".to_owned(), "1".to_owned());
+            }
+            "expired_expected" => {
+                meta.snapshots.clear();
+            }
+            "cyclic_parents" => {
+                let mut second = child.clone();
+                second.snapshot_id = base_snap.snapshot_id + 200;
+                second.parent_snapshot_id = Some(child.snapshot_id);
+                child.parent_snapshot_id = Some(second.snapshot_id);
+                meta.snapshots.push(second);
+            }
+            "non_ancestor" => {
+                child.parent_snapshot_id = None;
+            }
+            "missing_expected_schema_id" => {
+                meta.snapshots[0].schema_id = None;
+            }
+            _ => unreachable!(),
+        }
+        meta.current_snapshot_id = Some(child.snapshot_id);
+        meta.last_sequence_number = child.sequence_number;
+        meta.snapshots.push(child);
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+        let err = IcebergTableWriter::commit_parquet_files_with_options(
+            &case_dir,
+            &schema,
+            &[],
+            &[stage_parquet(
+                &staging,
+                &format!("{case}_1.parquet"),
+                &[2],
+                &["b"],
+            )],
+            IcebergCommitMode::Append,
+            &SinkOptions::default().with_iceberg_expected_snapshot(
+                IcebergSnapshotPrecondition::RequireSnapshot(base.snapshot_id),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CasConflict, "case={case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_cas_catalog_expected_snapshot_survives_compaction_and_rejects_append() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let dir = TestDir::new("iceberg_s3_cas_compaction_logical_cas");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let creds = s3_creds(addr);
+        let schema = sample_schema();
+        let warehouse = format!("s3://{BUCKET}/wh-cas");
+        let ns = vec!["flow".to_owned()];
+        let catalog =
+            goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(&warehouse, creds.clone())
+                .unwrap();
+        catalog.create_namespace(&ns, Default::default()).unwrap();
+        let location = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::default_location(
+            &warehouse, &ns, "orders",
+        )
+        .unwrap();
+
+        let bind = |replace| SinkOptions {
+            iceberg_catalog: Some(Box::new(
+                catalog
+                    .bind_write(&ns, "orders", &location, replace)
+                    .unwrap(),
+            )),
+            ..Default::default()
+        };
+
+        let s1 = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage_parquet(&staging, "c1.parquet", &[1, 2], &["a", "b"])],
+            SinkWriteMode::Overwrite,
+            &bind(false).with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:1"),
+            &creds,
+        )
+        .unwrap();
+        let s2 = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage_parquet(&staging, "c2.parquet", &[3, 4], &["c", "d"])],
+            SinkWriteMode::Append,
+            &bind(true)
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                    s1.snapshot_id,
+                ))
+                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:2"),
+            &creds,
+        )
+        .unwrap();
+
+        // Bind BEFORE compaction runs, then compact the catalog table.
+        let bound_at_s2 = bind(true)
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                s2.snapshot_id,
+            ))
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "u:3");
+
+        let target = goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
+            warehouse: warehouse.clone(),
+            namespace: ns.clone(),
+            name: "orders".to_owned(),
+        };
+        let cfg = goose_io::DataCompactionConfig::default();
+        let plan =
+            goose_io::iceberg::plan_data_compaction_catalog(&location, &target, &cfg, &creds)
+                .unwrap();
+        let run_id = goose_io::new_run_id();
+        let outcomes: Vec<_> = plan
+            .groups
+            .iter()
+            .map(|group| {
+                goose_io::execute_compaction_group_location(
+                    &goose_io::CompactionGroupTask {
+                        table_dir: plan.table_dir.clone(),
+                        table_location: plan.table_location.clone(),
+                        base_metadata_location: plan.base_metadata_location.clone(),
+                        storage_credentials: Vec::new(),
+                        base_snapshot_id: plan.base_snapshot_id,
+                        group_id: group.group_id,
+                        partition_spec_id: group.partition_spec_id,
+                        input_file_paths: group.input_file_paths.clone(),
+                        target_file_size_bytes: cfg.target_file_size_bytes,
+                        sort_by: cfg.sort_by.clone(),
+                        encoder: cfg.encoder.clone(),
+                        staging_dir: goose_io::remote_compaction_staging_dir(&run_id),
+                        run_id: run_id.clone(),
+                        worker_id: 0,
+                    },
+                    &creds,
+                )
+                .unwrap()
+            })
+            .collect();
+        let compacted =
+            goose_io::iceberg::commit_data_compaction_catalog(&plan, &target, outcomes, &creds)
+                .unwrap();
+        assert!(compacted.committed);
+        let compacted_snap_id = compacted.new_snapshot_id.unwrap();
+
+        // Compaction preserved watermark u:2 on the catalog table.
+        let loaded_after_opt = catalog.load_table(&ns, "orders").unwrap().unwrap();
+        assert_eq!(
+            loaded_after_opt
+                .metadata
+                .current()
+                .unwrap()
+                .summary
+                .get("gooseflow.upstream_watermarks")
+                .map(String::as_str),
+            Some("u:2")
+        );
+
+        // Incremental CAS commit bound at s2 succeeds cleanly against the compacted snapshot!
+        let s3 = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage_parquet(&staging, "c3.parquet", &[5], &["e"])],
+            SinkWriteMode::Append,
+            &bound_at_s2,
+            &creds,
+        )
+        .unwrap();
+        let loaded_s3 = catalog.load_table(&ns, "orders").unwrap().unwrap();
+        assert_eq!(
+            loaded_s3.metadata.current().unwrap().parent_snapshot_id,
+            Some(compacted_snap_id)
+        );
+        assert_eq!(
+            loaded_s3
+                .metadata
+                .current()
+                .unwrap()
+                .summary
+                .get("gooseflow.upstream_watermarks")
+                .map(String::as_str),
+            Some("u:3")
+        );
+        assert_ne!(s3.snapshot_id, compacted_snap_id);
+
+        // Now retrying with stale expected s2 MUST fail because s3 was an `append`.
+        let err = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage_parquet(&staging, "c4.parquet", &[6], &["f"])],
+            SinkWriteMode::Append,
+            &bind(true).with_iceberg_expected_snapshot(
+                IcebergSnapshotPrecondition::RequireSnapshot(s2.snapshot_id),
+            ),
+            &creds,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CasConflict);
+    })
+    .await
+    .unwrap();
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[test]
+fn local_idempotency_key_replay_cleans_staging_and_enforces_validation_and_ownership() {
+    let dir = TestDir::new("iceberg_idempotency_local");
+    let staging = dir.path().join("staging");
+    let table_dir = dir.path().join("tbl");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = sample_schema();
+
+    // 1. Invalid idempotency tokens are rejected with InvalidSql.
+    let too_long = "k".repeat(SinkOptions::MAX_ICEBERG_IDEMPOTENCY_KEY_BYTES + 1);
+    for bad in ["", " leading", "trailing ", "bad\nkey", too_long.as_str()] {
+        let err = IcebergTableWriter::commit_parquet_files_with_options(
+            &table_dir,
+            &schema,
+            &[],
+            &[],
+            IcebergCommitMode::Overwrite,
+            &SinkOptions::default().with_iceberg_idempotency_key(bad),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "bad={bad:?}");
+    }
+
+    // 2. Initial ErrorIfExists commit with idempotency key; replay succeeds idempotently and cleans
+    //    up the uncommitted newly staged file instead of failing with AlreadyExists.
+    let f1 = stage_parquet(&staging, "init.parquet", &[1, 2], &["a", "b"]);
+    let opts1 = SinkOptions::default()
+        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
+        .with_iceberg_idempotency_key("req-create-1")
+        .with_iceberg_table_property("goose.managed_by", "gooseflow")
+        .with_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+    let r1 = IcebergTableWriter::commit_parquet_files_location_with_options(
+        table_dir.to_str().unwrap(),
+        &schema,
+        &[],
+        &[f1],
+        SinkWriteMode::ErrorIfExists,
+        &opts1,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+
+    // Unauthorized ad-hoc replay MUST still fail ownership check.
+    let f_unauth = stage_parquet(&staging, "unauth.parquet", &[1, 2], &["a", "b"]);
+    let unauth_err = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f_unauth],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_iceberg_idempotency_key("req-create-1"),
+    )
+    .unwrap_err();
+    assert_eq!(unauth_err.code, ErrorCode::AccessDenied);
+
+    let f1_replay = stage_parquet(&staging, "init-replay.parquet", &[1, 2], &["a", "b"]);
+    let replay_path = f1_replay.staged_path.clone();
+    let r1_replay = IcebergTableWriter::commit_parquet_files_location_with_options(
+        table_dir.to_str().unwrap(),
+        &schema,
+        &[],
+        &[f1_replay],
+        SinkWriteMode::ErrorIfExists,
+        &opts1,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(r1_replay.snapshot_id, r1.snapshot_id);
+    assert_eq!(r1_replay.sequence_number, r1.sequence_number);
+    assert!(r1_replay.committed_files.is_empty());
+    assert!(
+        !replay_path.exists(),
+        "uncommitted newly staged file must be cleaned up on idempotent replay"
+    );
+    assert_eq!(read_table_ids(&table_dir), vec![1, 2]);
+
+    // 3. Append with pre-commit expected_snapshot_id + idempotency key; replay after both another
+    //    append and compaction still returns the exact original snapshot without double-appending.
+    let managed_origin = goose_ir::WriteOriginWire::Managed("gooseflow".into());
+    let opts2 = SinkOptions::default()
+        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+            r1.snapshot_id,
+        ))
+        .with_iceberg_idempotency_key("req-app-2")
+        .with_write_origin(managed_origin.clone());
+    let r2 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[stage_parquet(&staging, "app2.parquet", &[3], &["c"])],
+        IcebergCommitMode::Append,
+        &opts2,
+    )
+    .unwrap();
+    // Advance table with another append and 0-row commit.
+    let r3 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_idempotency_key("req-zero-3")
+            .with_write_origin(managed_origin.clone()),
+    )
+    .unwrap();
+    let r3_replay = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_iceberg_idempotency_key("req-zero-3")
+            .with_write_origin(managed_origin),
+    )
+    .unwrap();
+    assert_eq!(r3_replay.snapshot_id, r3.snapshot_id);
+
+    // Late replay of req-app-2 with original pre-commit expected_snapshot_id=r1 succeeds cleanly.
+    let f2_replay = stage_parquet(&staging, "app2-replay.parquet", &[3], &["c"]);
+    let f2_replay_path = f2_replay.staged_path.clone();
+    let r2_replay = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f2_replay],
+        IcebergCommitMode::Append,
+        &opts2,
+    )
+    .unwrap();
+    assert_eq!(r2_replay.snapshot_id, r2.snapshot_id);
+    assert_eq!(r2_replay.sequence_number, r2.sequence_number);
+    assert!(!f2_replay_path.exists());
+    assert_eq!(read_table_ids(&table_dir), vec![1, 2, 3]);
+    assert_eq!(load_local_metadata(&table_dir).snapshots.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_and_s3_cas_idempotency_replay_and_concurrent_race_cleanup() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let state_bg = Arc::clone(&state);
+
+    tokio::task::spawn_blocking(move || {
+        let dir = TestDir::new("iceberg_idempotency_remote");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let creds = s3_creds(addr);
+        let schema = sample_schema();
+
+        // 1. Standalone S3 table: worker pre-uploaded file replay cleans uncommitted remote file
+        //    and preserves already-committed remote file.
+        let location = format!("s3://{BUCKET}/idem-tbl");
+        let store = goose_io::OpenDalObjectStore::with_credentials(creds.clone());
+        let upload_worker = |name: &str, ids: &[i64], labels: &[&str]| -> IcebergStagedFile {
+            let mut sf = stage_parquet(&staging, name, ids, labels);
+            let bytes = std::fs::read(&sf.staged_path).unwrap();
+            let stats = goose_io::test_utils::iceberg::writer::stats::compute_data_file_stats(
+                &sf.staged_path,
+                &schema,
+                &goose_io::test_utils::iceberg::writer::schema::iceberg_schema_for_write(
+                    &schema,
+                    &[1, 2],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let remote_uri = format!("{location}/data/worker-{name}");
+            let st = store.clone();
+            let uri = remote_uri.clone();
+            goose_io::run_io(async move { st.write_all(&uri, bytes).await }).unwrap();
+            sf.remote_uri = Some(remote_uri);
+            sf.precomputed_stats = Some(stats);
+            sf
+        };
+
+        let w1 = upload_worker("w1.parquet", &[10, 20], &["x", "y"]);
+        let w1_key = w1
+            .remote_uri
+            .as_deref()
+            .unwrap()
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        let opts_w1 = SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
+            .with_iceberg_idempotency_key("remote-worker-1");
+        let committed = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            std::slice::from_ref(&w1),
+            SinkWriteMode::ErrorIfExists,
+            &opts_w1,
+            &creds,
+        )
+        .unwrap();
+
+        // Replay with a NEW uncommitted worker upload -> deletes new upload, keeps w1 intact!
+        let w_dup = upload_worker("w1-dup.parquet", &[10, 20], &["x", "y"]);
+        let w_dup_key = w_dup
+            .remote_uri
+            .as_deref()
+            .unwrap()
+            .strip_prefix(&format!("s3://{BUCKET}/"))
+            .unwrap()
+            .to_owned();
+        assert!(state_bg.objects.read().unwrap().contains_key(&w_dup_key));
+        let replayed = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[w_dup],
+            SinkWriteMode::ErrorIfExists,
+            &opts_w1,
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(replayed.snapshot_id, committed.snapshot_id);
+        assert!(
+            !state_bg.objects.read().unwrap().contains_key(&w_dup_key),
+            "uncommitted duplicate worker upload must be deleted on replay"
+        );
+        assert!(
+            state_bg.objects.read().unwrap().contains_key(&w1_key),
+            "committed worker file must remain intact"
+        );
+
+        // Replay re-passing the SAME committed worker URI -> MUST NOT delete w1_key!
+        let replayed_same_uri = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[w1],
+            SinkWriteMode::Append,
+            &opts_w1,
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(replayed_same_uri.snapshot_id, committed.snapshot_id);
+        assert!(
+            state_bg.objects.read().unwrap().contains_key(&w1_key),
+            "replaying with already-committed worker URI must not delete live data"
+        );
+
+        // 2. Concurrent racing retries with the SAME idempotency key over S3-CAS catalog converge
+        //    to a single snapshot with zero orphan files (both create race and overwrite race).
+        let warehouse = format!("s3://{BUCKET}/wh-idem");
+        let ns = vec!["pipe".to_owned()];
+        let catalog =
+            goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(&warehouse, creds.clone())
+                .unwrap();
+        catalog.create_namespace(&ns, Default::default()).unwrap();
+        let cat_loc = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::default_location(
+            &warehouse, &ns, "events",
+        )
+        .unwrap();
+
+        let binding = catalog.bind_write(&ns, "events", &cat_loc, false).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..2)
+                .map(|i| {
+                    let staging = &staging;
+                    let schema = &schema;
+                    let creds = &creds;
+                    let cat_loc = &cat_loc;
+                    let binding = binding.clone();
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        let sf = stage_parquet(
+                            staging,
+                            &format!("race-create-{i}.parquet"),
+                            &[100],
+                            &["same"],
+                        );
+                        let opts = SinkOptions {
+                            iceberg_catalog: Some(Box::new(binding)),
+                            ..Default::default()
+                        }
+                        .with_iceberg_idempotency_key("race-create-token");
+                        barrier.wait();
+                        IcebergTableWriter::commit_parquet_files_location_with_options(
+                            cat_loc,
+                            schema,
+                            &[],
+                            &[sf],
+                            SinkWriteMode::ErrorIfExists,
+                            &opts,
+                            creds,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(results[0].snapshot_id, results[1].snapshot_id);
+        let loaded = catalog.load_table(&ns, "events").unwrap().unwrap();
+        assert_eq!(loaded.metadata.snapshots().len(), 1);
+        let data_prefix = format!(
+            "{}/data/",
+            cat_loc.strip_prefix(&format!("s3://{BUCKET}/")).unwrap()
+        );
+        assert_eq!(
+            state_bg.keys_with_prefix(&data_prefix).len(),
+            1,
+            "losing concurrent idempotent create must clean up its uncommitted data file"
+        );
+
+        // 3. SinkConfig + prepare_remote_sink + commit_sink preflight allows ErrorIfExists and
+        //    Overwrite replays with pre-commit expected_snapshot_id + matching
+        //    `goose.idempotency_key` without double-appending, while rejecting mismatched keys.
+        let sink_loc = format!("s3://{BUCKET}/idem-sink");
+        let mut sink_cfg = SinkConfig::new(&sink_loc)
+            .with_credentials(creds.clone())
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
+            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "sink-idem-1");
+        sink_cfg.format = goose_io::SinkFormat::Iceberg;
+        sink_cfg.write_mode = SinkWriteMode::ErrorIfExists;
+        let run_sink = |cfg: &SinkConfig, loc: &str, run_name: &str| {
+            goose_io::sink::prepare_remote_sink(cfg, &schema)?;
+            let stage_dir = goose_io::staging_dir_for_location(loc, run_name);
+            let mut writer =
+                goose_io::DriverSinkWriter::new(cfg.clone(), schema.clone(), stage_dir, 0, 0)?;
+            let batch = RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(77)]).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("ok".into())])
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            writer.write_batch(&batch)?;
+            let out = writer.finish()?;
+            goose_io::commit_sink(cfg, &schema, vec![out])
+        };
+        let first_sink = run_sink(&sink_cfg, &sink_loc, "sink-run-1").unwrap();
+        let replay_sink = run_sink(&sink_cfg, &sink_loc, "sink-run-2").unwrap();
+        assert_eq!(replay_sink.snapshot_id, first_sink.snapshot_id);
+        assert_eq!(replay_sink.files_written, 0);
+        assert_eq!(
+            state_bg.keys_with_prefix("idem-sink/data/").len(),
+            1,
+            "sink replay must clean up uncommitted second run upload"
+        );
+        // Different idempotency key on ErrorIfExists must still fail prepare_remote_sink.
+        let mut other_key_cfg = SinkConfig::new(&sink_loc)
+            .with_credentials(creds.clone())
+            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "sink-idem-2");
+        other_key_cfg.format = goose_io::SinkFormat::Iceberg;
+        other_key_cfg.write_mode = SinkWriteMode::ErrorIfExists;
+        assert_eq!(
+            goose_io::sink::prepare_remote_sink(&other_key_cfg, &schema)
+                .unwrap_err()
+                .code,
+            ErrorCode::CasConflict
+        );
+
+        // Local SinkConfig ErrorIfExists replay also passes commit_sink cleanly.
+        let local_sink_dir = dir.path().join("local-idem-sink");
+        let mut local_cfg = SinkConfig::new(&local_sink_dir)
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
+            .with_iceberg_summary_property(SinkOptions::ICEBERG_IDEMPOTENCY_KEY, "local-sink-1");
+        local_cfg.format = goose_io::SinkFormat::Iceberg;
+        local_cfg.write_mode = SinkWriteMode::ErrorIfExists;
+        let run_local_sink = |run_name: &str| {
+            let stage_dir = goose_io::staging_dir_for(&local_sink_dir, run_name);
+            let mut writer = goose_io::DriverSinkWriter::new(
+                local_cfg.clone(),
+                schema.clone(),
+                &stage_dir,
+                0,
+                0,
+            )
+            .unwrap();
+            let batch = RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(88)]).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("local".into())])
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            writer.write_batch(&batch).unwrap();
+            let out = writer.finish().unwrap();
+            goose_io::commit_sink(&local_cfg, &schema, vec![out]).unwrap()
+        };
+        let local_first = run_local_sink("l1");
+        let local_replay = run_local_sink("l2");
+        assert_eq!(local_replay.snapshot_id, local_first.snapshot_id);
+        assert_eq!(local_replay.files_written, 0);
+        assert_eq!(read_table_ids(&local_sink_dir), vec![88]);
+
+        // 4. Preflight Overwrite on an S3-CAS catalog table with stale binding + matching
+        //    idempotency key passes `preflight_existing_overwrite` and replays cleanly.
+        let ov_binding = catalog.bind_write(&ns, "events", &cat_loc, true).unwrap();
+        let mut ov_cfg = SinkConfig::new(&cat_loc)
+            .with_credentials(creds.clone())
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
+            .with_iceberg_summary_property(
+                SinkOptions::ICEBERG_IDEMPOTENCY_KEY,
+                "race-create-token",
+            );
+        ov_cfg.format = goose_io::SinkFormat::Iceberg;
+        ov_cfg.write_mode = SinkWriteMode::Overwrite;
+        ov_cfg.iceberg_catalog = Some(ov_binding);
+        let ov_replay = run_sink(&ov_cfg, &cat_loc, "ov-replay-1").unwrap();
+        assert_eq!(ov_replay.snapshot_id, Some(results[0].snapshot_id));
+        assert_eq!(ov_replay.files_written, 0);
+        assert_eq!(
+            state_bg.keys_with_prefix(&data_prefix).len(),
+            1,
+            "overwrite idempotent replay must clean up its uncommitted staged file"
+        );
+    })
+    .await
+    .unwrap();
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_append_conflicts() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let state_bg = Arc::clone(&state);
+
+    let dir = TestDir::new("iceberg_mid_commit_compaction_race");
+    let staging = dir.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let creds = s3_creds(addr);
+    let schema = sample_schema();
+    let warehouse = format!("s3://{BUCKET}/wh-mid-race");
+    let ns = vec!["flow".to_owned()];
+    let location = format!("{warehouse}/flow/orders");
+    let pointer_key = "wh-mid-race/_catalog/tables/flow/orders.json";
+
+    // Set up 2 small files so OPTIMIZE has a compaction group to commit.
+    let s2_id = tokio::task::spawn_blocking({
+        let staging = staging.clone();
+        let schema = schema.clone();
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        let location = location.clone();
+        move || {
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &warehouse,
+                creds.clone(),
+            )
+            .unwrap();
+            catalog.create_namespace(&ns, Default::default()).unwrap();
+            let b1 = catalog.bind_write(&ns, "orders", &location, false).unwrap();
+            let s1 = IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[stage_parquet(&staging, "m1.parquet", &[1, 2], &["a", "b"])],
+                SinkWriteMode::Overwrite,
+                &SinkOptions {
+                    iceberg_catalog: Some(Box::new(b1)),
+                    ..Default::default()
+                }
+                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:1"),
+                &creds,
+            )
+            .unwrap();
+            let b2 = catalog.bind_write(&ns, "orders", &location, true).unwrap();
+            let s2 = IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[stage_parquet(&staging, "m2.parquet", &[3, 4], &["c", "d"])],
+                SinkWriteMode::Append,
+                &SinkOptions {
+                    iceberg_catalog: Some(Box::new(b2)),
+                    ..Default::default()
+                }
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                    s1.snapshot_id,
+                ))
+                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:2"),
+                &creds,
+            )
+            .unwrap();
+            s2.snapshot_id
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Pause a pinned RequireSnapshot(s2) writer right at its S3-CAS pointer PUT; while paused,
+    //    commit an OPTIMIZE pure `replace` compaction (`r1`). Releasing the writer must reload onto
+    //    `r1` and commit cleanly instead of failing with CasConflict!
+    let gate = state.pause_next("PUT", pointer_key);
+    let writer_handle = tokio::task::spawn_blocking({
+        let staging = staging.clone();
+        let schema = schema.clone();
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        let location = location.clone();
+        move || {
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &warehouse,
+                creds.clone(),
+            )
+            .unwrap();
+            let binding = catalog.bind_write(&ns, "orders", &location, true).unwrap();
+            IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[stage_parquet(&staging, "m3.parquet", &[5], &["e"])],
+                SinkWriteMode::Append,
+                &SinkOptions {
+                    iceberg_catalog: Some(Box::new(binding)),
+                    ..Default::default()
+                }
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(s2_id))
+                .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:3"),
+                &creds,
+            )
+        }
+    });
+
+    gate.wait().await;
+
+    let compacted_snap_id = tokio::task::spawn_blocking({
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        let location = location.clone();
+        move || {
+            let target = goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
+                warehouse,
+                namespace: ns,
+                name: "orders".to_owned(),
+            };
+            let cfg = goose_io::DataCompactionConfig::default();
+            let plan =
+                goose_io::iceberg::plan_data_compaction_catalog(&location, &target, &cfg, &creds)
+                    .unwrap();
+            let run_id = goose_io::new_run_id();
+            let outcomes: Vec<_> = plan
+                .groups
+                .iter()
+                .map(|group| {
+                    goose_io::execute_compaction_group_location(
+                        &goose_io::CompactionGroupTask {
+                            table_dir: plan.table_dir.clone(),
+                            table_location: plan.table_location.clone(),
+                            base_metadata_location: plan.base_metadata_location.clone(),
+                            storage_credentials: Vec::new(),
+                            base_snapshot_id: plan.base_snapshot_id,
+                            group_id: group.group_id,
+                            partition_spec_id: group.partition_spec_id,
+                            input_file_paths: group.input_file_paths.clone(),
+                            target_file_size_bytes: cfg.target_file_size_bytes,
+                            sort_by: cfg.sort_by.clone(),
+                            encoder: cfg.encoder.clone(),
+                            staging_dir: goose_io::remote_compaction_staging_dir(&run_id),
+                            run_id: run_id.clone(),
+                            worker_id: 0,
+                        },
+                        &creds,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let report =
+                goose_io::iceberg::commit_data_compaction_catalog(&plan, &target, outcomes, &creds)
+                    .unwrap();
+            assert!(report.committed);
+            report.new_snapshot_id.unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    gate.release.set();
+    let s3 = writer_handle.await.unwrap().unwrap();
+
+    let s3_id = tokio::task::spawn_blocking({
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        move || {
+            let catalog =
+                goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(&warehouse, creds)
+                    .unwrap();
+            let loaded = catalog.load_table(&ns, "orders").unwrap().unwrap();
+            let head = loaded.metadata.current().unwrap();
+            assert_eq!(head.snapshot_id, s3.snapshot_id);
+            assert_eq!(head.parent_snapshot_id, Some(compacted_snap_id));
+            assert_eq!(
+                head.summary
+                    .get("gooseflow.upstream_watermarks")
+                    .map(String::as_str),
+                Some("raw:3")
+            );
+            s3.snapshot_id
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Contrast: pause a RequireSnapshot(s3) writer at its pointer PUT; while paused, commit a
+    //    competing logical `Append` (`s4`). Releasing the writer MUST fail with CasConflict and
+    //    clean up all uncommitted objects!
+    let gate_append = state.pause_next("PUT", pointer_key);
+    let losing_handle = tokio::task::spawn_blocking({
+        let staging = staging.clone();
+        let schema = schema.clone();
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        let location = location.clone();
+        move || {
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &warehouse,
+                creds.clone(),
+            )
+            .unwrap();
+            let binding = catalog.bind_write(&ns, "orders", &location, true).unwrap();
+            IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[stage_parquet(&staging, "m4_loser.parquet", &[99], &["z"])],
+                SinkWriteMode::Append,
+                &SinkOptions {
+                    iceberg_catalog: Some(Box::new(binding)),
+                    ..Default::default()
+                }
+                .with_iceberg_expected_snapshot(
+                    IcebergSnapshotPrecondition::RequireSnapshot(s3_id),
+                ),
+                &creds,
+            )
+        }
+    });
+
+    gate_append.wait().await;
+
+    let keys_after_winner = tokio::task::spawn_blocking({
+        let staging = staging.clone();
+        let schema = schema.clone();
+        let creds = creds.clone();
+        let warehouse = warehouse.clone();
+        let ns = ns.clone();
+        let location = location.clone();
+        let state_bg = Arc::clone(&state_bg);
+        move || {
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &warehouse,
+                creds.clone(),
+            )
+            .unwrap();
+            let binding = catalog.bind_write(&ns, "orders", &location, true).unwrap();
+            IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[stage_parquet(&staging, "m4_winner.parquet", &[6], &["f"])],
+                SinkWriteMode::Append,
+                &SinkOptions {
+                    iceberg_catalog: Some(Box::new(binding)),
+                    ..Default::default()
+                }
+                .with_iceberg_expected_snapshot(
+                    IcebergSnapshotPrecondition::RequireSnapshot(s3_id),
+                ),
+                &creds,
+            )
+            .unwrap();
+            state_bg.keys_with_prefix("wh-mid-race/flow/orders/data/")
+        }
+    })
+    .await
+    .unwrap();
+
+    gate_append.release.set();
+    let err = losing_handle.await.unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CasConflict);
+    let data_keys_final = state_bg.keys_with_prefix("wh-mid-race/flow/orders/data/");
+    assert!(
+        !data_keys_final
+            .iter()
+            .any(|key| key.contains("m4_loser.parquet")),
+        "losing writer must clean up uncommitted m4_loser.parquet; keys={data_keys_final:?}"
+    );
+    assert!(
+        keys_after_winner
+            .iter()
+            .any(|key| key.contains("m4_winner.parquet"))
+    );
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}

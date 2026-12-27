@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 use goose_vector::QueryDeadline;
@@ -32,6 +33,7 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
+use super::catalog::CatalogRebasePolicy;
 use super::metadata::IcebergTableMetadata;
 use super::metadata::parse_metadata_filename_version;
 use super::rest_client::CommitTableRequest;
@@ -39,6 +41,9 @@ use super::rest_client::CreateTableRequest;
 use super::rest_client::IcebergRestClient;
 use super::rest_client::LoadTableResponse;
 use super::rest_client::TableIdentifier;
+use super::writer::prepare::advanced_by_pure_replace;
+use super::writer::prepare::find_idempotent_snapshot;
+use super::writer::prepare::is_pure_replace_chain;
 use super::writer::publish::RemoteMetadataPublish;
 use super::writer::serialize_iceberg_metadata_json;
 use crate::IoError;
@@ -450,12 +455,12 @@ pub(crate) struct RestCommit {
 
 impl RestCommit {
     /// Loads the table a write is bound to. A table that changed since binding conflicts
-    /// unless `rebase` lets the write build on the newer revision of the same table.
+    /// unless `policy` allows rebasing or idempotent replay on the newer revision.
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
         location: &str,
         credentials: &StorageCredentials,
-        rebase: bool,
+        policy: CatalogRebasePolicy<'_>,
     ) -> exn::Result<Self, IoError> {
         let table = credentials
             .table_publisher()
@@ -471,9 +476,21 @@ impl RestCommit {
         let previous = table.load()?;
         let bound = match (&previous, &target.base) {
             (None, None) => true,
+            (Some(loaded), None) => policy
+                .idempotency_key
+                .is_some_and(|key| find_idempotent_snapshot(&loaded.metadata, key).is_some()),
             (Some(loaded), Some((uuid, metadata_location))) => {
                 loaded.metadata.table_uuid == *uuid
-                    && (rebase || loaded.metadata_location == *metadata_location)
+                    && (policy.same_layout
+                        || loaded.metadata_location == *metadata_location
+                        || policy.idempotency_key.is_some_and(|key| {
+                            find_idempotent_snapshot(&loaded.metadata, key).is_some()
+                        })
+                        || matches!(
+                            policy.expected_snapshot,
+                            IcebergSnapshotPrecondition::RequireSnapshot(expected_id)
+                                if is_pure_replace_chain(&loaded.metadata, expected_id)
+                        ))
             }
             _ => false,
         };
@@ -513,6 +530,26 @@ impl RestCommit {
         Ok(())
     }
 
+    /// Replaces the base revision after a conflict iff the REST table head strictly advanced past
+    /// `prev_head` exclusively via pure physical `replace` compaction on the same table UUID.
+    pub(crate) fn reload_if_pure_replace(
+        &mut self,
+        expected_id: i64,
+        prev_head: Option<i64>,
+    ) -> exn::Result<bool, IoError> {
+        let latest = self.table.load()?;
+        let (Some(previous), Some(current)) = (&self.previous, &latest) else {
+            return Ok(false);
+        };
+        if previous.metadata.table_uuid != current.metadata.table_uuid
+            || !advanced_by_pure_replace(&current.metadata, expected_id, prev_head)
+        {
+            return Ok(false);
+        }
+        self.previous = latest;
+        Ok(true)
+    }
+
     /// Version, metadata file and contents of the base revision.
     pub(crate) fn existing(&self) -> Option<(u64, String, IcebergTableMetadata)> {
         self.previous.as_ref().map(|loaded| {
@@ -524,6 +561,24 @@ impl RestCommit {
                 loaded.metadata.clone(),
             )
         })
+    }
+
+    /// Loads the latest REST catalog revision of this table (verifying table UUID if a prior
+    /// revision was loaded) without mutating `self.previous`.
+    pub(crate) fn load_latest_existing(
+        &self,
+    ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
+        let Some(latest) = self.table.load()? else {
+            return Ok(None);
+        };
+        if let Some(previous) = &self.previous
+            && previous.metadata.table_uuid != latest.metadata.table_uuid
+        {
+            return Ok(None);
+        }
+        let file = latest.metadata_location.rsplit('/').next();
+        let version = file.and_then(parse_metadata_filename_version).unwrap_or(0);
+        Ok(Some((version, latest.metadata_location, latest.metadata)))
     }
 
     pub(super) fn staged_uuid(&self) -> Option<&str> {

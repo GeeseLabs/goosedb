@@ -194,10 +194,23 @@ fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
 pub struct S3CasCatalogAdapter {
     warehouse: String,
     credentials: StorageCredentials,
+    maintain_only: bool,
     inner: S3CasCatalog,
 }
 
 impl S3CasCatalogAdapter {
+    fn verify_s3_cas_write_support(&self) -> exn::Result<(), IoError> {
+        if !is_s3_warehouse_uri(&self.warehouse) {
+            return Ok(());
+        }
+        let store = if self.maintain_only {
+            OpenDalObjectStore::with_credentials_for_maintain(self.credentials.clone())
+        } else {
+            OpenDalObjectStore::with_credentials(self.credentials.clone())
+        };
+        let warehouse = self.warehouse.clone();
+        run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
+    }
     fn with_cas_err<T>(
         &self,
         f: impl FnOnce(&S3CasCatalog) -> anyhow::Result<T>,
@@ -239,9 +252,12 @@ impl S3CasCatalogAdapter {
         credentials.location_policy().check_read_path(&warehouse)?;
         let store: Arc<dyn CasObjectStore> = if is_s3_warehouse_uri(&warehouse) {
             if maintain_only {
-                Arc::new(OpenDalCasStore::new_for_maintain(credentials.clone()))
+                Arc::new(OpenDalCasStore::new_for_maintain(
+                    warehouse.clone(),
+                    credentials.clone(),
+                ))
             } else {
-                Arc::new(OpenDalCasStore::new(credentials.clone()))
+                Arc::new(OpenDalCasStore::new(warehouse.clone(), credentials.clone()))
             }
         } else if maintain_only {
             Arc::new(LocalFsCasStore::new_for_maintain(
@@ -255,6 +271,7 @@ impl S3CasCatalogAdapter {
         Ok(Self {
             warehouse,
             credentials,
+            maintain_only,
             inner,
         })
     }
@@ -271,7 +288,10 @@ impl S3CasCatalogAdapter {
         let _guard = ClearLastIoError::enter();
         let warehouse = canonical_s3_warehouse(warehouse)?;
         let ident = build_ident(namespace, name)?;
-        let dummy = Arc::new(OpenDalCasStore::new(StorageCredentials::default()));
+        let dummy = Arc::new(OpenDalCasStore::new(
+            warehouse.clone(),
+            StorageCredentials::default(),
+        ));
         let cat = S3CasCatalog::new(&warehouse, dummy).map_err(map_cas_error)?;
         cat.default_table_location(&ident).map_err(map_cas_error)
     }
@@ -321,6 +341,7 @@ impl S3CasCatalogAdapter {
         properties: BTreeMap<String, String>,
     ) -> exn::Result<LoadedNamespace, IoError> {
         let ns = build_namespace(namespace)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| inner.create_namespace(&ns, properties))
     }
 
@@ -329,6 +350,7 @@ impl S3CasCatalogAdapter {
         if namespace.is_empty() {
             exn::bail!(IoError::invalid_sql("Iceberg namespace cannot be empty"));
         }
+        self.verify_s3_cas_write_support()?;
         for depth in 1..=namespace.len() {
             let ns = build_namespace(&namespace[..depth])?;
             let _guard = ClearLastIoError::enter();
@@ -365,6 +387,7 @@ impl S3CasCatalogAdapter {
         removals: &[String],
     ) -> exn::Result<NamespacePropertiesUpdate, IoError> {
         let ns = build_namespace(namespace)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| inner.update_namespace_properties(&ns, updates, removals))
     }
 
@@ -460,6 +483,7 @@ impl S3CasCatalogAdapter {
         metadata: &TableMetadata,
     ) -> exn::Result<CommittedTable, IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| inner.create_table(&ident, metadata))
     }
 
@@ -660,6 +684,7 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<CommittedTable, IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_table_err(&ident, false, |inner| {
             inner.commit_table_with_origin(
                 &ident,
@@ -693,6 +718,7 @@ impl S3CasCatalogAdapter {
         strict_history_validation: bool,
     ) -> exn::Result<LoadedTable, IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         let options = CommitOptions::new()
             .with_write_origin(super::ownership::write_origin(origin))
             .with_strict_history_validation(strict_history_validation);
@@ -751,6 +777,7 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<LoadedTable, IoError> {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_table_err(&from, false, |inner| {
             inner.rename_table_with_origin(&from, &to, &super::ownership::write_origin(origin))
         })
@@ -764,6 +791,7 @@ impl S3CasCatalogAdapter {
         request: CreateViewRequest,
     ) -> exn::Result<LoadedView, IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| inner.create_view(&ident, request))
     }
 
@@ -810,6 +838,7 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<LoadedView, IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| {
             inner.replace_view_with_origin(&ident, request, &super::ownership::write_origin(origin))
         })
@@ -839,6 +868,7 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         let ident = build_ident(namespace, name)?;
+        self.verify_s3_cas_write_support()?;
         self.with_cas_err(|inner| {
             inner.drop_view_if_match_with_origin(
                 &ident,

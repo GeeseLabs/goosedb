@@ -20,6 +20,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
@@ -32,7 +33,12 @@ use super::commit::validate_distinct_staged_files;
 use super::commit::validate_format_version;
 use super::prepare::CommitStorageTarget;
 use super::prepare::CommitWriteSpec;
+use super::prepare::advanced_by_pure_replace;
+use super::prepare::check_write_origin;
+use super::prepare::find_idempotent_snapshot;
+use super::prepare::idempotent_commit_result;
 use super::prepare::prepare_commit_state;
+use super::prepare::validate_bound_table;
 use super::publish::RemoteMetadataPublish;
 use super::publish::current_timestamp_ms;
 use super::publish::publish_remote_metadata_cas;
@@ -46,8 +52,15 @@ use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogCommit;
+use crate::iceberg::catalog::CatalogRebasePolicy;
+use crate::iceberg::manifest::read_manifest_list_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::reader::normalize_data_file_key;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
 use crate::iceberg::rest_table::commit_backoff;
 use crate::iceberg::s3_cas_catalog::ConflictOutcome;
@@ -207,11 +220,16 @@ impl IcebergTableWriter {
         // their statement was bound to.
         let rebase =
             mode == IcebergCommitMode::Append && options.iceberg_expected_snapshot.is_unchecked();
+        let rebase_policy = CatalogRebasePolicy {
+            same_layout: rebase,
+            expected_snapshot: options.iceberg_expected_snapshot,
+            idempotency_key: options.iceberg_idempotency_key(),
+        };
         let mut catalog = options
             .iceberg_catalog
             .as_deref()
             .map(|target| {
-                CatalogCommit::open_with(target, &base_uri, credentials, rebase)
+                CatalogCommit::open_with_policy(target, &base_uri, credentials, rebase_policy)
                     .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
@@ -231,8 +249,30 @@ impl IcebergTableWriter {
         }
         if catalog.is_none()
             && error_if_exists
-            && find_latest_metadata_location_in_store(&store, &base_uri)?.is_some()
+            && let Some((existing_ver, _, existing_meta)) =
+                find_latest_metadata_location_in_store(&store, &base_uri)?
         {
+            if let Some(idempotency_key) = options.iceberg_idempotency_key() {
+                check_write_origin(Some(&existing_meta), &base_uri, options)?;
+                validate_bound_table(Some(&existing_meta), options)?;
+                if let Some(existing_snap) =
+                    find_idempotent_snapshot(&existing_meta, idempotency_key)
+                {
+                    cleanup_uncommitted_remote_staged(
+                        &store,
+                        &obj_store,
+                        &base_uri,
+                        &existing_meta,
+                        existing_snap,
+                        staged_files,
+                    );
+                    return Ok(idempotent_commit_result(
+                        existing_ver,
+                        &existing_meta,
+                        existing_snap,
+                    ));
+                }
+            }
             // A replay can refer to worker files that the existing table already publishes.
             crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
@@ -243,9 +283,14 @@ impl IcebergTableWriter {
 
         let mut uploaded_data_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
         let mut uploaded = None;
+        let can_retry_cas = rebase
+            || matches!(
+                options.iceberg_expected_snapshot,
+                IcebergSnapshotPrecondition::RequireSnapshot(_)
+            );
         let max_attempts = match &catalog {
-            None if rebase => MAX_REMOTE_CAS_ATTEMPTS,
-            Some(_) if rebase => MAX_COMMIT_ATTEMPTS,
+            None if can_retry_cas => MAX_REMOTE_CAS_ATTEMPTS,
+            Some(_) if can_retry_cas => MAX_COMMIT_ATTEMPTS,
             _ => 1,
         };
 
@@ -261,6 +306,41 @@ impl IcebergTableWriter {
             } else {
                 find_latest_metadata_location_in_store(&store, &base_uri)?
             };
+            if let Some(idempotency_key) = options.iceberg_idempotency_key()
+                && let Some((existing_ver, _, existing_meta)) = &existing
+            {
+                check_write_origin(Some(existing_meta), &base_uri, options)?;
+                validate_bound_table(Some(existing_meta), options)?;
+                if let Some(existing_snap) =
+                    find_idempotent_snapshot(existing_meta, idempotency_key)
+                {
+                    if uploaded.is_some() {
+                        protect_committed_worker_files(
+                            &obj_store,
+                            &base_uri,
+                            existing_meta,
+                            existing_snap,
+                            staged_files,
+                            &mut uploaded_data_artifacts.keys,
+                        );
+                        cleanup_uncommitted_local_paths(staged_files);
+                    } else {
+                        cleanup_uncommitted_remote_staged(
+                            &store,
+                            &obj_store,
+                            &base_uri,
+                            existing_meta,
+                            existing_snap,
+                            staged_files,
+                        );
+                    }
+                    return Ok(idempotent_commit_result(
+                        *existing_ver,
+                        existing_meta,
+                        existing_snap,
+                    ));
+                }
+            }
             let now_ms = current_timestamp_ms();
             let state = prepare_commit_state(
                 existing,
@@ -305,6 +385,7 @@ impl IcebergTableWriter {
             let prepared = prepare_uploaded_entries(uploaded_files, schema, &state.active_schema)?;
 
             let attempt_id = new_run_id();
+            let attempt_base_snapshot_id = state.parent_snapshot_id;
             let prior_log = state.prior_meta_log_entry.clone();
             let next_ver = state.next_version;
             let meta_loc = state.metadata.location.clone();
@@ -349,18 +430,64 @@ impl IcebergTableWriter {
                 match outcome {
                     ConflictOutcome::Landed => return Ok(result),
                     ConflictOutcome::NotCommitted => {
-                        attempt_artifacts.keys = attempts;
-                        if rebase && attempt + 1 < max_attempts {
-                            // The next attempt references the same data files.
-                            let rebased = commit_backoff(attempt).and_then(|()| commit.reload());
-                            if rebased.is_ok() {
+                        let ctx = IdempotentConflictCtx {
+                            s3_cas: Some(commit),
+                            rest: None,
+                            store: &store,
+                            obj_store: &obj_store,
+                            base_uri: &base_uri,
+                            options,
+                            staged_files,
+                            attempt_snapshot_id: result.snapshot_id,
+                        };
+                        match try_resolve_idempotent_after_conflict(&ctx, &mut uploads)? {
+                            PostConflictIdempotency::ThisAttemptLanded => return Ok(result),
+                            PostConflictIdempotency::OtherAttemptWon(replayed) => {
+                                attempt_artifacts.keys = attempts;
                                 uploaded_data_artifacts.keys = uploads;
-                                retry_id = Some(result.snapshot_id);
-                                continue;
+                                return Ok(replayed);
                             }
-                            retain_worker_files(worker_uris(), &mut uploads);
-                            uploaded_data_artifacts.keys = uploads;
-                            return Err(rebased.unwrap_err());
+                            PostConflictIdempotency::NotMatched => {}
+                        }
+                        attempt_artifacts.keys = attempts;
+                        if attempt + 1 < max_attempts {
+                            if rebase {
+                                // The next attempt references the same data files.
+                                let rebased =
+                                    commit_backoff(attempt).and_then(|()| commit.reload());
+                                if rebased.is_ok() {
+                                    uploaded_data_artifacts.keys = uploads;
+                                    retry_id = Some(result.snapshot_id);
+                                    continue;
+                                }
+                                retain_worker_files(worker_uris(), &mut uploads);
+                                uploaded_data_artifacts.keys = uploads;
+                                return Err(rebased.unwrap_err());
+                            }
+                            if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
+                                options.iceberg_expected_snapshot
+                            {
+                                let reloaded = commit
+                                    .reload_if_pure_replace(expected_id, attempt_base_snapshot_id);
+                                match reloaded {
+                                    Ok(true) => {
+                                        if let Err(backoff_err) = commit_backoff(attempt) {
+                                            retain_worker_files(worker_uris(), &mut uploads);
+                                            uploaded_data_artifacts.keys = uploads;
+                                            return Err(backoff_err);
+                                        }
+                                        uploaded_data_artifacts.keys = uploads;
+                                        retry_id = Some(result.snapshot_id);
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(reload_err) => {
+                                        retain_worker_files(worker_uris(), &mut uploads);
+                                        uploaded_data_artifacts.keys = uploads;
+                                        return Err(reload_err);
+                                    }
+                                }
+                            }
                         }
                         retain_worker_files(worker_uris(), &mut uploads);
                         uploaded_data_artifacts.keys = uploads;
@@ -373,7 +500,35 @@ impl IcebergTableWriter {
                         }
                         return Err(err);
                     }
-                    ConflictOutcome::Unknown => {}
+                    ConflictOutcome::Unknown => {
+                        if err.code == goose_ir::ErrorCode::CasConflict {
+                            let ctx = IdempotentConflictCtx {
+                                s3_cas: Some(commit),
+                                rest: None,
+                                store: &store,
+                                obj_store: &obj_store,
+                                base_uri: &base_uri,
+                                options,
+                                staged_files,
+                                attempt_snapshot_id: result.snapshot_id,
+                            };
+                            if let Ok(resolved) =
+                                try_resolve_idempotent_after_conflict(&ctx, &mut uploads)
+                            {
+                                match resolved {
+                                    PostConflictIdempotency::ThisAttemptLanded => {
+                                        return Ok(result);
+                                    }
+                                    PostConflictIdempotency::OtherAttemptWon(replayed) => {
+                                        attempt_artifacts.keys = attempts;
+                                        uploaded_data_artifacts.keys = uploads;
+                                        return Ok(replayed);
+                                    }
+                                    PostConflictIdempotency::NotMatched => {}
+                                }
+                            }
+                        }
+                    }
                 }
                 crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                 if err.code == goose_ir::ErrorCode::CommitUnknown {
@@ -405,19 +560,86 @@ impl IcebergTableWriter {
                     return Ok(result);
                 }
                 RemoteMetadataPublish::DefiniteConflict(error) => {
+                    let rest_commit = match &catalog {
+                        Some(CatalogCommit::Rest(rest)) => Some(rest),
+                        _ => None,
+                    };
+                    let ctx = IdempotentConflictCtx {
+                        s3_cas: None,
+                        rest: rest_commit,
+                        store: &store,
+                        obj_store: &obj_store,
+                        base_uri: &base_uri,
+                        options,
+                        staged_files,
+                        attempt_snapshot_id: result.snapshot_id,
+                    };
+                    match try_resolve_idempotent_after_conflict(&ctx, &mut uploads)? {
+                        PostConflictIdempotency::ThisAttemptLanded => return Ok(result),
+                        PostConflictIdempotency::OtherAttemptWon(replayed) => {
+                            attempt_artifacts.keys = attempts;
+                            uploaded_data_artifacts.keys = uploads;
+                            return Ok(replayed);
+                        }
+                        PostConflictIdempotency::NotMatched => {}
+                    }
                     attempt_artifacts.keys = attempts;
+                    if attempt + 1 < max_attempts {
+                        if rebase {
+                            uploaded_data_artifacts.keys = uploads;
+                            retry_id = Some(result.snapshot_id);
+                            if let Some(CatalogCommit::Rest(catalog)) = &mut catalog {
+                                commit_backoff(attempt)?;
+                                catalog.reload()?;
+                            }
+                            continue;
+                        }
+                        if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
+                            options.iceberg_expected_snapshot
+                        {
+                            let can_retry_replace = match &mut catalog {
+                                Some(CatalogCommit::Rest(rest)) => {
+                                    match rest.reload_if_pure_replace(
+                                        expected_id,
+                                        attempt_base_snapshot_id,
+                                    ) {
+                                        Ok(true) => {
+                                            if let Err(backoff_err) = commit_backoff(attempt) {
+                                                retain_worker_files(worker_uris(), &mut uploads);
+                                                uploaded_data_artifacts.keys = uploads;
+                                                return Err(backoff_err);
+                                            }
+                                            true
+                                        }
+                                        Ok(false) => false,
+                                        Err(reload_err) => {
+                                            retain_worker_files(worker_uris(), &mut uploads);
+                                            uploaded_data_artifacts.keys = uploads;
+                                            return Err(reload_err);
+                                        }
+                                    }
+                                }
+                                None => find_latest_metadata_location_in_store(&store, &base_uri)?
+                                    .is_some_and(|(_, _, latest_meta)| {
+                                        advanced_by_pure_replace(
+                                            &latest_meta,
+                                            expected_id,
+                                            attempt_base_snapshot_id,
+                                        )
+                                    }),
+                                Some(CatalogCommit::S3Cas(_)) => false,
+                            };
+                            if can_retry_replace {
+                                uploaded_data_artifacts.keys = uploads;
+                                retry_id = Some(result.snapshot_id);
+                                continue;
+                            }
+                        }
+                    }
                     if error_if_exists || options.iceberg_expected_snapshot.is_checked() {
                         retain_worker_files(worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;
-                    if mode == IcebergCommitMode::Append && attempt + 1 < max_attempts {
-                        retry_id = Some(result.snapshot_id);
-                        if let Some(CatalogCommit::Rest(catalog)) = &mut catalog {
-                            commit_backoff(attempt)?;
-                            catalog.reload()?;
-                        }
-                        continue;
-                    }
                     return Err(error);
                 }
                 RemoteMetadataPublish::DefiniteNotCommitted(error) => {
@@ -451,6 +673,202 @@ fn retain_worker_files<'a>(workers: impl Iterator<Item = &'a str>, uploads: &mut
     let workers = workers.collect::<HashSet<_>>();
     crate::IoGlobalContext::current().retain_uncertain_uploads(workers.iter().copied());
     uploads.retain(|uri| !workers.contains(uri.as_str()));
+}
+
+struct IdempotentConflictCtx<'a> {
+    s3_cas: Option<&'a crate::iceberg::s3_cas_catalog::S3CasCommit>,
+    rest: Option<&'a crate::iceberg::rest_table::RestCommit>,
+    store: &'a OpenDalObjectStore,
+    obj_store: &'a Arc<dyn ObjectStore>,
+    base_uri: &'a str,
+    options: &'a SinkOptions,
+    staged_files: &'a [IcebergStagedFile],
+    attempt_snapshot_id: i64,
+}
+
+enum PostConflictIdempotency {
+    NotMatched,
+    /// The reloaded table proves THIS attempt's own snapshot landed; keep cleanup disarmed!
+    ThisAttemptLanded,
+    /// Another attempt carrying the same `goose.idempotency_key` won and `attempt_snapshot_id` is
+    /// confirmed absent from the table; caller may safely delete its own uncommitted artifacts.
+    OtherAttemptWon(IcebergCommitResult),
+}
+
+fn try_resolve_idempotent_after_conflict(
+    ctx: &IdempotentConflictCtx<'_>,
+    uploads: &mut Vec<String>,
+) -> exn::Result<PostConflictIdempotency, IoError> {
+    let Some(idempotency_key) = ctx.options.iceberg_idempotency_key() else {
+        return Ok(PostConflictIdempotency::NotMatched);
+    };
+    let latest = if let Some(commit) = ctx.s3_cas {
+        commit.load_latest_existing()?
+    } else if let Some(commit) = ctx.rest {
+        commit.load_latest_existing()?
+    } else {
+        find_latest_metadata_location_in_store(ctx.store, ctx.base_uri)?
+    };
+    let Some((latest_ver, _, latest_meta)) = latest else {
+        return Ok(PostConflictIdempotency::NotMatched);
+    };
+    check_write_origin(Some(&latest_meta), ctx.base_uri, ctx.options)?;
+    validate_bound_table(Some(&latest_meta), ctx.options)?;
+    if latest_meta
+        .snapshots
+        .iter()
+        .any(|snap| snap.snapshot_id == ctx.attempt_snapshot_id)
+    {
+        return Ok(PostConflictIdempotency::ThisAttemptLanded);
+    }
+    let Some(existing_snap) = find_idempotent_snapshot(&latest_meta, idempotency_key) else {
+        return Ok(PostConflictIdempotency::NotMatched);
+    };
+    protect_committed_worker_files(
+        ctx.obj_store,
+        ctx.base_uri,
+        &latest_meta,
+        existing_snap,
+        ctx.staged_files,
+        uploads,
+    );
+    cleanup_uncommitted_local_paths(ctx.staged_files);
+    Ok(PostConflictIdempotency::OtherAttemptWon(
+        idempotent_commit_result(latest_ver, &latest_meta, existing_snap),
+    ))
+}
+
+fn cleanup_uncommitted_local_paths(staged_files: &[IcebergStagedFile]) {
+    for sf in staged_files {
+        if sf.remote_uri.is_none() && !sf.staged_path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&sf.staged_path);
+        }
+    }
+}
+
+fn collect_referenced_data_keys(
+    obj_store: &Arc<dyn ObjectStore>,
+    metadata: &IcebergTableMetadata,
+    matched_snap: &IcebergSnapshot,
+) -> exn::Result<HashSet<String>, IoError> {
+    let mut keys = HashSet::new();
+    let mut snap_ids = vec![matched_snap.snapshot_id];
+    if let Some(cur_id) = metadata.current_snapshot_id.filter(|&id| id >= 0)
+        && cur_id != matched_snap.snapshot_id
+    {
+        snap_ids.push(cur_id);
+    }
+    let mut seen_manifests = HashSet::new();
+    for snap_id in snap_ids {
+        let Some(snap) = metadata
+            .snapshots
+            .iter()
+            .find(|snap| snap.snapshot_id == snap_id)
+        else {
+            continue;
+        };
+        let ml_key =
+            resolve_iceberg_location(Path::new(""), Some(&metadata.location), &snap.manifest_list);
+        let manifests = read_manifest_list_at(Some(obj_store), &ml_key)?;
+        for manifest in manifests {
+            if manifest.content != 0 || !seen_manifests.insert(manifest.manifest_path.clone()) {
+                continue;
+            }
+            let manifest_key = resolve_iceberg_location(
+                Path::new(""),
+                Some(&metadata.location),
+                &manifest.manifest_path,
+            );
+            let entries = read_snapshot_manifest_at_with_schemas(
+                Some(obj_store),
+                &manifest_key,
+                &manifest,
+                Some(manifest.manifest_length as usize),
+                &metadata.schemas,
+            )?;
+            for entry in entries {
+                if entry.status != 2 {
+                    keys.insert(normalize_data_file_key(
+                        Path::new(""),
+                        Some(&metadata.location),
+                        &entry.data_file.file_path,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Keeps any worker-uploaded URI that is already referenced by `metadata` out of `uploads` so
+/// uncommitted staged files are deleted on drop while committed files are never touched.
+fn protect_committed_worker_files(
+    obj_store: &Arc<dyn ObjectStore>,
+    base_uri: &str,
+    metadata: &IcebergTableMetadata,
+    matched_snap: &IcebergSnapshot,
+    staged_files: &[IcebergStagedFile],
+    uploads: &mut Vec<String>,
+) {
+    let worker_uris: Vec<&str> = staged_files
+        .iter()
+        .filter_map(|sf| sf.remote_uri.as_deref())
+        .collect();
+    if worker_uris.is_empty() {
+        return;
+    }
+    let Ok(live_keys) = collect_referenced_data_keys(obj_store, metadata, matched_snap) else {
+        retain_worker_files(worker_uris.into_iter(), uploads);
+        return;
+    };
+    let prefix = format!("{}/", base_uri.trim_end_matches('/'));
+    let mut protected = HashSet::new();
+    for uri in worker_uris {
+        let normalized = normalize_data_file_key(Path::new(""), Some(&metadata.location), uri);
+        if !uri.starts_with(&prefix) || live_keys.contains(&normalized) {
+            protected.insert(uri);
+        }
+    }
+    if !protected.is_empty() {
+        uploads.retain(|uri| !protected.contains(uri.as_str()));
+    }
+}
+
+/// Cleans up newly staged uncommitted local and remote worker files on an idempotent replay
+/// detected before `upload_staged_files`.
+fn cleanup_uncommitted_remote_staged(
+    store: &Arc<OpenDalObjectStore>,
+    obj_store: &Arc<dyn ObjectStore>,
+    base_uri: &str,
+    metadata: &IcebergTableMetadata,
+    matched_snap: &IcebergSnapshot,
+    staged_files: &[IcebergStagedFile],
+) {
+    cleanup_uncommitted_local_paths(staged_files);
+    let worker_uris: Vec<&str> = staged_files
+        .iter()
+        .filter_map(|sf| sf.remote_uri.as_deref())
+        .collect();
+    if worker_uris.is_empty() {
+        return;
+    }
+    let Ok(live_keys) = collect_referenced_data_keys(obj_store, metadata, matched_snap) else {
+        crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris);
+        return;
+    };
+    let prefix = format!("{}/", base_uri.trim_end_matches('/'));
+    for uri in worker_uris {
+        if !uri.starts_with(&prefix) {
+            continue;
+        }
+        let normalized = normalize_data_file_key(Path::new(""), Some(&metadata.location), uri);
+        if live_keys.contains(&normalized) {
+            continue;
+        }
+        let store = Arc::clone(store);
+        let key = uri.to_owned();
+        let _ = crate::object_store::run_cleanup_io(async move { store.delete_object(&key).await });
+    }
 }
 
 /// The snapshot operation of a write mode, and whether the table must not exist yet.

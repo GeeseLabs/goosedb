@@ -816,9 +816,16 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
             dataset::prepare_remote(config, schema, &store, trimmed)?
         }
         SinkFormat::Iceberg => {
+            let write_options = config.iceberg_write_options();
             if config.iceberg_catalog.is_none()
                 && config.write_mode == SinkWriteMode::ErrorIfExists
-                && find_latest_metadata_location_in_store(&store, trimmed)?.is_some()
+                && let Some((_, _, existing_meta)) =
+                    find_latest_metadata_location_in_store(&store, trimmed)?
+                && !crate::iceberg::writer::preflight_idempotent_replay(
+                    &existing_meta,
+                    trimmed,
+                    &write_options,
+                )?
             {
                 return Err(exn::Exn::new(IoError::cas_conflict(format!(
                     "Iceberg table already exists at '{}'",
@@ -829,7 +836,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                 crate::iceberg::writer::preflight_expected_snapshot_id(
                     trimmed,
                     &store,
-                    &config.iceberg_write_options(),
+                    &write_options,
                     &config.credentials,
                 )?;
             }
@@ -840,7 +847,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     config.write_mode,
                     &config.credentials,
                     config.requested_iceberg_data_format()?,
-                    &config.iceberg_write_options(),
+                    &write_options,
                 )?;
             }
         }
@@ -1291,10 +1298,22 @@ fn commit_iceberg(
         && target.exists()
         && (target.join("metadata").exists() || !dir_is_empty(target)?)
     {
-        return Err(exn::Exn::new(IoError::cas_conflict(format!(
-            "Iceberg table already exists at {}",
-            target.display()
-        ))));
+        let write_options = config.iceberg_write_options();
+        let idempotent_replay =
+            match crate::iceberg::writer::load_existing_metadata_version(target)? {
+                Some((_, _, existing_meta)) => crate::iceberg::writer::preflight_idempotent_replay(
+                    &existing_meta,
+                    &crate::iceberg::metadata::path_to_file_uri(target)?,
+                    &write_options,
+                )?,
+                None => false,
+            };
+        if !idempotent_replay {
+            return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                "Iceberg table already exists at {}",
+                target.display()
+            ))));
+        }
     }
 
     dataset::validate_iceberg_overwrite(config, &staged_files)?;

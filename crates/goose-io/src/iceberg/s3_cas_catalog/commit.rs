@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use goose_iceberg_catalog::s3_cas::LoadedTable;
 use goose_iceberg_spec::TableMetadata;
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
@@ -29,7 +30,11 @@ use super::map_cas_error;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::writer::prepare::advanced_by_pure_replace;
+use crate::iceberg::writer::prepare::find_idempotent_snapshot;
+use crate::iceberg::writer::prepare::is_pure_replace_chain;
 
 pub(crate) struct S3CasCommit {
     catalog: S3CasCatalogAdapter,
@@ -52,14 +57,14 @@ pub(crate) enum ConflictOutcome {
 
 impl S3CasCommit {
     /// Loads the table a write is bound to. A table that changed since binding conflicts
-    /// unless `rebase` lets the write build on the newer revision of the same table.
+    /// unless `policy` allows rebasing or idempotent replay on the newer revision.
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
         location: &str,
         credentials: &StorageCredentials,
-        rebase: bool,
+        policy: CatalogRebasePolicy<'_>,
     ) -> exn::Result<Self, IoError> {
-        Self::open_inner(target, location, credentials, rebase, true)
+        Self::open_inner(target, location, credentials, policy, true)
     }
 
     /// Loads the table a metadata change is bound to. Concurrent schema or partition edits on
@@ -69,14 +74,23 @@ impl S3CasCommit {
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::open_inner(target, location, credentials, true, false)
+        Self::open_inner(
+            target,
+            location,
+            credentials,
+            CatalogRebasePolicy {
+                same_layout: true,
+                ..CatalogRebasePolicy::STRICT
+            },
+            false,
+        )
     }
 
     fn open_inner(
         target: &IcebergCatalogWrite,
         location: &str,
         credentials: &StorageCredentials,
-        rebase: bool,
+        policy: CatalogRebasePolicy<'_>,
         same_layout: bool,
     ) -> exn::Result<Self, IoError> {
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
@@ -86,6 +100,24 @@ impl S3CasCommit {
         let mut stale = false;
         let matches = match (&previous, &target.base) {
             (None, None) => true,
+            (Some(loaded), None) => {
+                let table_loc = loaded
+                    .metadata
+                    .json()
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_end_matches('/'))
+                    .unwrap_or_default();
+                if table_loc == canonical
+                    && let Some(key) = policy.idempotency_key
+                    && find_idempotent_snapshot(&goose_metadata(loaded)?, key).is_some()
+                {
+                    stale = true;
+                    true
+                } else {
+                    false
+                }
+            }
             (Some(loaded), Some((expected_etag, expected_meta))) => {
                 let table_loc = loaded
                     .metadata
@@ -96,7 +128,13 @@ impl S3CasCommit {
                     .unwrap_or_default();
                 let current = loaded.etag == *expected_etag
                     && loaded.pointer.metadata_location == *expected_meta;
-                if table_loc == canonical && !current && rebase {
+                let may_inspect = policy.same_layout
+                    || policy.idempotency_key.is_some()
+                    || matches!(
+                        policy.expected_snapshot,
+                        IcebergSnapshotPrecondition::RequireSnapshot(_)
+                    );
+                if table_loc == canonical && !current && may_inspect {
                     // The binding names a revision. Its metadata file identifies the table.
                     let bound = catalog
                         .load_goose_metadata(expected_meta)
@@ -107,17 +145,36 @@ impl S3CasCommit {
                             ))
                         })?;
                     let latest = goose_metadata(loaded)?;
-                    if same_layout {
-                        check_rebase(&bound, &latest)?;
-                    } else if bound.table_uuid != latest.table_uuid
-                        || bound.location.trim_end_matches('/')
-                            != latest.location.trim_end_matches('/')
+                    let same_table = bound.table_uuid == latest.table_uuid
+                        && bound.location.trim_end_matches('/')
+                            == latest.location.trim_end_matches('/');
+                    let idempotent_match = same_table
+                        && policy
+                            .idempotency_key
+                            .is_some_and(|key| find_idempotent_snapshot(&latest, key).is_some());
+                    if idempotent_match {
+                        stale = true;
+                    } else if policy.same_layout {
+                        if same_layout {
+                            check_rebase(&bound, &latest)?;
+                        } else if !same_table {
+                            exn::bail!(IoError::cas_conflict(
+                                "Iceberg catalog table was replaced during the write"
+                            ));
+                        }
+                        stale = true;
+                    } else if let IcebergSnapshotPrecondition::RequireSnapshot(expected_id) =
+                        policy.expected_snapshot
                     {
-                        exn::bail!(IoError::cas_conflict(
-                            "Iceberg catalog table was replaced during the write"
-                        ));
+                        check_rebase(&bound, &latest)?;
+                        let bound_pure_replace = bound
+                            .current_snapshot_id
+                            .filter(|&id| id >= 0)
+                            .is_some_and(|bound_id| is_pure_replace_chain(&latest, bound_id));
+                        if bound_pure_replace && is_pure_replace_chain(&latest, expected_id) {
+                            stale = true;
+                        }
                     }
-                    stale = true;
                 }
                 table_loc == canonical && (current || stale)
             }
@@ -184,6 +241,27 @@ impl S3CasCommit {
             .transpose()
     }
 
+    /// Loads the latest catalog revision of this table (verifying table identity if a prior
+    /// revision was loaded) without mutating `self.previous`.
+    pub(crate) fn load_latest_existing(
+        &self,
+    ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
+        let Some(latest) = self.catalog.load_table(&self.namespace, &self.name)? else {
+            return Ok(None);
+        };
+        if let Some(previous) = &self.previous
+            && previous.metadata.json()["table-uuid"] != latest.metadata.json()["table-uuid"]
+        {
+            return Ok(None);
+        }
+        let meta = goose_metadata(&latest)?;
+        Ok(Some((
+            latest.pointer.metadata_version,
+            latest.pointer.metadata_location,
+            meta,
+        )))
+    }
+
     /// Replaces the base revision after a conflict. A dropped, recreated or altered table is
     /// final.
     pub(crate) fn reload(&mut self) -> exn::Result<(), IoError> {
@@ -199,6 +277,29 @@ impl S3CasCommit {
         self.previous = latest;
         self.stale = true;
         Ok(())
+    }
+
+    /// Replaces the base revision after a conflict iff the catalog head strictly advanced past
+    /// `prev_head` exclusively via pure physical `replace` compaction with unchanged layout.
+    pub(crate) fn reload_if_pure_replace(
+        &mut self,
+        expected_id: i64,
+        prev_head: Option<i64>,
+    ) -> exn::Result<bool, IoError> {
+        let latest = self.catalog.load_table(&self.namespace, &self.name)?;
+        let (Some(previous), Some(current)) = (&self.previous, &latest) else {
+            return Ok(false);
+        };
+        let prev_meta = goose_metadata(previous)?;
+        let latest_meta = goose_metadata(current)?;
+        if check_rebase(&prev_meta, &latest_meta).is_err()
+            || !advanced_by_pure_replace(&latest_meta, expected_id, prev_head)
+        {
+            return Ok(false);
+        }
+        self.previous = latest;
+        self.stale = true;
+        Ok(true)
     }
 
     /// Looks for `snapshot_id` in the current revision after its publication conflicted.

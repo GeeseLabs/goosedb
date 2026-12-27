@@ -844,13 +844,17 @@ async fn with_rebase_table(test: impl FnOnce(&RebaseTable) + Send + 'static) {
 async fn s3_cas_concurrent_appends_rebase_and_keep_every_row() {
     with_rebase_table(|table| {
         // A competitor commits between the first attempt's manifests and its pointer update.
+        let conflicts_before = table.state.if_match_conflicts.load(Ordering::Relaxed);
         let first = table
             .append_against(1, || {
                 table.append(2).unwrap();
             })
             .unwrap();
         assert_eq!(first.sequence_number, 2);
-        assert_eq!(table.state.if_match_conflicts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            table.state.if_match_conflicts.load(Ordering::Relaxed) - conflicts_before,
+            1
+        );
         assert_eq!(table.ids(), [1, 2]);
         table.assert_linear_history(2);
 
@@ -1310,4 +1314,426 @@ async fn s3_cas_fast_paths_exists_commit_from_loaded_and_delete_many() {
     .unwrap();
     shutdown.request_shutdown();
     handle.await.unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaultyS3Mode {
+    IgnoreIfMatch,
+    IgnoreIfNoneMatch,
+    NotImplementedIfMatch,
+    AuthDeniedOnce,
+}
+
+struct FaultyS3Gateway {
+    mode: FaultyS3Mode,
+    objects: parking_lot::RwLock<HashMap<String, Vec<u8>>>,
+    put_requests: std::sync::atomic::AtomicUsize,
+    delete_requests: std::sync::atomic::AtomicUsize,
+    injected_once: std::sync::atomic::AtomicBool,
+}
+
+impl FaultyS3Gateway {
+    fn new(mode: FaultyS3Mode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            objects: parking_lot::RwLock::new(HashMap::new()),
+            put_requests: std::sync::atomic::AtomicUsize::new(0),
+            delete_requests: std::sync::atomic::AtomicUsize::new(0),
+            injected_once: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn etag(bytes: &[u8]) -> String {
+        format!("\"{}\"", &blake3::hash(bytes).to_hex()[..16])
+    }
+}
+
+async fn start_faulty_s3_gateway(
+    state: Arc<FaultyS3Gateway>,
+    bucket: &'static str,
+) -> (
+    std::net::SocketAddr,
+    asyncband::shutdown::Shutdown,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let rx = guard.watch();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.shutdown_requested() => break,
+                Ok((mut sock, _)) = listener.accept() => {
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(8192);
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            let header_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                                match sock.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let hdr = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let mut lines = hdr.split("\r\n");
+                            let Some(req_line) = lines.next() else { return };
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("").to_ascii_uppercase();
+                            let target = parts.next().unwrap_or("/").to_owned();
+                            let mut headers = HashMap::new();
+                            for line in lines {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                                }
+                            }
+                            let content_len = headers
+                                .get("content-length")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let body_start = header_end + 4;
+                            while buf.len() < body_start + content_len {
+                                match sock.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let body = buf[body_start..body_start + content_len].to_vec();
+                            buf.drain(..body_start + content_len);
+
+                            let (path_only, query) = match target.split_once('?') {
+                                Some((p, q)) => (p, Some(q)),
+                                None => (target.as_str(), None),
+                            };
+                            let trimmed = path_only.trim_start_matches('/');
+                            let (req_bucket, raw_key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+                            let obj_key = goose_io::percent::decode_lossy(raw_key);
+                            if req_bucket != bucket {
+                                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                                continue;
+                            }
+
+                            if method == "PUT" {
+                                st.put_requests.fetch_add(1, Ordering::Relaxed);
+                                if st.mode == FaultyS3Mode::AuthDeniedOnce
+                                    && !st.injected_once.swap(true, Ordering::AcqRel)
+                                {
+                                    let xml = "<Error><Code>AccessDenied</Code></Error>";
+                                    let resp = format!(
+                                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                        xml.len()
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    return;
+                                }
+                                let if_none_match = headers
+                                    .get("if-none-match")
+                                    .is_some_and(|v| v.trim() == "*");
+                                let if_match = headers.get("if-match").map(|v| v.trim().to_owned());
+                                if st.mode == FaultyS3Mode::NotImplementedIfMatch
+                                    && if_match.is_some()
+                                {
+                                    let xml = "<Error><Code>NotImplemented</Code></Error>";
+                                    let resp = format!(
+                                        "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                                        xml.len()
+                                    );
+                                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                let conflict = {
+                                    let mut objs = st.objects.write();
+                                    let exists = objs.contains_key(&obj_key);
+                                    if if_none_match
+                                        && exists
+                                        && st.mode != FaultyS3Mode::IgnoreIfNoneMatch
+                                    {
+                                        true
+                                    } else if let Some(expected_etag) = if_match.as_deref()
+                                        && st.mode != FaultyS3Mode::IgnoreIfMatch
+                                    {
+                                        let matched = objs
+                                            .get(&obj_key)
+                                            .is_some_and(|cur| FaultyS3Gateway::etag(cur) == expected_etag);
+                                        if matched {
+                                            objs.insert(obj_key.clone(), body.clone());
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        objs.insert(obj_key.clone(), body.clone());
+                                        false
+                                    }
+                                };
+                                let resp = if conflict {
+                                    let xml = "<Error><Code>PreconditionFailed</Code></Error>";
+                                    format!(
+                                        "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                                        xml.len()
+                                    )
+                                } else {
+                                    let etag = FaultyS3Gateway::etag(&body);
+                                    format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n")
+                                };
+                                if sock.write_all(resp.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+
+                            if method == "DELETE" {
+                                st.delete_requests.fetch_add(1, Ordering::Relaxed);
+                                st.objects.write().remove(&obj_key);
+                                if sock
+                                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+
+                            if method == "GET" && query.is_some_and(|q| q.contains("list-type=2")) {
+                                let xml = format!(
+                                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                     <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                                     <Name>{bucket}</Name><Prefix></Prefix><IsTruncated>false</IsTruncated>\
+                                     </ListBucketResult>"
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                                    xml.len()
+                                );
+                                if sock.write_all(resp.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+
+                            let existing = st.objects.read().get(&obj_key).cloned();
+                            let resp = if let Some(data) = existing {
+                                let etag = FaultyS3Gateway::etag(&data);
+                                if method == "HEAD" {
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\n\r\n",
+                                        data.len()
+                                    )
+                                } else {
+                                    let mut hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\n\r\n",
+                                        data.len()
+                                    )
+                                    .into_bytes();
+                                    hdr.extend_from_slice(&data);
+                                    if sock.write_all(&hdr).await.is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            } else {
+                                let xml = "<Error><Code>NoSuchKey</Code></Error>";
+                                format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                                    xml.len()
+                                )
+                            };
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (addr, shutdown, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_conditional_write_probe_rejects_broken_gateways_and_caches_compliant_stores() {
+    // 1. Broken S3 gateway that silently ignores If-Match -> rejected, probe key cleaned up, cached
+    //    refusal avoids extra probe PUTs, and read-only calls still never probe.
+    {
+        let gw = FaultyS3Gateway::new(FaultyS3Mode::IgnoreIfMatch);
+        let (addr, shutdown, handle) = start_faulty_s3_gateway(Arc::clone(&gw), BUCKET).await;
+        let gw_check = Arc::clone(&gw);
+        tokio::task::spawn_blocking(move || {
+            let creds = s3_credentials(addr);
+            let warehouse = format!("s3://{BUCKET}/broken-if-match");
+            let catalog = S3CasCatalogAdapter::open(&warehouse, creds.clone()).unwrap();
+
+            // Read-only catalog queries never run write probes.
+            assert!(catalog.list_namespaces(None).unwrap().is_empty());
+            assert_eq!(gw_check.put_requests.load(Ordering::Relaxed), 0);
+
+            // First writable mutation triggers the probe and rejects the broken gateway.
+            let err = catalog
+                .create_namespace(&["prod".into()], BTreeMap::new())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+            assert!(
+                err.message.contains("If-Match"),
+                "error must explain If-Match failure: {err}"
+            );
+            assert!(
+                gw_check.objects.read().is_empty(),
+                "temporary probe object must be deleted even when probe fails"
+            );
+            assert_eq!(gw_check.delete_requests.load(Ordering::Relaxed), 1);
+
+            // Cached refusal avoids redundant probe PUTs on subsequent write attempts.
+            let puts_after_first = gw_check.put_requests.load(Ordering::Relaxed);
+            let store = OpenDalObjectStore::with_credentials(creds);
+            let second_err =
+                run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
+                    .unwrap_err();
+            assert_eq!(second_err.code, ErrorCode::InvalidSql);
+            assert_eq!(
+                gw_check.put_requests.load(Ordering::Relaxed),
+                puts_after_first
+            );
+        })
+        .await
+        .unwrap();
+        shutdown.request_shutdown();
+        let _ = handle.await;
+    }
+
+    // 2. Broken gateway ignoring If-None-Match: * and gateway returning 501 NotImplemented on
+    //    If-Match -> both rejected and leave zero probe objects behind.
+    for (mode, expected_substr) in [
+        (FaultyS3Mode::IgnoreIfNoneMatch, "If-None-Match"),
+        (FaultyS3Mode::NotImplementedIfMatch, ""),
+    ] {
+        let gw = FaultyS3Gateway::new(mode);
+        let (addr, shutdown, handle) = start_faulty_s3_gateway(Arc::clone(&gw), BUCKET).await;
+        let gw_check = Arc::clone(&gw);
+        tokio::task::spawn_blocking(move || {
+            let creds = s3_credentials(addr);
+            let warehouse = format!("s3://{BUCKET}/broken-mode");
+            let catalog = S3CasCatalogAdapter::open(&warehouse, creds).unwrap();
+            let err = catalog
+                .create_namespace(&["prod".into()], BTreeMap::new())
+                .unwrap_err();
+            if !expected_substr.is_empty() {
+                assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+                assert!(err.message.contains(expected_substr), "{err}");
+            }
+            assert!(
+                gw_check.objects.read().is_empty(),
+                "probe key must be cleaned up on rejection"
+            );
+        })
+        .await
+        .unwrap();
+        shutdown.request_shutdown();
+        let _ = handle.await;
+    }
+
+    // 3. Transient/auth failure is never cached; subsequent compliant probe succeeds, caches
+    //    (endpoint, bucket, catalog_root), and isolates distinct catalog roots.
+    {
+        let gw = FaultyS3Gateway::new(FaultyS3Mode::AuthDeniedOnce);
+        let (addr, shutdown, handle) = start_faulty_s3_gateway(Arc::clone(&gw), BUCKET).await;
+        let gw_check = Arc::clone(&gw);
+        tokio::task::spawn_blocking(move || {
+            let creds = s3_credentials(addr);
+            let wh_a = format!("s3://{BUCKET}/wh-a");
+            let wh_b = format!("s3://{BUCKET}/wh-b");
+            let store = OpenDalObjectStore::with_credentials(creds);
+
+            // First call hits transient 403 and fails without poisoning the cache.
+            let st = store.clone();
+            let root_a = wh_a.clone();
+            let first_err =
+                run_io(async move { st.verify_s3_conditional_write_support(&root_a).await })
+                    .unwrap_err();
+            assert_eq!(first_err.code, ErrorCode::AuthRequired, "{first_err}");
+
+            // Retry succeeds cleanly and caches `wh-a`.
+            let st = store.clone();
+            let root_a = wh_a.clone();
+            run_io(async move { st.verify_s3_conditional_write_support(&root_a).await }).unwrap();
+            assert!(
+                gw_check.objects.read().is_empty(),
+                "probe object must be removed on success"
+            );
+
+            // Repeat probe on wh-a (with trailing slash) hits the in-process cache with zero extra
+            // PUT/DELETE calls.
+            let puts_before = gw_check.put_requests.load(Ordering::Relaxed);
+            let deletes_before = gw_check.delete_requests.load(Ordering::Relaxed);
+            let st = store.clone();
+            let root_a = format!("{wh_a}/");
+            run_io(async move { st.verify_s3_conditional_write_support(&root_a).await }).unwrap();
+            assert_eq!(gw_check.put_requests.load(Ordering::Relaxed), puts_before);
+            assert_eq!(
+                gw_check.delete_requests.load(Ordering::Relaxed),
+                deletes_before
+            );
+
+            // Distinct catalog_root (`wh-b`) executes its own probe cleanly.
+            let st = store.clone();
+            let root_b = wh_b.clone();
+            run_io(async move { st.verify_s3_conditional_write_support(&root_b).await }).unwrap();
+            assert!(gw_check.put_requests.load(Ordering::Relaxed) > puts_before);
+            assert!(gw_check.delete_requests.load(Ordering::Relaxed) > deletes_before);
+            assert!(gw_check.objects.read().is_empty());
+        })
+        .await
+        .unwrap();
+        shutdown.request_shutdown();
+        let _ = handle.await;
+    }
+
+    // 4. Real pinned `s1` S3 server passes the active conditional-write probe cleanly.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = s1::Config {
+            bucket: BUCKET.into(),
+            root: root.path().to_path_buf(),
+            faults: s1::ReadFaults::default(),
+            min_part_size: 0,
+        };
+        let stats = Arc::new(s1::Stats::new());
+        let s1_handle = tokio::spawn(s1::serve(config, listener, Arc::clone(&stats)));
+        tokio::task::spawn_blocking(move || {
+            let creds = s3_credentials(addr);
+            let warehouse = format!("s3://{BUCKET}/s1-wh");
+            let catalog = S3CasCatalogAdapter::open(&warehouse, creds).unwrap();
+            catalog
+                .create_namespace(&["s1_ns".into()], BTreeMap::new())
+                .unwrap();
+            assert!(catalog.namespace_exists(&["s1_ns".into()]).unwrap());
+            assert!(
+                !root
+                    .path()
+                    .join("s1-wh/_catalog")
+                    .read_dir()
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".goose_cas_probe_")),
+                "s1 must not retain temporary probe files"
+            );
+        })
+        .await
+        .unwrap();
+        s1_handle.abort();
+    }
 }

@@ -19,6 +19,9 @@ image:
   pullPolicy: IfNotPresent
 
 coordinator:
+  # Single active coordinator per flock (0 or 1; values > 1 fail template rendering).
+  # The coordinator owns single-node job/upload coordination and rolls out with Recreate.
+  # Scale query compute horizontally via stateless worker.replicas (or KEDA below).
   replicas: 1
   # Existing Secret with separate token and cluster-token keys.
   authSecret: goose-auth
@@ -28,6 +31,7 @@ coordinator:
     limits: {cpu: "4", memory: 4Gi}
 
 worker:
+  # Horizontal compute scaling is driven by stateless worker replicas (or KEDA).
   replicas: 2
   # Select nodes with NVMe-backed ephemeral storage for spill and cache.
   nodeSelector: {}
