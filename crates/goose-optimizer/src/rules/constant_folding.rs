@@ -176,7 +176,12 @@ fn push_not(inner: &mut Expr) -> Option<Expr> {
             op: UnaryOp::Not,
             expr,
             ..
-        } => return Some(expr.take()),
+        } => {
+            return Some(goose_function::check::coerce_to(
+                expr.take(),
+                &goose_ir::DataType::Boolean,
+            ));
+        }
         Expr::IsNull(e) => return Some(Expr::IsNotNull(Box::new(e.take()))),
         Expr::IsNotNull(e) => return Some(Expr::IsNull(Box::new(e.take()))),
         Expr::InList { negated, .. } | Expr::Between { negated, .. } => *negated = !*negated,
@@ -228,6 +233,11 @@ pub(crate) fn simplify(
     normalize_not: bool,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {
     let reg = FuncRegistry::get();
+    let effective_type = |e: &Expr| match e.get_type() {
+        goose_ir::DataType::Null => e.data_type(schema).unwrap_or(goose_ir::DataType::Null),
+        ty => ty,
+    };
+    let orig_ty = effective_type(&expr);
     // Only a nested rewrite can expose a new literal to a parent.
     let original = expr
         .any_child(|e| e.any_child(|_| true))
@@ -434,12 +444,22 @@ pub(crate) fn simplify(
         }
     })?;
     // A newly literal argument can change its parent's bound signature.
-    if result.transformed
-        && let Some(original) = original
-        && !crate::verify::expr_preserves_derived_types(&result.data)
-        && crate::verify::expr_preserves_derived_types(&original)
-    {
-        return Ok(Transformed::no(original));
+    if result.transformed {
+        if effective_type(&result.data) != orig_ty {
+            return match original {
+                Some(original) => Ok(Transformed::no(original)),
+                None => Ok(Transformed::yes(goose_function::check::coerce_to(
+                    result.data,
+                    &orig_ty,
+                ))),
+            };
+        }
+        if let Some(original) = original
+            && !crate::verify::expr_preserves_derived_types(&result.data)
+            && crate::verify::expr_preserves_derived_types(&original)
+        {
+            return Ok(Transformed::no(original));
+        }
     }
     Ok(result)
 }

@@ -306,10 +306,10 @@ fn push_order(
                 let ls = left.schema_ref();
                 let rs = right.schema_ref();
                 let left_len = ls.len();
-                let (preserved_schema, nullable_schema, preserved_offset) = if preserve_left {
-                    (&ls, &rs, 0usize)
+                let (preserved_schema, preserved_offset) = if preserve_left {
+                    (&ls, 0usize)
                 } else {
-                    (&rs, &ls, left_len)
+                    (&rs, left_len)
                 };
                 let preserved_len = preserved_schema.len();
                 let Some(mapped_keys) = remap(&keys, schema, preserved_schema, |i| {
@@ -324,21 +324,6 @@ fn push_order(
                 {
                     return false;
                 }
-                let (on, _) = crate::support::bindings::split_join_condition_infallible(
-                    condition.as_ref(),
-                    &ls,
-                    &rs,
-                );
-                let nullable_keys: Vec<usize> = on
-                    .iter()
-                    .filter_map(|(l, r)| {
-                        let (p_expr, n_expr) = if preserve_left { (l, r) } else { (r, l) };
-                        (p_expr.is_deterministic_scalar()
-                            && p_expr.data_type(preserved_schema).ok()?
-                                == n_expr.data_type(nullable_schema).ok()?)
-                        .then(|| slot(n_expr, nullable_schema))?
-                    })
-                    .collect();
                 drop(ls);
                 drop(rs);
                 let (preserved, nullable) = if preserve_left {
@@ -346,10 +331,12 @@ fn push_order(
                 } else {
                     (right, left)
                 };
-                let nullable_props = memo.properties(nullable, scope);
-                if (fetch == 0 && !nullable_props.infallible)
-                    || !nullable_props.unique_on(&nullable_keys)
-                {
+                // Every preserved row emits at least one join output row sharing the exact same
+                // preserved-side sort key, so the global top `fetch` (= outer skip + outer fetch)
+                // rows require at most the top `fetch` preserved rows regardless of nullable-side
+                // fan-out. The outer Sort + Limit remains above the join to re-order and truncate
+                // fan-out duplicates and apply any outer OFFSET.
+                if !memo.properties(nullable, scope).infallible {
                     return false;
                 }
                 return bound_branch(preserved, fetch, Some(mapped_keys), memo, scope);

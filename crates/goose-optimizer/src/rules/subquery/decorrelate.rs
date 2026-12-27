@@ -553,6 +553,89 @@ impl Rewrite {
         Ok(restore(wrap_filter(ranked, bounds), schema))
     }
 
+    fn apply_guarded_conjuncts(
+        &mut self,
+        pulled: &mut Pulled,
+        conjuncts: Vec<Expr>,
+    ) -> Result<(), IrError> {
+        let is_total = |e: &Expr, s: &Schema| {
+            e.is_infallible_with(Some(s), true, &goose_function::scalar_is_total, None)
+        };
+        let mut active_guard: Option<Expr> = None;
+        let mut post_keep: Vec<Expr> = Vec::new();
+        for (idx, c) in conjuncts.iter().enumerate() {
+            if has_outer(c) {
+                pulled.predicates.push(c.clone());
+                continue;
+            }
+            let cur_schema = pulled.plan.schema();
+            let later_fallible_outer = conjuncts[idx + 1..]
+                .iter()
+                .any(|later| has_outer(later) && !is_total(later, &cur_schema));
+            if !later_fallible_outer {
+                post_keep.push(c.clone());
+                continue;
+            }
+            if !pulled.predicates.is_empty() {
+                active_guard = Some(self.join_binding_domain(pulled)?);
+            } else if !is_total(c, &cur_schema) && active_guard.is_none() {
+                let source = self.domain_source.clone().ok_or_else(|| {
+                    IrError::invalid_sql("Missing binding domain for non-equality correlation")
+                })?;
+                let flag_field =
+                    Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+                let permission = LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Project {
+                        input: Box::new(source),
+                        exprs: vec![lit(true)],
+                        schema: Schema::new(vec![flag_field.clone()]),
+                    }),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                let perm_schema = cur_schema.merge(&permission.schema());
+                pulled.plan = LogicalPlan::Join {
+                    left: Box::new(pulled.plan.take()),
+                    right: Box::new(permission),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                    condition: None,
+                    schema: perm_schema,
+                };
+                active_guard = Some(col_ref(&flag_field));
+            }
+            let guard_schema = pulled.plan.schema();
+            let pre_filter = if c.nullable(&guard_schema) {
+                post_keep.push(c.clone());
+                conditional(c.clone().eq(lit(false)), lit(false), lit(true))
+            } else {
+                c.clone()
+            };
+            let guarded = match (&active_guard, is_total(&pre_filter, &guard_schema)) {
+                (Some(guard), false) => conditional(guard.clone(), pre_filter, lit(false)),
+                _ => pre_filter,
+            };
+            pulled.plan = wrap_filter(pulled.plan.take(), vec![guarded]);
+        }
+        if !pulled.predicates.is_empty() {
+            let matches = self.join_binding_domain(pulled)?;
+            let post_schema = pulled.plan.schema();
+            for p in &mut post_keep {
+                if !is_total(p, &post_schema) {
+                    *p = conditional(matches.clone(), p.take(), lit(false));
+                }
+            }
+        } else if let Some(guard) = &active_guard {
+            let post_schema = pulled.plan.schema();
+            for p in &mut post_keep {
+                if !is_total(p, &post_schema) {
+                    *p = conditional(guard.clone(), p.take(), lit(false));
+                }
+            }
+        }
+        pulled.plan = wrap_filter(pulled.plan.take(), post_keep);
+        Ok(())
+    }
+
     fn pull_filter(
         &mut self,
         input: &mut LogicalPlan,
@@ -565,11 +648,30 @@ impl Rewrite {
         });
         let mut child = self.pull(input.take(), needed)?;
         let factored = factor_common_conjuncts(predicate.take())?.data;
-        let (lift, mut keep): (Vec<_>, Vec<_>) =
-            split_conjunction(factored).into_iter().partition(has_outer);
-        if child.empty.is_some() && !lift.is_empty() {
+        let conjuncts = split_conjunction(factored);
+        if child.empty.is_some() && conjuncts.iter().any(has_outer) {
             return Err(unrouted("a correlated predicate above a scalar aggregate"));
         }
+        let child_schema = child.plan.schema();
+        let has_fallible_outer_after_local = self.guarded_domain
+            && child.empty.is_none()
+            && conjuncts.iter().enumerate().any(|(i, c)| {
+                !has_outer(c)
+                    && conjuncts[i + 1..].iter().any(|later| {
+                        has_outer(later)
+                            && !later.is_infallible_with(
+                                Some(&child_schema),
+                                true,
+                                &goose_function::scalar_is_total,
+                                None,
+                            )
+                    })
+            });
+        if has_fallible_outer_after_local {
+            self.apply_guarded_conjuncts(&mut child, conjuncts)?;
+            return Ok(child);
+        }
+        let (lift, mut keep): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(has_outer);
         child.predicates.extend(lift);
         // A scalar aggregate has already restricted its input. Joining again
         // above it would add binding columns without empty-group defaults.
@@ -846,11 +948,59 @@ impl Rewrite {
             )
             .collect::<Result<Vec<_>, _>>()?;
         let schema = l.plan.schema().merge(&r.plan.schema());
-        let (outer, mut local): (Vec<_>, Vec<_>) = condition
+        let conjuncts: Vec<_> = condition
             .take()
             .into_iter()
             .flat_map(split_conjunction)
-            .partition(has_outer);
+            .collect();
+        let has_fallible_outer_after_local = self.guarded_domain
+            && conjuncts.iter().enumerate().any(|(i, c)| {
+                !has_outer(c)
+                    && conjuncts[i + 1..].iter().any(|later| {
+                        has_outer(later)
+                            && !later.is_infallible_with(
+                                Some(&schema),
+                                true,
+                                &goose_function::scalar_is_total,
+                                None,
+                            )
+                    })
+            });
+        if has_fallible_outer_after_local {
+            let mut join_local = Vec::new();
+            let mut staged = Vec::new();
+            let mut saw_fallible = false;
+            for c in conjuncts {
+                let total_c = c.is_infallible_with(
+                    Some(&schema),
+                    true,
+                    &goose_function::scalar_is_total,
+                    None,
+                );
+                if !has_outer(&c) && total_c && c.is_deterministic_scalar() && !saw_fallible {
+                    join_local.push(c);
+                } else {
+                    saw_fallible |= !total_c;
+                    staged.push(c);
+                }
+            }
+            let plan = LogicalPlan::Join {
+                left: Box::new(l.plan),
+                right: Box::new(r.plan),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                condition: combine_conjunction(join_local),
+                schema,
+            };
+            let mut pulled = Pulled {
+                plan,
+                predicates: lifted,
+                empty: None,
+                valid: None,
+            };
+            self.apply_guarded_conjuncts(&mut pulled, staged)?;
+            return Ok(pulled);
+        }
+        let (outer, mut local): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(has_outer);
         let correlated = !outer.is_empty();
         lifted.extend(outer);
         // Under a binding domain, a fallible residual runs only on rows that match it.

@@ -60,7 +60,7 @@ impl KernelErrorKind {
             Self::DivisionByZero => ExecError::division_by_zero("Division by zero"),
             Self::Overflow => ExecError::overflow("Integer arithmetic overflow"),
             Self::DecimalOverflow => ExecError::overflow("Decimal arithmetic overflow"),
-            Self::InvalidCast => ExecError::type_mismatch("Invalid numeric cast"),
+            Self::InvalidCast => ExecError::overflow("Invalid numeric cast"),
             Self::InlineStringTooLong => {
                 ExecError::internal("String key exceeded inline packing width")
             }

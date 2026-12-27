@@ -345,7 +345,7 @@ impl Moments {
             AggFunc::CovarPop => self.xy / n as f64,
             AggFunc::VarSamp if n > 1 => xx / (n - 1) as f64,
             AggFunc::CovarSamp if n > 1 => self.xy / (n - 1) as f64,
-            AggFunc::Corr if n > 1 && self.xx > 0.0 && self.yy > 0.0 => {
+            AggFunc::Corr if n > 1 && !(self.xx <= 0.0 || self.yy <= 0.0) => {
                 let r = self.xy / self.xx.sqrt() / self.yy.sqrt();
                 if r.is_finite() { r.clamp(-1.0, 1.0) } else { r }
             }

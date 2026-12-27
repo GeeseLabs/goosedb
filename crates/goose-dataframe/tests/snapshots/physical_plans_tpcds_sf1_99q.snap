@@ -7090,31 +7090,31 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [rnk ASC NULLS LAST, best_performing DESC NULLS LAST, worst_performing DESC NULLS LAST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
-            ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
-            └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
+         └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
+            ├─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
+            │  ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
+            │  └─ ProjectExec
+            │     └─ FilterExec
+            │        └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
+            │           └─ ProjectExec
+            │              └─ FilterExec
+            │                 └─ HashJoinExec (Single): on=[], build=right
+            │                    ├─ CteRefExec 1
+            │                    └─ LimitExec: skip=0, fetch=2
+            │                       └─ ProjectExec
+            │                          └─ CteRefExec 2
+            └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
                ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
-               └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
-                  ├─ ProjectExec
-                  │  └─ FilterExec
-                  │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
-                  │        └─ ProjectExec
-                  │           └─ FilterExec
-                  │              └─ HashJoinExec (Single): on=[], build=right
-                  │                 ├─ CteRefExec 1
-                  │                 └─ LimitExec: skip=0, fetch=2
-                  │                    └─ ProjectExec
-                  │                       └─ CteRefExec 2
-                  └─ ProjectExec
-                     └─ FilterExec
-                        └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
-                           └─ ProjectExec
-                              └─ FilterExec
-                                 └─ HashJoinExec (Single): on=[], build=right
-                                    ├─ CteRefExec 1
-                                    └─ LimitExec: skip=0, fetch=2
-                                       └─ ProjectExec
-                                          └─ CteRefExec 2
+               └─ ProjectExec
+                  └─ FilterExec
+                     └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
+                        └─ ProjectExec
+                           └─ FilterExec
+                              └─ HashJoinExec (Single): on=[], build=right
+                                 ├─ CteRefExec 1
+                                 └─ LimitExec: skip=0, fetch=2
+                                    └─ ProjectExec
+                                       └─ CteRefExec 2
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -7132,46 +7132,47 @@ WithCtesExec
    └─ TopNExec: fetch=100, [rnk ASC NULLS LAST, best_performing DESC NULLS LAST, worst_performing DESC NULLS LAST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
-               ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
+            └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
+               ├─ ShuffleExchangeExec: Hash([rnk], 4)
+               │  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
+               │     ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
+               │     └─ ShuffleExchangeExec: Broadcast
+               │        └─ ProjectExec
+               │           └─ FilterExec
+               │              └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
+               │                 └─ ShuffleExchangeExec: Single
+               │                    └─ ProjectExec
+               │                       └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
+               │                          └─ ProjectExec
+               │                             └─ FilterExec
+               │                                └─ HashJoinExec (Single): on=[], build=right
+               │                                   ├─ CteRefExec 1
+               │                                   └─ ShuffleExchangeExec: Broadcast
+               │                                      └─ LimitExec: skip=0, fetch=2
+               │                                         └─ ShuffleExchangeExec: Single
+               │                                            └─ LimitExec: skip=0, fetch=2
+               │                                               └─ ProjectExec
+               │                                                  └─ CteRefExec 2
+               └─ ShuffleExchangeExec: Hash([rnk], 4)
+                  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
                      ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
                      └─ ShuffleExchangeExec: Broadcast
-                        └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
-                           ├─ ProjectExec
-                           │  └─ FilterExec
-                           │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
-                           │        └─ ShuffleExchangeExec: Single
-                           │           └─ ProjectExec
-                           │              └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
-                           │                 └─ ProjectExec
-                           │                    └─ FilterExec
-                           │                       └─ HashJoinExec (Single): on=[], build=right
-                           │                          ├─ CteRefExec 1
-                           │                          └─ ShuffleExchangeExec: Broadcast
-                           │                             └─ LimitExec: skip=0, fetch=2
-                           │                                └─ ShuffleExchangeExec: Single
-                           │                                   └─ LimitExec: skip=0, fetch=2
-                           │                                      └─ ProjectExec
-                           │                                         └─ CteRefExec 2
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ ProjectExec
-                                 └─ FilterExec
-                                    └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
-                                       └─ ShuffleExchangeExec: Single
+                        └─ ProjectExec
+                           └─ FilterExec
+                              └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
+                                 └─ ShuffleExchangeExec: Single
+                                    └─ ProjectExec
+                                       └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
                                           └─ ProjectExec
-                                             └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
-                                                └─ ProjectExec
-                                                   └─ FilterExec
-                                                      └─ HashJoinExec (Single): on=[], build=right
-                                                         ├─ CteRefExec 1
-                                                         └─ ShuffleExchangeExec: Broadcast
+                                             └─ FilterExec
+                                                └─ HashJoinExec (Single): on=[], build=right
+                                                   ├─ CteRefExec 1
+                                                   └─ ShuffleExchangeExec: Broadcast
+                                                      └─ LimitExec: skip=0, fetch=2
+                                                         └─ ShuffleExchangeExec: Single
                                                             └─ LimitExec: skip=0, fetch=2
-                                                               └─ ShuffleExchangeExec: Single
-                                                                  └─ LimitExec: skip=0, fetch=2
-                                                                     └─ ProjectExec
-                                                                        └─ CteRefExec 2
+                                                               └─ ProjectExec
+                                                                  └─ CteRefExec 2
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -7189,46 +7190,47 @@ WithCtesExec
    └─ TopNExec: fetch=100, [rnk ASC NULLS LAST, best_performing DESC NULLS LAST, worst_performing DESC NULLS LAST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
-               ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
+            └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
+               ├─ ShuffleExchangeExec: Hash([rnk], 16)
+               │  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
+               │     ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
+               │     └─ ShuffleExchangeExec: Broadcast
+               │        └─ ProjectExec
+               │           └─ FilterExec
+               │              └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
+               │                 └─ ShuffleExchangeExec: Single
+               │                    └─ ProjectExec
+               │                       └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
+               │                          └─ ProjectExec
+               │                             └─ FilterExec
+               │                                └─ HashJoinExec (Single): on=[], build=right
+               │                                   ├─ CteRefExec 1
+               │                                   └─ ShuffleExchangeExec: Broadcast
+               │                                      └─ LimitExec: skip=0, fetch=2
+               │                                         └─ ShuffleExchangeExec: Single
+               │                                            └─ LimitExec: skip=0, fetch=2
+               │                                               └─ ProjectExec
+               │                                                  └─ CteRefExec 2
+               └─ ShuffleExchangeExec: Hash([rnk], 16)
+                  └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+1), build=right
                      ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
                      └─ ShuffleExchangeExec: Broadcast
-                        └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
-                           ├─ ProjectExec
-                           │  └─ FilterExec
-                           │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
-                           │        └─ ShuffleExchangeExec: Single
-                           │           └─ ProjectExec
-                           │              └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
-                           │                 └─ ProjectExec
-                           │                    └─ FilterExec
-                           │                       └─ HashJoinExec (Single): on=[], build=right
-                           │                          ├─ CteRefExec 1
-                           │                          └─ ShuffleExchangeExec: Broadcast
-                           │                             └─ LimitExec: skip=0, fetch=2
-                           │                                └─ ShuffleExchangeExec: Single
-                           │                                   └─ LimitExec: skip=0, fetch=2
-                           │                                      └─ ProjectExec
-                           │                                         └─ CteRefExec 2
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ ProjectExec
-                                 └─ FilterExec
-                                    └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
-                                       └─ ShuffleExchangeExec: Single
+                        └─ ProjectExec
+                           └─ FilterExec
+                              └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
+                                 └─ ShuffleExchangeExec: Single
+                                    └─ ProjectExec
+                                       └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
                                           └─ ProjectExec
-                                             └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
-                                                └─ ProjectExec
-                                                   └─ FilterExec
-                                                      └─ HashJoinExec (Single): on=[], build=right
-                                                         ├─ CteRefExec 1
-                                                         └─ ShuffleExchangeExec: Broadcast
+                                             └─ FilterExec
+                                                └─ HashJoinExec (Single): on=[], build=right
+                                                   ├─ CteRefExec 1
+                                                   └─ ShuffleExchangeExec: Broadcast
+                                                      └─ LimitExec: skip=0, fetch=2
+                                                         └─ ShuffleExchangeExec: Single
                                                             └─ LimitExec: skip=0, fetch=2
-                                                               └─ ShuffleExchangeExec: Single
-                                                                  └─ LimitExec: skip=0, fetch=2
-                                                                     └─ ProjectExec
-                                                                        └─ CteRefExec 2
+                                                               └─ ProjectExec
+                                                                  └─ CteRefExec 2
 
 == DS45
 SELECT ca_zip,

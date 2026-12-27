@@ -24,6 +24,7 @@ mod optimizer_exec_extensions;
 mod set_op_dedup;
 #[path = "../common/sql_logic.rs"]
 mod sql_logic;
+mod sql_soundness_regressions;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;

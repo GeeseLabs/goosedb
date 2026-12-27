@@ -76,3 +76,27 @@ fn merging_singletons_keeps_large_representable_variance() {
     let variance = left.finish(AggFunc::VarPop).unwrap();
     assert_eq!(variance, 6.4e307);
 }
+
+#[test]
+fn corr_propagates_nan_and_returns_null_on_finite_zero_variance() {
+    let mut nan_state = Moments::default();
+    nan_state.add(1.0, 2.0);
+    nan_state.add(f64::NAN, 3.0);
+    assert!(
+        nan_state.finish(AggFunc::Corr).is_some_and(f64::is_nan),
+        "CORR must propagate NaN instead of turning it into NULL"
+    );
+
+    let mut inf_state = Moments::default();
+    inf_state.add(1.0, 2.0);
+    inf_state.add(f64::INFINITY, 3.0);
+    assert!(
+        inf_state.finish(AggFunc::Corr).is_some_and(f64::is_nan),
+        "CORR with +Inf variance must propagate NaN"
+    );
+
+    let mut zero_var = Moments::default();
+    zero_var.add(5.0, 1.0);
+    zero_var.add(5.0, 2.0);
+    assert_eq!(zero_var.finish(AggFunc::Corr), None);
+}

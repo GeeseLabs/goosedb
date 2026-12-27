@@ -73,8 +73,9 @@ games
 music
 unknown
 
-statement error InvalidSql
+query I nosort
 SELECT 1 HAVING FALSE
+----
 
 query I rowsort
 SELECT DISTINCT ON (column1) * FROM (VALUES (1),(2),(1))

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::ColumnId;
@@ -121,12 +124,70 @@ impl ResolveError {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+const INDEX_THRESHOLD: usize = 16;
+
+#[derive(Debug, Default)]
+struct NameIndex {
+    len: usize,
+    first_id: Option<ColumnId>,
+    last_id: Option<ColumnId>,
+    by_lower_name: HashMap<String, Vec<usize>>,
+}
+
+impl NameIndex {
+    fn build(cols: &[ScopeCol]) -> Self {
+        let mut by_lower_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(cols.len());
+        for (i, col) in cols.iter().enumerate() {
+            by_lower_name
+                .entry(col.orig_name.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        }
+        Self {
+            len: cols.len(),
+            first_id: cols.first().map(|c| c.id),
+            last_id: cols.last().map(|c| c.id),
+            by_lower_name,
+        }
+    }
+
+    fn is_valid(&self, cols: &[ScopeCol]) -> bool {
+        self.len == cols.len()
+            && self.first_id == cols.first().map(|c| c.id)
+            && self.last_id == cols.last().map(|c| c.id)
+    }
+}
+
+#[derive(Debug, Default)]
+enum ScopeIndexCache {
+    #[default]
+    Empty,
+    SeenOnce,
+    Built(NameIndex),
+}
+
+#[derive(Debug, Default)]
 pub(super) struct BindScope {
     pub(super) cols: Vec<ScopeCol>,
+    index: RefCell<ScopeIndexCache>,
+}
+
+impl Clone for BindScope {
+    fn clone(&self) -> Self {
+        Self {
+            cols: self.cols.clone(),
+            index: RefCell::new(ScopeIndexCache::Empty),
+        }
+    }
 }
 
 impl BindScope {
+    pub(super) fn new(cols: Vec<ScopeCol>) -> Self {
+        Self {
+            cols,
+            index: RefCell::new(ScopeIndexCache::Empty),
+        }
+    }
     pub(super) fn qualify_relation(&mut self, parts: &[IdentRef<'_>], folded: bool) {
         if parts.len() < 2 {
             return;
@@ -173,7 +234,7 @@ impl BindScope {
                 nullable: f.nullable,
             })
             .collect();
-        Self { cols }
+        Self::new(cols)
     }
 
     pub(super) fn resolve(
@@ -181,17 +242,61 @@ impl BindScope {
         qualifier: Option<&[IdentRef<'_>]>,
         name: IdentRef<'_>,
     ) -> Result<ScopeCol, ResolveError> {
-        let matches: Vec<&ScopeCol> = self
-            .cols
-            .iter()
-            .filter(|c| {
-                let name_ok = name.matches(&c.orig_name);
-                match qualifier {
-                    Some(q) => name_ok && c.matches_qualifier(q),
-                    None => name_ok && !c.qualified_only,
+        let matches_col = |c: &ScopeCol| {
+            let name_ok = name.matches(&c.orig_name);
+            match qualifier {
+                Some(q) => name_ok && c.matches_qualifier(q),
+                None => name_ok && !c.qualified_only,
+            }
+        };
+        let matches: Vec<&ScopeCol> = if self.cols.len() < INDEX_THRESHOLD {
+            self.cols.iter().filter(|c| matches_col(c)).collect()
+        } else {
+            let mut cache = self.index.borrow_mut();
+            match &mut *cache {
+                ScopeIndexCache::Empty => {
+                    *cache = ScopeIndexCache::SeenOnce;
+                    drop(cache);
+                    self.cols.iter().filter(|c| matches_col(c)).collect()
                 }
-            })
-            .collect();
+                ScopeIndexCache::SeenOnce => {
+                    let built = NameIndex::build(&self.cols);
+                    *cache = ScopeIndexCache::Built(built);
+                    let ScopeIndexCache::Built(idx) = &*cache else {
+                        unreachable!()
+                    };
+                    let key: Cow<'_, str> = if name.value.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Owned(name.value.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(name.value)
+                    };
+                    idx.by_lower_name
+                        .get(key.as_ref())
+                        .into_iter()
+                        .flatten()
+                        .map(|&i| &self.cols[i])
+                        .filter(|c| matches_col(c))
+                        .collect()
+                }
+                ScopeIndexCache::Built(idx) => {
+                    if !idx.is_valid(&self.cols) {
+                        *idx = NameIndex::build(&self.cols);
+                    }
+                    let key: Cow<'_, str> = if name.value.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Owned(name.value.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(name.value)
+                    };
+                    idx.by_lower_name
+                        .get(key.as_ref())
+                        .into_iter()
+                        .flatten()
+                        .map(|&i| &self.cols[i])
+                        .filter(|c| matches_col(c))
+                        .collect()
+                }
+            }
+        };
 
         if matches.is_empty() {
             let full = match qualifier {
@@ -293,6 +398,17 @@ pub(super) fn build_output_scope(
     out_projs: &[NamedExpr],
     from_scope: &BindScope,
 ) -> BindScope {
+    let use_index = from_scope.cols.len() >= INDEX_THRESHOLD && out_schema.len() >= INDEX_THRESHOLD;
+    let by_id: Option<HashMap<ColumnId, usize>> = use_index.then(|| {
+        let mut map = HashMap::with_capacity(from_scope.cols.len());
+        for (i, c) in from_scope.cols.iter().enumerate() {
+            if c.id.is_bound() {
+                map.entry(c.id).or_insert(i);
+            }
+        }
+        map
+    });
+    let mut by_ir_name: Option<HashMap<&str, usize>> = None;
     let mut cols = Vec::with_capacity(out_schema.len());
     for (idx, field) in out_schema.fields.iter().enumerate() {
         let mut qualifier_parts = Vec::new();
@@ -302,7 +418,20 @@ pub(super) fn build_output_scope(
             && let Expr::Column { id, name, .. } = &proj.expr
         {
             let src = if id.is_bound() {
-                from_scope.cols.iter().find(|c| c.id == *id)
+                if let Some(map) = &by_id {
+                    map.get(id).map(|&i| &from_scope.cols[i])
+                } else {
+                    from_scope.cols.iter().find(|c| c.id == *id)
+                }
+            } else if use_index {
+                let map = by_ir_name.get_or_insert_with(|| {
+                    let mut map = HashMap::with_capacity(from_scope.cols.len());
+                    for (i, c) in from_scope.cols.iter().enumerate() {
+                        map.entry(c.ir_name.as_str()).or_insert(i);
+                    }
+                    map
+                });
+                map.get(name.as_str()).map(|&i| &from_scope.cols[i])
             } else {
                 from_scope.cols.iter().find(|c| c.ir_name == *name)
             };
@@ -323,5 +452,5 @@ pub(super) fn build_output_scope(
             nullable: field.nullable,
         });
     }
-    BindScope { cols }
+    BindScope::new(cols)
 }

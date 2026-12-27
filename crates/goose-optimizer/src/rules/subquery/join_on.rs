@@ -98,24 +98,77 @@ impl Rewrite {
         let right_id = matches!(join_type, JoinType::Right | JoinType::Full)
             .then(|| self.identify_join_rows(right))
             .transpose()?;
-        let (nested, plain): (Vec<_>, Vec<_>) = condition
+        let pair_schema = left.schema().merge(&right.schema());
+        let conjuncts: Vec<_> = condition
             .take()
             .into_iter()
             .flat_map(split_conjunction)
-            .partition(|e| e.any_expr(&mut is_subquery));
+            .collect();
+        let all_infallible = conjuncts.iter().all(|e| {
+            crate::algebra::expr_with_subqueries_infallible(e, &pair_schema, &mut self.safe_ctes)
+        });
+        let (join_plain, staged) = if all_infallible {
+            let (nested, plain): (Vec<_>, Vec<_>) = conjuncts
+                .into_iter()
+                .partition(|e| e.any_expr(&mut is_subquery));
+            (plain, nested)
+        } else {
+            let mut join_plain = Vec::new();
+            let mut staged = Vec::new();
+            let mut saw_fallible = false;
+            for e in conjuncts {
+                let has_sub = e.any_expr(&mut is_subquery);
+                let is_infallible = if has_sub {
+                    crate::algebra::expr_with_subqueries_infallible(
+                        &e,
+                        &pair_schema,
+                        &mut self.safe_ctes,
+                    )
+                } else {
+                    goose_function::expr_is_infallible(&e, Some(&pair_schema))
+                };
+                if !has_sub && is_infallible && e.is_deterministic_scalar() && !saw_fallible {
+                    join_plain.push(e);
+                } else {
+                    saw_fallible |= !is_infallible;
+                    staged.push(e);
+                }
+            }
+            (join_plain, staged)
+        };
         let mut pairs = LogicalPlan::Join {
-            schema: left.schema().merge(&right.schema()),
+            schema: pair_schema,
             left: left.clone(),
             right: right.clone(),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            condition: combine_conjunction(plain),
+            condition: combine_conjunction(join_plain),
         };
         // The right input of LATERAL is evaluated for each left row before ON
         // decides which candidate pairs satisfy the outer join.
         if super::refers_to_left(right, left) {
             pairs = self.lateral(pairs)?;
         }
-        for predicate in nested {
+        let mut iter = staged.into_iter();
+        while let Some(predicate) = iter.next() {
+            let cur_schema = pairs.schema();
+            let rest_has_fallible = iter.as_slice().iter().any(|e| {
+                !crate::algebra::expr_with_subqueries_infallible(
+                    e,
+                    &cur_schema,
+                    &mut self.safe_ctes,
+                )
+            });
+            if rest_has_fallible && predicate.nullable(&cur_schema) {
+                let mut remaining = vec![predicate];
+                remaining.extend(iter);
+                let guarded = self.guarded_expr(
+                    combine_conjunction(remaining).unwrap(),
+                    &mut pairs,
+                    Some(&lit(true)),
+                )?;
+                pairs = wrap_filter(pairs, vec![guarded]);
+                break;
+            }
             let predicate = self.guarded_expr(predicate, &mut pairs, Some(&lit(true)))?;
             pairs = wrap_filter(pairs, vec![predicate]);
         }

@@ -594,13 +594,42 @@ pub(in crate::binder) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result
     Ok(())
 }
 
+pub(in crate::binder) trait BooleanPredicate {
+    fn predicate_type(&self) -> DataType;
+    fn coerce_null_to_boolean(&mut self);
+}
+
+impl BooleanPredicate for &Expr {
+    fn predicate_type(&self) -> DataType {
+        self.get_type()
+    }
+
+    fn coerce_null_to_boolean(&mut self) {}
+}
+
+impl BooleanPredicate for &mut Expr {
+    fn predicate_type(&self) -> DataType {
+        self.get_type()
+    }
+
+    fn coerce_null_to_boolean(&mut self) {
+        **self = goose_function::check::coerce_to(self.take(), &DataType::Boolean);
+    }
+}
+
 /// A filtering clause keeps a row only where its condition is TRUE.
-pub(in crate::binder) fn require_boolean(expr: &Expr, clause: &str) -> exn::Result<(), SqlError> {
-    let ty = expr.get_type();
+pub(in crate::binder) fn require_boolean(
+    mut expr: impl BooleanPredicate,
+    clause: &str,
+) -> exn::Result<(), SqlError> {
+    let ty = expr.predicate_type();
     if !matches!(ty, DataType::Boolean | DataType::Null) {
         exn::bail!(SqlError::type_mismatch(format!(
             "{clause} condition must be BOOLEAN, got {ty}"
         )));
+    }
+    if ty == DataType::Null {
+        expr.coerce_null_to_boolean();
     }
     Ok(())
 }

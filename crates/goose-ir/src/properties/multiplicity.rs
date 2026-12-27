@@ -14,6 +14,7 @@
 
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use super::LogicalProperties as Facts;
 use super::MAX_FUNCTIONAL_DEPS;
@@ -348,26 +349,67 @@ pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Fac
             out.functional_deps = only.functional_deps.clone();
         }
         branches => {
-            // Preserve equalities that hold across every live branch.
-            for class in &branches[0].equivalences {
-                for idx_a in 0..class.len() {
-                    let a = class[idx_a];
-                    let dt = &schema.field(a).data_type;
-                    if !is_substitutable_eq_type(dt) {
-                        continue;
+            // Preserve equalities that hold across every live branch via O(B * W) partition
+            // refinement instead of pairwise O(W^3) probing.
+            let mut classes: Vec<Vec<usize>> = branches[0]
+                .equivalences
+                .iter()
+                .filter_map(|class| {
+                    let filtered: Vec<usize> = class
+                        .iter()
+                        .copied()
+                        .filter(|&slot| {
+                            slot < schema.len()
+                                && is_substitutable_eq_type(&schema.field(slot).data_type)
+                        })
+                        .collect();
+                    (filtered.len() >= 2).then_some(filtered)
+                })
+                .collect();
+            if !classes.is_empty() {
+                let mut branch_class = vec![usize::MAX; schema.len()];
+                for other in &branches[1..] {
+                    if other.equivalences.is_empty() {
+                        classes.clear();
+                        break;
                     }
-                    for &b in &class[idx_a + 1..] {
-                        if branches[1..].iter().all(|other| {
-                            other
-                                .equivalence_class(a)
-                                .is_some_and(|c| c.binary_search(&b).is_ok())
-                        }) {
-                            out.add_equivalence(a, b, dt);
+                    for (cid, class) in other.equivalences.iter().enumerate() {
+                        for &slot in class {
+                            if slot < schema.len() {
+                                branch_class[slot] = cid;
+                            }
                         }
+                    }
+                    let mut groups: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+                    for (prev_cid, class) in classes.iter().enumerate() {
+                        for &slot in class {
+                            let other_cid = branch_class[slot];
+                            if other_cid != usize::MAX {
+                                groups.entry((prev_cid, other_cid)).or_default().push(slot);
+                            }
+                        }
+                    }
+                    for class in &other.equivalences {
+                        for &slot in class {
+                            if slot < schema.len() {
+                                branch_class[slot] = usize::MAX;
+                            }
+                        }
+                    }
+                    classes = groups.into_values().filter(|c| c.len() >= 2).collect();
+                    if classes.is_empty() {
+                        break;
                     }
                 }
             }
-            if !out.equivalences.is_empty() {
+            if !classes.is_empty() {
+                classes.sort_unstable_by_key(|c| c[0]);
+                for class in &classes {
+                    for &slot in class {
+                        out.tighten_domain(slot, non_null_domain(&schema.field(slot).data_type));
+                    }
+                }
+                out.equivalences = classes;
                 out.propagate_equivalences();
             }
             // Arbitrary FDs are NOT closed under UNION ALL unless every pair of live branches

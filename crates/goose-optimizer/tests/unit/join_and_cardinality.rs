@@ -541,7 +541,7 @@ fn limit_and_topn_pushdown_through_left_and_right_join_preserved_side() {
         ])),
     };
     let fallible_lim = LogicalPlan::Limit {
-        input: Box::new(fallible_join),
+        input: Box::new(fallible_join.clone()),
         skip: 0,
         fetch: Some(5),
     };
@@ -604,19 +604,77 @@ fn limit_and_topn_pushdown_through_left_and_right_join_preserved_side() {
     let (_, topn_again) = LimitPushdown.optimize(topn_pushed).unwrap();
     assert!(!topn_again, "TopN pushdown must be idempotent");
 
-    // 4. Non-unique nullable side must NOT push TopN.
+    // 4. Non-unique infallible nullable side STILL pushes TopN into the preserved left side
+    //    (keeping the outer Sort + Limit above the join so fan-out duplicates are truncated).
     let non_unique_topn = LogicalPlan::Limit {
         input: Box::new(LogicalPlan::Sort {
             input: Box::new(left_join),
             exprs: vec![SortExpr::new(col_ref(&l_ts), false, false)],
         }),
+        skip: 3,
+        fetch: Some(10),
+    };
+    let (non_unique_pushed, non_unique_changed) = LimitPushdown.optimize(non_unique_topn).unwrap();
+    assert!(
+        non_unique_changed,
+        "non-unique infallible nullable side must push TopN into preserved left side"
+    );
+    verify_plan(&non_unique_pushed, Phase::Bound).unwrap();
+    let LogicalPlan::Limit {
+        input: outer_sort,
+        skip: 3,
+        fetch: Some(10),
+    } = &non_unique_pushed
+    else {
+        panic!("expected outer Limit(skip=3, fetch=10) above Join");
+    };
+    let LogicalPlan::Sort {
+        input: outer_join, ..
+    } = outer_sort.as_ref()
+    else {
+        panic!("expected outer Sort above Join");
+    };
+    let LogicalPlan::Join {
+        left: pushed_left,
+        right: pushed_right,
+        ..
+    } = outer_join.as_ref()
+    else {
+        panic!("expected Join");
+    };
+    assert!(
+        matches!(
+            pushed_left.as_ref(),
+            LogicalPlan::Limit {
+                skip: 0,
+                fetch: Some(13),
+                input,
+            } if matches!(input.as_ref(), LogicalPlan::Sort { .. })
+        ),
+        "expected pushed TopN(skip=0, fetch=13) on preserved left side, got:\n{}",
+        pushed_left.display_tree()
+    );
+    assert!(
+        matches!(pushed_right.as_ref(), LogicalPlan::TableScan(spec) if spec.limit.is_none()),
+        "nullable right side must remain unbounded"
+    );
+    assert!(
+        !LimitPushdown.optimize(non_unique_pushed).unwrap().1,
+        "non-unique TopN pushdown must be idempotent"
+    );
+
+    // 4b. Fallible nullable side must NOT push TopN.
+    let fallible_topn = LogicalPlan::Limit {
+        input: Box::new(LogicalPlan::Sort {
+            input: Box::new(fallible_join),
+            exprs: vec![SortExpr::new(col_ref(&l_ts), false, false)],
+        }),
         skip: 0,
         fetch: Some(10),
     };
-    let (_, non_unique_changed) = LimitPushdown.optimize(non_unique_topn).unwrap();
     assert!(
-        !non_unique_changed,
-        "non-unique nullable side must block TopN pushdown"
+        !LimitPushdown.optimize(fallible_topn).unwrap().1,
+        "fallible nullable side must block TopN pushdown"
     );
 
     // 5. ORDER BY referencing nullable-side column must NOT push TopN.

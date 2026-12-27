@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -50,14 +53,20 @@ struct ExtendedGrouping {
 
 pub(super) struct Grouping {
     pub exprs: Vec<Expr>,
+    expr_indices: HashMap<Expr, usize>,
     // None denotes an ordinary GROUP BY without grouping-set expansion.
     extended: Option<ExtendedGrouping>,
 }
 
 impl Grouping {
     pub(super) fn simple(exprs: Vec<Expr>) -> Self {
+        let mut expr_indices = HashMap::with_capacity(exprs.len());
+        for (idx, expr) in exprs.iter().enumerate() {
+            expr_indices.entry(expr.clone()).or_insert(idx);
+        }
         Self {
             exprs,
+            expr_indices,
             extended: None,
         }
     }
@@ -75,14 +84,30 @@ fn checked_count(count: usize) -> exn::Result<(), SqlError> {
     }
     Ok(())
 }
-fn product(left: Sets, right: Sets) -> exn::Result<Sets, SqlError> {
+fn product(left: Sets, right: Sets, num_exprs: usize) -> exn::Result<Sets, SqlError> {
     checked_count(left.len().saturating_mul(right.len()))?;
+    if left.len() == 1 && left[0].is_empty() {
+        return Ok(right);
+    }
+    if right.len() == 1 && right[0].is_empty() {
+        return Ok(left);
+    }
     let mut out = Vec::with_capacity(left.len() * right.len());
+    let mut seen = vec![0u32; num_exprs];
+    let mut epoch = 0u32;
     for head in left {
         for tail in &right {
-            let mut keys = head.clone();
+            epoch += 1;
+            let mut keys = Vec::with_capacity(head.len() + tail.len());
+            for &key in &head {
+                if seen[key] != epoch {
+                    seen[key] = epoch;
+                    keys.push(key);
+                }
+            }
             for &key in tail {
-                if !keys.contains(&key) {
+                if seen[key] != epoch {
+                    seen[key] = epoch;
                     keys.push(key);
                 }
             }
@@ -98,17 +123,30 @@ struct SetBuilder<'a, 'b> {
     projections: &'a [NamedExpr],
     aliases: &'a SelectAliases,
     exprs: Vec<Expr>,
+    expr_indices: HashMap<Expr, usize>,
     extended: bool,
 }
 impl SetBuilder<'_, '_> {
     fn list(&mut self, items: &[SqlExpr]) -> exn::Result<Sets, SqlError> {
         let mut sets = vec![vec![]];
+        let mut singleton_seen: Option<HashSet<usize>> = Some(HashSet::new());
         for e in items {
-            sets = product(
-                sets,
-                self.element(e)
-                    .map_err(|err| SqlError::at_span(err, e.span))?,
-            )?;
+            let rhs = self
+                .element(e)
+                .map_err(|err| SqlError::at_span(err, e.span))?;
+            if sets.len() == 1
+                && rhs.len() == 1
+                && let Some(seen) = singleton_seen.as_mut()
+            {
+                for key in rhs.into_iter().next().unwrap() {
+                    if seen.insert(key) {
+                        sets[0].push(key);
+                    }
+                }
+            } else {
+                singleton_seen = None;
+                sets = product(sets, rhs, self.exprs.len())?;
+            }
         }
         Ok(sets)
     }
@@ -120,7 +158,7 @@ impl SetBuilder<'_, '_> {
             ));
         }
         checked_count(items.len() + 1)?;
-        let mut levels = Vec::new();
+        let mut levels = Vec::with_capacity(items.len());
         for cols in items {
             let mut choices = self.list(cols)?;
             if choices.len() != 1 {
@@ -130,20 +168,30 @@ impl SetBuilder<'_, '_> {
             }
             levels.push(choices.pop().unwrap());
         }
-        let mut sets = vec![vec![]];
-        for group in levels {
-            if cube {
-                let mut with = product(sets.clone(), vec![group])?;
+        if cube {
+            let num_exprs = self.exprs.len();
+            let mut sets = vec![vec![]];
+            for group in levels {
+                let mut with = product(sets.clone(), vec![group], num_exprs)?;
                 with.extend(sets);
                 sets = with;
-            } else {
-                let prefix = sets.last().unwrap().clone();
-                sets.extend(product(vec![prefix], vec![group])?);
             }
+            return Ok(sets);
         }
-        if !cube {
-            sets.reverse();
+        let mut sets = Vec::with_capacity(levels.len() + 1);
+        sets.push(Vec::new());
+        let mut cumulative = Vec::new();
+        let mut seen = vec![false; self.exprs.len()];
+        for group in levels {
+            for key in group {
+                if !seen[key] {
+                    seen[key] = true;
+                    cumulative.push(key);
+                }
+            }
+            sets.push(cumulative.clone());
         }
+        sets.reverse();
         Ok(sets)
     }
     fn element(&mut self, e: &SqlExpr) -> exn::Result<Sets, SqlError> {
@@ -242,11 +290,13 @@ impl SetBuilder<'_, '_> {
                 "GROUP BY cannot contain GROUPING, aggregate or window functions"
             ));
         }
-        let index = if let Some(i) = self.exprs.iter().position(|g| g == &expr) {
+        let index = if let Some(&i) = self.expr_indices.get(&expr) {
             i
         } else {
-            self.exprs.push(expr);
-            self.exprs.len() - 1
+            let i = self.exprs.len();
+            self.exprs.push(expr.clone());
+            self.expr_indices.insert(expr, i);
+            i
         };
         Ok(vec![vec![index]])
     }
@@ -263,17 +313,21 @@ impl Grouping {
     ) -> exn::Result<Self, SqlError> {
         let GroupByExpr::Expressions(items) = group_by else {
             let mut exprs = Vec::new();
+            let mut expr_indices = HashMap::new();
             for expr in projections.iter().map(|p| &p.expr) {
                 if !binder.contains_aggregate(expr)
                     && !binder.contains_window(expr)
                     && !binder.contains_grouping(expr)
-                    && !exprs.contains(expr)
+                    && !expr_indices.contains_key(expr)
                 {
+                    let idx = exprs.len();
                     exprs.push(expr.clone());
+                    expr_indices.insert(expr.clone(), idx);
                 }
             }
             return Ok(Self {
                 exprs,
+                expr_indices,
                 extended: None,
             });
         };
@@ -283,17 +337,26 @@ impl Grouping {
             projections,
             aliases,
             exprs: vec![],
+            expr_indices: HashMap::new(),
             extended: false,
         };
-        let sets = builder.list(items)?;
+        let mut sets = builder.list(items)?;
         let SetBuilder {
-            exprs, extended, ..
+            exprs,
+            expr_indices,
+            extended,
+            ..
         } = builder;
         if !extended {
             return Ok(Self {
                 exprs,
+                expr_indices,
                 extended: None,
             });
+        }
+        for set in &mut sets {
+            set.sort_unstable();
+            set.dedup();
         }
         let mut fresh = |base| loop {
             let n = binder.next_unique_col(base);
@@ -303,6 +366,7 @@ impl Grouping {
         };
         Ok(Self {
             exprs,
+            expr_indices,
             extended: Some(ExtendedGrouping {
                 sets,
                 id_col: next_column_id(),
@@ -349,7 +413,7 @@ impl Grouping {
         let ids = args
             .iter()
             .map(|a| {
-                self.exprs.iter().position(|e| e == a).ok_or_else(|| {
+                self.expr_indices.get(a).copied().ok_or_else(|| {
                     exn::Exn::new(SqlError::invalid_sql(format!(
                         "GROUPING argument {a} is not a grouping expression"
                     )))
@@ -363,8 +427,9 @@ impl Grouping {
             .sets
             .iter()
             .map(|set| {
-                ids.iter()
-                    .fold(0_i64, |mask, i| (mask << 1) | i64::from(!set.contains(i)))
+                ids.iter().fold(0_i64, |mask, i| {
+                    (mask << 1) | i64::from(set.binary_search(i).is_err())
+                })
             })
             .collect();
         let default = *masks
@@ -414,7 +479,7 @@ impl Grouping {
                 return Ok(expr);
             }
         }
-        if let Some(i) = self.exprs.iter().position(|g| g == &expr) {
+        if let Some(&i) = self.expr_indices.get(&expr) {
             let gid = group_ids.get(i).copied().unwrap_or(ColumnId::UNBOUND);
             return Ok(col_with_id(
                 gid,

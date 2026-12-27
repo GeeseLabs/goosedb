@@ -2496,3 +2496,58 @@ fn partial_column_insert_pads_nullable_columns_and_rejects_missing_not_null() {
         "{missing_not_null}"
     );
 }
+
+#[test]
+fn null_predicates_having_without_group_by_and_volatile_tuple_in_bind_soundly() {
+    let catalog = test_catalog();
+    for sql in [
+        "SELECT 1 WHERE NULL",
+        "SELECT 1 WHERE CASE WHEN 1 > 0 THEN NULL END",
+        "SELECT 1 FROM (SELECT 1 AS x WHERE FALSE) t HAVING TRUE",
+        "SELECT 1 FROM (SELECT 1 AS x WHERE FALSE) t HAVING NULL",
+        "SELECT o_custkey FROM orders QUALIFY NULL",
+        "SELECT (CASE WHEN RANDOM() < 0.5 THEN 1 ELSE 2 END, 0) NOT IN ((1, 0), (2, 0))",
+    ] {
+        let SqlStatement::Query(plan) =
+            sql_to_plan(sql, &catalog).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        else {
+            panic!("expected query for {sql}");
+        };
+        plan.verify(goose_ir::verify::Phase::Bound)
+            .unwrap_or_else(|e| panic!("{sql} failed bound verify: {e}"));
+    }
+
+    // Ungrouped columns are still rejected under implicit global aggregation from HAVING.
+    let err = sql_to_plan("SELECT x FROM (SELECT 1 AS x) t HAVING TRUE", &catalog).unwrap_err();
+    assert!(
+        err.message
+            .contains("must appear in GROUP BY or be used in an aggregate function"),
+        "{err}"
+    );
+
+    // Volatile LHS tuple element in `NOT IN` must not clone `RANDOM()` across list items.
+    let SqlStatement::Query(plan) = sql_to_plan(
+        "SELECT (CASE WHEN RANDOM() < 0.5 THEN 1 ELSE 2 END, 0) NOT IN ((1, 0), (2, 0), (3, 0))",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    let mut random_calls = 0usize;
+    plan.any_expr(&mut |e| {
+        if matches!(
+            e,
+            goose_ir::Expr::ScalarFunction {
+                func: goose_ir::ScalarFunc::Random,
+                ..
+            }
+        ) {
+            random_calls += 1;
+        }
+        false
+    });
+    assert_eq!(
+        random_calls, 1,
+        "expected single RANDOM() node in bound tuple NOT IN, got {random_calls}"
+    );
+}

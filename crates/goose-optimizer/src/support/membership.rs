@@ -285,6 +285,12 @@ pub fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Optio
         else {
             continue;
         };
+        if !semi_condition
+            .as_ref()
+            .is_none_or(Expr::is_deterministic_scalar)
+        {
+            continue;
+        }
         if !inner_first(a, dim, b, *ty, stats) {
             continue;
         }

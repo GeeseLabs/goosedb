@@ -26,4 +26,5 @@ mod binder {
     mod scope;
     mod scope_pipeline;
     mod sql_regressions;
+    mod wide_schema_binder;
 }

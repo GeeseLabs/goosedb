@@ -1375,3 +1375,67 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     .unwrap();
     assert_eq!(ok_lag_default.get_type(), DataType::Int64);
 }
+
+#[test]
+fn unary_not_coerces_null_typed_operands_to_boolean() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let null_case = UntypedExpr::Case {
+        operand: None,
+        when_then: vec![(
+            UntypedExpr::BinaryExpr {
+                left: Box::new(UntypedExpr::Column {
+                    id: ColumnId::UNBOUND,
+                    qualifier: None,
+                    name: "x".into(),
+                }),
+                op: BinaryOp::Gt,
+                right: Box::new(UntypedExpr::Literal(ScalarValue::Int64(0))),
+            },
+            UntypedExpr::Literal(ScalarValue::Null(DataType::Null)),
+        )],
+        else_expr: None,
+    };
+    let double_not = UntypedExpr::UnaryExpr {
+        op: UnaryOp::Not,
+        expr: Box::new(UntypedExpr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(null_case),
+        }),
+    };
+    let checked = type_check(double_not, &schema).unwrap();
+    assert_eq!(checked.get_type(), DataType::Boolean);
+    let Expr::UnaryExpr {
+        op: UnaryOp::Not,
+        expr: inner_not,
+        ..
+    } = &checked
+    else {
+        panic!("expected outer Not, got {checked:?}");
+    };
+    let Expr::UnaryExpr {
+        op: UnaryOp::Not,
+        expr: coerced_case,
+        ..
+    } = inner_not.as_ref()
+    else {
+        panic!("expected inner Not, got {inner_not:?}");
+    };
+    assert_eq!(coerced_case.get_type(), DataType::Boolean);
+
+    let lit_not = type_check(
+        UntypedExpr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
+        },
+        &schema,
+    )
+    .unwrap();
+    assert!(matches!(
+        &lit_not,
+        Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr,
+            data_type: DataType::Boolean,
+        } if **expr == Expr::Literal(ScalarValue::Null(DataType::Boolean))
+    ));
+}

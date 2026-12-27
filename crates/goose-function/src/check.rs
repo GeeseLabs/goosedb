@@ -264,7 +264,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             binary::check_binary(l, *op, r, sites)
         }
         UntypedExpr::UnaryExpr { op, expr } => {
-            let inner = type_check(expr.take(), schema)?;
+            let mut inner = type_check(expr.take(), schema)?;
             let dt = match *op {
                 UnaryOp::Not => {
                     let t = inner.get_type();
@@ -273,6 +273,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                             "NOT expects Boolean, got {t}"
                         )));
                     }
+                    inner = coerce_to(inner, &DataType::Boolean);
                     DataType::Boolean
                 }
                 UnaryOp::BitNot => {

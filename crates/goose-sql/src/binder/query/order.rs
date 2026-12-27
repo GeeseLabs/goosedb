@@ -584,9 +584,7 @@ fn build_prospective_scope(
             nullable: pe.expr.nullable(from_schema),
         });
     }
-    BindScope {
-        cols: prospective_cols,
-    }
+    BindScope::new(prospective_cols)
 }
 
 fn parse_sort_options(options: &ast::OrderByOptions) -> (bool, bool) {

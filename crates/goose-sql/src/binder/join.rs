@@ -309,14 +309,12 @@ impl SqlBinder<'_> {
                 exprs: proj_exprs,
                 schema: Schema::new(fields),
             };
-            right_scope = BindScope { cols: new_cols };
+            right_scope = BindScope::new(new_cols);
         }
 
         let mut combined_cols = left_scope.cols.clone();
         combined_cols.extend(right_scope.cols.clone());
-        let combined_scope = BindScope {
-            cols: combined_cols,
-        };
+        let combined_scope = BindScope::new(combined_cols);
 
         let natural;
         let constraint = if matches!(constraint, Some(JoinConstraint::Natural)) {
@@ -474,7 +472,7 @@ impl SqlBinder<'_> {
             projections.push(col_with_id(c.id, None, &c.ir_name, c.data_type.clone()));
         }
         merged.extend(scope.cols);
-        let scope = BindScope { cols: merged };
+        let scope = BindScope::new(merged);
         Ok((
             LogicalPlan::Project {
                 input: Box::new(plan),
@@ -497,10 +495,10 @@ impl SqlBinder<'_> {
                 "Internal subquery join in SQL FROM",
             )));
         }
-        let out_scope = BindScope {
-            cols: join_type
-                .output_columns(left_scope.cols, right_scope.cols, |c| c.nullable = true),
-        };
+        let out_scope =
+            BindScope::new(
+                join_type.output_columns(left_scope.cols, right_scope.cols, |c| c.nullable = true),
+            );
 
         let out_schema = out_scope.schema();
         let plan = LogicalPlan::Join {

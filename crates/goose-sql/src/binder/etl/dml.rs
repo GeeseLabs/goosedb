@@ -539,12 +539,9 @@ impl SqlBinder<'_> {
             data_type: DataType::Int64,
         };
 
-        let src_only_scope = BindScope {
-            cols: joined_scope.cols[..src_scope_len].to_vec(),
-        };
-        let target_only_scope = BindScope {
-            cols: joined_scope.cols[src_scope_len..src_scope_len + base_len].to_vec(),
-        };
+        let src_only_scope = BindScope::new(joined_scope.cols[..src_scope_len].to_vec());
+        let target_only_scope =
+            BindScope::new(joined_scope.cols[src_scope_len..src_scope_len + base_len].to_vec());
         let target_cols = &target_only_scope.cols;
 
         struct BoundMergeClause {

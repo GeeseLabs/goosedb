@@ -922,9 +922,23 @@ pub fn unary_rows(
         }
         LogicalPlan::Unnest { .. } => input_rows * crate::plan::DEFAULT_UNNEST_FANOUT,
         LogicalPlan::Limit { skip, fetch, .. } => limited_rows(input_rows, *skip, *fetch),
-        LogicalPlan::Project { .. } | LogicalPlan::Window { .. } | LogicalPlan::Sort { .. } => {
-            input_rows
+        LogicalPlan::Window {
+            window_exprs,
+            partition_limit: Some(limit),
+            ..
+        } => {
+            let partition_by = window_exprs
+                .first()
+                .map_or(&[][..], |w| w.partition_by.as_slice());
+            let partitions = grouped_rows(partition_by, input_rows, ndv);
+            input_rows.min(partitions * (*limit as f64))
         }
+        LogicalPlan::Project { .. }
+        | LogicalPlan::Window {
+            partition_limit: None,
+            ..
+        }
+        | LogicalPlan::Sort { .. } => input_rows,
         _ => unreachable!("operator with an independently estimated cardinality"),
     }
 }
@@ -1194,10 +1208,19 @@ fn estimate_node<'a>(
             };
         }
         LogicalPlan::Project { input, .. }
-        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::Window {
+            input,
+            partition_limit: None,
+            ..
+        }
         | LogicalPlan::Sort { input, .. } => return assess(input, ctes),
         LogicalPlan::Unnest { input, .. }
         | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Window {
+            input,
+            partition_limit: Some(_),
+            ..
+        }
         | LogicalPlan::Limit { input, .. } => {
             let input_estimate = assess(input, ctes);
             used_default = input_estimate.uses_default();

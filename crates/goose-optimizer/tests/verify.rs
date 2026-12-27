@@ -462,3 +462,183 @@ fn rule_environment() {
         );
     }
 }
+
+#[test]
+fn double_not_over_null_case_preserves_boolean_type_under_verify_each() {
+    let x = Field::new("x", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let base = LogicalPlan::Values {
+        schema: Schema::new(vec![x.clone()]),
+        rows: vec![vec![ScalarValue::Int64(1)]],
+    };
+    let raw_null_case = Expr::Case {
+        operand: None,
+        when_then: vec![(
+            col_ref(&x).gt(Expr::Literal(ScalarValue::Int64(0))),
+            Expr::Literal(ScalarValue::Null(DataType::Null)),
+        )],
+        else_expr: None,
+        data_type: DataType::Null,
+    };
+    let checked_expr = goose_function::type_check(
+        goose_ir::UntypedExpr::from(goose_ir::unary(
+            goose_ir::UnaryOp::Not,
+            goose_ir::unary(goose_ir::UnaryOp::Not, raw_null_case.clone()),
+        )),
+        &base.schema(),
+    )
+    .unwrap();
+    let out_field = Field::new("b", DataType::Boolean, true).with_id(goose_ir::next_column_id());
+    let plan = LogicalPlan::Project {
+        input: Box::new(base.clone()),
+        exprs: vec![checked_expr],
+        schema: Schema::new(vec![out_field.clone()]),
+    };
+    verify_plan(&plan, Phase::Bound).unwrap();
+    let optimized = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(plan)
+        .unwrap();
+    verify_plan(&optimized, Phase::Optimized).unwrap();
+    assert_eq!(optimized.schema().field(0).data_type, DataType::Boolean);
+
+    // Even on a hand-built uncoerced IR tree, ConstantFolding preserves Boolean output type.
+    let raw_plan = LogicalPlan::Project {
+        input: Box::new(base),
+        exprs: vec![goose_ir::unary(
+            goose_ir::UnaryOp::Not,
+            goose_ir::unary(goose_ir::UnaryOp::Not, raw_null_case),
+        )],
+        schema: Schema::new(vec![out_field]),
+    };
+    let (folded, _) = goose_optimizer::rules::ConstantFolding
+        .optimize(raw_plan)
+        .unwrap();
+    let LogicalPlan::Project { exprs, .. } = &folded else {
+        panic!("expected Project, got {folded:?}");
+    };
+    assert_eq!(exprs[0].get_type(), DataType::Boolean);
+}
+
+#[test]
+fn membership_commute_skips_volatile_semi_predicate() {
+    let ak = Field::new("ak", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let bk = Field::new("bk", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let dk = Field::new("dk", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let a = LogicalPlan::Values {
+        schema: Schema::new(vec![ak.clone()]),
+        rows: (0..8).map(|i| vec![ScalarValue::Int64(i)]).collect(),
+    };
+    let b = LogicalPlan::Values {
+        schema: Schema::new(vec![bk.clone()]),
+        rows: (0..32).map(|i| vec![ScalarValue::Int64(i)]).collect(),
+    };
+    let dim = LogicalPlan::Values {
+        schema: Schema::new(vec![dk.clone()]),
+        rows: vec![vec![ScalarValue::Int64(1)]],
+    };
+    let build_top = |semi_cond: Expr| {
+        let semi = LogicalPlan::Join {
+            schema: a.schema(),
+            left: Box::new(a.clone()),
+            right: Box::new(b.clone()),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::LeftSemi),
+            condition: Some(semi_cond),
+        };
+        let top_schema = semi.schema().merge(&dim.schema());
+        LogicalPlan::Join {
+            left: Box::new(semi),
+            right: Box::new(dim.clone()),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(col_ref(&ak).eq(col_ref(&dk))),
+            schema: top_schema,
+        }
+    };
+    let det_cond = col_ref(&ak)
+        .eq(col_ref(&bk))
+        .and(col_ref(&bk).gt(Expr::Literal(ScalarValue::Int64(0))));
+    let (_, det_changed) = goose_optimizer::rules::JoinReductions
+        .optimize(build_top(det_cond))
+        .unwrap();
+    assert!(det_changed);
+
+    let vol_cond = col_ref(&ak).eq(col_ref(&bk)).and(
+        goose_ir::scalar_fn(goose_ir::ScalarFunc::Random, vec![])
+            .lt(Expr::Literal(ScalarValue::Float64(0.5))),
+    );
+    let (_, vol_changed) = goose_optimizer::rules::JoinReductions
+        .optimize(build_top(vol_cond))
+        .unwrap();
+    assert!(!vol_changed);
+}
+
+#[test]
+fn subquery_decorrelation_guards_fallible_predicates_and_single_evals_volatile_project() {
+    // 1. Volatile scalar correlated project must materialize `UUID()` once instead of cloning.
+    let az = Field::new("z", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let outer = LogicalPlan::Values {
+        schema: Schema::new(vec![az.clone()]),
+        rows: vec![vec![ScalarValue::Int64(0)]],
+    };
+    let u_field = Field::new("u", DataType::Utf8, false).with_id(goose_ir::next_column_id());
+    let raw = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::one_row()),
+        exprs: vec![goose_ir::scalar_fn(goose_ir::ScalarFunc::Uuid, vec![])],
+        schema: Schema::new(vec![u_field.clone()]),
+    };
+    let x_field = Field::new("x", DataType::Utf8, false).with_id(goose_ir::next_column_id());
+    let y_field = Field::new("y", DataType::Utf8, false).with_id(goose_ir::next_column_id());
+    let sub = LogicalPlan::Project {
+        input: Box::new(raw),
+        exprs: vec![col_ref(&u_field), col_ref(&u_field)],
+        schema: Schema::new(vec![x_field.clone(), y_field.clone()]),
+    };
+    let outer_z = Expr::OuterColumn {
+        id: az.column_id(),
+        qualifier: None,
+        name: "z".into(),
+        data_type: DataType::Int64,
+        nullable: false,
+        depth: 1,
+    };
+    let sub_out = Field::new("res", DataType::Boolean, false).with_id(goose_ir::next_column_id());
+    let scalar_sub = LogicalPlan::Project {
+        input: Box::new(sub),
+        exprs: vec![
+            col_ref(&x_field)
+                .eq(col_ref(&y_field))
+                .and(outer_z.eq(Expr::Literal(ScalarValue::Int64(0)))),
+        ],
+        schema: Schema::new(vec![sub_out]),
+    };
+    let top_field = Field::new("out", DataType::Boolean, true).with_id(goose_ir::next_column_id());
+    let plan = LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![Expr::ScalarSubquery(Box::new(scalar_sub))],
+        schema: Schema::new(vec![top_field]),
+    };
+    verify_plan(&plan, Phase::Bound).unwrap();
+    let optimized = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(plan)
+        .unwrap();
+    verify_plan(&optimized, Phase::Optimized).unwrap();
+    let mut uuid_calls = 0usize;
+    optimized.any_expr(&mut |e| {
+        if matches!(
+            e,
+            Expr::ScalarFunction {
+                func: goose_ir::ScalarFunc::Uuid,
+                ..
+            }
+        ) {
+            uuid_calls += 1;
+        }
+        false
+    });
+    assert_eq!(
+        uuid_calls,
+        1,
+        "expected UUID() to appear once after decorrelation, got {uuid_calls}:\n{}",
+        optimized.display_tree()
+    );
+}

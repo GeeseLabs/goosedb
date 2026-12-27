@@ -65,6 +65,7 @@ mod single_scan_window;
 mod storage_pruning_dv_differential;
 mod subquery_spill_and_rf;
 mod ungrouped_count_distinct;
+mod wide_schema_and_optimizer_cliffs;
 mod window_prefix_scan;
 
 pub(crate) trait WorkspaceTestExt {

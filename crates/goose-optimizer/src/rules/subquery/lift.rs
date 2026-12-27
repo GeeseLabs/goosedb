@@ -1434,8 +1434,99 @@ impl Rewrite {
         let in_schema = input.schema();
         let mut columns = InnerColumns::new(&in_schema);
         let left_schema = left.schema();
+        let required: Vec<usize> = columns
+            .required(std::slice::from_ref(&expression))?
+            .into_iter()
+            .collect();
         let mut base = left;
-        for idx in columns.required(std::slice::from_ref(&expression))? {
+        if input.volatility() == goose_ir::Volatility::Volatile && !required.is_empty() {
+            if !has_parent_reference(input) {
+                let mut shared = match guard {
+                    Some(mask) => self.guard_evaluation(input.clone(), &mut base, mask)?,
+                    None => input.clone(),
+                };
+                self.share_outer(&mut shared);
+                for idx in required {
+                    let projected = project(shared.clone(), vec![columns.column(idx)?])?;
+                    let (plan, value) = self.attach_selected(
+                        base,
+                        projected,
+                        Kind::Scalar,
+                        false,
+                        None,
+                        (false, guard),
+                    )?;
+                    base = plan;
+                    columns.replacements.insert(idx, value);
+                }
+                let present = project(shared, vec![lit(true)])?;
+                let (plan, flag) =
+                    self.attach_selected(base, present, Kind::Scalar, false, None, (false, guard))?;
+                let expression =
+                    bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
+                return Ok((
+                    plan,
+                    conditional(flag, expression, lit(ScalarValue::Null(out_type))),
+                ));
+            }
+            let left_id = self.identify_join_rows(&mut base)?;
+            let active_base = wrap_filter(base.clone(), guard.cloned().into_iter().collect());
+            let active_width = active_base.schema_ref().len();
+            let mut sub_exprs = Vec::with_capacity(required.len() + 1);
+            for &idx in &required {
+                sub_exprs.push(columns.column(idx)?);
+            }
+            sub_exprs.push(lit(true));
+            let sub_proj = project(input.clone(), sub_exprs)?;
+            let lat_schema = active_base.schema().merge(&sub_proj.schema());
+            let mut lateral_pairs = self.lateral(LogicalPlan::Join {
+                left: Box::new(active_base),
+                right: Box::new(sub_proj),
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                condition: None,
+                schema: lat_schema,
+            })?;
+            self.share_outer(&mut lateral_pairs);
+            let lat_out_schema = lateral_pairs.schema();
+            let mut attach_slot = |slot_offset: usize| -> Expr {
+                let src_field = lat_out_schema.field(active_width + slot_offset);
+                let val_field = Field::new(
+                    self.fresh(),
+                    src_field.data_type.clone(),
+                    src_field.nullable,
+                )
+                .with_id(next_column_id());
+                let key_field =
+                    Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+                let right_proj = LogicalPlan::Project {
+                    input: Box::new(lateral_pairs.clone()),
+                    exprs: vec![col_ref(src_field), col_ref(&left_id)],
+                    schema: Schema::new(vec![val_field.clone(), key_field.clone()]),
+                };
+                let out_field = val_field.with_nullable(true);
+                let mut join_fields = base.schema().fields.to_vec();
+                join_fields.push(out_field.clone());
+                base = LogicalPlan::Join {
+                    left: Box::new(base.take()),
+                    right: Box::new(right_proj),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                    condition: Some(col_ref(&left_id).eq(col_ref(&key_field))),
+                    schema: Schema::new(join_fields),
+                };
+                col_ref(&out_field)
+            };
+            for (pos, idx) in required.into_iter().enumerate() {
+                let value = attach_slot(pos);
+                columns.replacements.insert(idx, value);
+            }
+            let flag = attach_slot(columns.replacements.len());
+            let expression = bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
+            return Ok((
+                base,
+                conditional(flag, expression, lit(ScalarValue::Null(out_type))),
+            ));
+        }
+        for idx in required {
             let projected = project(input.clone(), vec![columns.column(idx)?])?;
             let (plan, value) =
                 self.attach_selected(base, projected, Kind::Scalar, false, None, (false, guard))?;
