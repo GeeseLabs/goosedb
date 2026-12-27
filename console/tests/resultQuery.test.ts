@@ -111,24 +111,30 @@ test("buildResultViewQuery uses positional column aliases for duplicate or empty
   });
 });
 
-test("buildResultViewQuery handles negative thresholds on unsigned integers and non-string contains", () => {
+test("buildResultViewQuery emits native UINT64 params for non-negative values and handles negative thresholds", () => {
   const schema: FieldDto[] = [
     { name: "u", data_type: "UINT64", nullable: false },
     { name: "n", data_type: "INT64", nullable: true },
   ];
   const built = buildResultViewQuery(schema, {
     filters: [
+      { column_index: 0, op: "eq", value: "10" },
+      { column_index: 0, op: "gte", value: "9007199254740993" },
+      { column_index: 0, op: "lte", value: "18446744073709551615" },
       { column_index: 0, op: "gt", value: "-5" },
       { column_index: 1, op: "contains", value: "42" },
     ],
   });
   assert.equal(
     built.sql,
-    'FROM _result WHERE "u" > $p0 AND TRY_CAST("n" AS VARCHAR) ILIKE $p1 ESCAPE \'!\'',
+    'FROM _result WHERE "u" = $p0 AND "u" >= $p1 AND "u" <= $p2 AND "u" > $p3 AND TRY_CAST("n" AS VARCHAR) ILIKE $p4 ESCAPE \'!\'',
   );
   assert.deepEqual(built.params, {
-    p0: { type: "DECIMAL", value: "-5" },
-    p1: { type: "STRING", value: "%42%" },
+    p0: { type: "UINT64", value: "10" },
+    p1: { type: "UINT64", value: "9007199254740993" },
+    p2: { type: "UINT64", value: "18446744073709551615" },
+    p3: { type: "DECIMAL", value: "-5" },
+    p4: { type: "STRING", value: "%42%" },
   });
 });
 

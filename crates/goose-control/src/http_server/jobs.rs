@@ -470,6 +470,10 @@ pub(super) async fn route(
                 if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
                     return HttpOut::error(&ControlError::invalid_request("Invalid cursor"));
                 }
+                let include_internal = req
+                    .query
+                    .get("include_internal")
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
                 let (mut jobs, total) = control.jobs.store.list_before(
                     state,
                     limit + 1,
@@ -477,6 +481,7 @@ pub(super) async fn route(
                     (!control.principal.scopes.contains("cluster:admin"))
                         .then_some(control.principal.subject.as_str()),
                     cursor,
+                    include_internal,
                 );
                 let more = jobs.len() > limit;
                 jobs.truncate(limit);

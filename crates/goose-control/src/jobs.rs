@@ -343,6 +343,9 @@ impl JobManager {
             if req.read_only {
                 h.update(b"read_only:1");
             }
+            if req.ephemeral {
+                h.update(b"ephemeral:1");
+            }
             // The label alone cannot distinguish a managed owner named "adhoc".
             let kind = match &req.write_origin {
                 goose_ir::WriteOriginWire::Adhoc => 0,
@@ -744,10 +747,14 @@ impl JobManager {
             }
             ActiveOutput::Durable {
                 force_parquet,
+                ephemeral,
                 attempt: slot,
             } => {
                 let attempt = Arc::new(Mutex::new(DurableAttempt {
-                    writer: self.results.writer(id, &schema, *force_parquet),
+                    writer: self
+                        .results
+                        .writer(id, &schema, *force_parquet)
+                        .ephemeral(*ephemeral),
                     logical_bytes: 0,
                 }));
                 let previous = slot.replace(attempt.clone());

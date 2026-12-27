@@ -85,6 +85,9 @@ impl Drop for DiskResult {
     }
 }
 
+const MAX_CACHED_RESULT_ENTRIES: usize = 1024;
+const MAX_EPHEMERAL_RESULT_ENTRIES: usize = 64;
+
 pub struct Results {
     pub(super) remote: Option<Arc<OpenDalObjectStore>>,
     pub(super) lease: Option<Arc<super::lease::StateLease>>,
@@ -94,6 +97,9 @@ pub struct Results {
     inline_limit: usize,
     total_limit: usize,
     cache: Mutex<Cache>,
+    /// Isolated bounded cache for `ephemeral: true` UI helper results so interactive sort/filter/
+    /// SUMMARIZE queries over `inputs: { _result: job_id }` never evict retained user results.
+    ephemeral_cache: Mutex<Cache>,
 }
 impl Results {
     pub fn new(dir: Option<&Path>, inline: usize, total: usize) -> exn::Result<Self, ControlError> {
@@ -115,6 +121,7 @@ impl Results {
             inline_limit: inline,
             total_limit: total,
             cache: Mutex::default(),
+            ephemeral_cache: Mutex::default(),
         }
     }
     pub fn writer(&self, id: &str, schema: &Schema, force: bool) -> ResultWriter {
@@ -126,6 +133,7 @@ impl Results {
             directory: self.directory.clone().zip(self.directory_lock.clone()),
             inline_limit: self.inline_limit.min(self.total_limit),
             force,
+            ephemeral: false,
             bytes: 0,
             rows: 0,
             inline: Vec::new(),
@@ -140,7 +148,18 @@ impl Results {
         force: bool,
         cancel: &AtomicBool,
     ) -> exn::Result<Option<String>, ControlError> {
-        let mut writer = self.writer(id, &q.schema, force);
+        self.save_with_ephemeral(id, q, force, false, cancel)
+    }
+
+    pub(super) fn save_with_ephemeral(
+        &self,
+        id: &str,
+        q: &QueryExecutionResponse,
+        force: bool,
+        ephemeral: bool,
+        cancel: &AtomicBool,
+    ) -> exn::Result<Option<String>, ControlError> {
+        let mut writer = self.writer(id, &q.schema, force).ephemeral(ephemeral);
         for batch in &q.batches {
             if cancel.load(Ordering::Acquire) && !q.committed {
                 exn::bail!(ControlError::cancelled("Job cancelled"));
@@ -149,9 +168,15 @@ impl Results {
         }
         writer.finish(self)
     }
-    /// Prunes Parquet spills whose owning jobs have been evicted from the job store.
+    /// Prunes Parquet spills and ephemeral entries whose owning jobs have been evicted.
     pub fn prune_expired_files(&self, store: &dyn super::JobStore) {
         self.files.lock().retain(|id, _| store.contains(id));
+        let mut ephemeral = self.ephemeral_cache.lock();
+        ephemeral.entries.retain(|entry| store.contains(&entry.id));
+        ephemeral.size = ephemeral
+            .entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.bytes));
     }
 
     pub fn discard(&self, id: &str) {
@@ -166,11 +191,13 @@ impl Results {
             let uri = result_uri(&store, id);
             let _ = goose_io::run_io(async move { store.delete_object(&uri).await });
         }
-        let mut cache = self.cache.lock();
-        if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id)
-            && let Some(entry) = cache.entries.remove(pos)
-        {
-            cache.size -= entry.bytes;
+        for target in [&self.cache, &self.ephemeral_cache] {
+            let mut cache = target.lock();
+            if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id)
+                && let Some(entry) = cache.entries.remove(pos)
+            {
+                cache.size -= entry.bytes;
+            }
         }
     }
 
@@ -215,12 +242,17 @@ impl Results {
     }
 
     pub fn cached(&self, id: &str) -> Option<Arc<Vec<RowVector>>> {
-        let mut cache = self.cache.lock();
-        let pos = cache.entries.iter().position(|e| e.id == id)?;
-        let entry = cache.entries.remove(pos)?;
-        let batches = entry.batches.clone();
-        cache.entries.push_back(entry);
-        Some(batches)
+        for target in [&self.cache, &self.ephemeral_cache] {
+            let mut cache = target.lock();
+            if let Some(pos) = cache.entries.iter().position(|e| e.id == id)
+                && let Some(entry) = cache.entries.remove(pos)
+            {
+                let batches = entry.batches.clone();
+                cache.entries.push_back(entry);
+                return Some(batches);
+            }
+        }
+        None
     }
 
     pub fn page(
@@ -258,6 +290,7 @@ pub struct ResultWriter {
     directory: Option<(PathBuf, Arc<File>)>,
     inline_limit: usize,
     force: bool,
+    ephemeral: bool,
     bytes: usize,
     rows: usize,
     inline: Vec<RowVector>,
@@ -285,6 +318,11 @@ impl SpillWriter {
 }
 
 impl ResultWriter {
+    pub(crate) fn ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -378,7 +416,8 @@ impl ResultWriter {
 
     pub fn finish(mut self, results: &Results) -> exn::Result<Option<String>, ControlError> {
         let mut uri = None;
-        if self.spill.is_none() && (self.force || self.remote.is_some() && !self.schema.is_empty())
+        if self.spill.is_none()
+            && (self.force || (!self.ephemeral && self.remote.is_some() && !self.schema.is_empty()))
         {
             self.start_spill()?;
         }
@@ -406,9 +445,22 @@ impl ResultWriter {
             }
         }
 
-        let mut cache = results.cache.lock();
-        while cache.size.saturating_add(self.bytes) > results.total_limit
-            || cache.entries.len() >= 1024
+        let (target, byte_limit, max_entries) = if self.ephemeral {
+            (
+                &results.ephemeral_cache,
+                results.inline_limit.min(results.total_limit),
+                MAX_EPHEMERAL_RESULT_ENTRIES,
+            )
+        } else {
+            (
+                &results.cache,
+                results.total_limit,
+                MAX_CACHED_RESULT_ENTRIES,
+            )
+        };
+        let mut cache = target.lock();
+        while cache.size.saturating_add(self.bytes) > byte_limit
+            || cache.entries.len() >= max_entries
         {
             let Some(old) = cache.entries.pop_front() else {
                 break;

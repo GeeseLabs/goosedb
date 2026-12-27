@@ -211,6 +211,7 @@ test("table inspection, workspace validation and SQL-backed column statistics us
     sql: "SUMMARIZE _result",
     inputs: { _result: "job_1" },
     wait_ms: 5000,
+    ephemeral: true,
   });
   assert.equal(calls[3].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
   assert.equal(calls[4].url, "/api/v1/jobs");
@@ -218,6 +219,7 @@ test("table inspection, workspace validation and SQL-backed column statistics us
     sql: 'FROM _result WHERE "id" IS NULL SUMMARIZE',
     inputs: { _result: "job_1" },
     wait_ms: 5000,
+    ephemeral: true,
   });
   assert.equal(calls[5].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
   assert.equal(calls.length, 6);
@@ -275,6 +277,7 @@ test("jobResultView and exportJobResults materialize views via POST /api/v1/jobs
     sql: 'FROM _result WHERE "id" >= $p0 ORDER BY "id" DESC NULLS LAST',
     inputs: { _result: "job_src" },
     wait_ms: 5000,
+    ephemeral: true,
     params: { p0: { type: "INT64", value: "10" } },
   });
   assert.equal(calls[1].method, "GET");
@@ -304,6 +307,31 @@ test("jobResultView and exportJobResults materialize views via POST /api/v1/jobs
   assert.equal(
     calls.some((c) => c.method === "POST" && (c.url.includes("/results") || c.url.includes("/column-stats"))),
     false,
+  );
+});
+
+test("jobResultView preserves Safari offline TypeError while wrapping query-builder errors as ApiError(400)", async (t) => {
+  clearResultQueryCache();
+  t.after(() => clearResultQueryCache());
+  const schema = [{ name: "id", data_type: "BIGINT", nullable: false }];
+
+  // Safari/WebKit offline failure throws TypeError("Load failed"); must stay non-ApiError so ResultGrid falls back.
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("Load failed");
+  });
+  await assert.rejects(
+    api.jobResultView("job_offline", schema, 0, 10, {
+      sort: { column_index: 0, direction: "asc" },
+    }),
+    (err: unknown) => err instanceof TypeError && !(err instanceof ApiError) && err.message === "Load failed",
+  );
+
+  // Query-builder validation errors (invalid column / missing value) convert cleanly to ApiError(400).
+  await assert.rejects(
+    api.jobResultView("job_offline", schema, 0, 10, {
+      filters: [{ column_index: 99, op: "is_null" }],
+    }),
+    (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "invalid_request",
   );
 });
 

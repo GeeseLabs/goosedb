@@ -205,7 +205,10 @@ function buildComparisonParam(rawValue: string, rawType: string): { param: Typed
   if (isSignedIntType(ty) || isUnsignedIntType(ty)) {
     if (/^[+-]?\d+$/.test(trimmed)) {
       const n = BigInt(trimmed);
-      if (isUnsignedIntType(ty) && n < 0n) {
+      if (isUnsignedIntType(ty)) {
+        if (n >= 0n && n <= U64_MAX) {
+          return { param: { type: "UINT64", value: trimmed }, castToVarchar: false };
+        }
         const dec = expandDecimalScientific(trimmed);
         return {
           param: dec !== null ? { type: "DECIMAL", value: dec } : { type: "DOUBLE", value: trimmed },

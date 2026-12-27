@@ -73,7 +73,7 @@ pub struct FieldDto {
 }
 
 /// Canonical SQL type name used across all HTTP v1 responses (`/api/v1/query`,
-/// `/api/v1/tables/{name}`, `/api/v1/tables/{name}/sample`, and `JobRecord.schema`).
+/// `/api/v1/tables/{name}`, and `JobRecord.schema`).
 pub fn sql_type(name: &str) -> &str {
     match name {
         "INT8" => "TINYINT",

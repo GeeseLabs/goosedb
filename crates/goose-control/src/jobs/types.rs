@@ -131,6 +131,10 @@ pub struct JobRequest {
     /// job_id`).
     pub inputs: BTreeMap<String, String>,
     pub read_only: bool,
+    /// Ephemeral UI/internal read-only helper job: hidden from default `GET /api/v1/jobs`
+    /// listings and stored in an isolated result cache partition so it never evicts parent user
+    /// jobs or results.
+    pub ephemeral: bool,
     /// Monotonic session sandbox inherited from stateful transports (e.g. PGWire).
     #[doc(hidden)]
     #[serde(skip)]
@@ -182,6 +186,8 @@ pub(crate) struct JobEnvelope {
     inputs: BTreeMap<String, String>,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    ephemeral: bool,
 }
 
 impl JobEnvelope {
@@ -202,6 +208,7 @@ impl JobEnvelope {
             stage_execution_mode: self.stage_execution_mode,
             inputs: self.inputs,
             read_only: self.read_only,
+            ephemeral: self.ephemeral,
             ..Default::default()
         }
         .with_remote_workspace(self.workspace)?;
@@ -390,6 +397,8 @@ pub struct JobRecord {
     pub sql: String,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
     pub state: JobState,
     /// A previous coordinator stopped before it could record the execution outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -550,6 +559,7 @@ impl JobRecord {
             sql: goose_io::redact_uri_in_text(&q.sql),
             params: q.params.clone(),
             idempotency_key: q.idempotency_key.clone(),
+            ephemeral: q.ephemeral,
             state: JobState::Queued,
             recovered_interrupted: false,
             publication_uncertain: false,

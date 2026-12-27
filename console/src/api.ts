@@ -5,6 +5,7 @@ import {
   hasActiveResultView,
   RESULT_INPUT_ALIAS,
   summarizeRowsToJobColumnStats,
+  type BuiltResultQuery,
 } from "./lib/resultQuery.ts";
 import type {
   CatalogView,
@@ -183,6 +184,7 @@ async function runDerivedResultJob(
     sql,
     inputs: { [RESULT_INPUT_ALIAS]: sourceJobId },
     wait_ms: 5000,
+    ephemeral: true,
     ...(Object.keys(params).length > 0 ? { params } : {}),
   };
   let job = await api.submitJob(payload, signal);
@@ -221,14 +223,25 @@ async function runDerivedResultJob(
   return job;
 }
 
+function resultViewCacheKey(jobId: string, built: BuiltResultQuery): string {
+  return `${jobId}::${built.sql}::${JSON.stringify(built.params)}`;
+}
+
+function buildValidatedResultView(schema: FieldDto[], view: ResultViewQuery): BuiltResultQuery {
+  try {
+    return buildResultViewQuery(schema, view);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ApiError(400, message, "invalid_request");
+  }
+}
+
 async function materializeResultView(
   jobId: string,
-  schema: FieldDto[],
-  view: ResultViewQuery,
+  built: BuiltResultQuery,
   signal?: AbortSignal,
 ): Promise<JobRecord> {
-  const built = buildResultViewQuery(schema, view);
-  const cacheKey = `${jobId}::${built.sql}::${JSON.stringify(built.params)}`;
+  const cacheKey = resultViewCacheKey(jobId, built);
   const cached = derivedViewCache.get(cacheKey);
   if (cached) {
     // Refresh LRU order.
@@ -238,6 +251,35 @@ async function materializeResultView(
   const job = await runDerivedResultJob(jobId, built.sql, built.params, signal);
   setBoundedCache(derivedViewCache, cacheKey, job);
   return job;
+}
+
+async function fetchMaterializedPage(
+  viewJob: JobRecord,
+  offset: number,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<ResultChunkResponse> {
+  if (viewJob.total_rows === 0) {
+    return {
+      chunk_index: 0,
+      chunk_count: 0,
+      row_count: 0,
+      total_rows: 0,
+      rows: [],
+    };
+  }
+  const clampedLimit = Math.max(0, Math.min(limit, Math.max(0, viewJob.total_rows - offset)));
+  if (clampedLimit === 0) {
+    return {
+      chunk_index: 0,
+      chunk_count: viewJob.result?.chunk_count ?? 1,
+      row_count: 0,
+      total_rows: viewJob.total_rows,
+      rows: [],
+    };
+  }
+  const chunk = await api.jobResultRows(viewJob.job_id, offset, clampedLimit, signal);
+  return { ...chunk, total_rows: viewJob.total_rows };
 }
 
 export const api = {
@@ -303,6 +345,7 @@ export const api = {
         max_inflight_reads?: number;
       };
       inputs?: Record<string, string>;
+      ephemeral?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<JobRecord> {
@@ -399,51 +442,16 @@ export const api = {
     if (!hasActiveResultView(view)) {
       return api.jobResultRows(jobId, offset, limit, signal);
     }
-    let viewJob: JobRecord;
+    const built = buildValidatedResultView(schema, view);
+    const viewJob = await materializeResultView(jobId, built, signal);
     try {
-      viewJob = await materializeResultView(jobId, schema, view, signal);
-    } catch (err) {
-      if (err instanceof ApiError || (err instanceof DOMException && err.name === "AbortError")) {
-        throw err;
-      }
-      if (err instanceof Error && !/fetch|network/i.test(err.message)) {
-        throw new ApiError(400, err.message, "invalid_request");
-      }
-      throw err;
-    }
-
-    if (viewJob.total_rows === 0) {
-      return {
-        chunk_index: 0,
-        chunk_count: 0,
-        row_count: 0,
-        total_rows: 0,
-        rows: [],
-      };
-    }
-
-    const clampedLimit = Math.max(0, Math.min(limit, Math.max(0, viewJob.total_rows - offset)));
-    if (clampedLimit === 0) {
-      return {
-        chunk_index: 0,
-        chunk_count: viewJob.result?.chunk_count ?? 1,
-        row_count: 0,
-        total_rows: viewJob.total_rows,
-        rows: [],
-      };
-    }
-
-    try {
-      const chunk = await api.jobResultRows(viewJob.job_id, offset, clampedLimit, signal);
-      return { ...chunk, total_rows: viewJob.total_rows };
+      return await fetchMaterializedPage(viewJob, offset, limit, signal);
     } catch (err) {
       // Derived view job may have been evicted while scrolling; re-materialize once.
       if (err instanceof ApiError && err.status === 410) {
-        const built = buildResultViewQuery(schema, view);
-        derivedViewCache.delete(`${jobId}::${built.sql}::${JSON.stringify(built.params)}`);
-        const fresh = await materializeResultView(jobId, schema, view, signal);
-        const chunk = await api.jobResultRows(fresh.job_id, offset, clampedLimit, signal);
-        return { ...chunk, total_rows: fresh.total_rows };
+        derivedViewCache.delete(resultViewCacheKey(jobId, built));
+        const fresh = await materializeResultView(jobId, built, signal);
+        return await fetchMaterializedPage(fresh, offset, limit, signal);
       }
       throw err;
     }
@@ -512,12 +520,12 @@ export const api = {
     if (!schema || schema.length === 0) {
       throw new ApiError(400, "Result schema is required to export a filtered or sorted view");
     }
-    const viewJob = await materializeResultView(jobId, schema, view);
+    const built = buildValidatedResultView(schema, view);
+    const viewJob = await materializeResultView(jobId, built);
     let res = await fetchExport(viewJob.job_id);
     if (res.status === 410) {
-      const built = buildResultViewQuery(schema, view);
-      derivedViewCache.delete(`${jobId}::${built.sql}::${JSON.stringify(built.params)}`);
-      const fresh = await materializeResultView(jobId, schema, view);
+      derivedViewCache.delete(resultViewCacheKey(jobId, built));
+      const fresh = await materializeResultView(jobId, built);
       res = await fetchExport(fresh.job_id);
     }
     if (res.status === 401) onUnauthorizedHandler?.();

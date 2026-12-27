@@ -448,6 +448,7 @@ export interface SqlLocation {
 export interface JobRecord {
   sql_location?: SqlLocation | null;
   job_id: string;
+  ephemeral?: boolean;
   owner_subject?: string;
   tenant_id?: string;
   sql: string;

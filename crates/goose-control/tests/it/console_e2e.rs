@@ -1063,3 +1063,169 @@ async fn retained_result_inputs_enforce_max_input_rows_and_bytes_guardrails() {
     );
     srv_bytes.stop().await;
 }
+
+#[tokio::test]
+async fn ephemeral_ui_queries_do_not_pollute_jobs_list_or_evict_parent_result() {
+    // Tight cache budget: fits 1 parent result (200 rows × ~120 B ≈ 26 KiB) + small headroom,
+    // strictly smaller than 2 parent-sized results so non-isolated derived views would immediately
+    // evict the parent. MemoryJobStore(4) also proves ephemeral history cannot evict parent jobs.
+    let cache_budget = 36 * 1024;
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(4)),
+            JobOptions {
+                max_inline_result_bytes: cache_budget,
+                max_cached_result_bytes: cache_budget,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = crate::common::TestHttpServer::start(control).await;
+    let base = server.url();
+
+    // 1. Ephemeral flag rejects mutations so callers cannot hide writes from GET /api/v1/jobs.
+    let write_ephemeral = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({
+            "sql": "CREATE TABLE blocked_ephemeral_write (x INT)",
+            "ephemeral": true,
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(write_ephemeral.status, 400);
+    let write_err: Value = serde_json::from_slice(&write_ephemeral.body).unwrap();
+    assert_eq!(write_err["error"]["code"], "invalid_request");
+
+    // 2. Submit one real user parent query.
+    let parent_sql = "SELECT CAST(i AS BIGINT) AS id, repeat('x', 100) || CAST(i AS VARCHAR) AS payload FROM range(1, 201) AS t(i)";
+    let parent_resp = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": parent_sql, "wait_ms": 5000 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent_resp.status, 200);
+    let parent: Value = serde_json::from_slice(&parent_resp.body).unwrap();
+    assert_eq!(parent["state"], "SUCCEEDED", "{parent}");
+    assert_eq!(parent["total_rows"], 200);
+    assert!(parent.get("ephemeral").is_none());
+    let parent_id = parent["job_id"].as_str().unwrap().to_owned();
+
+    // 3. Run 5 sorted/filtered `_result` views + 1 `SUMMARIZE _result` with `ephemeral: true`
+    // (exceeding both the 36 KiB result cache budget and the 4-entry terminal job history limit).
+    let derived_queries = [
+        r#"FROM _result ORDER BY "id" DESC NULLS LAST"#,
+        r#"FROM _result ORDER BY "id" ASC NULLS LAST"#,
+        r#"FROM _result WHERE "id" >= 2 ORDER BY "payload" DESC NULLS LAST"#,
+        r#"FROM _result WHERE "id" <= 199 ORDER BY "id" DESC NULLS LAST"#,
+        r#"FROM _result WHERE "id" != 100 ORDER BY "id" ASC NULLS LAST"#,
+        r#"SUMMARIZE _result"#,
+    ];
+    for sql in derived_queries {
+        let resp = http_post_json(
+            &format!("{base}/api/v1/jobs"),
+            &json!({
+                "sql": sql,
+                "inputs": { "_result": parent_id },
+                "wait_ms": 5000,
+                "ephemeral": true
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200, "derived query `{sql}` failed");
+        let rec: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(rec["state"], "SUCCEEDED", "{rec}");
+        assert_eq!(rec["ephemeral"], true);
+        let derived_id = rec["job_id"].as_str().unwrap();
+        let page = http_request(
+            "GET",
+            &format!("{base}/api/v1/jobs/{derived_id}/results?offset=0&limit=3"),
+            None,
+            &[("Accept", "application/json")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.status, 200,
+            "derived result `{sql}` should be readable"
+        );
+    }
+
+    // 4. Default `GET /api/v1/jobs` hides all ephemeral UI helper jobs (and `limit=0` counts
+    //    match).
+    let list_default = http_request("GET", &format!("{base}/api/v1/jobs?limit=50"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(list_default.status, 200);
+    let default_body: Value = serde_json::from_slice(&list_default.body).unwrap();
+    assert_eq!(default_body["total_count"], 1, "{default_body}");
+    assert_eq!(default_body["returned_count"], 1, "{default_body}");
+    assert_eq!(default_body["jobs"][0]["job_id"], parent_id);
+
+    let list_count_only = http_request("GET", &format!("{base}/api/v1/jobs?limit=0"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(list_count_only.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list_count_only.body).unwrap()["total_count"],
+        1
+    );
+
+    // 5. `?include_internal=true` exposes ephemeral jobs (capped to store history without evicting
+    //    parent).
+    let list_internal = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs?limit=50&include_internal=true"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_internal.status, 200);
+    let internal_body: Value = serde_json::from_slice(&list_internal.body).unwrap();
+    assert_eq!(internal_body["total_count"], 5, "{internal_body}");
+    let jobs = internal_body["jobs"].as_array().unwrap();
+    assert!(jobs.iter().any(|j| j["job_id"] == parent_id));
+    assert_eq!(jobs.iter().filter(|j| j["ephemeral"] == true).count(), 4);
+
+    // 6. Parent result is still cached, readable via GET /results, and usable as `_result` input.
+    let parent_page = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{parent_id}/results?offset=0&limit=3"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent_page.status, 200, "parent result must not be evicted");
+    let page_json: Value = serde_json::from_slice(&parent_page.body).unwrap();
+    assert_eq!(page_json["rows"][0][0], 1);
+    assert_eq!(page_json["rows"][2][0], 3);
+
+    // 7. Positive control: a second NON-ephemeral parent-sized query exceeds the 36 KiB budget
+    // and evicts `parent_id`, proving the budget truly fits only 1 parent result + headroom.
+    let second_parent = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": parent_sql, "wait_ms": 5000 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_parent.status, 200);
+    let evicted = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{parent_id}/results?offset=0&limit=1"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        evicted.status, 410,
+        "expected non-ephemeral second result to evict parent under 36 KiB budget"
+    );
+
+    server.stop().await;
+}
