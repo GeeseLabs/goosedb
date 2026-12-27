@@ -120,51 +120,56 @@ class DatabaseTest(unittest.TestCase):
 
     def test_public_namespace(self):
         expected = [
-            "DataError",
-            "Database",
-            "DatabaseError",
-            "Error",
             "Flock",
             "GooseError",
+            "Job",
+            "QueryResult",
+            "Relation",
+            "Session",
+            "connect",
+            "dbapi",
+            "read",
+            "sql",
+            "table",
+            "version",
+        ]
+        self.assertEqual(goose.__all__, expected)
+        self.assertEqual(dir(goose), sorted(expected))
+        for name in expected:
+            self.assertIsNotNone(getattr(goose, name))
+        self.assertEqual(goose.__version__, goose.version())
+        for removed in (
+            "Database",
+            "RemoteSession",
+            "SchemaField",
+            "DataError",
+            "DatabaseError",
+            "Error",
             "IntegrityError",
             "InterfaceError",
             "InternalError",
             "NotSupportedError",
             "OperationalError",
             "ProgrammingError",
-            "QueryResult",
-            "Relation",
-            "RemoteSession",
-            "SchemaField",
-            "Session",
             "Warning",
             "apilevel",
-            "connect",
             "paramstyle",
+            "threadsafety",
             "read_csv",
             "read_goose",
             "read_json",
             "read_parquet",
             "read_tsv",
             "relation",
-            "sql",
-            "table",
-            "threadsafety",
-            "version",
-        ]
-        self.assertEqual(goose.__all__, expected)
-        self.assertEqual(dir(goose), sorted(expected))
-        self.assertFalse(hasattr(goose, "Job"))
-        for name in expected:
-            self.assertIsNotNone(getattr(goose, name))
-        self.assertEqual(goose.apilevel, "2.0")
-        self.assertEqual(goose.threadsafety, 1)
-        self.assertEqual(goose.paramstyle, "numeric_dollar")
-        self.assertTrue(issubclass(goose.GooseError, goose.DatabaseError))
-        self.assertTrue(issubclass(goose.DatabaseError, goose.Error))
-        self.assertTrue(issubclass(goose.InterfaceError, goose.Error))
-        self.assertTrue(issubclass(goose.ProgrammingError, goose.DatabaseError))
-        self.assertIs(goose.SchemaField, _stream.SchemaField)
+        ):
+            self.assertFalse(hasattr(goose, removed), removed)
+        self.assertEqual(goose.dbapi.apilevel, "2.0")
+        self.assertEqual(goose.dbapi.threadsafety, 1)
+        self.assertEqual(goose.dbapi.paramstyle, "numeric_dollar")
+        self.assertTrue(issubclass(goose.GooseError, goose.dbapi.DatabaseError))
+        self.assertTrue(issubclass(goose.dbapi.DatabaseError, goose.dbapi.Error))
+        self.assertTrue(issubclass(goose.dbapi.InterfaceError, goose.dbapi.Error))
+        self.assertTrue(issubclass(goose.dbapi.ProgrammingError, goose.dbapi.DatabaseError))
 
     def test_version_and_library_override_errors(self):
         self.assertRegex(goose.version(), r"^\d+\.\d+\.\d+")
@@ -283,7 +288,7 @@ class DatabaseTest(unittest.TestCase):
             with self.assertRaises(goose.GooseError) as mid_err:
                 db.sql("SELECT 1 / 0").fetchall()
             self.assertIn("Division by zero", str(mid_err.exception))
-            with db._default._borrow() as handle:
+            with db._borrow() as handle:
                 raw_json = lib.goose_session_last_error_json(handle)
                 self.assertIsNotNone(raw_json)
                 self.assertIn(b"Division by zero", raw_json)
@@ -307,7 +312,7 @@ class DatabaseTest(unittest.TestCase):
 
     def test_capsule_transfer_gc_and_partial_iteration(self):
         before = set(_stream._LIVE_STREAMS)
-        with goose.Database() as sandbox:
+        with goose.connect() as sandbox:
             result = sandbox.sql("SELECT 40 AS n")
             with self.assertRaises(NotImplementedError):
                 result.__arrow_c_stream__(requested_schema=object())
@@ -318,7 +323,7 @@ class DatabaseTest(unittest.TestCase):
                 result.__arrow_c_stream__()
             sandbox.register("items", capsule)
             self.assertFalse(hasattr(sandbox, "execute"))
-            self.assertFalse(hasattr(sandbox._default, "execute"))
+            self.assertFalse(hasattr(sandbox, "import_arrow_stream"))
             self.assertFalse(hasattr(result, "arrow"))
             self.assertFalse(hasattr(result, "pl"))
             self.assertFalse(hasattr(result, "df"))
@@ -429,9 +434,9 @@ class DatabaseTest(unittest.TestCase):
                 actual = db.sql(query).fetchall()
                 self.assertEqual(actual, expected)
                 for source, row, reference in zip(batches, actual, expected, strict=True):
-                    for (_, _, typ), value, old in zip(columns, row, reference, strict=True):
+                    for (_, _, expected_type), value, old in zip(columns, row, reference, strict=True):
                         self.assertIs(type(value), type(old))
-                        self.assertIs(type(value), type(None) if source == nulls else typ)
+                        self.assertIs(type(value), type(None) if source == nulls else expected_type)
 
     def test_builtin_sample_load_and_query(self):
         with goose.connect(num_threads=2) as db:
@@ -690,12 +695,16 @@ class DatabaseTest(unittest.TestCase):
             spec.write_text("[defaults]\ncatalog='sample.tpch'", encoding="utf-8")
             with goose.connect(scratch_dir=root / "a", workspace=spec) as a:
                 b = goose.connect(scratch_dir=root / "b")
-                with b.session() as child:
+                with b.fork() as child:
                     b.close()
-                    a.import_arrow_stream("private_rows", goose.sql("SELECT 42 AS n"))
+                    with self.assertRaisesRegex(goose.GooseError, "closed"):
+                        b.fork()
+                    a.register("private_rows", goose.sql("SELECT 42 AS n"))
                     self.assertEqual(a.sql("SELECT n FROM private_rows").fetchall(), [(42,)])
                     with self.assertRaises(goose.GooseError):
                         child.sql("SELECT * FROM private_rows")
+                    with child.fork() as grandchild:
+                        self.assertEqual(grandchild.sql("SELECT 1").fetchone(), (1,))
                     result = a.sql("SELECT * FROM lineitem")
                     a.cancel()
                     with self.assertRaises(goose.GooseError):
@@ -772,6 +781,8 @@ class DatabaseTest(unittest.TestCase):
             workspace.write_text(dsl, encoding="utf-8")
             self.assertEqual(json.loads(embedded_workspace(workspace)), {"dsl": dsl, "base_dir": str(config)})
             self.assertEqual(embedded_workspace(dsl), dsl)
+            self.assertEqual(json.loads(embedded_workspace({"defaults": {"catalog": "sample.tpch"}})),
+                             {"defaults": {"catalog": "sample.tpch"}})
             self.assertEqual(workspace_spec(workspace), workspace_spec(dsl))
 
     def test_workspace_file_duplicates_are_not_interactive_edits(self):
@@ -893,16 +904,16 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(s.sql("SELECT 42").fetchall(), [(42,)])
             with self.assertRaisesRegex(goose.GooseError, "in a workspace"):
                 s.sql("SET goose.tenant_id = 'other'")
-        with goose.Database() as s:
+        with goose.connect() as s:
             self.assertEqual(s.tenant_id, "default")
         for tenant in [b"bytes", "", "a\x00b", "a b", "界", "x" * 129]:
             with self.assertRaises(ValueError):
-                goose.Database(tenant_id=tenant)
+                goose.connect(tenant_id=tenant)
 
     def test_options_errors_and_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
-            with goose.Database(read_only=True, memory_limit_bytes=1024 * 1024, num_threads=2,
+            with goose.connect(read_only=True, memory_limit_bytes=1024 * 1024, num_threads=2,
                                scratch_dir=scratch) as sandbox:
                 self.assertIn("read_only=True", repr(sandbox))
                 self.assertIn("memory_limit_bytes=1048576", repr(sandbox))
@@ -917,19 +928,19 @@ class DatabaseTest(unittest.TestCase):
             sandbox.close()
             with self.assertRaisesRegex(goose.GooseError, "closed"):
                 sandbox.sql("SELECT 1")
-        with goose.Database(memory_limit_bytes=1024) as sandbox:
+        with goose.connect(memory_limit_bytes=1024) as sandbox:
             with self.assertRaisesRegex(goose.GooseError, "(?i)memory"):
                 sandbox.sql(
                     "SELECT REPEAT('x', 8192) AS x FROM generate_series(1, 32) ORDER BY x"
                 ).fetchall()
         with self.assertRaises(ValueError):
-            goose.Database(num_threads=-1)
+            goose.connect(num_threads=-1)
         with self.assertRaises(ValueError):
-            goose.Database(memory_limit_bytes=1 << 64)
+            goose.connect(memory_limit_bytes=1 << 64)
 
     @unittest.skipUnless(pa is not None, "PyArrow is optional")
     def test_pyarrow_interop_in_both_directions(self):
-        with goose.Database(read_only=True) as sandbox:
+        with goose.connect(read_only=True) as sandbox:
             table = pa.table({
                 "s8": pa.array([-128, None, 127], type=pa.int8()),
                 "s16": pa.array([-32768, 0, 32767], type=pa.int16()),
@@ -949,7 +960,7 @@ class DatabaseTest(unittest.TestCase):
 
     @unittest.skipUnless(pl is not None, "Polars is optional")
     def test_polars_interop_in_both_directions(self):
-        with goose.Database(read_only=True) as sandbox:
+        with goose.connect(read_only=True) as sandbox:
             data = pl.DataFrame({"k": [3, 1, 2], "v": [10, 20, None]})
             sandbox.register("metrics", data)
             result = sandbox.sql("SELECT k, v * 2 AS doubled FROM metrics ORDER BY k")

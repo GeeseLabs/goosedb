@@ -29,7 +29,7 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import pygoose as goose
-from pygoose import Relation
+from pygoose import Relation, dbapi
 from pygoose._remote import RemoteSession
 from pygoose.compute import FlockSession
 
@@ -79,13 +79,14 @@ class RelationSqlCompilationTest(unittest.TestCase):
             'SELECT * FROM "orders; DROP TABLE users"',
         )
 
-        # File reader quoting (quotes in paths, Path objects, options).
+        # Unified read() quoting, format inference (including compression & URI query/fragment),
+        # explicit format overrides, Path objects, and options.
         self.assertEqual(
-            goose.read_parquet(Path("it's/data.parquet"), filename=True).sql(),
+            goose.read(Path("it's/data.parquet"), filename=True).sql(),
             "SELECT * FROM read_parquet('it''s/data.parquet', filename = TRUE)",
         )
         self.assertEqual(
-            goose.read_csv(
+            goose.read(
                 "metrics.csv",
                 delimiter=";",
                 header=False,
@@ -96,28 +97,57 @@ class RelationSqlCompilationTest(unittest.TestCase):
             "nullstr = ['', 'NA'], columns = {'id': 'BIGINT', 'name': 'VARCHAR'})",
         )
         self.assertEqual(
-            goose.read_tsv("notes.tsv", header=True).sql(),
+            goose.read("notes.tsv", header=True).sql(),
             "SELECT * FROM read_tsv('notes.tsv', header = TRUE)",
         )
         self.assertEqual(
-            goose.read_json("events.jsonl", ignore_errors=True).sql(),
+            goose.read("events.jsonl", ignore_errors=True).sql(),
             "SELECT * FROM read_json('events.jsonl', ignore_errors = TRUE)",
         )
         self.assertEqual(
-            goose.read_goose("store.goose").sql(),
+            goose.read("events.ndjson.zst").sql(),
+            "SELECT * FROM read_json('events.ndjson.zst')",
+        )
+        self.assertEqual(
+            goose.read("logs.CSV.GZ").sql(),
+            "SELECT * FROM read_csv('logs.CSV.GZ')",
+        )
+        self.assertEqual(
+            goose.read("s3://bucket/part-*.parquet?versionId=7#top").sql(),
+            "SELECT * FROM read_parquet('s3://bucket/part-*.parquet?versionId=7#top')",
+        )
+        self.assertEqual(
+            goose.read("store.goose").sql(),
             "SELECT * FROM read_goose('store.goose')",
         )
         self.assertEqual(
-            goose.read_goose("store.goose", "events").sql(),
+            goose.read("store.goose", table="events").sql(),
             "SELECT * FROM read_goose('store.goose', table = 'events')",
         )
         self.assertEqual(
-            goose.relation("SELECT 1 AS a; ").sql(),
+            goose.read("s3://bucket/untyped_dir/", format="parquet").sql(),
+            "SELECT * FROM read_parquet('s3://bucket/untyped_dir/')",
+        )
+        self.assertEqual(
+            goose.read("data.raw", format="JSONL").sql(),
+            "SELECT * FROM read_json('data.raw')",
+        )
+        self.assertEqual(
+            Relation._from_sql(sess, "SELECT 1 AS a; ").sql(),
             "SELECT 1 AS a",
         )
         self.assertTrue(repr(goose.table("orders")).startswith("Relation("))
 
+        # Format-specific read_* and write_* methods are removed.
+        for removed in ("read_parquet", "read_csv", "read_tsv", "read_json", "read_goose", "relation"):
+            self.assertFalse(hasattr(goose, removed), removed)
+        for removed in ("read_parquet", "read_csv", "read_tsv", "read_json", "read_goose"):
+            self.assertFalse(hasattr(goose.Session, removed), removed)
+        for removed in ("write_parquet", "write_csv", "write_jsonl", "write_goose"):
+            self.assertFalse(hasattr(Relation, removed), removed)
+
     def test_invalid_inputs_rejected(self):
+        sess = _MockSession()
         for bad_table in ("", "   ", "a..b", ".a", "a.", '"unclosed', "a\x00b"):
             with self.assertRaises(ValueError, msg=f"table={bad_table!r}"):
                 goose.table(bad_table)
@@ -125,21 +155,28 @@ class RelationSqlCompilationTest(unittest.TestCase):
             goose.table(123)  # type: ignore[arg-type]
         for bad_path in ("", "   ", "a\x00b.parquet"):
             with self.assertRaises(ValueError):
-                goose.read_parquet(bad_path)
+                goose.read(bad_path)
+        for ambiguous in ("data/file", "dir.csv/noext", "s3://bucket/dir/", ".parquet", "a.csv.gz.gz", "a.xml"):
+            with self.assertRaisesRegex(ValueError, "Cannot infer format", msg=ambiguous):
+                goose.read(ambiguous)
+        with self.assertRaisesRegex(ValueError, "Unsupported read format"):
+            goose.read("a.csv", format="avro")
+        with self.assertRaises(TypeError):
+            goose.read("a.csv", format=123)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            goose.read_csv("a.csv", **{"bad key": True})
+            goose.read("a.csv", **{"bad key": True})
         with self.assertRaises(ValueError):
-            goose.relation("SELECT 1; SELECT 2")
+            Relation._from_sql(sess, "SELECT 1; SELECT 2")
         with self.assertRaises(ValueError):
-            goose.relation("   ")
+            Relation._from_sql(sess, "   ")
         with self.assertRaises(ValueError):
-            goose.relation("SELECT $1", [1, 2])
+            Relation._from_sql(sess, "SELECT $1", [1, 2])
         with self.assertRaises(ValueError):
-            goose.relation("SELECT :x", {"x": 1})
+            Relation._from_sql(sess, "SELECT :x", {"x": 1})
         with self.assertRaises(ValueError):
-            goose.relation("SELECT :1", [1])
+            Relation._from_sql(sess, "SELECT :1", [1])
 
-        rel = goose.table("t")
+        rel = Relation._from_table(sess, "t")
         with self.assertRaises(ValueError):
             rel.select()
         with self.assertRaises(ValueError):
@@ -172,10 +209,18 @@ class RelationSqlCompilationTest(unittest.TestCase):
             rel.join(rel, on="id", how="cross")
         with self.assertRaises(ValueError):
             rel.join(rel, left_on=["a", "b"], right_on=["x"])
-        with self.assertRaises(goose.NotSupportedError):
+        with self.assertRaises(dbapi.NotSupportedError):
             rel.summarize().filter("count > 0")
-        with self.assertRaises(goose.NotSupportedError):
-            rel.summarize().write_parquet("out.parquet")
+        with self.assertRaises(dbapi.NotSupportedError):
+            rel.summarize().write("out.parquet")
+        for bad_target in ("out/noext", "dir.parquet/file", "out.xml", "out.tsv"):
+            with self.assertRaisesRegex(ValueError, "Cannot infer format", msg=bad_target):
+                rel.write(bad_target)
+        for bad_fmt in ("xml", "tsv"):
+            with self.assertRaisesRegex(ValueError, "Unsupported write format", msg=bad_fmt):
+                rel.write("out.dat", format=bad_fmt)
+        with self.assertRaises(TypeError):
+            rel.write("out.parquet", format=123)  # type: ignore[arg-type]
 
     def test_immutability_and_chaining_sql(self):
         base = goose.table("sales")
@@ -280,7 +325,7 @@ class RelationSqlCompilationTest(unittest.TestCase):
         flock = goose.connect("flock://analytics", compute={"analytics": remote})
         self.addCleanup(flock.close)
         self.assertIsInstance(flock, FlockSession)
-        f_rel = flock.read_parquet("s3://bucket/data.parquet").select("id", "val")
+        f_rel = flock.read("s3://bucket/data.parquet").select("id", "val")
         self.assertIsInstance(f_rel, Relation)
         with patch.object(flock, "sql", return_value=fake_res) as mock_flock_sql:
             self.assertEqual(f_rel.fetchall(), [(1, 90)])
@@ -491,49 +536,71 @@ class RelationExecutionTest(unittest.TestCase):
             json_path = root / "users.jsonl"
             goose_path = root / "users.goose"
 
-            rel.write_parquet(pq_path)
+            rel.write(pq_path)
             with self.assertRaises(goose.GooseError):
-                rel.write_parquet(pq_path, overwrite=False)
-            rel.filter("id <= 3").write_parquet(pq_path, overwrite=True, compression="zstd")
+                rel.write(pq_path, overwrite=False)
+            rel.filter("id <= 3").write(pq_path, overwrite=True, compression="zstd")
             self.assertEqual(
-                goose.read_parquet(pq_path).order_by("id").fetchall(),
+                goose.read(pq_path).order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob"), (3, "Cara")],
             )
 
-            rel.filter("id <= 2").write_csv(csv_path, overwrite=True)
+            rel.filter("id <= 2").write(csv_path, overwrite=True)
             self.assertEqual(
-                goose.read_csv(csv_path).order_by("id").fetchall(),
+                goose.read(csv_path).order_by("id").fetchall(),
+                [(1, "Alice"), (2, "Bob")],
+            )
+
+            # Compressed .csv.gz and .jsonl.zst round-trip with automatic format inference.
+            csv_gz_path = root / "users.csv.gz"
+            rel.filter("id <= 2").write(csv_gz_path, overwrite=True)
+            self.assertEqual(
+                goose.read(csv_gz_path).order_by("id").fetchall(),
+                [(1, "Alice"), (2, "Bob")],
+            )
+            jsonl_zst_path = root / "users.jsonl.zst"
+            rel.filter("id <= 2").write(jsonl_zst_path, overwrite=True)
+            self.assertEqual(
+                goose.read(jsonl_zst_path).select("id", "name").order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
 
             tab_csv_path = root / "users_tab.csv"
-            rel.filter("id <= 2").write_csv(tab_csv_path, delimiter="\t", overwrite=True)
+            rel.filter("id <= 2").write(tab_csv_path, delimiter="\t", overwrite=True)
             self.assertEqual(
-                goose.read_csv(tab_csv_path, delimiter="\t").order_by("id").fetchall(),
+                goose.read(tab_csv_path, delimiter="\t").order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
 
             tsv_path.write_text("id\tname\n1\tAlice\n2\tBob\n", encoding="utf-8")
             self.assertEqual(
-                goose.read_tsv(tsv_path).order_by("id").fetchall(),
+                goose.read(tsv_path).order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
 
             json_path.write_text('{"id":1,"name":"Alice"}\n{"id":2,"name":"Bob"}\n', encoding="utf-8")
             self.assertEqual(
-                goose.read_json(json_path).select("id", "name").order_by("id").fetchall(),
+                goose.read(json_path).select("id", "name").order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
-            jsonl_path = root / "users.jsonl"
-            rel.filter("id <= 2").write_jsonl(jsonl_path, overwrite=True)
+            jsonl_path = root / "users_out.jsonl"
+            rel.filter("id <= 2").write(jsonl_path, overwrite=True)
             self.assertEqual(
-                goose.read_json(jsonl_path).select("id", "name").order_by("id").fetchall(),
+                goose.read(jsonl_path).select("id", "name").order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
 
-            rel.filter("id <= 3").write_goose(goose_path, overwrite=True)
+            # Extensionless target/source with explicit format=.
+            raw_path = root / "users_raw"
+            rel.filter("id <= 2").write(raw_path, format="jsonl", overwrite=True)
             self.assertEqual(
-                goose.read_goose(goose_path).order_by("id").fetchall(),
+                self.db.read(raw_path, format="jsonl").select("id", "name").order_by("id").fetchall(),
+                [(1, "Alice"), (2, "Bob")],
+            )
+
+            rel.filter("id <= 3").write(goose_path, overwrite=True)
+            self.assertEqual(
+                goose.read(goose_path).order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob"), (3, "Cara")],
             )
 
@@ -544,16 +611,16 @@ class RelationExecutionTest(unittest.TestCase):
                 .select("id", "name")
                 .join(self.db.table("orders").rename({"user_id": "id"}), on="id")
             )
-            joined.write_parquet(joined_path)
+            joined.write(joined_path)
             self.assertEqual(
-                goose.read_parquet(joined_path).order_by("order_id").fetchall(),
+                goose.read(joined_path).order_by("order_id").fetchall(),
                 [(1, "Alice", 101, 50), (1, "Alice", 102, 75), (3, "Cara", 103, 120)],
             )
 
-        # Module-level pygoose.relation() executes via default embedded connection.
+        # Module-level pygoose.table() executes via default embedded connection.
         self.assertEqual(
-            goose.relation("SELECT $1 * 2 AS doubled", [21]).fetchall(),
-            [(42,)],
+            goose.table("sample.tpch.region").select("COUNT(*)").fetchone(),
+            (5,),
         )
 
     def test_boundary_raw_ctes_special_idents_and_nested_limits(self):

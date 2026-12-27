@@ -23,76 +23,42 @@ import operator as _operator
 import os as _os
 import re as _re
 import sys as _sys
-import warnings as _warnings
 from contextlib import contextmanager as _contextmanager
 from threading import Condition as _Condition, RLock as _RLock
-
-from . import _ffi
 from typing import TYPE_CHECKING, Callable as _Callable
 
-from ._cursor import Cursor
-from ._ffi import (
-    DataError,
-    DatabaseError,
-    Error,
-    GooseError,
-    IntegrityError,
-    InterfaceError,
-    InternalError,
-    NotSupportedError,
-    OperationalError,
-    ProgrammingError,
-    Warning,
-    error_fields as _error_fields,
+from . import dbapi
+from . import _ffi
+from ._cursor import Cursor as _Cursor
+from ._ffi import GooseError, error_fields as _error_fields
+from ._frames import ArrayReader as _ArrayReader, TableBinding as _TableBinding
+from ._job import Job
+from ._params import (
+    Parameters as _Parameters,
+    prepare as _prepare,
+    read_sources as _read_sources,
+    referenced_params as _referenced_params,
+    statements as _statements,
 )
-from ._params import referenced_params as _referenced_params
-from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
-from ._frames import TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._relation import Relation, _DEFAULT_SESSION as _DEFAULT_RELATION_SESSION
-from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
+from ._stream import QueryResult, capsule_pointer as _capsule_pointer
 from ._workspace import embedded_workspace as _workspace
 
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
-    from .compute import FlockSession
     from .flock import Flock
-    from ._remote import RemoteSession
-
-apilevel = "2.0"
-threadsafety = 1
-# Parameter placeholders use $1, $2, ... for positional sequences and $name for mappings.
-paramstyle = "numeric_dollar"
 
 __all__ = [
-    "DataError",
-    "Database",
-    "DatabaseError",
-    "Error",
     "Flock",
     "GooseError",
-    "IntegrityError",
-    "InterfaceError",
-    "InternalError",
-    "NotSupportedError",
-    "OperationalError",
-    "ProgrammingError",
+    "Job",
     "QueryResult",
     "Relation",
-    "RemoteSession",
-    "SchemaField",
     "Session",
-    "Warning",
-    "apilevel",
     "connect",
-    "paramstyle",
-    "read_csv",
-    "read_goose",
-    "read_json",
-    "read_parquet",
-    "read_tsv",
-    "relation",
+    "dbapi",
+    "read",
     "sql",
     "table",
-    "threadsafety",
     "version",
 ]
 
@@ -106,11 +72,17 @@ def __getattr__(name: str):
     # never need it, so it is imported on first use.
     if name == "Flock":
         from . import flock
-        return getattr(flock, name)
-    if name == "RemoteSession":
-        from . import _remote
 
-        return getattr(_remote, name)
+        return flock.Flock
+    if name == "__version__":
+        if _ffi.find_library_path() is not None:
+            return version()
+        try:
+            from importlib.metadata import PackageNotFoundError, version as _dist_version
+
+            return _dist_version("pygoose")
+        except PackageNotFoundError:
+            return "0.1.0"
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -142,6 +114,7 @@ def _frame_producer(obj):
         return obj.to_frame()
     if family == "pyarrow":
         import pyarrow as pa
+
         if isinstance(obj, pa.RecordBatch):
             return pa.Table.from_batches([obj])
         if isinstance(obj, (pa.ChunkedArray, pa.Array)):
@@ -156,6 +129,7 @@ def _frame_producer(obj):
         return _ArrayReader(obj)
     if hasattr(obj, "__dataframe__"):
         from pyarrow.interchange import from_dataframe
+
         return from_dataframe(obj)
     return obj
 
@@ -173,10 +147,11 @@ def _discover(frame, name):
     if frame is None or not name.isidentifier():
         return None
     value = frame.get(name) if isinstance(frame, dict) else frame.f_locals.get(name, frame.f_globals.get(name))
-    if value is not None and (any(hasattr(value, p) for p in
-                                  ("__arrow_c_stream__", "__arrow_c_array__", "__dataframe__"))
-                              or type(value).__module__.split(".")[0] in ("polars", "pandas")
-                              and (hasattr(value, "collect") or hasattr(value, "to_frame"))):
+    if value is not None and (
+        any(hasattr(value, p) for p in ("__arrow_c_stream__", "__arrow_c_array__", "__dataframe__"))
+        or type(value).__module__.split(".")[0] in ("polars", "pandas")
+        and (hasattr(value, "collect") or hasattr(value, "to_frame"))
+    ):
         return value
     return None
 
@@ -263,32 +238,157 @@ def _open_error(lib, error, fallback: str) -> GooseError:
     return GooseError(msg, **_error_fields(report))
 
 
-class Session(_Handle):
-    """An isolated SQL session. Cancellation and progress can be used from another thread."""
+class _Database(_Handle):
+    """Internal shared embedded database backing one or more forked Sessions."""
 
-    def __init__(self, database, *, memory_limit_bytes=None, num_threads=None,
-                 read_only=False, tenant_id=None):
-        if not isinstance(database, Database):
-            raise TypeError("Session requires a Database")
-        self._read_only = read_only or database._read_only
-        self._compute = database._compute
-        self._last_remote = None
-        self._job_gate = _RLock()
-        self._active_job = None
-        self._tenant_id = "default" if tenant_id is None else tenant_id
-        if not (isinstance(self._tenant_id, str) and 1 <= len(self._tenant_id) <= 128
-                and self._tenant_id.isascii() and all(c.isalnum() or c in "-_.:@/" for c in self._tenant_id)):
+    def __init__(
+        self,
+        target=":memory:",
+        *,
+        workspace=None,
+        memory_limit_bytes=None,
+        num_threads=None,
+        scratch_dir=None,
+        allow_local_paths=True,
+        read_only=False,
+        compute=None,
+    ):
+        self._compute = {
+            (k.rstrip("/") if isinstance(k, str) else k): v
+            for k, v in (compute or {}).items()
+        }
+        self._read_only = read_only
+        self._memory_limit_bytes = memory_limit_bytes
+        self._num_threads = num_threads
+        self._scratch_dir = _os.fspath(scratch_dir) if scratch_dir is not None else None
+        options = _ffi.DbOptions(
+            _C.sizeof(_ffi.DbOptions),
+            _limit("memory_limit_bytes", memory_limit_bytes, 64),
+            _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
+            _encode(self._scratch_dir, "scratch_dir") if self._scratch_dir is not None else None,
+            _encode(_workspace(workspace), "workspace") if workspace is not None else None,
+            int(not allow_local_paths),
+        )
+        lib, error = _ffi.library(), _C.c_char_p()
+        handle = lib.goose_db_open(_encode(_os.fspath(target), "target"), _C.byref(options), _C.byref(error))
+        if not handle:
+            raise _open_error(lib, error, "Database open failed")
+        self._init_handle(lib, handle, lib.goose_db_close)
+        self._refs = 0
+
+    def _acquire_ref(self):
+        with self._condition:
+            if not self._handle:
+                raise GooseError("Goose database is closed")
+            self._refs += 1
+
+    def _release_ref(self, *, cancel: bool):
+        should_close = False
+        with self._condition:
+            if self._refs > 0:
+                self._refs -= 1
+                should_close = self._refs == 0
+        if should_close:
+            self._close(cancel=cancel)
+
+
+class Session(_Handle):
+    """A GooseDB SQL session (embedded, remote HTTP coordinator, or Flock)."""
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("Use pygoose.connect() or session.fork() to open a Session")
+
+    @classmethod
+    def _open(
+        cls,
+        database: _Database,
+        *,
+        memory_limit_bytes=None,
+        num_threads=None,
+        read_only=False,
+        tenant_id=None,
+    ) -> Session:
+        if not isinstance(database, _Database):
+            raise TypeError("Use pygoose.connect() or session.fork() to open a Session")
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
+        effective_read_only = read_only or database._read_only
+        resolved_tenant = "default" if tenant_id is None else tenant_id
+        if not (
+            isinstance(resolved_tenant, str)
+            and 1 <= len(resolved_tenant) <= 128
+            and resolved_tenant.isascii()
+            and all(c.isalnum() or c in "-_.:@/" for c in resolved_tenant)
+        ):
             raise ValueError("invalid tenant_id")
-        options = _ffi.SessionOptions(_C.sizeof(_ffi.SessionOptions), _limit("memory_limit_bytes", memory_limit_bytes, 64),
-                                 _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
-                                 int(self._read_only), self._tenant_id.encode("ascii"), 0)
+        options = _ffi.SessionOptions(
+            _C.sizeof(_ffi.SessionOptions),
+            _limit("memory_limit_bytes", memory_limit_bytes, 64),
+            _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
+            int(effective_read_only),
+            resolved_tenant.encode("ascii"),
+            0,
+        )
         error = _C.c_char_p()
         with database._borrow() as db:
             lib = database._lib
             handle = lib.goose_session_open(db, _C.byref(options), _C.byref(error))
-        if not handle:
-            raise _open_error(lib, error, "Session open failed")
+            if not handle:
+                raise _open_error(lib, error, "Session open failed")
+            database._acquire_ref()
+        self = cls.__new__(cls)
+        self._db = database
+        self._read_only = effective_read_only
+        self._memory_limit_bytes = (
+            memory_limit_bytes if memory_limit_bytes is not None else database._memory_limit_bytes
+        )
+        self._num_threads = num_threads if num_threads is not None else database._num_threads
+        self._scratch_dir = database._scratch_dir
+        self._compute = database._compute
+        self._last_remote = None
+        self._job_gate = _RLock()
+        self._active_job = None
+        self._tenant_id = resolved_tenant
         self._init_handle(lib, handle, lib.goose_session_close, lib.goose_session_cancel)
+        return self
+
+    def __repr__(self) -> str:
+        return (
+            f"Session(read_only={self._read_only!r}, "
+            f"memory_limit_bytes={self._memory_limit_bytes!r}, "
+            f"num_threads={self._num_threads!r}, "
+            f"scratch_dir={self._scratch_dir!r}, "
+            f"tenant_id={self._tenant_id!r})"
+        )
+
+    def _close(self, *, cancel):
+        super()._close(cancel=cancel)
+        with self._condition:
+            db, self._db = getattr(self, "_db", None), None
+        if db is not None:
+            db._release_ref(cancel=cancel)
+
+    def fork(
+        self,
+        *,
+        memory_limit_bytes=None,
+        num_threads=None,
+        read_only: bool = False,
+        tenant_id=None,
+    ) -> Session:
+        """Open an isolated child Session sharing the underlying database and caches."""
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
+        with self._borrow():
+            return Session._open(
+                self._db,
+                memory_limit_bytes=memory_limit_bytes,
+                num_threads=num_threads,
+                read_only=read_only or self._read_only,
+                tenant_id=tenant_id,
+            )
+
+    session = fork
 
     @property
     def read_only(self) -> bool:
@@ -319,34 +419,15 @@ class Session(_Handle):
         """Create a lazy Relation scanning a named table or view."""
         return Relation._from_table(self, name)
 
-    def read_parquet(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a Parquet file, glob, or directory."""
-        return Relation._from_file(self, "read_parquet", path, options)
-
-    def read_csv(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a CSV file with optional reader settings."""
-        return Relation._from_file(self, "read_csv", path, options)
-
-    def read_tsv(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a TSV file with optional reader settings."""
-        return Relation._from_file(self, "read_tsv", path, options)
-
-    def read_json(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a JSON / JSONL file."""
-        return Relation._from_file(self, "read_json", path, options)
-
-    def read_goose(
+    def read(
         self,
-        path: str | _os.PathLike[str],
-        table: str | None = None,
+        source: str | _os.PathLike[str],
+        *,
+        format: str | None = None,
         **options,
     ) -> Relation:
-        """Create a lazy Relation scanning a native .goose file."""
-        if table is not None:
-            if "table" in options:
-                raise TypeError("read_goose() got multiple values for argument 'table'")
-            options = {"table": table, **options}
-        return Relation._from_file(self, "read_goose", path, options)
+        """Create a lazy Relation scanning a file, glob, or URI (format inferred or explicit)."""
+        return Relation._from_read(self, source, format=format, options=options)
 
     def relation(self, sql: str, params=None) -> Relation:
         """Create a lazy Relation from a SQL query string and optional parameters."""
@@ -354,6 +435,7 @@ class Session(_Handle):
 
     def _connection(self, name, *, coordinator_id=None):
         from .compute import _connection
+
         key = name.rstrip("/") if isinstance(name, str) else name
         return _connection(self._compute.get(key), name, coordinator_id=coordinator_id, read_only=self._read_only)
 
@@ -378,6 +460,7 @@ class Session(_Handle):
     def resume(self, compute, job_id, *, coordinator_id):
         """Reopen a materialized job on its original connection and coordinator."""
         from ._remote import _validate_job_reference
+
         with self._borrow():
             # An invalid reference must never reach the provider's cold-start path.
             _validate_job_reference(job_id, coordinator_id)
@@ -486,11 +569,17 @@ class Session(_Handle):
                     num_table_bindings=len(bindings) if bindings else 0,
                 )
             try:
-                self._check(self._lib.goose_session_query_arrow_stream_with_options(
-                    handle, query, _C.byref(args.schema) if args else None,
-                    _C.byref(args.row) if args else None,
-                    _C.byref(options) if options is not None else None,
-                    _C.byref(stream)), handle)
+                self._check(
+                    self._lib.goose_session_query_arrow_stream_with_options(
+                        handle,
+                        query,
+                        _C.byref(args.schema) if args else None,
+                        _C.byref(args.row) if args else None,
+                        _C.byref(options) if options is not None else None,
+                        _C.byref(stream),
+                    ),
+                    handle,
+                )
             except KeyboardInterrupt:
                 self._lib.goose_session_cancel(handle)
                 if stream.release:
@@ -499,10 +588,11 @@ class Session(_Handle):
             return QueryResult(stream)
 
     def cursor(self):
-        return Cursor(self)
+        return _Cursor(self)
 
-    def submit(self, sql, params=None):
+    def submit(self, sql, params=None) -> Job:
         from ._local_job import LocalJob
+
         with self._job_gate:
             if self._active_job is not None or self._local_progress()["phase"] in ("planning", "running"):
                 raise GooseError("Another job is active in this session")
@@ -541,15 +631,6 @@ class Session(_Handle):
         with self._borrow() as handle:
             self._check(self._lib.goose_session_import_arrow_stream(handle, name, pointer), handle)
 
-    def import_arrow_stream(self, name, obj):
-        """Deprecated alias for register()."""
-        _warnings.warn(
-            "import_arrow_stream() is deprecated; use register() instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.register(name, obj)
-
     def cancel(self):
         # Cancellation can run while the native query call is still planning.
         job = self._active_job
@@ -581,214 +662,110 @@ class Session(_Handle):
         return result
 
 
-class Database(_Handle):
-    """An embedded database with a default session and independently openable sessions."""
-
-    def __init__(self, uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None,
-                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None,
-                 compute=None):
-        self._default = None
-        self._compute = {
-            (k.rstrip("/") if isinstance(k, str) else k): v
-            for k, v in (compute or {}).items()
-        }
-        self._read_only = read_only
-        self._memory_limit_bytes = memory_limit_bytes
-        self._num_threads = num_threads
-        self._scratch_dir = _os.fspath(scratch_dir) if scratch_dir is not None else None
-        options = _ffi.DbOptions(_C.sizeof(_ffi.DbOptions), _limit("memory_limit_bytes", memory_limit_bytes, 64),
-                            _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
-                            _encode(self._scratch_dir, "scratch_dir") if self._scratch_dir is not None else None,
-                            _encode(_workspace(workspace), "workspace") if workspace is not None else None,
-                            int(not allow_local_paths))
-        lib, error = _ffi.library(), _C.c_char_p()
-        handle = lib.goose_db_open(_encode(_os.fspath(uri), "uri"), _C.byref(options), _C.byref(error))
-        if not handle:
-            raise _open_error(lib, error, "Database open failed")
-        self._init_handle(lib, handle, lib.goose_db_close)
-        try:
-            self._default = self.session(read_only=read_only, tenant_id=tenant_id)
-        except BaseException:
-            self.close()
-            raise
-
-    def session(self, *, memory_limit_bytes=None, num_threads=None, read_only=False,
-                tenant_id=None):
-        return Session(self, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
-                       read_only=read_only, tenant_id=tenant_id)
-
-    def __repr__(self):
-        return (f"Database(read_only={self._read_only!r}, memory_limit_bytes={self._memory_limit_bytes!r}, "
-                f"num_threads={self._num_threads!r}, scratch_dir={self._scratch_dir!r}, "
-                f"tenant_id={self.tenant_id!r})")
-
-    @property
-    def read_only(self) -> bool:
-        return self._default.read_only
-
-    @property
-    def tenant_id(self):
-        return self._default.tenant_id
-
-    def _close(self, *, cancel):
-        if self._default is not None:
-            self._default._close(cancel=cancel)
-        super()._close(cancel=cancel)
-
-    def apply_workspace(self, workspace):
-        self._default.apply_workspace(workspace)
-
-    def sql(self, sql, params=None, *, timeout=None):
-        return self._default.sql(sql, params, timeout=timeout)
-
-    def table(self, name: str) -> Relation:
-        """Create a lazy Relation scanning a named table or view."""
-        return Relation._from_table(self, name)
-
-    def read_parquet(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a Parquet file, glob, or directory."""
-        return Relation._from_file(self, "read_parquet", path, options)
-
-    def read_csv(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a CSV file with optional reader settings."""
-        return Relation._from_file(self, "read_csv", path, options)
-
-    def read_tsv(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a TSV file with optional reader settings."""
-        return Relation._from_file(self, "read_tsv", path, options)
-
-    def read_json(self, path: str | _os.PathLike[str], **options) -> Relation:
-        """Create a lazy Relation scanning a JSON / JSONL file."""
-        return Relation._from_file(self, "read_json", path, options)
-
-    def read_goose(
-        self,
-        path: str | _os.PathLike[str],
-        table: str | None = None,
-        **options,
-    ) -> Relation:
-        """Create a lazy Relation scanning a native .goose file."""
-        if table is not None:
-            if "table" in options:
-                raise TypeError("read_goose() got multiple values for argument 'table'")
-            options = {"table": table, **options}
-        return Relation._from_file(self, "read_goose", path, options)
-
-    def relation(self, sql: str, params=None) -> Relation:
-        """Create a lazy Relation from a SQL query string and optional parameters."""
-        return Relation._from_sql(self, sql, params)
-
-    def cursor(self):
-        return Cursor(self)
-
-    def submit(self, sql, params=None):
-        return self._default.submit(sql, params)
-
-    def resume(self, compute, job_id, *, coordinator_id):
-        return self._default.resume(compute, job_id, coordinator_id=coordinator_id)
-
-    def register(self, name, obj):
-        self._default.register(name, obj)
-
-    def import_arrow_stream(self, name, obj):
-        """Deprecated alias for register()."""
-        _warnings.warn(
-            "import_arrow_stream() is deprecated; use register() instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._default.register(name, obj)
-
-    def cancel(self):
-        self._default.cancel()
-
-    def progress(self):
-        return self._default.progress()
-
-
-def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
-            allow_local_paths=True, read_only=False, tenant_id=None,
-            token: str | _Callable[[], str] | None = None,
-            timeout=30, tls_ca_file=None, ssl_context=None, compute=None,
-            flock: str | Flock | None = None) -> Database | RemoteSession | FlockSession:
-    if isinstance(uri, str) and uri.startswith("flock://"):
+def connect(
+    target=":memory:",
+    *,
+    workspace=None,
+    memory_limit_bytes=None,
+    num_threads=None,
+    scratch_dir=None,
+    allow_local_paths=True,
+    read_only=False,
+    tenant_id=None,
+    token: str | _Callable[[], str] | None = None,
+    timeout=30,
+    tls_ca_file=None,
+    ssl_context=None,
+    compute=None,
+    flock: str | Flock | None = None,
+) -> Session:
+    """Open an embedded, remote HTTP(S), or Flock GooseDB Session."""
+    if not isinstance(read_only, bool):
+        raise TypeError("Expected read_only to be a bool")
+    if isinstance(target, str) and target.startswith("flock://"):
         if flock is not None:
             raise ValueError("Specify either a flock:// URI or flock=..., not both")
-        flock = uri.removeprefix("flock://")
-        uri = ":memory:"
+        flock = target.removeprefix("flock://")
+        target = ":memory:"
     if flock is not None:
-        if (uri != ":memory:" or not allow_local_paths or timeout != 30 or
-                any(v is not None for v in (workspace, memory_limit_bytes, num_threads, scratch_dir,
-                                            tenant_id, token, tls_ca_file, ssl_context))):
+        if (
+            target != ":memory:"
+            or not allow_local_paths
+            or timeout != 30
+            or any(
+                v is not None
+                for v in (
+                    workspace,
+                    memory_limit_bytes,
+                    num_threads,
+                    scratch_dir,
+                    tenant_id,
+                    token,
+                    tls_ca_file,
+                    ssl_context,
+                )
+            )
+        ):
             raise ValueError("A Flock uses the workspace and credentials of its compute binding")
         from .compute import FlockSession
 
         return FlockSession(flock, compute, read_only=read_only)
-    if isinstance(uri, str) and uri.startswith(("http://", "https://")):
+    if isinstance(target, str) and target.startswith(("http://", "https://")):
         if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, compute)) or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
         from ._remote import RemoteSession
 
-        return RemoteSession(uri, workspace=workspace, token=token, tenant_id=tenant_id,
-                             timeout=timeout, tls_ca_file=tls_ca_file, ssl_context=ssl_context,
-                             read_only=read_only)
+        return RemoteSession(
+            target,
+            workspace=workspace,
+            token=token,
+            tenant_id=tenant_id,
+            timeout=timeout,
+            tls_ca_file=tls_ca_file,
+            ssl_context=ssl_context,
+            read_only=read_only,
+        )
     if any(v is not None for v in (token, tls_ca_file, ssl_context)):
         raise ValueError("HTTP credentials and TLS configuration require a remote endpoint")
-    return Database(uri, workspace=workspace, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
-                    scratch_dir=scratch_dir, allow_local_paths=allow_local_paths, read_only=read_only,
-                    tenant_id=tenant_id, compute=compute)
+    db = _Database(
+        target,
+        workspace=workspace,
+        memory_limit_bytes=memory_limit_bytes,
+        num_threads=num_threads,
+        scratch_dir=scratch_dir,
+        allow_local_paths=allow_local_paths,
+        read_only=read_only,
+        compute=compute,
+    )
+    try:
+        return Session._open(db, read_only=read_only, tenant_id=tenant_id)
+    except BaseException:
+        db.close()
+        raise
 
 
 def sql(sql, params=None, *, timeout=None) -> QueryResult:
-    """Run SQL in a fresh in-memory database and return the last result."""
-    db = connect()
+    """Run SQL in a fresh in-memory session and return the last result."""
+    sess = connect()
     try:
-        return db.sql(sql, params, timeout=timeout)
+        return sess.sql(sql, params, timeout=timeout)
     finally:
-        db._close(cancel=False)
+        sess._close(cancel=False)
 
 
 def table(name: str) -> Relation:
-    """Create a lazy Relation over the default embedded connection for a named table."""
+    """Create a lazy Relation over the default embedded session for a named table."""
     return Relation._from_table(_DEFAULT_RELATION_SESSION, name)
 
 
-def read_parquet(path: str | _os.PathLike[str], **options) -> Relation:
-    """Create a lazy Relation scanning a Parquet file using the default embedded connection."""
-    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_parquet", path, options)
-
-
-def read_csv(path: str | _os.PathLike[str], **options) -> Relation:
-    """Create a lazy Relation scanning a CSV file using the default embedded connection."""
-    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_csv", path, options)
-
-
-def read_tsv(path: str | _os.PathLike[str], **options) -> Relation:
-    """Create a lazy Relation scanning a TSV file using the default embedded connection."""
-    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_tsv", path, options)
-
-
-def read_json(path: str | _os.PathLike[str], **options) -> Relation:
-    """Create a lazy Relation scanning a JSON / JSONL file using the default embedded connection."""
-    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_json", path, options)
-
-
-def read_goose(
-    path: str | _os.PathLike[str],
-    table: str | None = None,
+def read(
+    source: str | _os.PathLike[str],
+    *,
+    format: str | None = None,
     **options,
 ) -> Relation:
-    """Create a lazy Relation scanning a native .goose file using the default embedded connection."""
-    if table is not None:
-        if "table" in options:
-            raise TypeError("read_goose() got multiple values for argument 'table'")
-        options = {"table": table, **options}
-    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_goose", path, options)
-
-
-def relation(sql: str, params=None) -> Relation:
-    """Create a lazy Relation from SQL using the default embedded connection."""
-    return Relation._from_sql(_DEFAULT_RELATION_SESSION, sql, params)
+    """Create a lazy Relation scanning a file, glob, or URI using the default embedded session."""
+    return Relation._from_read(_DEFAULT_RELATION_SESSION, source, format=format, options=options)
 
 
 # Load the bundled library at import time when there is one, so a wrong glibc or

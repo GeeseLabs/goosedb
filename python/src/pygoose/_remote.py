@@ -24,7 +24,6 @@ import ssl
 import stat
 import time
 import uuid
-import warnings
 from collections.abc import Mapping
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -37,7 +36,7 @@ from ._ffi import GooseError, error_fields
 from ._ipc import Reader
 from ._job import Job
 from ._params import prepare
-from ._workspace import workspace_source
+from ._workspace import serialize_workspace_mapping, workspace_source
 
 # Bound the diagnostic JSON read from an HTTP peer. One extra byte detects truncation.
 _MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -49,8 +48,10 @@ _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def workspace_spec(value):
-    if value is None or isinstance(value, dict):
-        return copy.deepcopy(value)
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return json.loads(serialize_workspace_mapping(value))
     text, _ = workspace_source(value)
     if text.lstrip().startswith("{"):
         def unique(pairs):
@@ -226,6 +227,10 @@ class RemoteSession(Session):
     def read_only(self) -> bool:
         return self._read_only
 
+    def __repr__(self) -> str:
+        endpoint = f"{self._endpoint.scheme}://{self._endpoint.netloc}{self._endpoint.path}"
+        return f"RemoteSession({endpoint!r}, read_only={self._read_only!r}, tenant_id={self._tenant_id!r})"
+
     def __enter__(self):
         if self._closed:
             raise GooseError("Remote session is closed")
@@ -264,15 +269,6 @@ class RemoteSession(Session):
         self.unregister(name)
         self._uploads[name] = "upload:" + key
 
-    def import_arrow_stream(self, name, source):
-        """Deprecated alias for register()."""
-        warnings.warn(
-            "import_arrow_stream() is deprecated; use register() instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.register(name, source)
-
     def unregister(self, name):
         ref = self._uploads.pop(name.lower(), None)
         if ref:
@@ -287,7 +283,7 @@ class RemoteSession(Session):
             self.unregister(name)
         self._closed = True
 
-    def session(self, *, workspace=None, tenant_id=None, read_only: bool = False):
+    def fork(self, *, workspace=None, tenant_id=None, read_only: bool = False):
         if not isinstance(read_only, bool):
             raise TypeError("Expected read_only to be a bool")
         with_options = copy.copy(self)
@@ -298,8 +294,10 @@ class RemoteSession(Session):
         if tenant_id is not None:
             with_options._tenant_id = tenant_id
         if self._closed:
-            raise GooseError("Remote database is closed")
+            raise GooseError("Remote session is closed")
         return with_options
+
+    session = fork
 
     def apply_workspace(self, workspace):
         self._workspace = workspace_spec(workspace)
@@ -592,7 +590,7 @@ class RemoteJob(Job):
         if max_rows is not None and (type(max_rows) is not int or max_rows < 0):
             raise ValueError("Expected a nonnegative integer max_rows")
         if getattr(target, "_lib", None) is None or not hasattr(target, "register"):
-            raise TypeError("to_local requires an embedded Database or Session")
+            raise TypeError("to_local requires an embedded Session")
         self._materialized()
         manifest = self._record.get("result") or {}
         rows = manifest.get("total_rows")

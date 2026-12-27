@@ -30,7 +30,8 @@ from urllib.parse import urlparse
 
 from . import Session, _timeout_ms
 from ._cursor import Cursor
-from ._ffi import GooseError, NotSupportedError
+from ._ffi import GooseError
+from .dbapi import NotSupportedError
 from ._params import prepare
 from ._remote import RemoteSession, _validate_job_reference
 
@@ -243,6 +244,9 @@ class FlockSession(Session):
         self._closed = False
         self._last_job = None
 
+    def __repr__(self) -> str:
+        return f"FlockSession({self.name!r}, read_only={self._read_only!r})"
+
     @property
     def read_only(self) -> bool:
         return self._read_only
@@ -255,9 +259,6 @@ class FlockSession(Session):
         raise NotSupportedError("FlockSession uses the workspace configured on its Flock binding")
 
     def register(self, name, obj):
-        raise NotSupportedError("FlockSession does not support local table registration")
-
-    def import_arrow_stream(self, name, obj):
         raise NotSupportedError("FlockSession does not support local table registration")
 
     def _check_open(self):
@@ -283,11 +284,13 @@ class FlockSession(Session):
             raise GooseError("This compute binding has no Flock description")
         return self._target.describe()
 
-    def session(self, *, read_only=False):
+    def fork(self, *, read_only=False):
         self._check_open()
         if not isinstance(read_only, bool):
             raise TypeError("Expected read_only to be a bool")
         return FlockSession(self.name, {self.name: self._target}, read_only=self._read_only or read_only)
+
+    session = fork
 
     def _submit(self, sql, params, mode, *, stream, limits=None, write_origin=None):
         self._check_open()

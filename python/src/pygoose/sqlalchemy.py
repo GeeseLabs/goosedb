@@ -23,7 +23,7 @@ from sqlalchemy.engine import reflection
 from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.sql.compiler import IdentifierPreparer
 
-import pygoose
+from pygoose import dbapi
 
 
 class _Variant(types.JSON):
@@ -66,7 +66,7 @@ class _Preparer(IdentifierPreparer):
 class GooseDBDialect(DefaultDialect):
     name = "goosedb"
     driver = "pygoose"
-    default_paramstyle = pygoose.paramstyle
+    default_paramstyle = dbapi.paramstyle
     preparer = _Preparer
     supports_statement_cache = True
     supports_native_boolean = True
@@ -77,7 +77,7 @@ class GooseDBDialect(DefaultDialect):
 
     @classmethod
     def import_dbapi(cls):
-        return pygoose
+        return dbapi
 
     @classmethod
     def engine_created(cls, engine):

@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from threading import RLock
 from typing import TYPE_CHECKING, Any, TextIO
 
-from ._ffi import NotSupportedError
+from .dbapi import NotSupportedError
 from ._params import _SQL_TOKEN, _comment_end, _tokens, statements as _statements
 
 if TYPE_CHECKING:
@@ -56,34 +56,73 @@ _JOIN_KINDS = {
 }
 
 
+_READ_FUNCTIONS = {
+    "parquet": "read_parquet",
+    "csv": "read_csv",
+    "tsv": "read_tsv",
+    "json": "read_json",
+    "jsonl": "read_json",
+    "ndjson": "read_json",
+    "goose": "read_goose",
+}
+_READ_EXTENSIONS = {
+    "parquet": "parquet",
+    "pq": "parquet",
+    "csv": "csv",
+    "tsv": "tsv",
+    "json": "json",
+    "jsonl": "jsonl",
+    "ndjson": "jsonl",
+    "goose": "goose",
+}
+_WRITE_FORMATS = {
+    "parquet": "PARQUET",
+    "csv": "CSV",
+    "json": "JSONL",
+    "jsonl": "JSONL",
+    "ndjson": "JSONL",
+    "goose": "GOOSE",
+}
+_WRITE_EXTENSIONS = {
+    "parquet": "parquet",
+    "pq": "parquet",
+    "csv": "csv",
+    "json": "jsonl",
+    "jsonl": "jsonl",
+    "ndjson": "jsonl",
+    "goose": "goose",
+}
+_COMPRESSION_SUFFIXES = (".gz", ".zst", ".zstd")
+
+
 class _DefaultConnection:
-    """Lazily opened in-memory Database backing module-level pygoose relation constructors."""
+    """Lazily opened in-memory Session backing module-level pygoose relation constructors."""
 
     def __init__(self) -> None:
         self._lock = RLock()
-        self._db: Any = None
+        self._session: Any = None
         self._registered_cleanup = False
 
-    def _get_db(self) -> Any:
+    def _get_session(self) -> Any:
         with self._lock:
-            if self._db is None:
-                from . import Database
+            if self._session is None:
+                from . import connect
 
-                self._db = Database(":memory:")
+                self._session = connect(":memory:")
                 if not self._registered_cleanup:
                     atexit.register(self._close)
                     self._registered_cleanup = True
-            return self._db
+            return self._session
 
     def _close(self) -> None:
         with self._lock:
-            db, self._db = self._db, None
-        if db is not None:
-            db._close(cancel=False)
+            session, self._session = self._session, None
+        if session is not None:
+            session._close(cancel=False)
 
     def sql(self, sql: str, params: Any = None, *, timeout: float | int | None = None) -> QueryResult:
-        db = self._get_db()
-        session = db.session()
+        root = self._get_session()
+        session = root.fork()
         try:
             return session.sql(sql, params, timeout=timeout)
         finally:
@@ -156,14 +195,77 @@ def _quote_string(value: str, *, name: str = "String value", allow_empty: bool =
     return "'" + text.replace("'", "''") + "'"
 
 
-def _format_path(path: str | os.PathLike[str]) -> str:
+def _coerce_path_text(path: str | os.PathLike[str], *, name: str = "Path") -> str:
     try:
         text = os.fspath(path)
     except TypeError as exc:
-        raise TypeError("Path must be a string or os.PathLike") from exc
+        raise TypeError(f"{name} must be a string or os.PathLike") from exc
     if not isinstance(text, str):
-        raise TypeError("Path must be a string path")
-    return _quote_string(text, name="Path", allow_empty=False)
+        raise TypeError(f"{name} must be a string path")
+    return _validate_text(text, name, allow_empty=False)
+
+
+def _format_path(path: str | os.PathLike[str], *, name: str = "Path") -> str:
+    return _quote_string(_coerce_path_text(path, name=name), name=name, allow_empty=False)
+
+
+def _infer_format(path_text: str, extensions: Mapping[str, str]) -> str | None:
+    clean = path_text.strip().split("?", 1)[0].split("#", 1)[0]
+    if not clean or clean.endswith(("/", "\\")):
+        return None
+    last = clean.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    lower = last.lower()
+    for suffix in _COMPRESSION_SUFFIXES:
+        if lower.endswith(suffix):
+            lower = lower[: -len(suffix)]
+            break
+    stem, dot, ext = lower.rpartition(".")
+    if not dot or not stem:
+        return None
+    return extensions.get(ext)
+
+
+def _resolve_read_function(source: str | os.PathLike[str], fmt: str | None) -> tuple[str, str]:
+    path_text = _coerce_path_text(source, name="Path")
+    if fmt is not None:
+        if not isinstance(fmt, str):
+            raise TypeError("format must be a string or None")
+        key = fmt.strip().lower()
+        func = _READ_FUNCTIONS.get(key)
+        if func is None:
+            raise ValueError(
+                f"Unsupported read format {fmt!r}; expected one of: "
+                "parquet, csv, tsv, json, jsonl, goose"
+            )
+        return func, path_text
+    inferred = _infer_format(path_text, _READ_EXTENSIONS)
+    if inferred is None:
+        raise ValueError(
+            f"Cannot infer format from {path_text!r}; pass "
+            "format='parquet'|'csv'|'tsv'|'json'|'jsonl'|'goose'"
+        )
+    return _READ_FUNCTIONS[inferred], path_text
+
+
+def _resolve_write_format(target_text: str, fmt: str | None) -> str:
+    if fmt is not None:
+        if not isinstance(fmt, str):
+            raise TypeError("format must be a string or None")
+        key = fmt.strip().lower()
+        resolved = _WRITE_FORMATS.get(key)
+        if resolved is None:
+            raise ValueError(
+                f"Unsupported write format {fmt!r}; expected one of: "
+                "parquet, csv, jsonl, goose"
+            )
+        return resolved
+    inferred = _infer_format(target_text, _WRITE_EXTENSIONS)
+    if inferred is None:
+        raise ValueError(
+            f"Cannot infer format from {target_text!r}; pass "
+            "format='parquet'|'csv'|'jsonl'|'goose'"
+        )
+    return _WRITE_FORMATS[inferred]
 
 
 def _format_option_value(key: str, value: Any) -> str:
@@ -536,14 +638,17 @@ class Relation:
         return cls(session, _QuerySpec(from_clause=_quote_table_name(name)))
 
     @classmethod
-    def _from_file(
+    def _from_read(
         cls,
         session: Any,
-        func: str,
-        path: str | os.PathLike[str],
-        options: Mapping[str, Any],
+        source: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+        options: Mapping[str, Any] = (),
     ) -> Relation:
-        return cls(session, _QuerySpec(from_clause=_table_fn_from(func, path, options)))
+        func, path_text = _resolve_read_function(source, format)
+        opts = dict(options) if options else {}
+        return cls(session, _QuerySpec(from_clause=_table_fn_from(func, path_text, opts)))
 
     @classmethod
     def _from_sql(cls, session: Any, sql: str, params: Any = None) -> Relation:
@@ -985,71 +1090,26 @@ class Relation:
         copy_sql = f"COPY ({self.sql()}) TO {_format_path(path)} ({', '.join(opts)})"
         self._run(copy_sql, timeout=timeout).fetchall()
 
-    def write_parquet(
+    def write(
         self,
-        path: str | os.PathLike[str],
+        target: str | os.PathLike[str],
         *,
-        overwrite: bool = True,
-        compression: str | None = None,
-        timeout: float | int | None = None,
-    ) -> None:
-        """Write the relation directly to a Parquet file via COPY."""
-        self._write_sink(
-            "PARQUET",
-            path,
-            overwrite=overwrite,
-            options={"compression": compression},
-            timeout=timeout,
-        )
-
-    def write_csv(
-        self,
-        path: str | os.PathLike[str],
-        *,
-        overwrite: bool = True,
-        delimiter: str | None = None,
-        header: bool | None = None,
-        quote: str | None = None,
-        timeout: float | int | None = None,
-    ) -> None:
-        """Write the relation directly to a CSV file via COPY."""
-        self._write_sink(
-            "CSV",
-            path,
-            overwrite=overwrite,
-            options={"delimiter": delimiter, "header": header, "quote": quote},
-            timeout=timeout,
-        )
-
-    def write_jsonl(
-        self,
-        path: str | os.PathLike[str],
-        *,
+        format: str | None = None,
         overwrite: bool = True,
         timeout: float | int | None = None,
+        **options: Any,
     ) -> None:
-        """Write the relation directly to a JSON Lines (.jsonl / .ndjson) file via COPY."""
+        """Write the relation directly to a file or directory via COPY."""
+        if self._spec.is_summary:
+            raise NotSupportedError("Cannot write a summarize() relation directly with COPY")
+        if not isinstance(overwrite, bool):
+            raise TypeError("overwrite must be a bool")
+        target_text = _coerce_path_text(target, name="Path")
+        write_fmt = _resolve_write_format(target_text, format)
         self._write_sink(
-            "JSONL",
-            path,
+            write_fmt,
+            target_text,
             overwrite=overwrite,
-            options={},
-            timeout=timeout,
-        )
-
-    def write_goose(
-        self,
-        path: str | os.PathLike[str],
-        *,
-        overwrite: bool = True,
-        compression: str | None = None,
-        timeout: float | int | None = None,
-    ) -> None:
-        """Write the relation directly to a native .goose file via COPY."""
-        self._write_sink(
-            "GOOSE",
-            path,
-            overwrite=overwrite,
-            options={"compression": compression},
+            options=options,
             timeout=timeout,
         )

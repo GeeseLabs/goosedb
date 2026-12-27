@@ -395,7 +395,7 @@ class RemoteTest(unittest.TestCase):
             path.write_text("id\n2\n3\n")
             db.register("lookup", path)
             self.assertEqual(db.sql("SELECT count(*) FROM lake.ns.saved JOIN lookup USING (id)").fetchall(), [(2,)])
-            db.import_arrow_stream("df", table.to_reader(max_chunksize=1))
+            db.register("df", table.to_reader(max_chunksize=1))
             self.assertEqual(db.submit("SELECT sum(id) FROM df").result().fetchall(), [(6,)])
             db.register("df", table.to_batches()[0])
             self.assertEqual(db.sql("SELECT id FROM df ORDER BY id").fetchall(), [(1,), (2,), (3,)])
@@ -518,16 +518,15 @@ class RemoteTest(unittest.TestCase):
 
     def test_local_job_cancellation_is_scoped_to_its_submission(self):
         with goose.connect() as db:
-            session = db._default
             import threading
             entered, resume = threading.Event(), threading.Event()
-            execute = session._query
+            execute = db._query
             def delayed(*args, **kwargs):
                 entered.set()
                 if not resume.wait(3):
                     raise RuntimeError("Timed out waiting for test submission")
                 return execute(*args, **kwargs)
-            with patch.object(session, "_query", delayed):
+            with patch.object(db, "_query", delayed):
                 job = db.submit("SELECT 1")
                 try:
                     self.assertTrue(entered.wait(3))

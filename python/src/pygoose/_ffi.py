@@ -23,44 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 
 
-class Warning(Exception):
-    """DB-API 2.0 warning base class."""
-
-
-class Error(Exception):
-    """DB-API 2.0 error base class."""
-
-
-class InterfaceError(Error):
-    """DB-API 2.0 interface error."""
-
-
-class DatabaseError(Error):
-    """DB-API 2.0 database error."""
-
-
-class DataError(DatabaseError):
-    """DB-API 2.0 data error."""
-
-
-class OperationalError(DatabaseError):
-    """DB-API 2.0 operational error."""
-
-
-class IntegrityError(DatabaseError):
-    """DB-API 2.0 integrity error."""
-
-
-class InternalError(DatabaseError):
-    """DB-API 2.0 internal error."""
-
-
-class ProgrammingError(DatabaseError):
-    """DB-API 2.0 programming error."""
-
-
-class NotSupportedError(DatabaseError):
-    """DB-API 2.0 not-supported error."""
+from .dbapi import DatabaseError
 
 
 class GooseError(DatabaseError, RuntimeError):
