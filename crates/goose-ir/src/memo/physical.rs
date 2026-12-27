@@ -33,58 +33,11 @@ use crate::WindowExpr;
 use crate::WindowFrame;
 
 pub(super) fn physical_scalar_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
-    match (a, b) {
-        (ScalarValue::Boolean(x), ScalarValue::Boolean(y)) => x == y,
-        (ScalarValue::Int8(x), ScalarValue::Int8(y)) => x == y,
-        (ScalarValue::Int16(x), ScalarValue::Int16(y)) => x == y,
-        (ScalarValue::Int32(x), ScalarValue::Int32(y)) => x == y,
-        (ScalarValue::Int64(x), ScalarValue::Int64(y)) => x == y,
-        (ScalarValue::UInt8(x), ScalarValue::UInt8(y)) => x == y,
-        (ScalarValue::UInt16(x), ScalarValue::UInt16(y)) => x == y,
-        (ScalarValue::UInt32(x), ScalarValue::UInt32(y)) => x == y,
-        (ScalarValue::UInt64(x), ScalarValue::UInt64(y)) => x == y,
-        (ScalarValue::Float32(x), ScalarValue::Float32(y)) => x.to_bits() == y.to_bits(),
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
-        (ScalarValue::Decimal128(v, p, s), ScalarValue::Decimal128(w, q, t)) => {
-            (v, p, s) == (w, q, t)
-        }
-        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x == y,
-        (ScalarValue::Binary(x), ScalarValue::Binary(y)) => x == y,
-        (ScalarValue::Date32(x), ScalarValue::Date32(y)) => x == y,
-        (ScalarValue::TimestampMicros(x), ScalarValue::TimestampMicros(y)) => x == y,
-        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => x.as_bytes() == y.as_bytes(),
-        (ScalarValue::Null(x), ScalarValue::Null(y)) => x == y,
-        _ => false,
-    }
+    crate::expr::literal_identity_eq(a, b)
 }
 
 fn physical_scalar_hash<H: Hasher>(v: &ScalarValue, state: &mut H) {
-    std::mem::discriminant(v).hash(state);
-    match v {
-        ScalarValue::Boolean(x) => x.hash(state),
-        ScalarValue::Int8(x) => x.hash(state),
-        ScalarValue::Int16(x) => x.hash(state),
-        ScalarValue::Int32(x) => x.hash(state),
-        ScalarValue::Int64(x) => x.hash(state),
-        ScalarValue::UInt8(x) => x.hash(state),
-        ScalarValue::UInt16(x) => x.hash(state),
-        ScalarValue::UInt32(x) => x.hash(state),
-        ScalarValue::UInt64(x) => x.hash(state),
-        ScalarValue::Float32(x) => x.to_bits().hash(state),
-        ScalarValue::Float64(x) => x.to_bits().hash(state),
-        ScalarValue::Decimal128(v, p, s) => {
-            v.hash(state);
-            p.hash(state);
-            s.hash(state);
-        }
-        ScalarValue::Utf8(x) => x.hash(state),
-        ScalarValue::Binary(x) => x.hash(state),
-        ScalarValue::Date32(x) => x.hash(state),
-        ScalarValue::TimestampMicros(x) => x.hash(state),
-        ScalarValue::Variant(x) => x.as_bytes().hash(state),
-        ScalarValue::Null(dt) => dt.hash(state),
-        _ => v.hash(state),
-    }
+    crate::expr::literal_identity_hash(v, state);
 }
 
 pub(super) fn physical_field_eq(a: &Field, b: &Field) -> bool {

@@ -93,14 +93,18 @@ impl TableChange {
     /// Applies the change to the columns that queries see. A change that the table's metadata
     /// would reject, such as one to an unknown column, leaves `schema` as it is.
     pub fn apply_to_schema(&self, schema: &mut Schema) {
+        // As the catalog does: an exact spelling wins, otherwise the match must be unique.
         let position = |schema: &Schema, name: &ColumnName| {
             let fields = &schema.fields;
             let exact = fields.iter().position(|field| field.name == name.name);
-            exact.or_else(|| fields.iter().position(|field| name.matches(&field.name)))
+            exact.or_else(|| {
+                let mut matches = (0..fields.len()).filter(|&i| name.matches(&fields[i].name));
+                matches.next().filter(|_| matches.next().is_none())
+            })
         };
         match self {
             Self::AddColumn { name, ty, .. } => {
-                if position(schema, name).is_none() {
+                if !schema.fields.iter().any(|field| name.matches(&field.name)) {
                     let field = Field::new(name.name.clone(), ty.data_type.clone(), true);
                     schema.fields.push(field);
                 }
@@ -112,7 +116,12 @@ impl TableChange {
             }
             Self::RenameColumn { name, new_name } => {
                 if let Some(index) = position(schema, name) {
-                    schema.fields[index].name = new_name.name.clone();
+                    let fields = &schema.fields;
+                    let taken =
+                        (0..fields.len()).any(|i| i != index && new_name.matches(&fields[i].name));
+                    if !taken {
+                        schema.fields[index].name = new_name.name.clone();
+                    }
                 }
             }
             Self::AlterColumn { name, change } => {

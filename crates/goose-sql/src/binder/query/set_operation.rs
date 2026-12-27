@@ -79,6 +79,14 @@ fn collect_steps<'a>(
     }
 }
 
+fn op_label(op: SetOperator) -> &'static str {
+    match op {
+        SetOperator::Union => "UNION",
+        SetOperator::Intersect => "INTERSECT",
+        SetOperator::Except => "EXCEPT",
+    }
+}
+
 fn index_columns_by_name(
     schema: &Schema,
     op_label: &str,
@@ -122,6 +130,9 @@ impl SqlBinder<'_> {
         tree: &SetExpr,
         output_sites: OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
+        let SetExpr::SetOperation { op, .. } = tree else {
+            unreachable!("bind_positional_set_operation expects SetOperation");
+        };
         let mut order = Vec::new();
         collect_steps(tree, false, false, &mut order);
         let mut leaves = Vec::new();
@@ -137,7 +148,8 @@ impl SqlBinder<'_> {
         for (_, schema, _) in &leaves {
             if schema.len() != count {
                 exn::bail!(SqlError::invalid_sql(format!(
-                    "UNION column count mismatch: {count} vs {}",
+                    "{} column count mismatch: {count} vs {}",
+                    op_label(*op),
                     schema.len()
                 )));
             }
@@ -259,11 +271,7 @@ impl SqlBinder<'_> {
             unreachable!("bind_binary_by_name expects SetOperation");
         };
         let all = set_quantifier.all;
-        let op_label = match op {
-            SetOperator::Intersect => "INTERSECT",
-            SetOperator::Except => "EXCEPT",
-            SetOperator::Union => "UNION",
-        };
+        let op_label = op_label(*op);
         let mut left_sites = Vec::new();
         let left_plan = self.bind_set_expr(left, Some(&mut left_sites))?;
         let left_schema = left_plan.schema();
@@ -350,7 +358,8 @@ impl SqlBinder<'_> {
             let count = left_schema.len();
             if right_schema.len() != count {
                 exn::bail!(SqlError::invalid_sql(format!(
-                    "UNION column count mismatch: {count} vs {}",
+                    "{} column count mismatch: {count} vs {}",
+                    op_label(op),
                     right_schema.len()
                 )));
             }
@@ -375,11 +384,7 @@ impl SqlBinder<'_> {
             ));
         }
 
-        let op_label = match op {
-            SetOperator::Union => "UNION",
-            SetOperator::Intersect => "INTERSECT",
-            SetOperator::Except => "EXCEPT",
-        };
+        let op_label = op_label(op);
         let left_map = index_columns_by_name(&left_schema, op_label)?;
         let right_map = index_columns_by_name(&right_schema, op_label)?;
 

@@ -14,4 +14,5 @@
 
 mod bloom;
 mod exact_bitset;
+mod membership_model;
 mod runtime_filter;

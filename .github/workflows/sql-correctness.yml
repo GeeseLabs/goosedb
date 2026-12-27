@@ -178,3 +178,31 @@ jobs:
           name: fuzz-nightly-crashes
           path: fuzz/artifacts
           if-no-files-found: ignore
+
+  extended-differential-fuzzers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Property truthfulness & expression simplification fuzz
+        env:
+          GOOSE_PROP_FUZZ_SEEDS: "2000"
+        run: |
+          export GOOSE_PROP_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_PROP_FUZZ_SEEDS ))
+          cargo test --locked --release -p goose-test-utils \
+            --test constraint_prop_differential -- --nocapture
+      - name: Native .goose format differential, pruning & corruption fuzz
+        env:
+          GOOSE_FORMAT_FUZZ_SEEDS: "500"
+        run: |
+          export GOOSE_FORMAT_FUZZ_BASE_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_FORMAT_FUZZ_SEEDS ))
+          cargo test --locked --release -p goose-io \
+            --test goose_db_corrupt_adversarial -- --nocapture
+      - name: Distributed multi-worker topology & runtime-filter fuzz
+        env:
+          GOOSE_DIST_FUZZ_SEEDS: "500"
+        run: |
+          export GOOSE_DIST_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_DIST_FUZZ_SEEDS + 1 ))
+          cargo test --locked --release -p goose-test-utils \
+            --test distributed_parity_tests -- --nocapture

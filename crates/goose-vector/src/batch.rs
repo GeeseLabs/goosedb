@@ -21,7 +21,10 @@ use goose_ir::Schema;
 
 use crate::bitmap::SelectedIter;
 use crate::bitmap::SelectivityVector;
+use crate::buffer::AlignedBuffer;
 use crate::error::VectorError;
+use crate::vector::DictionaryVector;
+use crate::vector::FlatVector;
 use crate::vector::Vector;
 
 /// A columnar batch of rows paired with an optional lazy `SelectivityVector`.
@@ -267,17 +270,22 @@ impl RowVector {
             )));
         }
         if materialized.len() == 1 {
-            return Ok(materialized
-                .into_iter()
-                .next()
-                .unwrap()
-                .into_owned()
-                .into_compact());
+            let only = materialized.into_iter().next().unwrap();
+            let only = only.into_owned().into_compact();
+            return Self::new_with_rows(schema, only.columns, only.num_rows);
         }
         let mut columns = Vec::with_capacity(schema.len());
         let total_rows: usize = materialized.iter().map(|b| b.num_rows).sum();
         for (col_idx, field) in schema.fields.iter().enumerate() {
-            let col_vecs: Vec<&Vector> = materialized.iter().map(|b| &b.columns[col_idx]).collect();
+            let columns_in: Vec<Cow<'_, Vector>> = materialized
+                .iter()
+                .map(|b| {
+                    let column = &b.columns[col_idx];
+                    widen_narrow_decimal(column, &field.data_type)
+                        .map_or(Cow::Borrowed(column), Cow::Owned)
+                })
+                .collect();
+            let col_vecs: Vec<&Vector> = columns_in.iter().map(AsRef::as_ref).collect();
             let merged = Vector::concat(&field.data_type, &col_vecs)?;
             columns.push(merged.repack_sparse_slabs());
         }
@@ -385,4 +393,41 @@ impl RowVector {
             .map_or(0, |b| b.len().div_ceil(8));
         sel_bytes + self.columns.iter().map(vector_logical_bytes).sum::<usize>()
     }
+}
+
+/// [`RowVector`] admits `Int64` coefficients for a `DECIMAL(1..=18)` field. Returns such a
+/// column in the declared 128-bit layout, or `None` when it needs no conversion.
+pub(crate) fn widen_narrow_decimal(column: &Vector, declared: &DataType) -> Option<Vector> {
+    let DataType::Decimal(precision @ 1..=18, scale) = *declared else {
+        return None;
+    };
+    if column.data_type() != DataType::Int64 {
+        return None;
+    }
+    let widen = |flat: &FlatVector| {
+        let FlatVector::Int64 { values, nulls } = flat else {
+            unreachable!("Int64 column has Int64 storage")
+        };
+        FlatVector::Decimal128 {
+            values: AlignedBuffer::from_fn(values.len(), |i| values[i].into()),
+            precision,
+            scale,
+            nulls: nulls.clone(),
+        }
+    };
+    Some(match column {
+        Vector::Flat(flat) => Vector::Flat(widen(flat)),
+        Vector::Constant(constant) => {
+            let value = match constant.value() {
+                ScalarValue::Int64(v) => ScalarValue::Decimal128((*v).into(), precision, scale),
+                _ => ScalarValue::Null(declared.clone()),
+            };
+            Vector::new_constant(value, constant.len)
+        }
+        Vector::Dictionary(dictionary) => Vector::Dictionary(DictionaryVector {
+            indices: dictionary.indices.clone(),
+            values: Arc::new(widen(&dictionary.values)),
+            nulls: dictionary.nulls.clone(),
+        }),
+    })
 }

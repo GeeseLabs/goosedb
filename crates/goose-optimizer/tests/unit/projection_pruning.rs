@@ -356,3 +356,42 @@ fn right_join_requires_a_unique_infallible_left_key() {
         assert_eq!(matches!(plan, LogicalPlan::TableScan(_)), rows == 1);
     }
 }
+
+#[test]
+fn join_elimination_prunes_a_shared_reference_once() {
+    let int = |name, id| Field::new(name, DataType::Int64, false).with_id(ColumnId(id));
+    let shared = Schema::new(vec![int("a", 1), int("b", 2), int("c", 3)]);
+    let lookup = Schema::new(vec![int("r", 4)]);
+    let join = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::CteRef {
+            id: 1,
+            schema: shared.clone(),
+        }),
+        right: Box::new(LogicalPlan::Values {
+            schema: lookup.clone(),
+            rows: vec![vec![goose_ir::ScalarValue::Int64(1)]],
+        }),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        condition: Some(col_ref(shared.field(0)).eq(col_ref(lookup.field(0)))),
+        schema: shared.merge(&lookup),
+    };
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            materialized: true,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("t", shared.clone())),
+        }],
+        body: Box::new(join),
+    };
+    // Eliminating the join walks the preserved side again, which already reads [a, c].
+    let required = HashSet::from([shared.field(2).column_id()]);
+    let (pruned, changed) = prune_node(plan, &required, false).unwrap();
+    assert!(changed);
+    let LogicalPlan::WithCtes { body, .. } = &pruned else {
+        panic!()
+    };
+    let LogicalPlan::CteRef { schema, .. } = body.as_ref() else {
+        panic!("{body}")
+    };
+    assert_eq!(*schema, shared.project(&[0, 2]).unwrap());
+}
