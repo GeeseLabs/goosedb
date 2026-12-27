@@ -250,10 +250,9 @@ fn concurrent_multipart_upload_writes_parts_in_parallel_and_completes() {
                 s.set_nonblocking(false).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let mut r = BufReader::new(&mut s);
-                let headers = super::read_headers(&mut r);
-                if headers.is_empty() {
+                let Some(headers) = super::try_read_headers(&mut r) else {
                     return;
-                }
+                };
                 let line = headers.lines().next().unwrap().to_owned();
                 let len = content_length(&headers) as usize;
                 let mut body = vec![0u8; len];
@@ -403,10 +402,9 @@ fn concurrent_multipart_upload_cancellation_aborts_in_flight_parts() {
                 s.set_nonblocking(false).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut r = BufReader::new(&mut s);
-                let headers = super::read_headers(&mut r);
-                if headers.is_empty() {
+                let Some(headers) = super::try_read_headers(&mut r) else {
                     return;
-                }
+                };
                 let line = headers.lines().next().unwrap().to_owned();
                 let len = content_length(&headers);
                 let _ = std::io::copy(&mut r.take(len), &mut std::io::sink());
