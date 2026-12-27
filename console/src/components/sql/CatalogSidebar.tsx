@@ -4,13 +4,8 @@ import {
   ChevronRight,
   Cloud,
   Download,
-  FileCode2,
-  FileSpreadsheet,
-  FolderOpen,
   HardDrive,
   Play,
-  Plus,
-  RefreshCw,
   Table2,
   Trash2,
   Upload,
@@ -18,15 +13,7 @@ import {
 import { WidthHandle } from "../WidthHandle";
 import { useEffect, useRef, useState } from "react";
 import { fmtBytes, fmtNum, quoteIdent, statePillTone } from "../../lib/format";
-import {
-  buildLocalFileDescribeSql,
-  buildLocalFileSelectSql,
-  buildLocalFileSummarizeSql,
-  fileKindBadge,
-  normalizeQuickPathInput,
-} from "../../lib/localFiles";
 import type { TableSummaryTarget } from "../../lib/tableSummary";
-import type { LocalFilesResponse, NotebookMetaDto } from "../../types";
 import {
   getVisibleSidebarTabs,
   storageBadgeForUri,
@@ -51,8 +38,6 @@ interface CatalogSidebarProps {
   filter: string;
   onFilterChange: (next: string) => void;
   catalogGroups: CatalogGroup[];
-  localFiles?: LocalFilesResponse | null;
-  onRefreshLocalFiles?: () => void;
   collapsedNs: Record<string, boolean>;
   onToggleNs: (ns: string) => void;
   expandedTables: Record<string, boolean>;
@@ -62,15 +47,6 @@ interface CatalogSidebarProps {
   onInsertAtCursor: (text: string, label: string) => void;
   onLoadSql: (sql: string) => void;
   onRunSql: (sql: string) => void;
-  canOverrideWorkspace: boolean;
-  onOpenWorkspace: () => void;
-  notebooksEnabled?: boolean | null;
-  canEditNotebooks: boolean;
-  serverNotebooks: NotebookMetaDto[];
-  onOpenServerNotebook: (name: string) => void;
-  onDeleteServerNotebook: (name: string) => void;
-  onNewNotebook: () => void;
-  onRefreshNotebooks: () => void;
   savedQueries: SavedQueryItem[];
   onSaveCurrentQuery: () => void;
   onExportSavedQueries: () => void;
@@ -84,7 +60,6 @@ interface CatalogSidebarProps {
 
 const TAB_LABELS: Record<ExplorerTab, string> = {
   catalog: "Catalog",
-  notebooks: "Notebooks",
   saved: "Saved",
   history: "History",
 };
@@ -95,8 +70,6 @@ export function CatalogSidebar({
   filter,
   onFilterChange,
   catalogGroups,
-  localFiles,
-  onRefreshLocalFiles,
   collapsedNs,
   onToggleNs,
   expandedTables,
@@ -106,15 +79,6 @@ export function CatalogSidebar({
   onInsertAtCursor,
   onLoadSql,
   onRunSql,
-  canOverrideWorkspace,
-  onOpenWorkspace,
-  notebooksEnabled,
-  canEditNotebooks,
-  serverNotebooks,
-  onOpenServerNotebook,
-  onDeleteServerNotebook,
-  onNewNotebook,
-  onRefreshNotebooks,
   savedQueries,
   onSaveCurrentQuery,
   onExportSavedQueries,
@@ -126,10 +90,7 @@ export function CatalogSidebar({
   onInspectQueryId,
 }: CatalogSidebarProps) {
   const importInputRef = useRef<HTMLInputElement | null>(null);
-  const [quickPath, setQuickPath] = useState("");
-  const [localFilesCollapsed, setLocalFilesCollapsed] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
-  const visibleTabs = getVisibleSidebarTabs(notebooksEnabled);
+  const visibleTabs = getVisibleSidebarTabs();
   const effectiveTab: ExplorerTab = visibleTabs.includes(tab) ? tab : "catalog";
   const needle = filter.trim().toLowerCase();
 
@@ -137,12 +98,18 @@ export function CatalogSidebar({
     try {
       const saved = Number(localStorage.getItem("console.catalog.width"));
       if (saved >= 212 && saved <= 560) return saved;
-    } catch { /* Storage is optional. */ }
+    } catch {
+      /* Storage is optional. */
+    }
     return 272;
   });
   useEffect(() => {
     const timer = setTimeout(() => {
-      try { localStorage.setItem("console.catalog.width", String(width)); } catch { /* Private browsing. */ }
+      try {
+        localStorage.setItem("console.catalog.width", String(width));
+      } catch {
+        /* Private browsing. */
+      }
     }, 120);
     return () => clearTimeout(timer);
   }, [width]);
@@ -153,34 +120,16 @@ export function CatalogSidebar({
   const toggleSearch = (key: string, expanded: boolean) =>
     setOverrides((prev) => ({ ...prev, [key]: !expanded }));
 
-  const filteredLocalFiles = (localFiles?.files ?? []).filter(
-    (f) =>
-      !needle ||
-      f.name.toLowerCase().includes(needle) ||
-      f.rel_path.toLowerCase().includes(needle) ||
-      f.kind.toLowerCase().includes(needle),
-  );
-
-  function runQuickPath() {
-    const uri = normalizeQuickPathInput(quickPath);
-    if (!uri) return;
-    const sql = buildLocalFileSelectSql(uri);
-    onLoadSql(sql);
-    onRunSql(sql);
-    setQuickPath("");
-  }
-
-  const filteredNotebooks = serverNotebooks.filter(
-    (nb) =>
-      !needle ||
-      nb.name.toLowerCase().includes(needle) ||
-      (nb.title?.toLowerCase().includes(needle) ?? false),
-  );
-
   return (
     <aside id="sql-sidebar" className="nb-card relative h-full shrink-0" style={{ width, maxWidth: "55%" }}>
-      <WidthHandle label="Resize catalog" width={width} min={212} max={560}
-        onChange={setWidth} onReset={() => setWidth(272)} />
+      <WidthHandle
+        label="Resize catalog"
+        width={width}
+        min={212}
+        max={560}
+        onChange={setWidth}
+        onReset={() => setWidth(272)}
+      />
       <div
         className="flex items-center gap-0.5 px-2 pt-1.5"
         style={{ borderBottom: "1px solid var(--border-soft)", background: "var(--surface-subtle)" }}
@@ -206,67 +155,10 @@ export function CatalogSidebar({
         />
 
         {effectiveTab === "catalog" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-                {localFiles?.enabled ? `${fmtNum(localFiles.files.length)} files · ` : ""}
-                {fmtNum(catalogGroups.reduce((a, g) => a + g.items.length, 0))} tables
-              </span>
-              <button
-                className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                disabled={!canOverrideWorkspace}
-                title={canOverrideWorkspace ? "Declare ad-hoc mounts or secrets" : "Disabled in read-only mode"}
-                onClick={onOpenWorkspace}
-              >
-                <FolderOpen size={11} />
-                Open workspace
-              </button>
-            </div>
-            <form
-              className="flex items-center gap-1"
-              onSubmit={(e) => {
-                e.preventDefault();
-                runQuickPath();
-              }}
-            >
-              <input
-                id="quick-path-input"
-                className="nb-input mono !h-6 flex-1 !px-2 !text-[11px]"
-                placeholder="Query path or s3:// URI..."
-                value={quickPath}
-                onChange={(e) => setQuickPath(e.target.value)}
-                title="Paste a local file path or object-store URI (s3://, gs://, az://) and press Enter to query"
-              />
-              <button
-                type="submit"
-                className="soft-btn soft-btn-outlined !h-6 !px-1.5 !text-[10.5px]"
-                disabled={!quickPath.trim()}
-                title="Run SELECT * FROM '<path>' LIMIT 100"
-              >
-                <Play size={10} fill="currentColor" />
-              </button>
-            </form>
-          </>
-        )}
-
-        {effectiveTab === "notebooks" && (
           <div className="flex items-center justify-between gap-1.5">
-            <button
-              className="soft-btn soft-btn-outlined !h-6 flex-1 !text-[11px]"
-              disabled={!canEditNotebooks}
-              title={canEditNotebooks ? "Start a multi-cell notebook" : "Disabled in read-only mode"}
-              onClick={onNewNotebook}
-            >
-              <Plus size={11} />
-              New notebook
-            </button>
-            <button
-              className="icon-btn !h-6 !w-6"
-              title="Refresh workspace notebooks"
-              onClick={onRefreshNotebooks}
-            >
-              <RefreshCw size={11} />
-            </button>
+            <span className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+              {fmtNum(catalogGroups.reduce((a, g) => a + g.items.length, 0))} tables
+            </span>
           </div>
         )}
 
@@ -322,191 +214,13 @@ export function CatalogSidebar({
         )}
       </div>
 
-      <div
-        className="flex-1 overflow-y-auto p-2"
-        onDragOver={(e) => {
-          if (effectiveTab !== "catalog") return;
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          setDragOver(false);
-          if (effectiveTab !== "catalog") return;
-          e.preventDefault();
-          const dropped = e.dataTransfer.files?.[0];
-          const textUri = normalizeQuickPathInput(e.dataTransfer.getData("text/plain") || "");
-          if (dropped) {
-            const matched = localFiles?.files.find(
-              (f) => f.name === dropped.name || f.rel_path.endsWith(`/${dropped.name}`),
-            );
-            const targetPath = matched ? matched.path : dropped.name;
-            const sql = buildLocalFileSelectSql(targetPath);
-            onLoadSql(sql);
-            if (matched) onRunSql(sql);
-            else setQuickPath(dropped.name);
-          } else if (textUri) {
-            const sql = buildLocalFileSelectSql(textUri);
-            onLoadSql(sql);
-            onRunSql(sql);
-          }
-        }}
-        style={dragOver ? { outline: "2px dashed var(--accent)", outlineOffset: "-4px" } : undefined}
-      >
+      <div className="flex-1 overflow-y-auto p-2">
         {effectiveTab === "catalog" && (
           <div id="sql-catalog-list" className="flex flex-col gap-1.5">
-            {localFiles?.enabled && (
-              <div
-                id="local-files-browser"
-                className="mb-1 rounded pb-1"
-                style={{ borderBottom: "1px solid var(--border-faint)" }}
-              >
-                <div className="flex items-center gap-1 px-1 py-1">
-                  <button
-                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-[12px] font-bold"
-                    style={{ color: "var(--ink)" }}
-                    onClick={() => setLocalFilesCollapsed((v) => !v)}
-                    title={localFiles.root ?? "Local Files"}
-                  >
-                    {localFilesCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                    <HardDrive size={12} className="shrink-0" style={{ color: "var(--accent)" }} />
-                    <span className="truncate">{localFiles.root_name || "Local Files"}</span>
-                    <span className="mono ml-auto text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                      {filteredLocalFiles.length}
-                      {localFiles.truncated ? "+" : ""}
-                    </span>
-                  </button>
-                  {onRefreshLocalFiles && (
-                    <button
-                      className="icon-btn !h-5 !w-5 shrink-0"
-                      title="Rescan local directory"
-                      onClick={onRefreshLocalFiles}
-                    >
-                      <RefreshCw size={11} />
-                    </button>
-                  )}
-                </div>
-                {!localFilesCollapsed && (
-                  <div className="mt-0.5 flex flex-col gap-0.5 pl-2">
-                    {filteredLocalFiles.length === 0 ? (
-                      <div className="px-2 py-2 text-[11.5px]" style={{ color: "var(--ink-3)" }}>
-                        {localFiles.files.length === 0
-                          ? "No .parquet, .csv, .tsv, .json, .ndjson, .goose, or Iceberg tables in this folder."
-                          : "No local files match this filter."}
-                      </div>
-                    ) : (
-                      filteredLocalFiles.map((file) => {
-                        const badge = fileKindBadge(file.kind);
-                        const selectSql = buildLocalFileSelectSql(file.path);
-                        const describeSql = buildLocalFileDescribeSql(file.path);
-                        const summarizeSql = buildLocalFileSummarizeSql(file.path);
-                        return (
-                          <div
-                            key={file.path}
-                            data-local-file={file.rel_path}
-                            className="group flex min-w-0 items-center gap-1 rounded px-1.5 py-1 hover:bg-[var(--surface-subtle)]"
-                          >
-                            <FileSpreadsheet
-                              size={12}
-                              className="shrink-0"
-                              style={{ color: "var(--ink-muted)" }}
-                            />
-                            <button
-                              className="flex min-w-0 flex-1 flex-col text-left"
-                              title={`Click to query ${file.rel_path} (${fmtBytes(file.size_bytes)})`}
-                              onClick={() => {
-                                onLoadSql(selectSql);
-                                onRunSql(selectSql);
-                              }}
-                            >
-                              <span
-                                className="mono max-w-full truncate text-[12px]"
-                                style={{ color: "var(--ink-2)" }}
-                              >
-                                {file.name}
-                              </span>
-                              {file.rel_path !== file.name && (
-                                <span
-                                  className="mono max-w-full truncate text-[10px]"
-                                  style={{ color: "var(--ink-muted)" }}
-                                >
-                                  {file.rel_path}
-                                </span>
-                              )}
-                            </button>
-                            <div className="catalog-controls">
-                              <div className="catalog-badges flex items-center gap-1">
-                                <span className="mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
-                                  {fmtBytes(file.size_bytes)}
-                                </span>
-                                <span className={`pill !px-1.5 !py-0 !text-[9px] ${badge.tone}`}>
-                                  {badge.label}
-                                </span>
-                              </div>
-                              <div className="catalog-actions flex items-center gap-0.5">
-                                <button
-                                  className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                                  style={{
-                                    background: "var(--accent)",
-                                    color: "var(--accent-ink)",
-                                  }}
-                                  title={`Run SELECT * FROM '${file.rel_path}' LIMIT 100`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onLoadSql(selectSql);
-                                    onRunSql(selectSql);
-                                  }}
-                                >
-                                  Query
-                                </button>
-                                <button
-                                  className="rounded px-1 py-0.5 text-[10px] font-semibold"
-                                  style={{
-                                    background: "var(--surface)",
-                                    border: "1px solid var(--border-soft)",
-                                    color: "var(--ink-2)",
-                                  }}
-                                  title={`Run DESCRIBE '${file.rel_path}'`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onLoadSql(describeSql);
-                                    onRunSql(describeSql);
-                                  }}
-                                >
-                                  DESC
-                                </button>
-                                <button
-                                  className="rounded px-1 py-0.5 text-[10px] font-semibold"
-                                  style={{
-                                    background: "var(--surface)",
-                                    border: "1px solid var(--border-soft)",
-                                    color: "var(--ink-2)",
-                                  }}
-                                  title={`Run SUMMARIZE SELECT * FROM '${file.rel_path}'`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onLoadSql(summarizeSql);
-                                    onRunSql(summarizeSql);
-                                  }}
-                                >
-                                  SUM
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
             {catalogGroups.length === 0 ? (
-              !localFiles?.enabled ? (
-                <div className="p-4 text-center text-[12px]" style={{ color: "var(--ink-3)" }}>
-                  No tables match this filter.
-                </div>
-              ) : null
+              <div className="p-4 text-center text-[12px]" style={{ color: "var(--ink-3)" }}>
+                No tables match this filter.
+              </div>
             ) : (
               catalogGroups.map((grp) => {
                 const collapsed = needle ? overrides["ns:" + grp.ns] === false : !!collapsedNs[grp.ns];
@@ -515,7 +229,7 @@ export function CatalogSidebar({
                     <button
                       className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[12px] font-bold"
                       style={{ color: "var(--ink)" }}
-                      onClick={() => needle ? toggleSearch("ns:" + grp.ns, !collapsed) : onToggleNs(grp.ns)}
+                      onClick={() => (needle ? toggleSearch("ns:" + grp.ns, !collapsed) : onToggleNs(grp.ns))}
                     >
                       {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <span className="truncate">{grp.ns}</span>
@@ -527,11 +241,10 @@ export function CatalogSidebar({
                       <div className="mt-0.5 flex flex-col gap-0.5 pl-3">
                         {grp.items.map((item) => {
                           const hasDetails =
-                            item.fields.length > 0 ||
-                            Boolean(item.location) ||
-                            item.paths.length > 0;
+                            item.fields.length > 0 || Boolean(item.location) || item.paths.length > 0;
                           const isExp = needle
-                            ? overrides["table:" + item.fq] ?? (expandedTables[item.fq] || item.fields.some((f) => matches(f.name)))
+                            ? overrides["table:" + item.fq] ??
+                              (expandedTables[item.fq] || item.fields.some((f) => matches(f.name)))
                             : !!expandedTables[item.fq];
                           const isInspected = inspectedTableFq === item.fq;
                           const storage = storageBadgeForUri(item.location ?? item.paths[0]);
@@ -587,7 +300,10 @@ export function CatalogSidebar({
                                 <div className="catalog-controls">
                                   <div className="catalog-badges flex items-center gap-1">
                                     {storage && (
-                                      <span className="pill !px-1 !py-0 !text-[9px]" title={item.location ?? item.paths[0]}>
+                                      <span
+                                        className="pill !px-1 !py-0 !text-[9px]"
+                                        title={item.location ?? item.paths[0]}
+                                      >
                                         {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
                                         {storage.scheme}
                                       </span>
@@ -680,7 +396,9 @@ export function CatalogSidebar({
                                       title={`Click to insert ${quoteIdent(f.name)} at cursor`}
                                       onClick={() => onInsertAtCursor(quoteIdent(f.name), f.name)}
                                     >
-                                      <span className="truncate">{matches(f.name) ? <mark>{f.name}</mark> : f.name}</span>
+                                      <span className="truncate">
+                                        {matches(f.name) ? <mark>{f.name}</mark> : f.name}
+                                      </span>
                                       <span className="shrink-0 text-[10px]" style={{ color: "var(--syn-fn)" }}>
                                         {f.data_type}
                                       </span>
@@ -700,62 +418,11 @@ export function CatalogSidebar({
           </div>
         )}
 
-        {effectiveTab === "notebooks" && (
-          <div id="sql-notebooks-list" className="flex flex-col gap-1.5">
-            {!canEditNotebooks && (
-              <div
-                className="rounded px-2.5 py-2 text-[11px]"
-                style={{ background: "var(--warn-soft)", color: "var(--warn-text)" }}
-              >
-                Read-only mode: open notebooks and run SELECT queries; create, save, and delete are disabled.
-              </div>
-            )}
-            {filteredNotebooks.length === 0 ? (
-              <div className="p-4 text-center text-[12px]" style={{ color: "var(--ink-3)" }}>
-                {serverNotebooks.length === 0
-                  ? "No workspace notebooks found."
-                  : "No notebooks match this filter."}
-              </div>
-            ) : (
-              filteredNotebooks.map((nb) => (
-                <div
-                  key={nb.name}
-                  className="group flex items-center justify-between gap-1.5 rounded px-2 py-1.5 hover:bg-[var(--surface-subtle)]"
-                >
-                  <button
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    title={`Open ${nb.name}`}
-                    onClick={() => onOpenServerNotebook(nb.name)}
-                  >
-                    <FileCode2 size={13} className="shrink-0" style={{ color: "var(--ink-3)" }} />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[12px] font-semibold" style={{ color: "var(--ink)" }}>
-                        {nb.title || nb.name}
-                      </div>
-                      <div className="mono truncate text-[10px]" style={{ color: "var(--ink-3)" }}>
-                        {nb.name} · {fmtBytes(nb.size_bytes)}
-                      </div>
-                    </div>
-                  </button>
-                  <button
-                    className="icon-btn !h-6 !w-6 shrink-0 opacity-0 group-hover:opacity-100"
-                    disabled={!canEditNotebooks}
-                    title={canEditNotebooks ? `Delete ${nb.name}` : "Disabled in read-only mode"}
-                    onClick={() => onDeleteServerNotebook(nb.name)}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-
         {effectiveTab === "saved" && (
           <div className="flex flex-col gap-1">
             {savedQueries.length === 0 ? (
               <div className="p-4 text-center text-[12px]" style={{ color: "var(--ink-3)" }}>
-                No saved queries yet. Click <strong>Save Active</strong> to bookmark the current worksheet.
+                No saved queries yet. Click <strong>Save Active</strong> to bookmark the current scratchpad tab.
               </div>
             ) : (
               savedQueries.map((s) => (

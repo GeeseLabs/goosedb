@@ -187,25 +187,6 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         .0,
         403
     );
-    for (token, status) in [
-        ("first", 200),
-        ("writer-fixture", 200),
-        ("inactive-fixture", 403),
-    ] {
-        assert_eq!(
-            request(
-                &base,
-                "POST",
-                "/api/v1/workspaces/validate",
-                token,
-                None,
-                Some(json!(""))
-            )
-            .await
-            .0,
-            status
-        );
-    }
     let maintenance = "/api/v1/tables/missing";
     for (method, token, status) in [
         ("GET", "first", 404),
@@ -1005,10 +986,10 @@ read_only=false"#,
             request(
                 &base,
                 "POST",
-                "/api/v1/workspaces/validate",
+                "/api/v1/query",
                 key,
                 None,
-                Some(workspace.clone())
+                Some(json!({"sql":"SELECT 1","workspace":workspace,"dry_run":true}))
             )
             .await
             .0,
@@ -1028,15 +1009,19 @@ read_only=false"#,
             status
         );
     }
-    for (method, path) in [
-        ("GET", "/api/v1/notebooks"),
-        ("POST", "/api/v1/cluster/reload"),
-    ] {
-        assert_eq!(
-            request(&base, method, path, "sql-key", None, None).await.0,
-            403
-        );
-    }
+    assert_eq!(
+        request(
+            &base,
+            "POST",
+            "/api/v1/cluster/reload",
+            "sql-key",
+            None,
+            None
+        )
+        .await
+        .0,
+        403
+    );
     for sql in [
         "SELECT * FROM 's3://unmounted/data.parquet'".to_owned(),
         "SELECT * FROM finance.ledger".to_owned(),

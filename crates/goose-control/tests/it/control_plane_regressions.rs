@@ -310,29 +310,6 @@ fn job_authorization_uses_resolved_tenant() {
     assert_eq!(error.code, ErrorCode::AccessDenied);
 }
 
-#[cfg(unix)]
-#[test]
-fn notebook_read_rejects_fifo_without_a_writer() {
-    let dir = tempfile::tempdir().unwrap();
-    let name = "pipe.goose.sql";
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(dir.path().join(name))
-            .status()
-            .unwrap()
-            .success()
-    );
-    let (send, recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = goose_control::notebooks::test_support::read_notebook(dir.path(), name);
-        send.send(result.unwrap_err().code).unwrap();
-    });
-    assert_eq!(
-        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
-        ErrorCode::AccessDenied
-    );
-}
-
 #[tokio::test]
 async fn iceberg_registration_discovers_metadata_once() {
     let store = Arc::new(mock_s3::MockS3Server::default());
@@ -741,30 +718,50 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
         .unwrap_err();
     assert_eq!(ro_err.code, ErrorCode::AccessDenied);
 
-    // Multi-statement script pre-flight (`check_job_script`) and execution handle CREATE + DELETE.
-    let script_loc = dir.path().join("script_events");
-    let script = format!(
-        "CREATE TABLE script_events (id BIGINT) USING ICEBERG LOCATION '{}'; \
-         INSERT INTO script_events VALUES (1), (2); \
-         DELETE FROM script_events WHERE id = 1",
-        script_loc.display()
+    // Multi-mutation script is rejected by the Single-DML Script Guard; sequential single-mutation
+    // jobs execute CREATE -> INSERT -> DELETE cleanly against a mounted Iceberg catalog.
+    let script_wh = dir.path().join("script_wh");
+    std::fs::create_dir_all(&script_wh).unwrap();
+    let script_control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    let ws = format!(
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
+        script_wh.display()
     );
-    let submitted = control
-        .jobs
-        .submit(control.clone(), JobRequest::sql(script))
+    script_control
+        .reload_workspace(None, Some(&crate::common::workspace(&ws)))
         .unwrap();
-    let finished = control
+    let multi_script = "CREATE TABLE script_events (id BIGINT) USING ICEBERG; \
+         INSERT INTO script_events VALUES (1), (2); \
+         DELETE FROM script_events WHERE id = 1";
+    let multi_err = script_control
         .jobs
-        .wait(&submitted.job_id, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(finished.state, JobState::Succeeded, "{finished:?}");
+        .submit(script_control.clone(), JobRequest::sql(multi_script))
+        .expect_err("multi-mutation script must be rejected");
+    assert_eq!(multi_err.code, ErrorCode::InvalidSql);
+
+    for step in [
+        "CREATE TABLE script_events (id BIGINT) USING ICEBERG",
+        "INSERT INTO script_events VALUES (1), (2)",
+        "DELETE FROM script_events WHERE id = 1",
+    ] {
+        let submitted = script_control
+            .jobs
+            .submit(script_control.clone(), JobRequest::sql(step))
+            .unwrap();
+        let finished = script_control
+            .jobs
+            .wait(&submitted.job_id, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(finished.state, JobState::Succeeded, "{finished:?}");
+    }
     assert_eq!(
-        control
-            .execute_sql(
-                &format!("SELECT id FROM '{}' ORDER BY id", script_loc.display()),
-                Some(10)
-            )
+        script_control
+            .session_overlay()
+            .execute_sql("SELECT id FROM script_events ORDER BY id", Some(10))
             .unwrap()
             .rows,
         vec![vec![json!(2)]]

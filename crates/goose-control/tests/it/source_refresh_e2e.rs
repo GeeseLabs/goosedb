@@ -15,7 +15,6 @@
 //! Refreshing the remote tables of one statement: concurrency, atomic publication, files that
 //! change underneath it, and the planning phase timings it reports.
 
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -25,7 +24,6 @@ use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::PoolConfig;
 use goose_control::RoutingMode;
-use goose_control::notebooks::test_support::collect_source_versions;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
@@ -163,9 +161,15 @@ async fn a_file_replaced_during_the_refresh_yields_the_version_of_its_final_cont
     with_tables(|store, endpoint| {
         let names: Vec<String> = (0..TABLES).map(|table| format!("t{table}")).collect();
         let fingerprints = |control: &ControlPlane| -> Vec<String> {
-            collect_source_versions(control, &names, &BTreeSet::new())
-                .into_iter()
-                .map(|version| version.fingerprint)
+            names
+                .iter()
+                .map(|name| {
+                    control
+                        .catalog
+                        .get_table(name)
+                        .unwrap()
+                        .registration_fingerprint_for_test()
+                })
                 .collect()
         };
         for replace_at in [1, 2] {

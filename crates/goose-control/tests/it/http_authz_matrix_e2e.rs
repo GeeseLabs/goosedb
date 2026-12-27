@@ -39,24 +39,17 @@ async fn route_scope_allowlist() {
     const MAINTAIN: &str = "query:maintain";
     const WRITE: &str = "query:write";
     const ADMIN: &str = "cluster:admin";
-    const OVERRIDE: &str = "workspace:override";
     const ORIGIN: &str = "https://console.example";
     let public: &[&str] = &["public"];
     let worker = &["worker"];
     let jobs = &[READ, MAINTAIN, WRITE, ADMIN];
     let select = r#"{"sql":"SELECT 1","wait_ms":5000}"#;
     let drop_table = r#"{"sql":"DROP TABLE IF EXISTS absent_fixture","wait_ms":5000}"#;
-    let note = r#"{"content":"SELECT 1"}"#;
     for read_only in [false, true] {
         let mutation = |scope| if read_only { vec![] } else { vec![scope] };
         let write = mutation(WRITE);
-        let edit = mutation(ADMIN);
-        let save = mutation("notebook:write");
-        let mut validate = vec![READ, OVERRIDE];
-        validate.extend(mutation(MAINTAIN));
-        validate.extend(&write);
-        // Allowed requests have an exact handler status. Missing workers, an absent
-        // workspace ETag and incomplete worker messages exercise post-auth errors.
+        // Allowed requests have an exact handler status. Missing workers and incomplete
+        // worker messages exercise post-auth errors.
         let cases = [
             ("GET", "/", public, 200, ""),
             ("GET", "/", jobs, 200, ""),
@@ -78,24 +71,8 @@ async fn route_scope_allowlist() {
             ("DELETE", "/api/v1/jobs/{}", jobs, 200, ""),
             ("POST", "/api/v1/uploads?format=csv", &write, 201, "id\n1\n"),
             ("DELETE", "/api/v1/uploads/{}", &write, 204, ""),
-            ("POST", "/api/v1/workspaces/validate", &validate, 200, "{}"),
-            ("GET", "/api/v1/workspace", &[ADMIN], 200, ""),
-            ("PUT", "/api/v1/workspace", &edit, 409, note),
             ("GET", "/api/v1/tables", &[READ], 200, ""),
             ("GET", "/api/v1/tables/{}", &[READ], 200, ""),
-            ("GET", "/api/v1/local-files", &[READ], 200, ""),
-            ("GET", "/api/v1/notebooks", &["notebook:read"], 200, ""),
-            ("GET", "/api/v1/notebooks/", &["notebook:read"], 200, ""),
-            (
-                "POST",
-                "/api/v1/notebooks/check-versions",
-                &["notebook:read"],
-                200,
-                "{}",
-            ),
-            ("GET", "/api/v1/notebooks/{}", &["notebook:read"], 200, ""),
-            ("PUT", "/api/v1/notebooks/{}", &save, 200, note),
-            ("DELETE", "/api/v1/notebooks/{}", &save, 200, ""),
             ("GET", "/api/v1/cluster", &[ADMIN], 200, ""),
             ("POST", "/api/v1/cluster/reload", &[ADMIN], 409, ""),
             ("GET", "/api/v1/workers/{}", &[ADMIN], 404, ""),
@@ -172,13 +149,11 @@ async fn route_scope_allowlist() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("Goosefile.toml");
         std::fs::write(&workspace, "# workspace\n").unwrap();
-        std::fs::write(dir.path().join("test.goose.sql"), "SELECT 1").unwrap();
         let options = JobOptions {
             read_only,
             authenticator: Some(Authenticator::Static(tokens)),
             cluster_auth: BearerToken::new(cluster).unwrap().into(),
             scratch_dir: Some(dir.path().join("scratch")),
-            notebooks_dir: Some(dir.path().into()),
             ..Default::default()
         };
         let control = ControlPlane::new(goose_control::ControlPlaneConfig {
@@ -187,7 +162,7 @@ async fn route_scope_allowlist() {
         })
         .with_job_store(Arc::new(MemoryJobStore::new(16)), options)
         .unwrap()
-        .with_workspace_file(workspace, None);
+        .with_workspace_file(workspace);
         let server = TestHttpServer::start(control).await;
         let mut job = String::new();
         let mut upload = "missing".to_owned();
@@ -196,8 +171,6 @@ async fn route_scope_allowlist() {
                 job.as_str()
             } else if pattern.starts_with("/api/v1/uploads/") {
                 &upload
-            } else if pattern.starts_with("/api/v1/notebooks/") {
-                "test.goose.sql"
             } else if pattern.starts_with("/api/v1/tables/") {
                 "sample.tpch.region"
             } else {

@@ -193,19 +193,50 @@ pub(super) async fn stage(
     inputs: &mut Inputs,
     coordinator: &mut Option<String>,
     format: Option<&str>,
-) -> exn::Result<(), CliError> {
-    for path in inputs.values_mut() {
+) -> exn::Result<BTreeMap<String, String>, CliError> {
+    let mut digests = BTreeMap::new();
+    for (alias, path) in inputs.iter_mut() {
         if format.is_none() && path != "-" && !std::path::Path::new(path).is_file() {
             continue;
         }
         let fmt = input_format(path, format)?;
-        let (id, owner) = remote
+        let (id, owner, sha256) = remote
             .upload(input_file(path)?, &fmt, coordinator.as_deref())
             .await?;
         *coordinator = Some(owner);
         *path = format!("upload:{id}");
+        digests.insert(alias.clone(), sha256);
     }
-    Ok(())
+    Ok(digests)
+}
+
+/// Derives a deterministic `idempotency_key` for a Phase 2 commit job referencing staged uploads,
+/// combining the SQL text, statement index, upload IDs, and verified SHA-256 content digests.
+pub(super) fn upload_commit_idempotency_key(
+    sql: &str,
+    inputs: &Inputs,
+    upload_digests: &BTreeMap<String, String>,
+    statement_index: usize,
+) -> Option<String> {
+    if upload_digests.is_empty() {
+        return None;
+    }
+    let mut hasher = goose_control::StreamingSha256::new();
+    hasher.update(b"goose-upload-commit-v1\0");
+    hasher.update(&(statement_index as u64).to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(sql.as_bytes());
+    for (alias, value) in inputs {
+        hasher.update(b"\0");
+        hasher.update(alias.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+        if let Some(sha256) = upload_digests.get(alias) {
+            hasher.update(b":");
+            hasher.update(sha256.as_bytes());
+        }
+    }
+    Some(format!("upl-{}", &hasher.finalize_hex()[..32]))
 }
 
 pub(super) fn parse_inputs(raw: &[String], remote: bool) -> exn::Result<Inputs, CliError> {

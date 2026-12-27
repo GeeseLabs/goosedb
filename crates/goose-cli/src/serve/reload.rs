@@ -64,19 +64,6 @@ pub(crate) fn watch_extra_paths(files: &ConfigFiles) -> Vec<PathBuf> {
     paths
 }
 
-pub(crate) fn default_notebooks_dir(workspace_path: Option<&str>) -> Option<PathBuf> {
-    workspace_path.and_then(|raw| {
-        if goose_io::is_remote_uri(raw) {
-            return None;
-        }
-        let parent = Path::new(raw)
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        Some(parent.join("notebooks"))
-    })
-}
-
 pub(crate) fn format_restart_warning(fields: &[String]) -> Option<String> {
     if fields.is_empty() {
         return None;
@@ -87,70 +74,25 @@ pub(crate) fn format_restart_warning(fields: &[String]) -> Option<String> {
     ))
 }
 
-pub(crate) fn parse_workspace_candidate(
-    candidate_text: &str,
-    path_opt: Option<&Path>,
-    profile: Option<&str>,
-) -> exn::Result<WorkspaceSpec, ControlError> {
-    if let Some(path) = path_opt {
-        let _ctx = goose_ir::GlobalContext::builder_from_host()
-            .host_file(path, candidate_text)
-            .build()
-            .enter();
-        goose_io::workspace::load_from_path(path, profile, WorkspacePosture::TrustedHost)
-            .map(|loaded| loaded.spec)
-            .map_err(|e| {
-                ControlError::invalid_request(goose_io::redact_uri_in_text(&e.message)).into()
-            })
-    } else {
-        workspace::parse_remote(candidate_text, profile).map_err(|e| {
-            ControlError::invalid_request(goose_io::redact_uri_in_text(&e.message)).into()
-        })
-    }
-}
-
 pub(crate) struct SimpleReloaderConfig {
     pub(crate) label: &'static str,
-    pub(crate) profile: Option<String>,
     pub(crate) warehouse: Option<String>,
 }
 
-/// Installs workspace validator and live reloader callbacks for `ui` and managed `flock` servers.
-pub(crate) fn attach_simple_reloader<V, R>(
+/// Installs live reloader callbacks for `ui` and managed `flock` servers.
+pub(crate) fn attach_simple_reloader<R>(
     control: ControlPlane,
     config: SimpleReloaderConfig,
-    extra_restart_fields: V,
     load_spec: R,
 ) -> ControlPlane
 where
-    V: Fn() -> exn::Result<Vec<String>, CliError> + Send + Sync + 'static,
     R: Fn(Option<&str>) -> exn::Result<(WorkspaceSpec, Vec<String>), CliError>
         + Send
         + Sync
         + 'static,
 {
-    let SimpleReloaderConfig {
-        label,
-        profile,
-        warehouse,
-    } = config;
+    let SimpleReloaderConfig { label, warehouse } = config;
     let reload_target = control.clone();
-    let validator_profile = profile;
-    let control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
-        let restart_required_fields = extra_restart_fields()
-            .map_err(|e| ControlError::invalid_request(goose_io::redact_uri_in_text(&e.message)))?;
-        let spec =
-            parse_workspace_candidate(candidate_text, path_opt, validator_profile.as_deref())?;
-        let warnings = format_restart_warning(&restart_required_fields)
-            .into_iter()
-            .collect();
-        Ok(goose_control::WorkspaceCandidateCheck {
-            spec: Some(spec),
-            memory_limit: None,
-            restart_required_fields,
-            warnings,
-        })
-    }));
 
     control.with_workspace_reloader(Arc::new(move |remote| {
         let (spec, restart_required_fields) = load_spec(remote).map_err(|error| {
@@ -435,31 +377,6 @@ pub(super) async fn serve_workspace(
     extract_workspace_memory_limit(source, path, args, file_memory_limit, error)
 }
 
-fn parse_serve_workspace_text(
-    source: &str,
-    path: &Path,
-    args: &ServeArgs,
-    file_memory_limit: Option<ByteSize>,
-) -> exn::Result<(WorkspaceSpec, Option<usize>), CliError> {
-    let selected = workspace::profile(args.profile.as_deref());
-    let first_attempt = {
-        let _context = goose_ir::GlobalContext::builder_from_host()
-            .host_file(path, source)
-            .build()
-            .enter();
-        goose_io::workspace::load_from_path(
-            path,
-            selected.as_deref(),
-            WorkspacePosture::TrustedHost,
-        )
-    };
-    let error = match first_attempt {
-        Ok(loaded) => return Ok((loaded.spec, None)),
-        Err(error) => CliError::from_io(error),
-    };
-    extract_workspace_memory_limit(source, path, args, file_memory_limit, error)
-}
-
 struct ServeReloadConfig {
     file: config::ServerConfigFile,
     resolved: super::config::ResolvedServeConfig,
@@ -505,50 +422,7 @@ pub(super) fn attach_reloader(
 ) -> ControlPlane {
     // Capture the facade before installing callbacks to avoid reference cycles.
     let target = control.clone();
-    let validator_target = control.clone();
-    let validator_args = args.clone();
-    let validator_dev_secret = dev_secret.clone();
-    let validator_startup = startup_snapshot.clone();
     let runtime = tokio::runtime::Handle::current();
-
-    let control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
-        let load = || -> exn::Result<goose_control::WorkspaceCandidateCheck, CliError> {
-            let reloaded =
-                load_serve_reload_config(&validator_args, validator_dev_secret.as_deref())?;
-            validator_target
-                .check_auth_transition(&reloaded.auth, Some(&reloaded.access))
-                .map_err(CliError::from_control)?;
-
-            let (spec, memory) = if let Some(path) = path_opt {
-                parse_serve_workspace_text(
-                    candidate_text,
-                    path,
-                    &validator_args,
-                    reloaded.file.execution.memory_limit,
-                )?
-            } else {
-                (
-                    workspace::parse_remote(candidate_text, validator_args.profile.as_deref())?,
-                    None,
-                )
-            };
-            let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved);
-            let restart_required_fields = validator_startup.diff(&next_snapshot);
-            let warnings = format_restart_warning(&restart_required_fields)
-                .into_iter()
-                .collect();
-            Ok(goose_control::WorkspaceCandidateCheck {
-                spec: Some(spec),
-                memory_limit: memory,
-                restart_required_fields,
-                warnings,
-            })
-        };
-        load().map_err(|error| {
-            let detail = goose_io::redact_uri_in_text(&error.message);
-            ControlError::invalid_request(detail).into()
-        })
-    }));
 
     control.with_server_reloader(Arc::new(move |snapshot| {
         let load = || -> exn::Result<_, CliError> {
@@ -559,10 +433,7 @@ pub(super) fn attach_reloader(
                     reloaded.file.server.workspace,
                     false,
                 )?;
-                runtime.block_on(workspace::ServerWorkspace::open(
-                    path.as_deref(),
-                    startup_snapshot.read_only,
-                ))?
+                runtime.block_on(workspace::ServerWorkspace::open(path.as_deref()))?
             } else {
                 workspace::ServerWorkspace::default()
             };

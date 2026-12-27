@@ -31,7 +31,6 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { ProfilePlayer } from "./components/ProfilePlayer";
 import { RefreshControl } from "./components/RefreshControl";
-import { getConsoleCapabilities } from "./lib/posture";
 import { fmtBytes, statePillTone } from "./lib/format";
 import { fromJobRecord, type ParsedProfile, parseProfileText } from "./lib/profile";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
@@ -42,7 +41,6 @@ import type {
   CatalogView,
   ClusterResponse,
   JobRecord,
-  LocalFilesResponse,
   PageId,
   Palette,
 } from "./types";
@@ -118,7 +116,6 @@ export function App() {
   const [coordinatorStatus, setCoordinatorStatus] = useState<CoordinatorStatus>("Connecting...");
   const [cluster, setCluster] = useState<ClusterResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
-  const [localFiles, setLocalFiles] = useState<LocalFilesResponse | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
   const [activeProfile, setActiveProfile] = useState<ParsedProfile | null>(null);
@@ -127,13 +124,11 @@ export function App() {
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [workerHistory, setWorkerHistory] = useState<WorkerSamplePoint[]>([]);
 
-  // SQL multi-tab worksheet state
+  // SQL multi-tab browser scratchpad state (persisted in localStorage)
   const [sqlTabs, setSqlTabs] = useState<SqlWorksheetTab[]>(readInitialTabs);
   const [activeTabId, setActiveTabId] = useState<string>(() => readInitialTabs()[0].id);
   const [importedJob, setImportedJob] = useState<JobRecord | null>(null);
   const [importedDockTab, setImportedDockTab] = useState<SqlDockTab | null>(null);
-  const [workspaceText, setWorkspaceText] = useState("");
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const tabSeqRef = useRef(sqlTabs.length + 1);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -210,7 +205,7 @@ export function App() {
     setRefreshing(true);
     if (manual) setPollResetTick((t) => t + 1);
 
-    const { status, hasPayload, tables: tblRes, files: filesRes, jobs: jobRes, cluster: cluRes } =
+    const { status, hasPayload, tables: tblRes, jobs: jobRes, cluster: cluRes } =
       await pollConsole(AbortSignal.any([ctrl.signal, AbortSignal.timeout(10_000)]));
     if (ctrl.signal.aborted || epoch !== authEpochRef.current) return;
     refreshAbortRef.current = null;
@@ -218,7 +213,6 @@ export function App() {
     setCoordinatorStatus(status);
     if (hasPayload) setLastUpdatedMs(Date.now());
     if (tblRes.ok) setCatalog(tblRes.data);
-    if (filesRes.ok) setLocalFiles(filesRes.data);
     if (jobRes.ok) {
       setJobs(jobRes.data.jobs);
       setJobsTotal(jobRes.data.total_count);
@@ -305,8 +299,6 @@ export function App() {
     clearBearerToken();
     refreshAbortRef.current?.abort();
     setHasBearer(false);
-    setWorkspaceText("");
-    setWorkspaceOpen(false);
     setCluster(null);
     setCatalog(null);
     setJobs([]);
@@ -389,7 +381,6 @@ export function App() {
   }
 
   const workerCount = cluster?.workers.length ?? 0;
-  const { canOverrideWorkspace } = getConsoleCapabilities(cluster?.sandbox);
 
   const navItems: {
     id: PageId;
@@ -589,7 +580,7 @@ export function App() {
             {cluster?.sandbox?.read_only && (
               <span
                 className="pill warn shrink-0"
-                title="The server disables writes, worker drain, notebook saves, and online workspace edits. Reload from disk remains available to cluster:admin."
+                title="The server disables writes and worker drain. Reload from disk remains available to cluster:admin."
               >
                 Read-Only
               </span>
@@ -705,7 +696,7 @@ export function App() {
                     tabs={sqlTabs}
                     activeTabId={activeTabId}
                     onSelectTab={setActiveTabId}
-                    onAddTab={() => handleAddTab()}
+                    onAddTab={(initialSql?: string, title?: string) => handleAddTab(initialSql, title)}
                     onRenameTab={handleRenameTab}
                     onDuplicateTab={handleDuplicateTab}
                     onCloseTab={handleCloseTab}
@@ -717,13 +708,7 @@ export function App() {
                       setImportedJob(null);
                       setImportedDockTab(null);
                     }}
-                    workspace={workspaceText}
-                    onWorkspaceChange={setWorkspaceText}
-                    workspaceOpen={workspaceOpen}
-                    onWorkspaceOpenChange={setWorkspaceOpen}
                     catalog={catalog}
-                    localFiles={localFiles}
-                    onRefreshLocalFiles={() => void refreshAll(true)}
                     jobs={jobs}
                     sandbox={cluster?.sandbox ?? null}
                     authEpoch={authEpoch}
@@ -795,14 +780,9 @@ export function App() {
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         catalog={catalog}
-        canOverrideWorkspace={canOverrideWorkspace}
         onNavigate={setPage}
         onSetPalette={setPalette}
         onRefresh={() => void refreshAll(true)}
-        onOpenWorkspace={() => {
-          setWorkspaceOpen(true);
-          setPage("sql");
-        }}
         onQueryTable={handleOpenSql}
       />
 

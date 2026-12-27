@@ -71,8 +71,34 @@ impl Remote {
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
-        self.render_job_results(reference, None, submitted_sql, settings, out)
-            .await
+        let mut confirmed_terminal = false;
+        self.render_waited_job_tracked(
+            reference,
+            submitted_sql,
+            settings,
+            out,
+            &mut confirmed_terminal,
+        )
+        .await
+    }
+
+    pub(crate) async fn render_waited_job_tracked(
+        &self,
+        reference: &JobRef,
+        submitted_sql: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<Option<f64>, CliError> {
+        self.render_job_results_tracked(
+            reference,
+            None,
+            submitted_sql,
+            settings,
+            out,
+            confirmed_terminal,
+        )
+        .await
     }
 
     pub(crate) async fn render_preview(
@@ -83,8 +109,16 @@ impl Remote {
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
-        self.render_job_results(reference, Some((offset, limit)), None, settings, out)
-            .await
+        let mut confirmed_terminal = false;
+        self.render_job_results_tracked(
+            reference,
+            Some((offset, limit)),
+            None,
+            settings,
+            out,
+            &mut confirmed_terminal,
+        )
+        .await
     }
 
     pub async fn fetch_results(
@@ -192,15 +226,18 @@ impl Remote {
         Ok((result, total_job_rows, job_coordinator, stored_sql))
     }
 
-    async fn render_job_results(
+    async fn render_job_results_tracked(
         &self,
         reference: &JobRef,
         page: Option<(usize, usize)>,
         submitted_sql: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
+        confirmed_terminal: &mut bool,
     ) -> exn::Result<Option<f64>, CliError> {
-        let waited = self.wait(reference, settings.editor.color).await?;
+        let waited = self
+            .wait_tracked(reference, settings.editor.color, confirmed_terminal)
+            .await?;
         let (result, total_job_rows, job_coordinator, stored_sql) =
             self.decode_job_output(reference, page, waited).await?;
         if let Some((offset, limit)) = page

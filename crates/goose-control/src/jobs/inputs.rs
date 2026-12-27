@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Binding upstream materialized job results and staged uploads as read-only cell input tables.
+//! Binding upstream materialized job results and staged uploads as read-only job input tables.
 
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ use crate::ControlPlane;
 
 const MAX_INPUTS_PER_JOB: usize = 32;
 
-fn is_valid_cell_alias(alias: &str) -> bool {
+fn is_valid_input_alias(alias: &str) -> bool {
     let mut bytes = alias.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -51,7 +51,7 @@ impl JobManager {
         }
         if req.inputs.len() > MAX_INPUTS_PER_JOB {
             exn::bail!(ControlError::invalid_sql(format!(
-                "Too many cell inputs ({}); maximum is {MAX_INPUTS_PER_JOB}",
+                "Too many job inputs ({}); maximum is {MAX_INPUTS_PER_JOB}",
                 req.inputs.len()
             )));
         }
@@ -97,15 +97,15 @@ impl JobManager {
             };
 
             for alias in req.inputs.keys() {
-                if !is_valid_cell_alias(alias) {
+                if !is_valid_input_alias(alias) {
                     exn::bail!(ControlError::invalid_sql(format!(
-                        "Invalid cell input alias '{alias}': expected SQL identifier [A-Za-z_][A-Za-z0-9_]*"
+                        "Invalid job input alias '{alias}': expected SQL identifier [A-Za-z_][A-Za-z0-9_]*"
                     )));
                 }
                 let lower = alias.to_ascii_lowercase();
                 if !seen_lower.insert(lower) {
                     exn::bail!(ControlError::invalid_sql(format!(
-                        "Duplicate cell input alias '{alias}' (case-insensitive)"
+                        "Duplicate job input alias '{alias}' (case-insensitive)"
                     )));
                 }
                 let conflicts_catalog_view = catalog_view
@@ -141,7 +141,7 @@ impl JobManager {
                     || effective.keys().any(|k| matches_name(k, None, alias));
                 if conflicts {
                     exn::bail!(ControlError::invalid_sql(format!(
-                        "Cell input alias '{alias}' conflicts with an existing table or view in the workspace/catalog; rename the cell to avoid ambiguity"
+                        "Job input alias '{alias}' conflicts with an existing table or view in the workspace/catalog; rename the input alias to avoid ambiguity"
                     )));
                 }
             }
@@ -184,7 +184,7 @@ impl JobManager {
                 exn::bail!(ControlError::new(
                     goose_ir::ErrorCode::Expired,
                     format!(
-                        "Materialized result for cell '{alias}' (job {upstream_id}) has expired or is no longer retained; re-run the upstream cell"
+                        "Materialized result for input '{alias}' (job {upstream_id}) has expired or is no longer retained; re-run the upstream job"
                     ),
                 ));
             };
@@ -192,12 +192,12 @@ impl JobManager {
                 || upstream.owner_subject != control.principal.subject
             {
                 exn::bail!(ControlError::access_denied(format!(
-                    "Upstream job {upstream_id} for cell '{alias}' is not accessible to this caller"
+                    "Upstream job {upstream_id} for input '{alias}' is not accessible to this caller"
                 )));
             }
             if upstream.state != JobState::Succeeded {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job {upstream_id}) is in state {:?}, expected SUCCEEDED",
+                    "Upstream input '{alias}' (job {upstream_id}) is in state {:?}, expected SUCCEEDED",
                     upstream.state
                 )));
             }
@@ -208,18 +208,18 @@ impl JobManager {
             }
             if rows > max_rows || total_rows > max_rows {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job {upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-cell-input-rows`."
+                    "Upstream input '{alias}' (job {upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-input-rows`."
                 )));
             }
             let data = self.results.open(&upstream).map_err(|err| match err {
                 PageError::Expired => ControlError::new(
                     goose_ir::ErrorCode::Expired,
                     format!(
-                        "Materialized result for cell '{alias}' (job {upstream_id}) has expired; re-run the upstream cell"
+                        "Materialized result for input '{alias}' (job {upstream_id}) has expired; re-run the upstream job"
                     ),
                 ),
                 PageError::Io(msg) => ControlError::internal(format!(
-                    "Cannot open materialized result for cell '{alias}' (job {upstream_id}): {msg}"
+                    "Cannot open materialized result for input '{alias}' (job {upstream_id}): {msg}"
                 )),
             })?;
             let bytes = match upstream.result.total_bytes {
@@ -227,7 +227,7 @@ impl JobManager {
                 None if rows == 0 => 0,
                 None => data.actual_bytes().ok_or_else(|| {
                     ControlError::invalid_sql(format!(
-                        "Cannot determine materialized byte size for upstream cell '{alias}' (job {upstream_id}); refusing to bypass byte limit ({max_bytes} bytes)"
+                        "Cannot determine materialized byte size for upstream input '{alias}' (job {upstream_id}); refusing to bypass byte limit ({max_bytes} bytes)"
                     ))
                 })?,
             };
@@ -236,7 +236,7 @@ impl JobManager {
             }
             if bytes > max_bytes || total_bytes > max_bytes {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job {upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-cell-input-bytes`."
+                    "Upstream input '{alias}' (job {upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-input-bytes`."
                 )));
             }
             bound_sources.push((

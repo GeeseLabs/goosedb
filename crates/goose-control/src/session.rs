@@ -67,7 +67,6 @@ impl ControlPlane {
                 .allowed_local_roots
                 .iter()
                 .chain(&cfg.warehouse_dir)
-                .chain(&cfg.local_files_root)
                 .filter_map(|path| path.canonicalize().ok())
                 .collect();
             goose_io::LocationPolicy::confined(roots)
@@ -102,8 +101,6 @@ impl ControlPlane {
             catalog,
             request_generation: None,
             reloader: None,
-            workspace_profile: None,
-            workspace_validator: None,
             reload_lock: Arc::default(),
             operator_runtime: None,
             table_authorizer: None,
@@ -123,7 +120,6 @@ impl ControlPlane {
             spill_dir: cfg.spill_dir,
             remote_spill_uri: cfg.remote_spill_uri,
             slow_query_threshold_ms: cfg.slow_query_threshold_ms,
-            local_files_root: cfg.local_files_root,
             pg_port: cfg.pg_port,
             default_storage_credentials: cfg.default_storage_credentials,
             shuffle_credentials: cfg.shuffle_credentials,

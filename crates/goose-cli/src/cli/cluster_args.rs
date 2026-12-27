@@ -273,8 +273,8 @@ pub struct ServeArgs {
         value_name = "GRANT"
     )]
     pub grants: Vec<String>,
-    /// Restrict API and SQL execution to read-only queries and disable client workspace/notebook
-    /// writes (env: GOOSE_READ_ONLY).
+    /// Restrict API and SQL execution to read-only queries and disable client writes (env:
+    /// GOOSE_READ_ONLY).
     #[arg(help_heading = "Network & Auth", long)]
     pub read_only: bool,
     /// Allow a specific CORS origin. Repeat the option or separate origins with commas.
@@ -327,24 +327,24 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub default_max_scan: Option<ByteSize>,
-    /// Max rows allowed when reusing an upstream notebook cell result (default: 1000000; env:
-    /// GOOSE_MAX_CELL_INPUT_ROWS)
+    /// Max rows allowed when reusing an upstream materialized job result input (default: 1000000;
+    /// env: GOOSE_MAX_INPUT_ROWS)
     #[arg(
         help_heading = "Advanced Tuning",
         long,
         value_name = "ROWS",
         hide_short_help = true
     )]
-    pub max_cell_input_rows: Option<usize>,
-    /// Max logical bytes allowed when reusing an upstream notebook cell result (default: 128MiB;
-    /// env: GOOSE_MAX_CELL_INPUT_BYTES)
+    pub max_input_rows: Option<usize>,
+    /// Max logical bytes allowed when reusing an upstream materialized job result input (default:
+    /// 128MiB; env: GOOSE_MAX_INPUT_BYTES)
     #[arg(
         help_heading = "Advanced Tuning",
         long,
         value_name = "SIZE",
         hide_short_help = true
     )]
-    pub max_cell_input_bytes: Option<ByteSize>,
+    pub max_input_bytes: Option<ByteSize>,
     /// Coordinator query result cache budget; 0 disables it (default: 64MiB, at most 1/16 of the
     /// memory limit; env: GOOSE_RESULT_CACHE_BYTES)
     #[arg(
@@ -362,15 +362,6 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub max_upload_bytes: Option<ByteSize>,
-    /// Directory for saving/loading plain-text `.goose.sql` notebooks (defaults to `<Goosefile
-    /// dir>/notebooks` when `-w` is used; env: GOOSE_NOTEBOOKS_DIR)
-    #[arg(
-        help_heading = "Advanced Tuning",
-        long,
-        value_name = "DIR",
-        hide_short_help = true
-    )]
-    pub notebooks_dir: Option<PathBuf>,
     /// HTTP API + Embedded Console bind address (default: 127.0.0.1:8080; env: GOOSE_HTTP_ADDR)
     #[arg(
         help_heading = "Network & Auth",
@@ -496,7 +487,8 @@ pub struct ServeArgs {
     /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT)
     #[arg(
         help_heading = "Advanced Tuning",
-        long,
+        long = "idle-exit",
+        alias = "idle-exit-secs",
         value_name = "DURATION",
         hide_short_help = true
     )]
@@ -681,7 +673,8 @@ pub struct WorkerArgs {
     /// integer seconds; env: GOOSE_IDLE_EXIT)
     #[arg(
         help_heading = "Advanced Tuning",
-        long,
+        long = "idle-exit",
+        alias = "idle-exit-secs",
         value_name = "DURATION",
         hide_short_help = true
     )]

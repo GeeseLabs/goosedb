@@ -454,7 +454,7 @@ pub(crate) fn bind_file_explore_views(
 }
 
 pub(crate) fn render_dir_inventory(
-    scan: &goose_control::LocalFilesResponse,
+    scan: &crate::local_scan::LocalFilesResponse,
     mode: &crate::repl::ReplSettings,
 ) -> exn::Result<(), crate::error::CliError> {
     use std::io::IsTerminal as _;

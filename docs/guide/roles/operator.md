@@ -43,7 +43,7 @@ goose workspace reload --url "$GOOSE_URL" --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 - **Automatic ConfigMap / file watch (`--watch`):** start `goose serve --watch -w /etc/goose/Goosefile.toml` (also supported on `goose flock up` and `goose ui`). Lightweight 500 ms content-hash/mtime polling automatically handles Kubernetes ConfigMap atomic symlink swaps—invalid TOML logs a warning and keeps the active generation intact.
-- **Online edit in Web Console (`Cluster ⌘3`):** `cluster:admin` operators can inspect the redacted server `Goosefile.toml`, run **Validate / Preview** (`PUT /api/v1/workspace?dry_run=true`), and **Save & Reload** with optimistic digest locking (`409 Conflict` if changed concurrently on disk).
+- **Live reload in Web Console (`Cluster ⌘3`):** After updating the declarative `Goosefile.toml` on disk or remote object storage, `cluster:admin` operators can trigger an atomic reload via **Reload** (`POST /api/v1/cluster/reload`) or let `--watch` / `SIGHUP` apply it automatically.
 
 Always inspect `restart_required_fields` in the reload summary: startup-only fields (`read_only`, `threads`, `drain_timeout`, `idle_exit`, listen addresses) are explicitly reported rather than silently ignored.
 

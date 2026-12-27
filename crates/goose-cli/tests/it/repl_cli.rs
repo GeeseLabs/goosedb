@@ -1852,7 +1852,7 @@ fn copy_files_and_stdin_to_a_remote_catalog() {
             "server.toml",
             "--scratch-dir",
             "scratch",
-            "--max-cell-input-rows",
+            "--max-input-rows",
             "1",
         ],
     );

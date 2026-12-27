@@ -141,23 +141,27 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
             let mut body = vec![0; size.unwrap()];
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
-            let (status, response) = if first.contains("/workspaces/validate ") {
-                if body["defaults"]["catalog"] == "rejected" {
-                    (
-                        "400 Bad Request",
-                        json!({"error":"catalog rejected by coordinator"}),
-                    )
+            let (status, response) =
+                if first.starts_with("POST /api/v1/query ") && body["dry_run"] == true {
+                    if body["workspace"]["defaults"]["catalog"] == "rejected" {
+                        (
+                            "400 Bad Request",
+                            json!({"error":"catalog rejected by coordinator"}),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({"dry_run":true,"default_stage_execution_mode":"auto"}),
+                        )
+                    }
                 } else {
-                    ("200 OK", json!({"declarations":0}))
-                }
-            } else {
-                assert!(first.starts_with("POST /api/v1/jobs "));
-                submissions.push(body["workspace"]["defaults"]["catalog"].clone());
-                (
-                    "200 OK",
-                    json!({"job_id":format!("job_{}", submissions.len())}),
-                )
-            };
+                    assert!(first.starts_with("POST /api/v1/jobs "));
+                    submissions.push(body["workspace"]["defaults"]["catalog"].clone());
+                    (
+                        "200 OK",
+                        json!({"job_id":format!("job_{}", submissions.len())}),
+                    )
+                };
             let reply = response.to_string();
             let wire = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",

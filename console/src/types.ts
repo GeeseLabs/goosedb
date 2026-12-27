@@ -17,73 +17,12 @@ export interface SandboxPosture {
   scratch_enabled: boolean;
   job_store_tier: string;
   object_cache_enabled: boolean;
-  max_cell_input_rows: number;
-  max_cell_input_bytes: number;
-  notebooks_enabled: boolean;
+  max_input_rows: number;
+  max_input_bytes: number;
 }
 
 export interface LocalEngineStatus {
   threads: number;
-  local_files_root?: string | null;
-}
-
-export interface LocalDataFile {
-  name: string;
-  rel_path: string;
-  path: string;
-  kind: string;
-  size_bytes: number;
-  modified_ms?: number | null;
-}
-
-export interface LocalFilesResponse {
-  enabled: boolean;
-  root: string | null;
-  root_name: string | null;
-  files: LocalDataFile[];
-  truncated: boolean;
-}
-
-export interface SourceVersionDto {
-  table: string;
-  kind: string;
-  location?: string | null;
-  snapshot_id?: number | null;
-  etag?: string | null;
-  mtime_ms?: number | null;
-  size_bytes?: number | null;
-  fingerprint: string;
-}
-
-export interface SourceVersionDriftDto {
-  table: string;
-  kind: string;
-  status?: "changed" | "unknown";
-  previous_fingerprint: string;
-  current_fingerprint?: string | null;
-  previous_snapshot_id?: number | null;
-  current_snapshot_id?: number | null;
-  reason: string;
-}
-
-export interface NotebookMetaDto {
-  name: string;
-  title?: string | null;
-  updated_at_ms: number;
-  size_bytes: number;
-}
-
-export interface NotebookListResponse {
-  enabled: boolean;
-  notebooks: NotebookMetaDto[];
-}
-
-export interface NotebookFileResponse {
-  etag: string;
-  name: string;
-  content: string;
-  updated_at_ms: number;
-  size_bytes: number;
 }
 
 export interface CacheStats {
@@ -150,31 +89,6 @@ export interface ClusterReloadResponse {
   cluster_tokens: number;
   restart_required_fields?: string[];
   warnings?: string[];
-}
-
-export interface WorkspaceDocumentResponse {
-  editable: boolean;
-  path_basename: string | null;
-  content: string;
-  etag: string;
-  has_auth_section: boolean;
-  read_only: boolean;
-  has_redacted_secrets?: boolean;
-}
-
-export interface WorkspaceChangeDto {
-  kind: "added" | "modified" | "removed" | string;
-  section: string;
-  name: string;
-}
-
-export interface PutWorkspaceResponse extends ClusterReloadResponse {
-  valid: boolean;
-  saved: boolean;
-  dry_run: boolean;
-  etag: string;
-  changes: WorkspaceChangeDto[];
-  diff: string;
 }
 
 export interface FieldDto {
@@ -409,35 +323,7 @@ export interface SinkCommitSummary {
   snapshot_id?: number | null;
 }
 
-export interface WorkspacePlanMount {
-  name: string;
-  kind: string;
-  uri: string;
-  auth: string;
-  tables: string[] | null;
-  deferred_fields: string[];
-}
-
-export interface WorkspacePlanSecret {
-  name: string;
-  kind: string;
-  scope: string | null;
-  sources: string[];
-  deferred_fields: string[];
-}
-
-export interface WorkspacePlan {
-  catalog: string | null;
-  mounts: WorkspacePlanMount[];
-  secrets: WorkspacePlanSecret[];
-}
-
-export interface WorkspaceValidationResponse {
-  declarations: number;
-  default_stage_execution_mode?: string;
-  plan?: WorkspacePlan;
-  formatted?: string;
-}
+export type WriteOrigin = "adhoc" | "override" | { managed: string };
 
 export interface SqlLocation {
   primary: { start: number; end: number };
@@ -448,6 +334,8 @@ export interface SqlLocation {
 export interface JobRecord {
   sql_location?: SqlLocation | null;
   job_id: string;
+  write_origin?: WriteOrigin;
+  idempotency_key?: string | null;
   ephemeral?: boolean;
   owner_subject?: string;
   tenant_id?: string;
@@ -482,7 +370,6 @@ export interface JobRecord {
   error?: string | null;
   error_code?: string | null;
   explain_text?: string | null;
-  source_versions?: SourceVersionDto[];
 }
 
 export interface JobsListResponse {

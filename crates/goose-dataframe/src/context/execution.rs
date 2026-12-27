@@ -247,13 +247,27 @@ impl SessionContext {
         &self.write_origin
     }
 
+    pub fn set_iceberg_idempotency_key(&mut self, key: Option<String>) {
+        self.iceberg_idempotency_key = key;
+    }
+
+    pub fn iceberg_idempotency_key(&self) -> Option<&str> {
+        self.iceberg_idempotency_key.as_deref()
+    }
+
     pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
         match &mut statement {
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
             } if spec.format == goose_ir::SinkFormat::Iceberg => {
-                spec.options.write_origin = self.write_origin.clone()
+                spec.options.write_origin = self.write_origin.clone();
+                if spec.options.iceberg_idempotency_key().is_none()
+                    && let Some(key) = self.iceberg_idempotency_key.as_deref()
+                {
+                    spec.options =
+                        std::mem::take(&mut spec.options).with_iceberg_idempotency_key(key);
+                }
             }
             SqlStatement::CreateTable {
                 options,

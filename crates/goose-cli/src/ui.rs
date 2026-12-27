@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Thin local-only preset over `serve --open` that mounts a target file, directory, or catalog
+//! into an ephemeral in-memory `WorkspaceSpec` on loopback and opens the embedded Runtime Console.
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -27,7 +30,7 @@ use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
-use goose_control::scan_local_data_files;
+use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::WorkspaceSpec;
 
 use crate::cli::UiArgs;
@@ -98,7 +101,7 @@ pub fn resolve_ui_config(
 }
 
 struct ResolvedMount {
-    files_root: PathBuf,
+    root: PathBuf,
     warehouse_location: Option<String>,
     focused_file: Option<PathBuf>,
 }
@@ -115,9 +118,8 @@ fn resolve_ui_mount(
             let cwd = std::env::current_dir().map_err(|e| {
                 CliError::invalid_arg(format!("Cannot read current directory: {e}"))
             })?;
-            let files_root = cwd.canonicalize().unwrap_or(cwd);
             return Ok(ResolvedMount {
-                files_root,
+                root: cwd.canonicalize().unwrap_or(cwd),
                 warehouse_location: Some(catalog),
                 focused_file: None,
             });
@@ -127,7 +129,7 @@ fn resolve_ui_mount(
         let canonical = dir.canonicalize().unwrap_or(dir);
         let canon_str = canonical.to_string_lossy().into_owned();
         return Ok(ResolvedMount {
-            files_root: canonical,
+            root: canonical,
             warehouse_location: Some(canon_str),
             focused_file: None,
         });
@@ -152,7 +154,7 @@ fn resolve_ui_mount(
 
     if canonical.is_dir() {
         Ok(ResolvedMount {
-            files_root: canonical,
+            root: canonical,
             warehouse_location: None,
             focused_file: None,
         })
@@ -162,11 +164,50 @@ fn resolve_ui_mount(
             .map(Path::to_path_buf)
             .ok_or_else(|| CliError::invalid_arg("Cannot determine parent directory for file"))?;
         Ok(ResolvedMount {
-            files_root: parent,
+            root: parent,
             warehouse_location: None,
             focused_file: Some(canonical),
         })
     }
+}
+
+/// Overlays the local target file or directory onto an ephemeral in-memory `WorkspaceSpec` so
+/// tables and views appear directly in `GET /api/v1/tables` without exposing host filesystem scans.
+fn mount_local_target(
+    spec: &mut WorkspaceSpec,
+    mount: &ResolvedMount,
+    read_only: bool,
+) -> exn::Result<(), CliError> {
+    if mount.warehouse_location.is_some() {
+        return Ok(());
+    }
+    let root_uri = mount.root.to_string_lossy().into_owned();
+    if !spec.catalogs.contains_key("local") {
+        let inferred = goose_io::mounts::MountSpec::new(
+            &root_uri,
+            Some("local".into()),
+            [],
+            &goose_io::LocationPolicy::default(),
+        )
+        .map_err(CliError::from_io)?;
+        let mut catalog =
+            CatalogSpec::from_location(inferred.kind, root_uri).map_err(CliError::from_io)?;
+        if read_only {
+            match &mut catalog {
+                CatalogSpec::Directory { read_only: ro, .. }
+                | CatalogSpec::Iceberg { read_only: ro, .. }
+                | CatalogSpec::IcebergRest { read_only: ro, .. } => *ro = true,
+                _ => {}
+            }
+        }
+        spec.catalogs.insert("local".into(), catalog);
+        spec.defaults.catalog.get_or_insert_with(|| "local".into());
+    }
+    if let Some(file) = &mount.focused_file {
+        let escaped = file.to_string_lossy().replace('\'', "''");
+        crate::cli::bind_file_explore_views(spec, file, &format!("'{escaped}'"));
+    }
+    Ok(())
 }
 
 async fn bind_loopback_http(
@@ -257,11 +298,8 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         .profile
         .clone()
         .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
-    let binding =
-        crate::workspace::ServerWorkspace::open(workspace_arg.as_deref(), resolved.read_only)
-            .await?;
-    let has_workspace = workspace_arg.is_some();
-    let workspace_spec = if has_workspace {
+    let binding = crate::workspace::ServerWorkspace::open(workspace_arg.as_deref()).await?;
+    let mut workspace_spec = if workspace_arg.is_some() {
         crate::workspace::load_server(
             workspace_arg.as_deref(),
             profile_arg.as_deref(),
@@ -271,11 +309,10 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     } else {
         WorkspaceSpec::default()
     };
-    let startup_cell_rows = goose_control::DEFAULT_MAX_INPUT_ROWS;
-    let startup_cell_bytes = goose_control::DEFAULT_MAX_INPUT_BYTES;
+    mount_local_target(&mut workspace_spec, &mount, resolved.read_only)?;
+
     #[cfg(unix)]
     let hup = serve::reload::register_hangup()?;
-    let notebooks_dir = serve::reload::default_notebooks_dir(workspace_arg.as_deref());
     let threads = resolved.threads;
     let memory_limit_bytes = resolved.memory_limit_bytes;
     let warehouse_dir = prepare_local_warehouse(mount.warehouse_location.as_deref(), true)?;
@@ -288,8 +325,7 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let config = ControlPlaneConfig {
         mode: "ui".into(),
         allow_local_paths: false,
-        allowed_local_roots: vec![mount.files_root.clone()],
-        local_files_root: Some(mount.files_root.clone()),
+        allowed_local_roots: vec![mount.root.clone()],
         num_threads: threads,
         memory_limit_bytes,
         warehouse_dir,
@@ -297,22 +333,19 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         spill_dir,
         ..Default::default()
     };
-    let control = binding.attach(ControlPlane::new(config), profile_arg.as_deref());
-    if mount.warehouse_location.is_some() || has_workspace {
-        serve::reload_workspace_blocking(
-            control.clone(),
-            mount.warehouse_location.clone(),
-            workspace_spec,
-        )
-        .await?;
-    }
+    let control = binding.attach(ControlPlane::new(config));
+    serve::reload_workspace_blocking(
+        control.clone(),
+        mount.warehouse_location.clone(),
+        workspace_spec,
+    )
+    .await?;
 
     let jobs = JobOptions {
         read_only: resolved.read_only,
-        max_input_rows: startup_cell_rows,
-        max_input_bytes: startup_cell_bytes,
+        max_input_rows: goose_control::DEFAULT_MAX_INPUT_ROWS,
+        max_input_bytes: goose_control::DEFAULT_MAX_INPUT_BYTES,
         scratch_dir: resolved.scratch_dir.clone(),
-        notebooks_dir,
         ..Default::default()
     };
     let control = control
@@ -324,22 +357,19 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
 
     let startup_cfg = resolved.clone();
     let ui_args_shared = Arc::new(args);
-    let validator_args = ui_args_shared.clone();
-    let validator_startup = startup_cfg.clone();
     let reload_args = ui_args_shared.clone();
     let reload_profile = profile_arg.clone();
+    let reload_mount = ResolvedMount {
+        root: mount.root.clone(),
+        warehouse_location: mount.warehouse_location.clone(),
+        focused_file: mount.focused_file.clone(),
+    };
     let reload_rt = tokio::runtime::Handle::current();
     let control = serve::reload::attach_simple_reloader(
         control,
         serve::reload::SimpleReloaderConfig {
-            label: "Workbench",
-            profile: profile_arg,
+            label: "Console",
             warehouse: mount.warehouse_location.clone(),
-        },
-        move || {
-            let file = config::layers::Settings::load(&validator_args.files, false)?.file;
-            let next_cfg = resolve_ui_config(&validator_args, &file)?;
-            Ok(validator_startup.diff_startup(&next_cfg))
         },
         move |remote| {
             let file = config::layers::Settings::load(&reload_args.files, false)?.file;
@@ -349,7 +379,7 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
                 .clone()
                 .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
                 .or_else(|| file.server.workspace.clone());
-            let spec = if ws_arg.is_some() {
+            let mut spec = if ws_arg.is_some() {
                 reload_rt.block_on(crate::workspace::load_server(
                     ws_arg.as_deref(),
                     reload_profile.as_deref(),
@@ -358,6 +388,7 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
             } else {
                 WorkspaceSpec::default()
             };
+            mount_local_target(&mut spec, &reload_mount, startup_cfg.read_only)?;
             Ok((spec, startup_cfg.diff_startup(&next_cfg)))
         },
     );
@@ -371,13 +402,6 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let url = format!("http://{bound}/");
     control.set_coordinator_http_url(format!("http://{bound}"));
 
-    let discovered = scan_local_data_files(&mount.files_root);
-    let file_note = match discovered.files.len() {
-        0 => "no local data files found yet".to_owned(),
-        1 => "1 data file discovered".to_owned(),
-        n if discovered.truncated => format!("{n}+ data files discovered"),
-        n => format!("{n} data files discovered"),
-    };
     let focused_note = mount
         .focused_file
         .as_ref()
@@ -396,13 +420,13 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     // after reading the URL trigger graceful drain and cleanup.
     let shutdown_signal = ShutdownSignal::install();
     eprintln!(
-        "GooseDB {} local workbench (loopback only):\n\
+        "GooseDB {} local console (loopback only):\n\
          \x20 URL        : {url}\n\
-         \x20 Directory  : {} ({file_note}){focused_note}\n\
+         \x20 Mounted    : {}{focused_note}\n\
          \x20 Engine     : {threads} threads, {memory_label} memory ({spill_note})\n\
          \x20 Press Ctrl+C to stop.",
         env!("CARGO_PKG_VERSION"),
-        mount.files_root.display(),
+        mount.root.display(),
     );
 
     let mut browser_child = if !ui_args_shared.no_open {
@@ -432,7 +456,7 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
             res
         }
         _ = shutdown_signal.wait() => {
-            eprintln!("Shutting down GooseDB local workbench...");
+            eprintln!("Shutting down GooseDB local console...");
             crate::serve::drain_coordinator(&control, UI_DRAIN_TIMEOUT).await;
             shutdown.request_shutdown();
             server_fut.await

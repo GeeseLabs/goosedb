@@ -86,23 +86,29 @@ fn goose_ui_starts_loopback_discovers_files_and_runs_queries() {
         let html_body = html.text().await.unwrap();
         assert!(html_body.contains("<!doctype html>") || html_body.contains("<!DOCTYPE html>"));
 
-        // 2. Local file discovery returns sales.csv
-        let files: Value = client
+        // 2. `/api/v1/local-files` is removed (returns 404); files are mounted in catalog `local`.
+        let local_files_resp = client
             .get(format!("{base}/api/v1/local-files"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_files_resp.status(), 404);
+
+        let tables: Value = client
+            .get(format!("{base}/api/v1/tables"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(files["enabled"], true);
-        let sales_entry = files["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["rel_path"] == "sales.csv")
-            .expect("sales.csv discovered");
-        let sales_path = sales_entry["path"].as_str().unwrap();
+        let has_sales = tables["catalogs"]["local"].as_array().is_some_and(|m| {
+            m.iter()
+                .any(|v| v.as_str().is_some_and(|s| s.ends_with("sales")))
+        });
+        assert!(has_sales, "expected local.sales in catalog mount: {tables}");
+        let sales_path = sales_csv.canonicalize().unwrap();
+        let sales_path = sales_path.to_str().unwrap();
 
         // 3. Cluster status reports local ui mode + 512M memory limit
         let cluster: Value = client

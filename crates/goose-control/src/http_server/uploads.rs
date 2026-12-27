@@ -75,7 +75,7 @@ async fn receive(
     length: Option<u64>,
     limit: u64,
     tx: goose_io::IoSender<Vec<u8>>,
-) -> Result<u64, ReceiveError> {
+) -> Result<(u64, String), ReceiveError> {
     let bad = || ReceiveError::Http(bad_upload_body());
     let large = || ReceiveError::Http(upload_too_large());
     if req
@@ -93,6 +93,7 @@ async fn receive(
         AsyncReadExt::chain(std::io::Cursor::new(prefix), socket),
     );
     let mut total = 0;
+    let mut hasher = crate::jobs::StreamingSha256::new();
     loop {
         let size = if let Some(len) = length {
             len
@@ -122,6 +123,7 @@ async fn receive(
                 .map_err(|_| bad())?
                 .map_err(|_| bad())?;
             remaining -= buf.len() as u64;
+            hasher.update(&buf);
             tx.send(buf).await.map_err(|_| ReceiveError::StageClosed)?;
         }
         if length.is_some() {
@@ -145,7 +147,7 @@ async fn receive(
     tx.send(Vec::new())
         .await
         .map_err(|_| ReceiveError::StageClosed)?;
-    Ok(total)
+    Ok((total, hasher.finalize_hex()))
 }
 
 pub(super) async fn route(
@@ -183,6 +185,18 @@ pub(super) async fn route(
     }) else {
         return HttpOut::error(&ControlError::invalid_request("Unsupported upload format"));
     };
+    let expected_sha256 = match req.headers.get("x-content-sha256") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return HttpOut::error(&ControlError::invalid_request(
+                    "X-Content-SHA256 must be a 64-character hex SHA-256 digest",
+                ));
+            }
+            Some(trimmed.to_ascii_lowercase())
+        }
+        None => None,
+    };
     let limit = jobs.upload_limit();
     let length = match req.headers.get("content-length") {
         Some(v) => match v.parse::<u64>() {
@@ -211,8 +225,8 @@ pub(super) async fn route(
     });
     let received = receive(req, socket, prefix, length, limit, tx).await;
     let result = stage.await;
-    let bytes = match received {
-        Ok(n) => n,
+    let (bytes, sha256) = match received {
+        Ok(pair) => pair,
         Err(ReceiveError::Http(e)) => return e,
         Err(ReceiveError::StageClosed) => {
             return match result {
@@ -221,11 +235,23 @@ pub(super) async fn route(
             };
         }
     };
-    let upload = match result {
+    let mut upload = match result {
         Ok(Ok(upload)) => upload,
         Ok(Err(e)) => return HttpOut::error(&e),
         Err(_) => return HttpOut::error(&ControlError::internal("Upload failed")),
     };
+    if let Some(expected) = expected_sha256
+        && expected != sha256
+    {
+        drop(upload);
+        return HttpOut::error_with_status(
+            422,
+            &ControlError::invalid_request(format!(
+                "X-Content-SHA256 mismatch: expected {expected}, got {sha256}"
+            )),
+        );
+    }
+    upload.sha256 = sha256.clone();
     let expires = upload.expires;
     if let Err(e) = jobs
         .uploads
@@ -235,6 +261,13 @@ pub(super) async fn route(
     }
     HttpOut::json(
         201,
-        &json!({"upload_id":id,"coordinator_id":jobs.coordinator_id,"format":format,"bytes":bytes,"expires_at_ms":expires}),
+        &json!({
+            "upload_id": id,
+            "coordinator_id": jobs.coordinator_id,
+            "format": format,
+            "bytes": bytes,
+            "sha256": sha256,
+            "expires_at_ms": expires
+        }),
     )
 }

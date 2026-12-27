@@ -335,7 +335,7 @@ impl WorkbenchApp {
                 let Some(dir) = self.cwd.as_deref() else {
                     return;
                 };
-                let scan = goose_control::scan_local_data_files(dir);
+                let scan = crate::local_scan::scan_local_data_files(dir);
                 if scan.files.is_empty() {
                     return;
                 }

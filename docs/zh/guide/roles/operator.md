@@ -43,7 +43,7 @@ goose workspace reload --url "$GOOSE_URL" --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 - **自动监听文件变更（`--watch`）：** 启动 `goose serve --watch -w /etc/goose/Goosefile.toml`（`goose flock up` 与 `goose ui` 同样支持）。500 ms 轻量内容哈希/mtime 轮询天然兼容 Kubernetes ConfigMap 原子 symlink 切换；遇到语法错误的 TOML 仅记告警日志并保留旧配置。
-- **Web Console 在线编辑（`Cluster ⌘3`）：** 具备 `cluster:admin` 权限的运维人员可查看脱敏后的服务端 `Goosefile.toml`，先点 **Validate / Preview**（`PUT /api/v1/workspace?dry_run=true`），再执行带乐观锁校验（`expected_digest`，并发修改返回 `409 Conflict`）的 **Save & Reload**。
+- **Web Console 触发重载（`Cluster ⌘3`）：** 运维人员在磁盘或对象存储更新声明式 `Goosefile.toml` 后，可通过 **Reload**（`POST /api/v1/cluster/reload`）或 `--watch` / `SIGHUP` 原子化热加载新配置。
 
 每次重载后注意检查返回的 `restart_required_fields`：启动期不可热更字段（如 `read_only`、`threads`、`drain_timeout`、`idle_exit`、监听地址）会明确提示，绝不静默吞掉。
 

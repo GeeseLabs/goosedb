@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { fmtBytes, fmtMs, fmtNum, fmtPrunedFiles, tokenizePlan, tokenizeSql } from "../lib/format";
-import { summarizeExecutionTelemetry } from "../lib/localFiles";
+import { summarizeExecutionTelemetry } from "../lib/telemetry";
 import { extractExchangeId, heatStrokeColor, summarizeShuffle } from "../lib/shuffleHeatmap";
 import type { JobRecord, ProfileNodeDto, RboTraceDto, SandboxPosture } from "../types";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";

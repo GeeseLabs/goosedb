@@ -64,7 +64,7 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
             "read_only": options.read_only, "dry_run": true,
             "endpoints": {
                 "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs",
-                "tables": "GET /api/v1/tables", "local_files": "GET /api/v1/local-files",
+                "tables": "GET /api/v1/tables",
                 "describe": "GET /api/v1/tables/{name}"
             },
             "limits": {
@@ -174,6 +174,23 @@ pub(super) fn parse_submission(
     Ok((request, options))
 }
 
+fn effective_timeout_wait_ms(request: &JobRequest, control: &ControlPlane) -> Option<u64> {
+    let workspace_timeout = request
+        .workspace
+        .as_ref()
+        .and_then(|spec| goose_dataframe::context::workspace_limits(spec).timeout_ms);
+    request
+        .limits
+        .timeout_ms
+        .into_iter()
+        .chain(workspace_timeout)
+        .chain(control.jobs.options.default_timeout_ms)
+        .chain(control.principal.quota.max_timeout_ms)
+        .chain(request.sandbox.timeout_ms)
+        .min()
+        .map(|t| t.saturating_add(TIMEOUT_WAIT_GRACE_MS))
+}
+
 pub(super) fn effective_wait_ms(
     requested: Option<u64>,
     default_ms: u64,
@@ -181,14 +198,7 @@ pub(super) fn effective_wait_ms(
     control: &ControlPlane,
 ) -> u64 {
     let base = requested.unwrap_or(default_ms).min(MAX_WAIT_MS);
-    let timeout_bound = request
-        .limits
-        .timeout_ms
-        .into_iter()
-        .chain(control.jobs.options.default_timeout_ms)
-        .chain(control.principal.quota.max_timeout_ms)
-        .min()
-        .map(|t| t.saturating_add(TIMEOUT_WAIT_GRACE_MS));
+    let timeout_bound = effective_timeout_wait_ms(request, control);
     timeout_bound.map_or(base, |bound| base.min(bound))
 }
 
@@ -198,6 +208,12 @@ pub(super) async fn run_dry_run(
 ) -> exn::Result<HttpOut, ControlError> {
     let ctrl = control.clone();
     spawn_checked("Query planning failed", move || {
+        let default_stage_execution_mode = ctrl
+            .catalog
+            .read_session()
+            .config()
+            .stage_execution_mode
+            .as_str();
         let preview = ctrl.jobs.dry_run(&ctrl, request)?;
         let schema: Vec<_> = crate::catalog::schema_to_field_dtos(&preview.schema)
             .iter()
@@ -209,7 +225,8 @@ pub(super) async fn run_dry_run(
                 &json!({
                     "dry_run": true, "schema": schema, "read_only": preview.read_only,
                     "estimated_scan_bytes": preview.bytes, "estimated_rows": preview.rows,
-                    "plan_summary": summary
+                    "plan_summary": summary,
+                    "default_stage_execution_mode": default_stage_execution_mode
                 }),
             )
         };
@@ -273,7 +290,17 @@ async fn execute(
     if options.dry_run {
         return run_dry_run(control, request).await;
     }
-    let wait_ms = effective_wait_ms(request.wait_ms, 5_000, &request, control);
+    // Synchronous `/api/v1/query` waits until completion (bounded by the effective query execution
+    // timeout + grace) when `wait_ms` is omitted; an explicit `wait_ms` preserves short-poll `202`.
+    let wait_budget = match request.wait_ms {
+        Some(ms) => Some(Duration::from_millis(effective_wait_ms(
+            Some(ms),
+            0,
+            &request,
+            control,
+        ))),
+        None => effective_timeout_wait_ms(&request, control).map(Duration::from_millis),
+    };
     let ctrl = control.clone();
     let mut job = spawn_checked("Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
@@ -281,13 +308,15 @@ async fn execute(
     .await?;
     let elapsed =
         Duration::from_nanos(crate::cluster::monotonic_now_ns().saturating_sub(started_ns));
-    let wait = Duration::from_millis(wait_ms).saturating_sub(elapsed);
-    if !wait.is_zero() && !job.state.terminal() {
-        job = control
-            .jobs
-            .wait(&job.job_id, wait)
-            .await
-            .ok_or_else(|| ControlError::expired("Job expired"))?;
+    if !job.state.terminal() {
+        let remaining = wait_budget.map(|budget| budget.saturating_sub(elapsed));
+        if remaining.is_none_or(|wait| !wait.is_zero()) {
+            job = control
+                .jobs
+                .wait_optional(&job.job_id, remaining)
+                .await
+                .ok_or_else(|| ControlError::expired("Job expired"))?;
+        }
     }
     if !job.state.terminal() {
         return Ok(HttpOut::json(

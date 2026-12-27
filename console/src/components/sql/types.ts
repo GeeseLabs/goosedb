@@ -1,5 +1,4 @@
 import type { EditorIssue } from "../../lib/editorIssue";
-import type { NotebookCell } from "../../lib/notebook";
 import type { ParamEntry } from "../../lib/sql";
 import type { TableSummaryTarget } from "../../lib/tableSummary";
 import type { JobRecord, StageExecutionMode } from "../../types";
@@ -38,7 +37,7 @@ export interface SucceededStatementResult {
 }
 
 export type SqlDockTab = "results" | "stats" | "profile" | "rbo" | "plans";
-export type ExplorerTab = "catalog" | "notebooks" | "saved" | "history";
+export type ExplorerTab = "catalog" | "saved" | "history";
 
 export interface TabExecutionState {
   dockTab: SqlDockTab;
@@ -55,13 +54,6 @@ export interface TabExecutionState {
   limits: TabLimits;
 }
 
-export interface TabNotebookMeta {
-  firstCellName?: string;
-  title?: string;
-  filename?: string;
-  forceNotebook?: boolean;
-}
-
 export interface CatalogGroup {
   ns: string;
   items: TableSummaryTarget[];
@@ -70,15 +62,6 @@ export interface CatalogGroup {
 export const DEFAULT_LIMITS: TabLimits = { timeoutMs: "", memoryLimit: "", maxScanBytes: "" };
 
 export const SAVED_QUERIES_KEY = "goose_console_saved_queries";
-export const TAB_CELLS_KEY = "goose_console_tab_cells";
-export const TAB_NOTEBOOK_META_KEY = "goose_console_tab_notebook_meta";
-
-export const WORKSPACE_TEMPLATES: { label: string; dsl: string }[] = [
-  { label: "+ Iceberg", dsl: '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://bucket/warehouse"' },
-  { label: "+ Directory", dsl: '[catalogs.events]\ntype = "directory"\nuri = "s3://bucket/events"' },
-  { label: "+ Sample", dsl: '[catalogs.tpch]\ntype = "sample"\ndataset = "tpch"' },
-  { label: "+ View", dsl: '[views.example]\nsql = "SELECT 1 AS id"' },
-];
 
 export function defaultTabState(): TabExecutionState {
   return {
@@ -98,13 +81,10 @@ export function defaultTabState(): TabExecutionState {
 }
 
 /**
- * Determine visible tabs for the collapsible SQL left sidebar.
- * Notebooks tab is hidden when the server explicitly sets notebooks_enabled === false.
+ * Visible tabs for the collapsible SQL left sidebar.
  */
-export function getVisibleSidebarTabs(notebooksEnabled?: boolean | null): ExplorerTab[] {
-  return notebooksEnabled === false
-    ? ["catalog", "saved", "history"]
-    : ["catalog", "notebooks", "saved", "history"];
+export function getVisibleSidebarTabs(): ExplorerTab[] {
+  return ["catalog", "saved", "history"];
 }
 
 export function lineNumberAtOffset(doc: string, offset: number | null): number | null {
@@ -126,18 +106,6 @@ function readStoredJson<T>(key: string, fallback: T, parse: (raw: unknown) => T 
   } catch {
     return fallback;
   }
-}
-
-export function readTabNotebookMeta(): Record<string, TabNotebookMeta> {
-  return readStoredJson(TAB_NOTEBOOK_META_KEY, {}, (v) =>
-    v && typeof v === "object" ? (v as Record<string, TabNotebookMeta>) : null,
-  );
-}
-
-export function readTabExtraCells(): Record<string, NotebookCell[]> {
-  return readStoredJson(TAB_CELLS_KEY, {}, (v) =>
-    v && typeof v === "object" ? (v as Record<string, NotebookCell[]>) : null,
-  );
 }
 
 export function readSavedQueries(): SavedQueryItem[] {

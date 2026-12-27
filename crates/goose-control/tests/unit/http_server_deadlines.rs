@@ -46,7 +46,7 @@ async fn test_request(mut req: ParsedHttpRequest, control: &ControlPlane) -> Htt
 }
 
 #[tokio::test]
-async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() {
+async fn removed_workbench_routes_return_404_for_operators() {
     let control = ControlPlane::new(Default::default())
         .with_job_store(
             Arc::new(goose_control::MemoryJobStore::new(4)),
@@ -58,11 +58,16 @@ async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() 
         )
         .unwrap();
     for (method, path, body) in [
+        ("GET", "/api/v1/workspace", json!(null)),
+        ("PUT", "/api/v1/workspace", json!({"content": ""})),
         (
             "POST",
             "/api/v1/workspaces/validate",
             json!({"defaults":{"read_only":true}}),
         ),
+        ("GET", "/api/v1/local-files", json!(null)),
+        ("GET", "/api/v1/notebooks", json!(null)),
+        ("POST", "/api/v1/notebooks/check-versions", json!({})),
         (
             "PUT",
             "/api/v1/notebooks/example.goose.sql",
@@ -73,10 +78,12 @@ async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() 
         let mut r = req(method, path);
         r.headers
             .insert("authorization".into(), "Bearer fixture".into());
-        r.body = serde_json::to_vec(&body).unwrap();
+        if !body.is_null() {
+            r.body = serde_json::to_vec(&body).unwrap();
+        }
         assert_eq!(
             test_request(r, &control).await.status,
-            403,
+            404,
             "{method} {path}"
         );
     }
@@ -106,18 +113,10 @@ async fn authenticated_requests_check_origin_and_json_media_type() {
             Some(("origin", "https://ui.invalid")),
             403,
         ),
-        ("POST", "/api/v1/workspaces/validate", "fixture", None, 415),
         ("PATCH", "/api/v1/workers/test", "fixture", None, 415),
         (
             "PATCH",
             "/api/v1/workers/test",
-            "fixture",
-            Some(("origin", "https://ui.invalid")),
-            403,
-        ),
-        (
-            "POST",
-            "/api/v1/workspaces/validate",
             "fixture",
             Some(("origin", "https://ui.invalid")),
             403,

@@ -818,7 +818,8 @@ timeout = "5m"
 [server]
 drain_timeout = "1000ms"
 idle_exit = "24h"
-max_cell_input = "64MiB"
+max_input = "64MiB"
+max_input_rows = 250000
 [[auth.tokens]]
 subject = "alice"
 tenant = "default"
@@ -841,9 +842,40 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
     );
     assert_eq!(dur_file.server.idle_exit.map(|d| d.as_secs()), Some(86_400));
     assert_eq!(
-        dur_file.server.max_cell_input.map(|s| s.as_u64()),
+        dur_file.server.max_input.map(|s| s.as_u64()),
         Some(64 << 20)
     );
+    assert_eq!(dur_file.server.max_input_rows, Some(250_000));
+
+    // Hidden compatibility alias `--idle-exit-secs` works on both `serve` and `worker`,
+    // and `--max-input-rows` / `--max-input-bytes` parse cleanly.
+    let serve_alias = api::cli::parse_cli_from([
+        "goose",
+        "serve",
+        "--idle-exit-secs",
+        "120",
+        "--max-input-rows",
+        "5000",
+        "--max-input-bytes",
+        "1048576",
+    ])
+    .unwrap();
+    let Command::Serve(serve_alias_args) = serve_alias.command else {
+        panic!("expected serve");
+    };
+    assert_eq!(serve_alias_args.idle_exit.map(|d| d.as_secs()), Some(120));
+    assert_eq!(serve_alias_args.max_input_rows, Some(5000));
+    assert_eq!(
+        serve_alias_args.max_input_bytes.map(|b| b.as_u64()),
+        Some(1_048_576)
+    );
+
+    let worker_alias =
+        api::cli::parse_cli_from(["goose", "worker", "--idle-exit-secs", "45"]).unwrap();
+    let Command::Worker(worker_alias_args) = worker_alias.command else {
+        panic!("expected worker");
+    };
+    assert_eq!(worker_alias_args.idle_exit.map(|d| d.as_secs()), Some(45));
     assert_eq!(
         dur_file.auth.tokens[0].quota.max_memory_bytes,
         Some(512 << 20)

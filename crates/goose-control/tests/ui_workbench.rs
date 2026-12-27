@@ -64,39 +64,20 @@ async fn send_http(
 }
 
 #[tokio::test]
-async fn local_files_discovery_queries_and_confinement() {
+async fn ui_preset_serves_console_enforces_confinement_and_exposes_no_local_files_route() {
     let mount_dir = tempfile::tempdir().unwrap();
     let outside_dir = tempfile::tempdir().unwrap();
 
     let orders_csv = mount_dir.path().join("orders.csv");
     std::fs::write(&orders_csv, "id,amount\n1,10.5\n2,25.0\n").unwrap();
-    std::fs::create_dir_all(mount_dir.path().join("nested")).unwrap();
-    std::fs::write(
-        mount_dir.path().join("nested/events.ndjson"),
-        "{\"k\":\"a\"}\n{\"k\":\"b\"}\n",
-    )
-    .unwrap();
-    std::fs::write(mount_dir.path().join("metrics.tsv"), "k\tv\nx\t1\n").unwrap();
-    std::fs::create_dir_all(mount_dir.path().join("lake_ice/metadata")).unwrap();
-    std::fs::write(
-        mount_dir.path().join("lake_ice/metadata/v1.metadata.json"),
-        "{}",
-    )
-    .unwrap();
-    std::fs::create_dir_all(mount_dir.path().join(".hidden")).unwrap();
-    std::fs::write(mount_dir.path().join(".hidden/secret.csv"), "a\n1\n").unwrap();
-
     let outside_csv = outside_dir.path().join("outside.csv");
     std::fs::write(&outside_csv, "secret\n42\n").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_csv, mount_dir.path().join("escape.csv")).unwrap();
 
     let canonical_mount = mount_dir.path().canonicalize().unwrap();
     let control = ControlPlane::new(ControlPlaneConfig {
         mode: "ui".into(),
         allow_local_paths: false,
         allowed_local_roots: vec![canonical_mount.clone()],
-        local_files_root: Some(canonical_mount.clone()),
         num_threads: 2,
         memory_limit_bytes: Some(256 * 1024 * 1024),
         ..Default::default()
@@ -123,41 +104,18 @@ async fn local_files_discovery_queries_and_confinement() {
     let (status, _) = send_http(
         addr,
         "GET",
-        "/api/v1/local-files",
+        "/api/v1/tables",
         Some("evil.example:8080"),
         None,
     )
     .await;
     assert_eq!(status, 403);
 
-    // 3. Local files discovery lists valid files/Iceberg dirs and hides dotfiles/escaping symlinks
+    // 3. `/api/v1/local-files` is permanently removed (returns 404).
     let (status, files_body) = send_http(addr, "GET", "/api/v1/local-files", None, None).await;
-    assert_eq!(status, 200);
-    let files_json: Value = serde_json::from_str(&files_body).unwrap();
-    assert_eq!(files_json["enabled"], true);
-    let files = files_json["files"].as_array().unwrap();
-    let rels: Vec<&str> = files
-        .iter()
-        .filter_map(|f| f["rel_path"].as_str())
-        .collect();
-    assert!(rels.contains(&"orders.csv"), "missing orders.csv: {rels:?}");
-    assert!(
-        rels.contains(&"nested/events.ndjson"),
-        "missing nested/events.ndjson: {rels:?}"
-    );
-    assert!(
-        rels.contains(&"metrics.tsv"),
-        "missing metrics.tsv: {rels:?}"
-    );
-    assert!(rels.contains(&"lake_ice"), "missing lake_ice: {rels:?}");
-    assert!(
-        !rels
-            .iter()
-            .any(|r| r.contains("secret.csv") || r.contains("escape.csv")),
-        "hidden or escaping entries leaked: {rels:?}"
-    );
+    assert_eq!(status, 404, "unexpected body: {files_body}");
 
-    // 4. Cluster endpoint exposes local engine posture without errors
+    // 4. Cluster endpoint exposes local engine posture without local_files_root or notebooks.
     let (status, cluster_body) = send_http(addr, "GET", "/api/v1/cluster", None, None).await;
     assert_eq!(status, 200);
     let cluster_json: Value = serde_json::from_str(&cluster_body).unwrap();
@@ -168,12 +126,16 @@ async fn local_files_discovery_queries_and_confinement() {
         cluster_json["sandbox"]["memory_limit_bytes"],
         256 * 1024 * 1024
     );
-    assert_eq!(
-        cluster_json["local_engine"]["local_files_root"],
-        canonical_mount.display().to_string()
+    assert!(
+        cluster_json["local_engine"]
+            .get("local_files_root")
+            .is_none()
     );
+    assert!(cluster_json["sandbox"].get("notebooks_enabled").is_none());
+    assert_eq!(cluster_json["sandbox"]["max_input_rows"], 1_000_000);
+    assert_eq!(cluster_json["sandbox"]["max_input_bytes"], 134_217_728);
 
-    // 5. Query discovered CSV via /api/v1/jobs returns rows + physical plan + spill telemetry
+    // 5. Query confined CSV via /api/v1/jobs returns rows + physical plan + spill telemetry
     let orders_canon = orders_csv.canonicalize().unwrap();
     let query_body = serde_json::to_vec(&json!({
         "sql": format!("SELECT id, amount FROM '{}' ORDER BY id", orders_canon.display()),
@@ -196,7 +158,7 @@ async fn local_files_discovery_queries_and_confinement() {
     assert!(job_json["profile"].is_object());
     assert_eq!(job_json["progress"]["spilled_bytes"], 0);
 
-    // 6. Confined local workbench refuses reading files outside mounted directory
+    // 6. Confined server refuses reading files outside mounted directory
     let outside_canon = outside_csv.canonicalize().unwrap();
     let escape_body = serde_json::to_vec(&json!({
         "sql": format!("SELECT * FROM '{}'", outside_canon.display()),
@@ -209,7 +171,7 @@ async fn local_files_discovery_queries_and_confinement() {
     assert_ne!(
         escape_json.get("state").and_then(Value::as_str),
         Some("SUCCEEDED"),
-        "expected confined workbench to reject outside file: {escape_json}"
+        "expected confined ui server to reject outside file: {escape_json}"
     );
 
     shutdown.request_shutdown();
@@ -217,7 +179,7 @@ async fn local_files_discovery_queries_and_confinement() {
 }
 
 #[tokio::test]
-async fn local_files_endpoint_disabled_by_default_in_serve_mode() {
+async fn local_files_endpoint_is_removed_in_serve_mode() {
     let control = ControlPlane::new(ControlPlaneConfig::default())
         .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
         .unwrap();
@@ -230,10 +192,7 @@ async fn local_files_endpoint_disabled_by_default_in_serve_mode() {
     let task = tokio::spawn(async move { server.serve(watch).await });
 
     let (status, body) = send_http(addr, "GET", "/api/v1/local-files", None, None).await;
-    assert_eq!(status, 200);
-    let parsed: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(parsed["enabled"], false);
-    assert_eq!(parsed["files"].as_array().unwrap().len(), 0);
+    assert_eq!(status, 404, "{body}");
 
     shutdown.request_shutdown();
     task.await.unwrap().unwrap();

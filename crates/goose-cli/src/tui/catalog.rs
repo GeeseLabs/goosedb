@@ -643,7 +643,7 @@ impl CatalogExplorer {
 }
 
 fn discover_local_files(dir: &Path) -> Vec<(String, String)> {
-    let scan = goose_control::scan_local_data_files(dir);
+    let scan = crate::local_scan::scan_local_data_files(dir);
     scan.files
         .into_iter()
         .take(30)

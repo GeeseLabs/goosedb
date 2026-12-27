@@ -33,7 +33,6 @@ use crate::WorkspaceLoad;
 use crate::WorkspaceReloader;
 use crate::WorkspaceSource;
 use crate::WorkspaceSourceDocument;
-use crate::WorkspaceValidator;
 
 /// Operator configuration snapshotted once when a request or connection begins.
 #[derive(Default)]
@@ -113,23 +112,13 @@ impl ControlPlane {
         self
     }
 
-    pub fn with_workspace_source(
-        mut self,
-        source: Arc<dyn WorkspaceSource>,
-        profile: Option<String>,
-    ) -> Self {
+    pub fn with_workspace_source(self, source: Arc<dyn WorkspaceSource>) -> Self {
         self.cluster.generation.write().workspace_source = Some(source);
-        self.workspace_profile = profile;
         self
     }
 
-    pub fn with_workspace_file(self, path: PathBuf, profile: Option<String>) -> Self {
-        self.with_workspace_source(Arc::new(LocalWorkspaceSource::new(path)), profile)
-    }
-
-    pub fn with_workspace_validator(mut self, validator: Arc<WorkspaceValidator>) -> Self {
-        self.workspace_validator = Some(validator);
-        self
+    pub fn with_workspace_file(self, path: PathBuf) -> Self {
+        self.with_workspace_source(Arc::new(LocalWorkspaceSource::new(path)))
     }
 
     pub fn workspace_source(&self) -> Option<Arc<dyn WorkspaceSource>> {
@@ -139,18 +128,6 @@ impl ControlPlane {
     pub fn has_remote_workspace(&self) -> bool {
         self.workspace_source()
             .is_some_and(|source| source.local_path().is_none())
-    }
-
-    pub(crate) fn workspace_profile(&self) -> Option<&str> {
-        self.workspace_profile.as_deref()
-    }
-
-    pub(crate) fn workspace_validator(&self) -> Option<&Arc<WorkspaceValidator>> {
-        self.workspace_validator.as_ref()
-    }
-
-    pub(crate) fn has_reloader(&self) -> bool {
-        self.reloader.is_some()
     }
 
     /// Seed polling with the version actually used to build the initial catalog.
@@ -522,7 +499,6 @@ impl ControlPlane {
             self.remote_spill_uri.as_deref(),
             opts.scratch_dir.as_deref().and_then(Path::to_str),
             opts.history_dir.as_deref().and_then(Path::to_str),
-            opts.notebooks_dir.as_deref().and_then(Path::to_str),
             self.spill_dir.as_deref().and_then(Path::to_str),
         ]
         .into_iter()

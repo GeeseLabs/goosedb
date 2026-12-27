@@ -127,7 +127,7 @@ pub struct JobRequest {
     pub limits: JobLimits,
     pub result_mode: Option<String>,
     pub stage_execution_mode: Option<goose_ir::StageExecutionMode>,
-    /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
+    /// Optional upstream materialized job results bound as read-only input tables (`alias ->
     /// job_id`).
     pub inputs: BTreeMap<String, String>,
     pub read_only: bool,
@@ -180,7 +180,7 @@ pub(crate) struct JobEnvelope {
     result_mode: Option<String>,
     #[serde(default, deserialize_with = "stage_execution_mode")]
     stage_execution_mode: Option<goose_ir::StageExecutionMode>,
-    /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
+    /// Optional upstream materialized job results bound as read-only input tables (`alias ->
     /// job_id`).
     #[serde(default)]
     inputs: BTreeMap<String, String>,
@@ -394,6 +394,8 @@ pub struct JobRecord {
     #[serde(default = "crate::history::default_tenant_weight", skip_serializing)]
     pub tenant_weight: u32,
     pub job_id: String,
+    #[serde(default, with = "goose_io::iceberg::ownership::WriteOriginDef")]
+    pub write_origin: goose_ir::WriteOriginWire,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
@@ -456,8 +458,6 @@ pub struct JobRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_location: Option<Box<crate::error::SqlLocation>>,
     pub explain_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub source_versions: Vec<crate::notebooks::SourceVersionDto>,
 }
 
 fn default_owner() -> String {
@@ -544,6 +544,7 @@ impl JobRecord {
     pub(super) fn new(id: String, q: &JobRequest) -> Self {
         Self {
             job_id: id,
+            write_origin: q.write_origin.clone(),
             stage_execution_mode: None,
             coordinator_id: Default::default(),
             state_id: None,
@@ -590,7 +591,6 @@ impl JobRecord {
             error_envelope: None,
             sql_location: None,
             explain_text: None,
-            source_versions: Vec::new(),
         }
     }
 
@@ -752,7 +752,6 @@ pub struct JobOptions {
     pub max_cached_result_bytes: usize,
     pub max_input_rows: usize,
     pub max_input_bytes: usize,
-    pub notebooks_dir: Option<PathBuf>,
     pub auth: Option<BearerToken>,
     pub cluster_auth: ClusterTokens,
     /// How often an idle object-store coordinator checks that it still holds
@@ -842,7 +841,6 @@ impl Default for JobOptions {
             max_cached_result_bytes: 64 << 20,
             max_input_rows: DEFAULT_MAX_INPUT_ROWS,
             max_input_bytes: default_max_input_bytes(),
-            notebooks_dir: None,
             auth: None,
             cluster_auth: ClusterTokens::default(),
             authenticator: None,

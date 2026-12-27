@@ -141,6 +141,7 @@ impl Results {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn save(
         &self,
         id: &str,

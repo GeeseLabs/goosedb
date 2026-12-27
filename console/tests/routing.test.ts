@@ -38,11 +38,8 @@ test("legacy hash and query routes redirect smoothly to the 4 workspaces", () =>
   assert.equal(readInitialPage("?page=jobs", "#cache"), "jobs");
 });
 
-test("collapsible SQL sidebar hides Notebooks tab when notebooks_enabled is false", () => {
-  assert.deepEqual(getVisibleSidebarTabs(false), ["catalog", "saved", "history"]);
-  assert.deepEqual(getVisibleSidebarTabs(true), ["catalog", "notebooks", "saved", "history"]);
-  assert.deepEqual(getVisibleSidebarTabs(undefined), ["catalog", "notebooks", "saved", "history"]);
-  assert.deepEqual(getVisibleSidebarTabs(null), ["catalog", "notebooks", "saved", "history"]);
+test("collapsible SQL sidebar exposes Catalog, Saved, and History without server notebooks", () => {
+  assert.deepEqual(getVisibleSidebarTabs(), ["catalog", "saved", "history"]);
 });
 
 test("merged Cluster cache summary aggregates coordinator and worker stats", () => {

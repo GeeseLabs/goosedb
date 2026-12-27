@@ -670,7 +670,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         threads,
         memory_bytes,
     };
-    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref(), false).await?;
+    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
     let workspace =
         crate::workspace::load_server(workspace_path.as_deref(), None, binding.text()).await?;
     let startup_cell_rows = goose_control::DEFAULT_MAX_INPUT_ROWS;
@@ -730,7 +730,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         },
     )
     .map_err(CliError::from_control)?;
-    let control = binding.attach(control, None);
+    let control = binding.attach(control);
     crate::serve::reload_workspace_blocking(control.clone(), None, workspace).await?;
 
     let reload_ws_path = workspace_path.clone();
@@ -739,10 +739,8 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         control,
         crate::serve::reload::SimpleReloaderConfig {
             label: "Flock",
-            profile: None,
             warehouse: None,
         },
-        || Ok(Vec::new()),
         move |remote| {
             let spec = reload_rt.block_on(crate::workspace::load_server(
                 reload_ws_path.as_deref(),

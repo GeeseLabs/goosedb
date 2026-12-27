@@ -670,18 +670,18 @@ async fn result_formats_and_workspace_bound_retries() {
     let (status, validated) = call(
         &base,
         "POST",
-        "/api/v1/workspaces/validate",
-        Some(json!("")),
+        "/api/v1/query",
+        Some(json!({"sql":"SELECT 1","workspace":"","dry_run":true})),
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(validated["declarations"], 0);
+    assert_eq!(validated["dry_run"], true);
     assert_eq!(
         call(
             &base,
             "POST",
-            "/api/v1/workspaces/validate",
-            Some(json!("unrecognized syntax"))
+            "/api/v1/query",
+            Some(json!({"sql":"SELECT 1","workspace":"unrecognized syntax","dry_run":true}))
         )
         .await
         .0,
@@ -697,7 +697,10 @@ async fn result_formats_and_workspace_bound_retries() {
         let envelope = json!({"defaults":{(key):value}});
         for workspace in [dsl, envelope] {
             for (path, body) in [
-                ("/api/v1/workspaces/validate", workspace.clone()),
+                (
+                    "/api/v1/query",
+                    json!({"sql":"SELECT 1","workspace":workspace.clone(),"dry_run":true}),
+                ),
                 (
                     "/api/v1/jobs",
                     json!({"sql":"SELECT 1","workspace":workspace}),
@@ -1260,73 +1263,6 @@ async fn job_and_query_cursors_walk_newest_first() {
     let (status, not_found) = call(&base, "GET", "/api/v1/queries?limit=2", None).await;
     assert_eq!(status, 404);
     assert_eq!(not_found["error"]["code"], "not_found");
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn notebook_edits_require_the_supplied_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let options = JobOptions {
-        auth: Some(BearerToken::new("test-only".into()).unwrap()),
-        notebooks_dir: Some(dir.path().to_owned()),
-        ..Default::default()
-    };
-    let control = ControlPlane::new(Default::default())
-        .with_job_store(Arc::new(MemoryJobStore::new(8)), options)
-        .unwrap();
-    let server = crate::common::TestHttpServer::start(control).await;
-    let url = format!("{}/api/v1/notebooks/a.goose.sql", server.url());
-    let auth = ("Authorization", "Bearer test-only");
-    let first = br#"{"content":"SELECT 1"}"#;
-    let second = br#"{"content":"SELECT 2"}"#;
-    let put = http_request("PUT", &url, Some(first), &[auth])
-        .await
-        .unwrap();
-    assert_eq!(put.status, 200);
-    let old = &put.headers["etag"];
-    assert!(old.starts_with("\"blake3:") && old.ends_with('"'));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&put.body).unwrap()["etag"],
-        old.as_str()
-    );
-    let get = http_request("GET", &url, None, &[auth]).await.unwrap();
-    assert_eq!(get.status, 200);
-    assert_eq!(&get.headers["etag"], old);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&get.body).unwrap()["etag"],
-        old.as_str()
-    );
-
-    let headers = [auth, ("If-Match", old.as_str())];
-    let update = http_request("PUT", &url, Some(second), &headers)
-        .await
-        .unwrap();
-    assert_eq!(update.status, 200);
-    let new = &update.headers["etag"];
-    assert_ne!(new, old);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&update.body).unwrap()["etag"],
-        new.as_str()
-    );
-    for exists in [true, false] {
-        for (method, body) in [("PUT", Some(first.as_slice())), ("DELETE", None)] {
-            let stale = http_request(method, &url, body, &headers).await.unwrap();
-            assert_eq!(stale.status, 412);
-        }
-        if exists {
-            let get = http_request("GET", &url, None, &[auth]).await.unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&get.body).unwrap()["content"],
-                "SELECT 2"
-            );
-            let tags = format!("{old}, W/{new}");
-            let delete = http_request("DELETE", &url, None, &[auth, ("If-Match", &tags)])
-                .await
-                .unwrap();
-            assert_eq!(delete.status, 200);
-        }
-    }
-    assert!(!dir.path().join("a.goose.sql").exists());
     server.stop().await;
 }
 
@@ -2285,7 +2221,6 @@ async fn lease_start_retries_races_and_refuses_exhausted_epochs() {
 async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let scratch = dir.path().join("scratch");
-    let notes = dir.path().join("notes");
     let history = dir.path().join("history");
     let c = ControlPlane::new(ControlPlaneConfig {
         mode: "serve".into(),
@@ -2298,7 +2233,6 @@ async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
         JobOptions {
             scratch_dir: Some(scratch.clone()),
             history_dir: Some(history.clone()),
-            notebooks_dir: Some(notes.clone()),
             state_uri: Some("s3://bucket/state".into()),
             ..Default::default()
         },
@@ -2321,7 +2255,6 @@ read_only=true"#,
         "s3://bucket/state".into(),
         format!("file://{}", scratch.display()),
         history.display().to_string(),
-        notes.display().to_string(),
     ] {
         let mut statements = vec![
             format!("COPY (SELECT 1 AS id) TO '{root}/out.parquet'"),
@@ -2447,21 +2380,26 @@ async fn dry_run_plans_dependent_writes_in_a_private_catalog() {
         ..Default::default()
     });
     let server = TestHttpServer::start(control.clone()).await;
-    let sql = "CREATE TABLE pending (n BIGINT); INSERT INTO pending VALUES (1), (2), (3)";
-    for (suffix, expected) in [("", 200), ("; SELECT missing FROM pending", 400)] {
-        let body = json!({"sql":format!("{sql}{suffix}"),"dry_run":true});
-        let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
-        assert_eq!(status, expected, "{page}");
-        if status == 200 {
-            assert_eq!(page["read_only"], false);
-            assert_eq!(page["schema"][0]["name"], "rows_written");
-            assert_eq!(page["estimated_rows"], 1);
-        }
-        assert!(control.catalog.get_table("pending").is_none());
+
+    // Multi-mutation scripts are rejected even in dry-run by the Single-DML Script Guard.
+    for multi in [
+        "CREATE TABLE pending (n BIGINT); INSERT INTO pending VALUES (1), (2), (3)",
+        "CREATE TABLE tmp_drop (n BIGINT); DROP TABLE tmp_drop; SELECT * FROM tmp_drop",
+    ] {
+        let (status, err) = call(
+            &server.url(),
+            "POST",
+            "/api/v1/query",
+            Some(json!({"sql": multi, "dry_run": true})),
+        )
+        .await;
+        assert_eq!(status, 400, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_sql", "{err}");
         assert!(root.path().read_dir().unwrap().next().is_none());
         assert!(control.jobs.store.list(None, 1).is_empty());
     }
-    // Dependent CTAS -> SELECT and DROP -> SELECT dry-runs leave catalog & filesystem untouched.
+
+    // Single-mutation CTAS -> SELECT dry-run leaves catalog & filesystem untouched.
     let (status, ctas_page) = call(
         &server.url(),
         "POST",
@@ -2475,16 +2413,16 @@ async fn dry_run_plans_dependent_writes_in_a_private_catalog() {
     assert!(control.catalog.get_table("ctas_t").is_none());
     assert!(root.path().read_dir().unwrap().next().is_none());
 
-    let (status, drop_page) = call(
+    // Single-mutation CTAS -> invalid trailing SELECT reports binder error cleanly without writes.
+    let (status, bad_trailing) = call(
         &server.url(),
         "POST",
         "/api/v1/query",
-        Some(json!({"sql":"CREATE TABLE tmp_drop (n BIGINT); DROP TABLE tmp_drop; SELECT * FROM tmp_drop","dry_run":true})),
+        Some(json!({"sql":"CREATE TABLE pending (n BIGINT); SELECT missing FROM pending","dry_run":true})),
     )
     .await;
-    assert_eq!(status, 404, "{drop_page}");
-    assert_eq!(drop_page["error"]["code"], "table_not_found");
-    assert!(control.catalog.get_table("tmp_drop").is_none());
+    assert_eq!(status, 400, "{bad_trailing}");
+    assert!(control.catalog.get_table("pending").is_none());
     assert!(root.path().read_dir().unwrap().next().is_none());
     assert!(control.jobs.store.list(None, 1).is_empty());
     server.stop().await;
@@ -2993,13 +2931,12 @@ async fn workspace_query_discovery_and_isolation() {
     let (status, validated) = call(
         &base,
         "POST",
-        "/api/v1/workspaces/validate",
-        Some(workspace.clone()),
+        "/api/v1/query",
+        Some(json!({"sql":"SELECT 1","workspace":workspace.clone(),"dry_run":true})),
     )
     .await;
     assert_eq!(status, 200, "{validated}");
-    assert_eq!(validated["declarations"], 4);
-    assert_eq!(validated["digest"].as_str().unwrap().len(), 64);
+    assert_eq!(validated["dry_run"], true);
     let mut payload =
         json!({"sql":"select id from summary","workspace":workspace,"idempotency_key":"workspace"});
     let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;
@@ -3078,14 +3015,6 @@ async fn workspace_http_denies_host_authority_and_writes() {
         )
         .await;
         assert_eq!(status, 400, "{body}");
-        let (status, body) = call(
-            &base,
-            "POST",
-            "/api/v1/workspaces/validate",
-            Some(workspace),
-        )
-        .await;
-        assert_eq!(status, 400, "{body}");
     }
     let (status, body) = call(
         &base,
@@ -3113,21 +3042,19 @@ async fn workspace_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
         "PIVOT paced ON n USING COUNT(*) LIMIT 1",
     ] {
         let workspace = json!({"version":1, "views":{"wide":{"sql":sql}}});
-        for (path, body) in [
-            ("/api/v1/workspaces/validate", workspace.clone()),
-            (
-                "/api/v1/query",
-                json!({"workspace":workspace,"sql":"SELECT * FROM wide","dry_run":true}),
-            ),
-        ] {
-            let (status, error) = call(&base, "POST", path, Some(body)).await;
-            assert_eq!(status, 400, "{sql}: {error}");
-            assert!(
-                error.to_string().contains("views.wide.sql")
-                    && error.to_string().contains("literal PIVOT"),
-                "{error}"
-            );
-        }
+        let (status, error) = call(
+            &base,
+            "POST",
+            "/api/v1/query",
+            Some(json!({"workspace":workspace,"sql":"SELECT * FROM wide","dry_run":true})),
+        )
+        .await;
+        assert_eq!(status, 400, "{sql}: {error}");
+        assert!(
+            error.to_string().contains("views.wide.sql")
+                && error.to_string().contains("literal PIVOT"),
+            "{error}"
+        );
     }
     let (status, body) = call(&base, "POST", "/api/v1/query", Some(json!({
         "workspace":{"version":1,"views":{"wide":{"sql":"SELECT * FROM paced PIVOT(COUNT(*) FOR n IN (7))"}}},
@@ -3149,25 +3076,16 @@ async fn workspace_settings_match_validation_and_query() {
         json!({"stage_execution_mode":"batch"}),
     ] {
         let workspace = json!({"version":1,"defaults":defaults});
-        for (path, body) in [
-            ("/api/v1/workspaces/validate", workspace.clone()),
-            (
-                "/api/v1/query",
-                json!({"workspace":workspace,"sql":"SELECT 1","dry_run":true}),
-            ),
-        ] {
-            let (status, error) = call(&base, "POST", path, Some(body)).await;
-            assert_eq!(status, 400, "{error}");
-        }
+        let (status, error) = call(
+            &base,
+            "POST",
+            "/api/v1/query",
+            Some(json!({"workspace":workspace,"sql":"SELECT 1","dry_run":true})),
+        )
+        .await;
+        assert_eq!(status, 400, "{error}");
     }
     let missing = json!({"version":1,"defaults":{"catalog":"missing"}});
-    let (status, validation) = call(
-        &base,
-        "POST",
-        "/api/v1/workspaces/validate",
-        Some(missing.clone()),
-    )
-    .await;
     let (dry_status, preview) = call(
         &base,
         "POST",
@@ -3175,18 +3093,15 @@ async fn workspace_settings_match_validation_and_query() {
         Some(json!({"workspace":missing,"sql":"SELECT 1","dry_run":true})),
     )
     .await;
-    assert_eq!(status, 404, "{validation}");
-    assert_eq!(dry_status, status, "{preview}");
-    assert_eq!(validation["error"]["code"], "table_not_found");
-    assert_eq!(validation["error"]["message"], "Catalog is not mounted");
-    assert_eq!(preview["error"]["code"], validation["error"]["code"]);
-    assert_eq!(preview["error"]["message"], validation["error"]["message"]);
+    assert_eq!(dry_status, 404, "{preview}");
+    assert_eq!(preview["error"]["code"], "table_not_found");
+    assert_eq!(preview["error"]["message"], "Catalog is not mounted");
     let valid_workspace = json!({"version":1, "defaults":{"read_only":true}});
     let (status, checked) = call(
         &base,
         "POST",
-        "/api/v1/workspaces/validate",
-        Some(valid_workspace.clone()),
+        "/api/v1/query",
+        Some(json!({"workspace":valid_workspace.clone(),"sql":"SELECT 1","dry_run":true})),
     )
     .await;
     assert_eq!(status, 200, "{checked}");
@@ -3201,139 +3116,6 @@ async fn workspace_settings_match_validation_and_query() {
         .await;
         assert_eq!(status, 200, "{job}");
         assert_eq!(job["stage_execution_mode"], mode);
-    }
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn notebook_job_tracks_workspace_source_through_two_views() {
-    let control = ControlPlane::new(Default::default());
-    assert!(control.catalog.list_tables().is_empty());
-    control
-        .register_format_driver(Arc::new(FixtureReader))
-        .unwrap();
-    let server = TestHttpServer::start(control).await;
-    let workspace = json!({"version":1,
-        "tables":{"events":{"uri":"https://data.example/events.fixture"}},
-        "views":{"detail":{"sql":"SELECT id FROM events"},"report":{"sql":"SELECT id FROM detail"}}
-    });
-    for (sql, params) in [
-        ("SELECT id FROM report", json!({})),
-        ("SELECT id FROM report WHERE id = $id", json!({"id":42})),
-    ] {
-        let (status, job) = call(
-            &server.url(),
-            "POST",
-            "/api/v1/jobs",
-            Some(json!({"workspace":workspace,"sql":sql, "params":params})),
-        )
-        .await;
-        assert_eq!(status, 200, "{job}");
-        assert_eq!(job["state"], "SUCCEEDED");
-        assert_eq!(job["total_rows"], 1);
-        let versions = job["source_versions"].as_array().unwrap();
-        assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0]["table"], "events");
-        assert_eq!(
-            versions[0]["location"],
-            "https://data.example/events.fixture"
-        );
-        assert_ne!(versions[0]["fingerprint"], "unknown");
-    }
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn notebook_tracks_parameterized_prelude_and_ignores_unicode_substrings() {
-    let control = ControlPlane::new(Default::default());
-    control
-        .register_format_driver(Arc::new(FixtureReader))
-        .unwrap();
-    let server = TestHttpServer::start(control).await;
-    let workspace = json!({"version":1,
-        "tables":{"数":{"uri":"https://data.example/events.fixture"}},
-        "views":{"report":{"sql":"SELECT id FROM \"数\""},
-                 "regions":{"sql":"SELECT * FROM sample.tpch.region"}}
-    });
-    for (sql, params, expected) in [
-        ("SELECT 'a数'", json!({}), None),
-        ("SELECT '数'", json!({}), None),
-        ("SELECT 'region'", json!({}), None),
-        (
-            "SELECT id FROM report WHERE id = $id; SELECT 1",
-            json!({"id":1}),
-            Some("数"),
-        ),
-        ("SHOW TABLES", json!({}), None),
-        ("SHOW TABLES -- region", json!({}), None),
-        (
-            "DESCRIBE sample.tpch.region",
-            json!({}),
-            Some("sample.tpch.region"),
-        ),
-        (
-            "DESCRIBE sample.tpch.region; SELECT 1",
-            json!({}),
-            Some("sample.tpch.region"),
-        ),
-        (
-            "SELECT 1; DESCRIBE sample.tpch.region",
-            json!({}),
-            Some("sample.tpch.region"),
-        ),
-    ] {
-        let (status, job) = call(
-            &server.url(),
-            "POST",
-            "/api/v1/jobs",
-            Some(json!({"workspace":workspace,"sql":sql,"params":params})),
-        )
-        .await;
-        assert_eq!(status, 200, "{job}");
-        assert_eq!(job["state"], "SUCCEEDED", "{job}");
-        let versions = job["source_versions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        assert_eq!(versions.len(), usize::from(expected.is_some()), "{job}");
-        if let Some(name) = expected {
-            assert_eq!(versions[0]["table"], name);
-        }
-    }
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn notebook_describe_records_the_views_physical_sources() {
-    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
-    let workspace = json!({"version":1,"views":{
-        "report":{"sql":"SELECT * FROM sample.tpch.region"},
-        "nested":{"sql":"SELECT * FROM report"}
-    }});
-    for sql in [
-        "DESCRIBE report",
-        "DESCRIBE report; SELECT 1",
-        "DESCRIBE nested",
-    ] {
-        let (status, job) = call(
-            &server.url(),
-            "POST",
-            "/api/v1/jobs",
-            Some(json!({"workspace":workspace,"sql":sql})),
-        )
-        .await;
-        assert_eq!(status, 200, "{job}");
-        assert_eq!(job["state"], "SUCCEEDED", "{job}");
-        let versions = job["source_versions"].as_array().unwrap();
-        assert_eq!(versions.len(), 1, "{job}");
-        assert_eq!(versions[0]["table"], "sample.tpch.region");
-        assert!(
-            versions[0]["fingerprint"]
-                .as_str()
-                .unwrap()
-                .starts_with("sample:sample.tpch.region:"),
-            "{job}"
-        );
     }
     server.stop().await;
 }

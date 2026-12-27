@@ -818,23 +818,39 @@ async fn alterations_rebase_onto_concurrent_commits() {
 async fn statements_of_one_job_see_earlier_alterations() {
     let lake = Lake::directory();
     let server = common::TestHttpServer::start(lake.control.clone()).await;
-    let sql = "CREATE SCHEMA lake.s; CREATE TABLE lake.s.t (id INT); \
-        ALTER TABLE lake.s.t ADD COLUMN note VARCHAR; \
-        ALTER TABLE lake.s.t RENAME COLUMN id TO key; \
-        ALTER TABLE lake.s.t ALTER COLUMN key TYPE BIGINT; \
-        INSERT INTO lake.s.t (key, note) VALUES (3000000000, 'x'); \
-        ALTER TABLE lake.s.t RENAME TO u; \
-        INSERT INTO lake.s.u SELECT key + 1, note FROM lake.s.u; \
-        CREATE TABLE lake.s.t (label VARCHAR); \
-        INSERT INTO lake.s.t VALUES ('recreated')";
     let url = format!("{}/api/v1/jobs", server.url());
-    let body = json!({"sql": sql, "wait_ms": 30_000}).to_string();
     let headers = [("Content-Type", "application/json")];
-    let reply = goose_control::http_request("POST", &url, Some(body.as_bytes()), &headers)
+
+    // Multi-mutation scripts are rejected by the Single-DML Script Guard.
+    let multi_sql = "CREATE SCHEMA lake.s; CREATE TABLE lake.s.t (id INT)";
+    let multi_body = json!({"sql": multi_sql, "wait_ms": 30_000}).to_string();
+    let rejected = goose_control::http_request("POST", &url, Some(multi_body.as_bytes()), &headers)
         .await
         .unwrap();
-    let job: Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+    assert_eq!(rejected.status, 400);
+    let err: Value = serde_json::from_slice(&rejected.body).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_sql", "{err}");
+
+    // Sequential single-mutation jobs observe every prior schema & table alteration.
+    for step in [
+        "CREATE SCHEMA lake.s",
+        "CREATE TABLE lake.s.t (id INT)",
+        "ALTER TABLE lake.s.t ADD COLUMN note VARCHAR",
+        "ALTER TABLE lake.s.t RENAME COLUMN id TO key",
+        "ALTER TABLE lake.s.t ALTER COLUMN key TYPE BIGINT",
+        "INSERT INTO lake.s.t (key, note) VALUES (3000000000, 'x')",
+        "ALTER TABLE lake.s.t RENAME TO u",
+        "INSERT INTO lake.s.u SELECT key + 1, note FROM lake.s.u",
+        "CREATE TABLE lake.s.t (label VARCHAR)",
+        "INSERT INTO lake.s.t VALUES ('recreated')",
+    ] {
+        let body = json!({"sql": step, "wait_ms": 30_000}).to_string();
+        let reply = goose_control::http_request("POST", &url, Some(body.as_bytes()), &headers)
+            .await
+            .unwrap();
+        let job: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(job["state"], "SUCCEEDED", "{step}: {job}");
+    }
     server.stop().await;
     blocking(move || {
         assert_eq!(

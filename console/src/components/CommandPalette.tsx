@@ -14,11 +14,9 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   catalog: CatalogView | null;
-  canOverrideWorkspace?: boolean;
   onNavigate: (page: PageId) => void;
   onSetPalette: (palette: Palette) => void;
   onRefresh: () => void;
-  onOpenWorkspace: () => void;
   onQueryTable: (sql: string) => void;
 }
 
@@ -26,11 +24,9 @@ export function CommandPalette({
   open,
   onClose,
   catalog,
-  canOverrideWorkspace = true,
   onNavigate,
   onSetPalette,
   onRefresh,
-  onOpenWorkspace,
   onQueryTable,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -51,9 +47,6 @@ export function CommandPalette({
       { id: "p-jobs", label: "Jobs", category: "Workspace", run: () => onNavigate("jobs") },
       { id: "p-cluster", label: "Cluster", category: "Workspace", run: () => onNavigate("cluster") },
       { id: "p-profile", label: "Profile Player", category: "Workspace", run: () => onNavigate("profile") },
-      ...(canOverrideWorkspace
-        ? [{ id: "a-ws", label: "Open Workspace Mounts", category: "Action", run: onOpenWorkspace }]
-        : []),
       { id: "a-ref", label: "Refresh All", category: "Action", run: onRefresh },
       { id: "t-paper", label: "Palette: Paper", category: "Theme", run: () => onSetPalette("paper") },
       { id: "t-slate", label: "Palette: Slate", category: "Theme", run: () => onSetPalette("slate") },
@@ -83,7 +76,7 @@ export function CommandPalette({
       });
     }
     return base;
-  }, [catalog, canOverrideWorkspace, onNavigate, onOpenWorkspace, onQueryTable, onRefresh, onSetPalette]);
+  }, [catalog, onNavigate, onQueryTable, onRefresh, onSetPalette]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

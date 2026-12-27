@@ -441,11 +441,10 @@ pub struct ServerSection {
     pub state_uri: Option<String>,
     pub job_store_tier: Option<String>,
     pub worker_transport: Option<WorkerTransportArg>,
-    pub max_cell_input_rows: Option<usize>,
-    #[serde(alias = "max_cell_input_bytes")]
-    pub max_cell_input: Option<ByteSize>,
+    pub max_input_rows: Option<usize>,
+    #[serde(alias = "max_input_bytes")]
+    pub max_input: Option<ByteSize>,
     pub result_cache_bytes: Option<ByteSize>,
-    pub notebooks_dir: Option<PathBuf>,
     pub drain_timeout: Option<DurationSecs>,
     pub idle_exit: Option<DurationSecs>,
     pub scale_out_threshold: Option<ByteSize>,

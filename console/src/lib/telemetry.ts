@@ -14,61 +14,6 @@
 
 import type { JobRecord, SandboxPosture } from "../types";
 
-/**
- * Escape a local path or remote URI as a single-quoted SQL string literal.
- */
-export function quoteSqlString(raw: string): string {
-  return `'${raw.replaceAll("'", "''")}'`;
-}
-
-export function buildLocalFileSelectSql(path: string, limit = 100): string {
-  return `SELECT *\nFROM ${quoteSqlString(path)}\nLIMIT ${limit};`;
-}
-
-export function buildLocalFileDescribeSql(path: string): string {
-  return `DESCRIBE ${quoteSqlString(path)};`;
-}
-
-export function buildLocalFileSummarizeSql(path: string): string {
-  return `SUMMARIZE SELECT * FROM ${quoteSqlString(path)};`;
-}
-
-/**
- * Normalize a pasted local path or object-store URI (strip wrapping quotes/whitespace).
- */
-export function normalizeQuickPathInput(raw: string): string | null {
-  let trimmed = raw.trim();
-  if (
-    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-  ) {
-    trimmed = trimmed.slice(1, -1).trim();
-  }
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-export function fileKindBadge(kind: string): { label: string; tone: "info" | "accent" | "ok" | "" } {
-  switch (kind.toLowerCase()) {
-    case "parquet":
-      return { label: "PARQUET", tone: "info" };
-    case "iceberg":
-      return { label: "ICEBERG", tone: "info" };
-    case "goose":
-      return { label: "GOOSE", tone: "accent" };
-    case "csv":
-      return { label: "CSV", tone: "ok" };
-    case "tsv":
-      return { label: "TSV", tone: "ok" };
-    case "ndjson":
-    case "jsonl":
-      return { label: "NDJSON", tone: "" };
-    case "json":
-      return { label: "JSON", tone: "" };
-    default:
-      return { label: kind.toUpperCase() || "FILE", tone: "" };
-  }
-}
-
 export interface ExecutionTelemetrySummary {
   wallMs: number;
   rowsOut: number;

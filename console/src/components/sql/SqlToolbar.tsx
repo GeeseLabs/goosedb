@@ -1,13 +1,14 @@
 import {
   Bookmark,
   ChevronDown,
+  Download,
   Files,
-  FolderOpen,
   PanelLeft,
   Play,
   Plus,
   Sparkles,
   Square,
+  Upload,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -35,21 +36,17 @@ interface SqlToolbarProps {
   activeLimitsCount: number;
   onLimitsChange: (next: TabLimits) => void;
   sandbox: SandboxPosture | null;
-  canOverrideWorkspace: boolean;
-  workspaceActive: boolean;
-  workspaceOpen: boolean;
-  onToggleWorkspace: () => void;
   stageMode: StageExecutionMode;
   onStageModeChange: (next: StageExecutionMode) => void;
   onSaveCurrentQuery: () => void;
+  onExportSqlFile: () => void;
+  onImportSqlFile: (file: File) => void;
   hasProfile: boolean;
   onInspectProfile: () => void;
   onExplain: () => void;
   onRunAsync: () => void;
   onRun: () => void;
-  onRunAllNotebook: () => void;
   onCancel: () => void;
-  notebookMode: boolean;
   running: boolean;
   modKey: string;
   onCloseMenus: () => void;
@@ -74,21 +71,17 @@ export function SqlToolbar({
   activeLimitsCount,
   onLimitsChange,
   sandbox,
-  canOverrideWorkspace,
-  workspaceActive,
-  workspaceOpen,
-  onToggleWorkspace,
   stageMode,
   onStageModeChange,
   onSaveCurrentQuery,
+  onExportSqlFile,
+  onImportSqlFile,
   hasProfile,
   onInspectProfile,
   onExplain,
   onRunAsync,
   onRun,
-  onRunAllNotebook,
   onCancel,
-  notebookMode,
   running,
   modKey,
   onCloseMenus,
@@ -96,6 +89,7 @@ export function SqlToolbar({
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const importSqlRef = useRef<HTMLInputElement | null>(null);
   const [tabStripWidth, setTabStripWidth] = useState(800);
 
   useEffect(() => {
@@ -134,7 +128,7 @@ export function SqlToolbar({
         <button
           id="btn-toggle-sql-sidebar"
           className={`icon-btn shrink-0 ${explorerOpen ? "result-btn-active" : ""}`}
-          title={explorerOpen ? "Hide catalog & notebooks sidebar" : "Show catalog & notebooks sidebar"}
+          title={explorerOpen ? "Hide catalog sidebar" : "Show catalog sidebar"}
           aria-label="Toggle catalog sidebar"
           aria-pressed={explorerOpen}
           onClick={onToggleExplorer}
@@ -142,7 +136,7 @@ export function SqlToolbar({
           <PanelLeft size={15} />
         </button>
 
-        {/* Worksheet Tabs */}
+        {/* Scratchpad Tabs */}
         <div className="flex min-w-0 items-center gap-1">
           {visibleTabs.map((t) => {
             const active = t.id === activeTabId;
@@ -257,6 +251,18 @@ export function SqlToolbar({
 
       {/* Compact Right Action Strip */}
       <div className="flex shrink-0 items-center gap-1.5">
+        <input
+          ref={importSqlRef}
+          type="file"
+          accept=".sql,.txt,text/plain,application/sql"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) onImportSqlFile(f);
+            e.target.value = "";
+          }}
+        />
+
         {/* Curated Quick-Start Templates Popover */}
         <div className="relative">
           <button
@@ -297,19 +303,6 @@ export function SqlToolbar({
           )}
         </div>
 
-        {/* Workspace Drawer Toggle (disabled in read-only mode) */}
-        <button
-          id="btn-sql-workspace"
-          className={`soft-btn !h-7 !px-2 !text-[11.5px] ${workspaceOpen || workspaceActive ? "result-btn-active" : ""}`}
-          disabled={!canOverrideWorkspace}
-          title={canOverrideWorkspace ? "Toggle Goosefile workspace mounts" : "Disabled in read-only mode"}
-          onClick={onToggleWorkspace}
-        >
-          <FolderOpen size={12} />
-          <span className="hidden md:inline">Workspace</span>
-          {workspaceActive && canOverrideWorkspace && <span className="pill ok !px-1 !py-0 !text-[9px]">On</span>}
-        </button>
-
         {/* Compact Limits Popover */}
         <LimitsPopover
           open={limitsOpen}
@@ -326,7 +319,7 @@ export function SqlToolbar({
           <div className="menu-body">
             <button
               className="soft-btn w-full justify-start"
-              title="Save active query to Saved Queries"
+              title="Bookmark active query in browser localStorage"
               onClick={() => {
                 onSaveCurrentQuery();
                 onCloseMenus();
@@ -334,6 +327,30 @@ export function SqlToolbar({
             >
               <Bookmark size={13} />
               <span>Save query</span>
+            </button>
+            <button
+              id="btn-import-sql"
+              className="soft-btn w-full justify-start"
+              title="Import a local .sql file into a new browser tab"
+              onClick={() => {
+                onCloseMenus();
+                importSqlRef.current?.click();
+              }}
+            >
+              <Upload size={13} />
+              <span>Import .sql file</span>
+            </button>
+            <button
+              id="btn-export-sql"
+              className="soft-btn w-full justify-start"
+              title="Download active tab as a .sql file"
+              onClick={() => {
+                onCloseMenus();
+                onExportSqlFile();
+              }}
+            >
+              <Download size={13} />
+              <span>Export .sql file</span>
             </button>
 
             {hasProfile && (
@@ -385,16 +402,7 @@ export function SqlToolbar({
           </div>
         </details>
 
-        {notebookMode ? (
-          <button
-            className="nb-btn nb-btn-run"
-            title="Run all notebook cells in order"
-            onClick={onRunAllNotebook}
-          >
-            <Play size={12} fill="currentColor" />
-            Run all
-          </button>
-        ) : running ? (
+        {running ? (
           <button id="btn-cancel-sql" className="nb-btn nb-btn-danger" onClick={onCancel}>
             <Square size={12} fill="currentColor" />
             Cancel
