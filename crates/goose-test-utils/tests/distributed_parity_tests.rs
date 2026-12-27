@@ -4419,31 +4419,27 @@ fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
         2 => {
             let agg_kind = rng.gen_range(4);
             let sql = match agg_kind {
-                0 => format!(
-                    "SELECT f.grp, d.tier, COUNT(*) AS cnt, COUNT(DISTINCT f.fk) AS cd_fk, \
+                0 => "SELECT f.grp, d.tier, COUNT(*) AS cnt, COUNT(DISTINCT f.fk) AS cd_fk, \
                             SUM(f.amt) AS s_amt, MIN(f.tag) AS min_tag, MAX(f.tag) AS max_tag \
                      FROM p_fact AS f \
                      LEFT JOIN p_dim AS d ON f.dk = d.dk \
                      GROUP BY f.grp, d.tier \
                      HAVING COUNT(*) >= 2"
-                ),
-                1 => format!(
-                    "SELECT f.grp, d.tier, SUM(COALESCE(f.amt, 0.00)) AS s_amt, COUNT(f.fk) AS c_fk \
+                    .to_string(),
+                1 => "SELECT f.grp, d.tier, SUM(COALESCE(f.amt, 0.00)) AS s_amt, COUNT(f.fk) AS c_fk \
                      FROM p_fact AS f \
                      JOIN p_dim AS d ON f.dk = d.dk \
                      GROUP BY ROLLUP(f.grp, d.tier)"
-                ),
-                2 => format!(
-                    "SELECT DISTINCT f.grp, d.tier, TRY_CAST(f.payload['k'] AS BIGINT) AS jk \
+                    .to_string(),
+                2 => "SELECT DISTINCT f.grp, d.tier, TRY_CAST(f.payload['k'] AS BIGINT) AS jk \
                      FROM p_fact AS f \
                      LEFT JOIN p_dim AS d ON f.dk = d.dk \
                      WHERE f.id % 2 = 0"
-                ),
-                _ => format!(
-                    "SELECT f.grp, f.tag, SUM(f.amt) AS s_amt, COUNT(DISTINCT f.dk) AS cd_dk \
+                    .to_string(),
+                _ => "SELECT f.grp, f.tag, SUM(f.amt) AS s_amt, COUNT(DISTINCT f.dk) AS cd_dk \
                      FROM p_fact AS f \
                      GROUP BY GROUPING SETS ((f.grp, f.tag), (f.grp), ())"
-                ),
+                    .to_string(),
             };
             ("group_distinct_rollup", sql, false)
         }
@@ -4451,29 +4447,26 @@ fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
         3 => {
             let win_kind = rng.gen_range(3);
             let sql = match win_kind {
-                0 => format!(
-                    "SELECT id, grp, amt, rk FROM ( \
+                0 => "SELECT id, grp, amt, rk FROM ( \
                          SELECT f.id, f.grp, f.amt, \
                                 ROW_NUMBER() OVER (PARTITION BY f.grp ORDER BY f.amt DESC NULLS LAST, f.id ASC) AS rk \
                          FROM p_fact AS f \
                      ) w WHERE rk <= 4"
-                ),
-                1 => format!(
-                    "SELECT f.id, f.grp, f.amt, \
+                    .to_string(),
+                1 => "SELECT f.id, f.grp, f.amt, \
                             SUM(f.amt) OVER (PARTITION BY f.grp ORDER BY f.id ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS run_amt, \
                             DENSE_RANK() OVER (PARTITION BY f.grp ORDER BY f.dk ASC) AS drk \
                      FROM p_fact AS f \
                      WHERE f.id % 3 = 0"
-                ),
-                _ => format!(
-                    "SELECT t.tier, t.grp, t.s_amt, \
+                    .to_string(),
+                _ => "SELECT t.tier, t.grp, t.s_amt, \
                             RANK() OVER (PARTITION BY t.tier ORDER BY t.s_amt DESC NULLS LAST) AS trk \
                      FROM ( \
                          SELECT d.tier, f.grp, SUM(f.amt) AS s_amt \
                          FROM p_fact AS f JOIN p_dim AS d ON f.dk = d.dk \
                          GROUP BY d.tier, f.grp \
                      ) t"
-                ),
+                    .to_string(),
             };
             ("window_exec", sql, false)
         }
@@ -4648,12 +4641,11 @@ fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
                      JOIN (SELECT grp, tier, weight FROM p_dim WHERE tier = {tier}) AS d \
                        ON f.grp = d.grp AND f.tag = d.tier"
                 ),
-                1 => format!(
-                    "SELECT f.id, f.amt, d.dk, d.tier \
+                1 => "SELECT f.id, f.amt, d.dk, d.tier \
                      FROM p_fact AS f \
                      JOIN (SELECT dk, tier, weight FROM p_dim WHERE weight IS NOT NULL) AS d \
                        ON f.amt = d.weight"
-                ),
+                    .to_string(),
                 _ => format!(
                     "SELECT f.id, f.dk, f.grp, d.tier, f.note \
                      FROM p_fact AS f \

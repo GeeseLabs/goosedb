@@ -84,16 +84,10 @@ pub fn open_rg_column_reader(
 ) -> exn::Result<ColumnReader, IoError> {
     charge_column(group.metadata(), index)?;
     let descr = group.metadata().column(index).column_descr_ptr();
-    let pages = CheckedPages {
-        inner: group
-            .get_column_page_reader(index)
-            .map_err(crate::parquet_error_to_io)?,
-        descr: descr.clone(),
-        rows: row_group_rows(group.metadata())?,
-        checks: PageChecks::default(),
-        peeked: None,
-    };
-    Ok(get_column_reader(descr, Box::new(pages)))
+    let inner = group
+        .get_column_page_reader(index)
+        .map_err(crate::parquet_error_to_io)?;
+    Ok(CheckedPages::new(inner, descr, row_group_rows(group.metadata())?).into_column_reader())
 }
 
 struct CheckedPages {
@@ -102,6 +96,23 @@ struct CheckedPages {
     rows: usize,
     checks: PageChecks,
     peeked: Option<Page>,
+}
+
+impl CheckedPages {
+    fn new(inner: Box<dyn PageReader>, descr: Arc<ColumnDescriptor>, rows: usize) -> Self {
+        Self {
+            inner,
+            descr,
+            rows,
+            checks: PageChecks::default(),
+            peeked: None,
+        }
+    }
+
+    fn into_column_reader(self) -> ColumnReader {
+        let descr = Arc::clone(&self.descr);
+        get_column_reader(descr, Box::new(self))
+    }
 }
 
 impl Iterator for CheckedPages {
@@ -218,6 +229,7 @@ pub fn open_chunk_reader_column<R: parquet::file::reader::ChunkReader + 'static>
     col_idx: usize,
     reader: Arc<R>,
 ) -> exn::Result<ColumnReader, IoError> {
+    charge_column(rg_meta, col_idx)?;
     let column = rg_meta.column(col_idx);
     let rg_rows = row_group_rows(rg_meta)?;
     let page_reader = SerializedPageReader::new_with_properties(
@@ -228,16 +240,10 @@ pub fn open_chunk_reader_column<R: parquet::file::reader::ChunkReader + 'static>
         shared_reader_properties(),
     )
     .map_err(crate::parquet_error_to_io)?;
-    let pages = CheckedPages {
-        inner: Box::new(page_reader),
-        descr: column.column_descr_ptr(),
-        rows: rg_rows,
-        checks: PageChecks::default(),
-    };
-    Ok(get_column_reader(
-        column.column_descr_ptr(),
-        Box::new(pages),
-    ))
+    Ok(
+        CheckedPages::new(Box::new(page_reader), column.column_descr_ptr(), rg_rows)
+            .into_column_reader(),
+    )
 }
 
 pub fn open_slice_column_reader(
