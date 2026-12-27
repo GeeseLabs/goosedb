@@ -1329,7 +1329,24 @@ pub fn clone_iceberg_table(
                 src_credentials.location_policy(),
             )?;
         }
-        let entries = src_backend.load_snapshot_entries(&src_meta, snap)?;
+        let mut clone_schemas: Vec<IcebergSchema> = src_meta
+            .schemas
+            .iter()
+            .filter(|s| s.schema_id <= active_schema.schema_id)
+            .cloned()
+            .collect();
+        if !clone_schemas
+            .iter()
+            .any(|s| s.schema_id == active_schema.schema_id)
+        {
+            clone_schemas.push(active_schema.clone());
+        }
+        let entries = src_backend.load_snapshot_entries_with_schema(
+            &src_meta,
+            snap,
+            &active_schema,
+            &clone_schemas,
+        )?;
         let data = canonicalize_cloned_entries(
             entries.data,
             src_local_dir.as_deref(),

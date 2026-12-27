@@ -431,11 +431,19 @@ impl World {
 
     /// Stores an object that no snapshot refers to.
     pub fn plant(&self, key: &str, modified_ms: i64) {
-        self.objects.insert(key, b"unreferenced".to_vec());
-        let owner = None;
-        self.info
-            .lock()
-            .insert(key.to_owned(), ObjectInfo { modified_ms, owner });
+        self.seed_object(key, b"unreferenced".to_vec(), modified_ms);
+    }
+
+    /// Seeds an initial object with explicit payload and modification timestamp.
+    pub fn seed_object(&self, key: &str, bytes: Vec<u8>, modified_ms: i64) {
+        self.objects.insert(key, bytes);
+        self.info.lock().insert(
+            key.to_owned(),
+            ObjectInfo {
+                modified_ms,
+                owner: None,
+            },
+        );
     }
 
     pub fn owner(&self, key: &str) -> Option<usize> {
