@@ -1,6 +1,7 @@
 import { Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { quoteIdent, SQL_SNIPPETS } from "../lib/format";
+import { SQL_SNIPPETS } from "../lib/format";
+import { quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
 import type { CatalogView, PageId, Palette } from "../types";
 
 interface CommandItem {
@@ -60,19 +61,23 @@ export function CommandPalette({
         run: () => onQueryTable(tpl.sql),
       });
     }
-    const tableNames = new Set<string>();
+    const tableEntries = new Map<string, string[]>();
     if (catalog) {
-      for (const t of catalog.tables) tableNames.add(t.name);
-      for (const [ns, members] of Object.entries(catalog.catalogs || {})) {
-        for (const m of members) tableNames.add(m.includes(".") ? m : `${ns}.${m}`);
+      const catTypeByName = new Map(catalog.catalogs.map((c) => [c.catalog_name, c.catalog_type]));
+      for (const t of catalog.tables) {
+        const catType = catTypeByName.get(t.catalog_name) ?? "custom";
+        tableEntries.set(
+          t.name,
+          relationPartsForSystemEntry(t.catalog_name, catType, t.schema_name, t.table_name),
+        );
       }
     }
-    for (const name of tableNames) {
+    for (const [name, parts] of tableEntries) {
       base.push({
         id: `tbl-${name}`,
         label: `Query table: ${name}`,
         category: "Table",
-        run: () => onQueryTable(`SELECT *\nFROM ${quoteIdent(name)}\nLIMIT 100;`),
+        run: () => onQueryTable(`SELECT *\nFROM ${quoteRelation(name, parts)}\nLIMIT 100;`),
       });
     }
     return base;

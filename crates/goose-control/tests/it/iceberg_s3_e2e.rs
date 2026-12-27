@@ -19,7 +19,6 @@ use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_control::TableKind;
 use goose_dataframe::SessionContext;
 use goose_dataframe::context::OptimizeOptions;
 use goose_dataframe::internal::SqlOutput;
@@ -484,9 +483,20 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
             .execute_sql("INSERT INTO lake.sales.items VALUES (2, 20)", None)
             .unwrap();
 
-        let (record, report) = control.describe_catalog_table("lake.sales.items").unwrap();
-        assert_eq!(record.kind, TableKind::Iceberg);
-        assert_eq!(report.file_count, 2);
+        let fmt_resp = control
+            .execute_sql(
+                "SELECT format FROM system.tables WHERE catalog_name = 'lake' AND schema_name = 'sales' AND table_name = 'items'",
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(fmt_resp.rows, [vec![json!("iceberg")]]);
+        let files_resp = control
+            .execute_sql(
+                "SELECT COUNT(*) FROM iceberg_files('lake.sales.items') WHERE content = 0",
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(files_resp.rows, [vec![json!(2)]]);
 
         let resp = control
             .execute_sql("SELECT COUNT(*), SUM(qty) FROM lake.sales.items", Some(1))

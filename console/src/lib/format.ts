@@ -68,11 +68,18 @@ export interface SqlSnippet {
 
 export const SQL_SNIPPETS: SqlSnippet[] = [
   {
+    id: "sample-query",
+    category: "Quick Start",
+    label: "Market Sector Join",
+    description: "Trades joined with instruments",
+    sql: "SELECT i.sector, COUNT(*) AS trades, ROUND(SUM(t.price * t.qty), 2) AS notional\nFROM sample.market.trades AS t\nJOIN sample.market.instruments AS i ON t.symbol = i.symbol\nGROUP BY i.sector\nORDER BY notional DESC\nLIMIT 25;",
+  },
+  {
     id: "tables",
     category: "Quick Start",
     label: "List Tables",
-    description: "Inspect catalog schemas & tables",
-    sql: "SELECT table_catalog, table_schema, table_name, table_type\nFROM information_schema.tables ORDER BY 1, 2, 3;",
+    description: "Inspect system catalog schemas & tables",
+    sql: "SELECT catalog_name, schema_name, table_name, table_type, format\nFROM system.tables\nORDER BY 1, 2, 3;",
   },
   {
     id: "tpch6",
@@ -87,13 +94,6 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
     label: "Explain Analyze Q6",
     description: "White-box operator profile & execution trace",
     sql: "EXPLAIN ANALYZE CALL sample_query('tpch', 6);",
-  },
-  {
-    id: "sample-query",
-    category: "Quick Start",
-    label: "Market Sector Join",
-    description: "Trades joined with instruments",
-    sql: "SELECT i.sector, COUNT(*) AS trades, ROUND(SUM(t.price * t.qty), 2) AS notional\nFROM sample.market.trades t\nJOIN sample.market.instruments i ON t.symbol = i.symbol\nGROUP BY i.sector\nORDER BY notional DESC\nLIMIT 25;",
   },
   {
     id: "telemetry-variant",
@@ -167,7 +167,7 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
     category: "External Files",
     label: "Copy to Goose",
     description: "Materialize query into native .goose",
-    sql: "COPY (SELECT * FROM sample.market.trades LIMIT 1000) TO '/data/trades.goose';",
+    sql: "COPY (SELECT * FROM sample.market.trades LIMIT 1000) TO '/data/trades.goose' WITH (FORMAT GOOSE);",
     isTemplate: true,
   },
 ];
@@ -197,7 +197,7 @@ export function tokenizePlan(src: string): TokenSpan[] {
 }
 
 const SQL_TOK =
-  /(--[^\n]*)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|ASOF|ON|GROUP|ORDER|BY|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|DESC|ASC|ALL|DISTINCT|CALL|EXPLAIN|ANALYZE|VERBOSE|SHOW|STATS|TIMESTAMP|DATE|OPTIMIZE|TABLE|WITH|CASE|WHEN|THEN|ELSE|END|QUALIFY|PIVOT|SUMMARIZE|COPY|TO|OVER|PARTITION)\b|\b(COUNT|SUM|AVG|MIN|MAX|ROUND|DATE_TRUNC|COALESCE|ROW_NUMBER|read_parquet|read_goose|read_csv|read_jsonl)\b|\b(\d+(?:\.\d+)?)\b/gi;
+  /(--[^\n]*)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|ASOF|ON|GROUP|ORDER|BY|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|DESC|ASC|ALL|DISTINCT|CALL|EXPLAIN|ANALYZE|VERBOSE|SHOW|STATS|TIMESTAMP|DATE|OPTIMIZE|TABLE|WITH|AT|VERSION|CASE|WHEN|THEN|ELSE|END|QUALIFY|PIVOT|SUMMARIZE|COPY|TO|OVER|PARTITION)\b|\b(COUNT|SUM|AVG|MIN|MAX|ROUND|DATE_TRUNC|COALESCE|ROW_NUMBER|read_parquet|read_goose|read_csv|read_tsv|read_jsonl|read_avro|read_iceberg|iceberg_snapshots|iceberg_files|iceberg_manifests|iceberg_partitions|iceberg_history|iceberg_diff)\b|\b(\d+(?:\.\d+)?)\b/gi;
 
 export function tokenizeSql(src: string): TokenSpan[] {
   const spans: TokenSpan[] = [];

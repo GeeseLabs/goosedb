@@ -20,7 +20,6 @@ mod common {
 
 mod authz;
 mod catalog;
-mod catalog_maintenance;
 mod catalog_refresh;
 mod cluster;
 mod execution;
@@ -28,7 +27,6 @@ mod fuzzing;
 mod history;
 mod http_protocol;
 mod http_server_deadlines;
-mod http_server_discovery;
 mod http_server_jobs;
 mod http_server_query;
 mod job_inputs;

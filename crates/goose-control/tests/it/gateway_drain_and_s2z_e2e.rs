@@ -392,21 +392,46 @@ read_only=false"#,
         .unwrap();
     let base = &coordinator.http_url;
     let get = |path: &str| format!("{base}{path}");
-    let catalog = http_request("GET", &get("/api/v1/tables"), None, &[])
+    let retired_tables = http_request("GET", &get("/api/v1/tables"), None, &[])
         .await
         .unwrap();
-    let catalog: serde_json::Value = serde_json::from_slice(&catalog.body).unwrap();
-    assert_eq!(catalog["catalogs"]["ledger"], json!(["ledger.entries"]));
-    assert_eq!(catalog["catalogs"]["lake"], json!(["lake.events"]));
-    assert_eq!(catalog["catalogs"]["reachable"], json!([]));
-    assert_eq!(catalog["catalogs"]["unreachable"], json!([]));
-    assert!(
-        catalog["tables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|table| table["name"] == "lake.events")
-    );
+    assert_eq!(retired_tables.status, 404);
+    let catalogs_resp = http_post_json(
+        &get("/api/v1/query"),
+        &json!({"sql": "SELECT catalog_name FROM system.catalogs", "ephemeral": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalogs_resp.status, 200);
+    let catalogs_json: serde_json::Value = serde_json::from_slice(&catalogs_resp.body).unwrap();
+    let cat_names: Vec<&str> = catalogs_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap())
+        .collect();
+    for expected_cat in ["ledger", "lake", "reachable", "unreachable"] {
+        assert!(
+            cat_names.contains(&expected_cat),
+            "expected {expected_cat} in system.catalogs: {cat_names:?}"
+        );
+    }
+    let tables_resp = http_post_json(
+        &get("/api/v1/query"),
+        &json!({"sql": "SELECT catalog_name, table_name FROM system.tables", "ephemeral": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tables_resp.status, 200);
+    let tables_json: serde_json::Value = serde_json::from_slice(&tables_resp.body).unwrap();
+    let tbl_pairs: Vec<(&str, &str)> = tables_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
+        .collect();
+    assert!(tbl_pairs.contains(&("ledger", "entries")));
+    assert!(tbl_pairs.contains(&("lake", "events")));
     let show = crate::common::run_job(
         &get("/api/v1/jobs"),
         &json!({"sql": "SHOW TABLES FROM lake"}),
@@ -475,19 +500,40 @@ read_only=false"#,
             "{sql}: {page}"
         );
     }
-    for (name, format) in [("ledger.entries", "goose"), ("lake.events", "iceberg")] {
-        let report = http_request("GET", &get(&format!("/api/v1/tables/{name}")), None, &[])
-            .await
-            .unwrap();
+    for (cat_name, tbl_name, name, format) in [
+        ("ledger", "entries", "ledger.entries", "goose"),
+        ("lake", "events", "lake.events", "iceberg"),
+    ] {
+        let fmt_resp = http_post_json(
+            &get("/api/v1/query"),
+            &json!({
+                "sql": format!(
+                    "SELECT format FROM system.tables WHERE catalog_name = '{cat_name}' AND table_name = '{tbl_name}'"
+                ),
+                "ephemeral": true
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            report.status,
+            fmt_resp.status,
             200,
             "{}",
-            String::from_utf8_lossy(&report.body)
+            String::from_utf8_lossy(&fmt_resp.body)
         );
-        let report: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
-        assert_eq!(report["format"], format);
-        assert!(report["table"]["schema_fields"].is_array());
+        let fmt_json: serde_json::Value = serde_json::from_slice(&fmt_resp.body).unwrap();
+        assert_eq!(fmt_json["rows"], json!([[format]]));
+
+        let desc_resp = http_post_json(
+            &get("/api/v1/query"),
+            &json!({"sql": format!("DESCRIBE {name}"), "ephemeral": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(desc_resp.status, 200);
+        let desc_json: serde_json::Value = serde_json::from_slice(&desc_resp.body).unwrap();
+        assert!(!desc_json["rows"].as_array().unwrap().is_empty());
+
         if format == "iceberg" {
             let report = crate::common::run_job(
                 &get("/api/v1/jobs"),

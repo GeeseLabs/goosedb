@@ -1055,8 +1055,8 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
     let endpoints = manifest["endpoints"].as_object().unwrap();
     assert!(endpoints.contains_key("query"));
     assert!(endpoints.contains_key("jobs"));
-    assert!(endpoints.contains_key("tables"));
-    assert!(endpoints.contains_key("describe"));
+    assert!(!endpoints.contains_key("tables"));
+    assert!(!endpoints.contains_key("describe"));
     assert!(!endpoints.contains_key("sample"));
     assert!(!endpoints.contains_key("functions"));
     assert!(!endpoints.contains_key("local_files"));
@@ -1086,6 +1086,8 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
 
     // 4. All retired specialized & workbench routes return HTTP 404 with unified `not_found`.
     for (method, path, body) in [
+        ("GET", "/api/v1/tables".to_owned(), None),
+        ("GET", "/api/v1/tables/sample.tpch.region".to_owned(), None),
         (
             "GET",
             "/api/v1/tables/sample.tpch.region/sample".to_owned(),
@@ -1542,22 +1544,23 @@ async fn http_idempotency_key_propagates_to_iceberg_summary_and_survives_restart
     assert_eq!(status, 200, "{after_retry}");
     assert_eq!(after_retry["rows"], json!([[2, 30]]));
 
-    // Verify Iceberg table snapshot summary recorded `goose.idempotency_key`.
-    let table_info = http_request(
-        "GET",
-        &format!("{}/api/v1/tables/events", srv2.url()),
-        None,
+    // Verify Iceberg table snapshot summary recorded `goose.idempotency_key` via
+    // `iceberg_snapshots`.
+    let (status, snaps_json) = post_json(
+        &format!("{}/api/v1/query", srv2.url()),
+        &json!({
+            "sql": "SELECT summary FROM iceberg_snapshots('events')",
+            "ephemeral": true
+        }),
         &[],
     )
-    .await
-    .unwrap();
-    assert_eq!(table_info.status, 200);
-    let table_json: Value = serde_json::from_slice(&table_info.body).unwrap();
-    let snaps = table_json["snapshots"].as_array().unwrap();
+    .await;
+    assert_eq!(status, 200, "{snaps_json}");
+    let snaps = snaps_json["rows"].as_array().unwrap();
     assert!(
         snaps
             .iter()
-            .any(|s| s["summary"]["goose.idempotency_key"] == "gf:events:batch-1"),
+            .any(|row| row[0]["goose.idempotency_key"] == "gf:events:batch-1"),
         "expected goose.idempotency_key in Iceberg snapshot summary: {snaps:?}"
     );
 

@@ -172,7 +172,8 @@ fn resolve_ui_mount(
 }
 
 /// Overlays the local target file or directory onto an ephemeral in-memory `WorkspaceSpec` so
-/// tables and views appear directly in `GET /api/v1/tables` without exposing host filesystem scans.
+/// tables and views appear directly in `system.*` metadata queries without exposing host filesystem
+/// scans.
 fn mount_local_target(
     spec: &mut WorkspaceSpec,
     mount: &ResolvedMount,

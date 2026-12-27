@@ -4,16 +4,30 @@ import {
   AUTO_PROFILE_MAX_BYTES,
   AUTO_PROFILE_MAX_ROWS,
   buildDescribeSql,
+  buildIcebergFilesSummarySql,
+  buildIcebergOptimizeSql,
+  buildIcebergSnapshotsSql,
+  buildIcebergTimeTravelSql,
   buildPreviewSql,
   buildSummarizeSql,
+  buildSystemColumnsSql,
   buildTableDefinitionSql,
+  buildTablePropertiesSql,
+  CATALOG_DISCOVERY_SQL,
   columnTypeGlyph,
   computeNumericBoxGeometry,
   detectConstantColumn,
   getCachedTableSummary,
   invalidateTableSummaryCache,
+  isIcebergTarget,
+  parseCatalogDiscoveryRows,
   parseDescribeRows,
+  parseIcebergFilesSummaryRows,
+  parseIcebergSnapshotsRows,
+  parseIcebergTimestampMs,
   parseSummarizeRows,
+  parseSystemColumnsRows,
+  parseTablePropertiesRows,
   shouldAutoProfileTable,
   storageSchemeForTarget,
   tableSummaryCacheKey,
@@ -42,9 +56,9 @@ test("in-memory cache supports get, patch update, and per-key/full invalidation"
   updateCachedTableSummary(key, { summarizeRowCount: 15000, summarizeWallMs: 12.4 });
   assert.equal(getCachedTableSummary(key)?.summarizeRowCount, 15000);
 
-  updateCachedTableSummary(key, { maintenanceUnavailable: true });
+  updateCachedTableSummary(key, { icebergStorageUnavailable: true });
   assert.equal(getCachedTableSummary(key)?.summarizeRowCount, 15000);
-  assert.equal(getCachedTableSummary(key)?.maintenanceUnavailable, true);
+  assert.equal(getCachedTableSummary(key)?.icebergStorageUnavailable, true);
 
   invalidateTableSummaryCache(key);
   assert.equal(getCachedTableSummary(key), undefined);
@@ -307,4 +321,109 @@ test("detectConstantColumn identifies constant columns and suppresses box geomet
   };
   assert.equal(detectConstantColumn(varying), null);
   assert.ok(computeNumericBoxGeometry(varying) !== null);
+});
+
+test("system.* and iceberg_* builders/parsers preserve >2^53 snapshot IDs, UTC timestamps, and canonical v1.0 SQL", () => {
+  assert.ok(CATALOG_DISCOVERY_SQL.includes("FROM system.catalogs"));
+  assert.ok(CATALOG_DISCOVERY_SQL.includes("FROM system.schemas"));
+  assert.ok(CATALOG_DISCOVERY_SQL.includes("FROM system.tables"));
+  assert.ok(CATALOG_DISCOVERY_SQL.includes("FROM system.views"));
+
+  const catalog = parseCatalogDiscoveryRows(
+    ["entry_kind", "catalog_name", "schema_name", "relation_name", "rel_type", "format", "read_only"],
+    [
+      ["catalog", "memory", "", "", "memory", "memory", false],
+      ["catalog", "lake", "", "", "iceberg", "iceberg", false],
+      ["catalog", "remote", "", "", "iceberg_rest", "iceberg_rest", false],
+      ["catalog", "archive", "", "", "directory", "directory", true],
+      ["schema", "lake", "sales", "", "SCHEMA", "", false],
+      ["table", "memory", "default", "local_orders", "BASE TABLE", "parquet", false],
+      ["table", "lake", "sales", "events", "BASE TABLE", "iceberg", false],
+      ["table", "remote", "analytics.events_db", "clicks", "BASE TABLE", "iceberg", false],
+      ["view", "memory", "default", "top_orders", "VIEW", "view", false],
+    ],
+  );
+  assert.equal(catalog.catalogs.length, 4);
+  assert.equal(catalog.tables.length, 4);
+  assert.deepEqual(
+    catalog.tables.map((t) => ({ name: t.name, format: t.format, kind: t.kind, readOnly: t.read_only })),
+    [
+      { name: "local_orders", format: "parquet", kind: "parquet", readOnly: false },
+      { name: "lake.sales.events", format: "iceberg", kind: "iceberg", readOnly: false },
+      { name: "remote.analytics\x1fevents_db.clicks", format: "iceberg", kind: "iceberg", readOnly: false },
+      { name: "top_orders", format: "view", kind: "view", readOnly: true },
+    ],
+  );
+
+  assert.equal(isIcebergTarget({ kind: "iceberg", format: "iceberg" }), true);
+  assert.equal(isIcebergTarget({ kind: "parquet", format: "parquet" }), false);
+  assert.equal(isIcebergTarget({ kind: "goose", format: "goose" }), false);
+  assert.equal(isIcebergTarget({ kind: "view", format: "view" }), false);
+
+  const colsSql = buildSystemColumnsSql("lake", "sales's", "events");
+  assert.ok(colsSql.includes("WHERE catalog_name = 'lake' AND schema_name = 'sales''s' AND table_name = 'events'"));
+  assert.deepEqual(
+    parseSystemColumnsRows(["column_name", "data_type", "is_nullable"], [["id", "BIGINT", "NO"], ["ts", "TIMESTAMP", "YES"]]),
+    [
+      { name: "id", data_type: "BIGINT", nullable: false },
+      { name: "ts", data_type: "TIMESTAMP", nullable: true },
+    ],
+  );
+
+  const propsSql = buildTablePropertiesSql("lake", "sales", "events");
+  assert.ok(propsSql.includes("FROM system.table_properties"));
+  const props = parseTablePropertiesRows(["key", "value"], [["format-version", "2"]]);
+  assert.deepEqual(props, [{ key: "format-version", value: "2" }]);
+
+  // DDL uses canonical WITH (...), never TBLPROPERTIES.
+  const ddlWithProps = buildTableDefinitionSql(
+    { fq: "lake.sales.events", kind: "iceberg", format: "iceberg", partitionBy: [] },
+    [{ name: "id", dataType: "BIGINT", nullable: false }],
+    props,
+  );
+  assert.ok(ddlWithProps.includes("WITH (\n  'format-version' = '2'\n);"));
+  assert.equal(ddlWithProps.includes("TBLPROPERTIES"), false);
+
+  // Iceberg snapshots & files SQL + parsers (exact > 2^53 snapshot ID and UTC space-separated timestamp).
+  assert.equal(
+    buildIcebergSnapshotsSql("lake.sales.events", 12),
+    "SELECT *\nFROM iceberg_snapshots('lake.sales.events')\nORDER BY committed_at DESC\nLIMIT 12;",
+  );
+  assert.ok(buildIcebergFilesSummarySql("lake.sales.events").includes("FROM iceberg_files('lake.sales.events');"));
+  assert.equal(parseIcebergTimestampMs("2026-04-12 08:15:30.123456"), Date.UTC(2026, 3, 12, 8, 15, 30, 123));
+
+  const snaps = parseIcebergSnapshotsRows(
+    ["committed_at", "snapshot_id", "parent_id", "operation", "manifest_list", "summary"],
+    [
+      [
+        "2026-04-12 08:15:30.123456",
+        "9007199254740993",
+        "9007199254740992",
+        "append",
+        "s3://lake/snap.avro",
+        { "added-data-files": "2" },
+      ],
+    ],
+  );
+  assert.equal(snaps[0].snapshotId, "9007199254740993");
+  assert.equal(snaps[0].parentId, "9007199254740992");
+  assert.equal(snaps[0].timestampMs, Date.UTC(2026, 3, 12, 8, 15, 30, 123));
+
+  const fileStats = parseIcebergFilesSummaryRows(
+    ["data_files", "small_files", "delete_files", "data_bytes", "data_records"],
+    [[4, 0, 0, 268435456, 100000]],
+  );
+  assert.equal(fileStats.compactionRecommended, false);
+  assert.equal(fileStats.avgFileBytes, 67108864);
+
+  // Canonical AT (VERSION => ...) and OPTIMIZE TABLE ... WITH (DATA, MANIFESTS) syntax.
+  assert.equal(
+    buildIcebergTimeTravelSql("lake.sales.events", "9007199254740993", 100),
+    "SELECT *\nFROM lake.sales.events AT (VERSION => 9007199254740993)\nLIMIT 100;",
+  );
+  assert.throws(() => buildIcebergTimeTravelSql("lake.sales.events", "123; DROP TABLE x"));
+  assert.equal(
+    buildIcebergOptimizeSql("lake.sales.events"),
+    "OPTIMIZE TABLE lake.sales.events WITH (DATA, MANIFESTS);",
+  );
 });

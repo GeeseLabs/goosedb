@@ -86,7 +86,8 @@ impl RemoteCatalogCache {
         let fetched = self.runtime.block_on(async {
             tokio::time::timeout(
                 self.timeout,
-                self.remote.call(Method::GET, "/api/v1/tables", None),
+                self.remote
+                    .query_ephemeral(repl::REMOTE_DISCOVERY_SQL, true),
             )
             .await
         });
@@ -342,21 +343,34 @@ impl Remote {
             self.active_namespace = namespace;
             return Ok(Some(format!("Active catalog: {target}\n")));
         }
-        // Validate against remote catalogs exposed by `/api/v1/tables`.
-        let tables = self.call(Method::GET, "/api/v1/tables", None).await?;
-        let snapshot = repl::CatalogSnapshot::remote(&tables);
-        self.remote_catalogs = snapshot
-            .catalogs()
+        // Validate against remote catalogs exposed by `system.catalogs`.
+        let catalogs_resp = self
+            .query_ephemeral(
+                "SELECT catalog_name, catalog_type FROM system.catalogs ORDER BY catalog_name",
+                false,
+            )
+            .await?;
+        let server_catalogs: Vec<String> = catalogs_resp["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let name = row.get(0)?.as_str()?;
+                let kind = row.get(1).and_then(Value::as_str).unwrap_or("");
+                (!name.eq_ignore_ascii_case("memory") && !kind.eq_ignore_ascii_case("memory"))
+                    .then(|| name.to_owned())
+            })
+            .collect();
+        self.remote_catalogs = server_catalogs
             .iter()
             .map(|cat| cat.to_ascii_lowercase())
             .collect();
-        let matched = snapshot
-            .catalogs()
+        let matched = server_catalogs
             .iter()
             .find(|cat| cat.eq_ignore_ascii_case(&database))
             .cloned();
         let Some(canonical_cat) = matched else {
-            let avail: Vec<&str> = snapshot.catalogs().iter().map(String::as_str).collect();
+            let avail: Vec<&str> = server_catalogs.iter().map(String::as_str).collect();
             let hint = if avail.is_empty() {
                 String::new()
             } else {
@@ -700,6 +714,89 @@ impl Remote {
             body["idempotency_key"] = json!(key);
         }
         self.submit_body(body, coordinator_id).await
+    }
+
+    pub(crate) async fn query_ephemeral(
+        &self,
+        sql: &str,
+        include_workspace: bool,
+    ) -> exn::Result<Value, CliError> {
+        let mut body = json!({
+            "sql": sql,
+            "ephemeral": true,
+            "max_rows": 10_000,
+        });
+        if include_workspace && self.workspace != WorkspaceSpec::default() {
+            body["workspace"] = json!(self.workspace);
+        }
+        let mut resp = self
+            .call(Method::POST, "/api/v1/query", Some(&body))
+            .await?;
+        if matches!(resp["state"].as_str(), Some("QUEUED" | "RUNNING")) {
+            let job_id = resp["job_id"]
+                .as_str()
+                .filter(|id| goose_control::jobs::is_valid_job_id(id))
+                .ok_or_else(|| CliError::internal("Missing or invalid job ID"))?
+                .to_owned();
+            let coordinator = resp["next"]["headers"]["X-Goose-Coordinator-Id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let job_ref = JobRef {
+                id: job_id.clone(),
+                coordinator: coordinator.clone(),
+            };
+            let _ = self
+                .wait_with_progress(&job_ref, 500, None, &mut |_, _, _| {})
+                .await?;
+            let mut all_rows = Vec::new();
+            let mut offset = 0usize;
+            loop {
+                let page = self
+                    .call_on(
+                        Method::GET,
+                        &format!("/api/v1/jobs/{job_id}/results?offset={offset}&limit=10000"),
+                        None,
+                        coordinator.as_deref(),
+                    )
+                    .await?;
+                if let Some(rows) = page["rows"].as_array() {
+                    all_rows.extend_from_slice(rows);
+                }
+                match page["next_offset"].as_u64() {
+                    Some(next) if page["has_more"].as_bool() == Some(true) => {
+                        offset = usize::try_from(next).unwrap_or(usize::MAX);
+                    }
+                    _ => break,
+                }
+            }
+            return Ok(json!({ "rows": all_rows }));
+        }
+        if resp["truncated"].as_bool() == Some(true) {
+            let mut all_rows = resp["rows"].as_array().cloned().unwrap_or_default();
+            let mut next_path = resp["next"]["url"].as_str().map(str::to_owned);
+            let coordinator = resp["next"]["headers"]["X-Goose-Coordinator-Id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            while let Some(path) = next_path.take() {
+                let page = self
+                    .call_on(Method::GET, &path, None, coordinator.as_deref())
+                    .await?;
+                if let Some(rows) = page["rows"].as_array() {
+                    all_rows.extend_from_slice(rows);
+                }
+                if page["has_more"].as_bool() == Some(true)
+                    && let Some(next_offset) = page["next_offset"].as_u64()
+                    && let Some((prefix, _)) = path.split_once('?')
+                {
+                    next_path = Some(format!("{prefix}?offset={next_offset}&limit=10000"));
+                }
+            }
+            resp["rows"] = Value::Array(all_rows);
+            resp["truncated"] = json!(false);
+        }
+        Ok(resp)
     }
 
     pub(crate) async fn query_page(

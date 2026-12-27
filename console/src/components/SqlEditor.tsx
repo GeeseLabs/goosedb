@@ -1,7 +1,7 @@
 import { completionTables } from "../lib/sql";
 import { autocompletion, closeCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { quoteIdent } from "../lib/format";
+import { quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
 import { PostgreSQL, schemaCompletionSource, sql } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
@@ -83,15 +83,10 @@ function buildSqlSchema(catalog: CatalogView | null): Record<string, string[]> {
   const schema: Record<string, string[]> = {};
   if (!catalog) return schema;
   for (const t of catalog.tables) {
-    const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
     const cols = t.schema_fields.map((f) => f.name);
     schema[t.name] = cols;
-    if (fq !== t.name) schema[fq] = cols;
-  }
-  for (const [cat, members] of Object.entries(catalog.catalogs || {})) {
-    for (const m of members) {
-      const fq = m.includes(".") ? m : `${cat}.${m}`;
-      if (!schema[fq]) schema[fq] = [];
+    if (t.table_name && t.table_name !== t.name && !schema[t.table_name]) {
+      schema[t.table_name] = cols;
     }
   }
   return schema;
@@ -100,18 +95,29 @@ function buildSqlSchema(catalog: CatalogView | null): Record<string, string[]> {
 function buildSqlExtensions(catalog: CatalogView | null) {
   const seenTables = new Set<string>();
   const tableOptions: Completion[] = [];
+  const catTypeByName = new Map((catalog?.catalogs ?? []).map((c) => [c.catalog_name, c.catalog_type]));
   for (const t of catalog?.tables ?? []) {
-    const shortName = t.name.split(".").pop() ?? t.name;
-    const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
-    const label = t.namespace && t.namespace !== "main" && t.namespace !== "default" ? fq : shortName;
+    const shortName = t.table_name || (t.name.split(".").pop() ?? t.name);
+    const isMemoryDefault =
+      t.catalog_name.toLowerCase() === "memory" &&
+      (!t.schema_name || t.schema_name.toLowerCase() === "default");
+    const label = isMemoryDefault ? shortName : t.name;
     const key = label.toLowerCase();
     if (seenTables.has(key)) continue;
     seenTables.add(key);
-    const isSample = t.kind === "sample" || label.startsWith("sample.");
+    const parts = isMemoryDefault
+      ? [shortName]
+      : relationPartsForSystemEntry(
+          t.catalog_name,
+          catTypeByName.get(t.catalog_name) ?? "custom",
+          t.schema_name,
+          t.table_name,
+        );
+    const isSample = t.kind === "sample" || t.catalog_name.toLowerCase() === "sample";
     tableOptions.push({
       label,
-      apply: quoteIdent(label),
-      detail: t.kind.toLowerCase(),
+      apply: quoteRelation(label, parts),
+      detail: (t.format || t.kind).toLowerCase(),
       type: "class",
       boost: isSample ? 70 : 95,
     });
@@ -122,7 +128,6 @@ function buildSqlExtensions(catalog: CatalogView | null) {
     autocomplete: (context: CompletionContext) => {
       if (!catalog || catalog.tables.length === 0) return null;
       const word = context.matchBefore(/[\w$]+/);
-
 
       const docText = context.state.doc.toString();
       const beforeCursor = docText.slice(0, word?.from ?? context.pos);
@@ -139,9 +144,9 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       const referenced = completionTables(docText, context.pos, qualifier);
       const matchedTables = catalog.tables.filter((t) => {
         const nameLower = t.name.toLowerCase();
-        const shortLower = (t.name.split(".").pop() ?? t.name).toLowerCase();
-        const fqLower = (t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name).toLowerCase();
-        return referenced.has(nameLower) || referenced.has(shortLower) || referenced.has(fqLower);
+        const shortLower = (t.table_name || (t.name.split(".").pop() ?? t.name)).toLowerCase();
+        const schemaQualLower = t.schema_name ? `${t.schema_name}.${t.table_name}`.toLowerCase() : shortLower;
+        return referenced.has(nameLower) || referenced.has(shortLower) || referenced.has(schemaQualLower);
       });
 
       const options: Completion[] = [];
@@ -150,7 +155,7 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       if (matchedTables.length > 0) {
         for (const t of matchedTables) {
           for (const f of t.schema_fields) {
-            const source = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
+            const source = t.name;
             const key = `${source}|${f.name}`.toLowerCase();
             if (seen.has(key)) continue;
             seen.add(key);
@@ -164,8 +169,8 @@ function buildSqlExtensions(catalog: CatalogView | null) {
         }
       } else if (!qualifier) {
         for (const t of catalog.tables) {
-          const shortTable = t.name.split(".").pop() ?? t.name;
-          const isSample = t.kind === "sample" || t.namespace?.startsWith("sample");
+          const shortTable = t.table_name || (t.name.split(".").pop() ?? t.name);
+          const isSample = t.kind === "sample" || t.catalog_name.toLowerCase() === "sample";
           for (const f of t.schema_fields) {
             const key = `${f.name.toLowerCase()}|${shortTable.toLowerCase()}`;
             if (seen.has(key)) continue;

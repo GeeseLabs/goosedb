@@ -13,7 +13,7 @@ import {
 import { WidthHandle } from "../WidthHandle";
 import { useEffect, useRef, useState } from "react";
 import { fmtBytes, fmtNum, quoteIdent, statePillTone } from "../../lib/format";
-import type { TableSummaryTarget } from "../../lib/tableSummary";
+import { quoteRelation, type TableSummaryTarget } from "../../lib/tableSummary";
 import {
   getVisibleSidebarTabs,
   storageBadgeForUri,
@@ -41,7 +41,8 @@ interface CatalogSidebarProps {
   collapsedNs: Record<string, boolean>;
   onToggleNs: (ns: string) => void;
   expandedTables: Record<string, boolean>;
-  onToggleTable: (fq: string) => void;
+  loadingColumnsByFq?: Record<string, boolean>;
+  onToggleTable: (item: TableSummaryTarget) => void;
   inspectedTableFq: string | null;
   onInspectTable: (item: TableSummaryTarget) => void;
   onInsertAtCursor: (text: string, label: string) => void;
@@ -73,6 +74,7 @@ export function CatalogSidebar({
   collapsedNs,
   onToggleNs,
   expandedTables,
+  loadingColumnsByFq,
   onToggleTable,
   inspectedTableFq,
   onInspectTable,
@@ -233,182 +235,207 @@ export function CatalogSidebar({
                     >
                       {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <span className="truncate">{grp.ns}</span>
+                      {grp.readOnly && (
+                        <span className="pill !px-1 !py-0 !text-[8.5px]" title="Read-only catalog">
+                          RO
+                        </span>
+                      )}
                       <span className="mono ml-auto text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
                         {grp.items.length}
                       </span>
                     </button>
                     {!collapsed && (
                       <div className="mt-0.5 flex flex-col gap-0.5 pl-3">
-                        {grp.items.map((item) => {
-                          const hasDetails =
-                            item.fields.length > 0 || Boolean(item.location) || item.paths.length > 0;
-                          const isExp = needle
-                            ? overrides["table:" + item.fq] ??
-                              (expandedTables[item.fq] || item.fields.some((f) => matches(f.name)))
-                            : !!expandedTables[item.fq];
-                          const isInspected = inspectedTableFq === item.fq;
-                          const storage = storageBadgeForUri(item.location ?? item.paths[0]);
-                          const previewSql = `SELECT *\nFROM ${quoteIdent(item.fq)}\nLIMIT 100;`;
-                          return (
-                            <div key={item.fq}>
-                              <div
-                                className={`group flex w-full min-w-0 items-center gap-1 rounded px-1.5 py-1 ${
-                                  isInspected ? "catalog-row-selected" : "hover:bg-[var(--surface-subtle)]"
-                                }`}
-                              >
-                                {hasDetails ? (
-                                  <button
-                                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--surface-hover)]"
-                                    title={isExp ? "Collapse columns and paths" : "Expand columns and paths"}
-                                    aria-label={isExp ? `Collapse ${item.name}` : `Expand ${item.name}`}
-                                    aria-expanded={isExp}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      if (needle) toggleSearch("table:" + item.fq, isExp);
-                                      else onToggleTable(item.fq);
-                                    }}
-                                  >
-                                    {isExp ? (
-                                      <ChevronDown size={12} style={{ color: "var(--ink-muted)" }} />
-                                    ) : (
-                                      <ChevronRight size={12} style={{ color: "var(--ink-muted)" }} />
-                                    )}
-                                  </button>
-                                ) : (
-                                  <Table2
-                                    size={13}
-                                    className="ml-0.5 shrink-0"
-                                    style={{ color: isInspected ? "var(--accent)" : "var(--ink-muted)" }}
-                                  />
-                                )}
-                                <button
-                                  data-catalog-table={item.fq}
-                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                                  title={`Inspect table summary for ${item.fq}`}
-                                  onClick={() => onInspectTable(item)}
+                        {grp.items.length === 0 ? (
+                          <div className="px-2 py-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            Empty catalog
+                          </div>
+                        ) : (
+                          grp.items.map((item) => {
+                            const canExpand =
+                              Boolean(item.catalogName && item.tableName) ||
+                              item.fields.length > 0 ||
+                              Boolean(item.location) ||
+                              item.paths.length > 0;
+                            const isExp = needle
+                              ? overrides["table:" + item.fq] ??
+                                (expandedTables[item.fq] || item.fields.some((f) => matches(f.name)))
+                              : !!expandedTables[item.fq];
+                            const isLoadingCols = Boolean(loadingColumnsByFq?.[item.fq]);
+                            const isInspected = inspectedTableFq === item.fq;
+                            const storage = storageBadgeForUri(item.location ?? item.paths[0]);
+                            const quotedRel = quoteRelation(item.fq, item.relationParts);
+                            const previewSql = `SELECT *\nFROM ${quotedRel}\nLIMIT 100;`;
+                            const badgeText = (item.format || item.kind).toUpperCase();
+                            return (
+                              <div key={item.fq}>
+                                <div
+                                  className={`group flex w-full min-w-0 items-center gap-1 rounded px-1.5 py-1 ${
+                                    isInspected ? "catalog-row-selected" : "hover:bg-[var(--surface-subtle)]"
+                                  }`}
                                 >
-                                  <span
-                                    className="mono min-w-0 flex-1 truncate text-[12px]"
-                                    style={{
-                                      color: isInspected ? "var(--ink)" : "var(--ink-2)",
-                                      fontWeight: isInspected ? 650 : undefined,
-                                    }}
-                                  >
-                                    {item.name}
-                                  </span>
-                                </button>
-                                <div className="catalog-controls">
-                                  <div className="catalog-badges flex items-center gap-1">
-                                    {storage && (
-                                      <span
-                                        className="pill !px-1 !py-0 !text-[9px]"
-                                        title={item.location ?? item.paths[0]}
-                                      >
-                                        {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
-                                        {storage.scheme}
-                                      </span>
-                                    )}
-                                    <span
-                                      className={`pill !px-1.5 !py-0 !text-[9px] ${
-                                        item.kind === "iceberg"
-                                          ? "info"
-                                          : item.kind === "goose"
-                                            ? "accent"
-                                            : ""
-                                      }`}
-                                    >
-                                      {item.kind === "iceberg" && item.formatVersion
-                                        ? `ICEBERG v${item.formatVersion}`
-                                        : item.kind.toUpperCase()}
-                                    </span>
-                                  </div>
-                                  <div className="catalog-actions flex items-center gap-1">
+                                  {canExpand ? (
                                     <button
-                                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                                      style={{
-                                        background: "var(--surface)",
-                                        border: "1px solid var(--border-soft)",
-                                        color: "var(--ink-2)",
-                                      }}
-                                      title={`Insert ${quoteIdent(item.fq)} at cursor`}
+                                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--surface-hover)]"
+                                      title={isExp ? "Collapse columns" : "Expand columns"}
+                                      aria-label={isExp ? `Collapse ${item.name}` : `Expand ${item.name}`}
+                                      aria-expanded={isExp}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        onInsertAtCursor(quoteIdent(item.fq), item.fq);
+                                        if (needle) {
+                                          toggleSearch("table:" + item.fq, isExp);
+                                          if (!isExp) onToggleTable(item);
+                                        } else {
+                                          onToggleTable(item);
+                                        }
                                       }}
                                     >
-                                      Insert
+                                      {isExp ? (
+                                        <ChevronDown size={12} style={{ color: "var(--ink-muted)" }} />
+                                      ) : (
+                                        <ChevronRight size={12} style={{ color: "var(--ink-muted)" }} />
+                                      )}
                                     </button>
+                                  ) : (
+                                    <Table2
+                                      size={13}
+                                      className="ml-0.5 shrink-0"
+                                      style={{ color: isInspected ? "var(--accent)" : "var(--ink-muted)" }}
+                                    />
+                                  )}
+                                  <button
+                                    data-catalog-table={item.fq}
+                                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                    title={`Inspect table summary for ${item.fq}`}
+                                    onClick={() => onInspectTable(item)}
+                                  >
+                                    <span
+                                      className="mono min-w-0 flex-1 truncate text-[12px]"
+                                      style={{
+                                        color: isInspected ? "var(--ink)" : "var(--ink-2)",
+                                        fontWeight: isInspected ? 650 : undefined,
+                                      }}
+                                    >
+                                      {item.name}
+                                    </span>
+                                  </button>
+                                  <div className="catalog-controls">
+                                    <div className="catalog-badges flex items-center gap-1">
+                                      {storage && (
+                                        <span
+                                          className="pill !px-1 !py-0 !text-[9px]"
+                                          title={item.location ?? item.paths[0]}
+                                        >
+                                          {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
+                                          {storage.scheme}
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`pill !px-1.5 !py-0 !text-[9px] ${
+                                          item.format === "iceberg" || item.kind === "iceberg"
+                                            ? "info"
+                                            : item.format === "goose" || item.kind === "goose"
+                                              ? "accent"
+                                              : ""
+                                        }`}
+                                      >
+                                        {badgeText}
+                                      </span>
+                                    </div>
+                                    <div className="catalog-actions flex items-center gap-1">
+                                      <button
+                                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                        style={{
+                                          background: "var(--surface)",
+                                          border: "1px solid var(--border-soft)",
+                                          color: "var(--ink-2)",
+                                        }}
+                                        title={`Insert ${quotedRel} at cursor`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onInsertAtCursor(quotedRel, item.fq);
+                                        }}
+                                      >
+                                        Insert
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
-                              </div>
-                              {hasDetails && isExp && (
-                                <div className="mb-1 flex flex-col gap-0.5 pl-5">
-                                  {(item.location || item.paths.length > 0 || item.snapshotId != null) && (
-                                    <div className="catalog-storage-box">
-                                      {item.location && (
-                                        <button
-                                          className="catalog-path-btn"
-                                          title={`Click to insert query for ${item.location}`}
-                                          onClick={() => {
-                                            const q =
-                                              item.kind === "parquet"
-                                                ? `SELECT * FROM read_parquet('${item.location}') LIMIT 100;`
-                                                : previewSql;
-                                            onLoadSql(q);
-                                          }}
-                                        >
-                                          {item.location}
-                                        </button>
-                                      )}
-                                      {item.paths
-                                        .filter((p) => p !== item.location)
-                                        .slice(0, 3)
-                                        .map((p) => (
+                                {canExpand && isExp && (
+                                  <div className="mb-1 flex flex-col gap-0.5 pl-5">
+                                    {(item.location || item.paths.length > 0 || item.snapshotId != null) && (
+                                      <div className="catalog-storage-box">
+                                        {item.location && (
                                           <button
-                                            key={p}
                                             className="catalog-path-btn"
-                                            title={`Click to query ${p}`}
-                                            onClick={() =>
-                                              onLoadSql(
-                                                p.endsWith(".parquet")
-                                                  ? `SELECT * FROM read_parquet('${p}') LIMIT 100;`
-                                                  : previewSql,
-                                              )
-                                            }
+                                            title={`Click to insert query for ${item.location}`}
+                                            onClick={() => {
+                                              const q =
+                                                item.kind === "parquet"
+                                                  ? `SELECT * FROM read_parquet('${item.location}') LIMIT 100;`
+                                                  : previewSql;
+                                              onLoadSql(q);
+                                            }}
                                           >
-                                            {p}
+                                            {item.location}
                                           </button>
-                                        ))}
-                                      {(item.snapshotId != null || item.bytes != null) && (
-                                        <div className="catalog-storage-meta">
-                                          {item.snapshotId != null && <span>snap #{item.snapshotId}</span>}
-                                          {item.rows != null && <span>{fmtNum(item.rows)} rows</span>}
-                                          {item.bytes != null && <span>{fmtBytes(item.bytes)}</span>}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                  {item.fields.map((f) => (
-                                    <button
-                                      key={f.name}
-                                      className="mono flex w-full items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-[var(--surface-subtle)]"
-                                      style={{ color: "var(--ink-3)" }}
-                                      title={`Click to insert ${quoteIdent(f.name)} at cursor`}
-                                      onClick={() => onInsertAtCursor(quoteIdent(f.name), f.name)}
-                                    >
-                                      <span className="truncate">
-                                        {matches(f.name) ? <mark>{f.name}</mark> : f.name}
-                                      </span>
-                                      <span className="shrink-0 text-[10px]" style={{ color: "var(--syn-fn)" }}>
-                                        {f.data_type}
-                                      </span>
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
+                                        )}
+                                        {item.paths
+                                          .filter((p) => p !== item.location)
+                                          .slice(0, 3)
+                                          .map((p) => (
+                                            <button
+                                              key={p}
+                                              className="catalog-path-btn"
+                                              title={`Click to query ${p}`}
+                                              onClick={() =>
+                                                onLoadSql(
+                                                  p.endsWith(".parquet")
+                                                    ? `SELECT * FROM read_parquet('${p}') LIMIT 100;`
+                                                    : previewSql,
+                                                )
+                                              }
+                                            >
+                                              {p}
+                                            </button>
+                                          ))}
+                                        {(item.snapshotId != null || item.bytes != null) && (
+                                          <div className="catalog-storage-meta">
+                                            {item.snapshotId != null && <span>snap #{item.snapshotId}</span>}
+                                            {item.rows != null && <span>{fmtNum(item.rows)} rows</span>}
+                                            {item.bytes != null && <span>{fmtBytes(item.bytes)}</span>}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {isLoadingCols && item.fields.length === 0 ? (
+                                      <div className="px-1.5 py-0.5 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                                        Loading columns…
+                                      </div>
+                                    ) : (
+                                      item.fields.map((f) => (
+                                        <button
+                                          key={f.name}
+                                          className="mono flex w-full items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-[var(--surface-subtle)]"
+                                          style={{ color: "var(--ink-3)" }}
+                                          title={`Click to insert ${quoteIdent(f.name)} at cursor`}
+                                          onClick={() => onInsertAtCursor(quoteIdent(f.name), f.name)}
+                                        >
+                                          <span className="truncate">
+                                            {matches(f.name) ? <mark>{f.name}</mark> : f.name}
+                                          </span>
+                                          <span className="shrink-0 text-[10px]" style={{ color: "var(--syn-fn)" }}>
+                                            {f.data_type}
+                                          </span>
+                                        </button>
+                                      ))
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
                       </div>
                     )}
                   </div>

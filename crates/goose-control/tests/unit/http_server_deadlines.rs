@@ -265,13 +265,20 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
         r.body = serde_json::to_vec(&body).unwrap();
         r
     };
-    let mut tables = request("/api/v1/tables", "acme", json!(null));
-    tables.method = "GET".into();
-    tables.body.clear();
-    tables
+    let mut retired_tables = request("/api/v1/tables", "acme", json!(null));
+    retired_tables.method = "GET".into();
+    retired_tables.body.clear();
+    assert_eq!(test_request(retired_tables, &secured).await.status, 404);
+
+    let mut timed_out = request(
+        "/api/v1/query",
+        "acme",
+        json!({"sql": "SELECT * FROM system.tables", "ephemeral": true}),
+    );
+    timed_out
         .headers
         .insert("x-goose-timeout-ms".into(), "0".into());
-    let response = test_request(tables, &secured).await;
+    let response = test_request(timed_out, &secured).await;
     assert_eq!(response.status, 504);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["error"]["code"],
@@ -631,7 +638,7 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
     let body: serde_json::Value = serde_json::from_slice(&disabled_nb.body).unwrap();
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 
-    // 3. Canonical SQL types across JobRecord.schema and GET /api/v1/tables/{name}.
+    // 3. Canonical SQL types across JobRecord.schema and system.columns via POST /api/v1/query.
     let typed_schema = goose_ir::Schema::new(vec![
         goose_ir::Field::new("id", goose_ir::DataType::Int64, false),
         goose_ir::Field::new("name", goose_ir::DataType::Utf8, false),
@@ -688,14 +695,19 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
         .collect();
     assert_eq!(job_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
 
-    let desc_resp = test_request(req("GET", "/api/v1/tables/typed_t"), &control).await;
+    let retired_desc = test_request(req("GET", "/api/v1/tables/typed_t"), &control).await;
+    assert_eq!(retired_desc.status, 404);
+
+    let mut sys_cols = req("POST", "/api/v1/query");
+    sys_cols.body = br#"{"sql":"SELECT column_name, data_type FROM system.columns WHERE table_name = 'typed_t' ORDER BY ordinal_position","ephemeral":true}"#.to_vec();
+    let desc_resp = test_request(sys_cols, &control).await;
     assert_eq!(desc_resp.status, 200);
     let desc_json: serde_json::Value = serde_json::from_slice(&desc_resp.body).unwrap();
-    let desc_types: Vec<&str> = desc_json["columns"]
+    let desc_types: Vec<&str> = desc_json["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|c| c["data_type"].as_str().unwrap())
+        .map(|row| row[1].as_str().unwrap())
         .collect();
     assert_eq!(desc_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
 }

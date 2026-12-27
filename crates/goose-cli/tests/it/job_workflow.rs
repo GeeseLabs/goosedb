@@ -1343,10 +1343,20 @@ dataset="market""#,
         ],
     );
     let reload = format!("{endpoint}/api/v1/cluster/reload");
-    let tables = format!("{endpoint}/api/v1/tables");
+    let query_url = format!("{endpoint}/api/v1/query");
+    let retired_tables = format!("{endpoint}/api/v1/tables");
     let bootstrap = format!("{endpoint}/api/v1/internal/worker/bootstrap");
     let client_a = [("Authorization", "Bearer client-a")];
     let client_b = [("Authorization", "Bearer client-b")];
+    let client_a_json = [
+        ("Authorization", "Bearer client-a"),
+        ("Content-Type", "application/json"),
+    ];
+    let client_b_json = [
+        ("Authorization", "Bearer client-b"),
+        ("Content-Type", "application/json"),
+    ];
+    let catalogs_query = br#"{"sql":"SELECT catalog_name FROM system.catalogs ORDER BY catalog_name","ephemeral":true}"#;
     let worker_a = [("Authorization", "Bearer worker-a")];
     let worker_b = [("Authorization", "Bearer worker-b")];
     std::fs::write(&config, settings("client-b", r#"["primary","secondary"]"#)).unwrap();
@@ -1387,10 +1397,25 @@ dataset="market""#,
         serde_json::from_slice::<Value>(&bad_ws.body).unwrap()["error"]["code"],
         "invalid_request"
     );
-    let old = http_request("GET", &tables, None, &client_a).await.unwrap();
-    assert!(serde_json::from_slice::<Value>(&old.body).unwrap()["catalogs"]["original"].is_array());
     assert_eq!(
-        http_request("GET", &tables, None, &client_b)
+        http_request("GET", &retired_tables, None, &client_a)
+            .await
+            .unwrap()
+            .status,
+        404
+    );
+    let old = http_request("POST", &query_url, Some(catalogs_query), &client_a_json)
+        .await
+        .unwrap();
+    assert_eq!(old.status, 200);
+    assert!(
+        serde_json::from_slice::<Value>(&old.body).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["original"]))
+    );
+    assert_eq!(
+        http_request("POST", &query_url, Some(catalogs_query), &client_b_json)
             .await
             .unwrap()
             .status,
@@ -1428,15 +1453,21 @@ dataset="market""#,
         json!({"reloaded":true,"mounts":1,"static_tokens":1,"cluster_tokens":3})
     );
     assert_eq!(
-        http_request("GET", &tables, None, &client_a)
+        http_request("POST", &query_url, Some(catalogs_query), &client_a_json)
             .await
             .unwrap()
             .status,
         401
     );
-    let current = http_request("GET", &tables, None, &client_b).await.unwrap();
+    let current = http_request("POST", &query_url, Some(catalogs_query), &client_b_json)
+        .await
+        .unwrap();
+    assert_eq!(current.status, 200);
     assert!(
-        serde_json::from_slice::<Value>(&current.body).unwrap()["catalogs"]["updated"].is_array()
+        serde_json::from_slice::<Value>(&current.body).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["updated"]))
     );
     for headers in [
         &worker_a,
@@ -1732,28 +1763,39 @@ scopes = ["cluster:admin", "query:read"]
         command(&home.0),
         &["--config", server_toml.to_str().unwrap()],
     );
-    let tables_url = format!("{endpoint}/api/v1/tables");
+    let query_url = format!("{endpoint}/api/v1/query");
     let reload_url = format!("{endpoint}/api/v1/cluster/reload");
+    let list_catalogs = || async {
+        let resp = http_request(
+            "POST",
+            &query_url,
+            Some(
+                br#"{"sql":"SELECT catalog_name FROM system.catalogs WHERE catalog_type <> 'memory' ORDER BY catalog_name","ephemeral":true}"#,
+            ),
+            &[
+                ("Authorization", "Bearer analyst-secret-token"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.status,
+            200,
+            "{:?}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get(0)?.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
 
     // 1. Deny-by-default: analyst sees ONLY `finance` (neither `marketing` nor `sample`).
-    let resp = http_request(
-        "GET",
-        &tables_url,
-        None,
-        &[("Authorization", "Bearer analyst-secret-token")],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        resp.status,
-        200,
-        "{:?}",
-        String::from_utf8_lossy(&resp.body)
-    );
-    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    assert!(body["catalogs"]["finance"].is_array(), "{body}");
-    assert!(body["catalogs"].get("marketing").is_none(), "{body}");
-    assert!(body["catalogs"].get("sample").is_none(), "{body}");
+    assert_eq!(list_catalogs().await, vec!["finance".to_owned()]);
 
     // 2. Add a second inline catalog policy under `[auth.catalogs]` and hot-reload.
     std::fs::write(
@@ -1779,19 +1821,10 @@ scopes = ["cluster:admin", "query:read"]
         String::from_utf8_lossy(&reload.body)
     );
 
-    let resp = http_request(
-        "GET",
-        &tables_url,
-        None,
-        &[("Authorization", "Bearer analyst-secret-token")],
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp.status, 200);
-    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    assert!(body["catalogs"]["finance"].is_array(), "{body}");
-    assert!(body["catalogs"]["marketing"].is_array(), "{body}");
-    assert!(body["catalogs"].get("sample").is_none(), "{body}");
+    assert_eq!(
+        list_catalogs().await,
+        vec!["finance".to_owned(), "marketing".to_owned()]
+    );
 
     // 3. Removed `[access]` section or `auth.policies_dir` fails reload atomically without
     //    disrupting live traffic.
@@ -1819,18 +1852,10 @@ scopes = ["cluster:admin", "query:read"]
         );
     }
 
-    let resp = http_request(
-        "GET",
-        &tables_url,
-        None,
-        &[("Authorization", "Bearer analyst-secret-token")],
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp.status, 200);
-    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    assert!(body["catalogs"]["finance"].is_array(), "{body}");
-    assert!(body["catalogs"]["marketing"].is_array(), "{body}");
+    assert_eq!(
+        list_catalogs().await,
+        vec!["finance".to_owned(), "marketing".to_owned()]
+    );
 
     // 4. Implicit `./goose.toml` in CWD is not loaded (4-layer precedence).
     let project_dir = home.0.join("untrusted-repo");

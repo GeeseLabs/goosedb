@@ -86,27 +86,30 @@ fn goose_ui_starts_loopback_discovers_files_and_runs_queries() {
         let html_body = html.text().await.unwrap();
         assert!(html_body.contains("<!doctype html>") || html_body.contains("<!DOCTYPE html>"));
 
-        // 2. `/api/v1/local-files` is removed (returns 404); files are mounted in catalog `local`.
-        let local_files_resp = client
-            .get(format!("{base}/api/v1/local-files"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(local_files_resp.status(), 404);
+        // 2. `/api/v1/local-files` and `/api/v1/tables` are removed (return 404); files are
+        //    mounted in catalog `local` and introspected via `system.tables`.
+        for retired in ["/api/v1/local-files", "/api/v1/tables"] {
+            let resp = client.get(format!("{base}{retired}")).send().await.unwrap();
+            assert_eq!(resp.status(), 404, "{retired}");
+        }
 
         let tables: Value = client
-            .get(format!("{base}/api/v1/tables"))
+            .post(format!("{base}/api/v1/query"))
+            .json(&json!({
+                "sql": "SELECT catalog_name, table_name FROM system.tables WHERE catalog_name = 'local'",
+                "ephemeral": true
+            }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        let has_sales = tables["catalogs"]["local"].as_array().is_some_and(|m| {
-            m.iter()
-                .any(|v| v.as_str().is_some_and(|s| s.ends_with("sales")))
+        let has_sales = tables["rows"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r.get(1).and_then(Value::as_str) == Some("sales"))
         });
-        assert!(has_sales, "expected local.sales in catalog mount: {tables}");
+        assert!(has_sales, "expected local.sales in system.tables: {tables}");
         let sales_path = sales_csv.canonicalize().unwrap();
         let sales_path = sales_path.to_str().unwrap();
 
@@ -278,24 +281,28 @@ fn goose_ui_catalog_mounts_existing_and_creates_new_local_directory() {
             .build()
             .unwrap();
         let tables: Value = client
-            .get(format!("{base2}/api/v1/tables"))
+            .post(format!("{base2}/api/v1/query"))
+            .json(&json!({
+                "sql": "SELECT table_name FROM system.tables",
+                "ephemeral": true
+            }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        let names: Vec<&str> = tables["tables"]
+        let names: Vec<&str> = tables["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|t| t["name"].as_str())
+            .filter_map(|r| r.get(0)?.as_str())
             .collect();
         assert!(
             names
                 .iter()
                 .any(|n| *n == "catalog_items" || n.ends_with(".catalog_items")),
-            "mounted --catalog directory must expose catalog_items: {tables}"
+            "mounted --catalog directory must expose catalog_items in system.tables: {tables}"
         );
     });
     drop(child2);

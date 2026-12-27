@@ -135,7 +135,13 @@ fn completion_uses_context_case_and_the_live_catalog() {
 
 #[test]
 fn remote_completion_includes_catalog_only_tables() {
-    let view = serde_json::json!({"tables": [], "catalogs": {"sample": ["sample.tpch.lineitem"]}});
+    let view = serde_json::json!({
+        "rows": [
+            ["catalog", "sample", "", "", "", "sample", 0],
+            ["schema", "sample", "tpch", "", "", "", 0],
+            ["table", "sample", "tpch", "lineitem", "", "sample", 0]
+        ]
+    });
     let catalog = CatalogSnapshot::remote(&view);
     for prefix in ["SELECT * FROM lin", "SELECT * FROM sample.tpch.lin"] {
         assert_eq!(replacements(&catalog, prefix), ["sample.tpch.lineitem"]);

@@ -148,7 +148,7 @@ test("worker inspection and drain target the observed registration", async (t) =
   assert.throws(() => api.drainWorker({ worker_id: "legacy", generation: 2 ** 53 }));
 });
 
-test("table inspection and SQL-backed column statistics use v1 jobs", async (t) => {
+test("SQL-backed column statistics use v1 jobs and cache per filter signature", async (t) => {
   clearResultQueryCache();
   t.after(() => clearResultQueryCache());
   const calls: { url: string; init?: RequestInit }[] = [];
@@ -189,7 +189,6 @@ test("table inspection and SQL-backed column statistics use v1 jobs", async (t) 
     return Response.json({});
   });
 
-  await api.tableMaintenance("sales orders");
   const schema = [{ name: "id", data_type: "BIGINT", nullable: true }];
   const filters = [{ column_index: 0, op: "is_null" as const }];
   const s1 = await api.jobColumnStats("job_1", schema);
@@ -197,28 +196,179 @@ test("table inspection and SQL-backed column statistics use v1 jobs", async (t) 
   // Cached call hits memory without issuing extra requests.
   const s1Cached = await api.jobColumnStats("job_1", schema);
 
-  assert.equal(calls[0].url, "/api/v1/tables/sales%20orders");
-  assert.equal(calls[1].url, "/api/v1/jobs");
-  assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+  assert.equal(calls[0].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
     sql: "SUMMARIZE _result",
     inputs: { _result: "job_1" },
     wait_ms: 5000,
     ephemeral: true,
   });
-  assert.equal(calls[2].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
-  assert.equal(calls[3].url, "/api/v1/jobs");
-  assert.deepEqual(JSON.parse(String(calls[3].init?.body)), {
+  assert.equal(calls[1].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
+  assert.equal(calls[2].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[2].init?.body)), {
     sql: 'FROM _result WHERE "id" IS NULL SUMMARIZE',
     inputs: { _result: "job_1" },
     wait_ms: 5000,
     ephemeral: true,
   });
-  assert.equal(calls[4].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
-  assert.equal(calls.length, 5);
+  assert.equal(calls[3].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
+  assert.equal(calls.length, 4);
   assert.equal(s1.total_rows, 10);
   assert.equal(s1.columns[0].avg, 5.5);
   assert.equal(s2.total_rows, 10);
   assert.deepEqual(s1Cached, s1);
+});
+
+test("catalog discovery, columns, properties, dry-run, and Iceberg metadata use ephemeral POST /api/v1/query", async (t) => {
+  const calls: { url: string; method: string; body?: Record<string, unknown> }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+    calls.push({ url, method, body });
+
+    if (url === "/api/v1/query" && method === "POST") {
+      const sql = String(body?.sql ?? "");
+      if (body?.dry_run) {
+        return Response.json({
+          dry_run: true,
+          schema: [{ name: "id", type: "BIGINT" }],
+          read_only: true,
+          estimated_scan_bytes: 2048,
+          estimated_rows: 42,
+          plan_summary: "ParquetScan",
+        });
+      }
+      if (sql.includes("FROM system.catalogs")) {
+        return Response.json({
+          job_id: "job_cat_1",
+          state: "SUCCEEDED",
+          columns: ["entry_kind", "catalog_name", "schema_name", "relation_name", "rel_type", "format", "read_only"],
+          types: ["VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "BOOLEAN"],
+          stats: { elapsed_ms: 1.2, rows_scanned: 0, bytes_scanned: 0, total_rows: 3 },
+          rows: [
+            ["catalog", "lake", "", "", "iceberg", "iceberg", false],
+            ["schema", "lake", "sales", "", "SCHEMA", "", false],
+          ],
+          truncated: true,
+        });
+      }
+      if (sql.includes("FROM system.columns")) {
+        return Response.json({
+          job_id: "job_cols_1",
+          state: "SUCCEEDED",
+          columns: ["column_name", "data_type", "is_nullable"],
+          types: ["VARCHAR", "VARCHAR", "VARCHAR"],
+          rows: [
+            ["id", "BIGINT", "NO"],
+            ["note", "VARCHAR", "YES"],
+          ],
+          truncated: false,
+        });
+      }
+      if (sql.includes("FROM system.table_properties")) {
+        return Response.json({
+          job_id: "job_props_1",
+          state: "SUCCEEDED",
+          columns: ["key", "value"],
+          types: ["VARCHAR", "VARCHAR"],
+          rows: [["write.format.default", "parquet"]],
+          truncated: false,
+        });
+      }
+      if (sql.includes("FROM iceberg_snapshots(")) {
+        // Exercise 202 short-poll continuation for `/api/v1/query`.
+        return Response.json({ job_id: "job_snaps_202", state: "RUNNING" }, { status: 202 });
+      }
+      if (sql.includes("FROM iceberg_files(")) {
+        return Response.json({
+          job_id: "job_files_1",
+          state: "SUCCEEDED",
+          columns: ["data_files", "small_files", "delete_files", "data_bytes", "data_records"],
+          types: ["BIGINT", "BIGINT", "BIGINT", "BIGINT", "BIGINT"],
+          rows: [[3, 2, 1, 6291456, 1500]],
+          truncated: false,
+        });
+      }
+    }
+    if (url === "/api/v1/jobs/job_cat_1/results?offset=2&limit=1") {
+      return Response.json({
+        chunk_index: 0,
+        chunk_count: 1,
+        row_count: 1,
+        rows: [["table", "lake", "sales", "events", "BASE TABLE", "iceberg", false]],
+      });
+    }
+    if (url === "/api/v1/jobs/job_snaps_202?wait_ms=500") {
+      return Response.json({
+        job_id: "job_snaps_202",
+        state: "SUCCEEDED",
+        total_rows: 1,
+        schema: [
+          { name: "committed_at", data_type: "TIMESTAMP", nullable: false },
+          { name: "snapshot_id", data_type: "BIGINT", nullable: false },
+          { name: "parent_id", data_type: "BIGINT", nullable: true },
+          { name: "operation", data_type: "VARCHAR", nullable: true },
+          { name: "manifest_list", data_type: "VARCHAR", nullable: false },
+          { name: "summary", data_type: "VARIANT", nullable: false },
+        ],
+      });
+    }
+    if (url === "/api/v1/jobs/job_snaps_202/results?offset=0&limit=1") {
+      return Response.json({
+        chunk_index: 0,
+        chunk_count: 1,
+        row_count: 1,
+        rows: [
+          [
+            "2026-04-12 08:15:30.000000",
+            "9007199254740993",
+            null,
+            "append",
+            "s3://lake/snap-1.avro",
+            { "added-records": "1500" },
+          ],
+        ],
+      });
+    }
+    return new Response("unexpected route: " + url, { status: 404 });
+  });
+
+  const cat = await api.catalog();
+  assert.equal(cat.catalogs.length, 1);
+  assert.equal(cat.catalogs[0].catalog_name, "lake");
+  assert.equal(cat.tables.length, 1);
+  assert.equal(cat.tables[0].name, "lake.sales.events");
+  assert.equal(cat.tables[0].format, "iceberg");
+
+  const cols = await api.tableColumns("lake", "sales", "events");
+  assert.deepEqual(cols, [
+    { name: "id", data_type: "BIGINT", nullable: false },
+    { name: "note", data_type: "VARCHAR", nullable: true },
+  ]);
+
+  const props = await api.tableProperties("lake", "sales", "events");
+  assert.deepEqual(props, [{ key: "write.format.default", value: "parquet" }]);
+
+  const dry = await api.dryRunQuery("SELECT * FROM lake.sales.events;");
+  assert.equal(dry.estimated_scan_bytes, 2048);
+  assert.equal(dry.estimated_rows, 42);
+
+  const storage = await api.icebergStorageSummary("lake.sales.events");
+  assert.equal(storage.dataFiles, 3);
+  assert.equal(storage.smallFiles, 2);
+  assert.equal(storage.deleteFiles, 1);
+  assert.equal(storage.compactionRecommended, true);
+  assert.equal(storage.snapshots.length, 1);
+  assert.equal(storage.snapshots[0].snapshotId, "9007199254740993");
+  assert.equal(storage.snapshots[0].summary["added-records"], "1500");
+
+  // Every SQL query call (except dry_run) must set `ephemeral: true`, and only `/api/v1/query` + `/api/v1/jobs/*` are called.
+  for (const call of calls) {
+    assert.match(call.url, /^\/api\/v1\/(?:query$|jobs\/)/);
+    if (call.url === "/api/v1/query" && !call.body?.dry_run) {
+      assert.equal(call.body?.ephemeral, true);
+    }
+  }
 });
 
 test("jobResultView and exportJobResults materialize views via POST /api/v1/jobs and read via GET /results", async (t) => {

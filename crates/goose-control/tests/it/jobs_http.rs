@@ -2449,18 +2449,23 @@ async fn blind_agent_completes_discovery_and_query_in_three_requests() {
     assert_eq!(status, 200, "{manifest}");
     assert_eq!(manifest["service"], "GooseDB");
     assert_eq!(manifest["dry_run"], true);
-    let tables_ep = manifest["endpoints"]["tables"].as_str().unwrap();
+    assert!(manifest["endpoints"].get("tables").is_none());
     let query_ep = manifest["endpoints"]["query"].as_str().unwrap();
-    let (tables_method, tables_path) = tables_ep.split_once(' ').unwrap();
     let (query_method, query_path) = query_ep.split_once(' ').unwrap();
 
-    // Request 2: discover available tables via the advertised endpoint.
-    let (status, tables) = call(&base, tables_method, tables_path, None).await;
+    // Request 2: discover available tables via system.tables over the advertised query endpoint.
+    let (status, tables) = call(
+        &base,
+        query_method,
+        query_path,
+        Some(json!({"sql": "SELECT table_name FROM system.tables", "ephemeral": true})),
+    )
+    .await;
     assert_eq!(status, 200, "{tables}");
-    let listed = tables["tables"].as_array().unwrap();
+    let listed = tables["rows"].as_array().unwrap();
     assert!(
-        listed.iter().any(|t| t["name"] == "fast_items"),
-        "expected 'fast_items' in discovery response: {tables}"
+        listed.iter().any(|row| row[0] == "fast_items"),
+        "expected 'fast_items' in system.tables response: {tables}"
     );
 
     // Request 3: query the discovered table directly via the advertised query endpoint.
@@ -2855,7 +2860,6 @@ async fn workspace_query_discovery_and_isolation() {
         "tables":{"events":{"uri":"https://data.example/events.fixture"}},
         "views":{"summary":{"sql":"select * from visible"},"visible":{"sql":"select id from events where id>0"}}
     });
-    let envelope = json!({"workspace":workspace});
     for dry in [false, true] {
         let (status, body) = call(
             &base,
@@ -2872,62 +2876,51 @@ async fn workspace_query_discovery_and_isolation() {
             assert_eq!(body["rows"], json!([[42]]));
         }
     }
-    let encoded_ws: String = workspace
-        .to_string()
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
-    // Non-standard GET body is rejected on discovery endpoints; workspace must be in query params.
-    let (body_status, body_err) = call(
-        &base,
-        "GET",
-        "/api/v1/tables/summary",
-        Some(envelope.clone()),
-    )
-    .await;
-    assert_eq!(body_status, 400, "{body_err}");
-    assert_eq!(body_err["error"]["code"], "invalid_request");
-    let (status, listing) = call(
-        &base,
-        "GET",
-        &format!("/api/v1/tables?workspace={encoded_ws}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{listing}");
-    for (name, kind) in [
-        ("summary", "view"),
-        ("visible", "view"),
-        ("events", "custom"),
-        ("demo.region", "sample"),
-    ] {
-        let row = listing["tables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["name"] == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(row["kind"], kind);
-    }
-    let (status, desc) = call(
-        &base,
-        "GET",
-        &format!("/api/v1/tables/summary?workspace={encoded_ws}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{desc}");
-    assert_eq!(desc["kind"], "view");
-    assert_eq!(desc["columns"][0]["name"], "id");
+    // Retired `/api/v1/tables*` routes return 404; stateless workspace discovery uses `system.*`
+    // over `/api/v1/query`.
+    assert_eq!(call(&base, "GET", "/api/v1/tables", None).await.0, 404);
     assert_eq!(
         call(&base, "GET", "/api/v1/tables/summary", None).await.0,
         404
     );
+    let (status, listing) = call(
+        &base,
+        "POST",
+        "/api/v1/query",
+        Some(json!({
+            "sql": "SELECT catalog_name, table_name, table_type, format FROM system.tables",
+            "workspace": workspace.clone(),
+            "ephemeral": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{listing}");
+    let rows = listing["rows"].as_array().unwrap();
+    for (cat_name, tbl_name, fmt) in [
+        ("memory", "summary", "view"),
+        ("memory", "visible", "view"),
+        ("memory", "events", "memory"),
+        ("demo", "region", "sample"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|r| r[0] == cat_name && r[1] == tbl_name && r[3] == fmt),
+            "missing ({cat_name}, {tbl_name}, {fmt}) in {rows:?}"
+        );
+    }
+    let (status, desc) = call(
+        &base,
+        "POST",
+        "/api/v1/query",
+        Some(json!({
+            "sql": "DESCRIBE summary",
+            "workspace": workspace.clone(),
+            "ephemeral": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{desc}");
+    assert_eq!(desc["rows"][0][0], "id");
     let (status, validated) = call(
         &base,
         "POST",
@@ -2976,21 +2969,11 @@ async fn workspace_http_denies_host_authority_and_writes() {
         .await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(body["error"]["code"], "access_denied");
-        let encoded_ws: String = workspace
-            .to_string()
-            .bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    (b as char).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect();
         let (status, body) = call(
             &base,
-            "GET",
-            &format!("/api/v1/tables?workspace={encoded_ws}"),
-            None,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"workspace": workspace, "sql": "SELECT * FROM system.tables", "ephemeral": true})),
         )
         .await;
         assert_eq!(status, 403, "{body}");

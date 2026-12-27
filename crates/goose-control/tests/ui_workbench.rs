@@ -104,16 +104,18 @@ async fn ui_preset_serves_console_enforces_confinement_and_exposes_no_local_file
     let (status, _) = send_http(
         addr,
         "GET",
-        "/api/v1/tables",
+        "/api/v1/cluster",
         Some("evil.example:8080"),
         None,
     )
     .await;
     assert_eq!(status, 403);
 
-    // 3. `/api/v1/local-files` is permanently removed (returns 404).
-    let (status, files_body) = send_http(addr, "GET", "/api/v1/local-files", None, None).await;
-    assert_eq!(status, 404, "unexpected body: {files_body}");
+    // 3. `/api/v1/local-files` and `/api/v1/tables` are permanently removed (return 404).
+    for retired in ["/api/v1/local-files", "/api/v1/tables"] {
+        let (status, body) = send_http(addr, "GET", retired, None, None).await;
+        assert_eq!(status, 404, "unexpected body for {retired}: {body}");
+    }
 
     // 4. Cluster endpoint exposes local engine posture without local_files_root or notebooks.
     let (status, cluster_body) = send_http(addr, "GET", "/api/v1/cluster", None, None).await;

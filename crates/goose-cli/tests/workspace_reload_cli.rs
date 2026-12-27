@@ -75,6 +75,32 @@ fn spawn_and_wait_url(
     (child, url, reader)
 }
 
+async fn has_catalog(
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    catalog: &str,
+) -> bool {
+    let mut req = client.post(format!("{base}/api/v1/query")).json(&json!({
+        "sql": "SELECT catalog_name FROM system.catalogs",
+        "ephemeral": true
+    }));
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    if let Ok(resp) = req.send().await
+        && resp.status() == 200
+        && let Ok(val) = resp.json::<Value>().await
+        && val["rows"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r.get(0).and_then(Value::as_str) == Some(catalog))
+        })
+    {
+        return true;
+    }
+    false
+}
+
 async fn wait_for_catalog(
     client: &reqwest::Client,
     base: &str,
@@ -84,15 +110,7 @@ async fn wait_for_catalog(
 ) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let mut req = client.get(format!("{base}/api/v1/tables"));
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send().await
-            && resp.status() == 200
-            && let Ok(val) = resp.json::<Value>().await
-            && val["catalogs"].get(catalog).is_some()
-        {
+        if has_catalog(client, base, token, catalog).await {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -331,17 +349,9 @@ fn serve_watch_auto_reloads_valid_changes_and_survives_invalid_toml_and_symlink_
         // 1. Write invalid TOML: service stays healthy and preserves `first`.
         std::fs::write(&v1_path, "[catalogs.broken\ntype = ???").unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        let tables: Value = client
-            .get(format!("{base}/api/v1/tables"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
         assert!(
-            tables["catalogs"].get("first").is_some(),
-            "invalid TOML must keep previous valid configuration: {tables}"
+            has_catalog(&client, &base, None, "first").await,
+            "invalid TOML must keep previous valid configuration"
         );
 
         // 2. Atomic symlink swap (or overwrite on non-unix) auto-reloads `swapped`.

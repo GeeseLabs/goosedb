@@ -31,7 +31,11 @@ import {
   splitSqlStatements,
   type ParamKind,
 } from "../lib/sql";
-import { invalidateTableSummaryCache, type TableSummaryTarget } from "../lib/tableSummary";
+import {
+  invalidateTableSummaryCache,
+  relationPartsForSystemEntry,
+  type TableSummaryTarget,
+} from "../lib/tableSummary";
 import type {
   CatalogView,
   FieldDto,
@@ -101,6 +105,8 @@ export function SqlStudioPage({
   const [historyFilter, setHistoryFilter] = useState<"ALL" | "OK" | "ERR">("ALL");
   const [collapsedNs, setCollapsedNs] = useState<Record<string, boolean>>({});
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  const [loadedColumnsByFq, setLoadedColumnsByFq] = useState<Record<string, FieldDto[]>>({});
+  const [loadingColumnsByFq, setLoadingColumnsByFq] = useState<Record<string, boolean>>({});
 
   // Popovers & result view state
   const [templatesOpen, setTemplatesOpen] = useState(false);
@@ -217,8 +223,46 @@ export function SqlStudioPage({
     runGateRef.current.invalidate();
     setRunningTabId(null);
     setRunStartMs(null);
+    setLoadedColumnsByFq({});
+    setLoadingColumnsByFq({});
     invalidateTableSummaryCache();
   }, [authEpoch]);
+
+  const handleColumnsLoaded = useCallback((fq: string, fields: FieldDto[]) => {
+    if (fields.length === 0) return;
+    setLoadedColumnsByFq((prev) => ({ ...prev, [fq]: fields }));
+  }, []);
+
+  const ensureTableColumns = useCallback(
+    (item: TableSummaryTarget) => {
+      if (item.fields.length > 0 || !item.catalogName || !item.tableName) return;
+      if (loadedColumnsByFq[item.fq] || loadingColumnsByFq[item.fq]) return;
+      const fq = item.fq;
+      const catalogName = item.catalogName;
+      const schemaName = item.schemaName ?? "default";
+      const tableName = item.tableName;
+      setLoadingColumnsByFq((prev) => ({ ...prev, [fq]: true }));
+      void api
+        .tableColumns(catalogName, schemaName, tableName)
+        .then((cols) => {
+          if (cols.length > 0) {
+            setLoadedColumnsByFq((prev) => ({ ...prev, [fq]: cols }));
+          }
+        })
+        .catch(() => {
+          // Non-fatal: table drawer can still DESCRIBE on demand.
+        })
+        .finally(() => {
+          setLoadingColumnsByFq((prev) => {
+            if (!prev[fq]) return prev;
+            const next = { ...prev };
+            delete next[fq];
+            return next;
+          });
+        });
+    },
+    [loadedColumnsByFq, loadingColumnsByFq],
+  );
 
   // Drag resizer for Editor / Output split
   useEffect(() => {
@@ -291,83 +335,100 @@ export function SqlStudioPage({
     return null;
   }, [currentTabState.limits.maxScanBytes, sandbox?.default_max_scan_bytes]);
 
-  const catalogGroups = useMemo<CatalogGroup[]>(() => {
-    const map = new Map<string, CatalogGroup["items"]>();
-    const add = (
-      fq: string,
-      kind: string,
-      opts: {
-        recordName?: string;
-        rows?: number | null;
-        bytes?: number | null;
-        location?: string | null;
-        paths?: string[];
-        partitionBy?: string[];
-        snapshotId?: number | null;
-        formatVersion?: number | null;
-        fields?: FieldDto[];
-      } = {},
-    ) => {
-      const parts = fq.split(".");
-      const ns = parts.length > 1 ? parts.slice(0, -1).join(".") : "default";
-      const name = parts[parts.length - 1] ?? fq;
-      const list = map.get(ns) ?? [];
-      if (!list.some((x) => x.fq === fq)) {
-        list.push({
-          name,
-          fq,
-          namespace: ns,
-          kind,
-          recordName: opts.recordName,
-          rows: opts.rows,
-          bytes: opts.bytes,
-          location: opts.location,
-          paths: opts.paths ?? [],
-          partitionBy: opts.partitionBy ?? [],
-          snapshotId: opts.snapshotId,
-          formatVersion: opts.formatVersion,
-          fields: opts.fields ?? [],
-        });
-        map.set(ns, list);
-      }
+  const enrichedCatalog = useMemo<CatalogView | null>(() => {
+    if (!catalog) return null;
+    const hasLoaded = Object.keys(loadedColumnsByFq).length > 0;
+    if (!hasLoaded) return catalog;
+    return {
+      ...catalog,
+      tables: catalog.tables.map((t) => {
+        const extra = loadedColumnsByFq[t.name];
+        return extra && t.schema_fields.length === 0 ? { ...t, schema_fields: extra } : t;
+      }),
     };
+  }, [catalog, loadedColumnsByFq]);
+
+  const catalogGroups = useMemo<CatalogGroup[]>(() => {
+    const map = new Map<string, CatalogGroup>();
+    const catMeta = new Map((catalog?.catalogs ?? []).map((c) => [c.catalog_name, c]));
+    const populatedCatalogs = new Set<string>();
+
     if (catalog) {
       for (const t of catalog.tables) {
-        const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
-        add(fq, t.kind, {
-          recordName: t.name,
-          rows: t.estimated_rows,
-          bytes: t.estimated_bytes,
-          location: t.location,
-          paths: t.paths ?? [],
-          partitionBy: t.partition_by ?? [],
-          snapshotId: t.snapshot_id,
-          formatVersion: t.format_version,
-          fields: t.schema_fields ?? [],
-        });
+        populatedCatalogs.add(t.catalog_name);
+        const catInfo = catMeta.get(t.catalog_name);
+        const catType = catInfo?.catalog_type ?? (t.catalog_name === "memory" ? "memory" : "custom");
+        const isDefaultSchema = !t.schema_name || t.schema_name.toLowerCase() === "default";
+        const ns =
+          isDefaultSchema && catType !== "iceberg" && catType !== "iceberg_rest"
+            ? t.catalog_name
+            : `${t.catalog_name}.${t.schema_name || "default"}`;
+        const relationParts = relationPartsForSystemEntry(
+          t.catalog_name,
+          catType,
+          t.schema_name,
+          t.table_name,
+        );
+        const fields = t.schema_fields.length > 0 ? t.schema_fields : (loadedColumnsByFq[t.name] ?? []);
+        let grp = map.get(ns);
+        if (!grp) {
+          grp = {
+            ns,
+            catalogName: t.catalog_name,
+            catalogType: catType,
+            readOnly: catInfo?.read_only,
+            items: [],
+          };
+          map.set(ns, grp);
+        }
+        if (!grp.items.some((x) => x.fq === t.name)) {
+          grp.items.push({
+            name: t.table_name,
+            fq: t.name,
+            namespace: ns,
+            catalogName: t.catalog_name,
+            schemaName: t.schema_name,
+            tableName: t.table_name,
+            relationParts,
+            tableType: t.table_type,
+            format: t.format,
+            kind: t.kind,
+            readOnly: t.read_only,
+            paths: [],
+            partitionBy: [],
+            fields,
+          });
+        }
       }
-      for (const [catName, members] of Object.entries(catalog.catalogs || {})) {
-        for (const m of members) {
-          const fq = m.includes(".") ? m : `${catName}.${m}`;
-          add(fq, catName === "sample" ? "sample" : "mount");
+
+      for (const c of catalog.catalogs) {
+        if (c.catalog_name.toLowerCase() === "memory" || populatedCatalogs.has(c.catalog_name)) continue;
+        if (!map.has(c.catalog_name)) {
+          map.set(c.catalog_name, {
+            ns: c.catalog_name,
+            catalogName: c.catalog_name,
+            catalogType: c.catalog_type,
+            readOnly: c.read_only,
+            items: [],
+          });
         }
       }
     }
+
     const q = explorerFilter.trim().toLowerCase();
-    return Array.from(map.entries())
-      .map(([ns, items]) => ({
-        ns,
-        items: items.filter(
+    return Array.from(map.values())
+      .map((grp) => ({
+        ...grp,
+        items: grp.items.filter(
           (it) =>
             !q ||
             it.fq.toLowerCase().includes(q) ||
-            (it.location?.toLowerCase().includes(q) ?? false) ||
-            it.paths.some((p) => p.toLowerCase().includes(q)) ||
+            it.format?.toLowerCase().includes(q) ||
             it.fields.some((f) => f.name.toLowerCase().includes(q)),
         ),
       }))
-      .filter((g) => g.items.length > 0);
-  }, [catalog, explorerFilter]);
+      .filter((g) => (q ? g.items.length > 0 || g.ns.toLowerCase().includes(q) : g.items.length > 0 || g.catalogName !== "memory"));
+  }, [catalog, explorerFilter, loadedColumnsByFq]);
 
   const activeInspectedTable = useMemo<TableSummaryTarget | null>(() => {
     if (!inspectedTable) return null;
@@ -816,7 +877,12 @@ export function SqlStudioPage({
           collapsedNs={collapsedNs}
           onToggleNs={(ns) => setCollapsedNs((prev) => ({ ...prev, [ns]: !prev[ns] }))}
           expandedTables={expandedTables}
-          onToggleTable={(fq) => setExpandedTables((prev) => ({ ...prev, [fq]: !prev[fq] }))}
+          loadingColumnsByFq={loadingColumnsByFq}
+          onToggleTable={(item) => {
+            const willExpand = !expandedTables[item.fq];
+            setExpandedTables((prev) => ({ ...prev, [item.fq]: willExpand }));
+            if (willExpand) ensureTableColumns(item);
+          }}
           inspectedTableFq={activeInspectedTable?.fq ?? null}
           onInspectTable={setInspectedTable}
           onInsertAtCursor={(text, label) => {
@@ -954,7 +1020,7 @@ export function SqlStudioPage({
               onChange={onSqlChange}
               onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
               onSelectionChange={setSelection}
-              catalog={catalog}
+              catalog={enrichedCatalog}
             />
           </div>
           <QueryError state={currentTabState} sql={sql} sandbox={sandbox} />
@@ -1012,6 +1078,7 @@ export function SqlStudioPage({
             widthPx={summaryPanelWidth}
             maxScanBytes={effectiveMaxScanBytes}
             readOnly={!canMutate}
+            onColumnsLoaded={handleColumnsLoaded}
             onQueryInEditor={(nextSql, label) => {
               onSqlChange(nextSql);
               onToast(label ? `Loaded query for ${label}` : "Loaded query in editor");

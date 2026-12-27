@@ -122,3 +122,121 @@ read_only=false"#
     .unwrap();
     mock.abort();
 }
+
+#[test]
+fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
+    use goose_io::IcebergTableMetadata;
+    use goose_io::iceberg::manifest::read_manifest_file;
+    use goose_io::iceberg::manifest::read_manifest_list;
+    use goose_io::iceberg::manifest::write_manifest_file;
+    use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
+    use goose_io::iceberg::writer::IcebergTableWriter;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+    use serde_json::json;
+
+    let base = std::env::temp_dir().join(format!("goose_reloc_ice_{}", goose_io::new_run_id()));
+    let orig = base.join("orig");
+    let moved = base.join("moved");
+    let goose_dir = base.join("ice_goose");
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap()],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table(&orig, &schema, &[batch], None, 1024, &[]).unwrap();
+
+    let meta = IcebergTableMetadata::load_from_table_dir(&orig).unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    let ml_path =
+        resolve_iceberg_path_with_location(&orig, Some(&meta.location), &snap.manifest_list);
+    let m_entry = &read_manifest_list(&ml_path).unwrap()[0];
+    let m_path =
+        resolve_iceberg_path_with_location(&orig, Some(&meta.location), &m_entry.manifest_path);
+    let mut entries = read_manifest_file(&m_path).unwrap();
+    let old_data = resolve_iceberg_path_with_location(
+        &orig,
+        Some(&meta.location),
+        &entries[0].data_file.file_path,
+    );
+    std::fs::create_dir_all(orig.join("custom")).unwrap();
+    std::fs::rename(&old_data, orig.join("custom/one.parquet")).unwrap();
+    entries[0].data_file.file_path =
+        format!("{}/custom/one.parquet", meta.location.trim_end_matches('/'));
+    write_manifest_file(
+        &m_path,
+        meta.current_schema().unwrap(),
+        meta.active_partition_spec().unwrap(),
+        &entries,
+    )
+    .unwrap();
+    let mut list = read_manifest_list(&ml_path).unwrap();
+    list[0].manifest_length = std::fs::metadata(&m_path).unwrap().len() as i64;
+    goose_io::iceberg::manifest::write_manifest_list_with_meta(
+        &ml_path,
+        &list,
+        meta.format_version as u8,
+        snap.snapshot_id,
+        snap.parent_snapshot_id,
+        snap.sequence_number,
+    )
+    .unwrap();
+    std::fs::rename(&orig, &moved).unwrap();
+
+    let batch2 = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut cfg = goose_io::sink::SinkConfig::new(&goose_dir)
+        .with_iceberg_data_format(goose_io::iceberg::metadata::IcebergDataFormat::Goose);
+    cfg.format = goose_io::sink::SinkFormat::Iceberg;
+    cfg.write_mode = goose_io::sink::SinkWriteMode::ErrorIfExists;
+    let stage = goose_io::sink::staging_dir_for(&goose_dir, &goose_io::sink::new_run_id());
+    let mut writer =
+        goose_io::sink::DriverSinkWriter::new(cfg.clone(), schema.clone(), &stage, 0, 0).unwrap();
+    writer.write_batch(&batch2).unwrap();
+    goose_io::sink::commit_sink(&cfg, &schema, vec![writer.finish().unwrap()]).unwrap();
+
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_iceberg("reloc", &moved, None)
+        .unwrap();
+    control
+        .catalog
+        .register_iceberg("ice_goose", &goose_dir, None)
+        .unwrap();
+
+    let reloc_files = control
+        .execute_sql(
+            "SELECT COUNT(*), SUM(record_count) FROM iceberg_files('reloc') WHERE content = 0",
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(reloc_files.rows, vec![vec![json!(1), json!(1)]]);
+
+    let goose_files = control
+        .execute_sql(
+            "SELECT COUNT(*), SUM(record_count) FROM iceberg_files('ice_goose') WHERE content = 0",
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(goose_files.rows, vec![vec![json!(1), json!(2)]]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

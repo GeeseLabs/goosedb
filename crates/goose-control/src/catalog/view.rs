@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Authorized catalog listing, on-demand mounted table resolution, and maintenance entry points.
+//! Authorized catalog listing and on-demand mounted table resolution.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,9 +23,7 @@ use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
 use serde::Serialize;
 
-use super::ControlCatalog;
 use super::TableKind;
-use super::TableMaintenanceReport;
 use super::TableRecord;
 use crate::ControlError;
 use crate::ControlPlane;
@@ -43,12 +41,6 @@ pub(crate) struct ResolvedCatalogTable {
     pub record: TableRecord,
     pub source: Option<Arc<dyn TableSource>>,
     pub read_only: bool,
-}
-
-impl ResolvedCatalogTable {
-    pub(crate) fn maintenance(self) -> exn::Result<TableMaintenanceReport, ControlError> {
-        ControlCatalog::maintenance_report_for(self.record, self.source)
-    }
 }
 
 impl ControlPlane {
@@ -238,24 +230,6 @@ impl ControlPlane {
         exn::bail!(ControlError::table_not_found(format!(
             "Table '{name}' not found"
         )));
-    }
-
-    pub fn catalog_maintenance(
-        &self,
-        name: &str,
-    ) -> exn::Result<TableMaintenanceReport, ControlError> {
-        let _context = self.global.enter();
-        self.resolve_catalog_table(name)?.maintenance()
-    }
-
-    pub fn describe_catalog_table(
-        &self,
-        name: &str,
-    ) -> exn::Result<(TableRecord, TableMaintenanceReport), ControlError> {
-        let _context = self.global.enter();
-        let table = self.resolve_catalog_table(name)?;
-        let record = table.record.clone();
-        Ok((record, table.maintenance()?))
     }
 }
 

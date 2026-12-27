@@ -126,22 +126,19 @@ impl ControlPlane {
                 {
                     continue;
                 }
-                let managed_by = resolved
-                    .source
-                    .as_deref()
-                    .and_then(|source| {
-                        source
-                            .as_any()
-                            .downcast_ref::<goose_io::IcebergTableSource>()
-                    })
-                    .and_then(|ice| ice.property("goose.managed_by"))
+                let Some(ice) = resolved.source.as_deref().and_then(|source| {
+                    source
+                        .as_any()
+                        .downcast_ref::<goose_io::IcebergTableSource>()
+                }) else {
+                    continue;
+                };
+                let managed_by = ice
+                    .property("goose.managed_by")
                     .map(str::trim)
                     .filter(|owner| !owner.is_empty())
                     .map(str::to_owned);
-                let Ok(report) = resolved.maintenance() else {
-                    continue;
-                };
-                if !report.compaction_recommended || busy() {
+                if !iceberg_needs_auto_compaction(ice) || busy() {
                     continue;
                 }
                 let mut options = OptimizeOptions {
@@ -698,4 +695,33 @@ fn validate_optimize_record(record: &TableRecord) -> exn::Result<(), ControlErro
         ));
     }
     Ok(())
+}
+
+fn iceberg_needs_auto_compaction(ice: &goose_io::IcebergTableSource) -> bool {
+    const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let Ok(delete_files) = ice.try_delete_file_count() else {
+        return false;
+    };
+    if delete_files > 0 {
+        return true;
+    }
+    let Ok(data_files) = ice.try_data_files() else {
+        return false;
+    };
+    let mut small_files = 0usize;
+    let mut total_rows = 0u64;
+    let mut total_row_groups = 0usize;
+    for df in &data_files {
+        let size_bytes = df.file_size_in_bytes.max(0) as u64;
+        if size_bytes < SMALL_FILE_BYTES {
+            small_files += 1;
+        }
+        total_rows += df.record_count.max(0) as u64;
+        let Ok(rgs) = ice.data_file_row_group_count(df) else {
+            return false;
+        };
+        total_row_groups += rgs;
+    }
+    let avg_row_group_rows = total_rows.checked_div(total_row_groups as u64).unwrap_or(0);
+    small_files >= 2 || (total_row_groups > 4 && avg_row_group_rows < 65_536)
 }

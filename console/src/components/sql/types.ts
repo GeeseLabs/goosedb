@@ -56,6 +56,9 @@ export interface TabExecutionState {
 
 export interface CatalogGroup {
   ns: string;
+  catalogName?: string;
+  catalogType?: string;
+  readOnly?: boolean;
   items: TableSummaryTarget[];
 }
 

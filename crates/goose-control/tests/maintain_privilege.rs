@@ -773,11 +773,36 @@ async fn maintain_scope_with_managed_writer_role_compacts_owned_table_and_blocks
     .unwrap();
     control.reload_workspace(None, Some(&spec)).unwrap();
 
-    let before = control
-        .catalog_maintenance("curated.default.clean_orders")
-        .unwrap();
-    assert_eq!(before.file_count, 2);
-    assert!(before.compaction_recommended);
+    let iceberg_stats = |ctrl: &ControlPlane, fq: &str| -> (i64, Vec<String>) {
+        let overlay = ctrl.session_overlay();
+        let files = overlay
+            .execute_sql(
+                &format!("SELECT COUNT(*) FROM iceberg_files('{fq}') WHERE content = 0"),
+                Some(1),
+            )
+            .unwrap();
+        let file_count = files.rows[0][0].as_i64().unwrap();
+        let snaps = overlay
+            .execute_sql(
+                &format!(
+                    "SELECT snapshot_id FROM iceberg_snapshots('{fq}') ORDER BY committed_at DESC"
+                ),
+                Some(64),
+            )
+            .unwrap();
+        let snap_ids = snaps
+            .rows
+            .iter()
+            .map(|r| match &r[0] {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect();
+        (file_count, snap_ids)
+    };
+
+    let (before_files, before_snaps) = iceberg_stats(&control, "curated.default.clean_orders");
+    assert_eq!(before_files, 2);
 
     let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
         .await
@@ -798,11 +823,9 @@ async fn maintain_scope_with_managed_writer_role_compacts_owned_table_and_blocks
     .await;
     assert_eq!(status, 200, "managed OPTIMIZE failed: {resp}");
 
-    let after = control
-        .catalog_maintenance("curated.default.clean_orders")
-        .unwrap();
-    assert_eq!(after.file_count, 1, "expected 2 small files compacted to 1");
-    assert_ne!(after.current_snapshot_id, before.current_snapshot_id);
+    let (after_files, after_snaps) = iceberg_stats(&control, "curated.default.clean_orders");
+    assert_eq!(after_files, 1, "expected 2 small files compacted to 1");
+    assert_ne!(after_snaps.first(), before_snaps.first());
 
     // Also verify snapshot expiration works under `query:maintain` + `managed-writer:gooseflow`.
     let (status, resp) = http_post_json(
@@ -936,10 +959,8 @@ async fn maintain_scope_with_managed_writer_role_compacts_owned_table_and_blocks
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(parsed["rows"], serde_json::json!([[1, "a"], [2, "b"]]));
 
-    let foreign_after = control
-        .catalog_maintenance("foreign.public.raw_orders")
-        .unwrap();
-    assert_eq!(foreign_after.file_count, 2);
+    let (foreign_files, _) = iceberg_stats(&control, "foreign.public.raw_orders");
+    assert_eq!(foreign_files, 2);
 
     shutdown.request_shutdown();
     let _ = task.await;
@@ -1000,13 +1021,38 @@ async fn auto_compact_if_idle_compacts_writable_managed_table_and_skips_read_onl
         },
     )
     .unwrap();
+    let iceberg_stats = |ctrl: &ControlPlane, fq: &str| -> (i64, Vec<String>) {
+        let overlay = ctrl.session_overlay();
+        let files = overlay
+            .execute_sql(
+                &format!("SELECT COUNT(*) FROM iceberg_files('{fq}') WHERE content = 0"),
+                Some(1),
+            )
+            .unwrap();
+        let file_count = files.rows[0][0].as_i64().unwrap();
+        let snaps = overlay
+            .execute_sql(
+                &format!(
+                    "SELECT snapshot_id FROM iceberg_snapshots('{fq}') ORDER BY committed_at DESC"
+                ),
+                Some(64),
+            )
+            .unwrap();
+        let snap_ids = snaps
+            .rows
+            .iter()
+            .map(|r| match &r[0] {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect();
+        (file_count, snap_ids)
+    };
+
     ro_control.reload_workspace(None, Some(&spec)).unwrap();
     ro_control.auto_compact_if_idle().await.unwrap();
     assert_eq!(
-        ro_control
-            .catalog_maintenance("curated.default.clean_orders")
-            .unwrap()
-            .file_count,
+        iceberg_stats(&ro_control, "curated.default.clean_orders").0,
         2
     );
 
@@ -1023,41 +1069,27 @@ async fn auto_compact_if_idle_compacts_writable_managed_table_and_skips_read_onl
     .unwrap();
     control.reload_workspace(None, Some(&spec)).unwrap();
 
-    let raw_before = control.catalog_maintenance("raw.public.orders").unwrap();
-    let curated_before = control
-        .catalog_maintenance("curated.default.clean_orders")
-        .unwrap();
-    assert_eq!(raw_before.file_count, 2);
-    assert!(raw_before.compaction_recommended);
-    assert_eq!(curated_before.file_count, 2);
-    assert!(curated_before.compaction_recommended);
+    let (raw_before_files, raw_before_snaps) = iceberg_stats(&control, "raw.public.orders");
+    let (curated_before_files, curated_before_snaps) =
+        iceberg_stats(&control, "curated.default.clean_orders");
+    assert_eq!(raw_before_files, 2);
+    assert_eq!(curated_before_files, 2);
 
     control.auto_compact_if_idle().await.unwrap();
 
-    let raw_after = control.catalog_maintenance("raw.public.orders").unwrap();
-    let curated_after = control
-        .catalog_maintenance("curated.default.clean_orders")
-        .unwrap();
+    let (raw_after_files, raw_after_snaps) = iceberg_stats(&control, "raw.public.orders");
+    let (curated_after_files, curated_after_snaps) =
+        iceberg_stats(&control, "curated.default.clean_orders");
 
     // `raw` (read_only = true, postberg-owned) must remain untouched.
-    assert_eq!(
-        raw_after.current_snapshot_id,
-        raw_before.current_snapshot_id
-    );
-    assert_eq!(raw_after.file_count, 2);
-    assert_eq!(raw_after.snapshots.len(), raw_before.snapshots.len());
+    assert_eq!(raw_after_snaps, raw_before_snaps);
+    assert_eq!(raw_after_files, 2);
 
     // `curated` (writable, gooseflow-owned) must be physically compacted while keeping all prior
     // snapshots intact (`expire_snapshots = false`, `remove_orphans = false`).
-    assert_ne!(
-        curated_after.current_snapshot_id,
-        curated_before.current_snapshot_id
-    );
-    assert_eq!(curated_after.file_count, 1);
-    assert_eq!(
-        curated_after.snapshots.len(),
-        curated_before.snapshots.len() + 1
-    );
+    assert_ne!(curated_after_snaps.first(), curated_before_snaps.first());
+    assert_eq!(curated_after_files, 1);
+    assert_eq!(curated_after_snaps.len(), curated_before_snaps.len() + 1);
 
     // Confirm exact rows and preserved `goose.managed_by = gooseflow` fence after auto-compaction.
     let rows = control

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod maintenance;
 mod registration;
 mod types;
 mod view;
@@ -33,7 +32,6 @@ use parking_lot::RwLock;
 
 pub use self::types::*;
 pub use self::view::CatalogView;
-pub(crate) use self::view::ResolvedCatalogTable;
 use crate::ControlError;
 
 #[derive(Clone)]

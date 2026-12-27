@@ -17,6 +17,9 @@ import { api } from "../api";
 import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteIdent } from "../lib/format";
 import {
   buildDescribeSql,
+  buildFullScanEstimateSql,
+  buildIcebergOptimizeSql,
+  buildIcebergTimeTravelSql,
   buildPreviewSql,
   buildSummarizeSql,
   buildTableDefinitionSql,
@@ -25,8 +28,10 @@ import {
   detectConstantColumn,
   getCachedTableSummary,
   invalidateTableSummaryCache,
+  isIcebergTarget,
   parseDescribeRows,
   parseSummarizeRows,
+  quoteRelation,
   shouldAutoProfileTable,
   storageSchemeForTarget,
   tableSummaryCacheKey,
@@ -36,7 +41,7 @@ import {
   type TableSummaryCacheEntry,
   type TableSummaryTarget,
 } from "../lib/tableSummary";
-import type { JobRecord, TableMaintenanceReport } from "../types";
+import type { FieldDto, JobRecord } from "../types";
 import { HighlightedSql } from "./ProfileDag";
 import { ResultGrid } from "./ResultGrid";
 
@@ -54,15 +59,21 @@ interface TableSummaryPanelProps {
   widthPx: number;
   maxScanBytes?: number | null;
   readOnly?: boolean;
+  onColumnsLoaded?: (fq: string, fields: FieldDto[]) => void;
   onQueryInEditor: (sql: string, label?: string) => void;
   onInsertColumn: (columnName: string) => void;
   onClose: () => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
 
-export function formatSnapshotTime(timestampMs: number, nowMs = Date.now()): string {
+export function formatSnapshotTime(
+  timestampMs: number | null | undefined,
+  fallbackText = "—",
+  nowMs = Date.now(),
+): string {
+  if (timestampMs == null || !Number.isFinite(timestampMs)) return fallbackText || "—";
   const date = new Date(timestampMs);
-  if (!Number.isFinite(date.getTime())) return "—";
+  if (!Number.isFinite(date.getTime())) return fallbackText || "—";
   const timestamp = date.toISOString().slice(0, 19).replace("T", " ");
   const minutes = Math.floor((nowMs - timestampMs) / 60_000);
   let age = "just now";
@@ -213,6 +224,7 @@ export function TableSummaryPanel({
   widthPx,
   maxScanBytes,
   readOnly = false,
+  onColumnsLoaded,
   onQueryInEditor,
   onInsertColumn,
   onClose,
@@ -230,12 +242,8 @@ export function TableSummaryPanel({
     [target.fq, target.snapshotId, workspace],
   );
 
-  const autoProfileDecision = useMemo(
-    () => shouldAutoProfileTable(target, maxScanBytes),
-    [target, maxScanBytes],
-  );
-
   const [entry, setEntry] = useState<TableSummaryCacheEntry | null>(() => getCachedTableSummary(cacheKey) ?? null);
+  const [dryRunPending, setDryRunPending] = useState(false);
   const [summarizeLoading, setSummarizeLoading] = useState(false);
   const [summarizeError, setSummarizeError] = useState<string | null>(null);
   const [summarizeFromCache, setSummarizeFromCache] = useState(false);
@@ -244,7 +252,41 @@ export function TableSummaryPanel({
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const [describeLoading, setDescribeLoading] = useState(false);
-  const [maintLoading, setMaintLoading] = useState(false);
+  const [propsLoading, setPropsLoading] = useState(false);
+  const [icebergLoading, setIcebergLoading] = useState(false);
+
+  const effectiveTarget = useMemo<TableSummaryTarget>(() => {
+    const resolvedLocation =
+      target.location ?? entry?.properties?.find((p) => p.key.toLowerCase() === "location")?.value ?? null;
+    const resolvedRows = target.rows ?? entry?.estimatedRows ?? entry?.icebergStorage?.dataRecords ?? null;
+    const resolvedBytes = target.bytes ?? entry?.estimatedBytes ?? entry?.icebergStorage?.dataBytes ?? null;
+    return {
+      ...target,
+      location: resolvedLocation,
+      rows: resolvedRows,
+      bytes: resolvedBytes,
+    };
+  }, [target, entry?.properties, entry?.estimatedRows, entry?.estimatedBytes, entry?.icebergStorage]);
+
+  const needsDryRunCheck = useMemo(() => {
+    if (target.rows != null || target.bytes != null) return false;
+    if (entry?.dryRunChecked || entry?.summarizeRows) return false;
+    const kindLower = (target.format ?? target.kind).toLowerCase();
+    if (
+      kindLower === "sample" ||
+      target.catalogName?.toLowerCase() === "sample" ||
+      kindLower === "memory" ||
+      kindLower === "temp"
+    ) {
+      return false;
+    }
+    return true;
+  }, [target, entry?.dryRunChecked, entry?.summarizeRows]);
+
+  const autoProfileDecision = useMemo(
+    () => shouldAutoProfileTable(effectiveTarget, maxScanBytes),
+    [effectiveTarget, maxScanBytes],
+  );
 
   const inFlightRef = useRef<Map<string, InFlightHandle>>(new Map());
   const epochRef = useRef(0);
@@ -284,7 +326,9 @@ export function TableSummaryPanel({
     setSummarizeLoading(false);
     setPreviewLoading(false);
     setDescribeLoading(false);
-    setMaintLoading(false);
+    setPropsLoading(false);
+    setIcebergLoading(false);
+    setDryRunPending(false);
     setSummarizeFromCache(Boolean(cached?.summarizeRows));
   }, [cacheKey, authEpoch, refreshNonce, cancelAllInFlight]);
 
@@ -340,8 +384,49 @@ export function TableSummaryPanel({
     [cancelSlot, workspace],
   );
 
+  // 0. Lightweight dry-run scan estimate before auto-running full-table SUMMARIZE on external tables.
+  useEffect(() => {
+    if (!needsDryRunCheck || manualProfileKey === cacheKey) {
+      setDryRunPending(false);
+      return;
+    }
+    const myEpoch = epochRef.current;
+    let active = true;
+    setDryRunPending(true);
+    const controller = new AbortController();
+    inFlightRef.current.set("dry-run", { controller, jobId: null });
+
+    void api
+      .dryRunQuery(buildFullScanEstimateSql(target.fq, target.relationParts), workspace, controller.signal)
+      .then((res) => {
+        if (!active || epochRef.current !== myEpoch) return;
+        const updated = updateCachedTableSummary(cacheKey, {
+          estimatedBytes: res.estimated_scan_bytes,
+          estimatedRows: res.estimated_rows,
+          dryRunChecked: true,
+        });
+        setEntry(updated);
+      })
+      .catch(() => {
+        if (!active || epochRef.current !== myEpoch) return;
+        const updated = updateCachedTableSummary(cacheKey, { dryRunChecked: true });
+        setEntry(updated);
+      })
+      .finally(() => {
+        if (active && epochRef.current === myEpoch) {
+          setDryRunPending(false);
+        }
+      });
+
+    return () => {
+      active = false;
+      cancelSlot("dry-run");
+    };
+  }, [needsDryRunCheck, manualProfileKey, cacheKey, target.fq, target.relationParts, workspace, cancelSlot]);
+
   // 1. Auto-run SUMMARIZE for small tables, or run on demand when user clicks "Run full profile".
-  const shouldRunSummarize = autoProfileDecision.auto || manualProfileKey === cacheKey;
+  const shouldRunSummarize =
+    manualProfileKey === cacheKey || (!needsDryRunCheck && !dryRunPending && autoProfileDecision.auto);
 
   useEffect(() => {
     const cached = getCachedTableSummary(cacheKey);
@@ -364,7 +449,7 @@ export function TableSummaryPanel({
 
     void (async () => {
       try {
-        const job = await runBackgroundQuery("summarize", buildSummarizeSql(target.fq));
+        const job = await runBackgroundQuery("summarize", buildSummarizeSql(target.fq, target.relationParts));
         if (!active || epochRef.current !== myEpoch || !job) return;
         const limit = Math.max(500, job.total_rows || 0);
         const controller = new AbortController();
@@ -396,7 +481,7 @@ export function TableSummaryPanel({
       cancelSlot("summarize");
       cancelSlot("summarize-rows");
     };
-  }, [cacheKey, target.fq, refreshNonce, authEpoch, shouldRunSummarize, runBackgroundQuery, cancelSlot]);
+  }, [cacheKey, target.fq, target.relationParts, refreshNonce, authEpoch, shouldRunSummarize, runBackgroundQuery, cancelSlot]);
 
   // 2. Lazily execute SELECT * LIMIT 100 when Preview tab is opened (cached per table/snapshot).
   useEffect(() => {
@@ -414,7 +499,7 @@ export function TableSummaryPanel({
 
     void (async () => {
       try {
-        const job = await runBackgroundQuery("preview", buildPreviewSql(target.fq, 100));
+        const job = await runBackgroundQuery("preview", buildPreviewSql(target.fq, 100, target.relationParts));
         if (!active || epochRef.current !== myEpoch || !job) return;
         const updated = updateCachedTableSummary(cacheKey, {
           previewJob: job,
@@ -437,9 +522,14 @@ export function TableSummaryPanel({
       active = false;
       cancelSlot("preview");
     };
-  }, [activeTab, cacheKey, target.fq, refreshNonce, authEpoch, runBackgroundQuery, cancelSlot]);
+  }, [activeTab, cacheKey, target.fq, target.relationParts, refreshNonce, authEpoch, runBackgroundQuery, cancelSlot]);
 
-  // 3. Lazily enrich Definition tab with DESCRIBE (when catalog fields absent) & maintenance metadata.
+  // 3. Lazily enrich Definition tab via ephemeral SQL queries:
+  //    - DESCRIBE / system.columns when column schema isn't cached yet
+  //    - system.table_properties for format-neutral table properties
+  //    - iceberg_snapshots + iceberg_files ONLY when format === "iceberg"
+  const isIceberg = isIcebergTarget(target);
+
   useEffect(() => {
     if (activeTab !== "definition") return;
     const cached = getCachedTableSummary(cacheKey);
@@ -447,32 +537,70 @@ export function TableSummaryPanel({
       target.fields.length === 0 &&
       !(cached?.previewJob?.schema?.length) &&
       !cached?.describedFields;
-    const needsMaint =
-      Boolean(target.recordName) &&
-      target.kind !== "sample" &&
-      cached?.maintenance === undefined &&
-      !cached?.maintenanceUnavailable;
+    const needsProps = Boolean(target.catalogName && target.tableName) && !cached?.propertiesLoaded;
+    const needsIceberg =
+      isIceberg &&
+      cached?.icebergStorage === undefined &&
+      !cached?.icebergStorageUnavailable;
 
-    if (!needsDescribe && !needsMaint) return;
+    if (!needsDescribe && !needsProps && !needsIceberg) return;
 
     const myEpoch = epochRef.current;
     let active = true;
+    const wsTrim = workspace.trim();
 
     if (needsDescribe) {
       setDescribeLoading(true);
+      const controller = new AbortController();
+      inFlightRef.current.set("describe", { controller, jobId: null });
       void (async () => {
         try {
-          const job = await runBackgroundQuery("describe", buildDescribeSql(target.fq));
-          if (!active || epochRef.current !== myEpoch || !job) return;
-          const controller = new AbortController();
-          inFlightRef.current.set("describe-rows", { controller, jobId: null });
-          const chunk = await api.jobResultRows(job.job_id, 0, Math.max(500, job.total_rows || 0), controller.signal);
+          const res = await api.query(
+            {
+              sql: buildDescribeSql(target.fq, target.relationParts),
+              ...(wsTrim ? { workspace: wsTrim } : {}),
+              ephemeral: true,
+            },
+            controller.signal,
+          );
           if (!active || epochRef.current !== myEpoch) return;
-          const fields = parseDescribeRows(job.schema, chunk.rows);
+          const schema = res.columns.map((name, i) => ({
+            name,
+            data_type: res.types[i] ?? "VARCHAR",
+            nullable: true,
+          }));
+          const fields = parseDescribeRows(schema, res.rows);
           const updated = updateCachedTableSummary(cacheKey, { describedFields: fields });
           setEntry(updated);
+          onColumnsLoaded?.(
+            target.fq,
+            fields.map((f) => ({ name: f.name, data_type: f.dataType, nullable: f.nullable })),
+          );
         } catch {
-          // Non-fatal: Definition falls back to SUMMARIZE columns cleanly.
+          if (!active || epochRef.current !== myEpoch) return;
+          if (target.catalogName && target.tableName) {
+            try {
+              const sysCols = await api.tableColumns(
+                target.catalogName,
+                target.schemaName ?? "default",
+                target.tableName,
+                wsTrim || undefined,
+                controller.signal,
+              );
+              if (!active || epochRef.current !== myEpoch || sysCols.length === 0) return;
+              const fields: DescribeColumnRow[] = sysCols.map((c) => ({
+                name: c.name,
+                dataType: c.data_type,
+                nullable: c.nullable,
+                partitionKey: false,
+              }));
+              const updated = updateCachedTableSummary(cacheKey, { describedFields: fields });
+              setEntry(updated);
+              onColumnsLoaded?.(target.fq, sysCols);
+            } catch {
+              // Non-fatal: Definition falls back to SUMMARIZE columns cleanly.
+            }
+          }
         } finally {
           if (active && epochRef.current === myEpoch) {
             setDescribeLoading(false);
@@ -481,29 +609,63 @@ export function TableSummaryPanel({
       })();
     }
 
-    if (needsMaint && target.recordName) {
-      setMaintLoading(true);
+    if (needsProps && target.catalogName && target.tableName) {
+      setPropsLoading(true);
       const controller = new AbortController();
-      inFlightRef.current.set("maintenance", { controller, jobId: null });
-      const recordName = target.recordName;
+      inFlightRef.current.set("properties", { controller, jobId: null });
       void api
-        .tableMaintenance(recordName, controller.signal)
-        .then((report: TableMaintenanceReport) => {
+        .tableProperties(
+          target.catalogName,
+          target.schemaName ?? "default",
+          target.tableName,
+          wsTrim || undefined,
+          controller.signal,
+        )
+        .then((properties) => {
           if (!active || epochRef.current !== myEpoch) return;
-          const updated = updateCachedTableSummary(cacheKey, { maintenance: report });
+          const updated = updateCachedTableSummary(cacheKey, {
+            properties,
+            propertiesLoaded: true,
+          });
           setEntry(updated);
         })
         .catch(() => {
           if (!active || epochRef.current !== myEpoch) return;
           const updated = updateCachedTableSummary(cacheKey, {
-            maintenance: null,
-            maintenanceUnavailable: true,
+            properties: [],
+            propertiesLoaded: true,
           });
           setEntry(updated);
         })
         .finally(() => {
           if (active && epochRef.current === myEpoch) {
-            setMaintLoading(false);
+            setPropsLoading(false);
+          }
+        });
+    }
+
+    if (needsIceberg) {
+      setIcebergLoading(true);
+      const controller = new AbortController();
+      inFlightRef.current.set("iceberg", { controller, jobId: null });
+      void api
+        .icebergStorageSummary(target.fq, wsTrim || undefined, controller.signal)
+        .then((summary) => {
+          if (!active || epochRef.current !== myEpoch) return;
+          const updated = updateCachedTableSummary(cacheKey, { icebergStorage: summary });
+          setEntry(updated);
+        })
+        .catch(() => {
+          if (!active || epochRef.current !== myEpoch) return;
+          const updated = updateCachedTableSummary(cacheKey, {
+            icebergStorage: null,
+            icebergStorageUnavailable: true,
+          });
+          setEntry(updated);
+        })
+        .finally(() => {
+          if (active && epochRef.current === myEpoch) {
+            setIcebergLoading(false);
           }
         });
     }
@@ -511,23 +673,27 @@ export function TableSummaryPanel({
     return () => {
       active = false;
       cancelSlot("describe");
-      cancelSlot("describe-rows");
-      cancelSlot("maintenance");
+      cancelSlot("properties");
+      cancelSlot("iceberg");
     };
   }, [
     activeTab,
     cacheKey,
+    isIceberg,
     target.fq,
+    target.relationParts,
     target.fields.length,
-    target.kind,
-    target.recordName,
+    target.catalogName,
+    target.schemaName,
+    target.tableName,
+    workspace,
     refreshNonce,
     authEpoch,
-    runBackgroundQuery,
+    onColumnsLoaded,
     cancelSlot,
   ]);
 
-  const storage = useMemo(() => storageSchemeForTarget(target), [target]);
+  const storage = useMemo(() => storageSchemeForTarget(effectiveTarget), [effectiveTarget]);
 
   const schemaFields = useMemo<DescribeColumnRow[]>(() => {
     const partSet = new Set(target.partitionBy);
@@ -561,13 +727,13 @@ export function TableSummaryPanel({
     return [];
   }, [target.fields, target.partitionBy, entry]);
 
-  const exactRowCount = entry?.summarizeRowCount ?? entry?.maintenance?.total_rows ?? null;
+  const exactRowCount = entry?.summarizeRowCount ?? entry?.icebergStorage?.dataRecords ?? null;
   const displayRowsLabel =
     exactRowCount !== null
       ? `${fmtNum(exactRowCount)} rows`
-      : target.rows != null
-        ? `~${fmtNum(target.rows)} rows`
-        : summarizeLoading
+      : effectiveTarget.rows != null
+        ? `~${fmtNum(effectiveTarget.rows)} rows`
+        : summarizeLoading || dryRunPending
           ? "Counting…"
           : "— rows";
 
@@ -575,7 +741,7 @@ export function TableSummaryPanel({
     entry?.summarizeRows?.length ??
     (schemaFields.length > 0 ? schemaFields.length : null);
 
-  const displayBytes = target.bytes ?? entry?.maintenance?.total_bytes ?? null;
+  const displayBytes = effectiveTarget.bytes ?? null;
 
   const filteredProfileCols = useMemo(() => {
     const rows = entry?.summarizeRows ?? [];
@@ -597,6 +763,7 @@ export function TableSummaryPanel({
   const isAutoProfileSkipped =
     !entry?.summarizeRows &&
     !summarizeLoading &&
+    !dryRunPending &&
     !summarizeError &&
     !shouldRunSummarize;
 
@@ -606,8 +773,8 @@ export function TableSummaryPanel({
   };
 
   const definitionSql = useMemo(
-    () => buildTableDefinitionSql(target, schemaFields),
-    [target, schemaFields],
+    () => buildTableDefinitionSql(effectiveTarget, schemaFields, entry?.properties),
+    [effectiveTarget, schemaFields, entry?.properties],
   );
 
   const copyWithFeedback = (text: string, setCopied: (v: boolean) => void, message: string) => {
@@ -622,7 +789,7 @@ export function TableSummaryPanel({
   };
 
   const handleCopyName = () => {
-    const text = quoteIdent(target.fq);
+    const text = quoteRelation(target.fq, target.relationParts);
     copyWithFeedback(text, setCopiedName, `Copied ${text}`);
   };
 
@@ -645,10 +812,12 @@ export function TableSummaryPanel({
   };
 
   const handleQueryInEditor = () => {
-    onQueryInEditor(buildPreviewSql(target.fq, 100), target.fq);
+    onQueryInEditor(buildPreviewSql(target.fq, 100, target.relationParts), target.fq);
   };
 
-  const maint = entry?.maintenance ?? null;
+  const icebergStorage = isIceberg ? (entry?.icebergStorage ?? null) : null;
+  const tableProps = entry?.properties ?? [];
+  const currentSnapshotId = target.snapshotId ?? icebergStorage?.snapshots[0]?.snapshotId ?? null;
 
   return (
     <aside
@@ -689,7 +858,7 @@ export function TableSummaryPanel({
             </button>
             <button
               className="icon-btn !h-7 !w-7"
-              title={`Copy ${quoteIdent(target.fq)}`}
+              title={`Copy ${quoteRelation(target.fq, target.relationParts)}`}
               aria-label="Copy table name"
               onClick={handleCopyName}
             >
@@ -763,9 +932,9 @@ export function TableSummaryPanel({
               <span className="ts-metric">{fmtBytes(displayBytes)}</span>
             </>
           )}
-          {target.snapshotId != null && (
-            <span className="pill !ml-auto !py-0 !text-[10px]" title={`Iceberg snapshot ${target.snapshotId}`}>
-              snap #{target.snapshotId}
+          {currentSnapshotId != null && (
+            <span className="pill !ml-auto !py-0 !text-[10px]" title={`Iceberg snapshot ${currentSnapshotId}`}>
+              snap #{currentSnapshotId}
             </span>
           )}
         </div>
@@ -884,7 +1053,7 @@ export function TableSummaryPanel({
                   </div>
                 )}
               </div>
-            ) : summarizeLoading && !entry?.summarizeRows ? (
+            ) : (summarizeLoading || dryRunPending) && !entry?.summarizeRows ? (
               <div className="ts-empty-state">
                 <RefreshCw size={15} className="animate-spin" style={{ color: "var(--accent)" }} />
                 <div className="text-[12.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
@@ -1022,7 +1191,7 @@ export function TableSummaryPanel({
                   Loading 100-row preview…
                 </div>
                 <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
-                  Running <code>SELECT * FROM {quoteIdent(target.fq)} LIMIT 100</code>
+                  Running <code>SELECT * FROM {quoteRelation(target.fq, target.relationParts)} LIMIT 100</code>
                 </div>
               </div>
             ) : previewError && !entry?.previewJob ? (
@@ -1057,19 +1226,37 @@ export function TableSummaryPanel({
               <div className="ts-section-title">Metadata</div>
               <dl className="ts-kv-grid">
                 <div>
-                  <dt>Table</dt>
+                  <dt>Relation</dt>
                   <dd className="mono">{target.fq}</dd>
                 </div>
+                {target.catalogName && (
+                  <div>
+                    <dt>Catalog</dt>
+                    <dd className="mono">{target.catalogName}</dd>
+                  </div>
+                )}
+                {target.schemaName && (
+                  <div>
+                    <dt>Schema</dt>
+                    <dd className="mono">{target.schemaName}</dd>
+                  </div>
+                )}
+                {target.tableType && (
+                  <div>
+                    <dt>Type</dt>
+                    <dd className="mono">{target.tableType}</dd>
+                  </div>
+                )}
                 <div>
                   <dt>Format</dt>
                   <dd className="mono">
-                    {target.kind.toUpperCase()}
+                    {(target.format ?? target.kind).toUpperCase()}
                     {target.formatVersion != null ? ` v${target.formatVersion}` : ""}
                   </dd>
                 </div>
                 <div>
-                  <dt>Storage</dt>
-                  <dd className="mono">{storage.scheme}</dd>
+                  <dt>Access</dt>
+                  <dd className="mono">{target.readOnly ? "Read-only" : "Read-write"}</dd>
                 </div>
                 <div>
                   <dt>Rows</dt>
@@ -1081,16 +1268,16 @@ export function TableSummaryPanel({
                     <dd className="mono">{fmtBytes(displayBytes)}</dd>
                   </div>
                 )}
-                {target.snapshotId != null && (
+                {isIceberg && currentSnapshotId != null && (
                   <div>
                     <dt>Snapshot</dt>
-                    <dd className="mono">#{target.snapshotId}</dd>
+                    <dd className="mono">#{currentSnapshotId}</dd>
                   </div>
                 )}
-                {target.location && (
+                {effectiveTarget.location && (
                   <div className="ts-kv-wide">
                     <dt>Location</dt>
-                    <dd className="mono break-all">{target.location}</dd>
+                    <dd className="mono break-all">{effectiveTarget.location}</dd>
                   </div>
                 )}
                 {target.partitionBy.length > 0 && (
@@ -1107,6 +1294,44 @@ export function TableSummaryPanel({
                 )}
               </dl>
             </div>
+
+            {/* Table Properties from system.table_properties (when non-empty) */}
+            {(propsLoading || tableProps.length > 0) && (
+              <div className="ts-section">
+                <div className="flex items-center justify-between">
+                  <span className="ts-section-title">
+                    Table Properties {tableProps.length > 0 ? `(${tableProps.length})` : ""}
+                  </span>
+                  {propsLoading && (
+                    <span className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+                      Loading…
+                    </span>
+                  )}
+                </div>
+                {tableProps.length > 0 && (
+                  <div className="overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
+                    <table className="goose-table ts-schema-table">
+                      <thead>
+                        <tr>
+                          <th>Key</th>
+                          <th>Value</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tableProps.map((prop) => (
+                          <tr key={prop.key}>
+                            <td className="mono text-[11.5px] font-semibold">{prop.key}</td>
+                            <td className="mono break-all text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+                              {prop.value}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Schema Table */}
             <div className="ts-section">
@@ -1177,76 +1402,80 @@ export function TableSummaryPanel({
               <HighlightedSql sql={definitionSql} wrap={false} className="ts-ddl-pre" />
             </div>
 
-            {/* Storage & Iceberg Snapshot Summary (when available) */}
-            {maintLoading && (
+            {/* Format-integration Storage & Iceberg Snapshot Summary (ONLY for format === "iceberg") */}
+            {isIceberg && icebergLoading && (
               <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
-                Loading storage &amp; snapshot metadata…
+                Loading Iceberg storage &amp; snapshot metadata…
               </div>
             )}
-            {maint && (
+            {isIceberg && icebergStorage && (
               <div className="ts-section">
                 <div className="flex items-center justify-between gap-2">
                   <span className="ts-section-title">Storage &amp; Snapshots</span>
                   <div className="flex items-center gap-1.5">
-                    {(target.kind === "iceberg" || target.kind === "goose") && (
-                      <button
-                        className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
-                        disabled={readOnly}
-                        title={readOnly ? "Disabled in read-only mode" : "Load OPTIMIZE TABLE statement into editor"}
-                        onClick={() =>
-                          onQueryInEditor(
-                            target.kind === "iceberg"
-                              ? `OPTIMIZE TABLE ${quoteIdent(target.fq)} (DATA, MANIFESTS);`
-                              : `OPTIMIZE TABLE ${quoteIdent(target.fq)};`,
-                            `optimize ${target.fq}`,
-                          )
-                        }
-                      >
-                        Optimize
-                      </button>
-                    )}
-                    <span className={`pill !py-0 !text-[10px] ${maint.compaction_recommended ? "warn" : "ok"}`}>
-                      {maint.compaction_recommended ? "Compaction suggested" : "Healthy"}
+                    <button
+                      className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
+                      disabled={readOnly || Boolean(target.readOnly)}
+                      title={
+                        readOnly || target.readOnly
+                          ? "Disabled in read-only mode"
+                          : "Load OPTIMIZE TABLE statement into editor"
+                      }
+                      onClick={() =>
+                        onQueryInEditor(
+                          buildIcebergOptimizeSql(target.fq, target.relationParts),
+                          `optimize ${target.fq}`,
+                        )
+                      }
+                    >
+                      Optimize
+                    </button>
+                    <span className={`pill !py-0 !text-[10px] ${icebergStorage.compactionRecommended ? "warn" : "ok"}`}>
+                      {icebergStorage.compactionRecommended ? "Compaction suggested" : "Healthy"}
                     </span>
                   </div>
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-[11.5px]">
                   <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
                     <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
-                      Files
+                      Data Files
                     </div>
                     <div className="mono font-bold">
-                      {fmtNum(maint.file_count)}
-                      {maint.small_file_count > 0 ? ` (${maint.small_file_count} small)` : ""}
+                      {fmtNum(icebergStorage.dataFiles)}
+                      {icebergStorage.smallFiles > 0 ? ` (${icebergStorage.smallFiles} small)` : ""}
                     </div>
                   </div>
                   <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
                     <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
                       Avg File
                     </div>
-                    <div className="mono font-bold">{fmtBytes(maint.avg_file_size_bytes)}</div>
+                    <div className="mono font-bold">{fmtBytes(icebergStorage.avgFileBytes)}</div>
                   </div>
                   <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
                     <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
-                      Row Groups
+                      Delete Files
                     </div>
-                    <div className="mono font-bold">{fmtNum(maint.total_row_groups)}</div>
+                    <div className="mono font-bold">{fmtNum(icebergStorage.deleteFiles)}</div>
                   </div>
                 </div>
-                {maint.snapshots.length > 0 && (
+                {icebergStorage.snapshots.length > 0 && (
                   <div
                     className="flex max-h-[180px] flex-col divide-y overflow-y-auto rounded text-[11px]"
                     style={{ border: "1px solid var(--border-soft)", borderColor: "var(--border-faint)" }}
                   >
-                    {maint.snapshots.slice(0, 12).map((snap) => {
-                      const isCurrent = maint.current_snapshot_id === snap.snapshot_id;
-                      const { operation = snap.operation, ...properties } = snap.summary ?? {};
+                    {icebergStorage.snapshots.slice(0, 12).map((snap, idx) => {
+                      const isCurrent = idx === 0;
+                      const { operation: summaryOp, ...properties } = snap.summary ?? {};
+                      const operation = snap.operation ?? summaryOp ?? null;
                       const entries = Object.entries(properties);
                       return (
-                        <div key={snap.snapshot_id} className="grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1 px-2.5 py-1.5">
+                        <div
+                          key={snap.snapshotId}
+                          className="grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1 px-2.5 py-1.5"
+                        >
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             <span className="mono font-semibold" style={{ color: "var(--ink)" }}>
-                              #{snap.snapshot_id}
+                              #{snap.snapshotId}
                             </span>
                             {isCurrent && <span className="pill ok !py-0 !text-[9px]">CURRENT</span>}
                             {operation && <span className="pill !py-0 !text-[9px]">{operation}</span>}
@@ -1254,11 +1483,11 @@ export function TableSummaryPanel({
                           <div className="row-span-2">
                             <button
                               className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
-                              title={`Query snapshot ${snap.snapshot_id} in SQL editor`}
+                              title={`Query snapshot ${snap.snapshotId} in SQL editor`}
                               onClick={() =>
                                 onQueryInEditor(
-                                  `SELECT *\nFROM ${quoteIdent(target.fq)} VERSION AS OF ${snap.snapshot_id}\nLIMIT 100;`,
-                                  `${target.fq} @ #${snap.snapshot_id}`,
+                                  buildIcebergTimeTravelSql(target.fq, snap.snapshotId, 100, target.relationParts),
+                                  `${target.fq} @ #${snap.snapshotId}`,
                                 )
                               }
                             >
@@ -1267,7 +1496,7 @@ export function TableSummaryPanel({
                             </button>
                           </div>
                           <span className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
-                            {formatSnapshotTime(snap.timestamp_ms)}
+                            {formatSnapshotTime(snap.timestampMs, snap.committedAt)}
                           </span>
                           {entries.length > 0 && (
                             <details className="col-span-2 min-w-0">

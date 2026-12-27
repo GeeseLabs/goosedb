@@ -187,18 +187,14 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         .0,
         403
     );
-    let maintenance = "/api/v1/tables/missing";
-    for (method, token, status) in [
-        ("GET", "first", 404),
-        ("POST", "first", 403),
-        ("GET", "writer-fixture", 403),
-    ] {
-        assert_eq!(
-            request(&base, method, maintenance, token, None, None)
-                .await
-                .0,
-            status
-        );
+    for path in ["/api/v1/tables", "/api/v1/tables/missing"] {
+        for (method, token) in [
+            ("GET", "first"),
+            ("POST", "first"),
+            ("GET", "writer-fixture"),
+        ] {
+            assert_eq!(request(&base, method, path, token, None, None).await.0, 404);
+        }
     }
     let jobs = "/api/v1/jobs";
     for sql in [
@@ -956,21 +952,47 @@ read_only=false"#,
     )));
     let http_server = crate::common::TestHttpServer::start(plane).await;
     let base = http_server.url();
-    let tables = "/api/v1/tables";
     for (key, visible) in [
         ("reader-key", true),
         ("writer-key", true),
         ("sql-key", false),
     ] {
-        let (status, body) = request(&base, "GET", tables, key, None, None).await;
-        assert_eq!(status, 200);
-        assert_eq!(body["catalogs"]["finance"].is_array(), visible);
+        let (status, cats) = request(
+            &base,
+            "POST",
+            "/api/v1/query",
+            key,
+            None,
+            Some(json!({"sql": "SELECT catalog_name FROM system.catalogs", "ephemeral": true})),
+        )
+        .await;
+        assert_eq!(status, 200, "{cats}");
         assert_eq!(
-            body["tables"]
+            cats["rows"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|t| t["name"] == "finance.ledger"),
+                .any(|r| r[0] == "finance"),
+            visible
+        );
+        let (status, tbls) = request(
+            &base,
+            "POST",
+            "/api/v1/query",
+            key,
+            None,
+            Some(
+                json!({"sql": "SELECT catalog_name, table_name FROM system.tables", "ephemeral": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{tbls}");
+        assert_eq!(
+            tbls["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r[0] == "finance" && r[1] == "ledger"),
             visible
         );
     }
@@ -978,11 +1000,11 @@ read_only=false"#,
         assert_eq!(
             request(
                 &base,
-                "GET",
-                "/api/v1/tables/finance.ledger",
+                "POST",
+                "/api/v1/query",
                 key,
                 None,
-                None
+                Some(json!({"sql": "DESCRIBE finance.ledger", "ephemeral": true}))
             )
             .await
             .0,
@@ -1152,34 +1174,45 @@ read_only=false
     let server = crate::common::TestHttpServer::start(plane).await;
     let base = server.url();
     for sql in [
-        None,
-        Some("SHOW VIEWS"),
-        Some("SELECT * FROM information_schema.views"),
-        Some("SELECT * FROM summary_v"),
+        "SELECT catalog_name FROM system.catalogs",
+        "SELECT catalog_name, schema_name, table_name FROM system.tables",
+        "SHOW VIEWS",
+        "SELECT * FROM information_schema.views",
+        "SELECT * FROM summary_v",
     ] {
-        let (status, page) = if let Some(sql) = sql {
-            request(
-                &base,
-                "POST",
-                "/api/v1/query",
-                "reader-key",
-                None,
-                Some(json!({"sql":sql})),
-            )
-            .await
-        } else {
-            request(&base, "GET", "/api/v1/tables", "reader-key", None, None).await
-        };
-        if sql == Some("SELECT * FROM summary_v") {
+        let (status, page) = request(
+            &base,
+            "POST",
+            "/api/v1/query",
+            "reader-key",
+            None,
+            Some(json!({"sql": sql, "ephemeral": true})),
+        )
+        .await;
+        if sql == "SELECT * FROM summary_v" {
             assert_eq!(status, 403, "{page}");
         } else {
-            assert_eq!(status, 200, "{sql:?} {page}");
+            assert_eq!(status, 200, "{sql} {page}");
             let text = page.to_string();
-            if sql.is_some() {
-                assert!(text.contains("summary_v"), "{page}");
+            if sql == "SELECT catalog_name FROM system.catalogs" {
+                assert!(
+                    page["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r[0] == "lake"),
+                    "{page}"
+                );
+                assert!(
+                    !page["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r[0] == "hidden"),
+                    "{page}"
+                );
             } else {
-                assert!(page["catalogs"]["lake"].is_array());
-                assert!(page["catalogs"].get("hidden").is_none());
+                assert!(text.contains("summary_v"), "{sql}: {page}");
             }
             assert!(
                 !text.contains("817263") && !text.contains("hidden.sales.orders"),
@@ -1303,7 +1336,11 @@ async fn metrics_read_scope_allows_metrics_without_granting_admin_or_query_acces
     // metrics:read alone must NOT grant access to admin or query routes.
     for (method, path, body) in [
         ("GET", "/api/v1/cluster", None),
-        ("GET", "/api/v1/tables", None),
+        (
+            "POST",
+            "/api/v1/query",
+            Some(json!({"sql": "SELECT * FROM system.tables", "ephemeral": true})),
+        ),
         ("POST", "/api/v1/jobs", Some(json!({"sql": "SELECT 1"}))),
     ] {
         let (status, _) = request(&base, method, path, "prom-scraper", None, body).await;

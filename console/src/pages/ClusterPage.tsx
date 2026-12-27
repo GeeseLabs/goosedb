@@ -33,7 +33,7 @@ export function pythonConnectSnippet(origin: string, authRequired: boolean): str
   const token = authRequired ? ', token=os.environ["GOOSE_TOKEN"]' : "";
   return `import pygoose${authRequired ? ", os" : ""}
 con = pygoose.connect("${origin}"${token})
-df = con.sql("CALL sample_query('tpch', 6)").to_polars()`;
+df = con.sql("SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem").to_polars()`;
 }
 
 export function ClusterPage({
@@ -96,12 +96,12 @@ export function ClusterPage({
   const authRequired = Boolean(sb?.auth_required);
   const connectSnippets: Record<typeof qcTab, string> = {
     cli: authRequired
-      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "CALL sample_query('tpch', 6)"`
-      : `goose sql --connect ${origin} -c "CALL sample_query('tpch', 6)"`,
+      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`
+      : `goose sql --connect ${origin} -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`,
     python: pythonConnectSnippet(origin, authRequired),
     http: authRequired
-      ? `curl -X POST ${origin}/api/v1/jobs -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`
-      : `curl -X POST ${origin}/api/v1/jobs -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`,
+      ? `curl -X POST ${origin}/api/v1/query -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d "{\\"sql\\":\\"SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem\\"}"`
+      : `curl -X POST ${origin}/api/v1/query -H 'Content-Type: application/json' -d "{\\"sql\\":\\"SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem\\"}"`,
     worker: `goose worker --join ${origin} --cluster-token-file /etc/goose/cluster.token`,
   };
 

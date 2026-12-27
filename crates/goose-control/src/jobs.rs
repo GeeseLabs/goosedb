@@ -99,7 +99,6 @@ pub use self::types::default_max_input_bytes;
 pub use self::types::default_max_queued_jobs;
 pub(crate) use self::types::is_stream_result_mode;
 pub(crate) use self::types::normalize_result_mode;
-pub(crate) use self::types::parse_remote_workspace;
 pub use self::uploads::StreamingSha256;
 use crate::ControlError;
 use crate::ControlPlane;

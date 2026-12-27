@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Catalog metadata records, registration descriptors, and maintenance DTOs.
-
-use std::collections::HashMap;
+//! Catalog metadata records and registration descriptors.
 
 pub use goose_dataframe::internal::format_ir_data_type as format_data_type;
 use goose_io::IcebergTableSource;
@@ -26,8 +24,6 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::catalog_refresh::FileStamp;
-
-pub const SMALL_FILE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,8 +68,8 @@ pub struct FieldDto {
     pub nullable: bool,
 }
 
-/// Canonical SQL type name used across all HTTP v1 responses (`/api/v1/query`,
-/// `/api/v1/tables/{name}`, and `JobRecord.schema`).
+/// Canonical SQL type name used across all HTTP v1 responses (`/api/v1/query`
+/// and `JobRecord.schema`).
 pub fn sql_type(name: &str) -> &str {
     match name {
         "INT8" => "TINYINT",
@@ -402,88 +398,6 @@ impl TableRecord {
             | Registration::Goose { credentials } => credentials.clone(),
             Registration::Other => self.external_credentials.clone().unwrap_or_default(),
         }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct IcebergSnapshotDto {
-    pub snapshot_id: i64,
-    pub parent_snapshot_id: Option<i64>,
-    pub sequence_number: i64,
-    pub timestamp_ms: i64,
-    #[serde(serialize_with = "serialize_uri")]
-    pub manifest_list: String,
-    pub summary: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_row_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub added_rows: Option<i64>,
-}
-
-impl std::fmt::Debug for IcebergSnapshotDto {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IcebergSnapshotDto")
-            .field("snapshot_id", &self.snapshot_id)
-            .field("manifest_list", &public_location(&self.manifest_list))
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct FileDiagnosticDto {
-    #[serde(serialize_with = "serialize_uri")]
-    pub path: String,
-    pub size_bytes: u64,
-    pub num_rows: u64,
-    pub num_row_groups: usize,
-    pub is_small_file: bool,
-}
-
-impl std::fmt::Debug for FileDiagnosticDto {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileDiagnosticDto")
-            .field("path", &public_location(&self.path))
-            .field("size_bytes", &self.size_bytes)
-            .field("num_rows", &self.num_rows)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct TableMaintenanceReport {
-    pub table_name: String,
-    pub format: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub format_version: Option<i32>,
-    #[serde(serialize_with = "serialize_uri")]
-    pub location: String,
-    pub file_count: usize,
-    pub total_bytes: u64,
-    pub total_rows: u64,
-    pub total_row_groups: usize,
-    pub avg_file_size_bytes: u64,
-    pub avg_row_group_rows: u64,
-    pub small_file_count: usize,
-    pub small_file_threshold_bytes: u64,
-    pub delete_file_count: usize,
-    pub compaction_recommended: bool,
-    pub compaction_reason: String,
-    pub current_snapshot_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_row_id: Option<i64>,
-    pub snapshots: Vec<IcebergSnapshotDto>,
-    pub files: Vec<FileDiagnosticDto>,
-}
-
-impl std::fmt::Debug for TableMaintenanceReport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TableMaintenanceReport")
-            .field("table_name", &self.table_name)
-            .field("location", &public_location(&self.location))
-            .field("file_count", &self.file_count)
-            .field("files", &self.files)
-            .field("snapshots", &self.snapshots)
-            .finish_non_exhaustive()
     }
 }
 
