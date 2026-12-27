@@ -232,6 +232,26 @@ pub(crate) mod types {
     pub struct PairPricing {
         pub factors: Vec<PairFactor>,
         pub risks: Vec<PairRisk>,
+        pub expansions: Vec<KeyExpansion>,
+        pub lookups: Vec<KeyLookup>,
+    }
+
+    /// A foreign key referencing fewer values than its parent's unique key holds.
+    pub struct KeyLookup {
+        pub child: usize,
+        pub parent: usize,
+        pub child_ndv: u64,
+        pub parent_ndv: u64,
+    }
+
+    /// An equality on a column that repeats on both inputs. Attaching the input
+    /// farther from the largest relation then multiplies rows by its matches
+    /// per key, unlike a key lookup.
+    pub struct KeyExpansion {
+        pub leaves: (usize, usize),
+        pub domain: f64,
+        /// Part of that multiplication already carried by a [`PairFactor`].
+        pub priced: f64,
     }
 
     pub struct PairFactor {
@@ -267,6 +287,8 @@ use types::FactorModel;
 use types::FanoutEdge;
 use types::JoinCost;
 use types::JoinTree;
+use types::KeyExpansion;
+use types::KeyLookup;
 use types::PairFactor;
 use types::PairPricing;
 use types::PairRisk;

@@ -167,6 +167,7 @@ fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
                         .zip(bare_column_id(&pair.right_expr)),
                 }),
             }],
+            ..PairPricing::default()
         };
         let (_, rows, _) = price_subsets(&[leaf; 3], &edges, &pricing, None);
         assert_eq!(rows[3], estimate.risk);
@@ -227,6 +228,7 @@ fn an_independent_cycle_anchors_an_adjacent_risk_to_its_own_inputs() {
                 cycle_edge: None,
             },
         ],
+        ..PairPricing::default()
     };
     let (_, closed, _) = price_subsets(&estimates, &edges, &pricing, None);
     let (_, open, _) = price_subsets(&estimates, &edges[..2], &pricing, None);

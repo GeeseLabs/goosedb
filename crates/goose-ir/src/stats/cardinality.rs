@@ -999,14 +999,23 @@ pub fn join_rows_with_split(
                     .iter()
                     .map(|(lk, rk)| (ndv(left, lk), ndv(right, rk)))
                     .collect();
-                super::estimate_join_cardinality_with_ndvs(
+                let (correlated, independent) = if *join_type == JoinType::Inner {
+                    split_independent_keys(left, right, &on, &keys)
+                } else {
+                    (keys, 1.)
+                };
+                let mut rows = super::estimate_join_cardinality_with_ndvs(
                     left_rows,
                     right_rows,
                     *join_type,
-                    on.len(),
-                    &keys,
+                    correlated.len(),
+                    &correlated,
                     filter.as_ref(),
-                )
+                );
+                if independent < 1. {
+                    rows.est_rows = (rows.est_rows * independent).max(1.);
+                }
+                rows
             }
             crate::JoinKind::MarkIn(_) => left_rows,
             crate::JoinKind::Asof(asof) => CardinalityEstimate {
@@ -1023,6 +1032,125 @@ pub fn join_rows_with_split(
         _ => unreachable!("join row estimate requires a join"),
     }
 }
+type KeyNdvs = (Option<u64>, Option<u64>);
+
+/// Columns of one key can be correlated only when a single relation on each
+/// side can supply them, as in a composite key reference. Keys reaching distinct
+/// relations are separate predicates. Returns the keys of the group with the
+/// widest domain and the selectivity of every other group.
+fn split_independent_keys(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    on: &[(Expr, Expr)],
+    ndvs: &[KeyNdvs],
+) -> (Vec<KeyNdvs>, f64) {
+    let unchanged = || (ndvs.to_vec(), 1.);
+    if on.len() < 2 || ndvs.iter().any(|(a, b)| a.is_none() || b.is_none()) {
+        return unchanged();
+    }
+    let (Some(l), Some(r)) = (
+        key_relations(left, on.iter().map(|(l, _)| l)),
+        key_relations(right, on.iter().map(|(_, r)| r)),
+    ) else {
+        return unchanged();
+    };
+    let mut group: Vec<usize> = (0..on.len()).collect();
+    for i in 0..on.len() {
+        for j in 0..i {
+            if !l[i].is_disjoint(&l[j]) && !r[i].is_disjoint(&r[j]) {
+                let (from, to) = (group[i], group[j]);
+                for g in &mut group {
+                    if *g == from {
+                        *g = to;
+                    }
+                }
+            }
+        }
+    }
+    let domain = |i: usize| ndvs[i].0.max(ndvs[i].1).unwrap_or(1).max(1);
+    let Some(widest) = (0..on.len()).max_by_key(|&i| domain(i)) else {
+        return unchanged();
+    };
+    let mut others = std::collections::BTreeMap::<usize, u64>::new();
+    for i in (0..on.len()).filter(|&i| group[i] != group[widest]) {
+        let entry = others.entry(group[i]).or_default();
+        *entry = (*entry).max(domain(i));
+    }
+    let kept = (0..on.len())
+        .filter(|&i| group[i] == group[widest])
+        .map(|i| ndvs[i])
+        .collect();
+    (kept, others.values().map(|&d| 1. / d as f64).product())
+}
+
+/// The scans that can supply each key column, following inner-join equalities
+/// below `plan`. `None` when a key is not a traceable column.
+fn key_relations<'a, 'e>(
+    plan: &'a LogicalPlan,
+    keys: impl Iterator<Item = &'e Expr>,
+) -> Option<Vec<HashSet<*const TableScanSpec>>> {
+    let mut equalities = Vec::new();
+    collect_inner_equalities(plan, &mut equalities);
+    let ctes = HashMap::new();
+    keys.map(|key| {
+        let Expr::Column { id, .. } = key else {
+            return None;
+        };
+        let scan = expression_origin(plan, key, &ctes)?.tuple_scan?;
+        let mut scans = HashSet::from([std::ptr::from_ref(scan)]);
+        let mut columns = HashSet::from([*id]);
+        loop {
+            let before = columns.len();
+            for (input, a, b) in &equalities {
+                for (from, to) in [(a, b), (b, a)] {
+                    let (Expr::Column { id: f, .. }, Expr::Column { id: t, .. }) = (from, to)
+                    else {
+                        continue;
+                    };
+                    if f.is_bound() && columns.contains(f) && columns.insert(*t) {
+                        let origin = expression_origin(input, to, &ctes);
+                        if let Some(scan) = origin.and_then(|o| o.tuple_scan) {
+                            scans.insert(std::ptr::from_ref(scan));
+                        }
+                    }
+                }
+            }
+            if columns.len() == before {
+                return Some(scans);
+            }
+        }
+    })
+    .collect()
+}
+
+#[stacksafe::stacksafe]
+fn collect_inner_equalities<'a>(
+    plan: &'a LogicalPlan,
+    out: &mut Vec<(&'a LogicalPlan, Expr, Expr)>,
+) {
+    if let LogicalPlan::Join {
+        left,
+        right,
+        kind: crate::JoinKind::Regular(JoinType::Inner),
+        condition,
+        ..
+    } = plan
+    {
+        let (on, _) = crate::plan::split_join_condition(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
+        for (a, b) in on {
+            // Each equality is resolved against the join that states it.
+            out.push((plan, a, b));
+        }
+    }
+    for child in plan.children() {
+        collect_inner_equalities(child, out);
+    }
+}
+
 pub(crate) type CteEstimates<'a> = HashMap<u64, (RowEstimate, Option<&'a LogicalPlan>)>;
 
 fn cte_definitions<'a>(ctes: &CteEstimates<'a>) -> HashMap<u64, &'a LogicalPlan> {

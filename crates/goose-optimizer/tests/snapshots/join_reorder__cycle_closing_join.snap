@@ -1,12 +1,12 @@
 ---
-source: crates/goose-optimizer/src/rules/join_reorder/tests.rs
-expression: reordered.display_tree()
+source: crates/goose-optimizer/tests/unit/join_reorder.rs
+expression: value.as_ref()
 ---
 Project: [cs_item_sk, cs_sold_date_sk, d_date_sk, d_week_seq, d_year, inv_item_sk, inv_date_sk, d_date_sk, d_week_seq]
-└─ Join (Inner): on=[cs_sold_date_sk = d_date_sk, cs_item_sk = inv_item_sk]
-   ├─ TableScan: sales projection=[*], filters=[(cs_item_sk > 0)]
-   └─ Join (Inner): on=[inv_date_sk = d_date_sk]
-      ├─ TableScan: inv projection=[*]
-      └─ Join (Inner): on=[d_week_seq = d_week_seq]
-         ├─ TableScan: d2 projection=[*]
-         └─ TableScan: d1 projection=[*], filters=[(d_year = 1999)]
+└─ Join (Inner): on=[d_date_sk = cs_sold_date_sk, inv_item_sk = cs_item_sk]
+   ├─ Join (Inner): on=[inv_date_sk = d_date_sk]
+   │  ├─ TableScan: inv projection=[*]
+   │  └─ Join (Inner): on=[d_week_seq = d_week_seq]
+   │     ├─ TableScan: d2 projection=[*]
+   │     └─ TableScan: d1 projection=[*], filters=[(d_year = 1999)]
+   └─ TableScan: sales projection=[*], filters=[(cs_item_sk > 0)]
