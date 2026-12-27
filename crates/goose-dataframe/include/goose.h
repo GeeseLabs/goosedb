@@ -113,7 +113,7 @@ typedef struct GooseDbOptions {
   uint64_t memory_limit_bytes;
   size_t num_threads;
   const char *scratch_dir;
-  /* Inline TOML, YAML, JSON or {"dsl":"...","base_dir":"/absolute/parent"} for a Goosefile. */
+  /* Inline TOML, JSON object, or {"dsl":"...","base_dir":"/absolute/parent"} for a Goosefile. */
   const char *workspace_dsl;
   /* 0 permits local filesystem paths (default, matching allow_local_paths = true);
    * non-zero confines/forbids local paths (allow_local_paths = false). */

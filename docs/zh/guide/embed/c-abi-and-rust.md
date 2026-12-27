@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **`Session` 核心能力**：支持 `apply_workspace_text`、`unsafe import_arrow_stream`（即使 `read_only = true` 也可安全导入内存流，且受 `memory_limit_bytes` 约束）、单语句参数化 `query`、多语句 `execute_sql_script`，以及跨线程无锁调用的 `cancel()` 与 `progress()`。
+- **`Session` 核心能力**：支持 `set_workspace`（配合建库时的 `DatabaseOptions::with_workspace`）、`unsafe import_arrow_stream`（即使 `read_only = true` 也可安全导入内存流，且受 `memory_limit_bytes` 约束）、单语句参数化 `query`、多语句 `execute_sql_script`，以及跨线程无锁调用的 `cancel()` 与 `progress()`。
 - **拉取式 `QueryStream` 与配套类型**：提供 `schema()`、`next_batch()`、`into_arrow_c_stream()` 与 `explain_text()`；提前丢弃（Drop）未消费完的 `QueryStream` 会自动取消底层执行流水线。参数值与结果配套类型（`ScalarValue`、`RowVector`、`Schema`、`ErrorCode`、`ArrowArrayStream`、`Exn`）均由 `goosedb::types` 单包重导出。
 
 ## 16 个导出符号的 C11 ABI（`goose.h`）
@@ -104,7 +104,7 @@ docker build --target cabi --output dist .
 
 ### 工作区输入
 
-`GooseDbOptions.workspace_dsl` 和 `goose_session_apply_workspace` 都支持直接传入 Goosefile 文本。加载文件时，传入包含原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](../../reference/workspace-dsl.md) 解析，调用方原有的路径访问限制仍然生效。
+`DatabaseOptions::with_workspace` / `GooseDbOptions.workspace_dsl` 和 `Session::set_workspace` / `goose_session_apply_workspace` 都支持直接传入 TOML 格式的 Goosefile 文本或 JSON 工作区对象（`{...}`）。加载文件时，传入包含 TOML 原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](../../reference/workspace-dsl.md) 解析，调用方原有的路径访问限制仍然生效。
 
 ### 结构化 JSON 错误（`goose_session_last_error_json`）
 

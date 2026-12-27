@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use goose_control::ClusterTokens;
-use goose_io::workspace::WorkspaceSpec;
 
 use super::auth::cluster_tokens;
 use crate::cli::ServeArgs;
@@ -417,7 +416,7 @@ pub(super) struct StartupServeSnapshot {
 }
 
 impl StartupServeSnapshot {
-    pub(super) fn from_resolved(resolved: &ResolvedServeConfig, spec: &WorkspaceSpec) -> Self {
+    pub(super) fn from_resolved(resolved: &ResolvedServeConfig) -> Self {
         Self {
             http_addr: resolved.http_addr.clone(),
             pg_port: resolved.pg_port,
@@ -441,11 +440,9 @@ impl StartupServeSnapshot {
             default_max_scan_bytes: resolved.default_max_scan_bytes,
             effective_max_cell_input_rows: resolved
                 .max_cell_input_rows
-                .or(spec.limits.max_cell_input_rows)
                 .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
             effective_max_cell_input_bytes: resolved
                 .max_cell_input_bytes
-                .or(spec.limits.max_cell_input_bytes)
                 .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
             notebooks_dir: resolved.notebooks_dir.clone(),
             drain_timeout: resolved.drain_timeout,

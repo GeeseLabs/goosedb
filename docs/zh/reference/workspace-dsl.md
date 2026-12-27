@@ -1,6 +1,6 @@
 # Goosefile 工作区
 
-本地 SQL 会自动发现当前目录中唯一的 `Goosefile.toml`、`Goosefile.yaml`、`Goosefile.yml`、`Goosefile.json` 或无扩展名的 `Goosefile`。用 `-w FILE` 指定文件，用 `--no-workspace` 禁用自动发现。远程连接和服务端需要显式配置。
+本地 SQL 会自动发现当前目录中唯一的 TOML 格式 Goosefile：`Goosefile.toml` 或无扩展名的 `Goosefile`。用 `-w FILE` 指定 `.toml` 文件或无扩展名 `Goosefile`，用 `--no-workspace` 禁用自动发现。远程连接和服务端需要显式配置。HTTP 接口（`/api/v1/jobs`、`/api/v1/workspace`）与嵌入式 FFI/SDK 同时接受内存中的 JSON 工作区对象（`{...}`）。
 
 版本号可省略。显式指定时只接受整数 1。以 .goose 结尾的 URI 推断为列存工作集文件（单个本地文件，默认只读，不提供多进程并发写事务），本地目录推断为 directory。其他类型请写明 type。目录和数据库默认只读。
 
@@ -12,6 +12,7 @@ region = "us-east-1"
 
 [defaults]
 catalog = "lake"
+read_only = false
 
 [catalogs.raw]
 uri = "./events"
@@ -30,10 +31,15 @@ uri = "./events.csv"
 format = "csv"
 
 [views.recent]
-sql = "SELECT * FROM events LIMIT 10"
+sql = '''
+SELECT *
+FROM events
+LIMIT 10
+'''
 
-[profiles.batch.defaults]
-stage_execution_mode = "batch"
+[profiles.prod.limits]
+timeout = "2m"
+max_scan = "10 GiB"
 
 [profiles.prod.catalogs.lake]
 type = "iceberg"
@@ -42,12 +48,14 @@ auth = "s3_lake"
 read_only = false
 ```
 
+`[defaults]` 仅声明 `catalog` 与 `read_only`；`[limits]` 仅声明 `timeout` 与 `max_scan`。引擎运行时与服务端参数（如 `stage_execution_mode`、`max_recursion_depth`、`max_inflight_reads` 以及 Notebook 单元格输入限额）归属服务端/CLI 配置、作业请求或 SQL `SET`，不再放入 `Goosefile.toml`。
+
 在文件开头使用 `include = ["base.toml"]`。加载器按顺序合并被引用的文件，再应用本文件和所选配置。相对路径以声明它的文件所在目录为基准。重复资源名会导致错误。视图只接受只读查询。
 
 ```sh
 goose workspace init
 goose workspace check
-goose workspace plan --profile batch --format json
+goose workspace plan --profile prod --format json
 goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
@@ -94,9 +102,9 @@ uri = "job:@nightly"
 
 ```text
 ATTACH './events' AS raw;
+USE raw;
 CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
-SET stage_execution_mode = 'batch';
 .workspace save snapshot.toml
 ```
 
-省略路径时保存到 `Goosefile.toml`。命令行可用 `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET stage_execution_mode = 'batch'"` 导出选定配置，可重复使用 `-c` 添加会话声明。导出不会执行查询、复制数据或保存临时表。已存在的目标文件或明文凭据会导致导出失败。请使用环境变量或文件引用。
+省略路径时保存到 `Goosefile.toml`（多行 `views.*.sql` 会优先以 TOML 多行字面量字符串 `'''...'''` 输出）。命令行可用 `goose workspace save snapshot.toml -w base.toml --profile prod -c "USE raw"` 导出选定配置，可重复使用 `-c` 添加会话声明。导出不会执行查询、复制数据或保存临时表。已存在的目标文件或明文凭据会导致导出失败。请使用环境变量或文件引用。

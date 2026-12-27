@@ -268,7 +268,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         changed_mode["idempotency_key"] = json!("job-override");
         changed_mode["workspace"] = json!(
             r#"[defaults]
-stage_execution_mode = "interactive""#
+read_only = true"#
         );
         let (code, batch) = call(&base, "POST", "/api/v1/jobs", Some(changed_mode.clone())).await;
         assert_eq!(code, 200, "{batch}");
@@ -281,7 +281,7 @@ stage_execution_mode = "interactive""#
         let (code, inherited) =
             call(&base, "POST", "/api/v1/jobs", Some(changed_mode.clone())).await;
         assert_eq!(code, 200, "{inherited}");
-        assert_eq!(inherited["stage_execution_mode"], "interactive");
+        assert_eq!(inherited["stage_execution_mode"], "auto");
         changed_mode["stage_execution_mode"] = json!("invalid");
         assert_eq!(
             call(&base, "POST", "/api/v1/jobs", Some(changed_mode))
@@ -625,7 +625,7 @@ async fn result_formats_and_workspace_bound_retries() {
         rejected["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Invalid Goosefile"),
+            .contains("Invalid TOML"),
         "{rejected}"
     );
     let (_, job) = call(
@@ -2559,7 +2559,7 @@ async fn dry_run_checks_server_and_caller_permissions() {
         let server = TestHttpServer::start(control.clone()).await;
         for body in [
             json!({"sql":"SELECT 1; CREATE TABLE blocked (n BIGINT)","dry_run":true}),
-            json!({"sql":"SELECT 1","workspace":{"defaults":{"stage_execution_mode":"batch"}},"dry_run":true}),
+            json!({"sql":"SELECT 1","workspace":{"defaults":{"read_only":true}},"dry_run":true}),
         ] {
             let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
             assert_eq!(status, 403, "{page}");
@@ -3146,7 +3146,7 @@ async fn workspace_settings_match_validation_and_query() {
     let base = server.url();
     for defaults in [
         json!({"timezone":" \t "}),
-        json!({"stage_execution_mode":"invalid"}),
+        json!({"stage_execution_mode":"batch"}),
     ] {
         let workspace = json!({"version":1,"defaults":defaults});
         for (path, body) in [
@@ -3181,22 +3181,22 @@ async fn workspace_settings_match_validation_and_query() {
     assert_eq!(validation["error"]["message"], "Catalog is not mounted");
     assert_eq!(preview["error"]["code"], validation["error"]["code"]);
     assert_eq!(preview["error"]["message"], validation["error"]["message"]);
+    let valid_workspace = json!({"version":1, "defaults":{"read_only":true}});
+    let (status, checked) = call(
+        &base,
+        "POST",
+        "/api/v1/workspaces/validate",
+        Some(valid_workspace.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{checked}");
+    assert_eq!(checked["default_stage_execution_mode"], "auto");
     for mode in ["batch", "interactive", "auto"] {
-        let workspace = json!({"version":1, "defaults":{"stage_execution_mode":mode}});
-        let (status, checked) = call(
-            &base,
-            "POST",
-            "/api/v1/workspaces/validate",
-            Some(workspace.clone()),
-        )
-        .await;
-        assert_eq!(status, 200, "{checked}");
-        assert_eq!(checked["default_stage_execution_mode"], mode);
         let (status, job) = call(
             &base,
             "POST",
             "/api/v1/jobs",
-            Some(json!({"workspace":workspace,"sql":"SELECT 1"})),
+            Some(json!({"workspace":valid_workspace,"stage_execution_mode":mode,"sql":"SELECT 1"})),
         )
         .await;
         assert_eq!(status, 200, "{job}");

@@ -36,45 +36,32 @@ fn scalar(output: SqlOutput) -> ScalarValue {
 }
 
 #[test]
-fn stage_execution_mode_inherits_and_resets_at_workspace_boundaries() {
+fn stage_execution_mode_stays_independent_of_workspace_boundaries() {
     use goose_ir::StageExecutionMode::Auto;
     use goose_ir::StageExecutionMode::Batch;
     use goose_ir::StageExecutionMode::Interactive;
 
     let mut session = SessionContext::new();
     assert_eq!(session.config().stage_execution_mode, Auto);
-    session
-        .edit_workspace(
-            r#"[defaults]
-stage_execution_mode = "batch""#,
-        )
-        .unwrap();
-    let mut child = session.fork().with_restricted_runtime(true);
-    child
-        .edit_restricted_workspace(
-            r#"[defaults]
-stage_execution_mode = "interactive""#,
-        )
-        .unwrap();
-    assert_eq!(child.config().stage_execution_mode, Interactive);
+    // WorkspaceSpec rejects runtime-only stage_execution_mode.
     assert!(
-        child
-            .edit_restricted_workspace(
-                r#"[defaults]
-stage_execution_mode = "stream""#
-            )
+        session
+            .edit_workspace("[defaults]\nstage_execution_mode = \"batch\"")
             .is_err()
     );
-    assert_eq!(child.config().stage_execution_mode, Interactive);
+    session.set_stage_execution_mode(Batch);
+    let mut child = session.fork().with_restricted_runtime(true);
+    assert_eq!(child.config().stage_execution_mode, Batch);
+    child.set_stage_execution_mode(Interactive);
+    // Applying a workspace leaves execution stage_execution_mode untouched.
     child
         .apply_workspace(&WorkspaceSpec::default(), TrustPosture::RemoteUntrusted)
         .unwrap();
-    assert_eq!(child.config().stage_execution_mode, Batch);
+    assert_eq!(child.config().stage_execution_mode, Interactive);
     session
         .apply_workspace(&WorkspaceSpec::default(), TrustPosture::TrustedHost)
         .unwrap();
-    assert_eq!(session.config().stage_execution_mode, Auto);
-    assert_eq!(child.config().stage_execution_mode, Batch);
+    assert_eq!(session.config().stage_execution_mode, Batch);
 }
 
 #[test]
@@ -343,7 +330,6 @@ catalog="lake.events""#,
     assert!(baseline.secrets().get("client").is_none());
     assert!(baseline.database().is_none());
     assert_eq!(session.runtime_context().namespace(), Some("events"));
-    assert_eq!(session.runtime_context().setting("timezone"), None);
     assert!(!format!("{:?}", session.runtime_context()).contains("sample-client-value"));
     let mut readonly = operator.fork().with_read_only(true);
     assert!(readonly.execute_etl_sql("SHOW CATALOGS").is_ok());
@@ -458,8 +444,8 @@ fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
     ctx.set_scan_byte_budget_for_test(budget);
     for (requested, expected) in [(200, 100), (50, 50)] {
         let spec = parse_str(
-            &format!("version: 1\nlimits: {{max_scan: {requested}, max_inflight_reads: 8}}"),
-            WorkspaceFormat::Yaml,
+            &format!("version = 1\n[limits]\nmax_scan = {requested}\n"),
+            WorkspaceFormat::Toml,
         )
         .unwrap();
         ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
@@ -516,8 +502,8 @@ fn external_storage_protects_equivalent_remote_keys_and_directory_prefixes() {
         .register_format_driver(Arc::new(CountingDriver::default()))
         .unwrap();
     let workspace = parse_str(
-        "version: 1\ntables: {saved: {uri: 's3://corp/data/region.counting'}}",
-        WorkspaceFormat::Yaml,
+        "version = 1\n[tables.saved]\nuri = 's3://corp/data/region.counting'\n",
+        WorkspaceFormat::Toml,
     )
     .unwrap();
     session
@@ -613,28 +599,45 @@ fn workspace_credentials_defaults_and_mount_authority() {
     let mut ctx = SessionContext::new().with_global_context(host);
     let source = format!(
         r#"
-version: 1
-defaults: {{catalog: demo, stage_execution_mode: batch, read_only: true}}
-auth:
-  store: {{type: s3, access_key_id: {{env: WORKSPACE_KEY}}, secret_access_key: {{file: '{}'}}, scope: 's3://bucket/root'}}
-  api: {{type: bearer, token: {{literal: fixture-token}}}}
-catalogs:
-  store: {{type: directory, uri: 's3://bucket/root', auth: store}}
-  lake: {{type: iceberg_rest, uri: 'https://lake.example', prefix: ref, auth: api}}
-  demo: {{type: sample, dataset: tpch, sf: 0.01, seed: 24}}
+version = 1
+[defaults]
+catalog = "demo"
+read_only = true
+
+[auth.store]
+type = "s3"
+access_key_id = {{ env = "WORKSPACE_KEY" }}
+secret_access_key = {{ file = '{}' }}
+scope = "s3://bucket/root"
+
+[auth.api]
+type = "bearer"
+token = {{ literal = "fixture-token" }}
+
+[catalogs.store]
+type = "directory"
+uri = "s3://bucket/root"
+auth = "store"
+
+[catalogs.lake]
+type = "iceberg_rest"
+uri = "https://lake.example"
+prefix = "ref"
+auth = "api"
+
+[catalogs.demo]
+type = "sample"
+dataset = "tpch"
+sf = 0.01
+seed = 24
 "#,
         path.display()
     );
-    let spec = parse_str(&source, WorkspaceFormat::Yaml).unwrap();
+    let spec = parse_str(&source, WorkspaceFormat::Toml).unwrap();
     ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
         .unwrap();
     let runtime = ctx.runtime_context();
     assert_eq!(runtime.database(), Some("demo"));
-    assert_eq!(runtime.setting("timezone"), None);
-    assert_eq!(
-        ctx.config().stage_execution_mode,
-        goose_ir::StageExecutionMode::Batch
-    );
     assert_eq!(
         runtime.mounts().get("demo").unwrap().sample().unwrap().seed,
         24

@@ -250,7 +250,7 @@ impl LocalSql {
             out,
             |spec| {
                 self.session
-                    .set_workspace(&spec)
+                    .apply_workspace_spec(&spec)
                     .map_err(CliError::from_dataframe)?;
                 self.invalidate_catalog();
                 Ok(())

@@ -33,7 +33,6 @@ pub(super) fn detect_format(path: Option<&Path>, raw: &str) -> WorkspaceFormat {
         match ext.to_ascii_lowercase().as_str() {
             "json" => return WorkspaceFormat::Json,
             "toml" => return WorkspaceFormat::Toml,
-            "yaml" | "yml" => return WorkspaceFormat::Yaml,
             _ => {}
         }
     }
@@ -232,7 +231,6 @@ pub(super) fn parse_pre_profile_spec(
             let stripped = match format {
                 WorkspaceFormat::Toml => strip_toml_limits_memory(raw),
                 WorkspaceFormat::Json => strip_json_limits_memory(raw),
-                WorkspaceFormat::Yaml => None,
             };
             if let Some(cleaned) = stripped
                 && let Ok(spec) = goose_io::workspace::parse_str(&cleaned, format)

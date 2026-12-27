@@ -366,14 +366,23 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
         String::from_utf8_lossy(&discovered.stderr).trim(),
         "workspace: ./Goosefile.toml (lake)"
     );
-    for name in ["starter.json", "starter.yaml"] {
-        for action in ["init", "check"] {
-            let result = command(&home.0)
-                .args(["workspace", action, name])
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{result:?}");
-        }
+    for name in ["starter.json", "starter.yaml", "starter.yml"] {
+        let result = command(&home.0)
+            .args(["workspace", "init", name])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{name}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("Goosefile.toml"),
+            "{name}: {result:?}"
+        );
+    }
+    for action in ["init", "check"] {
+        let result = command(&home.0)
+            .args(["workspace", action, "starter.toml"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
     }
     std::fs::write(&path, "# edited\n").unwrap();
     let second = command(&home.0)
@@ -953,15 +962,15 @@ fn workspace_tools_check_and_report_declared_settings() {
     assert!(error["diagnostics"][0]["message"].is_string());
     std::fs::write(
         &path,
-        "[defaults]\nstage_execution_mode = \"batch\"\n[limits]\nmax_inflight_reads = 8",
+        "[defaults]\nread_only = true\n[limits]\ntimeout = \"30s\"\nmax_scan = \"100 MiB\"\n",
     )
     .unwrap();
     let plan = run(&["plan", "--format", "json"]);
     let output: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
-    assert_eq!(output["defaults"]["stage_execution_mode"], "batch");
-    assert_eq!(output["limits"]["max_inflight_reads"], 8);
+    assert_eq!(output["defaults"]["read_only"], true);
+    assert_eq!(output["limits"]["timeout"], "30000ms");
     let text = String::from_utf8(run(&["plan"]).stdout).unwrap();
-    assert!(text.contains("stage_execution_mode = \"batch\""));
+    assert!(text.contains("read_only = true"));
 }
 
 #[test]
@@ -969,20 +978,16 @@ fn temporary_settings_restore_the_loaded_value() {
     let home = CliFixture::new();
     std::fs::write(
         home.0.join("Goosefile"),
-        "[defaults]\nstage_execution_mode = \"interactive\"\n",
+        "[defaults]\ncatalog = \"first\"\n[catalogs.first]\ntype = \"sample\"\ndataset = \"tpch\"\n[catalogs.second]\ntype = \"sample\"\ndataset = \"market\"\n",
     )
     .unwrap();
     let result = pipe(
         command(&home.0),
         &["sql"],
-        ".settings stage_execution_mode\nset stage_execution_mode = \"batch\";\n.settings stage_execution_mode\nunset stage_execution_mode;\n.settings stage_execution_mode\n",
+        ".settings catalog\nuse second;\n.settings catalog\n.workspace reset\n.settings catalog\n",
     );
-    assert_eq!(
-        result.matches("interactive\" (Goosefile)").count(),
-        2,
-        "{result}"
-    );
-    assert!(result.contains("batch\" (session)"), "{result}");
+    assert_eq!(result.matches("catalog = \"first\"").count(), 2, "{result}");
+    assert!(result.contains("catalog = \"second\""), "{result}");
 }
 
 #[test]
@@ -1161,7 +1166,7 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     let home = CliFixture::new();
     std::fs::create_dir(home.0.join("my data")).unwrap();
     std::fs::write(home.0.join("my data/sales.csv"), "id\n1\n2\n").unwrap();
-    let commands = "ATTACH 'my data' AS lake; USE lake; SET stage_execution_mode = 'batch'; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
+    let commands = "ATTACH 'my data' AS lake; USE lake; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
     let out = pipe(
         command(&home.0),
         &["sql", "--no-workspace", "--format", "jsonl"],
@@ -1185,7 +1190,7 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     for file in ["Goosefile.toml", "other.toml"] {
         let content = std::fs::read_to_string(home.0.join(file)).unwrap();
         assert!(
-            content.contains("batch") && content.contains("lake"),
+            content.contains("lake") && content.contains("totals"),
             "{content}"
         );
         let result = command(&home.0)

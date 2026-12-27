@@ -86,13 +86,7 @@ fn check_project_path(root: &Path, path: &Path) -> exn::Result<(), IoError> {
 
 impl WorkspaceLimits {
     fn validate(&self) -> exn::Result<(), IoError> {
-        if self.timeout_ms == Some(0)
-            || self.max_scan_bytes == Some(0)
-            || self.max_inflight_reads == Some(0)
-            || self.max_cell_input_rows == Some(0)
-            || self.max_cell_input_bytes == Some(0)
-            || self.max_recursion_depth == Some(0)
-        {
+        if self.timeout_ms == Some(0) || self.max_scan_bytes == Some(0) {
             exn::bail!(IoError::invalid_sql(
                 "Workspace and source limits must be positive"
             ));
@@ -296,13 +290,6 @@ impl WorkspaceSpec {
                     "Invalid or conflicting workspace relation '{name}'. Tables and views must have distinct names"
                 )));
             }
-        }
-        if self.defaults.timezone.is_some() {
-            exn::bail!(IoError::invalid_sql(super::codec::UNSUPPORTED_TIMEZONE));
-        }
-        if let Some(mode) = &self.defaults.stage_execution_mode {
-            mode.parse::<goose_ir::StageExecutionMode>()
-                .map_err(|e| IoError::invalid_sql(e.to_string()))?;
         }
         self.limits.validate()?;
         let mut warnings = Vec::new();

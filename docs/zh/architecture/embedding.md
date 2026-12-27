@@ -11,7 +11,7 @@ source: /architecture/embedding
 ## Rust `Database` 与写时复制 `Session`
 
 - **`Arc<Database>`**：完全独立的引擎实例，独占自己的 `GlobalContext`、`MemoryPool`、`HostIoScheduler` 与两级对象缓存；同一进程内新建两个 `Database` 零共享可变状态。
-- **`Session`**：轻量级写时复制（Copy-on-Write）视图，支持 `apply_workspace*`、`import_arrow_stream`（零拷贝注册内存 Arrow 流）、`query`（返回带超时/取消传导的 `QueryStream`）、`execute_sql_script` 以及无锁 `progress()` / `cancel()`。
+- **`Session`**：轻量级写时复制（Copy-on-Write）视图，支持 `set_workspace`、`import_arrow_stream`（零拷贝注册内存 Arrow 流）、`query`（返回带超时/取消传导的 `QueryStream`）、`execute_sql_script` 以及无锁 `progress()` / `cancel()`。
 
 ## 16 符号稳定 C11 ABI（`goose.h`）
 

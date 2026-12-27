@@ -605,7 +605,7 @@ sf = 0.01
             "--format",
             "jsonl",
             "-c",
-            "USE srv_tpch; SET stage_execution_mode = 'batch'; SELECT COUNT(*) AS n FROM region;",
+            "USE srv_tpch; SELECT COUNT(*) AS n FROM region;",
         ],
     );
     let stdout = String::from_utf8(out.stdout).unwrap();

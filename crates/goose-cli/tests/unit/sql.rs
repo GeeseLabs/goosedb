@@ -103,7 +103,7 @@ fn sql_use_switches_session_catalog_and_namespace_and_rejects_unknown() {
             description: None,
         },
     );
-    sql.session.set_workspace(&spec).unwrap();
+    sql.session.apply_workspace_spec(&spec).unwrap();
     let cancel = AtomicBool::new(false);
 
     // Initially no non-default catalog is active.
@@ -174,7 +174,7 @@ fn file_warehouse_use_memory_clears_baseline_main_catalog() {
         "version = 1\n[defaults]\ncatalog = \"demo\"\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
     )
     .unwrap();
-    sql.session.set_workspace(&spec).unwrap();
+    sql.session.apply_workspace_spec(&spec).unwrap();
     assert_eq!(sql.session.current_catalog().as_deref(), Some("demo"));
     assert!(!sql.edit_workspace("USE memory", &mut out).unwrap());
     sql.execute("USE memory", false, &cancel).unwrap();

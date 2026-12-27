@@ -673,14 +673,8 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref(), false).await?;
     let workspace =
         crate::workspace::load_server(workspace_path.as_deref(), None, binding.text()).await?;
-    let startup_cell_rows = workspace
-        .limits
-        .max_cell_input_rows
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS);
-    let startup_cell_bytes = workspace
-        .limits
-        .max_cell_input_bytes
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
+    let startup_cell_rows = goose_control::DEFAULT_MAX_INPUT_ROWS;
+    let startup_cell_bytes = goose_control::DEFAULT_MAX_INPUT_BYTES;
     #[cfg(unix)]
     let hup = crate::serve::reload::register_hangup()?;
     let reader = generate_dev_token().map_err(CliError::from_io)?;
@@ -747,8 +741,6 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
             label: "Flock",
             profile: None,
             warehouse: None,
-            startup_cell_rows,
-            startup_cell_bytes,
         },
         || Ok(Vec::new()),
         move |remote| {

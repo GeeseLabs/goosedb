@@ -19,7 +19,6 @@ pub(super) mod views;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use goose_io::IoError;
@@ -93,16 +92,6 @@ pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
             .into_iter()
             .chain(limit.max_scan_bytes)
             .min();
-        limits.max_inflight_reads = limits
-            .max_inflight_reads
-            .into_iter()
-            .chain(limit.max_inflight_reads)
-            .min();
-        limits.max_recursion_depth = limits
-            .max_recursion_depth
-            .into_iter()
-            .chain(limit.max_recursion_depth)
-            .min();
     }
     limits
 }
@@ -128,21 +117,10 @@ impl RuntimeContext {
     }
 
     pub(super) fn bound_read_limits(&self) -> ReadLimits {
-        let Some(workspace) = self.bound.as_ref() else {
-            return ReadLimits::default();
-        };
-        let mut reads = workspace.host_reads.clone();
-        reads.max_inflight = reads
-            .max_inflight
-            .into_iter()
-            .chain(
-                workspace
-                    .limits
-                    .max_inflight_reads
-                    .and_then(NonZeroU32::new),
-            )
-            .min();
-        reads
+        self.bound
+            .as_ref()
+            .map(|workspace| workspace.host_reads.clone())
+            .unwrap_or_default()
     }
 
     pub(in crate::context) fn workspace_policy(&self) -> Option<&LocationPolicy> {
@@ -596,18 +574,6 @@ impl SessionContext {
                 runtime.namespace = ns.map(str::to_owned);
             }
         }
-        if let Some(zone) = &spec.defaults.timezone {
-            runtime.settings.insert("timezone".into(), zone.clone());
-        }
-        if let Some(mode) = &spec.defaults.stage_execution_mode {
-            runtime.stage_mode = Some(
-                mode.parse()
-                    .map_err(|_| IoError::invalid_sql("Invalid stage execution mode"))?,
-            );
-            runtime
-                .settings
-                .insert("stage_execution_mode".into(), mode.clone());
-        }
         let host_reads = if let Some(previous) = &self.runtime.bound {
             previous.host_reads.clone()
         } else {
@@ -637,14 +603,10 @@ impl SessionContext {
     ) -> exn::Result<ScanByteBudget, DataFrameError> {
         let ambient = ScanByteBudget::current();
         let host = &self.config.scan_byte_budget;
-        let mut reads = self
+        let reads = self
             .runtime
             .read_limits()
             .map_err(DataFrameError::from_io)?;
-        reads.intersect(ReadLimits {
-            max_inflight: limits.max_inflight_reads.and_then(NonZeroU32::new),
-            ..Default::default()
-        });
         // A prepared plan retains the ledgers charged during discovery. Also
         // respect any additional caller or host limits in effect at execution.
         let parents: &[_] = match previous {

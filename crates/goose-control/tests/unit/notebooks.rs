@@ -292,23 +292,23 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
     let j_big = wait_job(&control, j_big.job_id).await;
     assert_eq!(j_big.total_rows, 8);
 
-    // Untrusted request workspace tries to raise cap to 1000 -> MUST still be rejected at
-    // server cap (5)!
-    let mut req_raise = JobRequest::sql("SELECT COUNT(*) FROM cell_1");
-    req_raise.inputs.insert("cell_1".into(), j_big.job_id);
-    req_raise.workspace =
-        Some(WorkspaceSpec::parse("[limits]\nmax_cell_input_rows = 1000").unwrap());
+    // Untrusted request workspace cannot declare max_cell_input_rows (server-only setting).
+    assert!(WorkspaceSpec::parse("[limits]\nmax_cell_input_rows = 1000").is_err());
+
+    // Server cap (5 rows) rejects the 8-row upstream job.
+    let mut req_over = JobRequest::sql("SELECT COUNT(*) FROM cell_1");
+    req_over.inputs.insert("cell_1".into(), j_big.job_id);
     let err = control
         .jobs
-        .submit(control.clone(), req_raise)
-        .expect_err("untrusted request must NOT be able to raise server max_input_rows");
+        .submit(control.clone(), req_over)
+        .expect_err("upstream exceeding server max_input_rows (5) must be rejected");
     assert!(
         err.message
             .contains("exceeds cell input row limit (5 rows)")
     );
     assert!(err.message.contains("--max-cell-input-rows"));
 
-    // Tightening below server cap (e.g. 2 rows on a 4-row job) IS enforced.
+    // Upstream within server cap (4 rows <= 5) succeeds.
     let j_small = control
         .jobs
         .submit(
@@ -317,20 +317,6 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
         )
         .unwrap();
     let j_small = wait_job(&control, j_small.job_id).await;
-    let mut req_tighten = JobRequest::sql("SELECT COUNT(*) FROM cell_1");
-    req_tighten
-        .inputs
-        .insert("cell_1".into(), j_small.job_id.clone());
-    req_tighten.workspace =
-        Some(WorkspaceSpec::parse("[limits]\nmax_cell_input_rows = 2").unwrap());
-    let err = control
-        .jobs
-        .submit(control.clone(), req_tighten)
-        .expect_err("tighter per-request cap (2) must reject 4 rows");
-    assert!(
-        err.message
-            .contains("exceeds cell input row limit (2 rows)")
-    );
 
     // Duplicate aliases pointing to the SAME job_id count rows/bytes only ONCE!
     let mut req_dedup =

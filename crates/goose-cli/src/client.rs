@@ -500,7 +500,6 @@ impl Remote {
                 .trim_end()
                 .strip_prefix(".settings")
                 && matches!(key.trim(), "" | "stage_execution_mode")
-                && current.defaults.stage_execution_mode.is_none()
             {
                 let validated = self
                     .call(

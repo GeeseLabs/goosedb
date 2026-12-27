@@ -20,7 +20,7 @@ In Rust, embedding starts with two clean ownership types:
 
 A `Session` exposes a compact, composable lifecycle:
 
-- `apply_workspace*`: loads a `Goosefile` under an explicit `TrustPosture`.
+- `set_workspace`: parses and applies a TOML or JSON `Goosefile` under the session's `TrustPosture`.
 - `import_arrow_stream`: registers an in-memory Arrow C Stream as a queryable table with zero row copies.
 - `query`: runs one SQL statement and returns a pull-based **`QueryStream`** that propagates deadlines and cancellation down into the engine (and pulls distributed results through a bounded buffer when routed to a Flock).
 - `execute_sql_script`: runs semicolon-separated statements sequentially.

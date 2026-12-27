@@ -69,14 +69,14 @@ impl DatabaseOptions {
         Self::default()
     }
 
-    #[doc(hidden)]
-    pub fn with_workspace(mut self, workspace: WorkspaceSpec) -> Self {
-        self.workspace = Some(workspace);
+    pub fn with_workspace(mut self, dsl: impl Into<String>) -> Self {
+        self.workspace_dsl = Some(dsl.into());
         self
     }
 
-    pub fn with_workspace_dsl(mut self, dsl: impl Into<String>) -> Self {
-        self.workspace_dsl = Some(dsl.into());
+    #[doc(hidden)]
+    pub fn with_workspace_spec(mut self, workspace: WorkspaceSpec) -> Self {
+        self.workspace = Some(workspace);
         self
     }
 
@@ -690,14 +690,14 @@ impl Session {
     }
 
     #[doc(hidden)]
-    pub fn set_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
+    pub fn apply_workspace_spec(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
         self.apply_workspace(spec, self.posture.clone())
     }
 
-    pub fn apply_workspace_text(&self, text: &str) -> exn::Result<(), DataFrameError> {
+    pub fn set_workspace(&self, dsl: &str) -> exn::Result<(), DataFrameError> {
         let spec =
-            WorkspaceSpec::parse_embedded(text, &self.posture).map_err(DataFrameError::from_io)?;
-        self.set_workspace(&spec)
+            WorkspaceSpec::parse_embedded(dsl, &self.posture).map_err(DataFrameError::from_io)?;
+        self.apply_workspace_spec(&spec)
     }
 
     /// Register session-local batches, inferring the schema from the first batch.

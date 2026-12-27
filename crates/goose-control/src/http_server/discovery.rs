@@ -119,14 +119,7 @@ impl Route {
                     .min(),
             );
             budget
-                .set_read_limits(
-                    ctrl.query_read_limits(
-                        None,
-                        limits
-                            .max_inflight_reads
-                            .and_then(std::num::NonZeroU32::new),
-                    )?,
-                )
+                .set_read_limits(ctrl.query_read_limits(None, None)?)
                 .map_err(ControlError::from_io)?;
             let _scan = budget.enter();
             if let Some(spec) = workspace {

@@ -78,7 +78,7 @@ fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     std::thread::spawn(move || {
         let ambient = GlobalContext::current();
         assert!(Arc::ptr_eq(&ambient, GlobalContext::global()));
-        worker.set_workspace(&spec).unwrap();
+        worker.apply_workspace_spec(&spec).unwrap();
         assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
         assert_eq!(mounts(&worker.workspace()), mounts(&spec));
         assert_eq!(rows(&worker, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
@@ -170,7 +170,7 @@ fn missing_tables_suggest_visible_neighbors() {
     );
     let err = s.query("DROP TABLE nonexistent", &[]).err().unwrap();
     assert_eq!(err.message, "Table 'nonexistent' not found");
-    s.apply_workspace_text("[defaults]\ncatalog='sample.tpch'")
+    s.set_workspace("[defaults]\ncatalog='sample.tpch'")
         .unwrap();
     let err = s.query("SELECT * FROM lineite", &[]).err().unwrap();
     assert_eq!(
@@ -199,7 +199,7 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
         )
         .unwrap(),
     );
-    s.set_workspace(&spec).unwrap();
+    s.apply_workspace_spec(&spec).unwrap();
     let strings = |values: &[&str]| {
         values
             .iter()
@@ -265,7 +265,7 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
         };
         assert!(err.message.contains("read-only"), "{sql}: {err}");
     }
-    s.apply_workspace_text("[defaults]\ncatalog='sample.tpch'")
+    s.set_workspace("[defaults]\ncatalog='sample.tpch'")
         .unwrap();
     let Err(error) = s.query("SELECT * FROM information_schema.missing", &[]) else {
         panic!("Unknown metadata view succeeded")
@@ -361,7 +361,7 @@ read_only=false"#,
         r#"secret x bearer { token = env("GOOSE_TOKEN") }"#,
         r#"secret x bearer { token = file("/tmp/token") }"#,
     ] {
-        assert!(s.apply_workspace_text(dsl).is_err());
+        assert!(s.set_workspace(dsl).is_err());
     }
     s.query(
         "SELECT count(*) FROM sample.tpch.lineitem WHERE l_quantity > 0",
@@ -400,7 +400,7 @@ fn embedded_catalog_commits_concurrent_writes_and_publishes_drops() {
             root.display()
         ),
     );
-    a.apply_workspace_text(
+    a.set_workspace(
         r#"[catalogs.ref]
 type="sample"
 dataset="tpch""#,
@@ -457,9 +457,9 @@ fn remote_placement_resolves_sources_without_opening_catalogs() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     session
-        .apply_workspace_text(
+        .set_workspace(
             r#"[defaults]
-stage_execution_mode = "batch"
+read_only = true
 [auth.sg_ro]
 type="bearer"
 token.literal="ro-token"
@@ -501,7 +501,7 @@ read_only=false"#,
         assert_eq!(route.auth.as_deref(), Some("sg_ro"), "{sql}");
         assert_eq!(
             WorkspaceSpec::placement_json(Some(&route)),
-            r#"{"endpoint":"https://sg.example.com","auth":"sg_ro","workspace":{"version":1,"defaults":{"stage_execution_mode":"batch"},"limits":{}}}"#
+            r#"{"endpoint":"https://sg.example.com","auth":"sg_ro","workspace":{"version":1,"defaults":{"read_only":true},"limits":{}}}"#
         );
     }
     for sql in [
@@ -567,7 +567,7 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
     let session = db.session(Default::default()).unwrap();
     rows(&session, "CREATE TEMP TABLE picks AS SELECT 7 AS id");
     session
-        .apply_workspace_text(
+        .set_workspace(
             r#"[defaults]
 catalog="prod.sales"
 [catalogs.prod]
@@ -601,7 +601,7 @@ endpoint="https://sg.example.com""#,
         pending.next_batch().unwrap().unwrap().get_row(0),
         [ScalarValue::Int64(7)]
     );
-    session.apply_workspace_text("{}").unwrap();
+    session.set_workspace("{}").unwrap();
     assert!(
         session
             .remote_route("SELECT * FROM prod.orders")
@@ -615,7 +615,7 @@ fn remote_placement_handles_recursive_ctes_and_generator_table_functions() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     session
-        .apply_workspace_text(
+        .set_workspace(
             r#"[defaults]
 catalog="prod.sales"
 [catalogs.prod]
@@ -662,7 +662,7 @@ fn context_sessions_preserve_the_database_tenant_and_read_only_posture() {
     let session = db.session(Default::default()).unwrap();
     assert!(
         session
-            .apply_workspace_text(
+            .set_workspace(
                 r#"[catalogs.local]
 type="directory"
 uri="/tmp"
@@ -1012,9 +1012,7 @@ fn explicit_directory_mount_survives_restricted_workspace_updates() {
         session.posture_for_test(),
         TrustPosture::RemoteUntrusted
     ));
-    session
-        .apply_workspace_text("[defaults]\ncatalog='main'")
-        .unwrap();
+    session.set_workspace("[defaults]\ncatalog='main'").unwrap();
     assert_eq!(
         rows(&session, "SELECT id FROM orders"),
         [vec![ScalarValue::Int64(7)]]
@@ -1043,7 +1041,7 @@ type="remote"
 endpoint="https://uk.example.com"
 read_only=false
 "#;
-    session.apply_workspace_text(bindings).unwrap();
+    session.set_workspace(bindings).unwrap();
     for sql in [
         "CREATE VIEW prod.v AS SELECT * FROM events.src",
         "DROP VIEW prod.v",
@@ -1089,7 +1087,7 @@ read_only=false
             .is_none()
     );
     session
-        .apply_workspace_text(&format!("[defaults]\nread_only=true\n{bindings}"))
+        .set_workspace(&format!("[defaults]\nread_only=true\n{bindings}"))
         .unwrap();
     let err = session.remote_route("DROP TABLE prod.t").unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied);
@@ -1172,7 +1170,7 @@ fn session_and_workspace_deadlines_apply_to_each_query() {
         let s = db
             .session(SessionOptions::new().with_timeout(Duration::from_millis(session_ms)))
             .unwrap();
-        s.apply_workspace_text(&format!("[limits]\ntimeout='{workspace_ms}ms'"))
+        s.set_workspace(&format!("[limits]\ntimeout='{workspace_ms}ms'"))
             .unwrap();
         let mut stream = s.query("SELECT 1", &[]).unwrap();
         clock.advance_by(1_000_000);
@@ -1194,7 +1192,7 @@ fn session_and_workspace_deadlines_apply_to_each_query() {
 fn unreachable_rest_catalog_fails_creates_before_storage_publication() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let s = db.session(Default::default()).unwrap();
-    s.apply_workspace_text(
+    s.set_workspace(
         "[catalogs.lake]\ntype='iceberg_rest'\nuri='http://127.0.0.1:1'\nread_only=false",
     )
     .unwrap();
@@ -1354,7 +1352,7 @@ uri = "./inside.csv"
     let db = Database::open(
         ":memory:",
         DatabaseOptions::new()
-            .with_workspace(spec)
+            .with_workspace_spec(spec)
             .with_trust_posture(goose_io::workspace::TrustPosture::UntrustedProject {
                 root: project.clone(),
             }),

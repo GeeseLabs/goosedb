@@ -481,11 +481,6 @@ impl SessionContext {
             .into_iter()
             .chain(self.sandbox.max_scan_bytes)
             .min();
-        limits.max_recursion_depth = limits
-            .max_recursion_depth
-            .into_iter()
-            .chain(self.sandbox.max_recursion_depth)
-            .min();
         limits
     }
 

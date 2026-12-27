@@ -298,11 +298,7 @@ impl SessionContext {
             .chain(self.config.remote_stage_memory_limit_bytes)
             .min()
             .map(|v| v as u64);
-        let rec = self
-            .max_recursion_ceiling
-            .into_iter()
-            .chain(ws.max_recursion_depth.filter(|&v| v > 0))
-            .min();
+        let rec = self.max_recursion_ceiling;
         SandboxEffective {
             read_only: self.is_read_only(),
             deny_local: self.location_policy().is_local_denied(),

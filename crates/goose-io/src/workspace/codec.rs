@@ -32,55 +32,44 @@ use crate::IoError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceFormat {
     Toml,
-    Yaml,
     Json,
 }
 
 impl WorkspaceFormat {
-    /// Only the extensionless Goosefile requires reading the file.
+    /// Human Goosefiles on disk are strictly TOML (`Goosefile.toml`, `*.toml`, or extensionless
+    /// `Goosefile`).
     pub fn from_path(path: impl AsRef<Path>) -> exn::Result<Self, IoError> {
         let path = path.as_ref();
-        if path.file_name().is_some_and(|name| name == "Goosefile") {
-            return Ok(Self::sniff(&read(path)?));
+        if path.file_name().is_some_and(|name| name == "Goosefile")
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        {
+            return Ok(Self::Toml);
         }
-        match path
+        let detail = match path
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("json") => Ok(Self::Json),
-            Some("toml") => Ok(Self::Toml),
-            Some("yaml" | "yml") => Ok(Self::Yaml),
-            _ => exn::bail!(IoError::invalid_sql(
-                "Expected Goosefile or a .toml, .yaml, .yml or .json file"
-            )),
-        }
+            Some(ext @ ("yaml" | "yml" | "json")) => format!(
+                "Unsupported Goosefile format '.{ext}'; use Goosefile.toml (or an extensionless TOML Goosefile)"
+            ),
+            _ => "Expected Goosefile.toml, a .toml file, or an extensionless TOML Goosefile"
+                .to_owned(),
+        };
+        exn::bail!(IoError::invalid_sql(detail))
     }
 
+    /// Distinguishes in-memory JSON wire/FFI objects `{...}` from TOML Goosefile text.
     pub fn sniff(src: &str) -> Self {
-        let trimmed = src.trim_start_matches('\u{feff}');
-        let first = trimmed
-            .lines()
-            .map(str::trim_start)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))
-            .unwrap_or_default();
-        if first.is_empty() {
-            Self::Toml
-        } else if first.starts_with('{') {
-            if serde_json::from_str::<de::IgnoredAny>(trimmed).is_ok() {
-                Self::Json
-            } else {
-                Self::Yaml
-            }
-        } else if first.starts_with('[')
-            || first
-                .find(['=', ':'])
-                .is_some_and(|i| first.as_bytes()[i] == b'=')
-        {
-            Self::Toml
+        let trimmed = src.trim_start_matches('\u{feff}').trim_start();
+        if trimmed.starts_with('{') {
+            Self::Json
         } else {
-            Self::Yaml
+            Self::Toml
         }
     }
 }
@@ -97,12 +86,8 @@ fn read(path: &Path) -> exn::Result<String, IoError> {
 }
 
 pub(super) fn read_document(path: &Path) -> exn::Result<Value, IoError> {
+    let format = WorkspaceFormat::from_path(path)?;
     let src = read(path)?;
-    let format = if path.file_name().is_some_and(|name| name == "Goosefile") {
-        WorkspaceFormat::sniff(&src)
-    } else {
-        WorkspaceFormat::from_path(path)?
-    };
     document_with_path(&src, format, Some(path))
 }
 
@@ -201,7 +186,7 @@ fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
         }
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                if matches!(key.as_str(), "max_scan" | "max_cell_input")
+                if key == "max_scan"
                     && let Some(u) = item.as_u64()
                     && u > i64::MAX as u64
                 {
@@ -298,19 +283,6 @@ fn document_with_path(
                 e.column()
             ))
         })?,
-        WorkspaceFormat::Yaml => {
-            let mut options = serde_saphyr::Options::default();
-            options.reject_unsupported_tags = true;
-            options.strict_booleans = true;
-            options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
-            serde_saphyr::from_str_with_options::<CheckedValue>(src, options).map_err(|e| {
-                let pos = e
-                    .location()
-                    .map(|l| format!(" at line {}, column {}", l.line(), l.column()))
-                    .unwrap_or_default();
-                IoError::invalid_sql(format!("Invalid YAML{file_ctx}{pos}"))
-            })?
-        }
     };
     if value.get("version").is_some_and(|v| v.as_u64() != Some(1)) {
         exn::bail!(IoError::invalid_sql(
@@ -436,9 +408,7 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
             || message.starts_with("missing field")
             || message.starts_with("duplicate field")
             || message.starts_with("Invalid max_scan")
-            || message.starts_with("Invalid max_cell_input")
             || message.starts_with("Invalid timeout")
-            || message == UNSUPPORTED_TIMEZONE
         {
             &message
         } else {
@@ -474,6 +444,91 @@ pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpe
     decode(value)
 }
 
+fn can_use_toml_multiline_literal(sql: &str) -> bool {
+    sql.contains('\n')
+        && !sql.contains("'''")
+        && !sql.contains('\r')
+        && sql
+            .chars()
+            .all(|c| c == '\n' || c == '\t' || (c >= ' ' && c != '\u{7f}'))
+}
+
+fn value_contains_str(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(needle),
+        Value::Array(items) => items.iter().any(|item| value_contains_str(item, needle)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || value_contains_str(v, needle)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn next_unique_sentinel(root: &Value, counter: &mut usize) -> String {
+    loop {
+        let candidate = format!("__GOOSE_VIEW_SQL_LITERAL_{}__", *counter);
+        *counter += 1;
+        if !value_contains_str(root, &candidate) {
+            return candidate;
+        }
+    }
+}
+
+fn collect_view_sql_replacements(
+    value: &mut Value,
+    replacements: &mut Vec<(String, String)>,
+    counter: &mut usize,
+) {
+    let mut pending = Vec::new();
+    let collect_section =
+        |section: &Value, prefix: &str, out: &mut Vec<(Option<String>, String, String)>| {
+            if let Some(views) = section.get("views").and_then(Value::as_object) {
+                for (name, view) in views {
+                    if let Some(sql) = view.get("sql").and_then(Value::as_str)
+                        && can_use_toml_multiline_literal(sql)
+                    {
+                        out.push((
+                            (!prefix.is_empty()).then(|| prefix.to_owned()),
+                            name.clone(),
+                            sql.to_owned(),
+                        ));
+                    }
+                }
+            }
+        };
+    collect_section(value, "", &mut pending);
+    if let Some(profiles) = value.get("profiles").and_then(Value::as_object) {
+        for (profile_name, profile) in profiles {
+            collect_section(profile, profile_name, &mut pending);
+        }
+    }
+    let assigned: Vec<_> = pending
+        .into_iter()
+        .map(|(profile_name, view_name, sql)| {
+            let sentinel = next_unique_sentinel(value, counter);
+            (profile_name, view_name, sentinel, sql)
+        })
+        .collect();
+    for (profile_name, view_name, sentinel, sql) in assigned {
+        let slot = match profile_name {
+            Some(ref profile) => value
+                .get_mut("profiles")
+                .and_then(|p| p.get_mut(profile))
+                .and_then(|p| p.get_mut("views"))
+                .and_then(|v| v.get_mut(&view_name))
+                .and_then(|v| v.get_mut("sql")),
+            None => value
+                .get_mut("views")
+                .and_then(|v| v.get_mut(&view_name))
+                .and_then(|v| v.get_mut("sql")),
+        };
+        if let Some(slot) = slot {
+            *slot = Value::String(sentinel.clone());
+            replacements.push((sentinel, sql));
+        }
+    }
+}
+
 /// Renders credentials as supplied. Call redacted() first for diagnostic output.
 pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<String, IoError> {
     if spec.version != 1 {
@@ -485,10 +540,23 @@ pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<S
     let error = || IoError::invalid_sql(format!("Workspace cannot be represented in {format:?}"));
     Ok(match format {
         WorkspaceFormat::Json => serde_json::to_string_pretty(&value).map_err(|_| error())?,
-        WorkspaceFormat::Yaml => serde_saphyr::to_string(&value).map_err(|_| error())?,
         WorkspaceFormat::Toml => {
             stringify_large_byte_sizes_for_toml(&mut value);
-            toml::to_string_pretty(&value).map_err(|_| error())?
+            let mut replacements = Vec::new();
+            let mut counter = 0usize;
+            collect_view_sql_replacements(&mut value, &mut replacements, &mut counter);
+            let mut rendered = toml::to_string_pretty(&value).map_err(|_| error())?;
+            for (sentinel, sql) in replacements {
+                let literal = format!("'''\n{sql}'''");
+                let double_quoted = format!("\"{sentinel}\"");
+                if rendered.contains(&double_quoted) {
+                    rendered = rendered.replacen(&double_quoted, &literal, 1);
+                } else {
+                    let single_quoted = format!("'{sentinel}'");
+                    rendered = rendered.replacen(&single_quoted, &literal, 1);
+                }
+            }
+            rendered
         }
     })
 }
@@ -531,25 +599,6 @@ pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>,
     parse_bsize_value(value).map(Some).ok_or_else(|| {
         D::Error::custom("Invalid max_scan, expected bytes or a size such as 50 GiB")
     })
-}
-
-pub(super) fn byte_size_usize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<usize>, D::Error> {
-    let Some(value) = Option::<Value>::deserialize(de)? else {
-        return Ok(None);
-    };
-    parse_bsize_value(value)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .map(Some)
-        .ok_or_else(|| {
-            D::Error::custom("Invalid max_cell_input, expected bytes or a size such as 128 MiB")
-        })
-}
-
-pub(super) const UNSUPPORTED_TIMEZONE: &str =
-    "Unsupported timezone setting. GooseDB operates in UTC only";
-
-pub(super) fn reject_timezone<'de, D: Deserializer<'de>>(_: D) -> Result<Option<String>, D::Error> {
-    Err(D::Error::custom(UNSUPPORTED_TIMEZONE))
 }
 
 pub(super) fn serialize_duration_ms<S: serde::Serializer>(

@@ -32,7 +32,7 @@ Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v
 | `memory_limit_bytes` | `uint64_t` | `0` (80% host/cgroup default) | Database-wide execution memory pool limit in bytes. |
 | `num_threads` | `size_t` | `0` (host CPU count) | Morsel worker thread count. |
 | `scratch_dir` | `const char*` | `NULL` (zero disk writes) | UTF-8 directory path enabling `<dir>/spill` and `<dir>/cache`. |
-| `workspace_dsl` | `const char*` | `NULL` | Inline TOML, YAML, JSON, or `{"dsl":"...","base_dir":"/abs/dir"}` [Goosefile](../workspace-dsl.md) applied at open time. |
+| `workspace_dsl` | `const char*` | `NULL` | Inline TOML, JSON object, or `{"dsl":"...","base_dir":"/abs/dir"}` [Goosefile](../workspace-dsl.md) applied at open time. |
 | `disallow_local_paths` | `int` | `0` (permitted) | Non-zero confines SQL and workspace mounts so ad-hoc local filesystem paths are rejected. |
 
 ### `GooseSessionOptions`

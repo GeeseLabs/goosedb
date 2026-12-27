@@ -1531,13 +1531,14 @@ fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings
     let (mut app, local) = sample_app();
     let _ = app.take_pending_scrollback(120);
 
-    // Mutate a workspace setting so backend `.settings` emits workspace values alongside defaults.
+    // Mutate a workspace catalog so backend `.settings` emits workspace values alongside defaults.
     let mut msg_buf = Vec::new();
     assert!(
         local
-            .edit_workspace("set stage_execution_mode = \"batch\";", &mut msg_buf)
+            .edit_workspace("ATTACH 'sample://tpch' AS demo;", &mut msg_buf)
             .unwrap()
     );
+    assert!(local.edit_workspace("USE demo;", &mut msg_buf).unwrap());
 
     // `.settings` with no args must dispatch `.settings` to the backend (matching line REPL).
     app.editor.set_text(".settings");
@@ -1568,7 +1569,11 @@ fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        output.contains("stage_execution_mode = \"batch\" (session)"),
+        output.contains("catalog = \"demo\" (Goosefile)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("stage_execution_mode = auto (engine default)"),
         "{output}"
     );
     assert!(output.contains("format = box"), "{output}");

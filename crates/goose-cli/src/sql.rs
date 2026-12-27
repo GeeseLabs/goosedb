@@ -181,7 +181,7 @@ async fn run_sql(
             let db = Database::open(
                 ":memory:",
                 DatabaseOptions::new()
-                    .with_workspace(spec)
+                    .with_workspace_spec(spec)
                     .with_trust_posture(posture.clone()),
             )
             .map_err(CliError::from_dataframe)?;
@@ -697,7 +697,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
     spawn_blocking_in_context(move || {
         let global = goose_ir::GlobalContext::current();
         let mut db_opts = DatabaseOptions::new()
-            .with_workspace(cfg.spec)
+            .with_workspace_spec(cfg.spec)
             .with_trust_posture(cfg.posture.clone())
             .with_cache_settings(cache)
             .with_num_threads(num_threads);
