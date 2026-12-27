@@ -3978,3 +3978,370 @@ fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
     assert!(error.message.contains("nanosecond"), "{}", error.message);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn nested_iceberg_table_preserves_typed_parquet_schema_order_ids_and_constraints() {
+    use goose_io::credentials::StorageCredentials;
+    use goose_io::iceberg::IcebergDmlRequest;
+    use goose_io::iceberg::commit_iceberg_dml_location;
+    use goose_io::iceberg::compact::CompactionRun;
+    use goose_ir::variant::parse_json;
+
+    let dir = unique_dir("nested-typed-writes");
+    std::fs::create_dir_all(dir.join("metadata")).unwrap();
+
+    // Schema matching #1009: struct<b: int32, a: string> (b before a!), map<int32, string>,
+    // list<int32>.
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        identifier_field_ids: Vec::new(),
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "s".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "struct",
+                    "fields": [
+                        {"id": 3, "name": "b", "required": false, "type": "int"},
+                        {"id": 4, "name": "a", "required": true, "type": "string"}
+                    ]
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 5,
+                name: "m".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "map",
+                    "key-id": 6,
+                    "key": "int",
+                    "value-id": 7,
+                    "value": "string",
+                    "value-required": false
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 8,
+                name: "l".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "list",
+                    "element-id": 9,
+                    "element": "int",
+                    "element-required": true
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let meta_json = serde_json::json!({
+        "format-version": 3,
+        "table-uuid": "00000000-0000-0000-0000-000000001009",
+        "location": path_to_file_uri(&dir).unwrap(),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1,
+        "last-column-id": 9,
+        "current-schema-id": 0,
+        "schemas": [ice_schema],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {},
+        "next-row-id": 0
+    });
+    std::fs::write(
+        dir.join("metadata").join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&meta_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("metadata").join("version-hint.text"), "1").unwrap();
+
+    let ir_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Variant, true),
+        Field::new("m", DataType::Variant, true),
+        Field::new("l", DataType::Variant, true),
+    ]));
+    let var = |s: &str| ScalarValue::Variant(parse_json(s).unwrap());
+    let batch = RowVector::new(
+        Arc::clone(&ir_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[
+                    var(r#"{"a":"x","b":1}"#),
+                    var(r#"{"a":"y","b":null}"#),
+                    ScalarValue::Null(DataType::Variant),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[
+                    var(r#"{"1":"one"}"#),
+                    // Also accept key-value pair array syntax for strong-typed maps.
+                    var(r#"[[10,"ten"]]"#),
+                    ScalarValue::Null(DataType::Variant),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[
+                    var("[1,2,3]"),
+                    var("[]"),
+                    ScalarValue::Null(DataType::Variant),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // 1. Append via DriverSinkWriter + commit_sink (`INSERT INTO` path).
+    let mut cfg = SinkConfig::new(&dir);
+    cfg.format = SinkFormat::Iceberg;
+    cfg.write_mode = SinkWriteMode::Append;
+    let staging = staging_dir_for(&dir, "nested_insert_1");
+    let mut writer =
+        DriverSinkWriter::new(cfg.clone(), (*ir_schema).clone(), &staging, 0, 0).unwrap();
+    writer.write_batch(&batch).unwrap();
+    let outcome = writer.finish().unwrap();
+    let summary = commit_sink(&cfg, &ir_schema, vec![outcome]).unwrap();
+    assert_eq!(summary.rows_written, 3);
+
+    // Inspect the written Parquet schema directly: exact PARQUET:field_id, declared struct order
+    // (b BEFORE a!), native MAP<INT32, UTF8>, native LIST<INT32>, and leaf manifest stats.
+    let inspect_parquet_file = |file_path: &Path| {
+        let reader = SerializedFileReader::new(PreadFile::open(file_path).unwrap()).unwrap();
+        let descr = reader.metadata().file_metadata().schema_descr();
+        let root_fields = descr.root_schema().get_fields();
+        assert_eq!(root_fields[0].name(), "id");
+        assert_eq!(root_fields[0].get_basic_info().id(), 1);
+        assert_eq!(root_fields[1].name(), "s");
+        assert_eq!(root_fields[1].get_basic_info().id(), 2);
+        let s_children: Vec<_> = root_fields[1]
+            .get_fields()
+            .iter()
+            .map(|f| (f.name().to_owned(), f.get_basic_info().id()))
+            .collect();
+        assert_eq!(
+            s_children,
+            vec![("b".to_owned(), 3), ("a".to_owned(), 4)],
+            "struct field declaration order (b before a) and nested field IDs must be preserved"
+        );
+        assert_eq!(root_fields[2].name(), "m");
+        assert_eq!(root_fields[2].get_basic_info().id(), 5);
+        assert_eq!(
+            root_fields[2].get_basic_info().logical_type_ref(),
+            Some(&parquet::basic::LogicalType::Map)
+        );
+        let m_kv = root_fields[2].get_fields()[0].get_fields();
+        assert_eq!(m_kv[0].get_basic_info().id(), 6);
+        assert_eq!(m_kv[0].get_physical_type(), parquet::basic::Type::INT32);
+        assert_eq!(m_kv[1].get_basic_info().id(), 7);
+        assert_eq!(root_fields[3].name(), "l");
+        assert_eq!(root_fields[3].get_basic_info().id(), 8);
+        assert_eq!(
+            root_fields[3].get_basic_info().logical_type_ref(),
+            Some(&parquet::basic::LogicalType::List)
+        );
+        let l_elem = &root_fields[3].get_fields()[0].get_fields()[0];
+        assert_eq!(l_elem.get_basic_info().id(), 9);
+        assert_eq!(l_elem.get_physical_type(), parquet::basic::Type::INT32);
+    };
+
+    let src = IcebergTableSource::open("nested", &dir, None).unwrap();
+    let files = src.data_files();
+    assert_eq!(files.len(), 1);
+    let data_file_path = resolve_iceberg_path_with_location(&dir, None, &files[0].file_path);
+    inspect_parquet_file(&data_file_path);
+    for leaf_id in [1, 3, 4, 6, 7, 9] {
+        assert!(
+            files[0].column_sizes.contains_key(&leaf_id),
+            "missing column_sizes for leaf {leaf_id}"
+        );
+        assert!(
+            files[0].value_counts.contains_key(&leaf_id),
+            "missing value_counts for leaf {leaf_id}"
+        );
+    }
+    // Non-repeated leaves (id, s.b, s.a) carry bounds; repeated list/map leaves omit bounds.
+    for non_rep in [1, 3, 4] {
+        assert!(files[0].lower_bounds.contains_key(&non_rep));
+        assert!(files[0].upper_bounds.contains_key(&non_rep));
+    }
+    for rep in [6, 7, 9] {
+        assert!(!files[0].lower_bounds.contains_key(&rep));
+        assert!(!files[0].upper_bounds.contains_key(&rep));
+    }
+
+    // 2. Fail-closed constraint checks: required struct child, required list element, unknown key,
+    //    duplicate typed map key.
+    for (label, s_val, m_val, l_val) in [
+        (
+            "required struct child null",
+            var(r#"{"b":1,"a":null}"#),
+            var(r#"{"1":"ok"}"#),
+            var("[1]"),
+        ),
+        (
+            "unknown struct field",
+            var(r#"{"b":1,"a":"x","extra":9}"#),
+            var(r#"{"1":"ok"}"#),
+            var("[1]"),
+        ),
+        (
+            "required list element null",
+            var(r#"{"b":1,"a":"x"}"#),
+            var(r#"{"1":"ok"}"#),
+            var("[1,null]"),
+        ),
+        (
+            "duplicate typed int map key",
+            var(r#"{"b":1,"a":"x"}"#),
+            var(r#"{"01":"a","1":"b"}"#),
+            var("[1]"),
+        ),
+    ] {
+        let bad = RowVector::new(
+            Arc::clone(&ir_schema),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(99)]).unwrap(),
+                Vector::from_scalars(&DataType::Variant, &[s_val]).unwrap(),
+                Vector::from_scalars(&DataType::Variant, &[m_val]).unwrap(),
+                Vector::from_scalars(&DataType::Variant, &[l_val]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let bad_staging = staging_dir_for(&dir, &format!("nested_bad_{}", goose_io::new_run_id()));
+        let mut w =
+            DriverSinkWriter::new(cfg.clone(), (*ir_schema).clone(), &bad_staging, 0, 0).unwrap();
+        let err = w
+            .write_batch(&bad)
+            .and_then(|()| w.finish().map(|_| ()))
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            goose_ir::ErrorCode::InvalidSql,
+            "{label}: expected InvalidSql, got {err}"
+        );
+    }
+
+    // 3. Staged DML UPDATE (preserving _row_id) + OPTIMIZE compaction round-trip.
+    let creds = StorageCredentials::default();
+    let loc = dir.to_str().unwrap().to_owned();
+    let dml_meta = goose_io::iceberg::DmlStagingMetadata::from_table_source(
+        &src,
+        &loc,
+        &creds,
+        &goose_ir::WriteOriginWire::default(),
+    )
+    .unwrap();
+    let dml_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Variant, true),
+        Field::new("m", DataType::Variant, true),
+        Field::new("l", DataType::Variant, true),
+        Field::new("_row_id", DataType::Int64, true),
+    ]));
+    let updated_row = RowVector::new(
+        dml_schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(2)]).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &[var(r#"{"b":42,"a":"updated"}"#)]).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &[var(r#"{"20":"twenty"}"#)]).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &[var("[7,8]")]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let staged =
+        goose_io::iceberg::stage_dml_batches_with_row_ids(&dml_meta, &[updated_row], &loc, &creds)
+            .unwrap();
+    let (added_files, _guard) = staged.into_files_with_guard();
+    let mut dml_req = IcebergDmlRequest::new(src.current_snapshot_id().unwrap());
+    dml_req.base_schema_id = Some(src.current_schema_id());
+    dml_req
+        .deleted_positions
+        .insert(files[0].file_path.clone(), vec![1]);
+    dml_req.added_files = added_files;
+    let dml_res = commit_iceberg_dml_location(&loc, dml_req, &creds).unwrap();
+    assert!(dml_res.committed);
+
+    // Force-compact the table (absorbing the Puffin DV + merging both files into one typed file).
+    let compact_cfg = goose_io::DataCompactionConfig {
+        force_rewrite_all: true,
+        ..Default::default()
+    };
+    let plan = goose_io::plan_data_compaction(&dir, &compact_cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let run = CompactionRun::start(&dir, true).unwrap().unwrap();
+    let task = goose_io::CompactionGroupTask {
+        table_dir: plan.table_dir.clone(),
+        table_location: plan.table_location.clone(),
+        base_metadata_location: plan.base_metadata_location.clone(),
+        storage_credentials: Vec::new(),
+        base_snapshot_id: plan.base_snapshot_id,
+        group_id: plan.groups[0].group_id,
+        partition_spec_id: plan.groups[0].partition_spec_id,
+        input_file_paths: plan.groups[0].input_file_paths.clone(),
+        target_file_size_bytes: compact_cfg.target_file_size_bytes,
+        sort_by: Vec::new(),
+        encoder: compact_cfg.encoder.clone(),
+        staging_dir: run.staging_dir().to_path_buf(),
+        run_id: run.run_id().into(),
+        worker_id: 0,
+    };
+    let compact_out = goose_io::execute_compaction_group(&task).unwrap();
+    let compact_report = goose_io::commit_data_compaction(&plan, vec![compact_out]).unwrap();
+    assert_eq!(compact_report.files_rewritten, 2);
+
+    let final_src = IcebergTableSource::open("nested_final", &dir, None).unwrap();
+    assert_eq!(final_src.data_files().len(), 1);
+    let compacted_path =
+        resolve_iceberg_path_with_location(&dir, None, &final_src.data_files()[0].file_path);
+    inspect_parquet_file(&compacted_path);
+    let mut rows = scan_all_rows(&final_src, None, &[]);
+    rows.sort_by_key(|r| r[0].clone());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0], ScalarValue::Int64(1));
+    assert_eq!(rows[1][0], ScalarValue::Int64(2));
+    assert_eq!(rows[1][1], var(r#"{"a":"updated","b":42}"#));
+    assert_eq!(rows[1][2], var(r#"{"20":"twenty"}"#));
+    assert_eq!(rows[1][3], var("[7,8]"));
+    assert_eq!(rows[2][0], ScalarValue::Int64(3));
+    assert_eq!(rows[2][1], ScalarValue::Null(DataType::Variant));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

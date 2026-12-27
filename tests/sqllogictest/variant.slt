@@ -372,7 +372,7 @@ SELECT to_json(t.x) FROM (SELECT parse_json('2') AS x) t JOIN UNNEST([1,2]) u(x)
 ----
 2
 
-# JSONL inference preserves heterogeneous values, JSON null, absent keys and SQL NULL.
+# JSONL inference preserves heterogeneous values; path extraction normalizes JSON null and absent keys to SQL NULL.
 query IITTIIITTT
 SELECT
 id,
@@ -388,7 +388,7 @@ CAST(JSON_EXTRACT(payload, '$.user.name') AS VARCHAR) AS jx_name
 FROM '{fixtures}/mixed_variant.jsonl'
 ORDER BY id
 ----
-1 10 alice rust 2 true false integer ["extra","tags","user"] alice
+1 10 alice rust 2 NULL true integer ["extra","tags","user"] alice
 2 20 bob sql 1 false false varchar ["extra","tags","user"] bob
 3 NULL NULL NULL 0 NULL true boolean ["tags","user"] NULL
 4 NULL NULL NULL NULL NULL true NULL NULL NULL
@@ -483,10 +483,18 @@ query II
 SELECT id, VARIANT_TYPEOF(payload['extra']) = 'null' FROM '{fixtures}/mixed_variant.jsonl'
 WHERE id >= 1 ORDER BY id
 ----
-1 true
+1 NULL
 2 false
 3 NULL
 4 NULL
+
+# GROUP BY on an extracted path merges JSON null, missing key, and outer SQL NULL into one NULL bucket.
+query TI
+SELECT CAST(payload['extra'] AS VARCHAR) AS k, COUNT(*) FROM '{fixtures}/mixed_variant.jsonl'
+GROUP BY payload['extra'] ORDER BY k NULLS LAST
+----
+ok 1
+NULL 3
 
 # Row error policy applies to input decoding. A cast on an observed leaf still fails in SQL.
 statement error TypeMismatch
@@ -527,12 +535,12 @@ GROUP BY uid ORDER BY uid
 10 1
 20 1
 
-# JSON null and absence stay distinct when the same leaf is also read as text.
+# Extracted JSON null and absent keys both normalize to SQL NULL across Variant and text views.
 query IIT
 SELECT id, VARIANT_TYPEOF(payload['extra']) = 'null', CAST(payload['extra'] AS VARCHAR)
 FROM '{fixtures}/mixed_variant.jsonl' ORDER BY id
 ----
-1 true NULL
+1 NULL NULL
 2 false ok
 3 NULL NULL
 4 NULL NULL

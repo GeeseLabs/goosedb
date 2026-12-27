@@ -123,7 +123,7 @@ impl Column {
         let error = |e: goose_ir::IrError| IoError::data_corruption(e.to_string());
         match self {
             Self::Variant { rows, scratch } => {
-                if let Some(raw) = raw {
+                if let Some(raw) = raw.filter(|s| s.trim() != "null") {
                     scratch.clear();
                     goose_ir::variant::parse_json_into(raw, scratch).map_err(error)?;
                     rows.try_append_builder(scratch)

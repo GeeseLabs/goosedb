@@ -171,20 +171,108 @@ enum WriterState {
     Failed,
 }
 
-// The Arrow converter needs optional extension support for JSON and UUID.
-// Carry both logical types directly on their Parquet leaves.
-fn annotated_schema(arrow: &ArrowSchema) -> exn::Result<Option<SchemaDescriptor>, IoError> {
-    let extension = |field: &arrow_schema::Field| {
-        field
-            .metadata()
-            .get("ARROW:extension:name")
-            .and_then(|name| match name.as_str() {
-                "arrow.json" => Some(LogicalType::Json),
-                "arrow.uuid" => Some(LogicalType::Uuid),
-                _ => None,
-            })
+fn field_extension(field: &arrow_schema::Field) -> Option<LogicalType> {
+    field
+        .metadata()
+        .get("ARROW:extension:name")
+        .and_then(|name| match name.as_str() {
+            "arrow.json" => Some(LogicalType::Json),
+            "arrow.uuid" => Some(LogicalType::Uuid),
+            _ => None,
+        })
+}
+
+fn has_any_extension(field: &arrow_schema::Field) -> bool {
+    if field_extension(field).is_some() {
+        return true;
+    }
+    match field.data_type() {
+        ArrowDataType::Struct(children) => children.iter().any(|c| has_any_extension(c)),
+        ArrowDataType::List(elem)
+        | ArrowDataType::LargeList(elem)
+        | ArrowDataType::FixedSizeList(elem, _) => has_any_extension(elem),
+        ArrowDataType::Map(entries, _) => has_any_extension(entries),
+        _ => false,
+    }
+}
+
+fn annotate_parquet_type(
+    field: &parquet::schema::types::TypePtr,
+    source: &arrow_schema::Field,
+) -> parquet::errors::Result<parquet::schema::types::TypePtr> {
+    if let Some(logical) = field_extension(source) {
+        let info = field.get_basic_info();
+        return Type::primitive_type_builder(field.name(), field.get_physical_type())
+            .with_length(if logical == LogicalType::Uuid { 16 } else { -1 })
+            .with_repetition(info.repetition())
+            .with_logical_type(Some(logical))
+            .with_id(info.has_id().then(|| info.id()))
+            .build()
+            .map(Arc::new);
+    }
+    if !has_any_extension(source) || !field.is_group() {
+        return Ok(Arc::clone(field));
+    }
+    let info = field.get_basic_info();
+    let rebuild_group = |fields: Vec<parquet::schema::types::TypePtr>| {
+        let builder = Type::group_type_builder(field.name())
+            .with_repetition(info.repetition())
+            .with_logical_type(info.logical_type_ref().cloned())
+            .with_converted_type(info.converted_type())
+            .with_id(info.has_id().then(|| info.id()))
+            .with_fields(fields);
+        builder.build().map(Arc::new)
     };
-    if !arrow.fields.iter().any(|f| extension(f).is_some()) {
+    match source.data_type() {
+        ArrowDataType::Struct(children) => {
+            let fields = field
+                .get_fields()
+                .iter()
+                .zip(children)
+                .map(|(pq_child, arrow_child)| annotate_parquet_type(pq_child, arrow_child))
+                .collect::<parquet::errors::Result<Vec<_>>>()?;
+            rebuild_group(fields)
+        }
+        ArrowDataType::List(elem)
+        | ArrowDataType::LargeList(elem)
+        | ArrowDataType::FixedSizeList(elem, _) => {
+            if let [rep] = field.get_fields()
+                && rep.is_group()
+                && let [elem_pq] = rep.get_fields()
+            {
+                let new_elem = annotate_parquet_type(elem_pq, elem)?;
+                let rep_info = rep.get_basic_info();
+                let new_rep = Type::group_type_builder(rep.name())
+                    .with_repetition(rep_info.repetition())
+                    .with_logical_type(rep_info.logical_type_ref().cloned())
+                    .with_converted_type(rep_info.converted_type())
+                    .with_id(rep_info.has_id().then(|| rep_info.id()))
+                    .with_fields(vec![new_elem])
+                    .build()
+                    .map(Arc::new)?;
+                rebuild_group(vec![new_rep])
+            } else {
+                Ok(Arc::clone(field))
+            }
+        }
+        ArrowDataType::Map(entries, _) => {
+            if let [rep] = field.get_fields()
+                && rep.is_group()
+            {
+                let new_rep = annotate_parquet_type(rep, entries)?;
+                rebuild_group(vec![new_rep])
+            } else {
+                Ok(Arc::clone(field))
+            }
+        }
+        _ => Ok(Arc::clone(field)),
+    }
+}
+
+// The Arrow converter needs optional extension support for JSON and UUID.
+// Carry both logical types directly on their Parquet leaves (including nested leaves).
+fn annotated_schema(arrow: &ArrowSchema) -> exn::Result<Option<SchemaDescriptor>, IoError> {
+    if !arrow.fields.iter().any(|f| has_any_extension(f)) {
         return Ok(None);
     }
     let invalid = |e| IoError::internal(format!("Invalid Parquet schema: {e}"));
@@ -196,19 +284,7 @@ fn annotated_schema(arrow: &ArrowSchema) -> exn::Result<Option<SchemaDescriptor>
         .get_fields()
         .iter()
         .zip(&arrow.fields)
-        .map(|(field, source)| {
-            let Some(logical) = extension(source) else {
-                return Ok(Arc::clone(field));
-            };
-            let info = field.get_basic_info();
-            Type::primitive_type_builder(field.name(), field.get_physical_type())
-                .with_length(if logical == LogicalType::Uuid { 16 } else { -1 })
-                .with_repetition(info.repetition())
-                .with_logical_type(Some(logical))
-                .with_id(info.has_id().then(|| info.id()))
-                .build()
-                .map(Arc::new)
-        })
+        .map(|(field, source)| annotate_parquet_type(field, source))
         .collect::<parquet::errors::Result<Vec<_>>>()
         .map_err(invalid)?;
     let root = Type::group_type_builder(root.name())
@@ -261,7 +337,9 @@ impl AdaptiveParquetWriter {
             ));
         }
         if !columns.iter().any(|c| {
-            c.stored_type().is_some() || matches!(c.primitive_type(), Some("time" | "timestamptz"))
+            c.primitive_type().is_none()
+                || c.stored_type().is_some()
+                || matches!(c.primitive_type(), Some("time" | "timestamptz"))
         }) {
             return Ok(());
         }
@@ -282,6 +360,14 @@ impl AdaptiveParquetWriter {
         let schema = Arc::make_mut(&mut self.arrow_schema);
         let mut fields = schema.fields.to_vec();
         for (field, column) in fields.iter_mut().zip(columns) {
+            if column.primitive_type().is_none() {
+                if *field.data_type() != ArrowDataType::Utf8 {
+                    exn::bail!(IoError::internal("Incompatible nested Iceberg column type"));
+                }
+                *field =
+                    Arc::new(crate::iceberg::nested_parquet::iceberg_field_to_arrow_field(column)?);
+                continue;
+            }
             let ty = match (column.primitive_type(), field.data_type()) {
                 (Some(name), ty) if let Some(stored) = StoredType::parse(name) => {
                     match (stored, ty) {
@@ -635,6 +721,12 @@ impl AdaptiveParquetWriter {
                 continue;
             }
             let arrow = self.arrow_schema.field(idx);
+            if matches!(
+                arrow.data_type(),
+                ArrowDataType::Struct(_) | ArrowDataType::List(_) | ArrowDataType::Map(_, _)
+            ) {
+                continue;
+            }
             let fixed = matches!(arrow.data_type(), ArrowDataType::FixedSizeBinary(_));
             let ty = &field.data_type;
             let (p, shared_prefix) = measure(

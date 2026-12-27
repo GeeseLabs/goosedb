@@ -813,13 +813,15 @@ fn execute_compaction_pipeline(
     let task = work.task;
     checkpoint()?;
     // Opening the source reloads metadata after the worker validates the output spec.
-    reject_nested_fields(src.iceberg_fields())?;
     reject_nanosecond_fields(src.iceberg_fields())?;
     let schema = src.schema();
     let field_ids = src.field_ids();
     // Compacted files take the table's current `write.format.default`, whatever mix of
     // formats the inputs use.
     let format = src.write_data_format()?;
+    if format == IcebergDataFormat::Goose {
+        reject_nested_fields(src.iceberg_fields())?;
+    }
     let (morsels, _) = src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 65_536))?;
     let mut rolling =
         RollingPartWriter::new(src, &field_ids, format, task.target_file_size_bytes, sink);

@@ -415,15 +415,69 @@ impl fmt::Debug for IcebergAdaptedMorsel {
     }
 }
 
+fn collect_iceberg_filter_variant_uses(
+    expr: &Expr,
+    schema: &Schema,
+    opaque: &mut [bool],
+    paths: &mut HashMap<usize, Vec<Vec<String>>>,
+) {
+    if let Some((col @ Expr::Column { .. }, path, _)) = expr.exact_variant_path()
+        && let Some(ci) = goose_ir::properties::column_slot(col, schema)
+    {
+        if path.is_empty() {
+            opaque[ci] = true;
+        } else {
+            let entry = paths.entry(ci).or_default();
+            if !entry.contains(&path) {
+                entry.push(path);
+            }
+        }
+        return;
+    }
+    match expr {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner)
+            if matches!(inner.as_ref(), Expr::Column { .. }) => {}
+        Expr::Column { .. } => {
+            if let Some(ci) = goose_ir::properties::column_slot(expr, schema) {
+                opaque[ci] = true;
+            }
+        }
+        Expr::ScalarSubquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::OuterColumn { .. } => {
+            let mut referenced = std::collections::HashSet::new();
+            expr.referenced_columns(&mut referenced);
+            for name in referenced {
+                if let Some(ci) = schema.index_of(&name) {
+                    opaque[ci] = true;
+                }
+            }
+        }
+        _ => {
+            let _ = expr.any_child(|child| {
+                collect_iceberg_filter_variant_uses(child, schema, opaque, paths);
+                false
+            });
+        }
+    }
+}
+
 impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
     fn project_variant_paths(&mut self, hints: &[(usize, Arc<[Vec<String>]>)]) {
-        let mut guarded = std::collections::HashSet::new();
+        let mut opaque_cols = vec![false; self.full_schema.len()];
+        let mut filter_paths: HashMap<usize, Vec<Vec<String>>> = HashMap::new();
         for expr in self.scan_filters.iter() {
-            expr.referenced_columns(&mut guarded);
+            collect_iceberg_filter_variant_uses(
+                expr,
+                &self.full_schema,
+                &mut opaque_cols,
+                &mut filter_paths,
+            );
         }
         let physical = &self.physical;
         let paths = hints
@@ -441,9 +495,7 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
                     .projection
                     .as_ref()
                     .is_some_and(|cols| cols.iter().filter(|&&col| col == ci).count() > 1)
-                    || guarded
-                        .iter()
-                        .any(|col| self.full_schema.index_of(col) == Some(ci))
+                    || opaque_cols.get(ci).copied().unwrap_or(false)
                     || self
                         .runtime_filters
                         .iter()
@@ -455,7 +507,19 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
                 {
                     return None;
                 }
-                Some((*root, Arc::clone(paths)))
+                let merged: Arc<[Vec<String>]> = match filter_paths.get(&ci) {
+                    Some(extra) if !extra.is_empty() => {
+                        let mut combined = paths.to_vec();
+                        for path in extra {
+                            if !combined.contains(path) {
+                                combined.push(path.clone());
+                            }
+                        }
+                        Arc::from(combined)
+                    }
+                    _ => Arc::clone(paths),
+                };
+                Some((*root, merged))
             })
             .collect::<Vec<_>>();
         self.projected = if paths.is_empty() {
@@ -476,6 +540,15 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
                 compile()
             }
         };
+    }
+
+    fn with_variant_paths(
+        &self,
+        hints: &[(usize, Arc<[Vec<String>]>)],
+    ) -> Option<Arc<dyn crate::table_source::CustomMorsel>> {
+        let mut cloned = self.clone();
+        cloned.project_variant_paths(hints);
+        Some(Arc::new(cloned))
     }
 
     fn estimated_rows(&self) -> usize {

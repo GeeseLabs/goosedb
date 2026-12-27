@@ -31,6 +31,7 @@ use crate::planner::filter_lineage::column_index;
 #[derive(Clone, Default)]
 struct Uses {
     whole: bool,
+    null_check: bool,
     paths: Vec<(Vec<String>, bool)>,
 }
 
@@ -53,6 +54,17 @@ fn record(expr: &Expr, schema: &Schema, uses: &mut [Uses]) -> bool {
         return false;
     }
     match expr {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner)
+            if matches!(inner.as_ref(), Expr::Column { .. }) =>
+        {
+            let Some(index) = column_index(inner, schema) else {
+                return false;
+            };
+            if schema.field(index).data_type == DataType::Variant {
+                uses[index].null_check = true;
+            }
+            true
+        }
         Expr::Column { .. } => {
             let Some(index) = column_index(expr, schema) else {
                 return false;
@@ -90,22 +102,45 @@ pub(super) fn apply(
         return;
     }
     let mut uses = vec![Uses::default(); output_schema.len()];
-    let mut observe = |expr: &Expr| record(expr, output_schema, &mut uses);
     let mut projected = false;
     for step in steps.iter() {
         match step {
-            StreamStep::Filter { op, .. } if observe(&op.predicate) => {}
+            StreamStep::RuntimeFilter { col_slots, .. } => {
+                for slot in col_slots.iter().flatten() {
+                    if let Some(usage) = uses.get_mut(*slot) {
+                        usage.whole = true;
+                    }
+                }
+            }
+            StreamStep::UnionSemiFilter { key_slots, .. } => {
+                for &slot in key_slots {
+                    if let Some(usage) = uses.get_mut(slot) {
+                        usage.whole = true;
+                    }
+                }
+            }
+            StreamStep::Filter { op, .. } if record(&op.predicate, output_schema, &mut uses) => {}
             StreamStep::Limit { .. } => {}
-            StreamStep::Project { op, .. } if op.exprs.iter().all(&mut observe) => {
+            StreamStep::Project { op, .. }
+                if op
+                    .exprs
+                    .iter()
+                    .all(|expr| record(expr, output_schema, &mut uses)) =>
+            {
                 projected = true;
                 break;
             }
             _ => return,
         }
     }
+    let direct_agg = !projected
+        && matches!(
+            sink,
+            PipelineSinkKind::HashAgg(..) | PipelineSinkKind::HashAggStreamingPartial(..)
+        );
     if !projected {
         let (PipelineSinkKind::HashAgg(agg, _) | PipelineSinkKind::HashAggStreamingPartial(agg, _)) =
-            sink
+            sink.target()
         else {
             return;
         };
@@ -123,14 +158,14 @@ pub(super) fn apply(
                     .chain(&spec.filter_expr)
                     .chain(spec.order_by.iter().map(|sort| &sort.expr))
             }));
-        if !expressions.all(observe) {
+        if !expressions.all(|expr| record(expr, output_schema, &mut uses)) {
             return;
         }
     }
     let leaves: Vec<_> = uses
         .iter()
         .enumerate()
-        .filter(|(_, u)| !u.whole)
+        .filter(|(_, u)| !u.whole && !u.null_check)
         .flat_map(|(output, u)| {
             u.paths
                 .iter()
@@ -149,10 +184,11 @@ pub(super) fn apply(
     };
     // Raw spill replay and dynamically assigned splits keep the original scan ABI.
     let can_fuse = projected
-        || matches!(
-            sink,
-            PipelineSinkKind::HashAgg(_, None) | PipelineSinkKind::HashAggStreamingPartial(..)
-        );
+        || (direct_agg
+            && matches!(
+                sink,
+                PipelineSinkKind::HashAgg(_, None) | PipelineSinkKind::HashAggStreamingPartial(..)
+            ));
     let fused = can_fuse
         && !leaves.is_empty()
         && match morsels {
@@ -224,7 +260,9 @@ pub(super) fn apply(
         .into_iter()
         .enumerate()
         .filter(|(i, u)| {
-            !u.whole && !u.paths.is_empty() && (!fused || !leaves.iter().any(|l| l.output == *i))
+            !u.whole
+                && (!u.paths.is_empty() || u.null_check)
+                && (!fused || !leaves.iter().any(|l| l.output == *i))
         })
         .map(|(i, u)| {
             (
@@ -244,10 +282,12 @@ pub(super) fn apply(
     match morsels {
         goose_vector::ScanMorsels::Fixed(morsels) => {
             for morsel in morsels {
-                if let IoMorsel::Custom(split) = morsel
-                    && let Some(owned) = Arc::get_mut(split)
-                {
-                    owned.project_variant_paths(&fields);
+                if let IoMorsel::Custom(split) = morsel {
+                    if let Some(owned) = Arc::get_mut(split) {
+                        owned.project_variant_paths(&fields);
+                    } else if let Some(updated) = split.with_variant_paths(&fields) {
+                        *split = updated;
+                    }
                 }
             }
         }

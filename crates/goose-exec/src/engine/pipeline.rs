@@ -151,7 +151,7 @@ impl PipelineSinkKind<'_> {
         }
     }
 
-    fn target(&self) -> &Self {
+    pub(super) fn target(&self) -> &Self {
         match self {
             Self::Branch { target, .. } => target.target(),
             _ => self,

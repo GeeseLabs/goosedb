@@ -79,3 +79,117 @@ def test_sql_v3_lifecycle(warehouse):
     assert sorted(row_ids(compacted)) == [(i, i) for i in range(24) if i != 1] + [(24, new_id)]
     assert pyiceberg_rows(compacted, snapshot_id=history[0]) == [
         {"id": i, "v": i * 10} for i in range(24)]
+
+
+def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(rest):
+    import pyarrow as pa
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import (
+        IntegerType,
+        ListType,
+        LongType,
+        MapType,
+        NestedField,
+        StringType,
+        StructType,
+    )
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "s",
+            StructType(
+                NestedField(3, "b", IntegerType(), required=False),
+                NestedField(4, "a", StringType(), required=False),
+            ),
+            required=False,
+        ),
+        NestedField(
+            5,
+            "m",
+            MapType(6, IntegerType(), 7, StringType(), value_required=False),
+            required=False,
+        ),
+        NestedField(
+            8,
+            "l",
+            ListType(9, IntegerType(), element_required=False),
+            required=False,
+        ),
+    )
+    table = rest.create("nested_types", schema)
+    name = rest.name("nested_types")
+    assigned = table.schema()
+    seed = pa.Table.from_pylist(
+        [
+            {"id": 1, "s": {"b": 1, "a": "x"}, "m": [(1, "one")], "l": [1, 2, 3]},
+            {"id": 2, "s": {"b": None, "a": "y"}, "m": [(10, "ten")], "l": []},
+            {"id": 3, "s": None, "m": None, "l": None},
+        ],
+        schema=assigned.as_arrow(),
+    )
+    table.append(seed)
+
+    # 1. Path extraction terminal NULL normalization: GROUP BY s['b'] collapses
+    #    {"b": null} and outer s IS NULL into one SQL NULL bucket.
+    grouped = rest.goose.sql(
+        f"SELECT CAST(s['b'] AS INT) AS k, COUNT(*) AS n "
+        f"FROM {name} GROUP BY s['b'] ORDER BY k NULLS LAST"
+    ).to_pylist()
+    assert grouped == [{"k": 1, "n": 1}, {"k": None, "n": 2}]
+
+    # 2. GooseDB INSERT, UPDATE, DELETE, MERGE, and OPTIMIZE on the typed nested Iceberg table.
+    rest.sql(
+        f"INSERT INTO {name} VALUES "
+        "(4, PARSE_JSON('{\"b\":4,\"a\":\"w\"}'), PARSE_JSON('{\"4\":\"four\"}'), PARSE_JSON('[4,5]'))"
+    )
+    rest.sql(
+        f"UPDATE {name} "
+        "SET s = PARSE_JSON('{\"b\":20,\"a\":\"y2\"}'), m = PARSE_JSON('{\"20\":\"twenty\"}') "
+        "WHERE id = 2"
+    )
+    rest.sql(f"DELETE FROM {name} WHERE id = 3")
+    rest.sql(
+        f"MERGE INTO {name} t "
+        "USING (SELECT 1 AS id UNION ALL SELECT 5) src ON t.id = src.id "
+        "WHEN MATCHED THEN UPDATE SET l = PARSE_JSON('[10,20]') "
+        "WHEN NOT MATCHED THEN INSERT (id, s, m, l) VALUES "
+        "(src.id, PARSE_JSON('{\"b\":null,\"a\":\"five\"}'), PARSE_JSON('{\"5\":\"five\"}'), PARSE_JSON('[]'))"
+    )
+    rest.sql(f"OPTIMIZE TABLE {name} (DATA, FORCE)")
+
+    # 3. PyIceberg reads back exact typed values and PyArrow confirms Parquet schema,
+    #    declared struct order (b before a!), and nested PARQUET:field_id metadata.
+    table.refresh()
+    rows = sorted(pyiceberg_rows(table), key=lambda r: r["id"])
+    assert rows == [
+        {"id": 1, "s": {"b": 1, "a": "x"}, "m": [(1, "one")], "l": [10, 20]},
+        {"id": 2, "s": {"b": 20, "a": "y2"}, "m": [(20, "twenty")], "l": []},
+        {"id": 4, "s": {"b": 4, "a": "w"}, "m": [(4, "four")], "l": [4, 5]},
+        {"id": 5, "s": {"b": None, "a": "five"}, "m": [(5, "five")], "l": []},
+    ]
+    tasks = list(table.scan().plan_files())
+    assert len(tasks) == 1
+    with table.io.new_input(tasks[0].file.file_path).open() as stream:
+        pf = pq.ParquetFile(stream)
+        arrow_s = pf.schema_arrow
+        def fid(field_name):
+            return str(assigned.find_field(field_name).field_id).encode()
+        s_field = arrow_s.field("s")
+        assert pa.types.is_struct(s_field.type)
+        assert [f.name for f in s_field.type] == ["b", "a"]
+        assert s_field.metadata[b"PARQUET:field_id"] == fid("s")
+        assert s_field.type.field("b").metadata[b"PARQUET:field_id"] == fid("s.b")
+        assert s_field.type.field("a").metadata[b"PARQUET:field_id"] == fid("s.a")
+        m_field = arrow_s.field("m")
+        assert pa.types.is_map(m_field.type)
+        assert pa.types.is_int32(m_field.type.key_type)
+        assert pa.types.is_string(m_field.type.item_type) or pa.types.is_large_string(
+            m_field.type.item_type
+        )
+        assert m_field.metadata[b"PARQUET:field_id"] == fid("m")
+        l_field = arrow_s.field("l")
+        assert pa.types.is_list(l_field.type)
+        assert pa.types.is_int32(l_field.type.value_type)
+        assert l_field.metadata[b"PARQUET:field_id"] == fid("l")

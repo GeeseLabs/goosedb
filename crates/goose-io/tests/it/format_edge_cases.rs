@@ -5116,27 +5116,51 @@ mod iceberg_tables {
                 .collect::<BTreeSet<_>>()
         };
         let before = artifacts();
-        for error in [
-            goose_io::plan_data_compaction(&fx.dir, &config).unwrap_err(),
-            goose_io::execute_compaction_group(&task).unwrap_err(),
-            goose_io::commit_data_compaction(&plan, vec![output]).unwrap_err(),
-        ] {
-            assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
-            assert!(
-                error.message.contains("nested Iceberg column 'payload'"),
-                "{error}"
-            );
-        }
-        assert!(!task.staging_dir.exists());
+        // Stale flat-staged output must still be rejected when committed against the restored
+        // nested schema, while fresh Parquet compaction succeeds and preserves the typed struct.
+        let stale_err = goose_io::commit_data_compaction(&plan, vec![output]).unwrap_err();
+        assert!(
+            matches!(
+                stale_err.code,
+                goose_ir::ErrorCode::CasConflict
+                    | goose_ir::ErrorCode::DataCorruption
+                    | goose_ir::ErrorCode::Internal
+            ),
+            "{stale_err}"
+        );
         assert!(!staged.staging_dir.exists());
         assert_eq!(artifacts(), before);
+
+        let nested_plan = goose_io::plan_data_compaction(&fx.dir, &config).unwrap();
+        assert_eq!(nested_plan.groups.len(), 1);
+        let nested_task = compaction_task(&nested_plan, &nested_plan.groups[0], &config);
+        let nested_out = goose_io::execute_compaction_group(&nested_task).unwrap();
+        assert_eq!(nested_out.rows_written, 1);
+        let report = goose_io::commit_data_compaction(&nested_plan, vec![nested_out]).unwrap();
+        assert_eq!(report.files_rewritten, 1);
+        assert!(!task.staging_dir.exists());
+
         let after = IcebergTableMetadata::load_from_table_dir(&fx.dir).unwrap();
-        assert_eq!(after.current_snapshot_id, Some(1));
-        assert_eq!(after.snapshots.len(), 1);
+        assert_eq!(after.snapshots.len(), 2);
         let payload = goose_ir::variant::parse_json(r#"{"n":7}"#).unwrap();
         assert_eq!(
             scan(&fx.open(None), None, &[]),
             [vec![long(123), ScalarValue::Variant(payload)]]
+        );
+
+        // `.goose` data format still rejects nested Iceberg compaction fail-closed.
+        let mut goose_meta = IcebergTableMetadata::load_from_table_dir(&fx.dir).unwrap();
+        goose_meta
+            .properties
+            .insert("write.format.default".into(), "goose".into());
+        publish_metadata(&fx.dir, &goose_meta);
+        let goose_err = goose_io::plan_data_compaction(&fx.dir, &config).unwrap_err();
+        assert_eq!(goose_err.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(
+            goose_err
+                .message
+                .contains("nested Iceberg column 'payload'"),
+            "{goose_err}"
         );
     }
 

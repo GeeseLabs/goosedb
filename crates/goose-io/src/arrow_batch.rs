@@ -354,6 +354,22 @@ pub fn to_record_batch(
                 slices,
                 arena,
                 nulls,
+            } if matches!(
+                field.data_type(),
+                ArrowDataType::Struct(_) | ArrowDataType::List(_) | ArrowDataType::Map(_, _)
+            ) =>
+            {
+                crate::iceberg::nested_parquet::variant_vector_to_arrow_array(
+                    field,
+                    slices.as_slice(),
+                    arena.as_slice(),
+                    nulls.as_ref(),
+                )?
+            }
+            FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
             } => {
                 let slice = slices.as_slice();
                 let arena_s = arena.as_slice();

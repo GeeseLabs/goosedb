@@ -83,7 +83,53 @@ impl StructFilter {
 #[derive(Default)]
 pub struct StructFilters {
     pub pushdown: Vec<StructFilter>,
+    extra_paths: Vec<(usize, Vec<String>)>,
     opaque_roots: HashSet<usize>,
+}
+
+fn record_filter_uses(
+    expr: &Expr,
+    schema: &Schema,
+    extra_paths: &mut Vec<(usize, Vec<String>)>,
+    opaque_roots: &mut HashSet<usize>,
+) {
+    if let Some((column @ Expr::Column { .. }, path, _)) = expr.exact_variant_path()
+        && let Some(root) = goose_ir::properties::column_slot(column, schema)
+    {
+        if !path.is_empty() {
+            extra_paths.push((root, path));
+        } else {
+            opaque_roots.insert(root);
+        }
+        return;
+    }
+    match expr {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner)
+            if matches!(inner.as_ref(), Expr::Column { .. }) => {}
+        Expr::Column { .. } => {
+            if let Some(root) = goose_ir::properties::column_slot(expr, schema) {
+                opaque_roots.insert(root);
+            }
+        }
+        Expr::ScalarSubquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::OuterColumn { .. } => {
+            let mut referenced = HashSet::new();
+            expr.referenced_columns(&mut referenced);
+            opaque_roots.extend(
+                referenced
+                    .drain()
+                    .filter_map(|column| schema.index_of(&column)),
+            );
+        }
+        _ => {
+            let _ = expr.any_child(|child| {
+                record_filter_uses(child, schema, extra_paths, opaque_roots);
+                false
+            });
+        }
+    }
 }
 
 pub fn static_filters(meta: &ParquetMetaData, schema: &Schema, filters: &[Expr]) -> StructFilters {
@@ -93,7 +139,6 @@ pub fn static_filters(meta: &ParquetMetaData, schema: &Schema, filters: &[Expr])
         .root_schema()
         .get_fields();
     let mut result = StructFilters::default();
-    let mut referenced = HashSet::new();
     for expr in filters
         .iter()
         .cloned()
@@ -102,11 +147,11 @@ pub fn static_filters(meta: &ParquetMetaData, schema: &Schema, filters: &[Expr])
         if let Some(filter) = parse_filter(&expr, schema, roots) {
             result.pushdown.push(filter);
         } else {
-            expr.referenced_columns(&mut referenced);
-            result.opaque_roots.extend(
-                referenced
-                    .drain()
-                    .filter_map(|column| schema.index_of(&column)),
+            record_filter_uses(
+                &expr,
+                schema,
+                &mut result.extra_paths,
+                &mut result.opaque_roots,
             );
         }
     }
@@ -233,7 +278,14 @@ pub fn project_leaves(
             .pushdown
             .iter()
             .filter(|filter| filter.root == root)
-            .map(|filter| &filter.fields);
+            .map(|filter| &filter.fields)
+            .chain(
+                field_filters
+                    .extra_paths
+                    .iter()
+                    .filter(|(col, _)| *col == root)
+                    .map(|(_, path)| path),
+            );
         for path in explicit.into_iter().flatten().chain(inferred_paths) {
             for &leaf in &root_leaves {
                 let column = parquet.column(leaf);

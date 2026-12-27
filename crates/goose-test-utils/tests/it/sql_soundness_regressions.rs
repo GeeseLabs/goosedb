@@ -223,3 +223,223 @@ WHERE cnt <> 8
         );
     }
 }
+
+#[test]
+fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
+    use goose_dataframe::SessionContext;
+    use goose_dataframe::internal::SqlOutput;
+    use goose_io::IcebergTableSource;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_io::iceberg::metadata::path_to_file_uri;
+    use goose_ir::DataType;
+    use goose_ir::ScalarValue;
+
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("nested_tbl");
+    std::fs::create_dir_all(table_dir.join("metadata")).unwrap();
+
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        identifier_field_ids: Vec::new(),
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "s".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "struct",
+                    "fields": [
+                        {"id": 3, "name": "b", "required": false, "type": "int"},
+                        {"id": 4, "name": "a", "required": false, "type": "string"}
+                    ]
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 5,
+                name: "m".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "map",
+                    "key-id": 6,
+                    "key": "int",
+                    "value-id": 7,
+                    "value": "string",
+                    "value-required": false
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 8,
+                name: "l".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "list",
+                    "element-id": 9,
+                    "element": "int",
+                    "element-required": false
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let meta_json = serde_json::json!({
+        "format-version": 3,
+        "table-uuid": "00000000-0000-0000-0000-000000001010",
+        "location": path_to_file_uri(&table_dir).unwrap(),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1,
+        "last-column-id": 9,
+        "current-schema-id": 0,
+        "schemas": [ice_schema],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {},
+        "next-row-id": 0
+    });
+    std::fs::write(
+        table_dir.join("metadata").join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&meta_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(table_dir.join("metadata").join("version-hint.text"), "1").unwrap();
+
+    let mut ctx = SessionContext::new();
+    ctx.register_iceberg("nested_tbl", &table_dir, None)
+        .unwrap();
+    let run_rows = |ctx: &mut SessionContext, sql: &str| -> Vec<Vec<ScalarValue>> {
+        let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {
+            panic!("expected rows for {sql}");
+        };
+        batches
+            .iter()
+            .flat_map(|b| {
+                let c = b.compact();
+                (0..c.num_rows).map(move |r| c.get_row(r))
+            })
+            .collect()
+    };
+
+    // 1. SQL INSERT writes typed nested Parquet columns matching the target IcebergSchema.
+    ctx.execute_etl_sql(
+        "INSERT INTO nested_tbl VALUES \
+         (1, PARSE_JSON('{\"b\":1,\"a\":\"x\"}'), PARSE_JSON('{\"1\":\"one\"}'), PARSE_JSON('[1,2,3]')), \
+         (2, PARSE_JSON('{\"b\":null,\"a\":\"y\"}'), PARSE_JSON('{\"10\":\"ten\"}'), PARSE_JSON('[]')), \
+         (3, NULL, NULL, NULL)",
+    )
+    .unwrap();
+
+    // 2. Pillar 1: GROUP BY s['b'] collapses {"b": null} and s IS NULL into one NULL group on BOTH
+    //    read_iceberg and direct read_parquet of the written file!
+    let expected_groups = vec![
+        vec![ScalarValue::Int32(1), ScalarValue::Int64(1)],
+        vec![ScalarValue::Null(DataType::Int32), ScalarValue::Int64(2)],
+    ];
+    let ice_grouped = run_rows(
+        &mut ctx,
+        "SELECT s['b']::INT AS k, COUNT(*) AS n FROM nested_tbl GROUP BY s['b'] ORDER BY k NULLS LAST",
+    );
+    assert_eq!(ice_grouped, expected_groups);
+
+    let src = IcebergTableSource::open("nested_check", &table_dir, None).unwrap();
+    let pq_glob = format!("{}/data/**/*.parquet", table_dir.to_str().unwrap());
+    let pq_grouped = run_rows(
+        &mut ctx,
+        &format!(
+            "SELECT s['b']::INT AS k, COUNT(*) AS n FROM read_parquet('{pq_glob}') GROUP BY s['b'] ORDER BY k NULLS LAST"
+        ),
+    );
+    assert_eq!(
+        pq_grouped,
+        expected_groups,
+        "data_files={:?}",
+        src.data_files()
+            .iter()
+            .map(|f| (&f.file_path, f.record_count))
+            .collect::<Vec<_>>()
+    );
+
+    // Single-element array subscript normalizes JSON null to SQL NULL while slices preserve it.
+    let sub_check = run_rows(
+        &mut ctx,
+        "SELECT PARSE_JSON('[null, 1]')[1] IS NULL, TO_JSON(PARSE_JSON('[null, 1]')[1:2])",
+    );
+    assert_eq!(
+        sub_check,
+        vec![vec![
+            ScalarValue::Boolean(true),
+            ScalarValue::Utf8("[null,1]".into()),
+        ]]
+    );
+
+    // 3. Full SQL UPDATE, DELETE, MERGE INTO, and OPTIMIZE on the typed nested Iceberg table.
+    ctx.execute_etl_sql(
+        "UPDATE nested_tbl SET s = PARSE_JSON('{\"b\":20,\"a\":\"y2\"}'), m = PARSE_JSON('{\"20\":\"twenty\"}') WHERE id = 2",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("DELETE FROM nested_tbl WHERE id = 3")
+        .unwrap();
+    ctx.execute_etl_sql(
+        "MERGE INTO nested_tbl t USING (SELECT 1 AS id UNION ALL SELECT 4) src ON t.id = src.id \
+         WHEN MATCHED THEN UPDATE SET l = PARSE_JSON('[10,20]') \
+         WHEN NOT MATCHED THEN INSERT (id, s, m, l) VALUES (src.id, PARSE_JSON('{\"b\":40,\"a\":\"w\"}'), PARSE_JSON('{\"4\":\"four\"}'), PARSE_JSON('[4,5]'))",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("OPTIMIZE TABLE nested_tbl (DATA, FORCE)")
+        .unwrap();
+
+    let final_rows = run_rows(
+        &mut ctx,
+        "SELECT id, s['b']::INT, s['a']::VARCHAR, m['1']::VARCHAR, m['20']::VARCHAR, l[1]::INT \
+         FROM nested_tbl ORDER BY id",
+    );
+    assert_eq!(
+        final_rows,
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int32(1),
+                ScalarValue::Utf8("x".into()),
+                ScalarValue::Utf8("one".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Int32(10),
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Int32(20),
+                ScalarValue::Utf8("y2".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("twenty".into()),
+                ScalarValue::Null(DataType::Int32),
+            ],
+            vec![
+                ScalarValue::Int64(4),
+                ScalarValue::Int32(40),
+                ScalarValue::Utf8("w".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Int32(4),
+            ],
+        ]
+    );
+}

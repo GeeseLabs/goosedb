@@ -510,7 +510,9 @@ pub(super) fn validate_output_spec(
     // Workers also load their own table metadata independently of planning.
     validate_maintenance_version(metadata)?;
     let schema = metadata.current_schema()?;
-    reject_nested_fields(&schema.fields)?;
+    if metadata.write_data_format()? == crate::iceberg::metadata::IcebergDataFormat::Goose {
+        reject_nested_fields(&schema.fields)?;
+    }
     reject_nanosecond_fields(&schema.fields)?;
     let spec = partition_spec(metadata, id)?;
     let lookup_schema = partition_lookup_schema(schema, &metadata.schemas, spec);
