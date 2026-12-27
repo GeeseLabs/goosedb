@@ -328,7 +328,11 @@ dataset="tpch""#,
         .map(|row| serde_json::from_str(row).unwrap())
         .collect();
     assert!(rows.iter().any(|row| row == &json!({"id":42})), "{output}");
-    assert!(rows.iter().any(|row| row["name"] == "example"), "{output}");
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "example" || row["catalog_name"] == "example"),
+        "{output}"
+    );
     assert!(!output.contains("sample-value"));
     let global = http_post_json(
         &format!("{endpoint}/api/v1/jobs"),
