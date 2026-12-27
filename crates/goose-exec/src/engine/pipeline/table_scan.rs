@@ -300,6 +300,18 @@ pub(super) fn run_table_source<'a>(
         ScanMorsels::Deferred(_) if ordered => 1,
         ScanMorsels::Deferred(cursor) => num_drivers.min(cursor.estimated_splits()).max(1),
     };
+    // Bound concurrent Parquet/table scan drivers proportionally to an explicit `MemoryPool` cap
+    // (`128 MiB` per concurrent scan driver beyond the first 2) so high-core-count machines do
+    // not multiply unaccounted page-decode buffers past `1.5x memory_limit`, while preserving at
+    // least 2-way scan concurrency whenever `effective_drivers >= 2`.
+    let effective_drivers = match ctx.memory_pool.as_ref().filter(|p| p.is_bounded()) {
+        Some(p) if effective_drivers > 2 => {
+            const SCAN_DRIVER_MEM_BUDGET_BYTES: usize = 128 << 20;
+            let mem_cap = (p.limit_bytes() / SCAN_DRIVER_MEM_BUDGET_BYTES).max(2);
+            effective_drivers.min(mem_cap)
+        }
+        _ => effective_drivers,
+    };
     let target_bytes = ctx.stage_split_policy.as_ref().map_or_else(
         || ctx.config.target_morsel_bytes(),
         |p| p.target_morsel_bytes,
@@ -768,8 +780,13 @@ pub(super) fn run_table_source<'a>(
     // Count through publication so a peer cannot retire in that interval.
     let unclaimed = std::sync::atomic::AtomicUsize::new(morsels.len());
     let aborted = std::sync::atomic::AtomicBool::new(false);
-    let allow_lookahead =
-        !ordered && !has_limit && !matches!(sink_kind, PipelineSinkKind::Branch { .. });
+    let allow_lookahead = !ordered
+        && !has_limit
+        && !matches!(sink_kind, PipelineSinkKind::Branch { .. })
+        && ctx
+            .memory_pool
+            .as_ref()
+            .is_none_or(|p| !p.is_bounded() || p.available_bytes() >= p.limit_bytes() / 2);
     let lookahead_tail_cutoff = effective_drivers.saturating_mul(2);
     let fair_rows = morsels
         .iter()

@@ -210,6 +210,36 @@ pub fn validate_column_chunk<R: parquet::file::reader::ChunkReader>(
     validate_fallback_chunk(column, rg_rows, &slice)
 }
 
+/// Opens a streaming, page-validated [`ColumnReader`] directly over a random-access
+/// [`parquet::file::reader::ChunkReader`] without materializing the entire compressed column
+/// chunk in memory at once.
+pub fn open_chunk_reader_column<R: parquet::file::reader::ChunkReader + 'static>(
+    rg_meta: &RowGroupMetaData,
+    col_idx: usize,
+    reader: Arc<R>,
+) -> exn::Result<ColumnReader, IoError> {
+    let column = rg_meta.column(col_idx);
+    let rg_rows = row_group_rows(rg_meta)?;
+    let page_reader = SerializedPageReader::new_with_properties(
+        reader,
+        column,
+        rg_rows,
+        None,
+        shared_reader_properties(),
+    )
+    .map_err(crate::parquet_error_to_io)?;
+    let pages = CheckedPages {
+        inner: Box::new(page_reader),
+        descr: column.column_descr_ptr(),
+        rows: rg_rows,
+        checks: PageChecks::default(),
+    };
+    Ok(get_column_reader(
+        column.column_descr_ptr(),
+        Box::new(pages),
+    ))
+}
+
 pub fn open_slice_column_reader(
     rg_meta: &RowGroupMetaData,
     col_idx: usize,

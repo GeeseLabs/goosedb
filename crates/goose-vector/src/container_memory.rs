@@ -45,6 +45,8 @@ struct ProcessCharges {
     idle_buffers: CachePadded<AtomicUsize>,
     worker_limits: Mutex<Vec<usize>>,
     largest_worker: CachePadded<AtomicUsize>,
+    query_limits: Mutex<Vec<usize>>,
+    smallest_query_limit: CachePadded<AtomicUsize>,
 }
 
 impl ProcessCharges {
@@ -62,7 +64,35 @@ impl ProcessCharges {
             idle_buffers: CachePadded(AtomicUsize::new(0)),
             worker_limits: Mutex::new(Vec::new()),
             largest_worker: CachePadded(AtomicUsize::new(0)),
+            query_limits: Mutex::new(Vec::new()),
+            smallest_query_limit: CachePadded(AtomicUsize::new(usize::MAX)),
         }
+    }
+}
+
+/// RAII registration of an active bounded query `MemoryPool` cap so idle scan/decoder buffer
+/// pools stay proportional to the active query `memory_limit` rather than host RAM.
+#[derive(Debug)]
+pub struct QueryMemoryLimitGuard {
+    limit: usize,
+    charged: Arc<ProcessCharges>,
+}
+
+impl Drop for QueryMemoryLimitGuard {
+    fn drop(&mut self) {
+        let mut limits = self
+            .charged
+            .query_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(idx) = limits.iter().position(|&n| n == self.limit) {
+            limits.swap_remove(idx);
+        }
+        let next = limits.iter().copied().min().unwrap_or(usize::MAX);
+        self.charged
+            .smallest_query_limit
+            .0
+            .store(next, Ordering::Release);
     }
 }
 
@@ -160,14 +190,39 @@ impl ContainerMemory {
         child
     }
 
+    /// Registers an active bounded query memory limit so process-wide idle scan/decode buffer
+    /// pools scale down to match the tightest active query cap rather than hoarding a fraction
+    /// of total host RAM.
+    pub fn register_query_limit(&self, limit: usize) -> Option<QueryMemoryLimitGuard> {
+        if limit >= self.limit {
+            return None;
+        }
+        let charged = &self.charged;
+        let mut limits = charged
+            .query_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        limits.push(limit);
+        charged
+            .smallest_query_limit
+            .0
+            .fetch_min(limit, Ordering::Release);
+        drop(limits);
+        Some(QueryMemoryLimitGuard {
+            limit,
+            charged: Arc::clone(charged),
+        })
+    }
+
     /// Retained scan buffers use a small part of runtime headroom, shared by all
-    /// threads and databases on this host. They cannot consume query reservations.
+    /// threads and databases on this host. When an explicit query `memory_limit` is active
+    /// below the host envelope, retention is bounded proportionally to that query cap so idle
+    /// DMA/Parquet buffers never inflate process RSS past the configured limit.
     pub fn try_retain_buffer(budget: Option<Self>, bytes: usize) -> Option<RetainedBuffer> {
         if let Some(host) = &budget {
-            let reserve = |used: usize| {
-                used.checked_add(bytes)
-                    .filter(|&sum| sum <= host.limit / 32)
-            };
+            let active_query_cap = host.charged.smallest_query_limit.0.load(Ordering::Acquire);
+            let cap = host.limit.min(active_query_cap) / 32;
+            let reserve = |used: usize| used.checked_add(bytes).filter(|&sum| sum <= cap);
             host.charged
                 .idle_buffers
                 .0

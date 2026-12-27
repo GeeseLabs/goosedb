@@ -24,6 +24,7 @@ pub mod io_scheduler;
 mod scan_budget;
 pub mod spill_workspace;
 pub use container_memory::ContainerMemory;
+pub use container_memory::QueryMemoryLimitGuard;
 pub use container_memory::RetainedBuffer;
 pub use deadline::QueryDeadline;
 pub use scan_budget::FragmentAttempt;

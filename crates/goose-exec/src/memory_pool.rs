@@ -74,6 +74,7 @@ pub struct MemoryPool {
     inherit_arbiter: bool,
     limit_bytes: usize,
     container: Option<goose_vector::ContainerMemory>,
+    _query_limit_guard: Option<goose_vector::QueryMemoryLimitGuard>,
     parent: Option<Arc<MemoryPool>>,
     slabs: Box<[SlabShard; SLAB_SHARDS]>,
     reserved_bytes: CachePadded<AtomicUsize>,
@@ -105,9 +106,13 @@ impl MemoryPool {
         let limit_bytes = container
             .as_ref()
             .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit()));
+        let query_limit_guard = container
+            .as_ref()
+            .and_then(|budget| budget.register_query_limit(limit_bytes));
         Arc::new(Self {
             limit_bytes,
             container,
+            _query_limit_guard: query_limit_guard,
             spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
             inherit_arbiter: false,
             parent: None,
@@ -168,6 +173,7 @@ impl MemoryPool {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
             container: None,
+            _query_limit_guard: None,
             spill_arbiter,
             inherit_arbiter,
             parent: Some(self.clone()),

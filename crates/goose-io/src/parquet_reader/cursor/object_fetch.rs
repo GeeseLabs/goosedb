@@ -223,6 +223,18 @@ impl ParquetMorselCursor {
         match &self.backend {
             CursorBackend::Local { pread, .. } => {
                 let (start, len) = self.checked_col_byte_range(col_idx)?;
+                // Under a bounded scan window, stream large local column chunks one page at a
+                // time via `PreadFile` instead of pinning the full compressed chunk in RAM across
+                // every concurrent driver.
+                let col_budget =
+                    (self.max_window_bytes / self.proj_indices.len().max(1)).max(256 * 1024);
+                if self.max_window_bytes < usize::MAX && len > col_budget {
+                    return goose_parquet::decoder::fallback::open_chunk_reader_column(
+                        rg,
+                        col_idx,
+                        Arc::new(pread.clone()),
+                    );
+                }
                 open_slice_column_reader(rg, col_idx, pread.read_column_chunk(start, len)?)
             }
             CursorBackend::Object { .. } => Err(exn::Exn::new(IoError::internal(format!(

@@ -443,13 +443,26 @@ impl ParquetMorselCursor {
                         let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
                         let mut ring = ring_arc.lock();
                         if ring.should_use_uring(pread, first_offset) {
+                            let resident: usize = self
+                                .whole_fetched
+                                .values()
+                                .map(|c| c.data().len())
+                                .chain(
+                                    prefetched
+                                        .iter()
+                                        .flat_map(|m| m.values().map(|c| c.data().len())),
+                                )
+                                .fold(0usize, usize::saturating_add);
                             let budget = if self.max_window_bytes == usize::MAX {
                                 0
                             } else {
-                                self.max_window_bytes
+                                self.max_window_bytes.saturating_sub(resident)
                             };
-                            let fetched = ring.read_ranges_blocking(pread, reqs, budget, false)?;
-                            self.whole_fetched.extend(fetched);
+                            if self.max_window_bytes == usize::MAX || budget > 0 {
+                                let fetched =
+                                    ring.read_ranges_blocking(pread, reqs, budget, false)?;
+                                self.whole_fetched.extend(fetched);
+                            }
                         }
                     }
                 }
