@@ -13,15 +13,19 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::schema::types::ColumnDescriptor;
@@ -164,6 +168,83 @@ fn row_locator_source(ice_field: &IcebergField, df: &DataFileEntry) -> Option<Fi
         }),
         _ => None,
     }
+}
+
+/// Native `ParquetMorsel` projection plan built strictly from Iceberg `field_id`
+/// mappings, independent of physical column ordinals, dropped columns, renames, or
+/// unprojected evolved columns.
+pub(super) struct DirectParquetPlan {
+    pub(super) file_schema: Arc<Schema>,
+    pub(super) projection: Arc<[usize]>,
+    pub(super) is_identity: bool,
+}
+
+/// Builds a native `ParquetMorsel` direct projection plan when every output column and
+/// every column referenced by `filters` / `runtime_filters` resolves via Iceberg `field_id`
+/// to `FileColumnSource::Direct { file_col_idx }` in a flat Parquet file.
+pub(super) fn build_direct_parquet_plan(
+    meta: &ParquetMetaData,
+    table_schema: &Schema,
+    column_sources: &[FileColumnSource],
+    proj_indices: &[usize],
+    filters: &[Expr],
+    runtime_filters: &[RuntimeFilter],
+) -> Option<DirectParquetPlan> {
+    if crate::parquet_variant::has_nested_parquet_fields(meta) {
+        return None;
+    }
+    let pq_cols = meta.file_metadata().schema_descr().columns();
+    let mut needed: HashSet<usize> = proj_indices.iter().copied().collect();
+    for expr in filters {
+        let mut ids = HashSet::new();
+        expr.referenced_column_ids(&mut ids);
+        for id in ids {
+            needed.insert(table_schema.index_of_id(id)?);
+        }
+        let mut names = HashSet::new();
+        expr.referenced_columns(&mut names);
+        for name in names {
+            needed.insert(table_schema.index_of(&name)?);
+        }
+    }
+    for rf in runtime_filters {
+        let idx = table_schema.index_of(&rf.column_name).or_else(|| {
+            table_schema
+                .fields
+                .iter()
+                .position(|f| f.name.eq_ignore_ascii_case(&rf.column_name))
+        })?;
+        needed.insert(idx);
+    }
+    let direct_col = |ti: usize| match column_sources.get(ti)? {
+        FileColumnSource::Direct { file_col_idx } if *file_col_idx < pq_cols.len() => {
+            Some(*file_col_idx)
+        }
+        _ => None,
+    };
+    for &ti in &needed {
+        direct_col(ti)?;
+    }
+    let mapped_proj: Vec<usize> = proj_indices
+        .iter()
+        .map(|&ti| direct_col(ti))
+        .collect::<Option<_>>()?;
+    let is_identity = pq_cols.len() >= table_schema.len()
+        && needed.iter().all(|&ti| direct_col(ti) == Some(ti))
+        && (0..table_schema.len()).all(|ti| direct_col(ti) == Some(ti));
+
+    let mut fields: Vec<Field> = (0..pq_cols.len())
+        .map(|j| Field::new(format!("\0__goose_unmapped_{j}"), DataType::Null, true))
+        .collect();
+    for &ti in &needed {
+        let file_col_idx = direct_col(ti)?;
+        fields[file_col_idx] = table_schema.field(ti).clone();
+    }
+    Some(DirectParquetPlan {
+        file_schema: Arc::new(Schema::new(fields)),
+        projection: Arc::from(mapped_proj),
+        is_identity,
+    })
 }
 
 pub(super) fn build_file_column_mapping(
@@ -383,15 +464,15 @@ pub(super) fn lineage_source(
     }
 }
 
-/// A column the data file does not store: its identity partition value, its v3
-/// `initial-default`, or NULL when the column is optional.
-pub fn absent_column_source(
+/// Resolves an identity-partition constant value for `ice_field` from `df.partition` when
+/// `part_spec` maps `ice_field.id` via an `identity` transform.
+pub(super) fn identity_partition_value(
     field: &goose_ir::Field,
     ice_field: &IcebergField,
     df: &DataFileEntry,
     part_spec: Option<&PartitionSpec>,
-) -> exn::Result<FileColumnSource, IoError> {
-    let part_const = part_spec
+) -> Option<exn::Result<ScalarValue, IoError>> {
+    part_spec
         .and_then(|ps| {
             ps.fields
                 .iter()
@@ -403,14 +484,24 @@ pub fn absent_column_source(
         })
         .map(|val_opt| match val_opt {
             Some(sv) => sv.cast_to(&field.data_type).map_err(|e| {
-                IoError::cas_conflict(format!(
+                exn::Exn::new(IoError::cas_conflict(format!(
                     "Failed to cast Iceberg partition value for column '{}' in '{}': {e}",
                     ice_field.name, df.file_path
-                ))
+                )))
             }),
             None => Ok(ScalarValue::Null(field.data_type.clone())),
         })
-        .transpose()?;
+}
+
+/// A column the data file does not store: its identity partition value, its v3
+/// `initial-default`, or NULL when the column is optional.
+pub fn absent_column_source(
+    field: &goose_ir::Field,
+    ice_field: &IcebergField,
+    df: &DataFileEntry,
+    part_spec: Option<&PartitionSpec>,
+) -> exn::Result<FileColumnSource, IoError> {
+    let part_const = identity_partition_value(field, ice_field, df, part_spec).transpose()?;
     if let Some(sv) = part_const {
         Ok(FileColumnSource::Constant(sv))
     } else if let Some(default_json) = &ice_field.initial_default {

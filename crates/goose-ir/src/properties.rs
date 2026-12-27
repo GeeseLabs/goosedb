@@ -994,9 +994,10 @@ fn output_schema<S: Clone + From<Schema>>(
 fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
-        LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } | LogicalPlan::WithCtes { .. } => {
-            true
-        }
+        LogicalPlan::Values { .. }
+        | LogicalPlan::Limit { .. }
+        | LogicalPlan::WithCtes { .. }
+        | LogicalPlan::Union { .. } => true,
         LogicalPlan::Filter { predicate, .. } => predicate.is_infallible(),
         LogicalPlan::Project { exprs, .. } => exprs.iter().all(Expr::is_infallible),
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),

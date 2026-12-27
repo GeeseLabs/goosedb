@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 1550
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -39,7 +40,7 @@ subset mask=4 rows=50 source=exact(catalog):point=50
 subset mask=5 rows=449920.53369963454 source=risk:unknown-key-multiplicity
 subset mask=6 rows=22496.026684981727 source=risk:unknown-key-multiplicity
 subset mask=7 rows=33744040.027472585 source=risk:unknown-key-multiplicity
-candidate basis=0 tree=(0,(1,2)) cost=33933537.62754127
+candidate basis=0 tree=(0,(1,2)) cost=55040447.16472537
 chosen tree=(0,(1,2))
 
 == Final Logical Plan == [verify: ok]

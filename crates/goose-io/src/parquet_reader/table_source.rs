@@ -97,19 +97,23 @@ impl TableSource for ParquetTableSource {
         if projection.is_empty() {
             return Ok(None);
         }
+        let file = self
+            .loaded_file(&m.file_key)
+            .ok_or_else(|| IoError::internal("Missing planned Parquet footer"))?;
+        if !projection.iter().all(|&c| file.is_flat_scalar_root(c)) {
+            return Ok(None);
+        }
+        let leaf_projection: Vec<usize> = projection
+            .iter()
+            .map(|&c| file.root_leaf_ranges[c].start)
+            .collect();
         let pages = match m.plan.as_deref().and_then(|p| p.pages.as_ref()) {
             Some(pages) => pages.clone(),
             None => {
-                let file = self
-                    .loaded_file(&m.file_key)
-                    .ok_or_else(|| IoError::internal("Missing planned Parquet footer"))?;
-                if file.arrow_cache.is_some() {
-                    return Ok(None);
-                }
                 let Some(pages) = file.index_cache.plan(
                     &file.into(),
                     m.row_group_idx,
-                    &projection,
+                    &leaf_projection,
                     None,
                     None,
                     self.object_store_opts.coalesce,
@@ -120,7 +124,7 @@ impl TableSource for ParquetTableSource {
                 pages
             }
         };
-        let Some(first) = pages.columns.get(&projection[0]) else {
+        let Some(first) = pages.columns.get(&leaf_projection[0]) else {
             return Ok(None);
         };
         let start = m.start_row_in_rg;
@@ -131,7 +135,7 @@ impl TableSource for ParquetTableSource {
             .map(|p| p.rows.start)
             .filter(|&row| row >= start + grain && row <= end - grain)
             .filter(|row| {
-                projection.iter().all(|col| {
+                leaf_projection.iter().all(|col| {
                     pages.columns.get(col).is_some_and(|col| {
                         col.binary_search_by_key(row, |page| page.rows.start)
                             .is_ok()

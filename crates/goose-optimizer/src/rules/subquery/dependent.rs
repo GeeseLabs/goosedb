@@ -530,7 +530,7 @@ impl DependentJoin {
                     }
                     goose_ir::JoinKind::Regular(_) => {}
                 }
-                let right_schema = Schema::new(right_fields);
+                let right_schema = Schema::new(right_fields.into_vec());
                 **right = LogicalPlan::Project {
                     input: Box::new(expanded_right),
                     exprs: right_exprs,
@@ -575,7 +575,7 @@ impl DependentJoin {
                         .partition_by
                         .extend(self.fields().map(|f| col_ref(&f)));
                 }
-                let mut fields = input.schema().fields;
+                let mut fields = input.schema().fields.into_vec();
                 fields.extend_from_slice(&original.fields[original.len() - window_exprs.len()..]);
                 *schema = Schema::new(fields);
                 return Ok(super::restore(plan, self.extended(original)));

@@ -484,7 +484,7 @@ fn ie_join_two_inequalities_all_types_nulls_floats_and_join_types() {
         .collect();
     let mut joined_fields = left_schema.fields.clone();
     joined_fields.extend(right_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
 
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
         (
@@ -746,7 +746,7 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
         .collect();
     let mut joined_fields = left_schema.fields.clone();
     joined_fields.extend(right_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
 
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
         (
@@ -997,7 +997,7 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
         .collect();
     let mut eq_joined_fields = eq_left_schema.fields.clone();
     eq_joined_fields.extend(eq_right_schema.fields.iter().cloned());
-    let eq_joined_schema = Schema::new(eq_joined_fields);
+    let eq_joined_schema = Schema::new(eq_joined_fields.into_vec());
     let eq_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
         (
             "eq_l".to_owned(),
@@ -1137,7 +1137,7 @@ fn sort_merge_join_all_six_types_multi_col_nulls_and_many_to_many_spill() {
         .collect();
     let mut joined_fields = left_schema.fields.clone();
     joined_fields.extend(right_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
 
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
         (
@@ -1331,7 +1331,7 @@ fn sort_merge_join_declines_incompatible_order_cleanly() {
     ]);
     let mut fields = l_schema.fields.clone();
     fields.extend(r_schema.fields.iter().cloned());
-    let out_schema = Schema::new(fields);
+    let out_schema = Schema::new(fields.into_vec());
     // Left is ASC NULLS LAST, Right is DESC NULLS LAST -> incompatible -> must stay on HashJoin!
     let plan = PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
@@ -1998,7 +1998,7 @@ fn reg_p0_1_ie_join_multi_equi_non_leading_null_keeps_later_groups() {
         .collect();
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
     let filter = bin_op(
         bin_op(
             col_ref(l_schema.field(2)),
@@ -2514,7 +2514,7 @@ fn reg_p1_2_sort_merge_join_multicore_gating_and_delivered_ordering_propagation(
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
     let presorted_join = PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         left: Box::new(PhysicalPlan::Sort {
@@ -2736,7 +2736,7 @@ fn reg_r2_p0_1_merge_join_left_fast_path_preserves_key_order_for_sort_and_ordere
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
     let left_smj = PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         left: Box::new(PhysicalPlan::Sort {
@@ -2894,7 +2894,7 @@ fn reg_r2_p0_2_merge_join_inner_left_does_not_claim_trailing_sort_columns() {
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
 
     let cfg = ExecutionConfig::default()
         .with_num_drivers(1)
@@ -3134,7 +3134,7 @@ fn reg_r2_p0_3_ie_join_priority_blocks_merge_join_desc_order_propagation() {
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
     let filter = bin_op(
         bin_op(
             col_ref(l_schema.field(1)),
@@ -3261,7 +3261,7 @@ fn reg_r2_p1_1_multicore_declined_merge_join_runs_parallel_hash_join_drivers() {
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
     let presorted_join = PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         left: Box::new(PhysicalPlan::Sort {
@@ -3513,7 +3513,7 @@ fn reg_r3_2_unordered_limit_over_hash_join_probe_clears_ordered_input_and_stays_
     ]);
     let mut joined_fields = l_schema.fields.clone();
     joined_fields.extend(r_schema.fields.iter().cloned());
-    let joined_schema = Schema::new(joined_fields);
+    let joined_schema = Schema::new(joined_fields.into_vec());
 
     // `Limit` over a `HashJoin` whose left is sorted ASC and right is unsorted -> stays on
     // parallel `HashJoinProbe`, so `Limit.ordered_input` MUST be cleared and drivers > 1!
@@ -3689,7 +3689,7 @@ fn bench_d2b_release_suite() {
             low: Box::new(col_ref(r_ie_schema.field(1))),
             high: Box::new(col_ref(r_ie_schema.field(2))),
         }),
-        schema: Schema::new(ie_out_fields),
+        schema: Schema::new(ie_out_fields.into_vec()),
         output_projection: None,
     };
     let t0 = Instant::now();
@@ -3789,7 +3789,7 @@ fn bench_d2b_release_suite() {
     ]);
     let mut smj_out_fields = smj_l_schema.fields.clone();
     smj_out_fields.extend(smj_r_schema.fields.iter().cloned());
-    let smj_out_schema = Schema::new(smj_out_fields);
+    let smj_out_schema = Schema::new(smj_out_fields.into_vec());
     let smj_plan = PhysicalPlan::Sort {
         input: Box::new(PhysicalPlan::HashJoin {
             build_side: BuildSide::Right,

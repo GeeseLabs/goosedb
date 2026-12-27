@@ -174,7 +174,7 @@ fn float_sum_to_unbounded_following_is_linear_and_exact() {
     ]);
     let mut fields = input.fields.clone();
     fields.push(Field::new("s", DataType::Float64, true));
-    let output = Schema::new(fields);
+    let output = Schema::new(fields.into_vec());
     // Half-integers keep every partial sum exact. The leading NaN must not
     // reach any frame that excludes it, as it would after a subtraction.
     let value = |i: usize| {

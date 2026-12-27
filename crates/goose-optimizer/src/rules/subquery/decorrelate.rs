@@ -282,7 +282,7 @@ impl Rewrite {
             LogicalPlan::Project {
                 input: Box::new(plan),
                 exprs,
-                schema: Schema::new(fields),
+                schema: Schema::new(fields.into_vec()),
             },
             present,
         )
@@ -377,7 +377,7 @@ impl Rewrite {
                         child.plan = LogicalPlan::distinct(LogicalPlan::Project {
                             input: Box::new(child.plan),
                             exprs,
-                            schema: Schema::new(fields),
+                            schema: Schema::new(fields.into_vec()),
                         });
                         return Ok(child);
                     }
@@ -650,7 +650,7 @@ impl Rewrite {
         child.plan = LogicalPlan::Project {
             input: Box::new(child.plan),
             exprs,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         };
         Ok(child)
     }
@@ -718,7 +718,7 @@ impl Rewrite {
             group_exprs,
             grouping_sets: Vec::new(),
             aggr_exprs,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         };
         Ok(child)
     }
@@ -923,7 +923,7 @@ impl Rewrite {
             right: Box::new(right.take()),
             kind: kind.clone(),
             condition: condition.take(),
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         };
         Ok(child)
     }

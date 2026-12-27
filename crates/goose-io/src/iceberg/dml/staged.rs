@@ -462,7 +462,7 @@ fn staging_writer<'a>(
         ));
     }
     let expected_batch_schema = if has_trailing_row_id {
-        let mut fields = schema.fields.clone();
+        let mut fields = schema.fields.to_vec();
         fields.push(goose_ir::Field::new(
             "_row_id",
             goose_ir::DataType::Int64,

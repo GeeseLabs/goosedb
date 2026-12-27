@@ -576,7 +576,7 @@ fn run_window_reference(
 ) -> Vec<Vec<ScalarValue>> {
     let mut out_fields = input.fields.clone();
     out_fields.push(Field::new("rk", DataType::Int64, false));
-    let out_schema = Schema::new(out_fields);
+    let out_schema = Schema::new(out_fields.into_vec());
     let config = ExecutionConfig::default().with_num_drivers(2);
     // Run unbounded exact window, then filter `rk <= limit` as the ground-truth oracle.
     let full = execute_batches_with_pool(
@@ -738,7 +738,7 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
 
             let mut out_fields = schema.fields.clone();
             out_fields.push(Field::new("rk", DataType::Int64, false));
-            let out_schema = Schema::new(out_fields);
+            let out_schema = Schema::new(out_fields.into_vec());
             let actual_batches = execute_batches_with_pool(
                 &reduced,
                 &schema,
@@ -793,7 +793,7 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
     assert_eq!(tight_pool.reserved_bytes(), 0);
     let mut out_fields = schema.fields.clone();
     out_fields.push(Field::new("rk", DataType::Int64, false));
-    let out_schema = Schema::new(out_fields);
+    let out_schema = Schema::new(out_fields.into_vec());
     let actual_batches = execute_batches_with_pool(
         &reduced,
         &schema,
@@ -1047,7 +1047,7 @@ fn non_monotonic_calendar_month_range_frames_match_exact() {
     out_fields.push(Field::new("mn", DataType::Float64, true));
     out_fields.push(Field::new("mx", DataType::Float64, true));
     out_fields.push(Field::new("av", DataType::Float64, true));
-    let out_schema = Schema::new(out_fields);
+    let out_schema = Schema::new(out_fields.into_vec());
     let config = ExecutionConfig::default().with_num_drivers(1);
     let out = execute_batches_with_pool(
         std::slice::from_ref(&batch),
@@ -1965,7 +1965,7 @@ fn bench_d2_release_suite() {
     };
     let mut win_out_fields = win_schema.fields.clone();
     win_out_fields.push(Field::new("rn", DataType::Int64, false));
-    let win_out_schema = Schema::new(win_out_fields);
+    let win_out_schema = Schema::new(win_out_fields.into_vec());
     let config = ExecutionConfig::default().with_num_drivers(4);
 
     let t2 = Instant::now();

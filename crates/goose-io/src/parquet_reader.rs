@@ -73,7 +73,6 @@ pub(crate) use self::filter::parquet_supports_exact_runtime_filter;
 pub(crate) use self::local_snapshot::Snapshots;
 use self::metadata::build_cached_parquet_file;
 pub(crate) use self::metadata::extract_rg_col_stats_with_order;
-pub(crate) use self::metadata::extract_rg_stats_with_metadata;
 pub(crate) use self::metadata::map_parquet_type;
 pub use self::metadata::read_parquet_schema;
 pub(crate) use self::metadata::rg_compressed_bytes;
@@ -115,6 +114,9 @@ pub struct CachedParquetFile {
     pub(crate) stats_types: Arc<[DataType]>,
     pub(crate) col_rg_stats: Arc<[OnceLock<Vec<Option<ColumnStats>>>]>,
     pub(crate) file_schema: Schema,
+    /// Leaf-aligned schema for `PageIndex` decoding when the file contains nested columns
+    /// (top-level ordinals differ from physical leaf indices).
+    pub(crate) leaf_schema: Option<Schema>,
     pub(crate) col_map: Vec<Option<usize>>,
     root_leaf_ranges: Vec<Range<usize>>,
     unsupported: Vec<Option<IoError>>,
@@ -223,6 +225,21 @@ impl CachedParquetFile {
         Ok(())
     }
 
+    pub(super) fn is_flat_scalar_root(&self, root_col: usize) -> bool {
+        let roots = self
+            .metadata
+            .file_metadata()
+            .schema_descr()
+            .root_schema()
+            .get_fields();
+        roots.get(root_col).is_some_and(|r| {
+            !r.is_group() && r.get_basic_info().repetition() != parquet::basic::Repetition::REPEATED
+        }) && self
+            .root_leaf_ranges
+            .get(root_col)
+            .is_some_and(|r| r.len() == 1)
+    }
+
     #[cfg(feature = "test-utils")]
     pub(crate) fn plan_pages(
         &self,
@@ -233,16 +250,25 @@ impl CachedParquetFile {
         coalesce: crate::object_store::CoalesceOptions,
         probe: Option<&mut PageIndexProbeState>,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
-        if self.arrow_cache.is_some() {
-            // Top-level column ordinals differ from physical leaf indexes here.
+        if !projection.iter().all(|&c| self.is_flat_scalar_root(c))
+            || !predicates.iter().all(|&(c, _)| self.is_flat_scalar_root(c))
+        {
             return Ok(None);
         }
+        let leaf_projection: Vec<usize> = projection
+            .iter()
+            .map(|&c| self.root_leaf_ranges[c].start)
+            .collect();
+        let leaf_predicates: Vec<_> = predicates
+            .iter()
+            .map(|(col, preds)| (self.root_leaf_ranges[*col].start, preds.clone()))
+            .collect();
         self.index_cache.plan_probed(
             &self.into(),
             &self::page_index::PagePlanRequest {
                 rg_idx,
-                projection,
-                predicates: Some(predicates),
+                projection: &leaf_projection,
+                predicates: Some(&leaf_predicates),
                 store,
                 coalesce,
             },
@@ -260,16 +286,18 @@ impl CachedParquetFile {
     ) -> Cow<'a, [(usize, Vec<crate::parquet_decoder::EarlyPredicate>)]> {
         let rg = self.metadata.row_group(rg_idx);
         let file_meta = self.metadata.file_metadata();
+        let leaf_of = |root: usize| self.root_leaf_ranges[root].start;
         let tautology = |col: usize, pred: &crate::parquet_decoder::EarlyPredicate| {
             let dt = &schema.field(col).data_type;
-            let column = rg.column(col);
+            let leaf = leaf_of(col);
+            let column = rg.column(leaf);
             let non_null = column.column_descr().max_def_level() == 0
                 || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
             let stats = metadata::extract_rg_col_stats_with_order(
                 rg,
-                col,
+                leaf,
                 dt,
-                Some(file_meta.column_order(col)),
+                Some(file_meta.column_order(leaf)),
             );
             filter::is_rg_tautology(pred, dt, non_null, stats.as_ref())
         };
@@ -881,7 +909,7 @@ impl ParquetTableSource {
         for f in scan.hive_fields {
             hive_fields.push(f.into_ir()?);
         }
-        let mut full_fields = physical_schema.fields.clone();
+        let mut full_fields = physical_schema.fields.to_vec();
         full_fields.extend(hive_fields.iter().cloned());
         let schema = Schema::new(full_fields);
         let visible_schema = crate::stage_scan::without_hidden_virtual(

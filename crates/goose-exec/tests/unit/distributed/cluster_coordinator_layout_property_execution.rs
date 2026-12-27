@@ -152,7 +152,7 @@ fn projection(input: P, schema: &Schema) -> P {
     P::Project {
         input: Box::new(input),
         exprs,
-        schema: Schema::new(fields),
+        schema: Schema::new(fields.into_vec()),
     }
 }
 

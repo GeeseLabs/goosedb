@@ -321,6 +321,6 @@ pub(super) fn rename_table_columns(
     Ok(LogicalPlan::Project {
         input: Box::new(plan),
         exprs,
-        schema: Schema::new(fields),
+        schema: Schema::new(fields.into_vec()),
     })
 }

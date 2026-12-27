@@ -872,7 +872,6 @@ pub(crate) fn parse_snapshot_manifest_bytes_with_schemas(
 }
 
 #[cfg(feature = "test-utils")]
-#[cfg(feature = "test-utils")]
 pub(crate) fn read_snapshot_manifest_at(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,
@@ -898,10 +897,7 @@ pub(crate) fn read_snapshot_manifest_at_with_schemas(
                     bytes.len()
                 )));
             }
-            let entries =
-                parse_manifest_file_bytes_with_schemas(bytes.as_ref(), key, historical_schemas)?;
-            check_manifest_entry_count(key, manifest, &entries)?;
-            entries
+            parse_manifest_file_bytes_with_schemas(bytes.as_ref(), key, historical_schemas)?
         }
         (Some(size), None) => {
             let invalid = |e| IoError::data_corruption(format!("Iceberg manifest {key}: {e}"));
@@ -919,6 +915,7 @@ pub(crate) fn read_snapshot_manifest_at_with_schemas(
         }
         (None, _) => read_manifest_file_at_with_schemas(store, key, historical_schemas)?,
     };
+    check_manifest_entry_count(key, manifest, &entries)?;
     resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
     Ok(entries)
 }

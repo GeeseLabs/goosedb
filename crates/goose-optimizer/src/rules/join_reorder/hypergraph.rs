@@ -41,8 +41,8 @@ use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
 
 use super::Context;
+use super::JoinCostModel;
 use super::join_domain;
-use super::join_step_work;
 use super::split_reorder_condition;
 
 const MAX_HYPERGRAPH_LEAVES: usize = 12;
@@ -379,9 +379,9 @@ fn step_exchange_bytes(
     right: ExchangeInput<'_>,
     kind: HyperOp,
     pool: super::JoinReorder,
-) -> (f64, Vec<ColumnId>) {
+) -> (u64, Vec<ColumnId>) {
     if pool.workers <= 1 {
-        return (0.0, Vec::new());
+        return (0, Vec::new());
     }
     let l_bytes = (left.rows * left.width as f64).ceil() as u64;
     let r_bytes = (right.rows * right.width as f64).ceil() as u64;
@@ -416,7 +416,7 @@ fn step_exchange_bytes(
             }
         }
     };
-    (cost as f64, out_keys)
+    (cost, out_keys)
 }
 
 struct HyperCostCtx<'a, 'c, 'p, 'q> {
@@ -427,7 +427,7 @@ struct HyperCostCtx<'a, 'c, 'p, 'q> {
     owners: &'a HashMap<ColumnId, usize>,
     cx: Context<'c>,
     cte_plans: &'a HashMap<u64, &'q LogicalPlan>,
-    avg_width: f64,
+    cost_model: JoinCostModel,
 }
 
 fn estimate_step(
@@ -516,7 +516,11 @@ fn evaluate_original_cost(
         let (lc, lr, lw, lk) = eval_subtree(op.left_leaves, &op.left_ops, cost_ctx);
         let (rc, rr, rw, rk) = eval_subtree(op.right_leaves, &op.right_ops, cost_ctx);
         let out_rows = estimate_step(lr, rr, op.kind, &[op_idx], cost_ctx);
-        let work = join_step_work(lr.est_rows, rr.est_rows, out_rows.est_rows) * cost_ctx.avg_width;
+        let out_width = if op.kind.drops_right_columns() {
+            lw
+        } else {
+            lw.saturating_add(rw)
+        };
         let (ljk, rjk) =
             equi_key_column_ids(op.left_leaves, &[op_idx], cost_ctx.ops, cost_ctx.owners);
         let (net, out_keys) = step_exchange_bytes(
@@ -535,12 +539,15 @@ fn evaluate_original_cost(
             op.kind,
             cost_ctx.cx.pool,
         );
-        let out_width = if op.kind.drops_right_columns() {
-            lw
-        } else {
-            lw.saturating_add(rw)
-        };
-        (lc + rc + work + net, out_rows, out_width, out_keys)
+        let step_cost = cost_ctx.cost_model.estimate_step_cost(
+            lr.est_rows,
+            rr.est_rows,
+            rw,
+            out_rows.est_rows,
+            out_width,
+            net,
+        );
+        (lc + rc + step_cost, out_rows, out_width, out_keys)
     }
 
     let full_mask = cost_ctx.ops[root_op].left_leaves | cost_ctx.ops[root_op].right_leaves;
@@ -669,11 +676,7 @@ pub(crate) fn try_reorder_hypergraph(
         .iter()
         .map(|leaf| leaf.schema_ref().nominal_row_bytes().max(1))
         .collect();
-    let avg_width = if cx.pool.workers > 1 {
-        (leaf_widths.iter().sum::<usize>() / n).max(1) as f64
-    } else {
-        1.0
-    };
+    let cost_model = JoinCostModel::default();
 
     let cost_ctx = HyperCostCtx {
         ops: &tree.ops,
@@ -683,7 +686,7 @@ pub(crate) fn try_reorder_hypergraph(
         owners: &owners,
         cx,
         cte_plans,
-        avg_width,
+        cost_model,
     };
     let root_op = *all_ops.last().expect("tree has at least 2 ops");
     let (orig_cost, _, _) = evaluate_original_cost(root_op, &cost_ctx);
@@ -773,9 +776,11 @@ pub(crate) fn try_reorder_hypergraph(
 
                     if let Some(kind) = valid_kind {
                         let out_rows = estimate_step(e1.rows, e2.rows, kind, &crossing, &cost_ctx);
-                        let work =
-                            join_step_work(e1.rows.est_rows, e2.rows.est_rows, out_rows.est_rows)
-                                * avg_width;
+                        let row_bytes = if kind.drops_right_columns() {
+                            e1.row_bytes
+                        } else {
+                            e1.row_bytes.saturating_add(e2.row_bytes)
+                        };
                         let (ljk, rjk) = equi_key_column_ids(s1, &crossing, &tree.ops, &owners);
                         let (net, hash_keys) = step_exchange_bytes(
                             ExchangeInput {
@@ -793,7 +798,15 @@ pub(crate) fn try_reorder_hypergraph(
                             kind,
                             cx.pool,
                         );
-                        let total_cost = e1.cost + e2.cost + work + net;
+                        let step_cost = cost_model.estimate_step_cost(
+                            e1.rows.est_rows,
+                            e2.rows.est_rows,
+                            e2.row_bytes,
+                            out_rows.est_rows,
+                            row_bytes,
+                            net,
+                        );
+                        let total_cost = e1.cost + e2.cost + step_cost;
                         if mask == full_mask
                             && ((s1 == root_left_mask && s2 == root_right_mask)
                                 || (s1 == root_right_mask && s2 == root_left_mask))
@@ -805,11 +818,6 @@ pub(crate) fn try_reorder_hypergraph(
                             e1.visible_leaves
                         } else {
                             visible_both
-                        };
-                        let row_bytes = if kind.drops_right_columns() {
-                            e1.row_bytes
-                        } else {
-                            e1.row_bytes.saturating_add(e2.row_bytes)
                         };
                         if best.as_ref().is_none_or(|b| total_cost < b.cost) {
                             best = Some(DpEntry {

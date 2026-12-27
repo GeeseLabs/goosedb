@@ -690,3 +690,110 @@ fn semi_and_anti_right_omits_outer_distinct_only_when_safe() {
         "volatile join condition must retain outer distinct"
     );
 }
+
+#[test]
+fn volatile_project_and_group_exprs_block_eager_distinct_pushdown() {
+    let f_k = bind("k", DataType::Int32, false);
+    let fact_schema = Schema::new(vec![f_k.clone()]);
+    let d_id = bind("id", DataType::Int32, false);
+    let d_val = bind("v", DataType::Float64, false);
+    let d_label = bind("label", DataType::Utf8, false);
+    let dim_schema = Schema::new(vec![d_id.clone(), d_val.clone(), d_label.clone()]);
+
+    let join = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "fact",
+            fact_schema.clone(),
+        ))),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "dim",
+            dim_schema.clone(),
+        ))),
+        schema: fact_schema.merge(&dim_schema),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: join_condition(vec![(col_ref(&f_k), col_ref(&d_id))], None),
+    };
+
+    let stats = DistinctStats {
+        rows: vec![("fact", 100_000), ("dim", 10)],
+        ndvs: vec![("fact", "k", 10), ("dim", "id", 10)],
+        eq_rows: vec![],
+    };
+
+    // 1. `SELECT DISTINCT r, r + 1.0, label FROM (SELECT RANDOM() AS r, d.label FROM fact JOIN dim
+    //    ...)` and `UUID()` / `UUID_V7()` projections must never inline volatile calls into
+    //    duplicate independent expressions.
+    for (func, dt) in [
+        (goose_ir::ScalarFunc::Random, DataType::Float64),
+        (goose_ir::ScalarFunc::Uuid, DataType::Utf8),
+        (goose_ir::ScalarFunc::UuidV7, DataType::Utf8),
+    ] {
+        let v_col = bind("vol", dt.clone(), false);
+        let proj = LogicalPlan::Project {
+            input: Box::new(join.clone()),
+            exprs: vec![
+                Expr::ScalarFunction {
+                    func,
+                    args: vec![],
+                    data_type: dt.clone(),
+                },
+                col_ref(&d_label),
+            ],
+            schema: Schema::new(vec![v_col.clone(), d_label.clone()]),
+        };
+        let second_expr = if dt == DataType::Float64 {
+            binary(col_ref(&v_col), BinaryOp::Add, lit(1.0_f64))
+        } else {
+            col_ref(&v_col)
+        };
+        let second_col = bind("vol_derived", dt, false);
+        let out_schema = Schema::new(vec![v_col.clone(), second_col, d_label.clone()]);
+        let distinct = LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(proj),
+            group_exprs: vec![col_ref(&v_col), second_expr, col_ref(&d_label)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![],
+            schema: out_schema,
+        };
+        verify_plan(&distinct, Phase::Bound).unwrap();
+        let (out, changed) = EagerDistinctPushdown
+            .optimize_with_stats(distinct.clone(), Some(&stats))
+            .unwrap();
+        assert!(
+            !changed,
+            "volatile Project ({func:?}) must not be inlined by EagerDistinctPushdown"
+        );
+        assert_eq!(out, distinct);
+    }
+
+    // 2. Direct volatile dimension group expression `d.v + RANDOM()` must not deduplicate `fact`
+    //    ahead of per-row random draws.
+    let dim_vol_expr = binary(
+        col_ref(&d_val),
+        BinaryOp::Add,
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Random,
+            args: vec![],
+            data_type: DataType::Float64,
+        },
+    );
+    let out_col = bind("dv_rand", DataType::Float64, false);
+    let direct_vol_distinct = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(join),
+        group_exprs: vec![col_ref(&f_k), dim_vol_expr],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![f_k, out_col]),
+    };
+    verify_plan(&direct_vol_distinct, Phase::Bound).unwrap();
+    let (out, changed) = EagerDistinctPushdown
+        .optimize_with_stats(direct_vol_distinct.clone(), Some(&stats))
+        .unwrap();
+    assert!(
+        !changed,
+        "direct volatile group expression must block EagerDistinctPushdown"
+    );
+    assert_eq!(out, direct_vol_distinct);
+}

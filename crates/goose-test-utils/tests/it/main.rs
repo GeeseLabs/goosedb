@@ -19,6 +19,7 @@ mod exec_matrix_hardening;
 mod exec_optimizer_regressions;
 mod exec_topology_differential;
 mod iceberg_partitions;
+mod metamorphic_physical_work;
 mod optimizer_exec_extensions;
 mod set_op_dedup;
 #[path = "../common/sql_logic.rs"]

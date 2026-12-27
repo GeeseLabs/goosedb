@@ -19,14 +19,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::LogicalPlan;
-use goose_ir::Schema;
 
 use super::EquiEdge;
 use super::ExchangeStrategy;
+use super::JoinCostModel;
 use super::JoinReorder;
 use super::JoinTree;
 use super::connected_splits;
-use super::join_work;
 
 // At most 32 edges, each contributing at most two distinct column slots.
 pub type HashKeys = u64;
@@ -323,7 +322,7 @@ pub struct Layout {
     leaf_layouts: Vec<HashLayout>,
     root_target: Option<HashLayout>,
     pub bytes: Vec<u64>,
-    pub row_width: f64,
+    pub widths: Vec<usize>,
     pool: JoinReorder,
 }
 
@@ -440,11 +439,6 @@ impl Layout {
         }
         let mut widths = vec![0usize; rows.len()];
         let mut bytes = vec![0u64; rows.len()];
-        // The existing build/probe work model is in rows. A typical leaf row width
-        // puts it in the same byte units as estimated exchange traffic.
-        let row_width = (schemas.iter().map(Schema::nominal_row_bytes).sum::<usize>()
-            / leaves.len())
-        .max(1) as f64;
         for set in 1..rows.len() {
             let leaf = set.trailing_zeros() as usize;
             widths[set] = widths[set & (set - 1)].saturating_add(schemas[leaf].nominal_row_bytes());
@@ -456,22 +450,35 @@ impl Layout {
             leaf_layouts,
             root_target,
             bytes,
-            row_width,
+            widths,
             pool,
         })
     }
 }
 
-/// The same connected-subset search uses one row-cost witness on a single worker
+/// Computes cumulative nominal row byte widths for every leaf subset bitmask.
+pub fn subset_widths(leaves: &[LogicalPlan]) -> Vec<usize> {
+    let mut widths = vec![0usize; 1usize << leaves.len()];
+    for set in 1..widths.len() {
+        let leaf = set.trailing_zeros() as usize;
+        widths[set] =
+            widths[set & (set - 1)].saturating_add(leaves[leaf].schema_ref().nominal_row_bytes());
+    }
+    widths
+}
+
+/// The same connected-subset search uses one cost witness on a single worker
 /// and bounded hash-delivery alternatives when all equivalent bases can price traffic.
 pub fn search<const N: usize>(
     neighbors: &[usize],
     rows: &[f64],
+    widths: Option<&[usize]>,
     layout: Option<&Layout>,
 ) -> Option<(JoinTree, f64)> {
+    let model = JoinCostModel::default();
     let keys = layout.map_or(&[][..], |layout| &layout.keys);
     let edge_masks = layout.map_or(&[][..], |layout| &layout.edge_masks);
-    let row_width = layout.map_or(1., |layout| layout.row_width);
+    let widths = widths.or_else(|| layout.map(|l| l.widths.as_slice()));
     let root_target = layout.and_then(|layout| layout.root_target);
     let root_target_mask = root_target.map_or(0, HashLayout::mask);
     let full_set = rows.len() - 1;
@@ -514,7 +521,15 @@ pub fn search<const N: usize>(
                     }
                 }
                 let crossing = &crossing[..crossing_len];
-                let work = join_work(rows, left, right) * row_width;
+                let build_width = widths.map_or(0, |w| w[right]);
+                let out_width = widths.map_or(0, |w| w[set]);
+                let local_work = model.estimate_hash_join_cost(
+                    rows[right],
+                    build_width,
+                    rows[left],
+                    rows[set],
+                    out_width,
+                );
                 for (li, l) in front[left]
                     .iter()
                     .take_while(|w| w.traffic.is_finite())
@@ -535,25 +550,26 @@ pub fn search<const N: usize>(
                                 layout.pool,
                             )
                         });
-                        let exit_cost = if set == full_set {
+                        let exit_bytes = if set == full_set {
                             match (layout, root_target) {
                                 (Some(layout), Some(target)) if !hash.satisfies_target(target) => {
                                     goose_ir::stats::repartition_exchange_cost(
                                         layout.bytes[set],
                                         layout.pool.broadcast_threshold,
                                         layout.pool.workers,
-                                    ) as f64
+                                    )
                                 }
-                                _ => 0.0,
+                                _ => 0,
                             }
                         } else {
-                            0.0
+                            0
                         };
+                        let net_work = model.exchange_work(net.saturating_add(exit_bytes));
                         retain(
                             &mut winners,
                             Witness {
                                 hash: hash.project(future),
-                                traffic: l.traffic + r.traffic + work + net as f64 + exit_cost,
+                                traffic: l.traffic + r.traffic + local_work + net_work,
                                 left_set: left,
                                 left_variant: li,
                                 right_variant: ri,

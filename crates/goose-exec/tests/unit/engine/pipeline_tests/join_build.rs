@@ -106,7 +106,7 @@ fn retained_join_build_reserves_for_its_probe_before_the_probe_opens() {
     ] {
         let mut fields = probe.schema().fields;
         fields.extend(schema("b").fields);
-        let joined = Schema::new(fields);
+        let joined = Schema::new(fields.into_vec());
         let nominal =
             (probe.schema().nominal_row_bytes() + joined.nominal_row_bytes()) * config.batch_size;
         let join = PhysicalPlan::HashJoin {

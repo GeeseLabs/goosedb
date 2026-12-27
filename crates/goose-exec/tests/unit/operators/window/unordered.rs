@@ -157,7 +157,7 @@ fn parallel_unordered_decimal_matches_sequential_with_nulls_and_extremes() {
         ] {
             let mut fields = in_schema.fields.clone();
             fields.push(Field::new("w", out_ty.clone(), true));
-            let out_schema = Schema::new(fields);
+            let out_schema = Schema::new(fields.into_vec());
             let expr = WindowExpr {
                 func,
                 args: vec![goose_ir::col_ref(in_schema.field(2))],
@@ -220,7 +220,7 @@ fn parallel_unordered_decimal_falls_back_cleanly_under_tight_memory() {
     }
     let mut fields = in_schema.fields.clone();
     fields.push(Field::new("w", DataType::Float64, true));
-    let out_schema = Schema::new(fields);
+    let out_schema = Schema::new(fields.into_vec());
     let expr = WindowExpr {
         func: WindowFunc::Avg,
         args: vec![goose_ir::col_ref(in_schema.field(1))],
@@ -285,7 +285,7 @@ fn parallel_ungrouped_falls_back_on_tight_budget_without_leaking_descriptors() {
     }
     let mut fields = in_schema.fields.clone();
     fields.push(Field::new("w", DataType::Float64, true));
-    let out_schema = Schema::new(fields);
+    let out_schema = Schema::new(fields.into_vec());
     let expr = WindowExpr {
         func: WindowFunc::Avg,
         args: vec![goose_ir::col_ref(in_schema.field(1))],
@@ -347,7 +347,7 @@ fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
     }
     let mut fields = in_schema.fields.clone();
     fields.push(Field::new("w", DataType::Float64, true));
-    let out_schema = Schema::new(fields);
+    let out_schema = Schema::new(fields.into_vec());
     let expr = WindowExpr {
         func: WindowFunc::Avg,
         args: vec![goose_ir::col_ref(in_schema.field(1))],
@@ -421,7 +421,7 @@ fn parallel_output_reservation_oom_falls_back_to_sequential_dictionary() {
     }
     let mut fields = in_schema.fields.clone();
     fields.push(Field::new("w", DataType::Decimal(38, 2), true));
-    let out_schema = Schema::new(fields);
+    let out_schema = Schema::new(fields.into_vec());
     let expr = WindowExpr {
         func: WindowFunc::Sum,
         args: vec![goose_ir::col_ref(in_schema.field(1))],

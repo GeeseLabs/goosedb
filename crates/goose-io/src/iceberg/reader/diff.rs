@@ -170,7 +170,7 @@ impl IcebergDiffTableSource {
                 )));
             }
         }
-        let mut diff_fields = to_source.schema.fields.clone();
+        let mut diff_fields = to_source.schema.fields.to_vec();
         diff_fields.push(Field::new(DIFF_COL_FILE, DataType::Utf8, false));
         diff_fields.push(Field::new(DIFF_COL_POS, DataType::Int64, false));
         diff_fields.push(Field::new(DIFF_COL_WEIGHT, DataType::Int64, false));

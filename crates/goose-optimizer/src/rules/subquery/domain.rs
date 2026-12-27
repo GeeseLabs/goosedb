@@ -220,11 +220,10 @@ fn literal_values_sum_may_overflow(values: &[ScalarValue], output_type: &DataTyp
     }
 }
 
-/// Returns `true` only when a `SUM` aggregate over a statically bounded input (such as a
-/// `Values` literal relation) has concrete static evidence that finalizing the sum can
-/// overflow its output type. Unknown-cardinality scans (`TableScan`) return `false` so
-/// standard correlated `SUM` subqueries keep direct equi-join decorrelation and
-/// `GroupedMembership` rewrites.
+/// Returns `true` whenever a `SUM` aggregate output type can overflow (`!= Float64`) and
+/// `goose_ir::properties::sum_bound` (together with literal `Values` accumulation when
+/// available) cannot statically prove the sum fits—including unknown-cardinality inputs
+/// such as `TableScan` (`static_row_upper_bound == None`).
 fn sum_may_overflow_statically(agg: &Expr, input: &LogicalPlan, input_schema: &Schema) -> bool {
     let Expr::Aggregate {
         func: AggFunc::Sum,
@@ -238,9 +237,7 @@ fn sum_may_overflow_statically(agg: &Expr, input: &LogicalPlan, input_schema: &S
     if *data_type == DataType::Float64 {
         return false;
     }
-    let Some(max_rows) = static_row_upper_bound(input) else {
-        return false;
-    };
+    let max_rows = static_row_upper_bound(input).unwrap_or(u64::MAX);
     if max_rows <= 1 {
         return false;
     }
@@ -347,7 +344,9 @@ fn requires_guarded_domain_inner(plan: &LogicalPlan, under_key_consumer: bool) -
                     } => agg.any_child(fallible),
                     Expr::Aggregate {
                         func: AggFunc::Sum, ..
-                    } if !sum_may_overflow_statically(agg, input, &schema) => {
+                    } if !super::has_parent_reference(input)
+                        || !sum_may_overflow_statically(agg, input, &schema) =>
+                    {
                         agg.any_child(fallible)
                     }
                     _ => fallible(agg),

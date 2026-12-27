@@ -2738,3 +2738,86 @@ fn negative_guard_scope_pipeline_limit_blocks_filter_pushdown_why_not() {
         rendered
     );
 }
+
+#[test]
+fn reorder_windows_merges_deterministic_stages_and_guards_volatile_order() {
+    use goose_ir::WindowExpr;
+    use goose_ir::WindowFunc;
+    use goose_optimizer::rules::ReorderWindows;
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("ReorderWindows");
+    for (name, volatile) in [
+        ("positive_reorder_windows_merges_deterministic_order", false),
+        ("negative_guard_reorder_windows_volatile_random_order", true),
+    ] {
+        let scan = bound_scan("t", &[(1, "x", DataType::Int64, false)]);
+        let x_col = col_ref(scan.schema().field(0));
+        let make_key = || {
+            if volatile {
+                goose_ir::scalar_fn(ScalarFunc::Random, vec![])
+            } else {
+                x_col.clone()
+            }
+        };
+        let w1_expr = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(make_key(), true, false)],
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Int64,
+        };
+        let mut s1 = WindowExpr::stage_schema(
+            std::slice::from_ref(&w1_expr),
+            &["rn1"],
+            None,
+            &scan.schema(),
+        )
+        .unwrap();
+        s1.fields[1].id = ColumnId(2);
+        let stage1 = LogicalPlan::Window {
+            input: Box::new(scan),
+            window_exprs: vec![w1_expr],
+            partition_limit: None,
+            schema: s1,
+        };
+
+        let w2_expr = WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(make_key(), true, false)],
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Int64,
+        };
+        let mut s2 = WindowExpr::stage_schema(
+            std::slice::from_ref(&w2_expr),
+            &["rnk2"],
+            None,
+            &stage1.schema(),
+        )
+        .unwrap();
+        s2.fields[2].id = ColumnId(3);
+        let plan = LogicalPlan::Window {
+            input: Box::new(stage1),
+            window_exprs: vec![w2_expr],
+            partition_limit: None,
+            schema: s2,
+        };
+
+        let result = Optimizer::with_rules(vec![Box::new(ReorderWindows)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), !volatile);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
+}

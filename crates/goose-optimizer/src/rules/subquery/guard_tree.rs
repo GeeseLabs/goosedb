@@ -153,7 +153,7 @@ fn is_uncorrelated_scalar_conjunct(expr: &Expr, schema: &Schema) -> bool {
     }) else {
         return false;
     };
-    let dummy_schema = Schema::new(dummy_fields);
+    let dummy_schema = Schema::new(dummy_fields.into_vec());
     expr_is_infallible_folded(&replaced.data, &dummy_schema, true)
 }
 
@@ -217,7 +217,7 @@ impl Rewrite {
     ) -> (LogicalPlan, Expr) {
         let mark_field =
             Field::new(self.fresh(), DataType::Boolean, false).with_id(goose_ir::next_column_id());
-        let mut fields = left.schema().fields;
+        let mut fields = left.schema().fields.into_vec();
         fields.push(mark_field.clone());
         let join = LogicalPlan::Join {
             left: Box::new(left),
@@ -648,7 +648,7 @@ impl Rewrite {
                     exprs: vec![col_ref(&out_field)],
                     schema: Schema::new(vec![out_field.clone()]),
                 };
-                let mut merged_fields = base.schema().fields;
+                let mut merged_fields = base.schema().fields.into_vec();
                 merged_fields.push(out_field.clone());
                 base = LogicalPlan::Join {
                     left: Box::new(base.take()),

@@ -136,6 +136,7 @@ pub struct JoinCostModel {
     pub llc_bytes: usize,
     pub entry_overhead: usize,
     pub copy_per_byte: f64,
+    pub network_per_byte: f64,
     pub miss_penalty: f64,
 }
 
@@ -147,12 +148,50 @@ impl Default for JoinCostModel {
             entry_overhead: 24,
             // Budget one probe unit per cache line copied and up to five per random lookup.
             copy_per_byte: 1. / 64.,
+            // Network shuffle across workers (serialize + transport + deserialize) is ~8x
+            // heavier per byte than local RAM copy.
+            network_per_byte: 1. / 8.,
             miss_penalty: 4.,
         }
     }
 }
 
 impl JoinCostModel {
+    /// Converts distributed network exchange bytes into the same cache-line probe units
+    /// used by [`Self::estimate_hash_join_cost`].
+    #[inline]
+    pub fn exchange_work(self, exchange_bytes: u64) -> f64 {
+        if exchange_bytes == 0 {
+            return 0.;
+        }
+        let network_per_byte = clamp_non_negative(self.network_per_byte);
+        if network_per_byte == 0. {
+            0.
+        } else {
+            network_per_byte * exchange_bytes as f64
+        }
+    }
+
+    /// Price an equijoin step in unified cache-resident probe units, including real build-side
+    /// memory footprint, output materialization bytes, and optional distributed exchange traffic.
+    pub fn estimate_step_cost(
+        self,
+        probe_rows: f64,
+        build_rows: f64,
+        build_row_bytes: usize,
+        output_rows: f64,
+        output_row_bytes: usize,
+        exchange_bytes: u64,
+    ) -> f64 {
+        self.estimate_hash_join_cost(
+            build_rows,
+            build_row_bytes,
+            probe_rows,
+            output_rows,
+            output_row_bytes,
+        ) + self.exchange_work(exchange_bytes)
+    }
+
     /// Price an equijoin. Probe payload is streamed and charged only when emitted.
     pub fn estimate_hash_join_cost(
         self,
@@ -628,12 +667,12 @@ pub(super) fn price_join_pairs(
                     };
                     let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
                     let cols = column_id(l).zip(column_id(r));
-                    Some((factor, model, cols))
+                    Some((factor, model, cols, 0))
                 })
             } else {
-                let mut domain = 1.;
                 let mut left_keys = HashSet::new();
                 let mut right_keys = HashSet::new();
+                let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(keys.len());
                 let mut ok = true;
                 for (l, r, values) in keys {
                     let (Some(lid), Some(rid), Some((a, b))) =
@@ -652,16 +691,29 @@ pub(super) fn price_join_pairs(
                         ok = false;
                         break;
                     }
-                    domain *= a.max(b).max(1) as f64;
+                    pairs.push((a.max(1) as f64, b.max(1) as f64));
                 }
                 if ok {
+                    pairs.sort_by(|(al, ar), (bl, br)| br.max(*bl).total_cmp(&ar.max(*al)));
+                    let single_max = pairs.first().map_or(1., |(a, b)| a.max(*b)).max(1.);
+                    let (comp_domain, _, _) =
+                        goose_ir::stats::composite_join_domain(&pairs, ei.base_rows, ej.base_rows);
+                    let domain = comp_domain.max(single_max).max(1.);
                     let ratio = ei.base_rows.min(ej.base_rows) / domain;
-                    Some((ratio.max(0.05), FactorModel::Composite, None))
+                    let extra_priced = if comp_domain > single_max {
+                        pairs.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    Some((ratio.max(0.05), FactorModel::Composite, None, extra_priced))
                 } else {
                     None
                 }
             };
-            let (factor, model, fanout_key_cols) = measured.or_else(unique_side_bound)?;
+            let (factor, model, fanout_key_cols, composite_extra_keys) =
+                measured.or_else(|| {
+                    unique_side_bound().map(|(factor, model, cols)| (factor, model, cols, 0))
+                })?;
             Some(PairFactor {
                 pair: (1u64 << i) | (1u64 << j),
                 factor,
@@ -676,6 +728,7 @@ pub(super) fn price_join_pairs(
                         None
                     },
                 },
+                composite_extra_keys,
             })
         })
         .collect();
@@ -749,6 +802,7 @@ pub(super) fn price_subset_mask_rows(
         .count();
     let extra = internal.saturating_sub(leaf_count.saturating_sub(1));
     let mut priced_keys = 0;
+    let mut composite_extra_keys = 0;
     for pf in &pricing.factors {
         if set_u64 & pf.pair == pf.pair {
             if check_cycles
@@ -759,6 +813,7 @@ pub(super) fn price_subset_mask_rows(
                 continue;
             }
             sel *= pf.factor;
+            composite_extra_keys += pf.composite_extra_keys;
             if track_priced_keys {
                 priced_keys += pf.inputs.len();
             }
@@ -775,7 +830,8 @@ pub(super) fn price_subset_mask_rows(
             residual_factor = goose_ir::stats::combine_conjunctive_selectivities(&mut app);
         }
     }
-    let point = (base * sel * extra_key_selectivity(extra) * residual_factor).max(1.0);
+    let unpriced_extra = extra.saturating_sub(composite_extra_keys);
+    let point = (base * sel * extra_key_selectivity(unpriced_extra) * residual_factor).max(1.0);
     closed_pairs.clear();
     let mut constrained_inputs = 0u64;
     if check_cycles && extra > 0 {
@@ -890,10 +946,6 @@ pub(crate) fn price_subsets_with_residuals(
 }
 
 /// The local cost ignores delivery, so a single winner per subset suffices.
-pub(super) fn join_work(rows: &[f64], left: usize, right: usize) -> f64 {
-    join_step_work(rows[left], rows[right], rows[left | right])
-}
-
 pub(crate) fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
     probe + 2.75 * build + pairs
 }

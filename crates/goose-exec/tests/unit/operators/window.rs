@@ -492,7 +492,7 @@ fn bounded_rank_evaluates_only_selected_rows_and_charges_candidates() {
     let schema = Arc::new(Schema::new(vec![txt_field.clone()]));
     let mut fields = schema.fields.clone();
     fields.push(Field::new("rn", DataType::Int64, false).with_id(goose_ir::next_column_id()));
-    let output = Schema::new(fields);
+    let output = Schema::new(fields.into_vec());
     let exprs = [WindowExpr {
         func: WindowFunc::RowNumber,
         args: vec![],
@@ -1073,7 +1073,7 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
     out_fields.push(Field::new("rn", DataType::Int64, false));
     out_fields.push(Field::new("rk", DataType::Int64, false));
     out_fields.push(Field::new("rsum", DataType::Float64, true));
-    let out_schema = Schema::new(out_fields);
+    let out_schema = Schema::new(out_fields.into_vec());
 
     let cfg1 = ExecutionConfig {
         num_drivers: 1,

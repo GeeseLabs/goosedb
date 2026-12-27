@@ -94,24 +94,61 @@ pub fn integer_domain_span(lo: i128, hi: i128) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
-/// Combines complete per-unit bounds for planning. An all-NULL unit contributes to
-/// null counts but cannot widen the value range. Any missing non-null bounds keep
-/// the range unknown, so a partial cache can never look like a whole-table statistic.
-pub fn planning_stats(
-    units: impl Iterator<Item = Option<(u64, ColumnStats)>>,
-) -> Option<goose_ir::ColumnStatistics> {
-    let mut rows = 0u64;
-    let mut nulls = Some(0u64);
-    let mut nans = Some(0u64);
-    let mut bounds: Option<(ScalarValue, ScalarValue)> = None;
-    let mut complete = true;
-    for unit in units {
-        let (count, stats) = unit?;
-        rows = rows.checked_add(count)?;
-        nulls = nulls
+/// Streaming accumulator that combines complete per-file/per-unit column bounds into
+/// whole-table planning statistics without materializing all manifest entries at once.
+///
+/// An all-NULL or all-NaN unit contributes to null/nan counts without widening the value
+/// range. Any missing non-null bounds mark the range incomplete so partial metadata can
+/// never masquerade as whole-table bounds.
+#[derive(Debug, Clone)]
+pub struct PlanningStatsAccumulator {
+    rows: u64,
+    nulls: Option<u64>,
+    nans: Option<u64>,
+    bounds: Option<(ScalarValue, ScalarValue)>,
+    complete: bool,
+    valid: bool,
+}
+
+impl Default for PlanningStatsAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlanningStatsAccumulator {
+    pub fn new() -> Self {
+        Self {
+            rows: 0,
+            nulls: Some(0),
+            nans: Some(0),
+            bounds: None,
+            complete: true,
+            valid: true,
+        }
+    }
+
+    /// Feeds one unit's row count and column statistics. Passing `None` (or overflowing
+    /// total row count) invalidates the accumulator so [`Self::finish`] returns `None`.
+    pub fn push(&mut self, unit: Option<(u64, ColumnStats)>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let Some((count, stats)) = unit else {
+            self.valid = false;
+            return false;
+        };
+        let Some(rows) = self.rows.checked_add(count) else {
+            self.valid = false;
+            return false;
+        };
+        self.rows = rows;
+        self.nulls = self
+            .nulls
             .zip(stats.null_count)
             .and_then(|(a, b)| a.checked_add(b));
-        nans = nans
+        self.nans = self
+            .nans
             .zip(stats.nan_count)
             .and_then(|(a, b)| a.checked_add(b));
         if count == 0
@@ -120,43 +157,68 @@ pub fn planning_stats(
                 .nan_count
                 .is_some_and(|n| n.checked_add(stats.null_count.unwrap_or(0)) == Some(count))
         {
-            continue;
+            return true;
         }
         match stats.min.zip(stats.max) {
-            Some((lo, hi)) if complete => {
-                bounds = Some(match bounds {
+            Some((lo, hi)) if self.complete => {
+                self.bounds = Some(match self.bounds.take() {
                     Some((old_lo, old_hi)) => (old_lo.min(lo), old_hi.max(hi)),
                     None => (lo, hi),
                 });
             }
-            _ => complete = false,
+            _ => self.complete = false,
+        }
+        true
+    }
+
+    pub fn finish(self) -> Option<goose_ir::ColumnStatistics> {
+        if !self.valid {
+            return None;
+        }
+        let (min_value, max_value) = if self.complete {
+            self.bounds.unzip()
+        } else {
+            (None, None)
+        };
+        let distinct_count = match min_value.as_ref().zip(max_value.as_ref()) {
+            Some((lo, hi)) if lo == hi && !lo.data_type().is_float() => Some(1),
+            Some((lo, hi)) => lo
+                .as_integer()
+                .zip(hi.as_integer())
+                .and_then(|(a, b)| integer_domain_span(a, b)),
+            None if self.nulls == Some(self.rows) => Some(0),
+            _ => None,
+        }
+        .map(|n| {
+            n.saturating_add(u64::from(self.nulls != Some(0)))
+                .min(self.rows)
+        });
+        Some(goose_ir::ColumnStatistics {
+            min_value,
+            max_value,
+            null_count: self.nulls,
+            nan_count: self.nans,
+            distinct_count: distinct_count.map(|limit| goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::ColumnRange,
+            }),
+        })
+    }
+}
+
+/// Combines complete per-unit bounds for planning. An all-NULL unit contributes to
+/// null counts but cannot widen the value range. Any missing non-null bounds keep
+/// the range unknown, so a partial cache can never look like a whole-table statistic.
+pub fn planning_stats(
+    units: impl Iterator<Item = Option<(u64, ColumnStats)>>,
+) -> Option<goose_ir::ColumnStatistics> {
+    let mut acc = PlanningStatsAccumulator::new();
+    for unit in units {
+        if !acc.push(unit) {
+            return None;
         }
     }
-    let (min_value, max_value) = if complete {
-        bounds.unzip()
-    } else {
-        (None, None)
-    };
-    let distinct_count = match min_value.as_ref().zip(max_value.as_ref()) {
-        Some((lo, hi)) if lo == hi && !lo.data_type().is_float() => Some(1),
-        Some((lo, hi)) => lo
-            .as_integer()
-            .zip(hi.as_integer())
-            .and_then(|(a, b)| integer_domain_span(a, b)),
-        None if nulls == Some(rows) => Some(0),
-        _ => None,
-    }
-    .map(|n| n.saturating_add(u64::from(nulls != Some(0))).min(rows));
-    Some(goose_ir::ColumnStatistics {
-        min_value,
-        max_value,
-        null_count: nulls,
-        nan_count: nans,
-        distinct_count: distinct_count.map(|limit| goose_ir::stats::Estimate::Upper {
-            limit,
-            source: goose_ir::stats::Provenance::ColumnRange,
-        }),
-    })
+    acc.finish()
 }
 
 /// Conservative zone-map pruning backed by `goose-function`'s co-located `eval_range`:

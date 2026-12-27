@@ -441,7 +441,7 @@ fn partitioned_staging_fast_equiv_slow_nulls_full_batch_mixed_and_row_id_order()
     let staging_meta =
         DmlStagingMetadata::load_location(loc, &creds, &WriteOriginWire::Adhoc).unwrap();
 
-    let mut row_id_fields = schema.fields.clone();
+    let mut row_id_fields = schema.fields.to_vec();
     row_id_fields.push(Field::new("_row_id", DataType::Int64, true));
     let staged_schema = Schema::new(row_id_fields);
 
@@ -605,7 +605,7 @@ fn cancellation_drops_an_incremental_writer_with_open_parquet_files() {
         target_work_bytes: 64 << 10,
         create: Arc::new(|| Box::new(|_| Ok(()))),
     };
-    let mut fields = schema.fields;
+    let mut fields = schema.fields.to_vec();
     fields.push(Field::new("_row_id", DataType::Int64, true));
     let batch = batch_from_rows(
         &Schema::new(fields),

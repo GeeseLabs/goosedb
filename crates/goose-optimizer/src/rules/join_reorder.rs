@@ -30,8 +30,8 @@ use cost::SubsetPricingInput;
 pub(crate) use cost::join_domain;
 #[cfg(feature = "test-utils")]
 pub(crate) use cost::join_plan_cost;
+#[cfg(feature = "test-utils")]
 pub(crate) use cost::join_step_work;
-use cost::join_work;
 use cost::price_join_pairs;
 use cost::price_subset_mask_rows;
 #[cfg(feature = "test-utils")]
@@ -241,6 +241,9 @@ pub(crate) mod types {
         pub pair: u64,
         pub factor: f64,
         pub edge: FanoutEdge,
+        /// Extra equijoin keys already priced inside a `Composite` domain so subset pricing
+        /// does not double-apply `extra_key_selectivity`.
+        pub composite_extra_keys: usize,
     }
 
     pub struct PairRisk {

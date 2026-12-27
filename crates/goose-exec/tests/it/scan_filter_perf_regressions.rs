@@ -884,7 +884,7 @@ fn single_node_q10_wide_dim_pushes_eager_partial_and_preserves_negative_guards()
             // Classic Q10 shape: full 7-column wide `GROUP BY` + `SUM(rev)`.
             let g: Vec<Expr> = cust_schema.fields.iter().map(col_ref).collect();
             let a = vec![goose_ir::sum(col_ref(fact_schema.field(1)))];
-            let mut fields = cust_schema.fields.clone();
+            let mut fields = cust_schema.fields.to_vec();
             fields.push(
                 Field::new("sum_rev", DataType::Decimal(38, 2), true)
                     .with_id(goose_ir::next_column_id()),

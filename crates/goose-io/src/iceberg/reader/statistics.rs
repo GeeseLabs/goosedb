@@ -178,29 +178,59 @@ impl SnapshotStatistics {
                 }
             }
         }
-        if let [index] = table.data_manifest_indices.as_slice() {
-            let entry = &table.manifest_list[*index];
-            if table.all_schemas.len() == 1
-                && (1..=PLANNING_MANIFEST_BYTES).contains(&entry.manifest_length)
-                && table
-                    .partition_specs
-                    .get(&entry.partition_spec_id)
-                    .is_some_and(|p| p.fields.is_empty())
-            {
-                check_cancelled()?;
-                match table.load_manifest(*index, Some(entry.manifest_length as usize)) {
-                    Ok(manifest) => {
-                        for col in 0..table.schema.len() {
-                            if let Some(bounds) = table.manifest_column_stats(
-                                col,
-                                manifest.data.iter().map(|(f, _)| &f.file),
-                            ) {
-                                result.bounds.insert(col, bounds);
+        if table.all_schemas.len() == 1
+            && table.allowed_keys.is_none()
+            && !table.data_manifest_indices.is_empty()
+        {
+            let mut remaining = PLANNING_MANIFEST_BYTES;
+            let mut within_budget = true;
+            for &index in &table.data_manifest_indices {
+                if !table.manifest_cache.read().contains_key(&index) {
+                    let len = table.manifest_list[index].manifest_length;
+                    if !(1..=remaining).contains(&len) {
+                        result.ignore("cold-manifest-budget");
+                        within_budget = false;
+                        break;
+                    }
+                    remaining -= len;
+                }
+            }
+            if within_budget {
+                let mut accumulators: Vec<goose_function::stats::PlanningStatsAccumulator> = (0
+                    ..table.schema.len())
+                    .map(|_| goose_function::stats::PlanningStatsAccumulator::new())
+                    .collect();
+                let mut complete = true;
+                for &index in &table.data_manifest_indices {
+                    check_cancelled()?;
+                    match table.load_manifest_cached(index) {
+                        Ok(manifest) => {
+                            for (tracked, _) in &manifest.data {
+                                let part_spec = table.partition_specs.get(&tracked.spec_id);
+                                for (col, acc) in accumulators.iter_mut().enumerate() {
+                                    let unit = table.decode_file_column_stats(
+                                        col,
+                                        &tracked.file,
+                                        part_spec,
+                                    );
+                                    acc.push(unit);
+                                }
                             }
                         }
+                        Err(err) if interrupted(err.code) => return Err(err),
+                        Err(_) => {
+                            result.ignore("manifest-unavailable");
+                            complete = false;
+                            break;
+                        }
                     }
-                    Err(err) if interrupted(err.code) => return Err(err),
-                    Err(_) => result.ignore("manifest-unavailable"),
+                }
+                if complete {
+                    for (col, acc) in accumulators.into_iter().enumerate() {
+                        if let Some(bounds) = acc.finish() {
+                            result.bounds.insert(col, bounds);
+                        }
+                    }
                 }
             }
         }

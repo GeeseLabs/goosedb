@@ -211,7 +211,7 @@ fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
         join_type,
         filter,
         output_projection: None,
-        schema: Schema::new(both.clone()),
+        schema: Schema::new(both.to_vec()),
     };
     let catalog = HashMap::new();
     let target = |plan: &PhysicalPlan, slot| membership_target_column(plan, slot, &catalog);

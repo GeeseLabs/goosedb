@@ -111,7 +111,7 @@ fn batch_registration_is_atomic_budgeted_and_session_local() -> Result<()> {
         field.id = Default::default();
     }
     let unbound_batch = RowVector::new(
-        std::sync::Arc::new(Schema::new(unbound_fields)),
+        std::sync::Arc::new(Schema::new(unbound_fields.into_vec())),
         batch.columns.clone(),
     )
     .unwrap();

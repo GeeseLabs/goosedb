@@ -1401,7 +1401,7 @@ impl Rewrite {
                 (join_kind, ty, vec![], lit(true))
             }
         };
-        let mut fields = left_schema.fields;
+        let mut fields = left_schema.fields.into_vec();
         fields.extend(output);
         let mut join = LogicalPlan::Join {
             left: Box::new(left),

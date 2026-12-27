@@ -8,6 +8,15 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before planning or changing the reposito
 - Keep `src/` completely free of `.snap` files and `snapshots/` directories (mechanically enforced by `cargo x policy`).
 - Place all new integration, behavior, differential, and snapshot tests under `crates/<crate>/tests/` (with snapshots under `crates/<crate>/tests/snapshots/`). Reserve inline `#[cfg(test)]` blocks in `src/` strictly for private invariants that cannot be tested through public interfaces.
 
+## Single Source of Truth (SSOT)
+
+Every core concept in the repository must have exactly one authoritative implementation. Do not add parallel shadow formulas, duplicate state copies, or picky fast paths that silently fall back to an inconsistent slow path:
+
+- **Join cost model**: All join enumerators (binary, exact DP, distributed partitioned DP, IDP, hypergraph DP, and plan cost checks) must share `JoinCostModel` with real projected build-side and intermediate byte widths.
+- **Table statistics**: `SnapshotStatistics` must stream-merge complete column bounds across single- and multi-manifest, partitioned, and evolved tables without arbitrarily returning empty stats on non-trivial layouts.
+- **Column identity and schema lookup**: Resolve physical columns by `ColumnId` / Iceberg `field_id` rather than brittle physical-position `is_identity` checks, and rely on `Schema`'s built-in `O(1)` lookup index instead of ad-hoc linear scans over `Vec<Field>`.
+- **Execution and memory**: Share one vector expression evaluation core across constant folding and batch execution, one pipeline batch coalescer, and one `MemoryPool` accounting ledger.
+
 ## Optimizer debugging and PR requirements
 
 - When investigating any optimizer bug, missed rewrite, plan regression, or verification error, run `cargo x trace-opt "<SQL>"` first (with `--facts`, `--all-passes`, `--why-not <rule|all>`, and `--verify`) to pinpoint the first diverging pass before editing code.

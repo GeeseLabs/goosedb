@@ -797,7 +797,7 @@ impl SessionContext {
         if fields.iter().any(|f| !seen.insert(f.name.clone())) {
             exn::bail!(DataFrameError::invalid_sql("Duplicate view column"));
         }
-        let schema = Schema::new(fields);
+        let schema = Schema::new(fields.into_vec());
         if let Some((store, id, alias)) = target {
             let schema = goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
                 .map_err(DataFrameError::from_io)?;

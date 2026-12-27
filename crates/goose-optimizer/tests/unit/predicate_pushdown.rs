@@ -1709,7 +1709,7 @@ fn nested_window_non_partition_filters_skip_eager_child_property_walk() {
                 ignore_nulls: false,
             }],
             partition_limit: None,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         };
         plan = LogicalPlan::Filter {
             input: Box::new(win),

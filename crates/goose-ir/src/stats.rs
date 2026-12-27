@@ -398,6 +398,38 @@ pub fn estimate_group_count(input_rows: f64, key_ndvs: &[Option<u64>]) -> f64 {
         .min(input_rows)
 }
 
+/// Combines per-key distinct counts with exponential backoff
+/// (`d0 * d1^0.5 * d2^0.25 ...`) capped by `cap` (a side's base row count).
+pub fn damped_composite_domain(ndvs: impl Iterator<Item = f64>, cap: f64) -> f64 {
+    let cap = cap.max(1.0);
+    let mut acc = 1.0_f64;
+    for (idx, d) in ndvs.enumerate() {
+        let d = d.max(1.0);
+        let factor = if idx == 0 {
+            d
+        } else {
+            d.powf(0.5_f64.powi(idx.min(4) as i32))
+        };
+        acc = (acc * factor).min(cap);
+    }
+    acc.max(1.0)
+}
+
+/// Computes the canonical composite equijoin domain from per-key `(left_ndv, right_ndv)` pairs
+/// sorted by `max(left_ndv, right_ndv)` descending.
+///
+/// Shared by [`estimate_join_cardinality_with_ndvs`] and join-reordering pair pricing so both
+/// use a single source of truth for composite-key join cardinality.
+pub fn composite_join_domain(
+    sorted_pairs: &[(f64, f64)],
+    base_l: f64,
+    base_r: f64,
+) -> (f64, f64, f64) {
+    let comp_l = damped_composite_domain(sorted_pairs.iter().map(|(nl, _)| *nl), base_l);
+    let comp_r = damped_composite_domain(sorted_pairs.iter().map(|(_, nr)| *nr), base_r);
+    (comp_l.min(comp_r), comp_l.max(comp_r), comp_r)
+}
+
 pub fn estimate_join_cardinality_with_ndvs(
     l: CardinalityEstimate,
     r: CardinalityEstimate,
@@ -473,33 +505,18 @@ pub fn estimate_join_cardinality_with_ndvs(
             JoinType::Cross | JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn
         )
     {
-        fn damped_composite(ndvs: impl Iterator<Item = f64>, cap: f64) -> f64 {
-            let cap = cap.max(1.0);
-            let mut acc = 1.0_f64;
-            for (idx, d) in ndvs.enumerate() {
-                let d = d.max(1.0);
-                let factor = if idx == 0 {
-                    d
-                } else {
-                    d.powf(0.5_f64.powi(idx.min(4) as i32))
-                };
-                acc = (acc * factor).min(cap);
-            }
-            acc.max(1.0)
-        }
         let single_max = known
             .map(|(nl, nr)| nl.max(nr))
             .or(unique_side)
             .unwrap_or(1.)
             .max(1.);
         let (domain, coverage_denom, effective_nr, extra_keys) = if known_pairs.len() >= 2 {
-            let comp_l = damped_composite(known_pairs.iter().map(|(nl, _)| *nl), l.base_rows);
-            let comp_r = damped_composite(known_pairs.iter().map(|(_, nr)| *nr), r.base_rows);
-            let comp_domain = comp_l.min(comp_r);
+            let (comp_domain, comp_max, comp_r) =
+                composite_join_domain(&known_pairs, l.base_rows, r.base_rows);
             if comp_domain > single_max {
                 (
                     comp_domain,
-                    comp_l.max(comp_r),
+                    comp_max,
                     Some(comp_r),
                     keys.saturating_sub(known_pairs.len()),
                 )
@@ -544,10 +561,11 @@ pub fn estimate_join_cardinality_with_ndvs(
             },
         };
     }
+    let residual = filter.map_or(1.0, estimate_predicate_selectivity);
     let mut est = match kind {
         JoinType::RightSemi => unreachable!("estimated as a left semi join with swapped inputs"),
         JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn => l.est_rows,
-        JoinType::Cross => (l.est_rows * r.est_rows).max(1.0),
+        JoinType::Cross => (l.est_rows * r.est_rows * residual).max(1.0),
         JoinType::LeftSemi | JoinType::LeftAnti => {
             let r_sel = (r.est_rows / r.base_rows.max(1.0)).clamp(1e-4, 1.0);
             if kind == JoinType::LeftSemi {
@@ -557,35 +575,36 @@ pub fn estimate_join_cardinality_with_ndvs(
                 // the occupied fraction after sampling the surviving rows.
                 let domain = r.base_rows.max(1.0).sqrt();
                 let coverage = -(-r.est_rows / domain).exp_m1();
-                (l.est_rows * coverage.max(r_sel)).max(1.0)
+                (l.est_rows * coverage.max(r_sel) * residual).max(1.0)
             } else {
-                (l.est_rows * (1.0 - r_sel).max(0.05)).max(1.0)
+                // A selective residual filter reduces the probability of a right-side match,
+                // increasing surviving left rows for anti-join (mirroring the NDV branch above).
+                (l.est_rows * (1.0 - r_sel * residual).max(0.05)).max(1.0)
             }
         }
         JoinType::Left => {
             let r_sel = (r.est_rows / r.base_rows.max(1.0)).clamp(1e-4, 1.0);
-            (l.est_rows * r_sel.max(0.5)).max(l.est_rows)
+            (l.est_rows * r_sel.max(0.5) * residual).max(l.est_rows)
         }
-        JoinType::Full => l.est_rows.max(r.est_rows),
+        JoinType::Full => (l.est_rows.max(r.est_rows) * residual)
+            .max(l.est_rows)
+            .max(r.est_rows),
         JoinType::Right => {
             let l_sel = (l.est_rows / l.base_rows.max(1.0)).clamp(1e-4, 1.0);
-            (r.est_rows * l_sel.max(0.5)).max(r.est_rows)
+            (r.est_rows * l_sel.max(0.5) * residual).max(r.est_rows)
         }
         JoinType::Inner => {
-            if keys == 0 {
-                (l.est_rows * r.est_rows).max(1.0)
+            let base = if keys == 0 {
+                l.est_rows * r.est_rows
             } else {
                 let l_sel = (l.est_rows / l.base_rows.max(1.0)).clamp(1e-4, 1.0);
                 let r_sel = (r.est_rows / r.base_rows.max(1.0)).clamp(1e-4, 1.0);
                 // Assume star/PK-FK fanout bounded by max base size * product of selectivities
-                (l.base_rows.max(r.base_rows) * l_sel * r_sel * extra_key_selectivity(keys - 1))
-                    .max(1.0)
-            }
+                l.base_rows.max(r.base_rows) * l_sel * r_sel * extra_key_selectivity(keys - 1)
+            };
+            (base * residual).max(1.0)
         }
     };
-    if let Some(f) = filter {
-        est = (est * estimate_predicate_selectivity(f)).max(1.0);
-    }
     est = match kind {
         JoinType::Left => est.max(l.est_rows),
         JoinType::Right => est.max(r.est_rows),

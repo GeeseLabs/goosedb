@@ -337,7 +337,7 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
                                 side_schema: &Schema,
                                 pushed: Vec<(Field, Expr)>|
      -> Vec<Field> {
-        let mut new_fields = side_schema.fields.clone();
+        let mut new_fields = side_schema.fields.to_vec();
         if pushed.is_empty() {
             return new_fields;
         }

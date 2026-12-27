@@ -1386,7 +1386,7 @@ fn subquery_join_mid_probe_oom_transitions_to_grace_spill_parity() {
 
     let mut out_fields = left_schema.fields.clone();
     out_fields.push(Field::new("__mark", DataType::Boolean, true));
-    let out_schema = Schema::new(out_fields);
+    let out_schema = Schema::new(out_fields.into_vec());
 
     let build_rows: Vec<Vec<ScalarValue>> = (0..1_000i64)
         .map(|i| {
