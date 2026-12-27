@@ -30,7 +30,6 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
 use goose_ir::DataType;
 use goose_ir::FrameBound;
-use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
@@ -807,13 +806,19 @@ struct BatchMeta {
 /// locally sorted, non-overlapping input batches without sorting rows or copying input columns.
 pub(super) fn try_execute_ordered_batches(
     batches: &[RowVector],
-    input: &Schema,
-    exprs: &[WindowExpr],
-    schema: &Schema,
-    workers: usize,
+    spec: &super::WindowBatchSpec<'_>,
     reservation: &mut MemoryReservation,
+    spill_headroom: usize,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
+    let super::WindowBatchSpec {
+        input,
+        exprs,
+        schema,
+        config,
+        ..
+    } = *spec;
+    let workers = config.num_drivers.max(1);
     let Some(first) = exprs.first() else {
         return Ok(None);
     };
@@ -1031,9 +1036,10 @@ pub(super) fn try_execute_ordered_batches(
         }
     }
     let descriptors = m.saturating_mul(256 + schema.len() * 16);
-    // Without room for the outputs, leave the stage to the generic path and its spill handling.
+    // Without room for the outputs (plus any spillable pool headroom), leave the stage
+    // to the generic path and its spill handling.
     if reservation
-        .try_grow(output_bytes.saturating_add(descriptors))
+        .try_grow_with_headroom(output_bytes.saturating_add(descriptors), spill_headroom)
         .is_err()
     {
         return Ok(None);

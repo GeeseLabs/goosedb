@@ -65,6 +65,7 @@ mod session_metadata;
 mod single_scan_window;
 mod storage_pruning_dv_differential;
 mod subquery_spill_and_rf;
+mod tight_memory_fast_paths;
 mod ungrouped_count_distinct;
 mod wide_schema_and_optimizer_cliffs;
 mod window_prefix_scan;

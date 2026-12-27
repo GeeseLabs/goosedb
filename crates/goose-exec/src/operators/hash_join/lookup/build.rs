@@ -463,6 +463,23 @@ pub(in super::super) fn existence_bitset_bytes(
     (span / 64 < (cap / 8) as u64).then(|| (span / 64 + 1) as usize * 8)
 }
 
+/// Divides the direct budget into the bytes a direct layout may retain beyond the salted
+/// table it replaces. A built table stays pinned while later operators run, so a pool
+/// too small to absorb the excess keeps the compact layout.
+const DIRECT_EXCESS_DIVISOR: usize = 32;
+
+/// Most free memory a spillable build must leave beside a direct layout. It covers scan
+/// windows and batches of the pipeline that probes the table.
+const DIRECT_SPILL_HEADROOM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Memory terms for admitting a direct layout.
+#[derive(Clone, Copy)]
+struct DirectBudget {
+    max_bytes: usize,
+    /// The caller spills its input when the lookup does not fit.
+    spillable: bool,
+}
+
 /// Reserves an optional structure. A memory limit declines it; other errors propagate.
 fn fits_budget(reserved: exn::Result<(), ExecError>) -> exn::Result<bool, ExecError> {
     match reserved {
@@ -522,7 +539,7 @@ struct BuildShape<'a> {
     key_bytes: usize,
     hashed_slots: usize,
     exists_only: bool,
-    max_direct_bytes: usize,
+    direct: DirectBudget,
     fast_paths: &'a FastPathSwitches,
     reserve: &'a mut dyn FnMut(usize) -> exn::Result<(), ExecError>,
 }
@@ -563,7 +580,7 @@ impl BuildShape<'_> {
 
     fn existence_words(&mut self, min: i64, max: i64) -> Option<Vec<u64>> {
         let span = min.abs_diff(max);
-        let bytes = existence_bitset_bytes(span, self.matchable_rows, self.max_direct_bytes)?;
+        let bytes = existence_bitset_bytes(span, self.matchable_rows, self.direct.max_bytes)?;
         (self.reserve)(self.key_bytes.saturating_add(bytes)).ok()?;
         let chunk = self.rows.div_ceil(self.workers);
         let chunks: Vec<_> = (0..self.rows)
@@ -578,7 +595,13 @@ impl BuildShape<'_> {
 
     /// A direct row-id array when it is worth its footprint: always up to L1 size
     /// (16 KiB), up to 8x the hashed footprint when L2-sized (<= 1 MiB), and up to
-    /// 2x above that.
+    /// 2x above that. Its excess over the salted table must also be small against the
+    /// budget.
+    ///
+    /// A direct array is often the smaller layout, so it can fit where the salted table
+    /// would make the caller spill. Filling the pool with it starves the probe pipeline,
+    /// which cannot spill the table back. A spillable build therefore also needs room for
+    /// the salted footprint, up to a fixed headroom.
     fn try_direct(&mut self, min: i64, max: i64) -> exn::Result<Option<Storage>, ExecError> {
         if !self.fast_paths.enabled(FastPath::JoinDirectLookup) {
             return Ok(None);
@@ -586,7 +609,7 @@ impl BuildShape<'_> {
         let valid_rows = self.matchable_rows;
         let span = (i128::from(max) - i128::from(min)) as u128;
         let direct_bytes = (span + 1).saturating_mul(size_of::<u32>() as u128);
-        if direct_bytes > self.max_direct_bytes as u128 {
+        if direct_bytes > self.direct.max_bytes as u128 {
             return Ok(None);
         }
         let hash_bytes = (salted_bucket_count(valid_rows)? as u128)
@@ -603,16 +626,32 @@ impl BuildShape<'_> {
         // portion once uniqueness has been established from the input itself.
         let unique_bytes = self.key_bytes.saturating_add(slots.saturating_mul(4));
         let linked_bytes = unique_bytes.saturating_add(self.rows.saturating_mul(4));
-        if !fits_budget((self.reserve)(linked_bytes))? {
+        let salted_bytes = self.salted_bytes(&SaltedPlan::DomainU64(NarrowDomain::SingleInt));
+        if linked_bytes.saturating_sub(salted_bytes) > self.direct.max_bytes / DIRECT_EXCESS_DIVISOR
+        {
+            return Ok(None);
+        }
+        let admitted_bytes = if self.direct.spillable {
+            salted_bytes.clamp(
+                linked_bytes,
+                linked_bytes.saturating_add(DIRECT_SPILL_HEADROOM_BYTES),
+            )
+        } else {
+            linked_bytes
+        };
+        if !fits_budget((self.reserve)(admitted_bytes))? {
             return Ok(None);
         }
         self.fast_paths.record(FastPath::JoinDirectLookup);
         let (buckets, next, distinct) = with_int_slice!(&self.keys[0], |s| {
             build_direct(s, self.valid, min, slots, self.workers, valid_rows)
         });
-        if next.is_empty() {
-            (self.reserve)(unique_bytes)?;
-        }
+        let retained_bytes = if next.is_empty() {
+            unique_bytes
+        } else {
+            linked_bytes
+        };
+        (self.reserve)(retained_bytes)?;
         Ok(Some(Storage::Direct {
             min,
             max,
@@ -778,11 +817,58 @@ impl Lookup {
         )
     }
 
+    /// Builds for a caller that spills its input when `reserve` refuses the lookup.
+    pub(in super::super) fn build_spillable(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+        max_direct_bytes: usize,
+        null_equals_null: &[bool],
+        reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
+        fast_paths: &FastPathSwitches,
+    ) -> exn::Result<Self, ExecError> {
+        Self::build_within(
+            keys,
+            rows,
+            drivers,
+            DirectBudget {
+                max_bytes: max_direct_bytes,
+                spillable: true,
+            },
+            LookupUse::Rows(null_equals_null),
+            fast_paths,
+            reserve,
+        )
+    }
+
     pub(crate) fn build_for(
         keys: Vec<FlatVector>,
         rows: usize,
         drivers: usize,
         max_direct_bytes: usize,
+        usage: LookupUse<'_>,
+        fast_paths: &FastPathSwitches,
+        reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<Self, ExecError> {
+        Self::build_within(
+            keys,
+            rows,
+            drivers,
+            DirectBudget {
+                max_bytes: max_direct_bytes,
+                spillable: false,
+            },
+            usage,
+            fast_paths,
+            reserve,
+        )
+    }
+
+    fn build_within(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+        direct: DirectBudget,
         usage: LookupUse<'_>,
         fast_paths: &FastPathSwitches,
         mut reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
@@ -859,7 +945,7 @@ impl Lookup {
             key_bytes,
             hashed_slots: salted_bucket_count(rows)?,
             exists_only: matches!(usage, LookupUse::Exists),
-            max_direct_bytes,
+            direct,
             fast_paths,
             reserve: &mut reserve,
         };

@@ -69,6 +69,9 @@ use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::finish_spill_partitions;
 
 const MAX_SPILL_DEPTH: usize = 6;
+/// Maximum free pool headroom a spillable in-memory window execution must leave for sibling
+/// workers, local exchange readers, and spill writers before falling back to external spilling.
+const WINDOW_SPILL_HEADROOM_MAX: usize = 16 * 1024 * 1024;
 
 pub fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
     let mut total = size_of::<RowVector>()
@@ -105,6 +108,18 @@ impl WindowStage<'_> {
         self.pool
             .as_ref()
             .map_or(usize::MAX, |pool| pool.available_bytes())
+    }
+
+    fn in_memory_headroom(&self) -> usize {
+        if self.runtime.is_none() {
+            return 0;
+        }
+        self.pool
+            .as_deref()
+            .filter(|pool| pool.is_bounded())
+            .map_or(0, |pool| {
+                (pool.limit_bytes() / 4).min(WINDOW_SPILL_HEADROOM_MAX)
+            })
     }
 
     pub fn charge(&self) -> MemoryReservation {
@@ -464,6 +479,7 @@ impl WindowStage<'_> {
                 memory_pool: self.pool.clone(),
             },
             reservation,
+            self.in_memory_headroom(),
             self.post_filter,
             &|| self.check(),
         )
@@ -534,7 +550,8 @@ impl WindowStage<'_> {
             "WindowExec",
         )
         .spill_output(true);
-        if run.working_bytes(self) <= self.available() {
+        let headroom = self.in_memory_headroom();
+        if run.working_bytes(self).saturating_add(headroom) <= self.available() {
             let mut charge = self.charge();
             let attempt: exn::Result<(WindowOutput, bool), ExecError> = (|| {
                 let mut batches = Vec::with_capacity(run.reader.num_batches());
@@ -583,6 +600,7 @@ impl WindowStage<'_> {
                             memory_pool: self.pool.clone(),
                         },
                         &mut charge,
+                        headroom,
                         self.post_filter,
                         &|| self.check(),
                     )?

@@ -377,6 +377,23 @@ fn direct_int_index_respects_memory_budget() {
 }
 
 #[test]
+fn direct_int_index_excess_scales_with_memory_budget() {
+    // 10k slots take 40 KiB against a 10 KiB salted table, within the 8x density rule.
+    let vals: Vec<i64> = (0..500).map(|i| i * 20).collect();
+    let key = FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&vals),
+        nulls: None,
+    };
+    let roomy = Lookup::build_with_budget(vec![key.clone()], vals.len(), 1, 16 << 20).unwrap();
+    assert!(roomy.is_direct_int());
+    let salted = Lookup::build_with_budget(vec![key.clone()], vals.len(), 1, 0).unwrap();
+    assert!(roomy.approx_memory_bytes() > 2 * salted.approx_memory_bytes());
+    // The slots fit this budget, but their excess is a large share of it.
+    let tight = Lookup::build_with_budget(vec![key], vals.len(), 1, 256 << 10).unwrap();
+    assert!(!tight.is_direct_int());
+}
+
+#[test]
 fn single_integer_type_is_o1_and_unique_integer_type_caches_result() {
     // Sparse Int64 keys force Storage::DomainU64 { layout: NarrowDomain::SingleInt }.
     let unique_vals: Vec<i64> = (0..64).map(|i| i * 1_000_000_000_i64).collect();

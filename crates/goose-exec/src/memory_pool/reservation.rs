@@ -663,6 +663,24 @@ impl MemoryReservation {
         self.trim_excess_slack();
     }
 
+    /// Reserves `additional` bytes while atomically verifying that at least `headroom`
+    /// free bytes remain in every bounded ancestor pool afterwards, without charging
+    /// `headroom` to `reserved_bytes` or inflating `peak_bytes`.
+    pub(crate) fn try_grow_with_headroom(
+        &mut self,
+        additional: usize,
+        headroom: usize,
+    ) -> exn::Result<(), ExecError> {
+        if headroom == 0 || self.pool.is_none() {
+            return self.try_grow(additional);
+        }
+        self.flush_slack();
+        let pool = self.pool.as_ref().expect("tracked pool");
+        pool.try_reserve_with_headroom(additional, headroom, self.label)?;
+        self.bytes = self.bytes.saturating_add(additional);
+        Ok(())
+    }
+
     /// Adjusts the held reservation to `target_bytes`, growing or shrinking atomically.
     pub fn try_resize(&mut self, target_bytes: usize) -> exn::Result<(), ExecError> {
         if target_bytes > self.bytes {
