@@ -277,7 +277,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
             .unwrap();
         assert!(
             state_check
-                .keys_with_prefix("warehouse/analytics/orders/")
+                .keys_with_prefix("warehouse/analytics/orders")
                 .is_empty()
         );
         assert!(state_check.if_none_match_requests.load(Ordering::Relaxed) > 0);
@@ -342,8 +342,10 @@ async fn iceberg_s3_concurrent_sql_writers_rebase_after_cas_conflicts() {
     assert!(state_check.if_match_conflicts.load(Ordering::Relaxed) >= 1);
     assert_eq!(
         state_check
-            .keys_with_prefix("warehouse/concurrent/events/metadata/v")
-            .len(),
+            .keys_with_prefix("warehouse/concurrent/events")
+            .into_iter()
+            .filter(|key| key.contains("/metadata/v"))
+            .count(),
         3 // v1 (create) + v2 (writer 2) + v3 (writer 1)
     );
 
@@ -412,8 +414,10 @@ async fn iceberg_s3_concurrent_sql_writers_rebase_after_cas_conflicts() {
         // 1 initial + 2 from phase 1 + 8 from phase 2 = 11 metadata files, 0 orphans.
         assert_eq!(
             state_check
-                .keys_with_prefix("warehouse/concurrent/events/metadata/v")
-                .len(),
+                .keys_with_prefix("warehouse/concurrent/events")
+                .into_iter()
+                .filter(|key| key.contains("/metadata/v"))
+                .count(),
             11
         );
     })
@@ -519,10 +523,21 @@ async fn sql_views_s3() {
             ScalarValue::Int64(3)
         );
         ctx.execute_etl_sql("DROP VIEW lake.analytics.v").unwrap();
+        let squatted = ctx
+            .execute_etl_sql(
+                "CREATE TABLE lake.analytics.t (n BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
+            )
+            .unwrap_err();
+        assert!(
+            format!("{squatted:?}").contains("gooseflow"),
+            "{squatted:?}"
+        );
+        ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
         ctx.execute_etl_sql(
             "CREATE TABLE lake.analytics.t (n BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
         )
         .unwrap();
+        ctx.set_write_origin(goose_ir::WriteOriginWire::Adhoc);
         for sql in [
             "DROP TABLE lake.analytics.t",
             "OPTIMIZE lake.analytics.t",

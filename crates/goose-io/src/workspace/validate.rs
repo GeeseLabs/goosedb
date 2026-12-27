@@ -86,12 +86,9 @@ fn check_project_path(root: &Path, path: &Path) -> exn::Result<(), IoError> {
 
 impl WorkspaceLimits {
     fn validate(&self) -> exn::Result<(), IoError> {
-        if self.timeout_ms == Some(0) || self.max_scan_bytes == Some(0) {
-            exn::bail!(IoError::invalid_sql(
-                "Workspace and source limits must be positive"
-            ));
-        }
-        Ok(())
+        goose_iceberg_workspace::WorkspaceLimits::from(self)
+            .validate()
+            .map_err(|err| super::codec::map_workspace_error(err, None))
     }
 }
 

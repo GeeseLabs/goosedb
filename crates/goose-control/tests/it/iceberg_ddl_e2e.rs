@@ -548,7 +548,23 @@ impl TableAuthorizer for Locked {
 fn check_guards(lake: &Lake) {
     // Nothing is dropped while one object of the schema belongs to another writer.
     lake.ok("CREATE TABLE lake.g.mine AS SELECT 1 AS id");
-    lake.ok("CREATE TABLE lake.g.owned (id INT) WITH ('goose.managed_by' = 'postberg')");
+    let squatted = lake
+        .run("CREATE TABLE lake.g.owned (id INT) WITH ('goose.managed_by' = 'postberg')")
+        .unwrap_err();
+    assert_eq!(squatted.code, ErrorCode::AccessDenied, "{squatted:?}");
+    let mut managed = goose_dataframe::SessionContext::new();
+    managed
+        .apply_workspace_text(
+            &lake.workspace,
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+    managed.set_write_origin(goose_ir::WriteOriginWire::Managed("postberg".into()));
+    managed
+        .execute_etl_sql(
+            "CREATE TABLE lake.g.owned (id INT) WITH ('goose.managed_by' = 'postberg')",
+        )
+        .unwrap();
     for sql in [
         "ALTER TABLE lake.g.owned ADD COLUMN x INT",
         "ALTER TABLE lake.g.owned UNSET TBLPROPERTIES ('goose.managed_by')",

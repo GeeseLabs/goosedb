@@ -20,6 +20,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+use goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY;
+use goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
+use goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
+use goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
 use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
@@ -38,9 +42,12 @@ use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::dml::occ_rebase::is_pure_replace;
+use crate::iceberg::health::compute_physical_health;
+use crate::iceberg::health::has_default_identity_sort_order;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::map_manifest_files;
+use crate::iceberg::manifest::map_manifest_files_with_schemas;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergSchema;
@@ -65,6 +72,9 @@ pub(super) struct SnapshotTotals {
     pub(super) delete_files: Option<i64>,
     pub(super) pos_deletes: Option<i64>,
     pub(super) eq_deletes: Option<i64>,
+    pub(super) small_data_files: u64,
+    pub(super) puffin_dv_files: u64,
+    pub(super) unclustered_bytes: u64,
 }
 
 impl SnapshotTotals {
@@ -75,6 +85,9 @@ impl SnapshotTotals {
         delete_files: Some(0),
         pos_deletes: Some(0),
         eq_deletes: Some(0),
+        small_data_files: 0,
+        puffin_dv_files: 0,
+        unclustered_bytes: 0,
     };
 }
 
@@ -158,9 +171,12 @@ pub fn new_empty_metadata(
 /// applied afterwards take precedence over properties with the same key.
 ///
 /// A managed writer owns the tables it creates: the new table records the writer as its
-/// `goose.managed_by` owner, and naming a different owner is rejected.
+/// `goose.managed_by` owner, and naming a different owner is rejected. Ad-hoc writers cannot
+/// squat `goose.managed_by` on table creation; only a matching `Managed` writer or `Override`
+/// may create a managed table.
 pub(super) fn apply_new_table_properties(
     metadata: &mut IcebergTableMetadata,
+    location: &str,
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
     for (key, value) in &options.iceberg_table_properties {
@@ -180,10 +196,14 @@ pub(super) fn apply_new_table_properties(
             )));
         }
     }
-    Ok(())
+    check_write_origin(Some(metadata), location, options)
 }
 
-pub(super) fn replace_properties(metadata: &mut IcebergTableMetadata, options: &SinkOptions) {
+pub(super) fn replace_properties(
+    metadata: &mut IcebergTableMetadata,
+    location: &str,
+    options: &SinkOptions,
+) -> exn::Result<(), IoError> {
     metadata.set_write_options(options);
     for (key, value) in &options.iceberg_table_properties {
         if let Some(value) = value {
@@ -192,6 +212,7 @@ pub(super) fn replace_properties(metadata: &mut IcebergTableMetadata, options: &
             metadata.properties.remove(key);
         }
     }
+    check_write_origin(Some(metadata), location, options)
 }
 
 /// Rejects a write that would replace `existing` metadata of a table owned by another
@@ -465,14 +486,88 @@ fn read_prior_append_state(
         Some(total) => total,
         None => sum_live_files(0)?,
     };
+    let delete_files = parse_non_neg("total-delete-files");
+    let parse_u64 = |k: &str| {
+        cur_snap
+            .summary
+            .get(k)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let has_sort = has_default_identity_sort_order(prev_meta);
+    let mut small_data_files = parse_u64(SUMMARY_SMALL_DATA_FILES);
+    let mut puffin_dv_files = parse_u64(SUMMARY_PUFFIN_DV_FILES);
+    let mut unclustered_bytes = if has_sort {
+        parse_u64(SUMMARY_UNCLUSTERED_BYTES)
+    } else {
+        Some(0)
+    };
+    if small_data_files.is_none() || puffin_dv_files.is_none() || unclustered_bytes.is_none() {
+        if files == 0 && delete_files == Some(0) {
+            small_data_files.get_or_insert(0);
+            puffin_dv_files.get_or_insert(0);
+            unclustered_bytes.get_or_insert(0);
+        } else {
+            let need_data = small_data_files.is_none() || unclustered_bytes.is_none();
+            let need_deletes = puffin_dv_files.is_none();
+            let live_manifests: Vec<&ManifestListEntry> = mlist
+                .iter()
+                .filter(|m| {
+                    let has_live = m.added_files_count > 0 || m.existing_files_count > 0;
+                    has_live && ((m.content == 0 && need_data) || (m.content == 1 && need_deletes))
+                })
+                .collect();
+            let live_keys: Vec<String> = live_manifests
+                .iter()
+                .map(|m| {
+                    let key = resolve_iceberg_location(
+                        table_dir,
+                        Some(&prev_meta.location),
+                        &m.manifest_path,
+                    );
+                    if store.is_some()
+                        && crate::is_remote_uri(&prev_meta.location)
+                        && !crate::is_remote_uri(&key)
+                    {
+                        exn::bail!(IoError::access_denied(
+                            "Remote Iceberg table cannot reference local manifest path"
+                        ));
+                    }
+                    Ok(key)
+                })
+                .collect::<exn::Result<Vec<_>, IoError>>()?;
+            let decoded =
+                map_manifest_files_with_schemas(store, live_keys, &prev_meta.schemas, Ok)?;
+            let mut live_data: Vec<(i32, ManifestEntry)> = Vec::new();
+            let mut live_deletes: Vec<ManifestEntry> = Vec::new();
+            for (manifest, entries) in live_manifests.into_iter().zip(decoded) {
+                for entry in entries.into_iter().filter(|e| e.status != 2) {
+                    if entry.data_file.content == 0 {
+                        live_data.push((manifest.partition_spec_id, entry));
+                    } else {
+                        live_deletes.push(entry);
+                    }
+                }
+            }
+            let data_refs: Vec<(i32, &ManifestEntry)> =
+                live_data.iter().map(|(s, e)| (*s, e)).collect();
+            let del_refs: Vec<&ManifestEntry> = live_deletes.iter().collect();
+            let backfilled = compute_physical_health(prev_meta, &data_refs, &del_refs);
+            small_data_files.get_or_insert(backfilled.small_data_files);
+            puffin_dv_files.get_or_insert(backfilled.puffin_dv_files);
+            unclustered_bytes.get_or_insert(backfilled.unclustered_bytes);
+        }
+    }
     let totals = SnapshotTotals {
         files,
         records,
         bytes: parse_non_neg("total-files-size"),
         // A data append carries forward any embedded deletes in inherited manifests.
-        delete_files: parse_non_neg("total-delete-files"),
+        delete_files,
         pos_deletes: parse_non_neg("total-position-deletes"),
         eq_deletes: parse_non_neg("total-equality-deletes"),
+        small_data_files: small_data_files.unwrap_or(0),
+        puffin_dv_files: puffin_dv_files.unwrap_or(0),
+        unclustered_bytes: unclustered_bytes.unwrap_or(0),
     };
     Ok((mlist, totals))
 }
@@ -593,7 +688,7 @@ pub(crate) fn find_idempotent_snapshot<'a>(
         .saturating_sub(MAX_IDEMPOTENCY_HISTORY_SCAN);
     metadata.snapshots[start..].iter().find(|snap| {
         snap.summary
-            .get(SinkOptions::ICEBERG_IDEMPOTENCY_KEY)
+            .get(SUMMARY_IDEMPOTENCY_KEY)
             .is_some_and(|existing| existing == idempotency_key)
     })
 }
@@ -816,7 +911,7 @@ pub(super) fn prepare_commit_state(
             part_spec.clone(),
             schema.len() as i32,
         );
-        apply_new_table_properties(&mut metadata, options)?;
+        apply_new_table_properties(&mut metadata, table_uri, options)?;
         super::publish::set_new_sort_order(&mut metadata, &options.sort_order)?;
         metadata.set_write_options(options);
         metadata.apply_requested_data_format(options)?;
@@ -907,7 +1002,7 @@ pub(super) fn prepare_commit_state(
     updated.apply_requested_data_format(options)?;
 
     let (active_schema, active_part_spec) = if mode == IcebergCommitMode::Overwrite && !bound {
-        replace_properties(&mut updated, options);
+        replace_properties(&mut updated, table_uri, options)?;
         let active_schema = evolve_overwrite_schema(&mut updated, schema, options, true)?;
         let active_part_spec = evolve_overwrite_partition_spec(
             &mut updated,

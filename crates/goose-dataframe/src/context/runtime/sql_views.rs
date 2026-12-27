@@ -115,7 +115,7 @@ impl Store {
             match self {
                 Self::Cas(c) => {
                     c.ensure_namespace_path(&id.namespace)?;
-                    c.create_view(&id.namespace, &id.name, req)?;
+                    c.create_view_with_origin(&id.namespace, &id.name, req, origin)?;
                 }
                 Self::Rest(c) => {
                     goose_io::run_io(async move {
@@ -765,15 +765,19 @@ impl SessionContext {
         if pinned {
             properties.insert(PINNED_COLUMNS.into(), "pinned".into());
         }
-        if !temp && let goose_ir::WriteOriginWire::Managed(owner) = &self.write_origin {
-            let stored = properties
-                .entry(MANAGED_BY.into())
-                .or_insert_with(|| owner.clone());
-            if stored != owner {
-                exn::bail!(DataFrameError::access_denied(
-                    "View owner does not match write origin"
-                ));
+        if !temp {
+            if let goose_ir::WriteOriginWire::Managed(owner) = &self.write_origin {
+                let stored = properties
+                    .entry(MANAGED_BY.into())
+                    .or_insert_with(|| owner.clone());
+                if stored != owner {
+                    exn::bail!(DataFrameError::access_denied(
+                        "View owner does not match write origin"
+                    ));
+                }
             }
+            self.check_owner(&name, properties.get(MANAGED_BY).map(String::as_str))
+                .map_err(DataFrameError::from_io)?;
         }
         let child = self.view_scope(&key, db.clone(), ns.clone(), !temp)?;
         let mut plan = child.checked_view_plan(&name, &sql, temp)?;

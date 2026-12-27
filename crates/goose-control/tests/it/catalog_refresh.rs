@@ -267,7 +267,16 @@ fn mounted_tables_follow_external_pointer_commits_on_reads_and_writes() {
     assert_eq!(count(&control, "lake.raw.orders"), json!(1));
 
     // An uncommitted metadata file from a failed writer sorts after every committed one.
-    let metadata = warehouse.join("raw/orders/metadata");
+    let orders_dir = fs::read_dir(warehouse.join("raw"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "orders" || n.starts_with("orders-"))
+        })
+        .unwrap();
+    let metadata = orders_dir.join("metadata");
     let committed = fs::read_dir(&metadata)
         .unwrap()
         .map(|e| e.unwrap().path())

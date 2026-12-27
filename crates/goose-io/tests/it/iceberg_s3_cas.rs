@@ -510,6 +510,22 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
                     .unwrap(),
             ))
         };
+        let squatted = IcebergTableWriter::create_empty_table_with_options(
+            &location,
+            &schema,
+            &[],
+            &SinkOptions {
+                iceberg_catalog: target(false),
+                ..SinkOptions::default()
+                    .with_iceberg_table_property(MANAGED_BY_PROPERTY, "postberg")
+            },
+            false,
+            &creds,
+        )
+        .unwrap_err();
+        assert_eq!(squatted.code, ErrorCode::AccessDenied);
+        assert!(catalog.load_table(&ns, "events").unwrap().is_none());
+
         IcebergTableWriter::create_empty_table_with_options(
             &location,
             &schema,
@@ -517,6 +533,7 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
             &SinkOptions {
                 iceberg_catalog: target(false),
                 ..SinkOptions::default()
+                    .with_write_origin(WriteOriginWire::Managed("postberg".into()))
                     .with_iceberg_table_property(MANAGED_BY_PROPERTY, "postberg")
             },
             false,
@@ -601,6 +618,80 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
             )
             .unwrap();
         assert!(catalog.load_table(&ns, "events").unwrap().is_none());
+
+        // Direct catalog table/view creation and view replacement also enforce `goose.managed_by`.
+        let direct_table_err = catalog
+            .create_table(&ns, "direct_squat", &created.metadata)
+            .unwrap_err();
+        assert_eq!(direct_table_err.code, ErrorCode::AccessDenied);
+        assert!(catalog.load_table(&ns, "direct_squat").unwrap().is_none());
+
+        let view_schema =
+            goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema).unwrap();
+        let mut managed_view_req = goose_io::iceberg::CreateViewRequest::new(
+            view_schema.clone(),
+            vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+                "SELECT 1 AS id",
+            )],
+            ns.clone(),
+            1_700_000_000_000,
+        );
+        managed_view_req
+            .properties
+            .insert(MANAGED_BY_PROPERTY.into(), "gooseflow".into());
+        let adhoc_view_err = catalog
+            .create_view(&ns, "managed_v", managed_view_req.clone())
+            .unwrap_err();
+        assert_eq!(adhoc_view_err.code, ErrorCode::AccessDenied);
+        assert!(catalog.load_view(&ns, "managed_v").unwrap().is_none());
+
+        catalog
+            .create_view_with_origin(
+                &ns,
+                "managed_v",
+                managed_view_req.clone(),
+                &WriteOriginWire::Managed("gooseflow".into()),
+            )
+            .unwrap();
+        catalog
+            .create_view_with_origin(
+                &ns,
+                "override_v",
+                managed_view_req,
+                &WriteOriginWire::Override,
+            )
+            .unwrap();
+
+        let unmanaged_view_req = goose_io::iceberg::CreateViewRequest::new(
+            view_schema.clone(),
+            vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+                "SELECT 1 AS id",
+            )],
+            ns.clone(),
+            1_700_000_000_000,
+        );
+        let free_v = catalog
+            .create_view(&ns, "free_v", unmanaged_view_req)
+            .unwrap();
+        let mut hijack_req = goose_io::iceberg::ReplaceViewRequest::new(
+            view_schema,
+            vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+                "SELECT 2 AS id",
+            )],
+            ns.clone(),
+            1_700_000_000_001,
+        )
+        .with_expected_etag(free_v.etag.clone().unwrap());
+        hijack_req.properties = Some(std::collections::BTreeMap::from([(
+            MANAGED_BY_PROPERTY.to_owned(),
+            "gooseflow".to_owned(),
+        )]));
+        let hijack_err = catalog.replace_view(&ns, "free_v", hijack_req).unwrap_err();
+        assert_eq!(hijack_err.code, ErrorCode::AccessDenied);
+        assert_eq!(
+            catalog.load_view(&ns, "free_v").unwrap().unwrap().etag,
+            free_v.etag
+        );
     })
     .await
     .unwrap();
@@ -633,7 +724,6 @@ fn s3_cas_durability_uncertain_maps_to_non_retryable_commit_unknown() {
 }
 
 const REBASE_POINTER: &str = "rebase/_catalog/tables/ns/events.json";
-const REBASE_TABLE: &str = "rebase/ns/events/";
 
 /// One catalog table of 64-bit `id` values and the writers that append to it.
 struct RebaseTable {
@@ -807,6 +897,15 @@ impl RebaseTable {
         ids
     }
 
+    fn table_prefix(&self) -> String {
+        format!(
+            "{}/",
+            self.location
+                .strip_prefix(&format!("s3://{BUCKET}/"))
+                .expect("s3 bucket prefix")
+        )
+    }
+
     /// Checks one linear history of `commits` appends and that no other object remains.
     fn assert_linear_history(&self, commits: usize) {
         let metadata = self.metadata();
@@ -821,7 +920,7 @@ impl RebaseTable {
         }
         assert_eq!(metadata.current().map(|s| s.snapshot_id), parent);
 
-        let keys = self.state.keys_with_prefix(REBASE_TABLE);
+        let keys = self.state.keys_with_prefix(&self.table_prefix());
         let count = |suffix: &str| keys.iter().filter(|key| key.ends_with(suffix)).count();
         assert_eq!(count(".metadata.json"), commits + 1, "{keys:?}");
         assert_eq!(count(".parquet"), commits, "{keys:?}");
@@ -973,7 +1072,7 @@ async fn s3_cas_append_recognizes_its_own_commit_and_keeps_published_files() {
                 let current = current.unwrap();
                 let staged = table
                     .state
-                    .keys_with_prefix(&format!("{REBASE_TABLE}metadata/v"));
+                    .keys_with_prefix(&format!("{}metadata/v", table.table_prefix()));
                 let next = staged
                     .iter()
                     .map(|key| table.state.objects.read().unwrap()[key].clone())
@@ -994,7 +1093,7 @@ async fn s3_cas_append_recognizes_its_own_commit_and_keeps_published_files() {
         // neither publish the rows twice nor delete the file.
         let schema = RebaseTable::schema("id");
         let mut staged = table.stage(&schema, 2);
-        let key = format!("{REBASE_TABLE}data/worker/2.parquet");
+        let key = format!("{}data/worker/2.parquet", table.table_prefix());
         table
             .state
             .insert(key.clone(), std::fs::read(&staged.staged_path).unwrap());

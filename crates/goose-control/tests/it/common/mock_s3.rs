@@ -87,7 +87,7 @@ pub struct StalledPut {
 
 pub struct RequestGate {
     method: &'static str,
-    prefix: &'static str,
+    prefix: String,
     entered: ManualResetEvent,
     pub release: ManualResetEvent,
 }
@@ -108,10 +108,10 @@ impl MockS3Server {
         }
     }
 
-    pub fn pause_next(&self, method: &'static str, prefix: &'static str) -> Arc<RequestGate> {
+    pub fn pause_next(&self, method: &'static str, prefix: impl Into<String>) -> Arc<RequestGate> {
         let gate = Arc::new(RequestGate {
             method,
-            prefix,
+            prefix: prefix.into(),
             entered: Default::default(),
             release: Default::default(),
         });
@@ -327,7 +327,7 @@ async fn handle_s3_conn(
         let gate = state
             .gate
             .lock()
-            .take_if(|g| method == g.method && obj_key.starts_with(g.prefix));
+            .take_if(|g| method == g.method && obj_key.starts_with(g.prefix.as_str()));
         if let Some(gate) = gate {
             gate.entered.set();
             if tokio::time::timeout(Duration::from_secs(15), gate.release.wait())
@@ -569,8 +569,40 @@ async fn handle_s3_conn(
                 }
                 continue;
             }
+            let if_match = headers.get("if-match").map(String::as_str);
+            if if_match.is_some() {
+                state.if_match_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            let conflict = {
+                let mut objs = state.objects.write().unwrap();
+                if let Some(expected_etag) = if_match {
+                    let matched = objs
+                        .get(&obj_key)
+                        .is_some_and(|current| state.etag(current) == expected_etag);
+                    if !matched {
+                        state.if_match_conflicts.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        objs.remove(&obj_key);
+                        false
+                    }
+                } else {
+                    objs.remove(&obj_key);
+                    false
+                }
+            };
+            if conflict {
+                let xml = "<Error><Code>PreconditionFailed</Code></Error>";
+                let resp = format!(
+                    "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                if sock.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             state.delete_requests.fetch_add(1, Ordering::Relaxed);
-            state.objects.write().unwrap().remove(&obj_key);
             *state
                 .delete_counts
                 .write()

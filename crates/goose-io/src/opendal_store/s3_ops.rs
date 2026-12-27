@@ -991,6 +991,59 @@ impl OpenDalObjectStore {
         .await
     }
 
+    /// Atomically deletes `key` only if its current ETag matches `expected_etag`
+    /// (`If-Match: <expected_etag>`).
+    ///
+    /// Returns `Ok(true)` when deleted and `Ok(false)` when the precondition fails or the object
+    /// is already absent.
+    pub async fn delete_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+    ) -> exn::Result<bool, IoError> {
+        if expected_etag.is_empty() {
+            exn::bail!(IoError::invalid_sql("Expected ETag cannot be empty"));
+        }
+        let etag = expected_etag.to_owned();
+        self.run_write_op(
+            key,
+            0,
+            || {
+                format!(
+                    "Cannot conditionally delete query-bearing HTTP URL '{}'",
+                    redact_uri(key)
+                )
+            },
+            |op, parsed, anonymous_s3| async move {
+                if !op.info().capability().delete_with_if_match {
+                    exn::bail!(IoError::invalid_sql(
+                        "Object store backend does not support atomic conditional delete (If-Match)"
+                    ));
+                }
+                match op.delete_with(&parsed.rel_key).if_match(&etag).await {
+                    Ok(()) => Ok(true),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            opendal::ErrorKind::ConditionNotMatch
+                                | opendal::ErrorKind::Conflict
+                                | opendal::ErrorKind::NotFound
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(map_opendal_error_with_context(
+                        e,
+                        "delete_if_match",
+                        key,
+                        anonymous_s3,
+                    )),
+                }
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn delete_shuffle_objects(
         &self,
         prefix: &str,

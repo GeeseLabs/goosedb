@@ -198,6 +198,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-function",
             "goose-iceberg-catalog",
             "goose-iceberg-spec",
+            "goose-iceberg-workspace",
             "goose-ir",
             "goose-parquet",
             "goose-sample",

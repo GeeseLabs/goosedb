@@ -1008,6 +1008,12 @@ fn attach_cloned_snapshot(
             total_eq_deletes.to_string(),
         );
     }
+    crate::iceberg::health::compute_physical_health_tracked(
+        dst_meta,
+        &staged_data,
+        &staged_deletes,
+    )
+    .write_to_summary(&mut summary);
 
     dst_meta.last_sequence_number = dst_seq;
     dst_meta.current_snapshot_id = Some(dst_snap_id);

@@ -752,10 +752,22 @@ read_only=false"#,
     ctx.execute_etl_sql("DROP VIEW v").unwrap();
     assert!(ctx.fixture_output("SELECT * FROM v").is_err());
     ctx.execute_etl_sql("DROP VIEW IF EXISTS v").unwrap();
-    ctx.execute_etl_sql(
-        "CREATE TABLE managed_t (id BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
-    )
-    .unwrap();
+    let squatted = ctx
+        .execute_etl_sql(
+            "CREATE TABLE managed_t (id BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
+        )
+        .unwrap_err();
+    assert!(
+        format!("{squatted:?}").contains("gooseflow"),
+        "adhoc managed_by create should fail: {squatted:?}"
+    );
+    let mut manager = ctx.fork();
+    manager.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+    manager
+        .execute_etl_sql(
+            "CREATE TABLE managed_t (id BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
+        )
+        .unwrap();
     assert!(
         ctx.execute_etl_sql("DROP VIEW IF EXISTS managed_t")
             .is_err()
@@ -932,7 +944,25 @@ read_only=false"#,
     req.properties
         .insert("goose.managed_by".into(), "writer_a".into());
     id.name = "owned".into();
-    catalog.create_view(&id.namespace, &id.name, req).unwrap();
+    let adhoc_view_err = catalog
+        .create_view(&id.namespace, &id.name, req.clone())
+        .unwrap_err();
+    assert_eq!(adhoc_view_err.code, goose_ir::ErrorCode::AccessDenied);
+    let sql_squat_err = ctx
+        .execute_etl_sql("CREATE VIEW owned WITH ('goose.managed_by'='writer_a') AS SELECT 1 AS n")
+        .unwrap_err();
+    assert!(
+        format!("{sql_squat_err:?}").contains("writer_a"),
+        "adhoc managed_by view create should fail: {sql_squat_err:?}"
+    );
+    catalog
+        .create_view_with_origin(
+            &id.namespace,
+            &id.name,
+            req,
+            &goose_ir::WriteOriginWire::Managed("writer_a".into()),
+        )
+        .unwrap();
     for sql in [
         "DROP VIEW owned",
         "CREATE OR REPLACE VIEW owned AS SELECT 3 AS n",

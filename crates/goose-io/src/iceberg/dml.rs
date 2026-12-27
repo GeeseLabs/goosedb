@@ -425,9 +425,7 @@ pub fn is_retryable_physical_replace_conflict(err: &exn::Exn<IoError>) -> bool {
 }
 
 pub(super) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
-    entry.data_file.content == 1
-        && (entry.data_file.file_format.eq_ignore_ascii_case("PUFFIN")
-            || entry.data_file.content_offset.is_some())
+    crate::iceberg::health::is_puffin_dv_entry(entry)
 }
 
 fn manifest_eligible_for_retention(m: &ManifestListEntry, is_v3: bool) -> bool {
@@ -918,7 +916,7 @@ fn commit_once(
     } else {
         "overwrite"
     };
-    let summary = HashMap::from([
+    let mut summary = HashMap::from([
         ("operation".to_owned(), operation.to_owned()),
         ("added-data-files".to_owned(), added_data_files.to_string()),
         (
@@ -951,6 +949,12 @@ fn commit_once(
             total_eq_deletes.to_string(),
         ),
     ]);
+    crate::iceberg::health::compute_physical_health_tracked(
+        metadata,
+        &all_data,
+        &surviving_deletes,
+    )
+    .write_to_summary(&mut summary);
     metadata.last_sequence_number = ids.next_seq;
     metadata.last_updated_ms = ids.now_ms;
     metadata.current_snapshot_id = Some(ids.next_snap);
