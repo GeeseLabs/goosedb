@@ -625,6 +625,7 @@ def run_distributed_sigkill_case(
                     "--no-config",
                     "--cluster-token-file",
                     "/cluster.token",
+                    "--allow-local-paths",
                     "--join",
                     f"http://{coord_ip}:8080",
                     "--id",
@@ -712,7 +713,7 @@ def run_distributed_sigkill_case(
                 elif isinstance(preview_rows[0], dict):
                     rows = [_normalize_row(r) for r in preview_rows]
             else:
-                # Fallback: query retained result via /api/v1/jobs/{id}/results?format=json or goose job preview
+                # Fallback: query retained result via /api/v1/jobs/{id}/results?format=json or goose job result
                 p = subprocess.run(
                     [
                         str(goose_bin),
@@ -720,7 +721,7 @@ def run_distributed_sigkill_case(
                         "--connect",
                         f"http://{coord_ip}:8080",
                         "job",
-                        "preview",
+                        "result",
                         job_id,
                         "--limit",
                         "100",
@@ -972,7 +973,7 @@ def run_concurrent_multi_query_case(
                                     "--connect",
                                     f"http://{ip}:8080",
                                     "job",
-                                    "preview",
+                                    "result",
                                     job_id,
                                     "--limit",
                                     "100",

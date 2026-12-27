@@ -51,6 +51,17 @@ TABLES = (
 
 MANIFEST_VERSION = 1
 
+# Every TPC-DS query compares bit-for-bit across warmup and timed iterations, except DS39's
+# coefficient-of-variation columns (`cov1`, `cov` = STDDEV_SAMP / AVG): parallel Chan variance
+# merges across drivers can differ by 1 ULP depending on morsel reduction order.
+FLOAT_TOLERANCES = {
+    "DS39": {
+        "columns": [4, 9],
+        "ulp": 4,
+        "justification": "parallel drivers merge Chan STDDEV_SAMP states in arbitrary order for cov1 and cov",
+    },
+}
+
 
 def generate_dataset(data_dir: Path, sf: float, duckdb_bin: str | None) -> dict[str, object]:
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -169,6 +180,7 @@ def main() -> None:
         "input_bytes": total_bytes,
         "tables": tables,
         "queries": queries,
+        "float_tolerances": FLOAT_TOLERANCES,
     }
     text = json.dumps(suite, indent=2) + "\n"
     if args.out is not None:
