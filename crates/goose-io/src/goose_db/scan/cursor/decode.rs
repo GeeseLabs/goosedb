@@ -57,6 +57,52 @@ pub(super) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<()
     Ok(())
 }
 
+fn narrow_decimal_vector_to_i64(vec: Vector) -> Result<Vector, IoError> {
+    match vec {
+        Vector::Constant(c) => match c.value() {
+            ScalarValue::Null(_) => Ok(Vector::Constant(ConstantVector::new(
+                ScalarValue::Null(DataType::Int64),
+                c.len,
+            ))),
+            ScalarValue::Decimal128(v, _, _) => {
+                let narrowed = i64::try_from(*v).map_err(|_| {
+                    IoError::data_corruption("Goose narrow decimal Frame value exceeds i64")
+                })?;
+                Ok(Vector::Constant(ConstantVector::new(
+                    ScalarValue::Int64(narrowed),
+                    c.len,
+                )))
+            }
+            _ => exn::bail!(IoError::data_corruption(
+                "Goose narrow decimal Frame did not decode to Decimal128"
+            )),
+        },
+        other => {
+            let FlatVector::Decimal128 { values, nulls, .. } = other.to_flat() else {
+                exn::bail!(IoError::data_corruption(
+                    "Goose narrow decimal Frame did not decode to Decimal128"
+                ));
+            };
+            let slice = values.as_slice();
+            let mut i64s = Vec::with_capacity(slice.len());
+            for (row, &v) in slice.iter().enumerate() {
+                if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
+                    i64s.push(0);
+                } else {
+                    let narrowed = i64::try_from(v).map_err(|_| {
+                        IoError::data_corruption("Goose narrow decimal Frame value exceeds i64")
+                    })?;
+                    i64s.push(narrowed);
+                }
+            }
+            Ok(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&i64s),
+                nulls,
+            }))
+        }
+    }
+}
+
 impl GooseMorselCursor {
     pub(super) fn decode_payload_page_for_col(
         &mut self,
@@ -67,8 +113,9 @@ impl GooseMorselCursor {
         scratch: &mut PageDecodeScratch,
         decomp_ctx: &mut StripeDecomp,
     ) -> Result<Vector, IoError> {
+        let orig_field = self.morsel.schema.field(col_idx).clone();
         let decode_field = self.decode_field_for(col_idx);
-        let orig_nullable = self.morsel.schema.field(col_idx).nullable;
+        let orig_nullable = orig_field.nullable;
         let col = &mut self.cols[col_idx];
         let meta = col
             .meta
@@ -92,10 +139,18 @@ impl GooseMorselCursor {
                 meta.shared.dict.as_ref()
             };
         let entry = &meta.shared.index.pages[p_idx];
-        let narrow_flag = meta.shared.narrow_decimal_i64
-            && matches!(decode_field.data_type, DataType::Decimal(..));
+        let narrow_frame_decimal = entry.encoding() == PageEncoding::Frame
+            && decode_field.data_type == DataType::Int64
+            && matches!(orig_field.data_type, DataType::Decimal(..));
+        let page_field = if narrow_frame_decimal {
+            &orig_field
+        } else {
+            &decode_field
+        };
+        let narrow_flag =
+            meta.shared.narrow_decimal_i64 && matches!(page_field.data_type, DataType::Decimal(..));
         let decode_ctx = ColumnDecodeContext {
-            field: &decode_field,
+            field: page_field,
             narrow_decimal_i64: narrow_flag,
             dict: payload_dict,
             fsst: meta.shared.fsst.as_deref(),
@@ -207,6 +262,9 @@ impl GooseMorselCursor {
                 }
             }
         };
+        if narrow_frame_decimal {
+            return narrow_decimal_vector_to_i64(vec);
+        }
         Ok(vec)
     }
 
