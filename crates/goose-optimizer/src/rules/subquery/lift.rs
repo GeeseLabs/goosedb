@@ -25,6 +25,7 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
+use goose_ir::LiteralIdentity;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -50,6 +51,7 @@ use super::Pulled;
 use super::Rewrite;
 use super::bind_outer_in;
 use super::conditional;
+use super::guard_tree::not_false_expr;
 use super::has_outer;
 use super::has_parent_reference;
 use super::is_subquery;
@@ -157,7 +159,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     }
 }
 
-fn collect_shared_scalar_agg_sources<'a>(
+pub(crate) fn collect_shared_scalar_agg_sources<'a>(
     exprs: impl IntoIterator<Item = &'a Expr>,
 ) -> HashSet<LogicalPlan> {
     let mut counts = HashMap::<LogicalPlan, usize>::new();
@@ -175,10 +177,6 @@ fn collect_shared_scalar_agg_sources<'a>(
         .into_iter()
         .filter_map(|(source, count)| (count >= 2).then_some(source))
         .collect()
-}
-
-fn expr_infallible_in_scope(expr: &Expr, schema: &Schema) -> bool {
-    expr_is_infallible_folded(expr, schema, true)
 }
 
 fn mark_cte_safe(scope: &mut Scope, id: u64, schema: Schema) {
@@ -232,22 +230,54 @@ fn exists_needs_empty_outer_guard(subquery: &LogicalPlan, safe_ctes: &mut Scope)
     !plan_is_infallible_subquery_mut(subquery, safe_ctes)
 }
 
-fn expr_needs_guard(expr: &Expr, shared_sources: &HashSet<LogicalPlan>) -> bool {
-    expr.any_expr(&mut |node| match node {
-        Expr::ScalarSubquery(sub) => {
-            fusible_infallible_scalar_agg_source(sub).is_none_or(|s| !shared_sources.contains(&s))
-        }
-        Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        _ => false,
-    })
+/// What lifting an expression's subqueries asks of a conditionally evaluated
+/// site: an `AND`/`OR` right operand, a `CASE`, or a later `COALESCE` argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubqueryGuardPolicy {
+    /// No subquery to lift.
+    Free,
+    /// Only infallible scalar aggregates sharing a scan with a sibling, which may
+    /// run unconditionally so that `MergeSameTableAggregates` can fuse them.
+    Fusible,
+    /// Some subquery must run only on the rows that reach it.
+    Required,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum LiteralEncoding {
-    Float32(u32),
-    Float64(u64),
-    Decimal128(i128, u8, i8),
-    Variant(Vec<u8>),
+impl SubqueryGuardPolicy {
+    pub fn classify(expr: &Expr, shared_sources: &HashSet<LogicalPlan>) -> Self {
+        let mut policy = Self::Free;
+        expr.any_expr(&mut |node| {
+            if !is_subquery(node) {
+                return false;
+            }
+            let fusible = matches!(node, Expr::ScalarSubquery(sub)
+                if fusible_infallible_scalar_agg_source(sub)
+                    .is_some_and(|s| shared_sources.contains(&s)));
+            policy = if fusible {
+                Self::Fusible
+            } else {
+                Self::Required
+            };
+            !fusible
+        });
+        policy
+    }
+
+    /// Whether the site must build a mask, given whether one is already active.
+    pub fn needs_mask(self, masked: bool) -> bool {
+        self == Self::Required || (masked && self == Self::Fusible)
+    }
+}
+
+/// `value` on the rows `guard` selects and NULL elsewhere.
+fn masked(guard: Option<&Expr>, value: Expr) -> Expr {
+    match guard {
+        Some(mask) => {
+            let null = lit(ScalarValue::Null(value.get_type()));
+            conditional(mask.clone(), value, null)
+        }
+        None => value,
+    }
 }
 
 #[cfg(feature = "test-utils")]
@@ -261,7 +291,7 @@ std::thread_local! {
 pub struct SubqueryIdentity {
     names: Vec<(Option<String>, String)>,
     schemas: Vec<Vec<FieldIdentity>>,
-    literals: Vec<LiteralEncoding>,
+    literals: Vec<LiteralIdentity>,
 }
 
 impl SubqueryIdentity {
@@ -281,14 +311,10 @@ impl SubqueryIdentity {
     }
 
     fn literal(&mut self, value: &ScalarValue) {
-        self.literals.push(match value {
-            ScalarValue::Float32(v) => LiteralEncoding::Float32(v.to_bits()),
-            ScalarValue::Float64(v) => LiteralEncoding::Float64(v.to_bits()),
-            ScalarValue::Decimal128(v, p, s) => LiteralEncoding::Decimal128(*v, *p, *s),
-            ScalarValue::Variant(v) => LiteralEncoding::Variant(v.as_bytes().to_vec()),
-            // All other scalar values already compare by physical representation.
-            _ => return,
-        });
+        // All other scalar values already compare by physical representation.
+        if LiteralIdentity::needs_representation_identity(value) {
+            self.literals.push(LiteralIdentity(value.clone()));
+        }
     }
 
     fn fields(&mut self, fields: &[Field]) {
@@ -459,7 +485,7 @@ impl Rewrite {
         Ok(base)
     }
 
-    pub(super) fn with_shared_scalar_agg_sources<T>(
+    fn with_shared_scalar_agg_sources<T>(
         &mut self,
         shared: HashSet<LogicalPlan>,
         f: impl FnOnce(&mut Self) -> T,
@@ -468,6 +494,15 @@ impl Rewrite {
         let result = f(self);
         self.shared_scalar_agg_sources = saved;
         result
+    }
+
+    /// Plans a subquery body, whose scalar aggregates have no siblings here.
+    pub(super) fn plan_unshared(&mut self, node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        self.with_shared_scalar_agg_sources(HashSet::new(), |this| this.plan(node))
+    }
+
+    fn guard_policy(&self, expr: &Expr) -> SubqueryGuardPolicy {
+        SubqueryGuardPolicy::classify(expr, &self.shared_scalar_agg_sources)
     }
 
     #[stacksafe::stacksafe]
@@ -641,10 +676,8 @@ impl Rewrite {
                         });
                         let cur_schema = base.schema();
                         if !expr.any_expr(&mut is_subquery) {
-                            if !rest_has_fallible
-                                || (expr_infallible_in_scope(&expr, &cur_schema)
-                                    && !expr.nullable(&cur_schema))
-                            {
+                            let infallible = expr_is_infallible_folded(&expr, &cur_schema, true);
+                            if !rest_has_fallible || (infallible && !expr.nullable(&cur_schema)) {
                                 base = wrap_filter(base, vec![expr]);
                                 has_leading_filter = true;
                                 continue;
@@ -672,68 +705,54 @@ impl Rewrite {
                                 has_leading_filter = true;
                                 continue;
                             }
-                            if expr_infallible_in_scope(&expr, &cur_schema)
+                            if infallible
                                 && !matches!(expr, Expr::Literal(_))
                                 && matches!(iter.as_slice().first(), Some(Expr::Exists { .. }))
                             {
-                                let not_false =
-                                    conditional(expr.clone().eq(lit(false)), lit(false), lit(true));
+                                let not_false = not_false_expr(expr.clone(), &cur_schema);
                                 base = wrap_filter(base, vec![not_false]);
                                 deferred_null_checks.push(expr);
                                 has_leading_filter = true;
                                 continue;
                             }
-                            let mut remaining = vec![expr];
-                            remaining.extend(iter);
-                            let guard = has_leading_filter.then(|| lit(true));
-                            let pred = this.guarded_expr(
-                                combine_conjunction(remaining).unwrap(),
-                                &mut base,
-                                guard.as_ref(),
-                            )?;
-                            base = wrap_filter(base, vec![pred]);
-                            break;
-                        }
-                        if rest_has_fallible && expr.nullable(&cur_schema) {
-                            let mut remaining = vec![expr];
-                            remaining.extend(iter);
-                            let guard = has_leading_filter.then(|| lit(true));
-                            let pred = this.guarded_expr(
-                                combine_conjunction(remaining).unwrap(),
-                                &mut base,
-                                guard.as_ref(),
-                            )?;
-                            base = wrap_filter(base, vec![pred]);
-                            break;
-                        }
-                        let needs_guard = match &expr {
-                            Expr::Exists { subquery, .. } => {
-                                has_leading_filter
-                                    && exists_needs_empty_outer_guard(
-                                        subquery,
-                                        &mut filter_safe_ctes,
-                                    )
-                            }
-                            _ => {
-                                has_leading_filter
-                                    && !expr_with_subqueries_infallible(
+                        } else if !(rest_has_fallible && expr.nullable(&cur_schema)) {
+                            let needs_guard = has_leading_filter
+                                && match &expr {
+                                    Expr::Exists { subquery, .. } => {
+                                        exists_needs_empty_outer_guard(
+                                            subquery,
+                                            &mut filter_safe_ctes,
+                                        )
+                                    }
+                                    _ => !expr_with_subqueries_infallible(
                                         &expr,
                                         &cur_schema,
                                         &mut filter_safe_ctes,
-                                    )
+                                    ),
+                                };
+                            if needs_guard {
+                                let guarded =
+                                    this.guarded_expr(expr, &mut base, Some(&lit(true)))?;
+                                base = wrap_filter(base, vec![guarded]);
+                            } else {
+                                base = this.lift_filter_conjunct(base, expr)?;
                             }
-                        };
-                        if needs_guard {
-                            let guarded = this.guarded_expr(expr, &mut base, Some(&lit(true)))?;
-                            base = wrap_filter(base, vec![guarded]);
-                        } else {
-                            base = this.lift_filter_conjunct(base, expr)?;
+                            has_leading_filter = true;
+                            continue;
                         }
-                        has_leading_filter = true;
+                        // The remaining conjuncts short-circuit as one guarded expression.
+                        let mut remaining = vec![expr];
+                        remaining.extend(iter);
+                        let guard = has_leading_filter.then(|| lit(true));
+                        let pred = this.guarded_expr(
+                            combine_conjunction(remaining).unwrap(),
+                            &mut base,
+                            guard.as_ref(),
+                        )?;
+                        base = wrap_filter(base, vec![pred]);
+                        break;
                     }
-                    if !deferred_null_checks.is_empty() {
-                        base = wrap_filter(base, deferred_null_checks);
-                    }
+                    base = wrap_filter(base, deferred_null_checks);
                     Ok(restore(base, original))
                 })?
             }
@@ -976,24 +995,18 @@ impl Rewrite {
         } = &mut node
             && op.is_logical()
             && !expr_with_subqueries_infallible(right, &input.schema_ref(), &mut self.safe_ctes)
-            && (expr_needs_guard(right, &self.shared_scalar_agg_sources)
+            && (self.guard_policy(right).needs_mask(false)
                 || (*op == BinaryOp::And && left.nullable(&input.schema_ref())))
         {
             let absorb = *op == BinaryOp::Or;
-            let right_has_subquery = expr_needs_guard(right, &self.shared_scalar_agg_sources);
+            let right_has_subquery = self.guard_policy(right).needs_mask(false);
             let mut value = self.guarded_expr(left.take(), input, guard)?;
             if matches!(&value, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb) {
                 return Ok(value);
             }
             // Materialize the left operand once, only on active rows. UNKNOWN
             // still needs the right operand for both AND and OR.
-            if let Some(mask) = guard {
-                value = conditional(
-                    mask.clone(),
-                    value,
-                    lit(ScalarValue::Null(DataType::Boolean)),
-                );
-            }
+            value = masked(guard, value);
             **left = self.guard_slot(input, value)?;
             let active = conditional(left.as_ref().clone().eq(lit(absorb)), lit(false), lit(true));
             let active = match guard {
@@ -1012,63 +1025,22 @@ impl Rewrite {
             **right = self.guarded_expr(right.take(), input, Some(&mask))?;
             return Ok(node);
         }
-        if let Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-            data_type,
-        } = &mut node
+        // An unguarded CASE with only fusible subqueries falls through to the plain
+        // child lift, without guard projects or LeftSemi barriers.
+        if matches!(node, Expr::Case { .. })
+            && self.guard_policy(&node).needs_mask(guard.is_some())
+            && let Expr::Case {
+                operand,
+                when_then,
+                else_expr,
+                data_type,
+            } = &mut node
         {
-            // When every subquery in an unguarded CASE is an infallible single-row scalar
-            // aggregate sharing a base scan with a sibling subquery, lift directly without
-            // guard projects or LeftSemi barriers so MergeSameTableAggregates can fuse them
-            // into one scan.
-            let can_lift_unguarded = guard.is_none()
-                && !operand
-                    .as_deref()
-                    .is_some_and(|e| expr_needs_guard(e, &self.shared_scalar_agg_sources))
-                && !when_then.iter().any(|(w, t)| {
-                    expr_needs_guard(w, &self.shared_scalar_agg_sources)
-                        || expr_needs_guard(t, &self.shared_scalar_agg_sources)
-                })
-                && !else_expr
-                    .as_deref()
-                    .is_some_and(|e| expr_needs_guard(e, &self.shared_scalar_agg_sources));
-            if can_lift_unguarded {
-                let operand = operand
-                    .take()
-                    .map(|e| self.guarded_expr(*e, input, None).map(Box::new))
-                    .transpose()?;
-                let mut arms = Vec::with_capacity(when_then.len());
-                for (when, then) in std::mem::take(when_then) {
-                    let when = self.guarded_expr(when, input, None)?;
-                    let then = self.guarded_expr(then, input, None)?;
-                    arms.push((when, then));
-                }
-                let fallback = else_expr
-                    .take()
-                    .map(|e| self.guarded_expr(*e, input, None).map(Box::new))
-                    .transpose()?;
-                return Ok(Expr::Case {
-                    operand,
-                    when_then: arms,
-                    else_expr: fallback,
-                    data_type: data_type.clone(),
-                });
-            }
             // Each mask is always TRUE or FALSE, including a NULL WHEN result.
             // Materializing it once preserves evaluation order across successive joins.
             let base = if let Some(base) = operand.take() {
                 let value = self.guarded_expr(*base, input, guard)?;
-                let value = match guard {
-                    Some(g) => conditional(
-                        g.clone(),
-                        value.clone(),
-                        lit(ScalarValue::Null(value.get_type())),
-                    ),
-                    None => value,
-                };
-                Some(self.guard_slot(input, value)?)
+                Some(self.guard_slot(input, masked(guard, value))?)
             } else {
                 None
             };
@@ -1104,12 +1076,10 @@ impl Rewrite {
             args,
             ..
         } = &mut node
-            && args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery))
-            && (guard.is_some()
-                || args
-                    .iter()
-                    .skip(1)
-                    .any(|a| expr_needs_guard(a, &self.shared_scalar_agg_sources)))
+            && args
+                .iter()
+                .skip(1)
+                .any(|a| self.guard_policy(a).needs_mask(guard.is_some()))
         {
             // COALESCE reads an argument only where every earlier one is NULL.
             let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
@@ -1161,12 +1131,7 @@ impl Rewrite {
                         guard,
                     );
                 } else {
-                    let mut probe = expr.take();
-                    if let Some(mask) = guard {
-                        let null = lit(ScalarValue::Null(probe.get_type()));
-                        probe = conditional(mask.clone(), probe, null);
-                    }
-                    let probe = self.guard_slot(input, probe)?;
+                    let probe = self.guard_slot(input, masked(guard, expr.take()))?;
                     let field = probe.to_field(&input.schema())?;
                     let outer = Expr::OuterColumn {
                         id: field.id,
@@ -1205,7 +1170,10 @@ impl Rewrite {
             _ => return Ok(node),
         };
         if kind == Kind::Scalar
-            && (guard.is_none() || matches!(guard, Some(Expr::Literal(ScalarValue::Boolean(true)))))
+            && matches!(
+                guard,
+                None | Some(Expr::Literal(ScalarValue::Boolean(true)))
+            )
             && let Some(value) = self.scalar_window(input, &inner)
         {
             return Ok(value);
@@ -1260,7 +1228,7 @@ impl Rewrite {
         } else {
             (inner, None)
         };
-        let inner = self.with_shared_scalar_agg_sources(HashSet::new(), |this| this.plan(inner))?;
+        let inner = self.plan_unshared(inner)?;
         let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
@@ -1439,36 +1407,8 @@ impl Rewrite {
             .into_iter()
             .collect();
         let mut base = left;
-        if input.volatility() == goose_ir::Volatility::Volatile && !required.is_empty() {
-            if !has_parent_reference(input) {
-                let mut shared = match guard {
-                    Some(mask) => self.guard_evaluation(input.clone(), &mut base, mask)?,
-                    None => input.clone(),
-                };
-                self.share_outer(&mut shared);
-                for idx in required {
-                    let projected = project(shared.clone(), vec![columns.column(idx)?])?;
-                    let (plan, value) = self.attach_selected(
-                        base,
-                        projected,
-                        Kind::Scalar,
-                        false,
-                        None,
-                        (false, guard),
-                    )?;
-                    base = plan;
-                    columns.replacements.insert(idx, value);
-                }
-                let present = project(shared, vec![lit(true)])?;
-                let (plan, flag) =
-                    self.attach_selected(base, present, Kind::Scalar, false, None, (false, guard))?;
-                let expression =
-                    bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
-                return Ok((
-                    plan,
-                    conditional(flag, expression, lit(ScalarValue::Null(out_type))),
-                ));
-            }
+        let volatile = input.volatility() == goose_ir::Volatility::Volatile && !required.is_empty();
+        let flag = if volatile && has_parent_reference(input) {
             let left_id = self.identify_join_rows(&mut base)?;
             let active_base = wrap_filter(base.clone(), guard.cloned().into_iter().collect());
             let active_width = active_base.schema_ref().len();
@@ -1519,26 +1459,41 @@ impl Rewrite {
                 let value = attach_slot(pos);
                 columns.replacements.insert(idx, value);
             }
-            let flag = attach_slot(columns.replacements.len());
-            let expression = bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
-            return Ok((
-                base,
-                conditional(flag, expression, lit(ScalarValue::Null(out_type))),
-            ));
-        }
-        for idx in required {
-            let projected = project(input.clone(), vec![columns.column(idx)?])?;
-            let (plan, value) =
-                self.attach_selected(base, projected, Kind::Scalar, false, None, (false, guard))?;
+            attach_slot(columns.replacements.len())
+        } else {
+            // A volatile input is evaluated once and shared by every read.
+            let source = if volatile {
+                let mut shared = match guard {
+                    Some(mask) => self.guard_evaluation(input.clone(), &mut base, mask)?,
+                    None => input.clone(),
+                };
+                self.share_outer(&mut shared);
+                shared
+            } else {
+                input.clone()
+            };
+            for idx in required {
+                let projected = project(source.clone(), vec![columns.column(idx)?])?;
+                let (plan, value) = self.attach_selected(
+                    base,
+                    projected,
+                    Kind::Scalar,
+                    false,
+                    None,
+                    (false, guard),
+                )?;
+                base = plan;
+                columns.replacements.insert(idx, value);
+            }
+            let present = project(source, vec![lit(true)])?;
+            let (plan, flag) =
+                self.attach_selected(base, present, Kind::Scalar, false, None, (false, guard))?;
             base = plan;
-            columns.replacements.insert(idx, value);
-        }
-        let present = project(input.clone(), vec![lit(true)])?;
-        let (plan, flag) =
-            self.attach_selected(base, present, Kind::Scalar, false, None, (false, guard))?;
+            flag
+        };
         let expression = bind_outer_in(columns.substitute(expression)?, Some(&left_schema))?;
         Ok((
-            plan,
+            base,
             conditional(flag, expression, lit(ScalarValue::Null(out_type))),
         ))
     }

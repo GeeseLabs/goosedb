@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -83,7 +82,7 @@ fn referenced_leaves(expr: &Expr, col_to_leaf: &HashMap<ColumnId, usize>) -> Opt
     ok.then_some(leaves)
 }
 
-fn not_false_expr(expr: Expr, schema: &Schema) -> Expr {
+pub(super) fn not_false_expr(expr: Expr, schema: &Schema) -> Expr {
     if !expr.nullable(schema) {
         expr
     } else {
@@ -102,80 +101,81 @@ fn left_semi(left: LogicalPlan, right: LogicalPlan, keys: Vec<(Expr, Expr)>) -> 
     }
 }
 
-/// Checks whether `expr` contains at least one uncorrelated `ScalarSubquery`,
-/// has no short-circuiting logical/`CASE` or `EXISTS`/`IN` nodes around them,
-/// and is otherwise infallible once each scalar subquery is replaced by a typed column.
-fn is_uncorrelated_scalar_conjunct(expr: &Expr, schema: &Schema) -> bool {
-    let mut saw_scalar = false;
-    let mut blocked = false;
-    expr.any_expr(&mut |node| {
-        match node {
-            Expr::ScalarSubquery(sub) => {
-                if has_parent_reference(sub) {
-                    blocked = true;
-                    return true;
-                }
-                saw_scalar = true;
-            }
-            Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::Case { .. }
-            | Expr::OuterColumn { .. } => {
-                blocked = true;
-                return true;
-            }
-            Expr::BinaryExpr { op, .. } if op.is_logical() => {
-                blocked = true;
-                return true;
-            }
-            _ => {}
-        }
-        false
-    });
-    if !saw_scalar || blocked {
-        return false;
-    }
-    let mut dummy_fields = schema.fields.clone();
-    let Ok(replaced) = transform_expr_up(expr.clone(), &mut |node| match &node {
-        Expr::ScalarSubquery(sub) => {
-            let sub_schema = sub.schema();
-            let Some(f0) = sub_schema.fields.first() else {
-                return Err(IrError::invalid_sql(
-                    "Subquery requires exactly one output column",
-                ));
-            };
-            let field = Field::new("__scalar_probe", f0.data_type.clone(), true)
-                .with_id(goose_ir::next_column_id());
-            dummy_fields.push(field.clone());
-            Ok(Transformed::yes(col_ref(&field)))
-        }
-        _ => Ok(Transformed::no(node)),
-    }) else {
-        return false;
-    };
-    let dummy_schema = Schema::new(dummy_fields.into_vec());
-    expr_is_infallible_folded(&replaced.data, &dummy_schema, true)
+/// How `try_lift_with_non_cross_guard` can lift a filter's first fallible
+/// conjunct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UncorrelatedConjunctKind<'a> {
+    /// Uncorrelated scalar subqueries in an otherwise infallible expression with
+    /// no `AND`/`OR`, `CASE`, `EXISTS` or `IN` around them.
+    Scalar,
+    /// `probe IN (uncorrelated subquery)` with an infallible, subquery-free probe.
+    In {
+        probe: &'a Expr,
+        subquery: &'a LogicalPlan,
+    },
+    /// `[NOT] EXISTS (uncorrelated subquery)`.
+    Exists {
+        subquery: &'a LogicalPlan,
+        negated: bool,
+    },
 }
 
-fn is_uncorrelated_in_conjunct(expr: &Expr, schema: &Schema) -> bool {
-    matches!(
-        expr,
-        Expr::InSubquery {
+impl<'a> UncorrelatedConjunctKind<'a> {
+    /// `None` when the conjunct needs the general guarded path.
+    pub fn classify(expr: &'a Expr, schema: &Schema) -> Option<Self> {
+        if let Expr::InSubquery {
             comparison: BinaryOp::Eq,
             expr: probe,
             subquery,
             negated: false,
-        } if !probe.any_expr(&mut is_subquery)
-            && expr_is_infallible_folded(probe, schema, true)
-            && !has_parent_reference(subquery)
-    )
+        } = expr
+        {
+            let liftable = !probe.any_expr(&mut is_subquery)
+                && expr_is_infallible_folded(probe, schema, true)
+                && !has_parent_reference(subquery);
+            return liftable.then_some(Self::In { probe, subquery });
+        }
+        if let Expr::Exists { subquery, negated } = expr {
+            return (!has_parent_reference(subquery)).then_some(Self::Exists {
+                subquery,
+                negated: *negated,
+            });
+        }
+        let blocked = expr.any_expr(&mut |node| match node {
+            Expr::ScalarSubquery(sub) => has_parent_reference(sub),
+            Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::Case { .. }
+            | Expr::OuterColumn { .. } => true,
+            Expr::BinaryExpr { op, .. } => op.is_logical(),
+            _ => false,
+        });
+        if blocked {
+            return None;
+        }
+        // Infallible once each scalar subquery is replaced by a typed column.
+        let mut fields = schema.fields.clone();
+        let replaced = transform_expr_up(expr.clone(), &mut |node| match &node {
+            Expr::ScalarSubquery(sub) => {
+                let sub_schema = sub.schema();
+                let f0 = sub_schema.fields.first().ok_or_else(one_column_error)?;
+                let field = Field::new("__scalar_probe", f0.data_type.clone(), true)
+                    .with_id(goose_ir::next_column_id());
+                fields.push(field.clone());
+                Ok(Transformed::yes(col_ref(&field)))
+            }
+            _ => Ok(Transformed::no(node)),
+        })
+        .ok()?;
+        let saw_scalar = fields.len() > schema.len();
+        let dummy_schema = Schema::new(fields.into_vec());
+        (saw_scalar && expr_is_infallible_folded(&replaced.data, &dummy_schema, true))
+            .then_some(Self::Scalar)
+    }
 }
 
-fn is_uncorrelated_exists_conjunct(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Exists { subquery, .. } if !has_parent_reference(subquery)
-    )
+fn one_column_error() -> IrError {
+    IrError::invalid_sql("Subquery requires exactly one output column")
 }
 
 impl Rewrite {
@@ -308,21 +308,14 @@ impl Rewrite {
                     if dt_l != dt_r {
                         return Ok(None);
                     }
-                    let u = col_to_leaf[id_l];
-                    let v = col_to_leaf[id_r];
-                    if u == v {
-                        return Ok(None);
-                    }
-                    let entry = if u < v {
-                        edge_map.entry((u, v)).or_default()
+                    // Two leaves are referenced, so the columns are on different ones.
+                    let (u, v) = (col_to_leaf[id_l], col_to_leaf[id_r]);
+                    let (edge, pair) = if u < v {
+                        ((u, v), (*id_l, *id_r))
                     } else {
-                        edge_map.entry((v, u)).or_default()
+                        ((v, u), (*id_r, *id_l))
                     };
-                    let pair = if u < v {
-                        (*id_l, *id_r)
-                    } else {
-                        (*id_r, *id_l)
-                    };
+                    let entry = edge_map.entry(edge).or_default();
                     if !entry.contains(&pair) {
                         entry.push(pair);
                     }
@@ -386,35 +379,22 @@ impl Rewrite {
         let mut fresh_col_map: HashMap<ColumnId, Field> = HashMap::new();
         for (i, leaf) in leaves.into_iter().enumerate() {
             let leaf_schema = leaf.schema();
-            let filtered = if leaf_preds[i].is_empty() {
-                leaf
+            let preds = std::mem::take(&mut leaf_preds[i])
+                .into_iter()
+                .map(|p| not_false_expr(p, &leaf_schema))
+                .collect();
+            let filtered = wrap_filter(leaf, preds);
+            leaf_plans.push(Some(if needed_cols[i].is_empty() {
+                self.limit_one_true(filtered)
             } else {
-                let preds = leaf_preds[i]
+                let cols: Vec<Field> = needed_cols[i]
                     .iter()
-                    .cloned()
-                    .map(|p| not_false_expr(p, &leaf_schema))
+                    .map(|cid| col_to_field[cid].clone())
                     .collect();
-                wrap_filter(leaf, preds)
-            };
-            if needed_cols[i].is_empty() {
-                leaf_plans.push(Some(self.limit_one_true(filtered)));
-            } else {
-                let mut exprs = Vec::with_capacity(needed_cols[i].len());
-                let mut fields = Vec::with_capacity(needed_cols[i].len());
-                for &cid in &needed_cols[i] {
-                    let orig = &col_to_field[&cid];
-                    let fresh = Field::new(self.fresh(), orig.data_type.clone(), orig.nullable)
-                        .with_id(goose_ir::next_column_id());
-                    exprs.push(col_ref(orig));
-                    fields.push(fresh.clone());
-                    fresh_col_map.insert(cid, fresh);
-                }
-                leaf_plans.push(Some(LogicalPlan::Project {
-                    input: Box::new(filtered),
-                    exprs,
-                    schema: Schema::new(fields),
-                }));
-            }
+                let (plan, fresh) = self.project_fresh_cols(filtered, &cols);
+                fresh_col_map.extend(needed_cols[i].iter().copied().zip(fresh));
+                plan
+            }));
         }
 
         // Bottom-up reduction per connected component.
@@ -430,12 +410,9 @@ impl Rewrite {
             comp_guards.push(guard);
         }
 
-        let mut iter = comp_guards.into_iter();
-        let mut combined = iter.next().expect("leaves >= 2");
-        for other in iter {
-            combined = left_semi(combined, other, Vec::new());
-        }
-        Ok(Some(combined))
+        Ok(comp_guards
+            .into_iter()
+            .reduce(|combined, other| left_semi(combined, other, Vec::new())))
     }
 
     #[stacksafe::stacksafe]
@@ -450,138 +427,130 @@ impl Rewrite {
         for (v, pairs) in &children[u] {
             let mut child_plan =
                 self.reduce_not_false_node(*v, children, leaf_plans, fresh_col_map);
-            let u_orig = u_plan.schema();
-            match pairs.as_slice() {
-                [(u_cid, c_cid)] => {
-                    let u_f = &fresh_col_map[u_cid];
-                    let c_f = &fresh_col_map[c_cid];
-                    if !u_f.nullable && !c_f.nullable {
-                        let (rhs, rhs_fields) =
-                            self.project_fresh_cols(child_plan, std::slice::from_ref(c_f));
-                        u_plan =
-                            left_semi(u_plan, rhs, vec![(col_ref(u_f), col_ref(&rhs_fields[0]))]);
-                        continue;
-                    }
-                    self.share_outer(&mut child_plan);
-                    let (rhs_eq, rhs_eq_fields) =
-                        self.project_fresh_cols(child_plan.clone(), std::slice::from_ref(c_f));
-                    let (plan_after_eq, m_eq) = self.attach_left_mark(
-                        u_plan,
-                        rhs_eq,
-                        vec![(col_ref(u_f), col_ref(&rhs_eq_fields[0]))],
-                    );
-                    let mut survive = m_eq;
-                    if u_f.nullable {
-                        survive = is_null(col_ref(u_f)).or(survive);
-                    }
-                    let plan_after_null = if c_f.nullable {
-                        let null_rows =
-                            wrap_filter(child_plan.clone(), vec![is_null(col_ref(c_f))]);
-                        let null_exists = self.limit_one_true(null_rows);
-                        let (p, m_null) =
-                            self.attach_left_mark(plan_after_eq, null_exists, Vec::new());
-                        survive = m_null.or(survive);
-                        p
-                    } else {
-                        plan_after_eq
-                    };
-                    let filtered = restore(wrap_filter(plan_after_null, vec![survive]), u_orig);
-                    let non_empty = self.limit_one_true(child_plan);
-                    u_plan = left_semi(filtered, non_empty, Vec::new());
-                }
-                [(u1_cid, c1_cid), (u2_cid, c2_cid)] => {
-                    let u1 = &fresh_col_map[u1_cid];
-                    let u2 = &fresh_col_map[u2_cid];
-                    let c1 = &fresh_col_map[c1_cid];
-                    let c2 = &fresh_col_map[c2_cid];
-                    if !u1.nullable && !u2.nullable && !c1.nullable && !c2.nullable {
-                        let (rhs, rhs_fields) =
-                            self.project_fresh_cols(child_plan, &[c1.clone(), c2.clone()]);
-                        u_plan = left_semi(
-                            u_plan,
-                            rhs,
-                            vec![
-                                (col_ref(u1), col_ref(&rhs_fields[0])),
-                                (col_ref(u2), col_ref(&rhs_fields[1])),
-                            ],
-                        );
-                        continue;
-                    }
-                    self.share_outer(&mut child_plan);
-
-                    let (rhs_both, f_both) =
-                        self.project_fresh_cols(child_plan.clone(), &[c1.clone(), c2.clone()]);
-                    let (p, m_both) = self.attach_left_mark(
-                        u_plan,
-                        rhs_both,
-                        vec![
-                            (col_ref(u1), col_ref(&f_both[0])),
-                            (col_ref(u2), col_ref(&f_both[1])),
-                        ],
-                    );
-                    let (rhs_k1_c2n, f_k1_c2n) = self.project_fresh_cols(
-                        wrap_filter(child_plan.clone(), vec![is_null(col_ref(c2))]),
-                        std::slice::from_ref(c1),
-                    );
-                    let (p, m_k1_c2n) = self.attach_left_mark(
-                        p,
-                        rhs_k1_c2n,
-                        vec![(col_ref(u1), col_ref(&f_k1_c2n[0]))],
-                    );
-                    let (rhs_k2_c1n, f_k2_c1n) = self.project_fresh_cols(
-                        wrap_filter(child_plan.clone(), vec![is_null(col_ref(c1))]),
-                        std::slice::from_ref(c2),
-                    );
-                    let (p, m_k2_c1n) = self.attach_left_mark(
-                        p,
-                        rhs_k2_c1n,
-                        vec![(col_ref(u2), col_ref(&f_k2_c1n[0]))],
-                    );
-                    let (rhs_k1_any, f_k1_any) =
-                        self.project_fresh_cols(child_plan.clone(), std::slice::from_ref(c1));
-                    let (p, m_k1_any) = self.attach_left_mark(
-                        p,
-                        rhs_k1_any,
-                        vec![(col_ref(u1), col_ref(&f_k1_any[0]))],
-                    );
-                    let (rhs_k2_any, f_k2_any) =
-                        self.project_fresh_cols(child_plan.clone(), std::slice::from_ref(c2));
-                    let (p, m_k2_any) = self.attach_left_mark(
-                        p,
-                        rhs_k2_any,
-                        vec![(col_ref(u2), col_ref(&f_k2_any[0]))],
-                    );
-                    let both_null = self.limit_one_true(wrap_filter(
-                        child_plan.clone(),
-                        vec![is_null(col_ref(c1)), is_null(col_ref(c2))],
-                    ));
-                    let (p, m_nn) = self.attach_left_mark(p, both_null, Vec::new());
-                    let c1_null = self.limit_one_true(wrap_filter(
-                        child_plan.clone(),
-                        vec![is_null(col_ref(c1))],
-                    ));
-                    let (p, m_c1n) = self.attach_left_mark(p, c1_null, Vec::new());
-                    let c2_null = self.limit_one_true(wrap_filter(
-                        child_plan.clone(),
-                        vec![is_null(col_ref(c2))],
-                    ));
-                    let (p, m_c2n) = self.attach_left_mark(p, c2_null, Vec::new());
-
-                    let survive = m_nn
-                        .or(is_null(col_ref(u1)).and(is_null(col_ref(u2))))
-                        .or(is_null(col_ref(u1)).and(m_c2n.or(m_k2_any)))
-                        .or(is_null(col_ref(u2)).and(m_c1n.or(m_k1_any)))
-                        .or(m_k1_c2n)
-                        .or(m_k2_c1n)
-                        .or(m_both);
-                    let filtered = restore(wrap_filter(p, vec![survive]), u_orig);
-                    let non_empty = self.limit_one_true(child_plan);
-                    u_plan = left_semi(filtered, non_empty, Vec::new());
-                }
-                _ => unreachable!("edge_map caps key pairs at 2"),
+            let keys: Vec<(&Field, &Field)> = pairs
+                .iter()
+                .map(|(u, c)| (&fresh_col_map[u], &fresh_col_map[c]))
+                .collect();
+            // Keys that cannot be NULL need no UNKNOWN tracking.
+            if keys.iter().all(|(u, c)| !u.nullable && !c.nullable) {
+                let (rhs, on) = self.project_keys(child_plan, &keys);
+                u_plan = left_semi(u_plan, rhs, on);
+                continue;
             }
+            self.share_outer(&mut child_plan);
+            let u_orig = u_plan.schema();
+            let (marked, survive) = match keys.as_slice() {
+                [key] => self.mark_one_key(u_plan, &child_plan, *key),
+                [first, second] => self.mark_two_keys(u_plan, &child_plan, *first, *second),
+                _ => unreachable!("edge_map caps key pairs at 2"),
+            };
+            let filtered = restore(wrap_filter(marked, vec![survive]), u_orig);
+            let non_empty = self.limit_one_true(child_plan);
+            u_plan = left_semi(filtered, non_empty, Vec::new());
         }
         u_plan
+    }
+
+    /// Projects the right column of each `(left, right)` key under a fresh name
+    /// and pairs it with the left column.
+    fn project_keys(
+        &mut self,
+        right: LogicalPlan,
+        keys: &[(&Field, &Field)],
+    ) -> (LogicalPlan, Vec<(Expr, Expr)>) {
+        let cols: Vec<Field> = keys.iter().map(|(_, r)| (*r).clone()).collect();
+        let (right, fields) = self.project_fresh_cols(right, &cols);
+        let on = keys
+            .iter()
+            .zip(&fields)
+            .map(|((l, _), r)| (col_ref(l), col_ref(r)))
+            .collect();
+        (right, on)
+    }
+
+    fn mark_matches(
+        &mut self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        keys: &[(&Field, &Field)],
+    ) -> (LogicalPlan, Expr) {
+        let (right, on) = self.project_keys(right, keys);
+        self.attach_left_mark(left, right, on)
+    }
+
+    fn mark_non_empty(&mut self, left: LogicalPlan, right: LogicalPlan) -> (LogicalPlan, Expr) {
+        let exists = self.limit_one_true(right);
+        self.attach_left_mark(left, exists, Vec::new())
+    }
+
+    /// Marks `left` and returns the predicate keeping rows whose key comparison
+    /// with some `child` row is not `FALSE`.
+    fn mark_one_key(
+        &mut self,
+        left: LogicalPlan,
+        child: &LogicalPlan,
+        (u, c): (&Field, &Field),
+    ) -> (LogicalPlan, Expr) {
+        let (mut plan, mut survive) = self.mark_matches(left, child.clone(), &[(u, c)]);
+        if u.nullable {
+            survive = is_null(col_ref(u)).or(survive);
+        }
+        if c.nullable {
+            let null_rows = wrap_filter(child.clone(), vec![is_null(col_ref(c))]);
+            let (marked, has_null) = self.mark_non_empty(plan, null_rows);
+            plan = marked;
+            survive = has_null.or(survive);
+        }
+        (plan, survive)
+    }
+
+    /// [`Self::mark_one_key`] for a conjunction of two key comparisons.
+    fn mark_two_keys(
+        &mut self,
+        left: LogicalPlan,
+        child: &LogicalPlan,
+        (u1, c1): (&Field, &Field),
+        (u2, c2): (&Field, &Field),
+    ) -> (LogicalPlan, Expr) {
+        let null_rows = |cols: &[&Field]| {
+            let preds = cols.iter().map(|c| is_null(col_ref(c))).collect();
+            wrap_filter(child.clone(), preds)
+        };
+        let (p, m_both) = self.mark_matches(left, child.clone(), &[(u1, c1), (u2, c2)]);
+        let (p, m_k1_c2n) = self.mark_matches(p, null_rows(&[c2]), &[(u1, c1)]);
+        let (p, m_k2_c1n) = self.mark_matches(p, null_rows(&[c1]), &[(u2, c2)]);
+        let (p, m_k1_any) = self.mark_matches(p, child.clone(), &[(u1, c1)]);
+        let (p, m_k2_any) = self.mark_matches(p, child.clone(), &[(u2, c2)]);
+        let (p, m_nn) = self.mark_non_empty(p, null_rows(&[c1, c2]));
+        let (p, m_c1n) = self.mark_non_empty(p, null_rows(&[c1]));
+        let (p, m_c2n) = self.mark_non_empty(p, null_rows(&[c2]));
+        let survive = m_nn
+            .or(is_null(col_ref(u1)).and(is_null(col_ref(u2))))
+            .or(is_null(col_ref(u1)).and(m_c2n.or(m_k2_any)))
+            .or(is_null(col_ref(u2)).and(m_c1n.or(m_k1_any)))
+            .or(m_k1_c2n)
+            .or(m_k2_c1n)
+            .or(m_both);
+        (p, survive)
+    }
+
+    /// Plans an uncorrelated one-column subquery so that it runs only when
+    /// `permission` has a row, and renames its output.
+    fn plan_permitted(
+        &mut self,
+        subquery: LogicalPlan,
+        permission: &LogicalPlan,
+    ) -> Result<(LogicalPlan, Field), IrError> {
+        if subquery.schema().len() != 1 {
+            return Err(one_column_error());
+        }
+        let planned = self.plan_unshared(subquery)?;
+        let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
+        let guarded = left_semi(guarded, permission.clone(), Vec::new());
+        let output = guarded.schema().field(0).clone();
+        let (projected, mut fields) =
+            self.project_fresh_cols(guarded, std::slice::from_ref(&output));
+        Ok((projected, fields.remove(0)))
     }
 
     /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
@@ -595,15 +564,10 @@ impl Rewrite {
         original: &Schema,
         filter_safe_ctes: &mut Scope,
     ) -> Result<Option<LogicalPlan>, IrError> {
-        let plain_len = conjuncts
-            .iter()
-            .take_while(|e| !e.any_expr(&mut is_subquery))
-            .count();
-        if plain_len >= conjuncts.len() {
+        let Some(plain_len) = conjuncts.iter().position(|e| e.any_expr(&mut is_subquery)) else {
             return Ok(None);
-        }
-        let leading_plain = &conjuncts[..plain_len];
-        let rest = &conjuncts[plain_len..];
+        };
+        let (leading_plain, rest) = conjuncts.split_at(plain_len);
         if !leading_plain
             .iter()
             .all(|e| expr_is_infallible_folded(e, original, true))
@@ -617,12 +581,9 @@ impl Rewrite {
             return Ok(None);
         }
         let target = &rest[0];
-        let scalar_mode = is_uncorrelated_scalar_conjunct(target, original);
-        let in_mode = !scalar_mode && is_uncorrelated_in_conjunct(target, original);
-        let exists_mode = !scalar_mode && !in_mode && is_uncorrelated_exists_conjunct(target);
-        if !scalar_mode && !in_mode && !exists_mode {
+        let Some(kind) = UncorrelatedConjunctKind::classify(target, original) else {
             return Ok(None);
-        }
+        };
 
         let Some(mut permission) =
             self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?
@@ -631,120 +592,66 @@ impl Rewrite {
         };
         self.share_outer(&mut permission);
 
-        let mut base = if leading_plain.is_empty() {
-            input.take()
-        } else {
-            wrap_filter(input.take(), leading_plain.to_vec())
-        };
-        if scalar_mode {
-            let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
-                let Expr::ScalarSubquery(sub) = &mut node else {
-                    return Ok(Transformed::no(node));
-                };
-                let sub_schema = sub.schema();
-                if sub_schema.len() != 1 {
-                    return Err(IrError::invalid_sql(
-                        "Subquery requires exactly one output column",
-                    ));
-                }
-                let planned = self
-                    .with_shared_scalar_agg_sources(HashSet::new(), |this| this.plan(sub.take()))?;
-                let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
-                let guarded = left_semi(guarded, permission.clone(), Vec::new());
-                let rhs_orig = guarded.schema().field(0).clone();
-                let (guarded_proj, rhs_fields) =
-                    self.project_fresh_cols(guarded, std::slice::from_ref(&rhs_orig));
-                let out_field = rhs_fields[0].clone().with_nullable(true);
-                let perm_orig = permission.schema().field(0).clone();
-                let (perm_proj, perm_fields) =
-                    self.project_fresh_cols(permission.clone(), std::slice::from_ref(&perm_orig));
-                let single = LogicalPlan::Join {
-                    left: Box::new(perm_proj),
-                    right: Box::new(guarded_proj),
-                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
-                    condition: None,
-                    schema: Schema::new(vec![perm_fields[0].clone(), out_field.clone()]),
-                };
-                let scalar_row = LogicalPlan::Project {
-                    input: Box::new(single),
-                    exprs: vec![col_ref(&out_field)],
-                    schema: Schema::new(vec![out_field.clone()]),
-                };
-                let mut merged_fields = base.schema().fields.into_vec();
-                merged_fields.push(out_field.clone());
-                base = LogicalPlan::Join {
-                    left: Box::new(base.take()),
-                    right: Box::new(scalar_row),
-                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                    condition: None,
-                    schema: Schema::new(merged_fields),
-                };
-                Ok(Transformed::yes(col_ref(&out_field)))
-            })?
-            .data;
-            base = wrap_filter(base, vec![rewritten]);
-        } else if in_mode {
-            let mut target_owned = target.clone();
-            let Expr::InSubquery {
-                expr: probe,
-                subquery,
-                ..
-            } = &mut target_owned
-            else {
-                unreachable!("checked in_mode above");
-            };
-            if subquery.schema().len() != 1 {
-                return Err(IrError::invalid_sql(
-                    "Subquery requires exactly one output column",
-                ));
+        let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+        match kind {
+            UncorrelatedConjunctKind::Scalar => {
+                let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
+                    let Expr::ScalarSubquery(sub) = &mut node else {
+                        return Ok(Transformed::no(node));
+                    };
+                    let (guarded_proj, rhs_field) = self.plan_permitted(sub.take(), &permission)?;
+                    let out_field = rhs_field.with_nullable(true);
+                    let perm_orig = permission.schema().field(0).clone();
+                    let (perm_proj, perm_fields) = self
+                        .project_fresh_cols(permission.clone(), std::slice::from_ref(&perm_orig));
+                    let single = LogicalPlan::Join {
+                        left: Box::new(perm_proj),
+                        right: Box::new(guarded_proj),
+                        kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                        condition: None,
+                        schema: Schema::new(vec![perm_fields[0].clone(), out_field.clone()]),
+                    };
+                    let scalar_row = LogicalPlan::Project {
+                        input: Box::new(single),
+                        exprs: vec![col_ref(&out_field)],
+                        schema: Schema::new(vec![out_field.clone()]),
+                    };
+                    let mut merged_fields = base.schema().fields.into_vec();
+                    merged_fields.push(out_field.clone());
+                    base = LogicalPlan::Join {
+                        left: Box::new(base.take()),
+                        right: Box::new(scalar_row),
+                        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                        condition: None,
+                        schema: Schema::new(merged_fields),
+                    };
+                    Ok(Transformed::yes(col_ref(&out_field)))
+                })?
+                .data;
+                base = wrap_filter(base, vec![rewritten]);
             }
-            let planned = self.with_shared_scalar_agg_sources(HashSet::new(), |this| {
-                this.plan(subquery.take())
-            })?;
-            let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
-            let guarded = left_semi(guarded, permission.clone(), Vec::new());
-            let rhs_orig = guarded.schema().field(0).clone();
-            let (guarded_proj, rhs_fields) =
-                self.project_fresh_cols(guarded, std::slice::from_ref(&rhs_orig));
-            base = left_semi(
-                base,
-                guarded_proj,
-                vec![(probe.take(), col_ref(&rhs_fields[0]))],
-            );
-        } else {
-            let mut target_owned = target.clone();
-            let Expr::Exists { subquery, negated } = &mut target_owned else {
-                unreachable!("checked exists_mode above");
-            };
-            let planned = self.with_shared_scalar_agg_sources(HashSet::new(), |this| {
-                this.plan(subquery.take())
-            })?;
-            let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
-            let limited = LogicalPlan::Limit {
-                input: Box::new(guarded),
-                skip: 0,
-                fetch: Some(1),
-            };
-            let rhs_field = Field::new(self.fresh(), DataType::Boolean, false)
-                .with_id(goose_ir::next_column_id());
-            let rhs = LogicalPlan::Project {
-                input: Box::new(limited),
-                exprs: vec![lit(true)],
-                schema: Schema::new(vec![rhs_field]),
-            };
-            let join_type = if *negated {
-                JoinType::LeftAnti
-            } else {
-                JoinType::LeftSemi
-            };
-            let base_schema = base.schema();
-            base = LogicalPlan::Join {
-                left: Box::new(base),
-                right: Box::new(rhs),
-                kind: goose_ir::JoinKind::Regular(join_type),
-                condition: None,
-                schema: base_schema,
-            };
+            UncorrelatedConjunctKind::In { probe, subquery } => {
+                let (rhs, field) = self.plan_permitted(subquery.clone(), &permission)?;
+                base = left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]);
+            }
+            UncorrelatedConjunctKind::Exists { subquery, negated } => {
+                let planned = self.plan_unshared(subquery.clone())?;
+                let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
+                let rhs = self.limit_one_true(guarded);
+                let join_type = if negated {
+                    JoinType::LeftAnti
+                } else {
+                    JoinType::LeftSemi
+                };
+                let base_schema = base.schema();
+                base = LogicalPlan::Join {
+                    left: Box::new(base),
+                    right: Box::new(rhs),
+                    kind: goose_ir::JoinKind::Regular(join_type),
+                    condition: None,
+                    schema: base_schema,
+                };
+            }
         }
 
         for expr in rest[1..].iter().cloned() {

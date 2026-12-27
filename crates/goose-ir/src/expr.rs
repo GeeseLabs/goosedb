@@ -266,6 +266,38 @@ pub(crate) fn literal_identity_hash<H: Hasher>(value: &ScalarValue, state: &mut 
     }
 }
 
+/// A literal compared and hashed by representation, as [`Expr::Literal`] is, rather
+/// than by SQL value.
+#[derive(Clone, Debug)]
+pub struct LiteralIdentity(pub ScalarValue);
+
+impl LiteralIdentity {
+    /// Whether two SQL-equal values of this type can still differ by representation.
+    pub fn needs_representation_identity(value: &ScalarValue) -> bool {
+        matches!(
+            value,
+            ScalarValue::Decimal128(..)
+                | ScalarValue::Float32(_)
+                | ScalarValue::Float64(_)
+                | ScalarValue::Variant(_)
+        )
+    }
+}
+
+impl PartialEq for LiteralIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        literal_identity_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LiteralIdentity {}
+
+impl Hash for LiteralIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        literal_identity_hash(&self.0, state);
+    }
+}
+
 // Equality and hashing must use the same semantic fields. Bound columns are identified
 // by ID, and the result type cached on an operator is not part of its identity.
 // Keep each field's existing hash order for consumers that fingerprint expressions.
