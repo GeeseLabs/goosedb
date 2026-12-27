@@ -19,16 +19,21 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::MemoryPool;
 use goose_exec::PhysicalPlan;
+use goose_exec::PhysicalPlanner;
 use goose_exec::execute_physical_plan;
 use goose_io::spill::DiskSpillRuntime;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_optimizer::Optimizer;
+use goose_optimizer::rules::SubqueryDecorrelation;
 use goose_test_utils::ResultPolicy;
 use goose_test_utils::comparison::compare_rows;
+use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::collect_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_vector::SpillRuntime;
@@ -445,4 +450,111 @@ fn subquery_join_extracts_null_equals_null_keys_and_spills_under_tight_pool() {
             vec![ScalarValue::Int64(99), ScalarValue::Null(DataType::Boolean)],
         ]
     );
+}
+
+/// A fallible subquery is evaluated only if an outer row exists, including when the outer
+/// relation contains a join that emits rows for an empty left input (`RIGHT`, `FULL`).
+#[test]
+fn fallible_subquery_above_row_preserving_join_requires_an_outer_row() {
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let mut ctx = SessionContext::new();
+    for (name, values) in [("none", vec![]), ("zero", vec![ScalarValue::Int64(0)])] {
+        let batch = row_batch(&schema, &[values]);
+        ctx.register_memory(name, schema.clone(), vec![batch]);
+    }
+    let cfg = ExecutionConfig::default();
+    let planner = PhysicalPlanner::new_with_stats(&cfg, ctx.catalog(), Some(&ctx));
+    let exec_ctx = ExecutionContext::local(&cfg, ctx.catalog());
+
+    let check_sql = |sql: &str, expected: Result<usize, ErrorCode>| {
+        let bound = ctx.query_logical_plan(sql).unwrap();
+        // Without predicate pushdown the subquery join stays above the outer join.
+        let decorrelated = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 4)
+            .optimize_with_stats((*bound).clone(), Some(&ctx))
+            .unwrap();
+        let decorrelated = planner.plan(&decorrelated).unwrap();
+        let optimized = ctx.physical_query_plan(&bound).unwrap();
+
+        let oracle = eval_oracle(&bound, &ctx);
+        assert_eq!(
+            oracle.map(|r| r.len()).map_err(|e| e.code),
+            expected,
+            "{sql}"
+        );
+        for plan in [&decorrelated, &*optimized] {
+            let actual = execute_physical_plan(plan, &exec_ctx)
+                .map(|(batches, _)| batches.iter().map(|b| b.active_indices().count()).sum())
+                .map_err(|e| e.code);
+            assert_eq!(actual, expected, "{sql}\n{}", plan.display_tree());
+        }
+    };
+
+    for (outer, subquery, has_outer_row) in [
+        ("none a RIGHT JOIN none b", "EXISTS", false),
+        ("zero a RIGHT JOIN none b", "NOT EXISTS", false),
+        ("none a FULL JOIN none b", "EXISTS", false),
+        ("none a RIGHT JOIN zero b", "EXISTS", true),
+        ("zero a FULL JOIN none b", "NOT EXISTS", true),
+    ] {
+        let sql = format!(
+            "SELECT b.k FROM {outer} ON a.k = b.k \
+             WHERE {subquery} (SELECT 1 FROM zero s WHERE 100 / s.k = 1)"
+        );
+        let expected = if has_outer_row {
+            Err(ErrorCode::DivisionByZero)
+        } else {
+            Ok(0)
+        };
+        check_sql(&sql, expected);
+    }
+
+    // Stacked fallible subqueries separated by row-preserving outer joins (`FULL` / `RIGHT`):
+    // short-circuiting a lower empty probe must not drop the guard for upper fallible joins.
+    for (sql, expected) in [
+        (
+            "SELECT c.k \
+             FROM (SELECT a.k FROM none a WHERE EXISTS (SELECT 1 FROM zero s1 WHERE 100 / s1.k = 1)) t \
+             FULL JOIN none c ON t.k = c.k \
+             WHERE EXISTS (SELECT 1 FROM zero s2 WHERE 100 / s2.k = 1)",
+            Ok(0),
+        ),
+        (
+            "SELECT c.k \
+             FROM (SELECT a.k FROM none a WHERE EXISTS (SELECT 1 FROM zero s1 WHERE 100 / s1.k = 1)) t \
+             RIGHT JOIN none c ON t.k = c.k \
+             WHERE NOT EXISTS (SELECT 1 FROM zero s2 WHERE 100 / s2.k = 1)",
+            Ok(0),
+        ),
+        // Lower fallible subquery is short-circuited while the FULL JOIN still emits the
+        // unmatched right row, so an infallible upper EXISTS returns 1 and a fallible one errors.
+        (
+            "SELECT c.k \
+             FROM (SELECT a.k FROM none a WHERE EXISTS (SELECT 1 FROM zero s1 WHERE 100 / s1.k = 1)) t \
+             FULL JOIN zero c ON t.k = c.k \
+             WHERE EXISTS (SELECT 1 FROM zero s2 WHERE s2.k = 0)",
+            Ok(1),
+        ),
+        (
+            "SELECT c.k \
+             FROM (SELECT a.k FROM none a WHERE EXISTS (SELECT 1 FROM zero s1 WHERE 100 / s1.k = 1)) t \
+             FULL JOIN zero c ON t.k = c.k \
+             WHERE EXISTS (SELECT 1 FROM zero s2 WHERE 100 / s2.k = 1)",
+            Err(ErrorCode::DivisionByZero),
+        ),
+        // Three interleaved fallible layers across FULL and RIGHT joins.
+        (
+            "SELECT d.k \
+             FROM ( \
+                 SELECT c.k \
+                 FROM (SELECT a.k FROM none a WHERE EXISTS (SELECT 1 FROM zero s1 WHERE 100 / s1.k = 1)) t \
+                 FULL JOIN none c ON t.k = c.k \
+                 WHERE EXISTS (SELECT 1 FROM zero s2 WHERE 100 / s2.k = 1) \
+             ) u \
+             RIGHT JOIN none d ON u.k = d.k \
+             WHERE NOT EXISTS (SELECT 1 FROM zero s3 WHERE 100 / s3.k = 1)",
+            Ok(0),
+        ),
+    ] {
+        check_sql(sql, expected);
+    }
 }

@@ -196,6 +196,18 @@ pub(super) fn decompose_for_sink<'plan>(
             PhysicalPlan::HashJoin {
                 left, join_type, ..
             } if !join_type.appends_subquery_value() => {
+                // Keep a row-preserving outer/right-semi join as its own sub-pipeline source when
+                // an upper join in this spine guards a fallible right subtree. That preserves the
+                // invariant that no `!empty_left_means_empty_output` join sits below a guarded join
+                // in the same spine, so arbitrary stacked `EXISTS -> FULL/RIGHT -> EXISTS` chains
+                // short-circuit inductively without re-opening one-shot exchanges.
+                if !empty_left_means_empty_output(*join_type)
+                    && rev_nodes
+                        .iter()
+                        .any(|n| left_input_guarding_fallible_right(n).is_some())
+                {
+                    break;
+                }
                 let downstream_needs_order = rev_nodes
                     .iter()
                     .any(|n| matches!(n, PhysicalPlan::Limit { .. }))
@@ -219,77 +231,37 @@ pub(super) fn decompose_for_sink<'plan>(
     rev_set_ops.reverse();
 
     // Physical SSOT zero-materialization empty-probe guard:
-    // Only when a leading empty-preserving join (`Inner`, `Cross`, `Left`, `LeftSemi`,
-    // `LeftAnti`, `NotIn`) has a potentially-fallible right subtree (`plan_may_error(right)`),
-    // verify its actual left input `left_k` has at least one row before evaluating `right`:
+    // When any empty-preserving join (`Inner`, `Cross`, `Left`, `LeftSemi`, `LeftAnti`, `NotIn`)
+    // in the spine has a potentially-fallible right subtree (`plan_may_error(right)`), verify its
+    // actual left input `left_k` has at least one row before evaluating `right`. `left_k` may
+    // itself contain joins that emit rows for an empty input (`Right`, `Full`, `RightSemi`):
     //   1. Statically empty (`EmptyRelation` / empty `Values` / `limit=0`) -> O(1) short-circuit.
     //   2. Unfiltered non-empty base `Scan` without deletes (`base_rows > 0`, no filters/RFs) ->
     //      O(1) proven non-empty, 0 pre-reads, 100% normal RF pushdown + streaming scan.
     //   3. General pure `left_k` -> 1-row `Limit(1)` existence probe (reads at most 1 morsel); if
     //      empty -> short-circuit; if non-empty -> discard probe and run full normal streaming
     //      pipeline with Runtime Filters intact (ZERO full-probe materialization!).
-    //   4. Volatile/one-shot `left_k` (only when `left_k` is the leaf `plan`) -> reuse stream.
+    //   4. Volatile/one-shot `left_k` -> evaluate it once and reuse its stream as the source.
     let mut pre_materialized_source: Option<PipelineSource<'plan>> = None;
     if preserved_build.is_none() {
-        let mut prefix_end = 0usize;
-        let mut fallible_join_inputs: Vec<(usize, &'plan PhysicalPlan)> = Vec::new();
-        while prefix_end < rev_nodes.len() {
-            let node = rev_nodes[prefix_end];
-            if rev_set_ops[prefix_end].is_some() {
-                prefix_end += 1;
+        let mut empty_probe: Option<(usize, crate::metrics::ExecutionProfileNode)> = None;
+        let mut materialized_prefix: Option<(usize, PipelineSource<'plan>)> = None;
+        for (join_idx, (node, fused)) in rev_nodes.iter().zip(&rev_set_ops).enumerate() {
+            if fused.is_some() {
                 continue;
             }
-            match node {
-                PhysicalPlan::HashJoin {
-                    left,
-                    right,
-                    join_type,
-                    ..
-                } => {
-                    if !empty_left_means_empty_output(*join_type) {
-                        break;
-                    }
-                    if join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Left, right) {
-                        fallible_join_inputs.push((prefix_end, left.as_ref()));
-                    }
-                    prefix_end += 1;
-                }
-                PhysicalPlan::Filter { .. }
-                    if crate::engine::subquery_join::NotInSpec::new(node).is_some() =>
-                {
-                    let spec = crate::engine::subquery_join::NotInSpec::new(node)
-                        .expect("checked NotInSpec");
-                    if join_empty_side_needs_error_guard(
-                        JoinType::LeftMark,
-                        JoinEmptySide::Left,
-                        spec.right,
-                    ) {
-                        fallible_join_inputs.push((prefix_end, spec.left));
-                    }
-                    prefix_end += 1;
-                }
-                PhysicalPlan::Filter { .. }
-                | PhysicalPlan::Project { .. }
-                | PhysicalPlan::Limit { .. }
-                | PhysicalPlan::Unnest { .. }
-                | PhysicalPlan::Expand { .. }
-                | PhysicalPlan::Window { .. } => {
-                    prefix_end += 1;
-                }
-                _ => break,
-            }
-        }
-        let mut empty_probe_profile: Option<crate::metrics::ExecutionProfileNode> = None;
-        let mut materialized_prefix: Option<(usize, PipelineSource<'plan>)> = None;
-        for (join_idx, left_k) in fallible_join_inputs {
+            let Some(left_k) = left_input_guarding_fallible_right(node) else {
+                continue;
+            };
             if plan_is_statically_empty(left_k) {
-                empty_probe_profile = Some(crate::metrics::ExecutionProfileNode {
+                let profile = crate::metrics::ExecutionProfileNode {
                     kind: crate::ProfileOperatorKind::Other,
                     rf_meta: Default::default(),
                     operator: "EmptyProbeShortCircuit".into(),
                     metrics: Default::default(),
                     children: vec![],
-                });
+                };
+                empty_probe = Some((join_idx, profile));
                 break;
             }
             if runtime_filters.is_empty() && scan_is_statically_non_empty(left_k, ctx.catalog) {
@@ -304,7 +276,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 let (mut one_stream, lp) =
                     crate::engine::execute_node_stream(&probe_one, ctx, &mut None)?;
                 if !one_stream.has_any_rows(&|| ctx.check_cancelled())? {
-                    empty_probe_profile = Some(lp);
+                    empty_probe = Some((join_idx, lp));
                     break;
                 }
                 // Non-empty: drop the 1-row probe so the full pipeline runs normally with
@@ -315,7 +287,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 let (mut probe_stream, lp) =
                     crate::engine::execute_node_stream(left_k, ctx, &mut None)?;
                 if !probe_stream.has_any_rows(&|| ctx.check_cancelled())? {
-                    empty_probe_profile = Some(lp);
+                    empty_probe = Some((join_idx, lp));
                     break;
                 }
                 materialized_prefix = Some((
@@ -326,18 +298,19 @@ pub(super) fn decompose_for_sink<'plan>(
                 break;
             }
         }
-        if let Some(empty_profile) = empty_probe_profile {
-            let empty_schema = rev_nodes[prefix_end - 1].schema();
+        if let Some((join_idx, empty_profile)) = empty_probe {
+            let empty_end = empty_run_end(&rev_nodes, &rev_set_ops, join_idx);
+            let empty_schema = rev_nodes[empty_end - 1].schema();
             let empty_source = PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),
                 empty_schema,
                 empty_profile,
             );
-            if prefix_end == rev_nodes.len() {
+            if empty_end == rev_nodes.len() {
                 return Ok((empty_source, vec![]));
             }
-            rev_nodes.drain(..prefix_end);
-            rev_set_ops.drain(..prefix_end);
+            rev_nodes.drain(..empty_end);
+            rev_set_ops.drain(..empty_end);
             pre_materialized_source = Some(empty_source);
         } else if let Some((drain_upto, source)) = materialized_prefix {
             if drain_upto > 0 {
@@ -703,26 +676,7 @@ fn assemble_pipeline<'plan>(
         if empty_build_idx + 1 == rev_nodes.len() {
             return Ok((empty_source, vec![]));
         }
-        let mut tail_end = empty_build_idx + 1;
-        while tail_end < rev_nodes.len() {
-            let preserves_empty = match rev_nodes[tail_end] {
-                PhysicalPlan::HashJoin { join_type, .. } => {
-                    empty_left_means_empty_output(*join_type)
-                }
-                PhysicalPlan::Filter { .. }
-                | PhysicalPlan::Project { .. }
-                | PhysicalPlan::Limit { .. }
-                | PhysicalPlan::Unnest { .. }
-                | PhysicalPlan::Expand { .. }
-                | PhysicalPlan::Window { .. } => true,
-                _ if rev_set_ops[tail_end].is_some() => true,
-                _ => false,
-            };
-            if !preserves_empty {
-                break;
-            }
-            tail_end += 1;
-        }
+        let tail_end = empty_run_end(&rev_nodes, &rev_set_ops, empty_build_idx + 1);
         if tail_end == rev_nodes.len() {
             let final_schema = rev_nodes[rev_nodes.len() - 1].schema();
             return Ok((
@@ -864,6 +818,51 @@ pub(in crate::engine) fn empty_right_means_empty_output(join_type: JoinType) -> 
             | JoinType::Right
             | JoinType::RightSemi
     )
+}
+
+/// End of the run of spine nodes starting at `from` that all produce 0 rows when the first one
+/// receives 0 rows.
+fn empty_run_end(
+    rev_nodes: &[&PhysicalPlan],
+    rev_set_ops: &[Option<Box<crate::engine::set_op_dedup::SetOpDedup>>],
+    from: usize,
+) -> usize {
+    let run = rev_nodes[from..].iter().zip(&rev_set_ops[from..]);
+    from + run
+        .take_while(|(node, fused)| {
+            fused.is_some()
+                || match node {
+                    PhysicalPlan::HashJoin { join_type, .. } => {
+                        empty_left_means_empty_output(*join_type)
+                    }
+                    PhysicalPlan::Filter { .. }
+                    | PhysicalPlan::Project { .. }
+                    | PhysicalPlan::Limit { .. }
+                    | PhysicalPlan::Unnest { .. }
+                    | PhysicalPlan::Expand { .. }
+                    | PhysicalPlan::Window { .. } => true,
+                    _ => false,
+                }
+        })
+        .count()
+}
+
+/// Left input whose emptiness must be checked before the node's fallible right input may run.
+fn left_input_guarding_fallible_right(node: &PhysicalPlan) -> Option<&PhysicalPlan> {
+    let (left, right, join_type) = match node {
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } => (left.as_ref(), right.as_ref(), *join_type),
+        PhysicalPlan::Filter { .. } => {
+            let spec = crate::engine::subquery_join::NotInSpec::new(node)?;
+            (spec.left, spec.right, JoinType::LeftMark)
+        }
+        _ => return None,
+    };
+    join_empty_side_needs_error_guard(join_type, JoinEmptySide::Left, right).then_some(left)
 }
 
 /// Centralized SSOT predicate: returns `true` when an empty `empty_side` guarantees 0 output
