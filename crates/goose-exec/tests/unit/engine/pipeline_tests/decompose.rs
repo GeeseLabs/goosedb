@@ -1303,3 +1303,111 @@ fn grace_spill_never_reopens_the_exchanges_of_adjacent_builds() {
         }
     }
 }
+
+/// Short-circuiting a lower fallible join fed by a one-shot empty exchange must still guard
+/// upper fallible joins above a `FULL JOIN` without reopening the already-drained exchange.
+#[test]
+fn empty_oneshot_exchange_guards_fallible_joins_across_full_join_without_reopening() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_exec::error::ExecError;
+    use goose_ir::BinaryOp;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+
+    use crate::engine::ExchangeBatchStream;
+    use crate::engine::HashMap;
+
+    struct EmptyOnce;
+    impl ExchangeBatchStream for EmptyOnce {
+        fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+            Ok(None)
+        }
+    }
+
+    let make_schema = |name: &str| Schema::new(vec![Field::new(name, DataType::Int64, true)]);
+    let fallible_right = |col_name: &str| {
+        let schema = make_schema(col_name);
+        PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Values {
+                rows: vec![vec![ScalarValue::Int64(0)]],
+                schema,
+            }),
+            predicate: binary(
+                binary(lit(100i64), BinaryOp::Div, col(col_name)),
+                BinaryOp::Eq,
+                lit(1i64),
+            ),
+        }
+    };
+
+    let leaf_schema = make_schema("a");
+    let right_schema = make_schema("b");
+    let full_schema = leaf_schema.merge(&right_schema);
+
+    let lower_semi = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id: 1,
+            schema: leaf_schema.clone(),
+        }),
+        right: Box::new(fallible_right("s1")),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("a"), col("s1"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: leaf_schema,
+        output_projection: None,
+    };
+    let full_join = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(lower_semi),
+        right: Box::new(PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: right_schema,
+        }),
+        join_type: JoinType::Full,
+        on: vec![(col("a"), col("b"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: full_schema.clone(),
+        output_projection: None,
+    };
+    let upper_semi = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(full_join),
+        right: Box::new(fallible_right("s2")),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("b"), col("s2"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: full_schema,
+        output_projection: None,
+    };
+
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opens_clone = Arc::clone(&opens);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let mut ctx = ExecutionContext::local(&config, &catalog);
+    ctx.exchange_stream_override = Some(Arc::new(move |node| {
+        let PhysicalPlan::ExchangeSource { exchange_id: 1, .. } = node else {
+            unreachable!()
+        };
+        assert_eq!(
+            opens_clone.fetch_add(1, Ordering::SeqCst),
+            0,
+            "one-shot exchange opened more than once"
+        );
+        Ok(Some(Arc::new(EmptyOnce) as _))
+    }));
+
+    let (batches, _) = execute_node(&upper_semi, &ctx, &mut None).unwrap();
+    let rows: usize = batches.iter().map(|b| b.active_indices().count()).sum();
+    assert_eq!(rows, 0);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
