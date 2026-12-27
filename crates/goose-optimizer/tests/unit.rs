@@ -43,6 +43,7 @@ mod unit {
     mod predicate_pushdown;
     mod projection_pruning;
     mod redundant_elim;
+    mod star_join_statistics;
     mod subquery_dependent;
     mod subquery_domain;
     mod subquery_lift;

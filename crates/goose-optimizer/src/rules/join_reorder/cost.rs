@@ -40,6 +40,8 @@ use super::EquiEdge;
 use super::FactorModel;
 use super::FanoutEdge;
 use super::JoinCost;
+use super::KeyExpansion;
+use super::KeyLookup;
 use super::PairFactor;
 use super::PairPricing;
 use super::PairRisk;
@@ -250,10 +252,13 @@ impl JoinCostModel {
         } else {
             copy_per_byte * (payload + output_bytes)
         };
-        let miss_work = if miss_penalty == 0. || probe_rows == 0. || miss == 0. {
+        // Inserting a build row is the same random access as looking one up,
+        // so a table larger than the cache is not free to fill.
+        let accesses = probe_rows + build_rows;
+        let miss_work = if miss_penalty == 0. || accesses == 0. || miss == 0. {
             0.
         } else {
-            miss_penalty * probe_rows * miss
+            miss_penalty * accesses * miss
         };
         copy_work + miss_work
     }
@@ -534,6 +539,8 @@ pub(super) fn price_join_pairs(
         .map(|leaf| goose_ir::properties::LogicalProperties::in_scope(leaf, &cte_props))
         .collect();
     let mut risks = Vec::new();
+    let mut expansions = Vec::new();
+    let mut lookups = Vec::new();
     let mut pairs = std::collections::BTreeMap::<(usize, usize), Vec<(&Expr, &Expr)>>::new();
     for e in edges {
         let (i, j, l, r) = if e.left_leaf < e.right_leaf {
@@ -601,6 +608,26 @@ pub(super) fn price_join_pairs(
                     _ => None,
                 }
             };
+            let single_key = match keys.as_slice() {
+                [(_, _, [Some(a), Some(b)])] => Some((*a, *b)),
+                _ => None,
+            };
+            if let Some((a, b)) = single_key {
+                for (child, parent, child_ndv, parent_ndv) in [(i, j, a, b), (j, i, b, a)] {
+                    let parent_ndv = parent_ndv.costing_value();
+                    if let Some(child_ndv) = child_ndv.point()
+                        && child_ndv < parent_ndv
+                        && parent_ndv as f64 >= estimates[parent].base_rows * 0.95
+                    {
+                        lookups.push(KeyLookup {
+                            child,
+                            parent,
+                            child_ndv,
+                            parent_ndv,
+                        });
+                    }
+                }
+            }
             if let Some(estimate) = uncertainty {
                 // A cap below both base cardinalities indicates repeated keys
                 // on both sides. Keep ordinary dimension-key uncertainty intact.
@@ -710,6 +737,20 @@ pub(super) fn price_join_pairs(
                     None
                 }
             };
+            let priced = measured
+                .filter(|(_, model, ..)| *model == FactorModel::ManyToMany)
+                .map_or(1., |(factor, ..)| factor.max(1.));
+            if !has_unique_side
+                && let Some((a, b)) = single_key.and_then(|(a, b)| a.point().zip(b.point()))
+                && (a as f64) * 2. < ei.base_rows
+                && (b as f64) * 2. < ej.base_rows
+            {
+                expansions.push(KeyExpansion {
+                    leaves: (i, j),
+                    domain: a.max(b).max(1) as f64,
+                    priced,
+                });
+            }
             let (factor, model, fanout_key_cols, composite_extra_keys) =
                 measured.or_else(|| {
                     unique_side_bound().map(|(factor, model, cols)| (factor, model, cols, 0))
@@ -732,7 +773,12 @@ pub(super) fn price_join_pairs(
             })
         })
         .collect();
-    PairPricing { factors, risks }
+    PairPricing {
+        factors,
+        risks,
+        expansions,
+        lookups,
+    }
 }
 
 #[cfg(feature = "test-utils")]
@@ -770,6 +816,77 @@ pub(super) struct SubsetRowPrice {
     pub internal: usize,
     pub extra: usize,
     pub uncertain: bool,
+}
+
+/// Extra matches from a repeated-key equality that is the only path to one of
+/// its inputs within `set`. Inside a cycle it filters an existing match instead.
+fn bridge_expansion(
+    set: u64,
+    expansion: &KeyExpansion,
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    lookups: &[KeyLookup],
+) -> f64 {
+    let (i, j) = expansion.leaves;
+    let pair = (1u64 << i) | (1u64 << j);
+    if set & pair != pair {
+        return 1.;
+    }
+    let mut root = i;
+    let mut rest = set;
+    while rest != 0 {
+        let leaf = rest.trailing_zeros() as usize;
+        if ests[leaf].base_rows > ests[root].base_rows {
+            root = leaf;
+        }
+        rest &= rest - 1;
+    }
+    let mut reached = 1u64 << root;
+    loop {
+        let next = edges.iter().fold(reached, |seen, e| {
+            let ends = (1u64 << e.left_leaf) | (1u64 << e.right_leaf);
+            if ends != pair && set & ends == ends && seen & ends != 0 {
+                seen | ends
+            } else {
+                seen
+            }
+        });
+        if next == reached {
+            break;
+        }
+        reached = next;
+    }
+    let far = match (reached & (1 << i) != 0, reached & (1 << j) != 0) {
+        (true, false) => j,
+        (false, true) => i,
+        _ => return 1.,
+    };
+    let matches = (ests[far].base_rows / expansion.domain).max(1.);
+    let mut factor = (matches / expansion.priced).max(1.);
+    // A filter reaching a referenced relation through this link restricts it
+    // like its own filter would, so the referenced keys can likewise overlap
+    // the foreign key's values far more than a uniform draw over the parent.
+    let near = if far == i { j } else { i };
+    let selected = (ests[far].est_rows / ests[far].base_rows.max(1.)).min(1.);
+    if selected < 1. && ests[near].est_rows >= ests[near].base_rows {
+        let parent = CardinalityEstimate {
+            est_rows: (ests[near].base_rows * selected * matches).min(ests[near].base_rows),
+            ..ests[near]
+        };
+        factor *= lookups
+            .iter()
+            .filter(|l| l.parent == near && reached & (1 << l.child) != 0)
+            .filter_map(|l| {
+                let child = ests[l.child];
+                let uniform = child.est_rows * parent.est_rows / parent.base_rows.max(1.);
+                (uniform > 0.)
+                    .then(|| foreign_key_overlap(child, parent, l.child_ndv, l.parent_ndv, uniform))
+                    .flatten()
+                    .map(|rows| (rows / uniform).max(1.))
+            })
+            .fold(1., f64::max);
+    }
+    factor
 }
 
 pub(super) fn price_subset_mask_rows(
@@ -829,6 +946,9 @@ pub(super) fn price_subset_mask_rows(
         if !app.is_empty() {
             residual_factor = goose_ir::stats::combine_conjunctive_selectivities(&mut app);
         }
+    }
+    for expansion in &pricing.expansions {
+        sel *= bridge_expansion(set_u64, expansion, ests, edges, &pricing.lookups);
     }
     let unpriced_extra = extra.saturating_sub(composite_extra_keys);
     let point = (base * sel * extra_key_selectivity(unpriced_extra) * residual_factor).max(1.0);
