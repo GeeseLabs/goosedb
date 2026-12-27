@@ -942,7 +942,7 @@ impl ShufflePartitionStore {
                     for range in span.ranges {
                         let (out_idx, _, _) = group[cursor];
                         cursor += 1;
-                        results[out_idx] = Some(ChunkPayload::from_owner(SpanSlice {
+                        results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
                             span: Arc::clone(&owned),
                             range,
                         }));
@@ -983,7 +983,7 @@ impl ShufflePartitionStore {
                             _reservation: item_res,
                             _replay_guard: ReplayActiveGuard::acquire(&self.replays),
                         });
-                        results[out_idx] = Some(ChunkPayload::from_owner(SpanSlice {
+                        results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
                             span: owned,
                             range: 0..len,
                         }));
@@ -1016,7 +1016,7 @@ impl ShufflePartitionStore {
     ) -> Result<Option<ChunkPayload>, DistributedError> {
         let mut cached = wire.lock();
         if let Some(existing) = cached.as_ref() {
-            return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
+            return Ok(Some(ChunkPayload::from_reserved(LazyWirePayload {
                 bytes: Arc::clone(existing),
                 _reservation: Arc::clone(wire_charge),
             })));
@@ -1035,7 +1035,7 @@ impl ShufflePartitionStore {
                     self.evict_for_headroom(attempt.job_id, attempt, cap)
                 })?;
                 if let Some(existing) = cached.as_ref() {
-                    return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
+                    return Ok(Some(ChunkPayload::from_reserved(LazyWirePayload {
                         bytes: Arc::clone(existing),
                         _reservation: Arc::clone(wire_charge),
                     })));
@@ -1058,7 +1058,7 @@ impl ShufflePartitionStore {
                         })
                         .map_err(|e| (*e).clone())?;
                         if let Some(existing) = cached.as_ref() {
-                            return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
+                            return Ok(Some(ChunkPayload::from_reserved(LazyWirePayload {
                                 bytes: Arc::clone(existing),
                                 _reservation: Arc::clone(wire_charge),
                             })));
@@ -1072,7 +1072,7 @@ impl ShufflePartitionStore {
             }
         }
         *cached = Some(Arc::clone(&bytes));
-        Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
+        Ok(Some(ChunkPayload::from_reserved(LazyWirePayload {
             bytes,
             _reservation: Arc::clone(wire_charge),
         })))

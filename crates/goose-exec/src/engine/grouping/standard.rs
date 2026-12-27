@@ -22,9 +22,11 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use parking_lot::Mutex;
 
 use super::bare_column_index;
 use crate::engine::ExecutionContext;
+use crate::engine::ProfileStart;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
@@ -541,7 +543,7 @@ pub(crate) fn finalize_standard_grouping_states(
     } else {
         let (states, driver_reservations): (Vec<DriverAggState>, Vec<MemoryReservation>) =
             state_pairs.into_iter().unzip();
-        let out = if nonowner_global
+        if nonowner_global
             && states.iter().all(|state| {
                 matches!(
                     state,
@@ -550,71 +552,49 @@ pub(crate) fn finalize_standard_grouping_states(
                         ..
                     }
                 )
-            }) {
-            Vec::new()
-        } else {
-            agg_exec.finalize_parallel(states, ctx.config.num_drivers, ctx.config.batch_size)?
-        };
-        let num_drivers = ctx.config.num_drivers.max(1);
-        if driver_reservations.len() > 1 && num_drivers > 1 {
-            let _ = crate::operators::hash_agg::run_partition_merge_tasks(
-                driver_reservations,
-                num_drivers,
-                |reservation| {
-                    drop(reservation);
-                    Ok(Vec::<()>::new())
-                },
-            );
-        } else {
-            drop(driver_reservations);
+            })
+        {
+            return Ok(BatchStream::default());
         }
-        let mut buffer = SpillableBatchBuffer::new(
+        let started = ProfileStart::now();
+        let buffer = Mutex::new(SpillableBatchBuffer::new(
             ctx.memory_pool.clone(),
             ctx.spill_runtime.clone(),
             agg_exec.metrics.clone(),
             "HashAggOutput",
-        );
-        if out.len() >= num_drivers && num_drivers > 1 && ctx.memory_pool.is_some() {
-            let out_pool = buffer.pool();
-            let out_label = buffer.label();
-            let allow_spill = buffer.has_spill_runtime();
-            let mut remaining = out.into_iter();
-            while remaining.len() > 0 {
-                if buffer.is_spilling() {
-                    buffer.extend(remaining)?;
-                    break;
-                }
-                let chunk_rows = num_drivers.saturating_mul(16).max(64);
-                let chunk: Vec<RowVector> = remaining.by_ref().take(chunk_rows).collect();
-                let headroom = buffer.soft_limit_headroom();
-                let chunk_budget =
-                    (headroom < usize::MAX).then(|| std::sync::atomic::AtomicUsize::new(headroom));
-                let charged = crate::operators::hash_agg::run_partition_merge_tasks(
-                    chunk,
-                    num_drivers,
-                    |batch| {
-                        let precharged = if batch.active_rows() > 0 {
-                            crate::spill_buffer::try_precharge_batch(
-                                batch,
-                                out_pool.clone(),
-                                out_label,
-                                allow_spill,
-                                chunk_budget.as_ref(),
-                            )?
-                        } else {
-                            crate::spill_buffer::PrechargedBatch::uncharged(batch)
-                        };
-                        Ok(vec![precharged])
-                    },
-                )?;
-                for precharged in charged {
-                    buffer.push_precharged(precharged)?;
-                }
+        ));
+        let emit = |batch: RowVector| {
+            ctx.check_cancelled()?;
+            if crate::flow::is_active() {
+                agg_exec
+                    .metrics
+                    .add_output_bytes(batch.decoded_bytes() as u64);
             }
-        } else {
-            buffer.extend(out)?;
-        }
-        buffer.finish()?
+            let charged = crate::spill_buffer::try_precharge_batch(
+                batch,
+                ctx.memory_pool.clone(),
+                "HashAggOutput",
+                ctx.spill_runtime.is_some(),
+                None,
+            )?;
+            buffer.lock().push_precharged(charged)?;
+            Ok(None)
+        };
+        agg_exec.finish_reserved_groups(
+            (states, driver_reservations),
+            ctx.config.num_drivers,
+            ctx.config.batch_size,
+            Some(&emit),
+            ctx.memory_pool.as_ref(),
+            None,
+        )?;
+        let output = buffer.into_inner().finish()?;
+        agg_exec.metrics.add_rows_out(output.num_rows() as u64);
+        agg_exec
+            .metrics
+            .add_batches_out(output.num_batches() as u64);
+        agg_exec.metrics.add_wall_ns(started.elapsed_ns());
+        output
     };
     Ok(out_batches)
 }

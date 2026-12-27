@@ -376,22 +376,14 @@ impl AggSpillCoordinator {
             }
             Ok(None)
         };
-        self.exec.finish_groups(
-            states,
+        self.exec.finish_reserved_groups(
+            (states, charges),
             self.drivers,
             self.batch_size,
             Some(&emit),
             pool.as_ref(),
             Some(self),
         )?;
-        if charges.len() > 1 && self.drivers > 1 {
-            let _ = super::adaptive::run_partition_merge_tasks(charges, self.drivers, |charge| {
-                drop(charge);
-                Ok(Vec::<()>::new())
-            });
-        } else {
-            drop(charges);
-        }
         let output = buffer.into_inner().finish()?;
         self.exec
             .metrics

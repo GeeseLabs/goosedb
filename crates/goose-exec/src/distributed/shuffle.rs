@@ -96,7 +96,7 @@ pub struct StreamingShuffle<'a> {
     chunk_max_bytes: usize,
     scatter_pool: Arc<MemoryPool>,
     pool: &'a Arc<MemoryPool>,
-    partitioning: crate::operators::exchange::CompiledPartitioning<'a>,
+    partitioning: crate::operators::exchange::CompiledPartitioning,
     round_robin: AtomicUsize,
     bucket_digest: Vec<AtomicU64>,
     bucket_rows: Vec<AtomicU64>,
@@ -287,6 +287,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
                 crate::distributed::range_sort::SortKeySampler::new(
                     crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER,
                     (producer_worker_id as u64).wrapping_add(1),
+                    transport.pool,
                 )
             })),
             next_driver_seed: AtomicU64::new(1),
@@ -492,6 +493,7 @@ impl StreamingShuffle<'_> {
             crate::distributed::range_sort::SortKeySampler::new(
                 crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER,
                 ((self.producer_worker_id as u64) << 32) ^ driver_seed,
+                self.pool,
             )
         });
         DriverShuffleWriter {

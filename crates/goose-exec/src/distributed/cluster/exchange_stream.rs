@@ -25,7 +25,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_vector::RowVector;
 use goose_vector::WorkerStorageProvider;
 use parking_lot::Mutex;
 
@@ -41,7 +40,6 @@ use self::committed::segment_open_concurrency;
 pub use self::state::CompletedExchange;
 pub use self::state::ExchangeKind;
 pub use self::state::StageExchanges;
-pub(super) use self::state::read_exchange;
 use super::open_worker_shuffle_store;
 use crate::distributed::DistributedError;
 use crate::distributed::job_registry::WorkerJobRegistry;
@@ -60,7 +58,12 @@ use crate::memory_pool::MemoryPool;
 use crate::metrics::shuffle;
 use crate::planner::PhysicalPlan;
 
-pub type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>;
+pub enum LocalExchange {
+    Once(crate::spill_buffer::BatchStream),
+    Shared(crate::spill_buffer::ReplayableBatches),
+}
+
+pub type StageInboxes = Arc<Mutex<HashMap<(usize, u64), LocalExchange>>>;
 
 pub(super) struct StageStreamParams<'a> {
     pub(super) worker_id: u32,

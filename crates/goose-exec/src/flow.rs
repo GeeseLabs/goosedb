@@ -14,8 +14,8 @@
 
 //! Opt-in per-query execution dataflow sampler (`goose-flow-v0` JSON Lines).
 //!
-//! Activated only when **both** `GOOSE_FLOW_SAMPLE_MS` (> 0) and `GOOSE_FLOW_SAMPLE_OUT`
-//! (non-empty file path) are set in [`goose_ir::GlobalContext`]. When disabled, execution does not
+//! Sampling requires a [`FlowSink`], `GOOSE_FLOW_SAMPLE_MS` (> 0) and `GOOSE_FLOW_SAMPLE_OUT`
+//! (non-empty file path) in [`goose_ir::GlobalContext`]. When disabled, execution does not
 //! allocate a registry, does not spawn a sampling thread, and skips per-batch decoded-byte
 //! accounting.
 //!
@@ -42,9 +42,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::BufWriter;
-use std::io::Write as _;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -71,6 +69,11 @@ use crate::planner::PhysicalPlan;
 pub const FLOW_SAMPLE_FORMAT: &str = "goose-flow-v0";
 pub const FLOW_SAMPLE_MS_ENV: &str = "GOOSE_FLOW_SAMPLE_MS";
 pub const FLOW_SAMPLE_OUT_ENV: &str = "GOOSE_FLOW_SAMPLE_OUT";
+
+/// Host extension that opens an independent trace for each query.
+pub struct FlowSink {
+    pub open: fn(&Path) -> std::io::Result<Box<dyn Write + Send>>,
+}
 
 static ACTIVE_SAMPLERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -134,6 +137,9 @@ pub fn resolve_config_checked() -> FlowSampleConfigResolution {
             "{FLOW_SAMPLE_MS_ENV}={sample_ms} is set without {FLOW_SAMPLE_OUT_ENV}; flow sampling disabled"
         ));
     };
+    if host.extension::<FlowSink>().is_none() {
+        return FlowSampleConfigResolution::Disabled;
+    }
     FlowSampleConfigResolution::Enabled(FlowSampleConfig {
         sample_ms,
         output_path: PathBuf::from(path),
@@ -752,10 +758,9 @@ impl FlowSampler {
         query_hash: String,
         commit: String,
     ) -> Option<Self> {
-        let Ok(file) = open_output_file(&cfg.output_path) else {
-            return None;
-        };
-        let mut writer = BufWriter::new(file);
+        let host = GlobalContext::current();
+        let sink = host.extension::<FlowSink>()?;
+        let mut writer = (sink.open)(&cfg.output_path).ok()?;
         let mut line = String::with_capacity(1024);
         write_header(
             &mut line,
@@ -778,7 +783,6 @@ impl FlowSampler {
         let thread_registry = Arc::clone(&registry);
         let interval = Duration::from_millis(cfg.sample_ms);
         let started = Instant::now();
-        let host = GlobalContext::current();
 
         let handle = std::thread::Builder::new()
             .name("goose-flow-sampler".to_string())
@@ -855,17 +859,8 @@ impl Drop for FlowSampler {
     }
 }
 
-fn open_output_file(path: &Path) -> std::io::Result<File> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    File::create(path)
-}
-
 fn emit_tick(
-    writer: &mut BufWriter<File>,
+    writer: &mut dyn Write,
     buf: &mut String,
     started: Instant,
     registry: &FlowRegistry,

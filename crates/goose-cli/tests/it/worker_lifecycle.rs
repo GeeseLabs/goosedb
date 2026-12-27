@@ -12,17 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "it/common.rs"]
-mod common;
-
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
 use std::process::Command;
 use std::time::Duration;
 
-use common::CliFixture;
-use common::start_server;
+use crate::common;
+use crate::common::CliFixture;
+use crate::common::start_server;
 
 fn goose(home: &CliFixture) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));

@@ -239,7 +239,7 @@ enum ReadyItem {
     WireChunk {
         payload: ChunkPayload,
         charge_bytes: usize,
-        _reservation: MemoryReservation,
+        _reservation: Option<MemoryReservation>,
     },
 }
 
@@ -298,7 +298,7 @@ struct PullInner {
     local: Option<(String, Arc<ShufflePartitionStore>)>,
     overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     cancelled: Arc<AtomicBool>,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     counters: PullCounters,
     state: Mutex<StreamState>,
     cv: Condvar,
@@ -449,20 +449,29 @@ impl PullInner {
     fn reserve_single_wire_chunk(
         &self,
         payload: ChunkPayload,
+        retry: bool,
     ) -> exn::Result<ReadyItem, ExecError> {
         let len = payload.len();
-        let check_cancelled = || self.check_cancelled();
-        let mut res = MemoryReservation::new(Some(self.pool.clone()), "PullShuffleWireChunk");
-        self.pool
-            .spill_arbiter
-            .retry(|| res.try_grow(len), check_cancelled)?;
+        let reservation = if payload.reserved {
+            None
+        } else {
+            let mut res = MemoryReservation::new(Some(self.pool.clone()), "PullShuffleWireChunk");
+            if retry {
+                self.pool
+                    .spill_arbiter
+                    .retry(|| res.try_grow(len), || self.check_cancelled())?;
+            } else {
+                res.try_grow(len)?;
+            }
+            Some(res)
+        };
         self.counters
             .wire_bytes_fetched
             .fetch_add(len as u64, Ordering::Relaxed);
         Ok(ReadyItem::WireChunk {
             payload,
             charge_bytes: len,
-            _reservation: res,
+            _reservation: reservation,
         })
     }
 
@@ -472,7 +481,7 @@ impl PullInner {
     ) -> exn::Result<Vec<ReadyItem>, ExecError> {
         let mut items = Vec::with_capacity(chunks.len());
         for payload in chunks {
-            items.push(self.reserve_single_wire_chunk(payload)?);
+            items.push(self.reserve_single_wire_chunk(payload, true)?);
         }
         Ok(items)
     }
@@ -554,30 +563,14 @@ impl PullInner {
                                 LocalFetchItem::Wire(payload) => {
                                     let len = payload.len();
                                     slice_bytes = slice_bytes.saturating_add(len);
-                                    if idx == 0 {
-                                        match self.reserve_single_wire_chunk(payload) {
-                                            Ok(ready) => slice_items.push(ready),
-                                            Err(err) => {
+                                    match self.reserve_single_wire_chunk(payload, idx == 0) {
+                                        Ok(ready) => slice_items.push(ready),
+                                        Err(err) => {
+                                            if idx == 0 {
                                                 local_err = Some(err);
-                                                break;
+                                            } else {
+                                                pool_full = true;
                                             }
-                                        }
-                                    } else {
-                                        let mut res = MemoryReservation::new(
-                                            Some(self.pool.clone()),
-                                            "PullShuffleWireChunk",
-                                        );
-                                        if res.try_grow(len).is_ok() {
-                                            self.counters
-                                                .wire_bytes_fetched
-                                                .fetch_add(len as u64, Ordering::Relaxed);
-                                            slice_items.push(ReadyItem::WireChunk {
-                                                payload,
-                                                charge_bytes: len,
-                                                _reservation: res,
-                                            });
-                                        } else {
-                                            pool_full = true;
                                             break;
                                         }
                                     }
@@ -623,26 +616,18 @@ impl PullInner {
                         attempt: ext.segment_attempt,
                         fragment: ext.segment_fragment,
                     };
-                    let raw = store
-                        .segment_range(seg_id, false, 0, ext.wire_len as usize)
-                        .map_err(ExecError::from_io);
-                    match raw {
-                        Ok(bytes) => {
-                            let chunks = super::partition_store::decode_remote_block_slice(
-                                bytes,
-                                batch[0].cursor,
-                                batch[0].slice.end_offset,
-                            )
-                            .map_err(exn::Exn::new);
-                            match chunks {
-                                Ok(chunks) => self.reserve_wire_chunks(chunks).map(|items| {
-                                    (vec![(FetchStatus::Eof, batch[0].slice.end_offset)], items)
-                                }),
-                                Err(err) => Err(err),
-                            }
-                        }
-                        Err(err) => Err(err),
-                    }
+                    let len = ext.wire_len as usize;
+                    let mut charge = MemoryReservation::new(Some(self.pool.clone()), "PullShuffleOverflow");
+                    self.pool.spill_arbiter.retry(|| charge.try_grow(len), || self.check_cancelled())
+                        .and_then(|()| store.segment_range(seg_id, false, 0, len).map_err(ExecError::from_io))
+                        .and_then(|bytes| {
+                            charge.try_resize(bytes.capacity())?;
+                            super::partition_store::decode_remote_block_slice(
+                                bytes, charge, batch[0].cursor, batch[0].slice.end_offset,
+                            ).map_err(exn::Exn::new)
+                        })
+                        .and_then(|chunks| self.reserve_wire_chunks(chunks))
+                        .map(|items| (vec![(FetchStatus::Eof, batch[0].slice.end_offset)], items))
                 }
             }
         } else {
@@ -825,6 +810,8 @@ impl PullInner {
                 let _host = inner.host_context.enter();
                 let _tenant = inner.tenant.enter();
                 let _deadline = inner.deadline.enter();
+                let _interrupt =
+                    super::transport::InterruptScope::enter(&[&inner.stopped, &inner.cancelled]);
                 if inner.stopped.load(Ordering::Acquire) || inner.cancelled.load(Ordering::Acquire)
                 {
                     let mut st = inner.state.lock();
@@ -1002,7 +989,7 @@ impl PullShuffleStream {
             local,
             overflow_store,
             cancelled,
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
             counters: PullCounters::default(),
             state: Mutex::new(StreamState {
                 slices: active_slices,

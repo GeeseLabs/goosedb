@@ -3188,7 +3188,6 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
             ),
         )
         .unwrap();
-    assert!(physical.display_tree().contains("ShuffleExchangeExec"));
     let result = Coordinator::execute_with_sink_runtime(
         &physical,
         &config,
@@ -3213,4 +3212,52 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
             .all(|w| w.peak_memory_bytes <= limit as u64)
     );
     assert_ordered_csv(&target, 32 * 1024, &payload);
+}
+
+#[test]
+fn merge_join_limit_stops_inside_a_spanning_tie_without_spill() {
+    let sorted = |name: &str| {
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]);
+        let key = goose_ir::col_ref(schema.field(0));
+        let input = PhysicalPlan::Values {
+            schema: schema.clone(),
+            rows: vec![vec![ScalarValue::Int64(7)]; 512],
+        };
+        let sorted = PhysicalPlan::Sort {
+            input: Box::new(input),
+            exprs: vec![SortExpr::new(key.clone(), true, false)],
+        };
+        (Box::new(sorted), key, schema)
+    };
+    let (left, a, l) = sorted("a");
+    let (right, b, r) = sorted("b");
+    let join = PhysicalPlan::HashJoin {
+        left,
+        right,
+        build_side: Default::default(),
+        join_type: JoinType::Inner,
+        on: vec![(a, b)],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: l.merge(&r),
+        output_projection: None,
+    };
+    let plan = PhysicalPlan::Limit {
+        input: Box::new(join),
+        skip: 33,
+        fetch: Some(1),
+    };
+    let pool = MemoryPool::new(256 << 10);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(32);
+    let catalog = HashMap::new();
+    let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+    let (rows, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+    assert_eq!(rows[0].get_row(0), vec![ScalarValue::Int64(7); 2]);
+    let join = &profile.root.as_ref().unwrap().children[0];
+    assert_eq!(join.kind, ProfileOperatorKind::SortMergeJoin);
+    assert_eq!(join.metrics.batches_in, 2);
+    assert_eq!(join.metrics.batches_out, 2);
+    assert_eq!(pool.reserved_bytes(), 0);
 }

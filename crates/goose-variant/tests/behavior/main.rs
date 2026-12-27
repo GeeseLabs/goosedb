@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod builder;
+mod decimal_validation;
 mod encoding;
 mod path;
 mod value;

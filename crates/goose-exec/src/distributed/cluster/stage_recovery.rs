@@ -23,7 +23,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use fastant::Instant;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
@@ -33,6 +32,7 @@ use parking_lot::Mutex;
 
 use super::StageMembership;
 use super::TcpExecEnv;
+use super::coordinator::run_workers;
 use super::coordinator::send_tracked_stage;
 use super::speculation::Completion;
 use super::speculation::Entrant;
@@ -46,7 +46,6 @@ use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::InterruptScope;
 use crate::distributed::transport::probe_worker;
 use crate::distributed::transport::send_rpc;
-use crate::distributed::transport::spawn_rpc;
 use crate::metrics::SpeculationCounters;
 use crate::planner::PhysicalPlan;
 
@@ -523,28 +522,28 @@ impl<'a> StageRoster<'a> {
             })
         };
         check.get_or_init(|| {
-            let candidates = {
+            let (addresses, instances): (Vec<_>, Vec<_>) = {
                 let members = self.members.lock();
                 members
                     .opened
                     .iter()
                     .filter(|addr| !members.lost.contains(*addr))
                     .map(|addr| (addr.clone(), members.instances.get(addr).copied()))
-                    .collect::<Vec<_>>()
+                    .unzip()
             };
-            for batch in candidates.chunks(64) {
-                std::thread::scope(|scope| {
-                    for (addr, instance) in batch {
-                        spawn_rpc(scope, || {
-                            if probe_worker(addr).is_err() {
-                                let mut members = self.members.lock();
-                                if members.instances.get(addr).copied() == *instance {
-                                    members.lost.insert(addr.clone());
-                                }
-                            }
-                        });
+            for (batch, generations) in addresses.chunks(64).zip(instances.chunks(64)) {
+                // Health checks are independent of a job. A failed probe is a membership
+                // observation, never an RPC task failure that should cancel a job.
+                run_workers(&Mutex::default(), 0, batch, batch.len(), |i, addr| {
+                    if probe_worker(addr).is_err() {
+                        let mut members = self.members.lock();
+                        if members.instances.get(addr).copied() == generations[i] {
+                            members.lost.insert(addr.to_owned());
+                        }
                     }
-                });
+                    Ok(())
+                })
+                .expect("health probes always report their outcome to the roster");
             }
         });
     }
@@ -948,17 +947,14 @@ impl<'a> StageRoster<'a> {
         let mut failures = FragmentFailures::default();
         let _query = env.config.query_deadline.enter();
         let mut recovery = None;
-        let expired = |start: Instant| {
-            start.elapsed() >= FRAGMENT_RETRY_WINDOW
-                || QueryDeadline::current().remaining_ms() == Some(0)
-        };
+        let expired = || QueryDeadline::current().remaining_ms() == Some(0);
         let mut read_views = HashSet::new();
         for number in 1..=MAX_FRAGMENT_ATTEMPTS {
             env.stages.check_aborted()?;
             if launch.entrant.is_some_and(Entrant::stopped) {
                 return Err(superseded());
             }
-            if recovery.as_ref().is_some_and(|&(start, _)| expired(start)) {
+            if recovery.is_some() && expired() {
                 break;
             }
             // A prepared stage can only use the generation that owns its live inbox.
@@ -1016,8 +1012,8 @@ impl<'a> StageRoster<'a> {
                         .or_else(|| env.stages.auto_shuffle_spec.clone());
                 }
             }
-            if let Some((start, _)) = &recovery {
-                if expired(*start) {
+            if recovery.is_some() {
+                if expired() {
                     break;
                 }
                 *deadline = QueryDeadline::current();
@@ -1051,7 +1047,7 @@ impl<'a> StageRoster<'a> {
                 Err(e)
                     if e.code == ErrorCode::Cancelled
                         && recovery.is_some()
-                        && (object_write || QueryDeadline::current().remaining_ms() == Some(0)) =>
+                        && (object_write || expired()) =>
                 {
                     break;
                 }
@@ -1078,9 +1074,8 @@ impl<'a> StageRoster<'a> {
                     }
                     // Share the deadline across probes, input repairs and replacement RPCs.
                     recovery.get_or_insert_with(|| {
-                        let limit =
-                            QueryDeadline::after_ms(Some(FRAGMENT_RETRY_WINDOW.as_millis() as u64));
-                        (Instant::now(), limit.enter())
+                        QueryDeadline::after_ms(Some(FRAGMENT_RETRY_WINDOW.as_millis() as u64))
+                            .enter()
                     });
                     if reported_write {
                         tried.insert(addr);

@@ -456,7 +456,7 @@ impl Ord for ScalarOrderKey {
 enum ScalarGroupState {
     RowNumber(BinaryHeap<ScalarOrderKey>),
     Rank(BinaryHeap<ScalarOrderKey>),
-    Dense(BTreeSet<ScalarOrderKey>),
+    Dense(Vec<ScalarOrderKey>),
 }
 
 impl ScalarGroupState {
@@ -464,7 +464,7 @@ impl ScalarGroupState {
         match func {
             WindowFunc::RowNumber => Self::RowNumber(BinaryHeap::new()),
             WindowFunc::Rank => Self::Rank(BinaryHeap::new()),
-            WindowFunc::DenseRank => Self::Dense(BTreeSet::new()),
+            WindowFunc::DenseRank => Self::Dense(Vec::new()),
             _ => unreachable!(),
         }
     }
@@ -478,101 +478,66 @@ impl ScalarGroupState {
         specs: &Arc<Vec<SortExpr>>,
         reservation: &mut MemoryReservation,
     ) -> bool {
-        let make_key = |use_seq: bool| {
-            let values: Vec<ScalarValue> = cols.iter().map(|c| c.get_scalar(row)).collect();
-            let bytes = crate::operators::sort::scalar_slice_bytes(&values)
-                .saturating_add(size_of::<ScalarOrderKey>());
-            (
-                ScalarOrderKey {
-                    values,
-                    seq,
-                    specs: Arc::clone(specs),
-                    use_seq,
-                },
-                bytes,
-            )
-        };
-        match self {
-            Self::RowNumber(heap) => {
-                if heap.len() < k {
-                    let (key, bytes) = make_key(true);
-                    if reservation.try_grow(bytes).is_err() {
-                        return false;
-                    }
-                    heap.push(key);
-                } else if let Some(worst) = heap.peek() {
+        let use_seq = matches!(self, Self::RowNumber(_));
+        let insert = match self {
+            Self::Dense(keys) => {
+                let Err(pos) =
+                    keys.binary_search_by(|key| key.cmp_row_order_only(cols, row).reverse())
+                else {
+                    return true;
+                };
+                if pos == k {
+                    return true;
+                }
+                pos
+            }
+            Self::RowNumber(heap) | Self::Rank(heap) => {
+                if heap.len() == k
+                    && let Some(worst) = heap.peek()
+                {
                     let ord = worst.cmp_row_order_only(cols, row);
-                    if ord.is_lt() || (ord.is_eq() && seq < worst.seq) {
-                        let (key, bytes) = make_key(true);
-                        let old_bytes = crate::operators::sort::scalar_slice_bytes(&worst.values)
-                            .saturating_add(size_of::<ScalarOrderKey>());
-                        if bytes > old_bytes && reservation.try_grow(bytes - old_bytes).is_err() {
-                            return false;
-                        }
-                        *heap.peek_mut().unwrap() = key;
-                        if old_bytes > bytes {
-                            reservation.shrink(old_bytes - bytes);
-                        }
+                    if ord.is_gt() || (ord.is_eq() && (!use_seq || seq >= worst.seq)) {
+                        return true;
                     }
                 }
-                true
+                0
             }
-            Self::Rank(heap) => {
-                if heap.len() < k {
-                    let (key, bytes) = make_key(false);
-                    if reservation.try_grow(bytes).is_err() {
-                        return false;
-                    }
-                    heap.push(key);
-                } else if let Some(worst) = heap.peek()
-                    && worst.cmp_row_order_only(cols, row).is_lt()
-                {
-                    let (key, bytes) = make_key(false);
-                    let old_bytes = crate::operators::sort::scalar_slice_bytes(&worst.values)
-                        .saturating_add(size_of::<ScalarOrderKey>());
-                    if bytes > old_bytes && reservation.try_grow(bytes - old_bytes).is_err() {
-                        return false;
-                    }
-                    *heap.peek_mut().unwrap() = key;
-                    if old_bytes > bytes {
-                        reservation.shrink(old_bytes - bytes);
-                    }
-                }
-                true
-            }
-            Self::Dense(set) => {
-                if set.len() == k
-                    && let Some(worst) = set.last()
-                    && worst.cmp_row_order_only(cols, row).is_gt()
-                {
-                    return true;
-                }
-                let (key, bytes) = make_key(false);
-                if set.contains(&key) {
-                    return true;
-                }
-                if set.len() < k {
-                    if reservation.try_grow(bytes).is_err() {
-                        return false;
-                    }
-                    set.insert(key);
-                } else if let Some(worst) = set.last()
-                    && key < *worst
-                {
-                    let old_bytes = crate::operators::sort::scalar_slice_bytes(&worst.values)
-                        .saturating_add(size_of::<ScalarOrderKey>());
-                    if bytes > old_bytes && reservation.try_grow(bytes - old_bytes).is_err() {
-                        return false;
-                    }
-                    set.pop_last();
-                    set.insert(key);
-                    if old_bytes > bytes {
-                        reservation.shrink(old_bytes - bytes);
-                    }
-                }
-                true
-            }
+        };
+        // Only admitted winners own their strings. Charge the new key while
+        // the evicted key is still live.
+        let bytes = cols.iter().fold(size_of::<ScalarOrderKey>(), |bytes, col| {
+            bytes.saturating_add(
+                size_of::<ScalarValue>() + crate::operators::sort::value_heap_bytes(col, row),
+            )
+        });
+        if reservation.try_grow(bytes).is_err() {
+            return false;
         }
+        let key = ScalarOrderKey {
+            values: cols.iter().map(|col| col.get_scalar(row)).collect(),
+            seq,
+            specs: Arc::clone(specs),
+            use_seq,
+        };
+        let evicted = match self {
+            Self::Dense(keys) => {
+                let old = (keys.len() == k).then(|| keys.pop().unwrap());
+                keys.insert(insert, key);
+                old
+            }
+            Self::RowNumber(heap) | Self::Rank(heap) => {
+                let old = (heap.len() == k).then(|| heap.pop().unwrap());
+                heap.push(key);
+                old
+            }
+        };
+        if let Some(old) = evicted {
+            reservation.shrink(
+                size_of::<ScalarOrderKey>()
+                    + crate::operators::sort::scalar_slice_bytes(&old.values),
+            );
+        }
+        true
     }
 
     fn keeps(&self, cols: &[Vector], row: usize, seq: u64, k: usize) -> bool {
@@ -1010,6 +975,11 @@ impl GeneralPartitionCutoffs {
                 plan: None,
                 groups: Vec::new(),
             }
+        } else if order_cols.len() != order_specs.len() {
+            GroupStore::Scalar {
+                specs: Arc::new(order_specs.to_vec()),
+                groups: Vec::new(),
+            }
         } else if order_specs.len() == 1
             && k <= 32
             && matches!(func, WindowFunc::RowNumber | WindowFunc::Rank)
@@ -1082,7 +1052,9 @@ pub fn filter_general(
     }
     let part_count = expr.partition_by.len();
     let total_keys = part_count + expr.order_by.len();
-    let mut flat_keys: Vec<FlatVector> = Vec::with_capacity(total_keys);
+    let mut scratch = MemoryReservation::new(pool.cloned(), "WindowExec TopNRowNumber batch");
+    let mut flat_keys = Vec::with_capacity(total_keys);
+    let mut order_vecs = Vec::with_capacity(expr.order_by.len());
     {
         let _scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
         for i in 0..total_keys {
@@ -1092,7 +1064,33 @@ pub fn filter_general(
                 }
                 result => result?,
             };
-            flat_keys.push(val.try_to_flat_shared().map_err(ExecError::from_vector)?);
+            if i >= part_count {
+                order_vecs.push(val);
+            } else {
+                if scratch
+                    .try_grow(super::prefilter::flatten_workspace_bytes(&val))
+                    .is_err()
+                {
+                    return Ok((batch, false));
+                }
+                flat_keys.push(val.try_to_flat_shared().map_err(ExecError::from_vector)?);
+            }
+        }
+    }
+    // Encoded order columns stay encoded. A later encoding change can
+    // bypass an existing fixed-width filter without losing any input.
+    for val in &order_vecs {
+        if let Vector::Flat(flat) = val {
+            flat_keys.push(flat.clone());
+        } else {
+            flat_keys.truncate(part_count);
+            if state
+                .as_ref()
+                .is_some_and(|st| !matches!(st.store, GroupStore::Scalar { .. }))
+            {
+                return Ok((batch, false));
+            }
+            break;
         }
     }
     let (part_cols, order_cols) = flat_keys.split_at(part_count);
@@ -1104,7 +1102,6 @@ pub fn filter_general(
     };
 
     let active_len = batch.active_rows();
-    let mut scratch = MemoryReservation::new(pool.cloned(), "WindowExec TopNRowNumber batch");
     let per_row_scratch = match &st.store {
         GroupStore::FlatU64(_) => size_of::<u32>() * 2 + size_of::<u64>(),
         GroupStore::U128 { .. } => size_of::<u32>() * 2 + size_of::<u128>(),
@@ -1239,7 +1236,6 @@ pub fn filter_general(
             kept
         }
         GroupStore::Scalar { specs, groups } => {
-            let order_vecs: Vec<Vector> = order_cols.iter().cloned().map(Vector::Flat).collect();
             let group_bytes = size_of::<ScalarGroupState>();
             for (idx, row) in batch.active_indices().enumerate() {
                 let gid = st.index.lookup_or_insert(

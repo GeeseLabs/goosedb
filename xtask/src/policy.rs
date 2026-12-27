@@ -24,6 +24,7 @@ pub mod unmanaged;
 use std::collections::BTreeSet;
 use std::process::Command;
 
+use self::allowlists::CORE_CRATES;
 use self::allowlists::HOST_BOUNDARIES;
 use self::allowlists::LIBRARIES;
 use self::allowlists::NON_BLOCKING_SCAN_CURSORS;
@@ -36,7 +37,9 @@ use self::memory::SPILL_DATA_POOL_CHARGES;
 use self::memory::check_spill_isolation;
 use self::memory::discarded_reservation_sites;
 use self::memory::is_spill_isolation_path;
+use self::source::CORE_NET;
 use self::source::check_clean_sheet;
+use self::source::check_core_io;
 use self::source::check_host_source;
 use self::source::check_src_cfg;
 use self::source::check_src_directories;
@@ -95,6 +98,9 @@ pub fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), Strin
         return Ok(());
     }
     let tokens = production_tokens(source);
+    if CORE_CRATES.contains(&package) {
+        check_core_io(path, source, &tokens)?;
+    }
     DISCARDED_RESERVATIONS.check_sites(path, source, &discarded_reservation_sites(&tokens))?;
     check_spill_isolation(path, source, &tokens)?;
     if counts_unmanaged(path, test_only) {
@@ -219,6 +225,7 @@ fn check_repository() -> Result<(), String> {
         }
     }
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
+    CORE_NET.check_entries(&checked_src)?;
     DISCARDED_RESERVATIONS.check_entries(&checked_src)?;
     let checked_tests = sources
         .iter()

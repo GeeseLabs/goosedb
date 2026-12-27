@@ -379,7 +379,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     pub(super) fn finalize_all(
-        states: Vec<Self>,
+        (states, mut charges): (Vec<Self>, Vec<MemoryReservation>),
         exec: &HashAggExec,
         spill: Option<&super::spill::AggSpillCoordinator>,
         num_drivers: usize,
@@ -455,7 +455,14 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             }
         }
         let tasks: Vec<_> = per_part.into_iter().filter(|v| !v.is_empty()).collect();
-        run_partition_merge_tasks(tasks, num_drivers, |mut tbls| {
+        let tasks = tasks
+            .into_iter()
+            .map(|tables| {
+                let charge = partition_charge(&mut charges, &tables, 0)?;
+                Ok((tables, charge))
+            })
+            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        run_partition_merge_tasks(tasks, num_drivers, |(mut tbls, _input_charge)| {
             let mut base = take_largest(&mut tbls, |table| table.num_groups).unwrap();
             let mut charge = MemoryReservation::new(pool.cloned(), "HashAggMergeSlots");
             let mut iter = tbls.into_iter();
@@ -530,6 +537,34 @@ fn merge_or_spill<K: GroupKeyStore>(
             Ok(true)
         }
     }
+}
+
+// Move private bytes to the task that owns them. Shared string slabs remain
+// pinned by the drivers until all partitions using their views have finished.
+pub(super) fn partition_charge<K: GroupKeyStore>(
+    donors: &mut [MemoryReservation],
+    tables: &[AggHashTable<K>],
+    staged: usize,
+) -> exn::Result<MemoryReservation, ExecError> {
+    let pool = donors.first().and_then(|r| r.pool()).cloned();
+    let mut charge = MemoryReservation::new(pool, "HashAgg partition inputs");
+    if charge.pool().is_some() {
+        let mut slabs = SharedSlabs::default();
+        let total = tables
+            .iter()
+            .map(|t| t.approx_memory_bytes_dedup(&mut slabs))
+            .fold(staged, usize::saturating_add);
+        let mut remaining = total.saturating_sub(slabs.values().sum());
+        for donor in donors {
+            let bytes = remaining.min(donor.bytes());
+            charge.take_charge(donor, bytes)?;
+            remaining -= bytes;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    Ok(charge)
 }
 
 fn shrink_to_tables<K: GroupKeyStore>(
@@ -658,7 +693,8 @@ impl DriverAggState {
                     mode,
                     batch_size,
                 };
-                for batch in shared::finalize_radix(vec![Self::Radix(stage)], &params)? {
+                for batch in shared::finalize_radix(vec![Self::Radix(stage)], &params, Vec::new())?
+                {
                     on_batch(batch, reservation)?;
                 }
                 Ok(())

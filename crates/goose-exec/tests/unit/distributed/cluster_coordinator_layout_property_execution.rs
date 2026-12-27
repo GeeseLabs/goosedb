@@ -116,7 +116,13 @@ fn observed(
     let mut inboxes = local.inboxes.lock();
     let mut output = Vec::new();
     for worker in 0..local.workers {
-        let batches = inboxes.remove(&(worker, capture)).unwrap_or_default();
+        let Some(LocalExchange::Shared(input)) = inboxes.remove(&(worker, capture)) else {
+            panic!("missing capture")
+        };
+        let batches = input
+            .reader(Arc::new(plan.schema()))
+            .into_batches()
+            .unwrap();
         output.extend(rows(&batches).into_iter().map(|r| (worker, r)));
     }
     (delivered, output)

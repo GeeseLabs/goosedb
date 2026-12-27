@@ -454,7 +454,7 @@ impl HashAggExec {
                 mode: &HashAggMode::Partial,
                 batch_size: 1024,
             };
-            let batches = shared::finalize_radix(vec![staged], &params)?;
+            let batches = shared::finalize_radix(vec![staged], &params, Vec::new())?;
             for batch in batches {
                 self.ingest_partial_batch(state, &batch, retained.as_deref_mut())?;
             }

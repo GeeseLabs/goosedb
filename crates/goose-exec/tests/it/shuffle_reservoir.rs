@@ -132,6 +132,7 @@ struct MockObjectShuffleStore {
     writer_calls: AtomicUsize,
     cleanup_calls: AtomicUsize,
     uploaded_segments: AtomicUsize,
+    range_calls: AtomicUsize,
 }
 
 impl MockObjectShuffleStore {
@@ -144,6 +145,7 @@ impl MockObjectShuffleStore {
             writer_calls: AtomicUsize::new(0),
             cleanup_calls: AtomicUsize::new(0),
             uploaded_segments: AtomicUsize::new(0),
+            range_calls: AtomicUsize::new(0),
         })
     }
 
@@ -245,6 +247,7 @@ impl ShuffleStore for MockObjectShuffleStore {
         start: u64,
         len: usize,
     ) -> exn::Result<Vec<u8>, IoError> {
+        self.range_calls.fetch_add(1, Ordering::Relaxed);
         let start = start as usize;
         if index {
             let map = self.manifests.lock();
@@ -529,10 +532,31 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
     // 1. Full partition read across all 4 partitions (mixes Local + Remote blocks).
     let read_pool = MemoryPool::new(16 * 1024 * 1024);
     let slices = decoded.plan_worker_slices(&[0, 1, 2, 3], 0, false);
-    assert!(
-        slices.iter().any(|s| s.remote_block.is_some()),
-        "hybrid directory must emit remote_block slices"
+    let remote = slices
+        .iter()
+        .find(|s| s.remote_block.is_some())
+        .expect("hybrid directory must emit remote_block slices");
+    // Reject an unaffordable physical block before starting the object read.
+    let tight = MemoryPool::new(remote.remote_block.as_ref().unwrap().wire_len as usize - 1);
+    let reads = s3_store.range_calls.load(Ordering::Relaxed);
+    let rejected = PullShuffleStream::with_sources(
+        job_id,
+        vec![remote.clone()],
+        tight.clone(),
+        goose_exec::distributed::pull_stream::PullShuffleSources {
+            fetcher: fetcher.clone(),
+            local: None,
+            overflow_store: Some(s3_store.clone()),
+        },
+        cancelled.clone(),
+        PullShuffleConfig::for_pool(&tight, 0, false),
     );
+    assert_eq!(
+        rejected.next_batch().unwrap_err().code,
+        ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(s3_store.range_calls.load(Ordering::Relaxed), reads);
+    assert_eq!(tight.reserved_bytes(), 0);
     let stream = PullShuffleStream::with_sources(
         job_id,
         slices,
@@ -550,6 +574,8 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
         actual_full.push(batch);
     }
     assert_eq!(collect_i64_pairs(&actual_full), expected_rows);
+    drop(stream);
+    assert_eq!(read_pool.reserved_bytes(), 0);
 
     // 2. Skew-sliced hybrid read (split all 4 partitions across 3 consumers, cutting across both
     //    Local and RemoteBlockExtent boundaries) -> exact parity, zero duplicates/drops!
@@ -580,6 +606,7 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
         }
     }
     assert_eq!(collect_i64_pairs(&skew_batches), expected_rows);
+    assert_eq!(read_pool.reserved_bytes(), 0);
 
     // Clearing the job releases all hot memory and inflight slots back to exact zero.
     store.clear_job(job_id);

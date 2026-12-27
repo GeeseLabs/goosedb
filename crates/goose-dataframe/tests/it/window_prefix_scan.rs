@@ -23,16 +23,17 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
+use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 
 const ROWS: i64 = 20_000;
 
-fn run(config: &ExecutionConfig, sql: &str) -> Result<Vec<Vec<ScalarValue>>, String> {
+fn run(config: &ExecutionConfig, sql: &str) -> Result<Vec<Vec<ScalarValue>>, ErrorCode> {
     let db: Arc<Database> = Database::from_context(SessionContext::with_config(config.clone()));
     let (batches, _) = db
         .query(sql, &[])
         .and_then(|stream| stream.collect_with_profile())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.code)?;
     let mut rows = Vec::new();
     for batch in &batches {
         let dense = batch.compact();
@@ -101,10 +102,6 @@ fn cases() -> Vec<String> {
     sql.push(format!(
         "SELECT MAX(w), MIN(w) FROM (SELECT SUM(v) OVER (ORDER BY v) AS w FROM ({t}))"
     ));
-    // Overflow must fail on both paths.
-    sql.push(format!(
-        "SELECT v, SUM(v + 9223372036854000000) OVER (ORDER BY v) AS w FROM ({t}) ORDER BY v"
-    ));
     sql
 }
 
@@ -139,6 +136,23 @@ fn prefix_scan_matches_generic_frames() {
 }
 
 #[test]
+fn prefix_sum_overflow() {
+    let sql = format!(
+        "SELECT v, SUM(v + 9223372036854000000) OVER (ORDER BY v) AS w FROM ({}) ORDER BY v",
+        input()
+    );
+    for (drivers, batch) in [(1, 1024), (4, 64)] {
+        let config = ExecutionConfig::default()
+            .with_num_drivers(drivers)
+            .with_batch_size(batch);
+        assert_eq!(run(&config, &sql).unwrap_err(), ErrorCode::Overflow);
+        let generic = config
+            .with_disabled_fast_paths(FastPathSet::default().with(FastPath::WindowPrefixScan));
+        assert_eq!(run(&generic, &sql).unwrap_err(), ErrorCode::Overflow);
+    }
+}
+
+#[test]
 fn parallel_radix_sort_matches_comparison_sort() {
     check(&shuffled_cases(), &[(4, 1024), (8, 4096)]);
 }
@@ -161,7 +175,6 @@ fn check(queries: &[String], configs: &[(usize, usize)]) {
                         assert_eq!(e, a, "row {row}, drivers={drivers}: {sql}");
                     }
                 }
-                (Err(_), Err(_)) => {}
                 _ => panic!("drivers={drivers}: {sql}\ngeneric: {expected:?}\nprefix: {actual:?}"),
             }
         }

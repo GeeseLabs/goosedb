@@ -51,9 +51,11 @@ use goose_vector::IoError;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::arrow_reader::RowSelector;
@@ -69,6 +71,7 @@ use self::arrow_convert::UuidLayout;
 pub use self::arrow_convert::arrow_array_to_variant_vector;
 pub use self::arrow_convert::ipc_array_to_vector;
 use self::arrow_convert::record_batch_to_row_vector;
+use crate::decoder::fallback;
 use crate::schema::map_parquet_type;
 
 /// Output shape of a projected root, with children in logical field order.
@@ -96,11 +99,13 @@ impl Layout {
     }
 }
 
+type Projection = Arc<(Layout, Vec<usize>)>;
+
 /// Cache one file's physical schema and optional logical projections.
 #[derive(Debug, Default, Clone)]
 pub struct ArrowScanCache {
     metadata: OnceLock<ArrowReaderMetadata>,
-    projections: std::collections::HashMap<usize, Arc<(Layout, Vec<usize>)>>,
+    projections: std::collections::HashMap<usize, Projection>,
 }
 
 impl ArrowScanCache {
@@ -340,23 +345,25 @@ pub fn read_arrow_rows<T: parquet::file::reader::ChunkReader + Clone + 'static>(
     morsel: &ArrowRows<'_>,
     spec: &ArrowReadSpec<'_>,
 ) -> exn::Result<Vec<RowVector>, IoError> {
-    let scan = ArrowScan {
-        metadata: arrow_metadata(spec.metadata, spec.cache)?,
-        morsel,
-        cache: spec.cache,
-        predicates: crate::filter::collect_table_early_predicates(
-            morsel.full_schema,
-            morsel.runtime_filters,
-            morsel.scan_filters,
-        ),
-        struct_filters: nested_projection::static_filters(
-            spec.metadata,
-            morsel.full_schema,
-            morsel.scan_filters,
-        ),
-        batch_size: spec.batch_size,
-    };
+    let scan = ArrowScan::new(morsel, spec)?;
     scan.read(source, spec.proj_indices, spec.proj_schema, spec.selected)
+}
+
+/// Open one sequential decoder. The caller supplies position deletes per batch,
+/// so no borrowed scan state needs to outlive the open call.
+pub fn open_arrow_rows<T: parquet::file::reader::ChunkReader + Clone + 'static>(
+    source: T,
+    morsel: &ArrowRows<'_>,
+    spec: &ArrowReadSpec<'_>,
+    max_window_bytes: usize,
+) -> exn::Result<ArrowDecoder, IoError> {
+    ArrowScan::new(morsel, spec)?.open(
+        source,
+        spec.proj_indices,
+        spec.proj_schema,
+        spec.selected,
+        max_window_bytes,
+    )
 }
 
 struct ArrowScan<'a> {
@@ -368,15 +375,35 @@ struct ArrowScan<'a> {
     batch_size: usize,
 }
 
-impl ArrowScan<'_> {
+impl<'a> ArrowScan<'a> {
+    fn new(morsel: &'a ArrowRows<'a>, spec: &ArrowReadSpec<'a>) -> exn::Result<Self, IoError> {
+        Ok(Self {
+            metadata: arrow_metadata(spec.metadata, spec.cache)?,
+            morsel,
+            cache: spec.cache,
+            predicates: crate::filter::collect_table_early_predicates(
+                morsel.full_schema,
+                morsel.runtime_filters,
+                morsel.scan_filters,
+            ),
+            struct_filters: nested_projection::static_filters(
+                spec.metadata,
+                morsel.full_schema,
+                morsel.scan_filters,
+            ),
+            batch_size: spec.batch_size,
+        })
+    }
+
     fn read<T: parquet::file::reader::ChunkReader + Clone + 'static>(
-        &self,
+        mut self,
         source: T,
         projection: &[usize],
         schema: &Arc<Schema>,
         selected: Option<&[u32]>,
     ) -> exn::Result<Vec<RowVector>, IoError> {
         let mut rows = Vec::new();
+        let mut selection_charge = EvalScratchGuard::default();
         let late = selected.is_none()
             && self.morsel.num_rows <= u32::MAX as usize
             && (!self.predicates.is_empty()
@@ -388,44 +415,39 @@ impl ArrowScan<'_> {
             });
         let selected = if late {
             let mut offset = 0;
-            self.decode(
+            let mut filter = self.open(
                 source.clone(),
                 &[],
                 &Arc::new(Schema::new(vec![])),
                 None,
-                |batch| {
-                    match batch.selection {
-                        Some(active) => {
-                            rows.extend(active.iter_selected().map(|i| (offset + i) as u32))
-                        }
-                        None => rows.extend((offset..offset + batch.num_rows).map(|i| i as u32)),
-                    }
-                    offset += batch.num_rows;
-                },
+                usize::MAX,
             )?;
+            while let Some((batch, _charge)) = filter.next_batch(self.morsel.delete_positions)? {
+                selection_charge
+                    .try_reserve_additional(batch.active_rows().saturating_mul(size_of::<u32>()))
+                    .map_err(IoError::from_vector)?;
+                rows.extend(batch.active_indices().map(|i| (offset + i) as u32));
+                offset += batch.num_rows;
+            }
             Some(rows.as_slice())
         } else {
             selected
         };
-        let mut result = Vec::new();
-        if selected.is_none_or(|rows| !rows.is_empty()) {
-            self.decode(source, projection, schema, selected, |batch| {
-                if batch.active_rows() != 0 {
-                    result.push(batch);
-                }
-            })?;
+        if selected.is_some_and(<[u32]>::is_empty) {
+            return Ok(Vec::new());
         }
-        Ok(result)
+        self.open(source, projection, schema, selected, usize::MAX)?
+            .collect(self.morsel.delete_positions)
     }
 
-    fn decode<T: parquet::file::reader::ChunkReader + Clone + 'static>(
-        &self,
+    fn open<T: parquet::file::reader::ChunkReader + Clone + 'static>(
+        &mut self,
         source: T,
         proj_indices: &[usize],
         proj_schema: &Arc<Schema>,
         selected: Option<&[u32]>,
-        mut emit: impl FnMut(RowVector),
-    ) -> exn::Result<(), IoError> {
+        max_window_bytes: usize,
+    ) -> exn::Result<ArrowDecoder, IoError> {
         let morsel = self.morsel;
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
             source.clone(),
@@ -485,12 +507,12 @@ impl ArrowScan<'_> {
         // Each evolved root has its own projected physical children and logical layout.
         let evolution = decoded_indices
             .iter()
-            .map(|root| self.cache.and_then(|c| c.projection(*root)))
+            .map(|root| self.cache.and_then(|c| c.projections.get(root).cloned()))
             .collect::<Vec<_>>();
         let mask = if evolution.iter().any(Option::is_some) {
             let mut leaves = Vec::new();
             for (&root, selected) in decoded_indices.iter().zip(&evolution) {
-                if let Some((_, selected)) = selected {
+                if let Some((_, selected)) = selected.as_deref() {
                     leaves.extend_from_slice(selected);
                 } else {
                     let end = root_leaf_start
@@ -506,12 +528,24 @@ impl ArrowScan<'_> {
         } else {
             mask
         };
+        let group = builder.metadata().row_group(morsel.row_group_idx);
+        let mut width = decoded_indices
+            .iter()
+            .map(|&i| morsel.full_schema.field(i).data_type.nominal_byte_width())
+            .fold(0usize, usize::saturating_add);
         for index in (0..parquet_schema.num_columns()).filter(|&i| mask.leaf_included(i)) {
-            crate::decoder::fallback::charge_column(
-                builder.metadata().row_group(morsel.row_group_idx),
-                index,
-            )?;
+            fallback::charge_column(group, index)?;
+            width = width.saturating_add(
+                (group.column(index).uncompressed_size() as usize)
+                    .div_ceil(group.num_rows().max(1) as usize),
+            );
         }
+        let rows = selected.map_or(morsel.num_rows, <[u32]>::len);
+        let batch_size = self
+            .batch_size
+            .min(rows)
+            .max(1)
+            .min((max_window_bytes / width.max(1)).max(1));
         let nested_legacy = (0..parquet_schema.num_columns())
             .filter(|&leaf| {
                 mask.leaf_included(leaf)
@@ -535,13 +569,10 @@ impl ArrowScan<'_> {
                 .map(|index| {
                     index
                         .map(|index| {
-                            crate::decoder::fallback::decode_rg_column_slice(
-                                row_group.as_ref(),
-                                index,
-                                &DataType::TimestampMicros,
-                                morsel.start_row_in_rg,
-                                morsel.num_rows,
-                            )
+                            let mut reader =
+                                fallback::open_rg_column_reader(row_group.as_ref(), index)?;
+                            fallback::skip_column_records(&mut reader, morsel.start_row_in_rg)?;
+                            Ok((reader, parquet_schema.column(index)))
                         })
                         .transpose()
                 })
@@ -555,11 +586,6 @@ impl ArrowScan<'_> {
                 .project(&decoded_indices)
                 .map_err(IoError::from)?,
         );
-        let position = |index| {
-            decoded_indices
-                .binary_search(&index)
-                .expect("included root")
-        };
         let mut selectors = Vec::new();
         let mut cursor = 0;
         let mut add = |start: usize, len| {
@@ -570,20 +596,21 @@ impl ArrowScan<'_> {
             cursor = start + len;
         };
         if let Some(rows) = selected {
+            if rows
+                .last()
+                .is_some_and(|&last| last as usize >= morsel.num_rows)
+                || !rows.is_sorted_by(|a, b| a < b)
+            {
+                return Err(
+                    IoError::data_corruption("Invalid nested Parquet row selection").into(),
+                );
+            }
             for run in rows.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
                 add(morsel.start_row_in_rg + run[0] as usize, run.len());
             }
         } else {
             add(morsel.start_row_in_rg, morsel.num_rows);
         }
-        let legacy = if let Some(rows) = selected {
-            legacy
-                .into_iter()
-                .map(|v| v.map(|v| v.take(rows)))
-                .collect()
-        } else {
-            legacy
-        };
         let uuid_leaves: Vec<_> = parquet_schema
             .columns()
             .iter()
@@ -595,55 +622,197 @@ impl ArrowScan<'_> {
             .with_row_groups(vec![morsel.row_group_idx])
             .with_row_selection(RowSelection::from(selectors))
             .with_projection(mask)
-            .with_batch_size(self.batch_size.max(1))
+            .with_batch_size(batch_size)
             .build()
             .map_err(crate::parquet_error_to_io)?;
 
         let uuid_roots = UuidLayout::project(reader.schema().fields(), &uuid_leaves)?;
-        let mut offset = 0;
-        for rb in reader {
-            let rb =
-                rb.map_err(|error| crate::decode_error_to_io("Parquet arrow batch read", &error))?;
-            let rv = record_batch_to_row_vector(
-                &rb,
-                &decoded_schema,
-                &legacy,
-                &uuid_roots,
-                &variant_roots,
-                &evolution,
-                offset,
-            )?;
-            let mut active = SelectivityVector::all(rv.num_rows);
-            if selected.is_none() {
-                if let Some(deleted) = &morsel.delete_positions {
-                    let batch_file_start =
-                        morsel.rg_file_row_offset + (morsel.start_row_in_rg + offset) as u64;
-                    let mut bits = MutableBitmap::with_capacity(rv.num_rows);
-                    for row in 0..rv.num_rows {
-                        bits.push(!deleted(batch_file_start + row as u64));
-                    }
-                    active = SelectivityVector::from_bitmap(bits.freeze());
-                }
-                for (index, predicates) in predicates {
-                    active = crate::decoder::eval_early_predicates(
-                        predicates,
-                        &rv.columns[position(*index)],
-                        Some(&active),
-                    )?;
-                }
-                for filter in &struct_filters.pushdown {
-                    active = filter.apply(&rv, position(filter.root), active)?;
-                }
+        Ok(ArrowDecoder {
+            reader,
+            decoded_schema,
+            decoded_indices,
+            legacy,
+            uuid_roots,
+            variant_roots,
+            evolution,
+            projection: proj_indices.to_vec(),
+            schema: Arc::clone(proj_schema),
+            predicates: std::mem::take(&mut self.predicates),
+            filters: std::mem::take(&mut self.struct_filters),
+            file_start: morsel.rg_file_row_offset + morsel.start_row_in_rg as u64,
+            offset: 0,
+            preselected: selected.is_some(),
+            legacy_rows: selected
+                .filter(|_| legacy_leaves.iter().any(Option::is_some))
+                .map(<[u32]>::to_vec),
+            rows,
+            batch_size,
+            width,
+        })
+    }
+}
+
+/// A nested scan holds decoder state and admits one conversion window at a time.
+pub struct ArrowDecoder {
+    reader: ParquetRecordBatchReader,
+    decoded_schema: Arc<Schema>,
+    decoded_indices: Vec<usize>,
+    legacy: Vec<
+        Option<(
+            parquet::column::reader::ColumnReader,
+            parquet::schema::types::ColumnDescPtr,
+        )>,
+    >,
+    uuid_roots: Vec<Option<UuidLayout>>,
+    variant_roots: Vec<bool>,
+    evolution: Vec<Option<Projection>>,
+    projection: Vec<usize>,
+    schema: Arc<Schema>,
+    predicates: Vec<(usize, Vec<crate::decoder::EarlyPredicate>)>,
+    filters: nested_projection::StructFilters,
+    file_start: u64,
+    offset: usize,
+    preselected: bool,
+    legacy_rows: Option<Vec<u32>>,
+    rows: usize,
+    batch_size: usize,
+    width: usize,
+}
+
+impl ArrowDecoder {
+    pub fn collect(
+        mut self,
+        deleted: Option<&dyn Fn(u64) -> bool>,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let mut result = Vec::new();
+        while let Some((batch, mut charge)) = self.next_batch(deleted)? {
+            if batch.active_rows() != 0 {
+                charge.transfer_to_scope();
+                result.push(batch);
             }
-            offset += rv.num_rows;
-            let columns = proj_indices
-                .iter()
-                .map(|index| rv.columns[position(*index)].clone())
-                .collect();
-            let batch = RowVector::new_with_rows(Arc::clone(proj_schema), columns, rv.num_rows)
-                .map_err(IoError::from_vector)?;
-            emit(batch.with_selection(active));
         }
-        Ok(())
+        Ok(result)
+    }
+
+    /// The guard follows the decoded window until handoff or drop.
+    pub fn next_batch(
+        &mut self,
+        deleted: Option<&dyn Fn(u64) -> bool>,
+    ) -> exn::Result<Option<(RowVector, EvalScratchGuard)>, IoError> {
+        let remaining = self.rows.saturating_sub(self.offset);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let mut charge = EvalScratchGuard::default();
+        charge
+            .try_reserve_total(self.batch_size.min(remaining).saturating_mul(self.width))
+            .map_err(IoError::from_vector)?;
+        let rb = self
+            .reader
+            .next()
+            .ok_or_else(|| IoError::data_corruption("Truncated nested Parquet row group"))?;
+        let rb =
+            rb.map_err(|error| crate::decode_error_to_io("Parquet arrow batch read", &error))?;
+        let bytes = rb.get_array_memory_size();
+        charge
+            .try_reserve_total(bytes)
+            .map_err(IoError::from_vector)?;
+        let mut legacy = Vec::new();
+        for column in &mut self.legacy {
+            let Some((reader, desc)) = column else {
+                legacy.push(None);
+                continue;
+            };
+            let mut scratch = fallback::DecodeScratch::default();
+            let values = if let Some(selected) = &self.legacy_rows {
+                let mut cursor = self
+                    .offset
+                    .checked_sub(1)
+                    .map_or(0, |i| selected[i] as usize + 1);
+                let mut values = Vec::new();
+                for run in selected[self.offset..self.offset + rb.num_rows()]
+                    .chunk_by(|a, b| a.checked_add(1) == Some(*b))
+                {
+                    let start = run[0] as usize;
+                    fallback::skip_column_records(reader, start - cursor)?;
+                    let batch = fallback::decode_column_chunk(
+                        reader,
+                        desc,
+                        &DataType::TimestampMicros,
+                        run.len(),
+                        &mut scratch,
+                    )?;
+                    values.extend((0..run.len()).map(|i| batch.get_scalar(i)));
+                    cursor = start + run.len();
+                }
+                goose_vector::Vector::from_scalars(&DataType::TimestampMicros, &values)
+                    .map_err(IoError::from_vector)?
+            } else {
+                fallback::decode_column_chunk(
+                    reader,
+                    desc,
+                    &DataType::TimestampMicros,
+                    rb.num_rows(),
+                    &mut scratch,
+                )?
+            };
+            legacy.push(Some(values));
+        }
+        let evolution = self
+            .evolution
+            .iter()
+            .map(Option::as_deref)
+            .collect::<Vec<_>>();
+        let rv = record_batch_to_row_vector(
+            &rb,
+            &self.decoded_schema,
+            &legacy,
+            &self.uuid_roots,
+            &self.variant_roots,
+            &evolution,
+            0,
+        )?;
+        charge
+            .try_reserve_total(bytes.saturating_add(rv.decoded_bytes()))
+            .map_err(IoError::from_vector)?;
+        let position = |index| {
+            self.decoded_indices
+                .binary_search(&index)
+                .expect("included root")
+        };
+        let mut active = SelectivityVector::all(rv.num_rows);
+        if !self.preselected {
+            if let Some(deleted) = deleted {
+                let start = self.file_start + self.offset as u64;
+                let mut bits = MutableBitmap::with_capacity(rv.num_rows);
+                for row in 0..rv.num_rows {
+                    bits.push(!deleted(start + row as u64));
+                }
+                active = SelectivityVector::from_bitmap(bits.freeze());
+            }
+            for (index, predicates) in &self.predicates {
+                active = crate::decoder::eval_early_predicates(
+                    predicates,
+                    &rv.columns[position(*index)],
+                    Some(&active),
+                )?;
+            }
+            for filter in &self.filters.pushdown {
+                active = filter.apply(&rv, position(filter.root), active)?;
+            }
+        }
+        self.offset += rv.num_rows;
+        let columns = self
+            .projection
+            .iter()
+            .map(|index| rv.columns[position(*index)].clone())
+            .collect();
+        let batch = RowVector::new_with_rows(Arc::clone(&self.schema), columns, rv.num_rows)
+            .map_err(IoError::from_vector)?;
+        let batch = batch.with_selection(active);
+        charge
+            .try_resize(batch.approx_memory_bytes())
+            .map_err(IoError::from_vector)?;
+        Ok(Some((batch, charge)))
     }
 }

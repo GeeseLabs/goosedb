@@ -22,7 +22,7 @@ use goose_ir::ErrorCode;
 
 #[test]
 fn c_abi_rejects_unknown_sizes_before_accessing_the_tail() {
-    assert!(include_str!("../include/goose.h").contains("#define GOOSE_ABI_VERSION 1"));
+    assert!(include_str!("../../include/goose.h").contains("#define GOOSE_ABI_VERSION 1"));
     // SAFETY: The version is static. All pointers are live and size words are initialized.
     unsafe {
         assert_eq!(

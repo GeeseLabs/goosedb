@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod arrow_ffi_io;
 mod checked_table_io;
 mod common;
 mod disk_spill;
@@ -33,6 +34,8 @@ mod iceberg_occ_rebase;
 mod iceberg_ownership;
 mod iceberg_rest;
 mod iceberg_s3_cas;
+mod iceberg_storage_regressions;
+mod io_memory_regressions;
 mod maintain_guard;
 // This suite drives the simulated object store, which only `test-utils` builds export.
 #[cfg(feature = "test-utils")]
@@ -43,4 +46,8 @@ mod parquet_delete_range_skip;
 mod parquet_hardening;
 mod remote_storage;
 mod scale_components;
+mod storage_audit_regressions;
+mod storage_fastpath;
+mod storage_lifecycle_hardening;
+mod storage_matrix_hardening;
 mod unversioned_http_cache;

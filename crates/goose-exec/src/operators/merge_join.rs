@@ -28,7 +28,6 @@ use std::sync::Arc;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
-use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
@@ -36,11 +35,14 @@ use goose_vector::RowVector;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::join_emit::JoinEmitSpec;
 use crate::operators::join_emit::JoinPairEmitter;
 use crate::operators::ordering::cmp_flat_nonnull;
 use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::CheckCancelled;
+use crate::spill_buffer::ReplayableBatches;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 /// Direction and null-ordering contract of one equi-join key position in the compatible ordering.
@@ -158,16 +160,27 @@ struct MergeCursor {
     current: Option<BatchWithKeys>,
     pos: usize,
     exhausted: bool,
+    metrics: Arc<OperatorMetrics>,
+    pool: Option<Arc<MemoryPool>>,
+    charge: Option<MemoryReservation>,
 }
 
 impl MergeCursor {
-    fn new(stream: BatchStream, key_exprs: Vec<Expr>) -> Self {
+    fn new(
+        stream: BatchStream,
+        key_exprs: Vec<Expr>,
+        metrics: Arc<OperatorMetrics>,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
         Self {
             stream,
             key_exprs,
             current: None,
             pos: 0,
             exhausted: false,
+            metrics,
+            pool,
+            charge: None,
         }
     }
 
@@ -185,9 +198,17 @@ impl MergeCursor {
                 self.current = None;
                 return Ok(false);
             }
-            check()?;
-            match self.stream.next_batch()? {
-                Some(b) if b.active_rows() > 0 => {
+            self.current = None;
+            self.charge = None;
+            match self.stream.next_charged_batch_checking(
+                self.pool.clone(),
+                "SortMergeJoinInput",
+                check,
+            )? {
+                Some((b, charge)) if b.active_rows() > 0 => {
+                    self.metrics.add_batches_in(1);
+                    self.metrics.add_rows_in(b.active_rows() as u64);
+                    self.charge = Some(charge);
                     let bwk = BatchWithKeys::from_batch(b, &self.key_exprs)?;
                     if bwk.batch.num_rows > 0 {
                         self.current = Some(bwk);
@@ -240,399 +261,331 @@ impl MergeCursor {
         };
         Ok(Some(slice))
     }
+}
 
-    /// Advances past the current contiguous equal-key run, invoking `on_slice` for each batch
-    /// slice in that run.
-    fn drain_current_key_group(
-        &mut self,
-        orders: &[MergeKeyOrder],
-        check: &dyn Fn() -> exn::Result<(), ExecError>,
-        mut on_slice: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<(), ExecError> {
-        if !self.ensure(check)? {
-            return Ok(());
-        }
-        // Snapshot the single anchor row's key vectors so they survive batch transitions.
-        let anchor_keys: Vec<FlatVector> = {
-            let cur = self.current.as_ref().unwrap();
-            let row = self.pos as u32;
-            cur.keys.iter().map(|k| k.take(&[row])).collect()
-        };
-        while let Some(slice) = self.next_equal_run_slice(&anchor_keys, 0, orders, check)? {
-            on_slice(slice)?;
-        }
-        Ok(())
+// The first left slice consumes the right run incrementally. Later slices replay
+// it, and a final pass emits unmatched right rows for residual outer joins.
+struct EqualGroup {
+    key: Vec<FlatVector>,
+    left: Option<RowVector>,
+    left_matched: Option<MutableBitmap>,
+    right: Option<RowVector>,
+    right_matched: Vec<MutableBitmap>,
+    right_index: usize,
+    pair: usize,
+    buffer: Option<SpillableBatchBuffer>,
+    replay: Option<ReplayableBatches>,
+    reader: BatchStream,
+}
+
+impl MergeJoinSpec {
+    fn buffer(&self, label: &'static str) -> SpillableBatchBuffer {
+        SpillableBatchBuffer::new(
+            self.pool.clone(),
+            self.spill.clone(),
+            Arc::clone(&self.metrics),
+            label,
+        )
+    }
+
+    fn emit_left(&self) -> bool {
+        matches!(
+            self.join_type,
+            JoinType::Left | JoinType::Full | JoinType::LeftAnti
+        )
+    }
+
+    fn emit_right(&self) -> bool {
+        matches!(self.join_type, JoinType::Right | JoinType::Full)
     }
 }
 
-/// Executes a streaming `SortMergeJoin` over two compatibly ordered `BatchStream` inputs.
-pub(crate) fn execute_merge_join(
-    spec: MergeJoinSpec,
-    check: &dyn Fn() -> exn::Result<(), ExecError>,
-) -> exn::Result<BatchStream, ExecError> {
-    let mut out = SpillableBatchBuffer::new(
-        spec.pool.clone(),
-        spec.spill.clone(),
-        Arc::clone(&spec.metrics),
-        "SortMergeJoinOutput",
-    );
-    let orders = spec.key_orders.clone();
-    let join_type = spec.join_type;
-    let has_residual = spec.residual.is_some();
-    let emit_unmatched_left = matches!(
-        join_type,
-        JoinType::Left | JoinType::Full | JoinType::LeftAnti
-    );
-    let emit_unmatched_right = matches!(join_type, JoinType::Right | JoinType::Full);
-    let need_left_bitmap = matches!(
-        join_type,
-        JoinType::Left | JoinType::Full | JoinType::LeftSemi | JoinType::LeftAnti
-    ) && has_residual;
-    let need_right_bitmap = emit_unmatched_right && has_residual;
+impl EqualGroup {
+    fn new(left: &MergeCursor, spec: &MergeJoinSpec) -> Self {
+        let (batch, row) = left.peek();
+        Self {
+            key: batch.keys.iter().map(|k| k.take(&[row as u32])).collect(),
+            left: None,
+            left_matched: None,
+            right: None,
+            right_matched: Vec::new(),
+            right_index: 0,
+            pair: 0,
+            buffer: Some(spec.buffer("SortMergeJoinRightGroup")),
+            replay: None,
+            reader: BatchStream::default(),
+        }
+    }
 
-    let mut l_cur = MergeCursor::new(spec.left, spec.left_keys);
-    let mut r_cur = MergeCursor::new(spec.right, spec.right_keys);
-    let mut emitter = JoinPairEmitter::new(
-        JoinEmitSpec {
-            join_type: spec.join_type,
-            left_schema: &spec.left_schema,
-            right_schema: &spec.right_schema,
-            output_schema: &spec.output_schema,
-            output_projection: spec.output_projection.as_ref(),
-            residual: spec.residual.as_ref(),
-            batch_size: spec.batch_size,
-        },
-        &mut out,
-    )?;
-
-    // Reusable pair and unmatched buffers for vectorized within-batch merging.
-    let mut l_pairs: Vec<u32> = Vec::with_capacity(spec.batch_size.max(1));
-    let mut r_pairs: Vec<u32> = Vec::with_capacity(spec.batch_size.max(1));
-    let mut l_only: Vec<u32> = Vec::with_capacity(spec.batch_size.max(1));
-    let mut r_only: Vec<u32> = Vec::with_capacity(spec.batch_size.max(1));
-
-    while l_cur.ensure(check)? && r_cur.ensure(check)? {
-        check()?;
-        // Fast vectorized within-batch loop: stays on the current `(lb, rb)` batch pair and
-        // emits full `batch_size` output chunks with zero per-key buffer allocation. Exits as
-        // soon as either batch ends or a cross-batch / residual equal-key group is encountered.
-        let mut need_outer_group = false;
-        {
-            let lb = l_cur.current.as_ref().unwrap();
-            let rb = r_cur.current.as_ref().unwrap();
-            let ln = lb.batch.num_rows;
-            let rn = rb.batch.num_rows;
-            while l_cur.pos < ln && r_cur.pos < rn {
-                let ord = cmp_tuple_ordered(&lb.keys, l_cur.pos, &rb.keys, r_cur.pos, &orders);
-                match ord {
-                    Ordering::Less => {
-                        let start = l_cur.pos;
-                        let mut end = start + 1;
-                        while end < ln
-                            && cmp_tuple_ordered(&lb.keys, end, &rb.keys, r_cur.pos, &orders)
-                                .is_lt()
-                        {
-                            end += 1;
-                        }
-                        if emit_unmatched_left {
-                            if !l_pairs.is_empty() {
-                                emitter.flush_pairs(
-                                    &lb.batch,
-                                    &rb.batch,
-                                    &mut l_pairs,
-                                    &mut r_pairs,
-                                    None,
-                                    None,
-                                )?;
-                            }
-                            l_only.extend(start as u32..end as u32);
-                            if l_only.len() >= emitter.batch_size {
-                                emitter.emit_left_only_indices(&lb.batch, &l_only)?;
-                                l_only.clear();
-                            }
-                        }
-                        l_cur.pos = end;
-                    }
-                    Ordering::Greater => {
-                        let start = r_cur.pos;
-                        let mut end = start + 1;
-                        while end < rn
-                            && cmp_tuple_ordered(&lb.keys, l_cur.pos, &rb.keys, end, &orders)
-                                .is_gt()
-                        {
-                            end += 1;
-                        }
-                        if emit_unmatched_right {
-                            r_only.extend(start as u32..end as u32);
-                            if r_only.len() >= emitter.batch_size {
-                                emitter.emit_right_only_indices(&rb.batch, &r_only)?;
-                                r_only.clear();
-                            }
-                        }
-                        r_cur.pos = end;
-                    }
-                    Ordering::Equal => {
-                        let l_start = l_cur.pos;
-                        let mut l_end = l_start + 1;
-                        while l_end < ln
-                            && cmp_tuple_ordered(&lb.keys, l_start, &lb.keys, l_end, &orders)
-                                .is_eq()
-                        {
-                            l_end += 1;
-                        }
-                        let r_start = r_cur.pos;
-                        let mut r_end = r_start + 1;
-                        while r_end < rn
-                            && cmp_tuple_ordered(&rb.keys, r_start, &rb.keys, r_end, &orders)
-                                .is_eq()
-                        {
-                            r_end += 1;
-                        }
-                        if has_residual
-                            || (l_end == ln && !l_cur.exhausted)
-                            || (r_end == rn && !r_cur.exhausted)
-                        {
-                            need_outer_group = true;
-                            break;
-                        }
-                        if !tuple_matches_sql(&lb.keys, l_start, &orders) {
-                            if emit_unmatched_left {
-                                if !l_pairs.is_empty() {
-                                    emitter.flush_pairs(
-                                        &lb.batch,
-                                        &rb.batch,
-                                        &mut l_pairs,
-                                        &mut r_pairs,
-                                        None,
-                                        None,
-                                    )?;
-                                }
-                                l_only.extend(l_start as u32..l_end as u32);
-                            }
-                            if emit_unmatched_right {
-                                r_only.extend(r_start as u32..r_end as u32);
-                            }
-                        } else if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
-                            if join_type == JoinType::LeftSemi {
-                                l_only.extend(l_start as u32..l_end as u32);
-                            }
-                        } else {
-                            if emit_unmatched_left && !l_only.is_empty() {
-                                emitter.emit_left_only_indices(&lb.batch, &l_only)?;
-                                l_only.clear();
-                            }
-                            for li in l_start..l_end {
-                                for ri in r_start..r_end {
-                                    l_pairs.push(li as u32);
-                                    r_pairs.push(ri as u32);
-                                    if l_pairs.len() >= emitter.batch_size {
-                                        emitter.flush_pairs(
-                                            &lb.batch,
-                                            &rb.batch,
-                                            &mut l_pairs,
-                                            &mut r_pairs,
-                                            None,
-                                            None,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
-                        if l_only.len() >= emitter.batch_size {
-                            emitter.emit_left_only_indices(&lb.batch, &l_only)?;
-                            l_only.clear();
-                        }
-                        if r_only.len() >= emitter.batch_size {
-                            emitter.emit_right_only_indices(&rb.batch, &r_only)?;
-                            r_only.clear();
-                        }
-                        l_cur.pos = l_end;
-                        r_cur.pos = r_end;
-                    }
+    /// Advance at most one candidate batch. Returns false at the end of the run.
+    fn step(
+        &mut self,
+        spec: &MergeJoinSpec,
+        left: &mut MergeCursor,
+        right: &mut MergeCursor,
+        emitter: &mut JoinPairEmitter<'_>,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<bool, ExecError> {
+        let track_right = spec.emit_right() && emitter.has_residual();
+        if self.left.is_none() {
+            self.left = left.next_equal_run_slice(&self.key, 0, &spec.key_orders, check)?;
+            let Some(batch) = &self.left else {
+                if track_right && let Some(batch) = self.reader.next_batch()? {
+                    let matched = &self.right_matched[self.right_index];
+                    let indices = (0..batch.num_rows as u32)
+                        .filter(|&i| !matched.is_set(i as usize))
+                        .collect::<Vec<_>>();
+                    emitter.emit_right_only_indices(&batch, &indices)?;
+                    self.right_index += 1;
+                    return Ok(true);
                 }
-            }
-            if !l_pairs.is_empty() {
-                emitter.flush_pairs(
-                    &lb.batch,
-                    &rb.batch,
-                    &mut l_pairs,
-                    &mut r_pairs,
-                    None,
-                    None,
-                )?;
-            }
-            if !l_only.is_empty() {
-                emitter.emit_left_only_indices(&lb.batch, &l_only)?;
-                l_only.clear();
-            }
-            if !r_only.is_empty() {
-                emitter.emit_right_only_indices(&rb.batch, &r_only)?;
-                r_only.clear();
+                return Ok(false);
+            };
+            if emitter.has_residual() && (spec.emit_left() || spec.join_type == JoinType::LeftSemi)
+            {
+                self.left_matched = Some(MutableBitmap::new_all_unset(batch.num_rows));
             }
         }
-        if !need_outer_group {
-            continue;
+        if self.right.is_none() {
+            self.right = if let Some(buffer) = &mut self.buffer {
+                let next = right.next_equal_run_slice(&self.key, 0, &spec.key_orders, check)?;
+                if let Some(batch) = &next {
+                    if track_right {
+                        self.right_matched
+                            .push(MutableBitmap::new_all_unset(batch.num_rows));
+                    }
+                    buffer.push(batch.clone())?;
+                }
+                next
+            } else {
+                self.reader.next_batch()?
+            };
         }
-
-        // Cross-batch or residual equal-key group handled with spill-protected right buffering.
-        let sql_match = {
-            let (lb, lp) = l_cur.peek();
-            tuple_matches_sql(&lb.keys, lp, &orders)
+        let lb = self.left.as_ref().unwrap();
+        let Some(rb) = &self.right else {
+            if let Some(buffer) = self.buffer.take() {
+                self.replay = Some(
+                    buffer
+                        .finish()?
+                        .into_replayable(spec.buffer("SortMergeJoinRightReplay"), check)?,
+                );
+            }
+            self.reader = self
+                .replay
+                .as_ref()
+                .unwrap()
+                .reader(Arc::clone(&spec.right_schema));
+            self.right_index = 0;
+            if let Some(matched) = self.left_matched.take() {
+                let semi = spec.join_type == JoinType::LeftSemi;
+                let indices = (0..lb.num_rows as u32)
+                    .filter(|&i| matched.is_set(i as usize) == semi)
+                    .collect::<Vec<_>>();
+                emitter.emit_left_only_indices(lb, &indices)?;
+            }
+            self.left = None;
+            return Ok(true);
         };
-        if !sql_match {
-            l_cur.drain_current_key_group(&orders, check, |slice| {
-                if emit_unmatched_left {
-                    emitter.emit_left_only_slice(&slice)?;
-                }
-                Ok(())
-            })?;
-            r_cur.drain_current_key_group(&orders, check, |slice| {
-                if emit_unmatched_right {
-                    emitter.emit_right_only_slice(&slice)?;
-                }
-                Ok(())
-            })?;
-            continue;
+        let mut ls = Vec::new();
+        let mut rs = Vec::new();
+        while self.pair / rb.num_rows < lb.num_rows && ls.len() < emitter.batch_size {
+            let li = self.pair / rb.num_rows;
+            let ri = self.pair % rb.num_rows;
+            if spec.join_type == JoinType::LeftSemi
+                && self.left_matched.as_ref().is_some_and(|m| m.is_set(li))
+            {
+                self.pair += rb.num_rows - ri;
+                continue;
+            }
+            ls.push(li as u32);
+            rs.push(ri as u32);
+            self.pair += 1;
         }
-
-        // Fast path for LeftSemi / LeftAnti with no residual predicate: zero buffering!
-        if !has_residual && matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
-            r_cur.drain_current_key_group(&orders, check, |_| Ok(()))?;
-            l_cur.drain_current_key_group(&orders, check, |slice| {
-                if join_type == JoinType::LeftSemi {
-                    emitter.emit_left_only_slice(&slice)?;
-                }
-                Ok(())
-            })?;
-            continue;
-        }
-
-        // Buffer the matching right equal-key group in a spill-protected buffer so skewed
-        // many-to-many groups never OOM while common groups stay in RAM.
-        let mut r_group_buf = SpillableBatchBuffer::new(
-            spec.pool.clone(),
-            spec.spill.clone(),
-            Arc::clone(&spec.metrics),
-            "SortMergeJoinRightGroup",
-        );
-        let mut r_slice_lens: Vec<usize> = Vec::new();
-        r_cur.drain_current_key_group(&orders, check, |slice| {
-            r_slice_lens.push(slice.num_rows);
-            r_group_buf.push(slice)
-        })?;
-        let r_replay = r_group_buf.finish()?.into_replayable(
-            SpillableBatchBuffer::new(
-                spec.pool.clone(),
-                spec.spill.clone(),
-                Arc::clone(&spec.metrics),
-                "SortMergeJoinRightReplay",
-            ),
-            check,
+        emitter.flush_pairs(
+            lb,
+            rb,
+            &mut ls,
+            &mut rs,
+            self.left_matched.as_mut(),
+            self.right_matched.get_mut(self.right_index),
         )?;
-        let mut r_matched: Vec<Option<MutableBitmap>> = r_slice_lens
-            .iter()
-            .map(|&len| need_right_bitmap.then(|| MutableBitmap::new_all_unset(len)))
-            .collect();
+        if self.pair / rb.num_rows == lb.num_rows {
+            self.pair = 0;
+            self.right = None;
+            self.right_index += 1;
+        }
+        Ok(true)
+    }
+}
 
-        // Stream the left equal-key group slice by slice against the buffered right group.
-        l_cur.drain_current_key_group(&orders, check, |l_slice| {
-            let ln = l_slice.num_rows;
-            let mut l_matched = need_left_bitmap.then(|| MutableBitmap::new_all_unset(ln));
-            let reader = r_replay.reader(Arc::clone(&spec.right_schema));
-            let mut r_bi = 0usize;
-            while let Some(r_slice) = reader.next_batch()? {
-                let rn = r_slice.num_rows;
-                for li in 0..ln {
-                    if (li & 255) == 0 {
-                        check()?;
+pub(crate) fn execute_merge_join(mut spec: MergeJoinSpec) -> BatchStream {
+    let cursor =
+        |stream, keys| MergeCursor::new(stream, keys, Arc::clone(&spec.metrics), spec.pool.clone());
+    let mut left = cursor(
+        std::mem::take(&mut spec.left),
+        std::mem::take(&mut spec.left_keys),
+    );
+    let mut right = cursor(
+        std::mem::take(&mut spec.right),
+        std::mem::take(&mut spec.right_keys),
+    );
+    let mut group: Option<EqualGroup> = None;
+    let mut pending = BatchStream::default();
+    BatchStream::from_pull(Box::new(move |check| {
+        loop {
+            if let Some(batch) = pending.next_batch()? {
+                return Ok(Some(batch));
+            }
+            check()?;
+            let mut out = spec.buffer("SortMergeJoinBatch");
+            let mut emitter = JoinPairEmitter::new(
+                JoinEmitSpec {
+                    join_type: spec.join_type,
+                    left_schema: &spec.left_schema,
+                    right_schema: &spec.right_schema,
+                    output_schema: &spec.output_schema,
+                    output_projection: spec.output_projection.as_ref(),
+                    residual: spec.residual.as_ref(),
+                    batch_size: spec.batch_size,
+                },
+                &mut out,
+            )?;
+            if let Some(active) = &mut group {
+                if !active.step(&spec, &mut left, &mut right, &mut emitter, check)? {
+                    group = None;
+                }
+            } else if !left.ensure(check)? {
+                if !spec.emit_right() || !right.ensure(check)? {
+                    return Ok(None);
+                }
+                let (batch, start) = right.peek();
+                let len = emitter.batch_size.min(batch.batch.num_rows - start);
+                emitter.emit_right_only_slice(&batch.batch.slice(start, len))?;
+                right.pos += len;
+            } else if !right.ensure(check)? {
+                if !spec.emit_left() {
+                    return Ok(None);
+                }
+                let (batch, start) = left.peek();
+                let len = emitter.batch_size.min(batch.batch.num_rows - start);
+                emitter.emit_left_only_slice(&batch.batch.slice(start, len))?;
+                left.pos += len;
+            } else if merge_batch(&spec, &mut left, &mut right, &mut emitter)? {
+                group = Some(EqualGroup::new(&left, &spec));
+            }
+            drop(emitter);
+            pending = out.finish()?;
+        }
+    }))
+}
+
+/// Keep small, self-contained runs vectorized. Stop before crossing a batch
+/// boundary or expanding a Cartesian product beyond one output window.
+fn merge_batch(
+    spec: &MergeJoinSpec,
+    l_cur: &mut MergeCursor,
+    r_cur: &mut MergeCursor,
+    emitter: &mut JoinPairEmitter<'_>,
+) -> exn::Result<bool, ExecError> {
+    let orders = &spec.key_orders;
+    let join_type = spec.join_type;
+    let emit_unmatched_left = spec.emit_left();
+    let emit_unmatched_right = spec.emit_right();
+    let mut l_pairs = Vec::new();
+    let mut r_pairs = Vec::new();
+    let mut l_only = Vec::new();
+    let mut r_only = Vec::new();
+    let lb = l_cur.current.as_ref().unwrap();
+    let rb = r_cur.current.as_ref().unwrap();
+    let ln = lb.batch.num_rows;
+    let rn = rb.batch.num_rows;
+    let mut group = false;
+    let mut remaining = emitter.batch_size;
+    while l_cur.pos < ln && r_cur.pos < rn && remaining > 0 {
+        let mut ord = cmp_tuple_ordered(&lb.keys, l_cur.pos, &rb.keys, r_cur.pos, orders);
+        if ord.is_eq() && !tuple_matches_sql(&lb.keys, l_cur.pos, orders) {
+            ord = Ordering::Less;
+        }
+        match ord {
+            Ordering::Less => {
+                if emit_unmatched_left {
+                    if !l_pairs.is_empty() {
+                        emitter.flush_pairs(
+                            &lb.batch,
+                            &rb.batch,
+                            &mut l_pairs,
+                            &mut r_pairs,
+                            None,
+                            None,
+                        )?;
                     }
-                    if join_type == JoinType::LeftSemi
-                        && let Some(bm) = &l_matched
-                        && bm.is_set(li)
-                    {
-                        continue;
-                    }
-                    for ri in 0..rn {
+                    l_only.push(l_cur.pos as u32);
+                    remaining -= 1;
+                }
+                l_cur.pos += 1;
+            }
+            Ordering::Greater => {
+                if emit_unmatched_right {
+                    r_only.push(r_cur.pos as u32);
+                    remaining -= 1;
+                }
+                r_cur.pos += 1;
+            }
+            Ordering::Equal
+                if !emitter.has_residual()
+                    && matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) =>
+            {
+                if join_type == JoinType::LeftSemi {
+                    l_only.push(l_cur.pos as u32);
+                    remaining -= 1;
+                }
+                l_cur.pos += 1;
+            }
+            Ordering::Equal => {
+                let l_start = l_cur.pos;
+                let r_start = r_cur.pos;
+                let mut l_end = l_start + 1;
+                while l_end < ln
+                    && cmp_tuple_ordered(&lb.keys, l_start, &lb.keys, l_end, orders).is_eq()
+                {
+                    l_end += 1;
+                }
+                let mut r_end = r_start + 1;
+                while r_end < rn
+                    && cmp_tuple_ordered(&rb.keys, r_start, &rb.keys, r_end, orders).is_eq()
+                {
+                    r_end += 1;
+                }
+                let pairs = (l_end - l_start).saturating_mul(r_end - r_start);
+                if emitter.has_residual()
+                    || l_end == ln
+                    || r_end == rn
+                    || pairs > emitter.batch_size
+                {
+                    group = true;
+                    break;
+                }
+                if pairs > remaining {
+                    break;
+                }
+                if !l_only.is_empty() {
+                    emitter.emit_left_only_indices(&lb.batch, &l_only)?;
+                    l_only.clear();
+                }
+                for li in l_start..l_end {
+                    for ri in r_start..r_end {
                         l_pairs.push(li as u32);
                         r_pairs.push(ri as u32);
-                        if l_pairs.len() >= emitter.batch_size {
-                            emitter.flush_pairs(
-                                &l_slice,
-                                &r_slice,
-                                &mut l_pairs,
-                                &mut r_pairs,
-                                l_matched.as_mut(),
-                                r_matched[r_bi].as_mut(),
-                            )?;
-                        }
                     }
                 }
-                emitter.flush_pairs(
-                    &l_slice,
-                    &r_slice,
-                    &mut l_pairs,
-                    &mut r_pairs,
-                    l_matched.as_mut(),
-                    r_matched[r_bi].as_mut(),
-                )?;
-                r_bi += 1;
-            }
-            if let Some(mb) = l_matched {
-                let bm: Bitmap = mb.freeze();
-                match join_type {
-                    JoinType::Left | JoinType::Full | JoinType::LeftAnti => {
-                        let unmatched: Vec<u32> = (0..ln)
-                            .filter(|&r| !bm.is_set(r))
-                            .map(|r| r as u32)
-                            .collect();
-                        emitter.emit_left_only_indices(&l_slice, &unmatched)?;
-                    }
-                    JoinType::LeftSemi => {
-                        let matched_rows: Vec<u32> = (0..ln)
-                            .filter(|&r| bm.is_set(r))
-                            .map(|r| r as u32)
-                            .collect();
-                        emitter.emit_left_only_indices(&l_slice, &matched_rows)?;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })?;
-
-        if need_right_bitmap {
-            let reader = r_replay.reader(Arc::clone(&spec.right_schema));
-            let mut r_bi = 0usize;
-            while let Some(r_slice) = reader.next_batch()? {
-                if let Some(mb) = r_matched[r_bi].take() {
-                    let bm: Bitmap = mb.freeze();
-                    let unmatched: Vec<u32> = (0..r_slice.num_rows)
-                        .filter(|&r| !bm.is_set(r))
-                        .map(|r| r as u32)
-                        .collect();
-                    emitter.emit_right_only_indices(&r_slice, &unmatched)?;
-                }
-                r_bi += 1;
+                remaining -= pairs;
+                l_cur.pos = l_end;
+                r_cur.pos = r_end;
             }
         }
     }
-
-    // Drain any remaining unmatched tail on either side.
-    if emit_unmatched_left {
-        while l_cur.ensure(check)? {
-            l_cur.drain_current_key_group(&orders, check, |slice| {
-                emitter.emit_left_only_slice(&slice)
-            })?;
-        }
-    }
-    if emit_unmatched_right {
-        while r_cur.ensure(check)? {
-            r_cur.drain_current_key_group(&orders, check, |slice| {
-                emitter.emit_right_only_slice(&slice)
-            })?;
-        }
-    }
-
-    drop(emitter);
-    out.finish()
+    emitter.flush_pairs(&lb.batch, &rb.batch, &mut l_pairs, &mut r_pairs, None, None)?;
+    emitter.emit_left_only_indices(&lb.batch, &l_only)?;
+    emitter.emit_right_only_indices(&rb.batch, &r_only)?;
+    Ok(group)
 }

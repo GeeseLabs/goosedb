@@ -25,4 +25,5 @@ mod binder {
     mod sample;
     mod scope;
     mod scope_pipeline;
+    mod sql_regressions;
 }

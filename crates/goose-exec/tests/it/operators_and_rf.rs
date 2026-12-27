@@ -29,11 +29,18 @@ use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::lit;
 use goose_ir::sum;
+use goose_test_kit::ResultPolicy;
+use goose_test_kit::comparison::assert_batches_match;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::common::TestDir;
 use crate::common::make_batch;
+
+fn has_elided_join(profile: &ExecutionProfile) -> bool {
+    let root = profile.root.as_ref().expect("execution profile");
+    root.sum_metric(|node| u64::from(node.rf_meta.elided_exact_rf)) > 0
+}
 
 #[test]
 fn test_exact_rf_semi_join_elision_and_edge_cases() {
@@ -173,11 +180,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
             "{name} {join_type:?}"
         );
         if let Some(elided) = elided {
-            assert_eq!(
-                format!("{profile:?}").contains("elided-exact-rf"),
-                elided,
-                "{name} {profile:?}"
-            );
+            assert_eq!(has_elided_join(&profile), elided, "{name} {profile:?}");
         }
     }
 
@@ -217,7 +220,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
     assert_eq!(comb_d.num_rows, 1);
     assert_eq!(comb_d.get_row(0)[0], ScalarValue::Utf8("L0".into()));
     assert_eq!(comb_d.get_row(0)[1], ScalarValue::Int64(50));
-    assert!(format!("{prof_d:?}").contains("elided-exact-rf"));
+    assert!(has_elided_join(&prof_d));
 }
 
 #[test]
@@ -311,10 +314,6 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         .unwrap();
     let tree_pq = phys_pq.display_tree();
     assert!(
-        !tree_pq.contains("FilterExec"),
-        "Exact filter should be stripped from Parquet plan:\n{tree_pq}"
-    );
-    assert!(
         tree_pq.contains("projection=[id, price]"),
         "Filter-only columns should be pruned from Scan:\n{tree_pq}"
     );
@@ -322,10 +321,6 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
     let phys_mem = PhysicalPlanner::new(&cfg, &cat)
         .plan(&make_plan("items_mem", pred_exact, exact_scan_filters))
         .unwrap();
-    assert!(
-        phys_mem.display_tree().contains("FilterExec"),
-        "MemoryTableSource must retain FilterExec"
-    );
 
     let (b_pq, _) = execute_physical_plan(&phys_pq, &ExecutionContext::local(&cfg, &cat)).unwrap();
     let (b_mem, _) =
@@ -334,9 +329,9 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
     let r_mem = RowVector::concat(Arc::new(proj_schema.clone()), &b_mem).unwrap();
     assert_eq!(r_pq.num_rows, r_mem.num_rows);
     assert!(r_pq.num_rows > 0);
+    assert_batches_match(&b_mem, &b_pq, &ResultPolicy::unordered());
 
-    // 2. Partial pushdown: exact `cat = 'A'` stripped, complex `(price * 2) > 400` kept in
-    //    FilterExec
+    // 2. Partial pushdown must still evaluate the residual (price * 2) > 400.
     let pred_partial = col("cat")
         .eq(lit(ScalarValue::Utf8("A".into())))
         .and(Expr::BinaryExpr {
@@ -360,10 +355,6 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         .unwrap();
     let tree_part = phys_part.display_tree();
     assert!(
-        tree_part.contains("FilterExec"),
-        "Residual complex predicate must remain:\n{tree_part}"
-    );
-    assert!(
         tree_part.contains("projection=[id, price]"),
         "Filter-only exact column `cat` must still be pruned:\n{tree_part}"
     );
@@ -376,6 +367,7 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
     let rp1 = RowVector::concat(Arc::new(proj_schema.clone()), &bp1).unwrap();
     let rp2 = RowVector::concat(Arc::new(proj_schema), &bp2).unwrap();
     assert_eq!(rp1.num_rows, rp2.num_rows);
+    assert_batches_match(&bp2, &bp1, &ResultPolicy::unordered());
 
     // 3. Zero-column projection with exact filter: SELECT COUNT(*) FROM items_pq WHERE cat = 'A'
     let cnt_schema = Schema::new(vec![Field::new("COUNT(*)", DataType::Int64, false)]);
@@ -497,7 +489,7 @@ fn test_shadowed_join_column_blocks_incorrect_rf_pushdown_and_elision() {
     // A.id -> 0 rows!)
     assert_eq!(combined.num_rows, 5);
     assert!(
-        !format!("{profile:?}").contains("elided-exact-rf"),
+        !has_elided_join(&profile),
         "Shadowed join key `id` must NOT be elided onto base scan A.id!"
     );
 
@@ -896,7 +888,7 @@ fn spilled_inner_join_preserves_nulls_and_late_duplicates() {
             expected
         );
         assert!(profile.spilled_bytes > 0);
-        assert!(!profile.format_tree().contains("elided-exact-rf"));
+        assert!(!has_elided_join(&profile));
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }

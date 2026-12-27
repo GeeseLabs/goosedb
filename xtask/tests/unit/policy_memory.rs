@@ -224,3 +224,19 @@ fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
     };
     assert!(custom_zero.check_entries(&checked).is_err());
 }
+
+#[test]
+fn spill_isolation_resolves_aliased_charges() {
+    let path = "crates/goose-io/src/spill/codec.rs";
+    for source in [
+        "use crate::local_io::IoMemoryCharge as Alias; fn f() { Alias::new(b); }",
+        "use crate::{IoMemoryCharge as A}; use A as B; fn f() { B::new(b); }",
+    ] {
+        assert!(
+            check_source(path, source)
+                .unwrap_err()
+                .contains("IoMemoryCharge::new")
+        );
+    }
+    assert!(check_source(path, "use crate::Other as Alias; fn f() { Alias::new(b); }").is_ok());
+}

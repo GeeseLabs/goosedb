@@ -16,6 +16,8 @@
 mod domain;
 #[path = "unit/expr.rs"]
 mod expr;
+#[path = "unit/ir_regressions.rs"]
+mod ir_regressions;
 #[path = "unit/memo.rs"]
 mod memo;
 #[path = "unit/plan.rs"]

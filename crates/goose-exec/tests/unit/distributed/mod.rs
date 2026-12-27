@@ -58,8 +58,8 @@ pub(crate) mod cluster {
         pub(crate) use rpc::*;
 
         pub(crate) use super::SHARED_EXCHANGE;
+        pub(crate) use super::exchange_stream::LocalExchange;
         pub(crate) use super::exchange_stream::StageExchanges;
-        pub(crate) use super::exchange_stream::StageInboxes;
         pub(crate) use crate::engine::ExecutionContext;
         pub(crate) use crate::engine::execute_physical_plan;
         pub(crate) use crate::operators::exchange::partition_batch;

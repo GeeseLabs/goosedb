@@ -949,3 +949,57 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
     assert!(!tree.contains("unique-passthrough"), "{tree}");
     assert_eq!(rows.len(), 2);
 }
+
+#[test]
+fn merge_join_limit_never_evaluates_later_residual_errors() {
+    use goose_exec::ExecutionContext;
+    use goose_exec::PhysicalPlan;
+    use goose_exec::execute_physical_plan;
+    use goose_ir::BinaryOp;
+    use goose_ir::binary;
+    use goose_ir::col_ref;
+    use goose_ir::lit;
+
+    let side = |name: &str| {
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]);
+        let key = col_ref(schema.field(0));
+        let plan = PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Values {
+                schema: schema.clone(),
+                rows: vec![vec![S::Int64(0)], vec![S::Int64(1)]],
+            }),
+            exprs: vec![SortExpr::new(key.clone(), false, false)],
+        };
+        (Box::new(plan), schema, key)
+    };
+    let (left, l, a) = side("a");
+    let (right, r, b) = side("b");
+    let join = PhysicalPlan::HashJoin {
+        left,
+        right,
+        build_side: Default::default(),
+        join_type: JoinType::Inner,
+        on: vec![(a.clone(), b)],
+        null_equals_null: vec![false],
+        filter: Some(binary(lit(1_i64), BinaryOp::IntDiv, a).gt(lit(0_i64))),
+        schema: l.merge(&r),
+        output_projection: None,
+    };
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(1);
+    let catalog = Default::default();
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+    assert_eq!(
+        execute_physical_plan(&join, &ctx).unwrap_err().code,
+        goose_ir::ErrorCode::DivisionByZero
+    );
+    let limit = PhysicalPlan::Limit {
+        input: Box::new(join),
+        skip: 0,
+        fetch: Some(1),
+    };
+    let (out, profile) = execute_physical_plan(&limit, &ctx).unwrap();
+    assert!(profile.format_tree().contains("SortMergeJoinExec"));
+    assert_eq!(out[0].get_row(0), [S::Int64(1), S::Int64(1)]);
+}

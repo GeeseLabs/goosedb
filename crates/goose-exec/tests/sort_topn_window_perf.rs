@@ -34,7 +34,6 @@ use goose_exec::test_utils::operators::sort::LocalTopNState;
 use goose_exec::test_utils::operators::sort::SortPrograms;
 use goose_exec::test_utils::operators::sort::TopNCutoff;
 use goose_exec::test_utils::operators::sort::compare_scalars_with_sort;
-use goose_exec::test_utils::operators::sort::finish_sort_states;
 use goose_exec::test_utils::operators::sort::merge_topn_states;
 use goose_exec::test_utils::operators::sort::sort_batches_parallel;
 use goose_exec::test_utils::operators::window::RankPrefix;
@@ -434,9 +433,10 @@ fn columnar_topn_matches_full_sort_with_cutoff_skip_and_multidriver() {
     let specs = Arc::new(vec![
         SortExpr::new(col("score"), false, false),
         SortExpr::new(col("label"), true, true),
+        SortExpr::new(col("payload"), true, false),
     ]);
     let all_rows = collect_rows(&batches);
-    let expected_all = reference_sort(&all_rows, &[0, 1], &specs);
+    let expected_all = reference_sort(&all_rows, &[0, 1, 2], &specs);
 
     for (fetch, skip) in [(10usize, 0usize), (150, 20), (1000, 50)] {
         let pool = MemoryPool::new(64 << 20);
@@ -483,13 +483,7 @@ fn columnar_topn_matches_full_sort_with_cutoff_skip_and_multidriver() {
         .unwrap();
         let got = collect_stream(stream);
         assert_eq!(got.len(), fetch - skip);
-        // Compare sort-key columns (ties across interleaved drivers are equivalent in SQL).
-        let got_keys: Vec<_> = got.iter().map(|r| (&r[0], &r[1])).collect();
-        let exp_keys: Vec<_> = expected_all[skip..fetch]
-            .iter()
-            .map(|r| (&r[0], &r[1]))
-            .collect();
-        assert_eq!(got_keys, exp_keys);
+        assert_rows_eq(&got, &expected_all[skip..fetch]);
         drop(programs);
         drop(cutoff);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -757,13 +751,7 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
             .unwrap();
             let mut actual = collect_rows(&actual_batches);
             actual.sort();
-            if func == WindowFunc::RowNumber {
-                // Ties in ROW_NUMBER can break differently; verify exact count and multiset of
-                // (partition, order, rk) keys.
-                assert_eq!(actual.len(), expected.len());
-            } else {
-                assert_rows_eq(&actual, &expected);
-            }
+            assert_rows_eq(&actual, &expected);
             drop(actual_batches);
             assert_eq!(pool.reserved_bytes(), 0);
         }
@@ -1783,6 +1771,7 @@ fn bench_d2_release_suite() {
         base_out.iter().map(RowVector::active_rows).sum::<usize>(),
         n_sort
     );
+    assert_rows_eq(&collect_rows(&sorted), &collect_rows(&base_out));
     eprintln!(
         "[D2-BENCH] 1. Multi-col ORDER BY (512k rows, 4 drivers): radix={sort_ms:.2} ms vs baseline_concat_cmp={sort_base_ms:.2} ms ({:.2}x)",
         sort_base_ms / sort_ms
@@ -1861,6 +1850,7 @@ fn bench_d2_release_suite() {
             .sum::<usize>(),
         n_url
     );
+    assert_rows_eq(&collect_rows(&url_radix), &collect_rows(&url_base_out));
     eprintln!(
         "[D2-BENCH] 1b. Long-prefix URL ORDER BY (256k rows, 4 drivers): radix_lcp={url_radix_ms:.2} ms vs baseline_concat_cmp={url_base_ms:.2} ms ({:.2}x)",
         url_base_ms / url_radix_ms
@@ -1920,6 +1910,7 @@ fn bench_d2_release_suite() {
     .unwrap();
     assert_eq!(stream_b.num_rows(), fetch);
     let topn_legacy_ms = t1b.elapsed().as_secs_f64() * 1000.0;
+    assert_rows_eq(&collect_stream(stream), &collect_stream(stream_b));
     eprintln!(
         "[D2-BENCH] 2. TopN LIMIT 10000 (512k rows): columnar={topn_col_ms:.2} ms vs legacy_boxed={topn_legacy_ms:.2} ms ({:.2}x)",
         topn_legacy_ms / topn_col_ms
@@ -2049,6 +2040,12 @@ fn bench_d2_release_suite() {
         res_full.iter().map(RowVector::active_rows).sum::<usize>(),
         n_sort
     );
+    let mut expected = collect_rows(&res_full);
+    expected.retain(|row| matches!(row[4], ScalarValue::Int64(1..=5)));
+    let mut actual = collect_rows(&res_limited);
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_rows_eq(&actual, &expected);
     eprintln!(
         "[D2-BENCH] 3. Grouped TopNRowNumber (512k rows, 500 groups, K=5): fast={topn_rn_ms:.2} ms vs full_sort={full_rn_ms:.2} ms ({:.2}x)",
         full_rn_ms / topn_rn_ms
@@ -2081,18 +2078,16 @@ fn bench_d2_release_suite() {
     .unwrap();
     let t3 = Instant::now();
     let tree = SlidingSegmentTree::try_new(&std_spec, &flt_flat, &w_rows, None).unwrap();
-    let mut sum_seg = 0.0f64;
+    let mut segment = Vec::with_capacity(nw);
     for i in 0..nw {
         let a = i.saturating_sub(half_w);
         let b = (i + half_w + 1).min(nw);
-        if let ScalarValue::Float64(x) = tree.query_scalar(a, b, &std_spec).unwrap() {
-            sum_seg += x;
-        }
+        segment.push(tree.query_scalar(a, b, &std_spec).unwrap());
     }
     let seg_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let t3b = Instant::now();
-    let mut sum_naive = 0.0f64;
+    let mut naive = Vec::with_capacity(nw);
     for i in 0..nw {
         let a = i.saturating_sub(half_w);
         let b = (i + half_w + 1).min(nw);
@@ -2100,26 +2095,17 @@ fn bench_d2_release_suite() {
         for r in a..b {
             slot.add_scalar(&flt_flat.get_scalar(r));
         }
-        if let ScalarValue::Float64(x) = slot.finalize(&std_spec.output_type).unwrap() {
-            sum_naive += x;
-        }
+        naive.push(slot.finalize(&std_spec.output_type).unwrap());
     }
     let naive_ms = t3b.elapsed().as_secs_f64() * 1000.0;
-    compare_values(
-        &ScalarValue::Float64(sum_naive),
-        &ScalarValue::Float64(sum_seg),
-        Comparison::Relative {
+    for (expected, actual) in naive.iter().zip(&segment) {
+        compare_values(expected, actual, Comparison::Relative {
             max: 1e-6,
-            justification: "sum of 50k sliding STDDEV_SAMP results differs in float reduction order between segment tree and sequential AggSlot",
-        },
-        FloatIdentity::Sql,
-    )
-    .unwrap();
+            justification: "STDDEV_SAMP reduction order differs between segment tree and sequential AggSlot",
+        }, FloatIdentity::Sql).unwrap();
+    }
     eprintln!(
         "[D2-BENCH] 4. Sliding STDDEV_SAMP (N={nw}, W=1001): segment_tree={seg_ms:.2} ms vs naive_rescan={naive_ms:.2} ms ({:.2}x)",
         naive_ms / seg_ms
     );
-
-    // Ensure LocalSortState import is exercised for compile cleanliness.
-    let _ = finish_sort_states;
 }

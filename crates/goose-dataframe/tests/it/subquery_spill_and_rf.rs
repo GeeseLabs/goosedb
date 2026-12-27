@@ -988,14 +988,6 @@ fn subquery_join_grace_spill_end_to_end_sql_tight_memory() {
     );
 }
 
-fn has_profile_operator_containing(node: &ExecutionProfileNode, needle: &str) -> bool {
-    node.operator.contains(needle)
-        || node
-            .children
-            .iter()
-            .any(|c| has_profile_operator_containing(c, needle))
-}
-
 fn find_profile_node_containing<'a>(
     node: &'a ExecutionProfileNode,
     needle: &str,
@@ -1256,14 +1248,7 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
         let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
 
         let root_rf = prof_rf.root.as_ref().expect("RF worker profile");
-        assert!(
-            has_profile_operator_containing(root_rf, "elided-exact-rf"),
-            "expected BuiltJoin::ElidedExactRf on RF worker, got profile: {root_rf:?}"
-        );
-        assert!(
-            has_profile_operator_containing(root_rf, "RuntimeFilterExec"),
-            "expected StreamStep::RuntimeFilter on replanned slots, got profile: {root_rf:?}"
-        );
+        assert!(root_rf.sum_metric(|node| u64::from(node.rf_meta.elided_exact_rf)) > 0);
         assert_eq!(
             rg1_reads.load(Ordering::Acquire),
             0,

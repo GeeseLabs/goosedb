@@ -144,12 +144,17 @@ pub fn rust_tokens(source: &str, retain_strings: bool) -> Vec<Token<'_>> {
         } else {
             index += 1;
             if ident(byte) {
+                if bytes[start..].starts_with(b"r#")
+                    && bytes.get(start + 2).is_some_and(|&b| ident(b))
+                {
+                    index += 1;
+                }
                 while bytes.get(index).is_some_and(|&byte| ident(byte)) {
                     index += 1;
                 }
             }
             tokens.push(Token {
-                text: &source[start..index],
+                text: source[start..index].trim_start_matches("r#"),
                 offset: start,
             });
         }
@@ -352,6 +357,11 @@ impl<'a> Imports<'a> {
                 index = end;
                 continue;
             }
+            if starts_with(&tokens[index..], &["extern", "crate", "std", "as"])
+                && let Some(alias) = tokens.get(index + 4)
+            {
+                imports.names.push((alias.text, vec!["std"]));
+            }
             if token.text == "use"
                 && let Some(end) = use_item_end(tokens, index)
             {
@@ -361,7 +371,21 @@ impl<'a> Imports<'a> {
             }
             index += 1;
         }
+        imports.names.retain(|(name, _)| *name != "_");
         imports
+    }
+
+    /// Collects the paths referenced in a single use tree starting at `tokens[index..]`,
+    /// including `_`-aliased entries and glob prefixes.
+    pub fn tree_paths(tokens: &[Token<'a>], index: usize) -> Vec<Vec<&'a str>> {
+        let mut group = Self::default();
+        group.tree(tokens, index, Vec::new());
+        group
+            .names
+            .into_iter()
+            .map(|(_, path)| path)
+            .chain(group.globs)
+            .collect()
     }
 
     /// Records the bindings of the use tree at `tokens[index..]` under `path` and
@@ -405,7 +429,7 @@ impl<'a> Imports<'a> {
                         name = tokens.get(index + 1).map(|token| token.text);
                         index += 2;
                     }
-                    if let Some(name) = name.filter(|name| *name != "_") {
+                    if let Some(name) = name {
                         self.names.push((name, path));
                     }
                     return index;

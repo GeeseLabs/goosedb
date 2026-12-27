@@ -51,6 +51,7 @@ pub struct ChunkPayload {
     owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
     offset: usize,
     len: usize,
+    pub(in crate::distributed) reserved: bool,
 }
 
 impl ChunkPayload {
@@ -59,6 +60,7 @@ impl ChunkPayload {
         Self {
             owner: Arc::new(owner),
             offset: 0,
+            reserved: false,
             len,
         }
     }
@@ -68,16 +70,32 @@ impl ChunkPayload {
         Self {
             owner: bytes,
             offset: 0,
+            reserved: false,
             len,
         }
     }
 
-    fn from_arc_slice(
+    pub(in crate::distributed) fn from_reserved(
+        owner: impl AsRef<[u8]> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reserved: true,
+            ..Self::from_owner(owner)
+        }
+    }
+
+    // The transport owns the receive reservation until the last frame slice drops.
+    pub(in crate::distributed) fn from_arc_slice(
         owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
         offset: usize,
         len: usize,
     ) -> Self {
-        Self { owner, offset, len }
+        Self {
+            owner,
+            offset,
+            len,
+            reserved: true,
+        }
     }
 }
 

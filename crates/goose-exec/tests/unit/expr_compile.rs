@@ -25,6 +25,8 @@ use goose_exec::test_utils::expr_eval;
 use goose_exec::test_utils::ext::CompiledProgramTestExt;
 use goose_exec::test_utils::ext::ExprCompilerTestExt;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::eval_early_predicates;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
@@ -4503,5 +4505,103 @@ fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
         );
         let expected_hits: Vec<u32> = (0..active_rows as u32).filter(|r| r % 2 == 0).collect();
         assert_eq!(actual.to_indices(), expected_hits);
+    }
+}
+
+#[test]
+fn early_predicates_match_sql_on_encoded_numeric_vectors() {
+    let decimal = |v| ScalarValue::Decimal128(v, 38, 2);
+    for domain in [
+        [i64::MIN, -1, 0, (1 << 53) + 1, i64::MAX].map(ScalarValue::Int64),
+        [f64::NEG_INFINITY, -0.0, 0.0, f64::INFINITY, f64::NAN].map(ScalarValue::Float64),
+        [-10_i128.pow(38) + 1, -1, 0, 1, 10_i128.pow(38) - 1].map(decimal),
+    ] {
+        let ty = domain[0].data_type();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", ty.clone(), true)]));
+        let values = (0..137)
+            .map(|i| {
+                if i % 3 == 0 {
+                    domain[i % 5].clone()
+                } else {
+                    ScalarValue::Null(ty.clone())
+                }
+            })
+            .collect::<Vec<_>>();
+        let flat = Vector::from_scalars(&ty, &values).unwrap();
+        let dict = Vector::from_dictionary(
+            AlignedBuffer::from_fn(137, |i| (136 - i) as u32),
+            flat.clone(),
+            None,
+        )
+        .unwrap();
+        for vector in [
+            flat.slice(5, 129),
+            flat,
+            dict.slice(3, 130),
+            dict,
+            Vector::new_constant(domain[1].clone(), 137),
+            Vector::new_null(ty.clone(), 137),
+        ] {
+            let batch = RowVector::new(schema.clone(), vec![vector]).unwrap();
+            let active = every(batch.num_rows, 2);
+            let check = |pred: EarlyPredicate, expr: Expr| {
+                let result =
+                    goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &schema, None)
+                        .unwrap()
+                        .eval_one(&batch, None)
+                        .unwrap();
+                let selected =
+                    eval_early_predicates(&[pred], batch.column(0), Some(&active)).unwrap();
+                for i in 0..batch.num_rows {
+                    assert_eq!(
+                        selected.is_selected(i),
+                        active.is_selected(i) && result.get_scalar(i) == ScalarValue::Boolean(true),
+                        "{expr:?} row {i}"
+                    );
+                }
+            };
+            let v = goose_ir::col_ref(schema.field(0));
+            check(EarlyPredicate::IsNull, is_null(v.clone()));
+            for lit in &domain {
+                for op in [
+                    BinaryOp::Eq,
+                    BinaryOp::NotEq,
+                    BinaryOp::Lt,
+                    BinaryOp::LtEq,
+                    BinaryOp::Gt,
+                    BinaryOp::GtEq,
+                ] {
+                    check(
+                        EarlyPredicate::Cmp {
+                            op,
+                            lit: lit.clone(),
+                        },
+                        binary(v.clone(), op, Expr::Literal(lit.clone())),
+                    );
+                }
+            }
+            let low = domain[1].clone();
+            let high = domain[4].clone();
+            check(
+                EarlyPredicate::Between {
+                    low: low.clone(),
+                    high: high.clone(),
+                },
+                Expr::Between {
+                    expr: Box::new(v.clone()),
+                    negated: false,
+                    low: Box::new(Expr::Literal(low.clone())),
+                    high: Box::new(Expr::Literal(high.clone())),
+                },
+            );
+            check(
+                EarlyPredicate::InSet(vec![low.clone(), high.clone()]),
+                Expr::InList {
+                    expr: Box::new(v),
+                    negated: false,
+                    list: vec![Expr::Literal(low), Expr::Literal(high)],
+                },
+            );
+        }
     }
 }

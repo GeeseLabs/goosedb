@@ -743,19 +743,27 @@ impl Coordinator {
         }
         let t0 = Instant::now();
         let job_id = NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed);
+        // Internal spill uses the coordinator runtime even when a sink override
+        // denies access to internal storage.
+        let open_local_spill = || {
+            self.sink_runtime
+                .as_ref()
+                .or(effective_sink_runtime.as_ref())
+                .map(|rt| rt.open_spill_runtime())
+                .transpose()
+                .map(Option::flatten)
+                .map_err(DistributedError::from_io)
+        };
+        let job_error = |error| {
+            if is_cancelled() {
+                Exn::new(DistributedError::cancelled("Job cancelled"))
+            } else {
+                error
+            }
+        };
         match &config.execution_mode {
             ExecutionMode::Local => {
-                // Open internal query spill with the operator-level coordinator runtime so user
-                // internal-storage denials on `sink_runtime_override` never self-deny spill.
-                let internal_runtime = self
-                    .sink_runtime
-                    .as_ref()
-                    .or(effective_sink_runtime.as_ref());
-                let query_spill = internal_runtime
-                    .map(|rt| rt.open_spill_runtime())
-                    .transpose()
-                    .map_err(DistributedError::from_io)?
-                    .flatten();
+                let query_spill = open_local_spill()?;
                 let mut ctx = ExecutionContext::local(config, catalog);
                 ctx.sink_runtime = effective_sink_runtime;
                 ctx.spill_runtime = query_spill;
@@ -764,19 +772,15 @@ impl Coordinator {
                     Some(sink) => crate::engine::execute_to_output(plan, &ctx, sink),
                     None => execute_physical_plan(plan, &ctx),
                 }
-                .map_err(|e| {
-                    if is_cancelled() {
-                        Exn::new(DistributedError::cancelled("Job cancelled"))
-                    } else {
-                        e
-                    }
-                })
+                .map_err(job_error)
             }
             ExecutionMode::DistributedInProcess { num_workers } => {
                 let nw = (*num_workers).max(1);
                 let mut stages =
                     StageExchanges::with_workers(catalog, config.memory_limit_bytes, nw);
+                stages.local_spill = open_local_spill()?;
                 stages.parent_cancelled = cancel.as_deref();
+                stages.local_parent = cancel.clone();
                 let local = LocalStages {
                     execution: job_id,
                     workers: nw,
@@ -794,7 +798,8 @@ impl Coordinator {
                         ),
                         effective_sink_runtime.as_ref(),
                     )
-                    .map_err(Exn::new)?;
+                    .map_err(Exn::new)
+                    .map_err(job_error)?;
                 Ok((
                     batches,
                     finalize_execution_profile(t0, root, summary, stages),

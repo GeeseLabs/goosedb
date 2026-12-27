@@ -16,15 +16,21 @@
 //! stages without any IR schema or plan-variant changes.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use goose_ir::ScalarValue;
 use goose_ir::SortExpr;
 use goose_vector::RowVector;
 
+use crate::MemoryPool;
+use crate::MemoryReservation;
 use crate::distributed::DistributedError;
 use crate::expr_eval::eval_expr;
+use crate::operators::ordering::compare_vector_row_to_scalar;
 use crate::operators::ordering::sql_cmp_f32;
 use crate::operators::ordering::sql_cmp_f64;
+use crate::operators::sort::scalar_slice_bytes;
+use crate::operators::sort::value_heap_bytes;
 
 /// Maximum sort-key tuples sampled per producer worker during upstream execution.
 pub const MAX_SORT_SAMPLES_PER_WORKER: usize = 256;
@@ -125,6 +131,7 @@ pub fn compute_range_splitters(
 ///
 /// Guarantees that every key in partition `i` compares strictly less than every key in
 /// partition `j > i`, and that all tied keys route deterministically to the same partition.
+#[cfg(feature = "test-utils")]
 #[inline]
 pub fn range_partition_for_key(row_key: &[ScalarValue], spec: &RangePartitionSpec) -> usize {
     let p = usize::from(spec.num_partitions).max(1);
@@ -137,19 +144,10 @@ pub fn range_partition_for_key(row_key: &[ScalarValue], spec: &RangePartitionSpe
     idx.min(p - 1)
 }
 
-fn scalar_within_sample_bound(sv: &ScalarValue) -> bool {
-    match sv {
-        ScalarValue::Utf8(s) => s.len() <= MAX_SAMPLE_SCALAR_BYTES,
-        ScalarValue::Binary(b) => b.len() <= MAX_SAMPLE_SCALAR_BYTES,
-        ScalarValue::Variant(v) => v.as_bytes().len() <= MAX_SAMPLE_SCALAR_BYTES,
-        _ => true,
-    }
-}
-
 /// Deterministic reservoir sampler collecting up to `capacity` sort-key tuples without
 /// consuming unmanaged host entropy.
-#[derive(Debug, Clone)]
 pub struct SortKeySampler {
+    charge: MemoryReservation,
     capacity: usize,
     seen: u64,
     rng_state: u64,
@@ -157,8 +155,9 @@ pub struct SortKeySampler {
 }
 
 impl SortKeySampler {
-    pub fn new(capacity: usize, seed: u64) -> Self {
+    pub fn new(capacity: usize, seed: u64, pool: &Arc<MemoryPool>) -> Self {
         Self {
+            charge: MemoryReservation::new(Some(pool.clone()), "Range sort samples"),
             capacity: capacity.min(MAX_SORT_SAMPLES_PER_WORKER),
             seen: 0,
             rng_state: seed ^ 0x9e37_79b9_7f4a_7c15,
@@ -188,7 +187,7 @@ impl SortKeySampler {
             let col = eval_expr(&se.expr, batch).map_err(|e| (*e).clone())?;
             cols.push(col);
         }
-        for row in batch.active_indices() {
+        'rows: for row in batch.active_indices() {
             self.seen = self.seen.saturating_add(1);
             let slot = if self.samples.len() < self.capacity {
                 None
@@ -200,40 +199,54 @@ impl SortKeySampler {
                     continue;
                 }
             };
-            let mut key = Vec::with_capacity(cols.len());
-            let mut oversized = false;
+            let mut bytes = size_of::<Vec<ScalarValue>>() + cols.len() * size_of::<ScalarValue>();
             for col in &cols {
-                let sv = col.get_scalar(row);
-                if !scalar_within_sample_bound(&sv) {
-                    oversized = true;
-                    break;
+                let len = value_heap_bytes(col, row);
+                if len > MAX_SAMPLE_SCALAR_BYTES {
+                    continue 'rows;
                 }
-                key.push(sv);
+                bytes += len;
             }
-            if oversized {
+            if self.charge.try_grow(bytes).is_err() {
                 continue;
             }
-            match slot {
-                None => self.samples.push(key),
-                Some(pos) => self.samples[pos] = key,
-            }
+            let key = cols.iter().map(|col| col.get_scalar(row)).collect();
+            self.store(slot, key);
         }
         Ok(())
     }
 
-    pub fn merge(&mut self, other: Self) {
-        if self.capacity == 0 || other.samples.is_empty() {
-            return;
+    fn store(&mut self, slot: Option<usize>, key: Vec<ScalarValue>) {
+        if let Some(pos) = slot {
+            let old = std::mem::replace(&mut self.samples[pos], key);
+            self.charge
+                .shrink(size_of::<Vec<ScalarValue>>() + scalar_slice_bytes(&old));
+        } else {
+            self.samples.push(key);
         }
+    }
+
+    pub fn merge(&mut self, mut other: Self) {
         for key in other.samples {
             self.seen = self.seen.saturating_add(1);
-            if self.samples.len() < self.capacity {
-                self.samples.push(key);
+            let slot = if self.samples.len() < self.capacity {
+                None
             } else {
                 let pick = (self.next_u64() % self.seen) as usize;
-                if pick < self.capacity {
-                    self.samples[pick] = key;
+                if pick >= self.capacity {
+                    continue;
                 }
+                Some(pick)
+            };
+            let bytes = size_of::<Vec<ScalarValue>>() + scalar_slice_bytes(&key);
+            let admitted = match (self.charge.pool(), other.charge.pool()) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {
+                    self.charge.take_charge(&mut other.charge, bytes)
+                }
+                _ => self.charge.try_grow(bytes),
+            };
+            if admitted.is_ok() {
+                self.store(slot, key);
             }
         }
     }
@@ -266,16 +279,22 @@ pub fn scatter_range_batch(
     }
     let mut targets = Vec::with_capacity(active);
     let mut ends = vec![0u32; n];
-    let mut row_key = Vec::with_capacity(key_cols.len());
     for (offset, row) in batch.active_indices().enumerate() {
         if offset != 0 && offset.is_multiple_of(2048) {
             check()?;
         }
-        row_key.clear();
-        for col in &key_cols {
-            row_key.push(col.get_scalar(row));
-        }
-        let bucket = range_partition_for_key(&row_key, spec);
+        let bucket = spec
+            .splitters
+            .partition_point(|splitter| {
+                key_cols
+                    .iter()
+                    .zip(splitter)
+                    .zip(&spec.exprs)
+                    .map(|((col, value), expr)| compare_vector_row_to_scalar(col, row, value, expr))
+                    .find(|ord| !ord.is_eq())
+                    .is_some_and(Ordering::is_gt)
+            })
+            .min(n - 1);
         targets.push((row as u32, bucket as u16));
         ends[bucket] += 1;
     }

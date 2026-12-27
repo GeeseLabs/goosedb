@@ -44,12 +44,19 @@ use parking_lot::Mutex;
 
 static SAMPLER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn with_flow_sink(host: Arc<GlobalContext>) -> Arc<GlobalContext> {
+    host.set_extension(Arc::new(FlowSink {
+        open: |path| Ok(Box::new(std::fs::File::create_new(path)?)),
+    }));
+    host
+}
+
 fn ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
     let mut builder = GlobalContext::isolated();
     for (k, v) in vars {
         builder = builder.env(*k, *v);
     }
-    builder.build()
+    with_flow_sink(builder.build())
 }
 
 #[cfg(unix)]
@@ -58,7 +65,7 @@ fn host_ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
     for (k, v) in vars {
         builder = builder.env(*k, *v);
     }
-    builder.build()
+    with_flow_sink(builder.build())
 }
 
 fn make_table(rows: usize) -> Arc<dyn TableSource> {
@@ -95,7 +102,15 @@ fn extract_u64(line: &str, key: &str) -> u64 {
 }
 
 #[test]
-fn env_gating_requires_both_ms_and_out_path() {
+fn env_gating_requires_sink_interval_and_output_path() {
+    {
+        let host = GlobalContext::isolated()
+            .env(FLOW_SAMPLE_MS_ENV, "50")
+            .env(FLOW_SAMPLE_OUT_ENV, "/tmp/flow_test.jsonl")
+            .build();
+        let _guard = host.enter();
+        assert_eq!(resolve_config(), None);
+    }
     {
         let host = ctx_with_env(&[]);
         let _g = host.enter();

@@ -61,6 +61,36 @@ pub const LIBRARIES: &[&str] = &[
     "goose-control",
 ];
 
+pub const CORE_CRATES: &[&str] = &[
+    "goose-ir",
+    "goose-vector",
+    "goose-function",
+    "goose-optimizer",
+    "goose-exec",
+];
+
+/// Existing distributed TCP references only. Each file must shrink its count as it migrates.
+pub const CORE_NET_ALLOWLIST: &[(&str, usize)] = &[
+    (
+        "crates/goose-exec/src/distributed/cluster/coordinator/rpc.rs",
+        2,
+    ),
+    ("crates/goose-exec/src/distributed/cluster/worker.rs", 5),
+    (
+        "crates/goose-exec/src/distributed/cluster/worker/stage_exec.rs",
+        2,
+    ),
+    ("crates/goose-exec/src/distributed/result_stream.rs", 2),
+    ("crates/goose-exec/src/distributed/transport/client.rs", 1),
+    (
+        "crates/goose-exec/src/distributed/transport/data_server.rs",
+        2,
+    ),
+    ("crates/goose-exec/src/distributed/transport/framing.rs", 3),
+    ("crates/goose-exec/src/distributed/transport/listener.rs", 6),
+    ("crates/goose-exec/src/distributed/transport/reactor.rs", 3),
+];
+
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
 pub const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
 
@@ -197,12 +227,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     (
         "crates/goose-exec/src/distributed/cluster/stage_dag/scheduler.rs",
         0,
-        0,
-        1,
-    ),
-    (
-        "crates/goose-exec/src/distributed/cluster/stage_recovery.rs",
-        1,
         0,
         1,
     ),
@@ -393,11 +417,11 @@ pub const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[];
 /// `crates/*/tests/**/*.rs`. New tests synchronize on events or a virtual clock instead.
 /// Raise a count only for a test of a real timeout or process lifecycle.
 pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/goose-cli/tests/batch2_lifecycle.rs", 3),
-    ("crates/goose-cli/tests/batch3_cli.rs", 1),
+    ("crates/goose-cli/tests/it/cli_commands.rs", 1),
     ("crates/goose-cli/tests/it/flock_ops_cli.rs", 2),
     ("crates/goose-cli/tests/it/idle_exit_cli.rs", 1),
     ("crates/goose-cli/tests/it/job_workflow.rs", 6),
+    ("crates/goose-cli/tests/it/worker_lifecycle.rs", 3),
     ("crates/goose-cli/tests/workspace_reload_cli.rs", 2),
     ("crates/goose-control/tests/it/authn_authz_e2e.rs", 1),
     ("crates/goose-control/tests/it/common/mock_s3.rs", 1),
@@ -420,15 +444,20 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
         4,
     ),
     ("crates/goose-control/tests/unit/pool.rs", 1),
-    ("crates/goose-dataframe/tests/audit_fix_c.rs", 1),
     ("crates/goose-dataframe/tests/goose_scan_ceiling.rs", 1),
     ("crates/goose-dataframe/tests/it/cooperative_scan.rs", 1),
     ("crates/goose-dataframe/tests/it/database.rs", 1),
+    (
+        "crates/goose-dataframe/tests/it/dataframe_exec_regressions.rs",
+        1,
+    ),
     ("crates/goose-dataframe/tests/it/ffi.rs", 2),
     ("crates/goose-dataframe/tests/it/session_metadata.rs", 1),
-    ("crates/goose-exec/tests/it/distributed_fix_g.rs", 1),
+    (
+        "crates/goose-exec/tests/it/distributed_fault_recovery.rs",
+        1,
+    ),
     ("crates/goose-exec/tests/it/memory_pool.rs", 1),
-    ("crates/goose-exec/tests/it/pull_shuffle.rs", 1),
     ("crates/goose-exec/tests/it/work_lease_and_dag.rs", 2),
     ("crates/goose-exec/tests/speculative_execution.rs", 3),
     (
@@ -457,10 +486,6 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
     ),
     (
         "crates/goose-exec/tests/unit/engine/pipeline_scan_timer_tests.rs",
-        3,
-    ),
-    (
-        "crates/goose-exec/tests/unit/engine/pipeline_union_tests.rs",
         3,
     ),
     ("crates/goose-exec/tests/unit/operators/hash_join.rs", 1),

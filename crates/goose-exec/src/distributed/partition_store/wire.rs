@@ -182,11 +182,15 @@ pub(crate) fn encode_remote_block(
 /// starting `byte_offset` lies in `[start_offset, end_offset)`.
 pub(crate) fn decode_remote_block_slice(
     block: Vec<u8>,
+    charge: crate::MemoryReservation,
     start_offset: u64,
     end_offset: u64,
 ) -> Result<Vec<ChunkPayload>, DistributedError> {
-    let block = Arc::new(block);
-    let bytes = block.as_slice();
+    let block: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(RemoteBlock {
+        bytes: block,
+        _charge: charge,
+    });
+    let bytes = block.as_ref().as_ref();
     if bytes.len() < 4 {
         return Err(DistributedError::data_corruption(
             "Truncated remote shuffle overflow block header",
@@ -218,10 +222,11 @@ pub(crate) fn decode_remote_block_slice(
             ));
         }
         if chunk_offset >= start_offset && chunk_offset < end_offset {
-            out.push(ChunkPayload::from_owner(RemoteBlockSlice {
-                block: Arc::clone(&block),
-                range: cursor..end,
-            }));
+            out.push(ChunkPayload::from_arc_slice(
+                Arc::clone(&block),
+                cursor,
+                chunk_len,
+            ));
         }
         cursor = end;
     }
@@ -233,14 +238,14 @@ pub(crate) fn decode_remote_block_slice(
     Ok(out)
 }
 
-struct RemoteBlockSlice {
-    block: Arc<Vec<u8>>,
-    range: std::ops::Range<usize>,
+struct RemoteBlock {
+    bytes: Vec<u8>,
+    _charge: crate::MemoryReservation,
 }
 
-impl AsRef<[u8]> for RemoteBlockSlice {
+impl AsRef<[u8]> for RemoteBlock {
     fn as_ref(&self) -> &[u8] {
-        &self.block[self.range.clone()]
+        &self.bytes
     }
 }
 

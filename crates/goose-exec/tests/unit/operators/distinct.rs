@@ -88,7 +88,7 @@ fn partitioned_set_stream_reports_rows_before_replay() {
         batch_size: 8,
     };
     let input = input.finish().unwrap();
-    let parts = op.partition(&input, 1).unwrap();
+    let parts = op.partition_consuming(input, 1).unwrap();
     assert_eq!(parts.iter().map(|part| part.num_rows()).sum::<usize>(), 64);
     for part in parts {
         let rows = part.num_rows();

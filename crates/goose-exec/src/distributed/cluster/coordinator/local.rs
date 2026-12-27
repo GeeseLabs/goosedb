@@ -14,6 +14,8 @@
 
 //! In-process multi-worker stage executor sharing the distributed stage graph.
 
+use parking_lot::Mutex;
+
 use crate::DistributedError;
 use crate::ExecError;
 use crate::ExecutionConfig;
@@ -39,13 +41,16 @@ use crate::distributed::cluster::coordinator::constrain_custom_sink_stage;
 use crate::distributed::cluster::coordinator::rpc::map_workers;
 use crate::distributed::cluster::coordinator::run_staged_sink;
 use crate::distributed::cluster::coordinator::runtime_for_sink;
+use crate::distributed::cluster::exchange_stream::LocalExchange;
 use crate::distributed::cluster::exchange_stream::StageInboxes;
-use crate::distributed::cluster::exchange_stream::read_exchange;
 use crate::distributed::cluster::worker_stage_sample;
 use crate::engine::BoundedBatchCollector;
+use crate::engine::RootOutput;
 use crate::execute_physical_plan;
+use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::CompiledPartitioning;
-use crate::spill_arbiter::CheckCancelled;
+use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::SpillableBatchBuffer;
 
 /// Local and TCP stages consume the same graph, with local inboxes preserving
 /// each shared producer's worker ownership.
@@ -130,15 +135,34 @@ impl LocalStages<'_> {
             .as_ref()
             .filter(|(_, _, track)| *track)
             .map(|_| Arc::new(AtomicBool::new(false)));
-        let emitted_rows = std::sync::atomic::AtomicU64::new(0);
-        let exchange = outgoing.as_ref().map(|(eid, part, _)| {
-            let mut compiled =
-                CompiledPartitioning::new(part).with_pool(Some(&self.state.coordinator_pool));
-            if let Some(flag) = &seen_null_key {
-                compiled = compiled.with_null_key_tracker(Arc::clone(flag));
-            }
-            (*eid, part, compiled)
+        let emitted_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let workers = self.workers;
+        let pool = &self.state.coordinator_pool;
+        let metrics = OperatorMetrics::new_arc();
+        let buffer = || {
+            SpillableBatchBuffer::new(
+                Some(pool.clone()),
+                self.state.local_spill.clone(),
+                metrics.clone(),
+                "Local exchange",
+            )
+            .split_budget(workers)
+        };
+        let destinations = outgoing.as_ref().map(|_| {
+            Arc::new(
+                (0..workers)
+                    .map(|_| Mutex::new(buffer()))
+                    .collect::<Vec<_>>(),
+            )
         });
+        let partitioner = outgoing.as_ref().map(|(_, part, _)| {
+            let mut compiled = CompiledPartitioning::new(part).with_pool(Some(pool));
+            if let Some(flag) = &seen_null_key {
+                compiled = compiled.with_null_key_tracker(flag.clone());
+            }
+            Arc::new(compiled)
+        });
+        let collected = Arc::new(Mutex::new(BoundedBatchCollector::new(pool.clone())));
         let exchange_membership_facts: Arc<
             HashMap<u64, crate::operators::subquery_join::BuildDomainFacts>,
         > = {
@@ -162,11 +186,13 @@ impl LocalStages<'_> {
                 self.state.cancelled.clone(),
             ));
             ctx.parent_cancelled = self.state.parent_cancelled;
+            ctx.memory_pool = Some(pool.clone());
+            ctx.spill_runtime = self.state.local_spill.clone();
             ctx.worker_shard = Some((wid, n));
             ctx.stage_split_policy = Some(split_policy.clone());
             ctx.exchange_stream_override = Some(build_in_process_exchange_override(
-                &sources.exchanges,
-                &self.inboxes,
+                self.inboxes.clone(),
+                self.state,
                 wid,
             ));
             ctx.exchange_membership_facts = Arc::clone(&exchange_membership_facts);
@@ -174,10 +200,50 @@ impl LocalStages<'_> {
                 ctx.sink_runtime = Some(rt.clone());
                 ctx.staged_sink = Some(crate::engine::StagedSinkContext::new(id.to_owned()));
             }
-            let (mut batches, profile) =
-                match self.output.filter(|_| outgoing.is_none() && sink.is_none()) {
-                    Some(output) => crate::engine::execute_to_output(plan, &ctx, output)?,
-                    None => execute_physical_plan(plan, &ctx)?,
+            let (_, profile) =
+                if let (Some((eid, part, _)), Some(destinations)) = (&outgoing, &destinations) {
+                    let destinations = destinations.clone();
+                    let owner = eid & SHARED_EXCHANGE != 0
+                        && matches!(part, Partitioning::RoundRobin(_))
+                        && n == workers;
+                    let partitioner = partitioner.clone().unwrap();
+                    let cancelled = self.state.cancelled.clone();
+                    let parent = self.state.local_parent.clone();
+                    let emitted_rows = emitted_rows.clone();
+                    let seen = seen_null_key.clone();
+                    let rr = Default::default();
+                    let output: RootOutput = Arc::new(move |batch| {
+                        if seen.is_some() {
+                            emitted_rows.fetch_add(batch.active_rows() as u64, Ordering::Relaxed);
+                        }
+                        if owner {
+                            return destinations[wid].lock().push(batch);
+                        }
+                        partitioner.scatter_batch_compiled(
+                            batch,
+                            workers,
+                            &rr,
+                            0,
+                            &|| {
+                                crate::operators::check_cancelled(
+                                    Some(&cancelled),
+                                    parent.as_deref(),
+                                    "Job cancelled",
+                                )
+                            },
+                            |target, batch| destinations[target].lock().push(batch),
+                        )
+                    });
+                    crate::engine::execute_to_output(plan, &ctx, &output)?
+                } else if sink.is_some() {
+                    execute_physical_plan(plan, &ctx)?
+                } else {
+                    let batches = collected.clone();
+                    let output: RootOutput = self
+                        .output
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(move |batch| batches.lock().extend([batch])));
+                    crate::engine::execute_to_output(plan, &ctx, &output)?
                 };
             let root = profile
                 .root
@@ -188,49 +254,38 @@ impl LocalStages<'_> {
                 &root,
                 profile.peak_memory_bytes,
             );
-            if let Some((eid, part, compiled)) = &exchange {
-                if seen_null_key.is_some() {
-                    let rows: u64 = batches.iter().map(|b| b.active_rows() as u64).sum();
-                    emitted_rows.fetch_add(rows, Ordering::Relaxed);
-                }
-                if eid & SHARED_EXCHANGE != 0
-                    && matches!(part, Partitioning::RoundRobin(_))
-                    && n == self.workers
-                {
-                    self.inboxes
-                        .lock()
-                        .entry((wid, *eid))
-                        .or_default()
-                        .append(&mut batches);
-                } else {
-                    route_batches(
-                        compiled,
-                        self.workers,
-                        *eid,
-                        &self.inboxes,
-                        batches.drain(..),
-                        &|| ctx.check_cancelled(),
-                    )?;
-                }
-            }
             let outcomes = ctx
                 .staged_sink
                 .map(|s| std::mem::take(&mut *s.outcomes.lock()))
                 .unwrap_or_default();
-            Ok((batches, outcomes, root, sample))
+            Ok((outcomes, root, sample))
         };
         let run = |wid| run(wid).map_err(|e| self.state.record_failure((*e).clone()));
         let results = map_workers(0..n, run);
-        let mut batches = BoundedBatchCollector::new(self.state.coordinator_pool.clone());
         let mut outcomes = Vec::new();
         let mut profiles = WorkerProfiles::default();
         for result in results {
-            let (rows, out, profile, sample) = result?;
-            if sink.is_none() {
-                batches.extend(rows).map_err(|e| (*e).clone())?;
-            }
+            let (out, profile, sample) = result?;
             outcomes.extend(out);
             profiles.merge(profile, sample);
+        }
+        if let (Some((eid, _, _)), Some(destinations)) = (&outgoing, destinations) {
+            let queues = Arc::into_inner(destinations).expect("stage workers joined");
+            for (target, queue) in queues.into_iter().enumerate() {
+                let stream = queue.into_inner().finish().map_err(|e| (*e).clone())?;
+                let inbox = if eid & SHARED_EXCHANGE != 0 {
+                    LocalExchange::Shared(
+                        stream
+                            .into_replayable(buffer(), &|| {
+                                self.state.check_aborted().map_err(exn::Exn::new)
+                            })
+                            .map_err(|e| (*e).clone())?,
+                    )
+                } else {
+                    LocalExchange::Once(stream)
+                };
+                self.inboxes.lock().insert((target, *eid), inbox);
+            }
         }
         if let Some((eid, _, true)) = &outgoing
             && let Some(flag) = &seen_null_key
@@ -243,67 +298,79 @@ impl LocalStages<'_> {
                 ),
             );
         }
+        let mut profile = profiles.finish(self.state, stage, start)?;
+        let exchange_metrics = metrics.snapshot();
+        profile.metrics.spilled_bytes += exchange_metrics.spilled_bytes;
+        profile.metrics.spill_files += exchange_metrics.spill_files;
+        self.state.record_stage_peak(pool.peak_bytes() as u64);
         Ok((
-            batches.into_batches(),
-            profiles.finish(self.state, stage, start)?,
+            Arc::into_inner(collected)
+                .expect("stage workers joined")
+                .into_inner()
+                .into_batches(),
+            profile,
             outcomes,
         ))
     }
 }
 
-pub fn route_batches(
-    compiled: &CompiledPartitioning<'_>,
-    workers: usize,
-    exchange_id: u64,
-    inboxes: &StageInboxes,
-    batches: impl Iterator<Item = RowVector>,
-    check: CheckCancelled<'_>,
-) -> exn::Result<(), ExecError> {
-    let rr = Default::default();
-    for batch in batches {
-        for (target, batch) in compiled.partition_batch_compiled(batch, workers, &rr, check)? {
-            inboxes
-                .lock()
-                .entry((target, exchange_id))
-                .or_default()
-                .push(batch);
-        }
-    }
-    Ok(())
+struct LocalReader {
+    stream: BatchStream,
+    pool: Arc<crate::MemoryPool>,
+    cancelled: Arc<AtomicBool>,
+    parent: Option<Arc<AtomicBool>>,
 }
 
-struct VecExchangeStream {
-    batches: parking_lot::Mutex<std::collections::VecDeque<RowVector>>,
-}
-
-impl crate::engine::ExchangeBatchStream for VecExchangeStream {
+impl crate::engine::ExchangeBatchStream for LocalReader {
     fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
-        Ok(self.batches.lock().pop_front())
+        let check = || {
+            crate::operators::check_cancelled(
+                Some(&self.cancelled),
+                self.parent.as_deref(),
+                "Job cancelled",
+            )
+        };
+        Ok(self
+            .stream
+            .next_charged_batch_checking(Some(self.pool.clone()), "Local exchange", &check)?
+            .map(|(batch, _)| batch))
     }
 }
 
-pub(super) fn build_in_process_exchange_override(
-    needed: &[u64],
-    inboxes: &StageInboxes,
+fn build_in_process_exchange_override(
+    inboxes: StageInboxes,
+    state: &StageExchanges<'_>,
     wid: usize,
 ) -> crate::engine::ExchangeStreamOverride {
-    let ex_map: HashMap<u64, Vec<RowVector>> = {
-        let mut guard = inboxes.lock();
-        needed
-            .iter()
-            .map(|&eid| (eid, read_exchange(&mut guard, (wid, eid), eid)))
-            .collect()
-    };
-    let ex_arc = Arc::new(ex_map);
+    let pool = state.coordinator_pool.clone();
+    let cancelled = state.cancelled.clone();
+    let parent = state.local_parent.clone();
     Arc::new(move |node| {
-        if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node {
-            let batches = ex_arc.get(exchange_id).cloned().unwrap_or_default();
-            let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(VecExchangeStream {
-                batches: parking_lot::Mutex::new(batches.into()),
-            });
-            Ok(Some(stream))
-        } else {
-            Ok(None)
-        }
+        let PhysicalPlan::ExchangeSource {
+            exchange_id,
+            schema,
+            ..
+        } = node
+        else {
+            return Ok(None);
+        };
+        let key = (wid, *exchange_id);
+        let mut inboxes = inboxes.lock();
+        let stream = match inboxes.get(&key) {
+            Some(LocalExchange::Shared(rows)) => rows.reader(Arc::new(schema.clone())),
+            Some(LocalExchange::Once(_)) => {
+                let Some(LocalExchange::Once(stream)) = inboxes.remove(&key) else {
+                    unreachable!()
+                };
+                stream
+            }
+            None => BatchStream::default(),
+        };
+        Ok(Some(Arc::new(LocalReader {
+            stream,
+            pool: pool.clone(),
+            cancelled: cancelled.clone(),
+            parent: parent.clone(),
+        })))
     })
 }

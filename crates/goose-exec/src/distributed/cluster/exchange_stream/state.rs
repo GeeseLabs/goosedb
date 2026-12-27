@@ -22,11 +22,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_ir::Partitioning;
-use goose_vector::RowVector;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
-use super::super::SHARED_EXCHANGE;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::PreSerializedDirectory;
 use crate::distributed::protocol::BucketStat;
@@ -159,6 +157,8 @@ impl CompletedExchange {
 }
 
 pub struct StageExchanges<'a> {
+    pub(in crate::distributed::cluster) local_parent: Option<Arc<AtomicBool>>,
+    pub(in crate::distributed::cluster) local_spill: Option<Arc<dyn goose_vector::SpillRuntime>>,
     pub(in crate::distributed::cluster) coordinator_pool: Arc<MemoryPool>,
     pub(in crate::distributed::cluster) filter_state: Mutex<MemoryReservation>,
     pub(in crate::distributed::cluster) static_progress: Mutex<HashMap<String, [u64; 5]>>,
@@ -214,6 +214,8 @@ impl<'a> StageExchanges<'a> {
                 Some(filter_pool),
                 "Exchange filters",
             )),
+            local_parent: None,
+            local_spill: None,
             coordinator_pool,
             catalog,
             static_progress: Mutex::default(),
@@ -369,17 +371,5 @@ impl<'a> StageExchanges<'a> {
         drop(failure);
         self.cancelled.store(true, Ordering::Release);
         (recorded, first)
-    }
-}
-
-pub(in crate::distributed::cluster) fn read_exchange<K: std::hash::Hash + Eq>(
-    inbox: &mut HashMap<K, Vec<RowVector>>,
-    key: K,
-    exchange_id: u64,
-) -> Vec<RowVector> {
-    if exchange_id & SHARED_EXCHANGE != 0 {
-        inbox.get(&key).cloned().unwrap_or_default()
-    } else {
-        inbox.remove(&key).unwrap_or_default()
     }
 }

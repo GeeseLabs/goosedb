@@ -34,6 +34,7 @@ use goose_vector::RuntimeFilterKind;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 use goose_vector::Vector;
+use goose_vector::source::PrefetchLimit;
 use parking_lot::Mutex;
 
 use super::Rank;
@@ -349,6 +350,7 @@ struct LeasedFileCursor {
     morsel_size: usize,
     target_drivers: usize,
     total_files: usize,
+    prefetch_limit: usize,
     client: DynamicWorkLeaseClient<u32>,
     buffered: Mutex<VecDeque<IoMorsel>>,
     estimated: usize,
@@ -362,9 +364,11 @@ impl MorselCursor for LeasedFileCursor {
     fn next(
         &self,
         _driver: usize,
-        _max_window_bytes: usize,
+        max_window_bytes: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
+        // Claims can run on a different driver after the planner scope has ended.
+        let _prefetch = PrefetchLimit::enter(self.prefetch_limit.min(max_window_bytes));
         loop {
             if cancelled() {
                 return Err(exn::Exn::new(IoError::new(
@@ -433,7 +437,7 @@ pub fn build_scan_source(
         .memory_pool
         .as_ref()
         .filter(|p| p.is_bounded())
-        .map(|p| goose_vector::source::PrefetchLimit::enter(p.limit_bytes() / 8));
+        .map(|p| PrefetchLimit::enter(p.limit_bytes() / 8));
     for set in &spec.key_sets {
         if let Some(filter) = runtime_filter_from_scan_key_set(spec.schema.field(set.slot), set) {
             // Local join IDs start at one. Zero marks a completed exchange in scan feedback.
@@ -622,6 +626,7 @@ pub fn build_scan_source(
                     morsel_size,
                     target_drivers,
                     total_files: lease.total_units as usize,
+                    prefetch_limit: PrefetchLimit::current(),
                     client,
                     buffered: Mutex::new(VecDeque::new()),
                     estimated: lease.initial_units.len().max(1),

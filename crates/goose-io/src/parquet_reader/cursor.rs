@@ -36,6 +36,7 @@ use goose_vector::MorselBatchCursor;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use object_fetch::FetchedPayloadCol;
 use object_fetch::PayloadRequest;
@@ -107,6 +108,50 @@ impl MorselBatchCursor for VecBatchCursor {
         } else {
             self._release.release_now();
             Ok(MorselPoll::Done)
+        }
+    }
+}
+
+struct NestedCursor {
+    reader: goose_parquet::variant::ArrowDecoder,
+    deletes: Option<Arc<roaring::RoaringTreemap>>,
+    pending: Option<(RowVector, usize, EvalScratchGuard)>,
+    max_window_bytes: usize,
+    release: TicketReleaseOnDrop,
+}
+
+impl MorselBatchCursor for NestedCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        loop {
+            let (batch, offset, mut charge) = if let Some(pending) = self.pending.take() {
+                pending
+            } else {
+                let deleted = |row| self.deletes.as_ref().is_some_and(|set| set.contains(row));
+                let Some((batch, charge)) = self.reader.next_batch(
+                    self.deletes
+                        .as_ref()
+                        .map(|_| &deleted as &dyn Fn(u64) -> bool),
+                )?
+                else {
+                    self.release.release_now();
+                    return Ok(MorselPoll::Done);
+                };
+                (batch, 0, charge)
+            };
+            let n = take_window_rows(&batch, offset, batch.num_rows, self.max_window_bytes);
+            let window = if n == batch.num_rows {
+                charge.transfer_to_scope();
+                batch
+            } else {
+                let slice = batch.slice(offset, n);
+                if offset + n < batch.num_rows {
+                    self.pending = Some((batch, offset + n, charge));
+                }
+                slice
+            };
+            if window.active_rows() != 0 {
+                return Ok(MorselPoll::Batch(window));
+            }
         }
     }
 }
@@ -281,17 +326,24 @@ pub(super) fn open_planned_parquet_cursor(
         {
             (native_morsel, native_indices, None)
         } else {
-            let batches = crate::parquet_variant::read_nested_parquet_morsel(
+            let reader = crate::parquet_variant::open_arrow_rows(
                 &morsel,
-                &meta,
-                arrow_cache,
-                &proj_indices,
-                &proj_schema,
-                b_size,
+                &goose_parquet::variant::ArrowReadSpec {
+                    metadata: &meta,
+                    cache: arrow_cache.map(|cache| &cache.inner),
+                    proj_indices: &proj_indices,
+                    proj_schema: &proj_schema,
+                    batch_size: b_size,
+                    selected: None,
+                },
+                max_window_bytes,
             )?;
-            return Ok(Box::new(VecBatchCursor {
-                batches: batches.into(),
-                _release: release,
+            return Ok(Box::new(NestedCursor {
+                reader,
+                deletes: morsel.delete_positions,
+                pending: None,
+                max_window_bytes,
+                release,
             }));
         }
     } else {

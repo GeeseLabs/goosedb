@@ -60,7 +60,7 @@ pub(super) fn install(
         local.state.single.lock().insert(id);
     }
     let rr = Default::default();
-    let mut inboxes = local.inboxes.lock();
+    let mut inputs = vec![Vec::new(); local.workers];
     for (row_id, row) in input.iter().enumerate() {
         let columns = row
             .iter()
@@ -74,7 +74,7 @@ pub(super) fn install(
                 !std::mem::replace(&mut seen[worker], true),
                 "duplicate input replica ({row_id}, {worker})"
             );
-            inboxes.entry((worker, id)).or_default().push(batch);
+            inputs[worker].push(batch);
         }
         let expected = if *part == Partitioning::Broadcast {
             local.workers
@@ -85,6 +85,14 @@ pub(super) fn install(
             seen.into_iter().filter(|v| *v).count(),
             expected,
             "input row {row_id}"
+        );
+    }
+    for (worker, batches) in inputs.into_iter().enumerate() {
+        local.inboxes.lock().insert(
+            (worker, id),
+            LocalExchange::Once(
+                goose_exec::test_utils::spill_buffer::BatchStream::from_references(batches),
+            ),
         );
     }
     source

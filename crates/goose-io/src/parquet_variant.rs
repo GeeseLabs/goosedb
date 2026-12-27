@@ -113,27 +113,6 @@ pub(crate) fn native_scalar_layout(
     Some((native, native_projection))
 }
 
-/// Decodes a Parquet morsel containing nested (`STRUCT`/`LIST`/`MAP`) columns via
-/// `ParquetRecordBatchReaderBuilder`, converting nested Arrow arrays into `FlatVector::Variant`.
-pub(crate) fn read_nested_parquet_morsel(
-    morsel: &ParquetMorsel,
-    metadata: &ParquetMetaData,
-    cache: Option<&ArrowScanCache>,
-    proj_indices: &[usize],
-    proj_schema: &Arc<Schema>,
-    batch_size: usize,
-) -> exn::Result<Vec<RowVector>, IoError> {
-    read_arrow_rows(
-        morsel,
-        metadata,
-        cache,
-        proj_indices,
-        proj_schema,
-        batch_size,
-        None,
-    )
-}
-
 pub(crate) fn read_arrow_rows(
     morsel: &ParquetMorsel,
     metadata: &ParquetMetaData,
@@ -143,12 +122,31 @@ pub(crate) fn read_arrow_rows(
     batch_size: usize,
     selected: Option<&[u32]>,
 ) -> exn::Result<Vec<RowVector>, IoError> {
+    if selected.is_some_and(<[u32]>::is_empty) {
+        return Ok(Vec::new());
+    }
+    let spec = variant::ArrowReadSpec {
+        metadata,
+        cache: cache.map(|cache| &cache.inner),
+        proj_indices,
+        proj_schema,
+        batch_size,
+        selected,
+    };
     let deleted = |row| {
         morsel
             .delete_positions
             .as_ref()
-            .is_some_and(|positions| positions.contains(row))
+            .is_some_and(|set| set.contains(row))
     };
+    open_arrow_rows(morsel, &spec, usize::MAX)?.collect(Some(&deleted))
+}
+
+pub(crate) fn open_arrow_rows(
+    morsel: &ParquetMorsel,
+    spec: &variant::ArrowReadSpec<'_>,
+    max_window_bytes: usize,
+) -> exn::Result<variant::ArrowDecoder, IoError> {
     let rows = variant::ArrowRows {
         row_group_idx: morsel.row_group_idx,
         start_row_in_rg: morsel.start_row_in_rg,
@@ -158,12 +156,8 @@ pub(crate) fn read_arrow_rows(
         runtime_filters: &morsel.runtime_filters,
         scan_filters: &morsel.scan_filters,
         struct_leaf_paths: morsel.struct_leaf_paths.as_deref(),
-        delete_positions: morsel
-            .delete_positions
-            .as_ref()
-            .map(|_| &deleted as &dyn Fn(u64) -> bool),
+        delete_positions: None,
     };
-    let cache = cache.map(|cache| &cache.inner);
     if let Some(os_ctx) = morsel.object_store.as_deref() {
         if let Some(t) = os_ctx.prefetch_ticket.as_ref() {
             t.release();
@@ -174,7 +168,7 @@ pub(crate) fn read_arrow_rows(
             os_ctx.file_len,
         )
         .with_small_chunks(
-            metadata
+            spec.metadata
                 .row_group(morsel.row_group_idx)
                 .columns()
                 .iter()
@@ -188,30 +182,14 @@ pub(crate) fn read_arrow_rows(
                     Some(crate::ByteRange::new(start, len))
                 }),
         );
-        let spec = variant::ArrowReadSpec {
-            metadata,
-            cache,
-            proj_indices,
-            proj_schema,
-            batch_size,
-            selected,
-        };
-        return variant::read_arrow_rows(chunk_reader, &rows, &spec);
+        return variant::open_arrow_rows(chunk_reader, &rows, spec, max_window_bytes);
     }
 
     let pread = match &morsel.pread_file {
         Some(pread) => pread.clone(),
         None => crate::pread::PreadFile::open(&crate::local_path_from_location(&morsel.file_key)?)?,
     };
-    let spec = variant::ArrowReadSpec {
-        metadata,
-        cache,
-        proj_indices,
-        proj_schema,
-        batch_size,
-        selected,
-    };
-    variant::read_arrow_rows(pread, &rows, &spec)
+    variant::open_arrow_rows(pread, &rows, spec, max_window_bytes)
 }
 
 /// Converts a `serde_json::Value` directly into a Goose binary [`goose_ir::VariantValue`].

@@ -669,6 +669,7 @@ async fn sparse_holes_singleflight_admission_and_warm_recovery() {
         assert_eq!(result.as_ref(), &[5; 8]);
     }
     drop(publish);
+    cache.wait_for_scan_refills().await;
     assert_eq!(
         inner.metrics_ref().snapshot().get_requests,
         4,
@@ -687,6 +688,7 @@ async fn sparse_holes_singleflight_admission_and_warm_recovery() {
             .as_ref(),
         &bytes[8 * block..40 * block]
     );
+    cache.wait_for_scan_refills().await;
     // Sequentially publish more than L1 capacity, then reread those scan
     // blocks. The second pass must actually hit disk while the footer stays hot.
     for i in 8..40 {

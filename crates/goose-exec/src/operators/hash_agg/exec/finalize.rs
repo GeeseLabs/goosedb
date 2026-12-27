@@ -23,6 +23,7 @@ use super::super::adaptive::AdaptiveState;
 use super::super::adaptive::DriverAggState;
 use super::super::shared;
 use super::super::slot::ColumnarAccs;
+use crate::MemoryReservation;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggExec;
 
@@ -55,9 +56,9 @@ impl HashAggExec {
         self.finalize_with_sink(driver_states, num_drivers, batch_size, None)
     }
 
-    pub(super) fn finalize_radix(
+    fn finalize_radix(
         &self,
-        driver_states: Vec<DriverAggState>,
+        inputs: (Vec<DriverAggState>, Vec<MemoryReservation>),
         num_drivers: usize,
         batch_size: usize,
         sink: Option<super::super::FinalGroupSink<'_>>,
@@ -77,7 +78,7 @@ impl HashAggExec {
             mode: &self.mode,
             batch_size,
         };
-        shared::finalize_radix(driver_states, &params)
+        shared::finalize_radix(inputs.0, &params, inputs.1)
     }
 
     pub(crate) fn finalize_with_sink(
@@ -100,6 +101,25 @@ impl HashAggExec {
     pub fn finish_groups(
         &self,
         driver_states: Vec<DriverAggState>,
+        num_drivers: usize,
+        batch_size: usize,
+        sink: Option<super::super::FinalGroupSink<'_>>,
+        pool: Option<&Arc<crate::MemoryPool>>,
+        spill: Option<&super::super::spill::AggSpillCoordinator>,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        self.finish_reserved_groups(
+            (driver_states, Vec::new()),
+            num_drivers,
+            batch_size,
+            sink,
+            pool,
+            spill,
+        )
+    }
+
+    pub(crate) fn finish_reserved_groups(
+        &self,
+        (driver_states, charges): (Vec<DriverAggState>, Vec<MemoryReservation>),
         num_drivers: usize,
         batch_size: usize,
         sink: Option<super::super::FinalGroupSink<'_>>,
@@ -164,17 +184,12 @@ impl HashAggExec {
                         let ok = base.merge_from(&other);
                         debug_assert!(ok);
                     }
-                    let batches = base.emit_batches(&self.output_schema, &self.mode, batch_size)?;
-                    if let Some(consume) = sink {
-                        let mut out = Vec::new();
-                        for b in batches {
-                            if let Some(kept) = consume(b)? {
-                                out.push(kept);
-                            }
-                        }
-                        return Ok(out);
-                    }
-                    return Ok(batches);
+                    return base.emit_final_batches(
+                        &self.output_schema,
+                        &self.mode,
+                        batch_size,
+                        sink,
+                    );
                 }
                 // Incompatible dictionaries across drivers: reconstruct `driver_states` and
                 // migrate losslessly to `Row`.
@@ -197,18 +212,28 @@ impl HashAggExec {
             .iter()
             .any(|st| matches!(st, DriverAggState::Radix(_)))
         {
-            self.finalize_radix(driver_states, num_drivers, batch_size, sink, pool, spill)?
+            self.finalize_radix(
+                (driver_states, charges),
+                num_drivers,
+                batch_size,
+                sink,
+                pool,
+                spill,
+            )?
         } else {
             macro_rules! finalize_variant {
                 ($variant:ident) => {
                     AdaptiveState::finalize_all(
-                        driver_states
-                            .into_iter()
-                            .map(|st| match st {
-                                DriverAggState::$variant(s) => s,
-                                _ => unreachable!(),
-                            })
-                            .collect(),
+                        (
+                            driver_states
+                                .into_iter()
+                                .map(|st| match st {
+                                    DriverAggState::$variant(s) => s,
+                                    _ => unreachable!(),
+                                })
+                                .collect(),
+                            charges,
+                        ),
                         self,
                         spill,
                         num_drivers,

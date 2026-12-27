@@ -37,6 +37,7 @@ pub use dml::DmlKind;
 pub use dml::DmlOutcome;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
+use goose_exec::flow::FlowSink;
 use goose_io::SinkCommitSummary;
 use goose_io::TableSource;
 use goose_ir::LogicalPlan;
@@ -246,6 +247,29 @@ impl Default for SessionContext {
     }
 }
 
+const FLOW_SINK: FlowSink = FlowSink {
+    open: open_flow_trace,
+};
+
+// Claim each path atomically so concurrent queries never mix JSONL records or truncate a trace.
+fn open_flow_trace(path: &Path) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static NEXT_SUFFIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut candidate = path.to_owned();
+    loop {
+        match std::fs::File::create_new(&candidate) {
+            Ok(file) => return Ok(Box::new(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
+                let suffix = NEXT_SUFFIX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                candidate = path.with_added_extension(suffix.to_string());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 impl SessionContext {
     pub fn new() -> Self {
         Self::with_config(ExecutionConfig::default())
@@ -260,6 +284,7 @@ impl SessionContext {
         crate::register_allocator_purge_hook();
         let optimizer = Self::optimizer_for(&config);
         let global = goose_ir::GlobalContext::current();
+        global.extension_or_init(|_| FLOW_SINK);
         Self {
             catalog_filter: None,
             catalog_suggestions: true,
@@ -372,6 +397,7 @@ impl SessionContext {
 
     /// Uses explicit host inputs for subsequent operations on this session.
     pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
+        global.extension_or_init(|_| FLOW_SINK);
         self.global = global;
         self.clear_adhoc_sources();
         self

@@ -268,18 +268,6 @@ pub(super) fn build_merge_join_source(
     let (right_stream, rp) = crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
-    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
-    metrics.add_rows_in(
-        left_stream
-            .num_rows()
-            .saturating_add(right_stream.num_rows()) as u64,
-    );
-    metrics.add_batches_in(
-        left_stream
-            .num_batches()
-            .saturating_add(right_stream.num_batches()) as u64,
-    );
-
     let batches = crate::operators::merge_join::execute_merge_join(
         crate::operators::merge_join::MergeJoinSpec {
             left: left_stream,
@@ -298,20 +286,13 @@ pub(super) fn build_merge_join_source(
             spill: ctx.spill_runtime.clone(),
             metrics: Arc::clone(&metrics),
         },
-        &|| ctx.check_cancelled(),
-    )?;
-    metrics.add_rows_out(batches.num_rows() as u64);
-    metrics.add_batches_out(batches.num_batches() as u64);
-    metrics.add_wall_ns(
-        goose_ir::GlobalContext::current()
-            .monotonic_ns()
-            .saturating_sub(start_ns),
     );
+    // The batch driver polls this single-consumer stream only while its steps need rows.
     Ok(PipelineSource::Materialized {
         batches,
         schema: schema.clone(),
         metrics,
-        profile_kind: crate::ProfileOperatorKind::HashJoin,
+        profile_kind: crate::ProfileOperatorKind::SortMergeJoin,
         rf_meta: Default::default(),
         preserved_metrics: None,
         name: format!("SortMergeJoinExec ({join_type})"),

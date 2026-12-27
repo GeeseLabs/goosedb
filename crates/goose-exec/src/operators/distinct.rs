@@ -246,35 +246,7 @@ impl SetOperation<'_> {
         out.finish()
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn partition(
-        &self,
-        input: &BatchStream,
-        depth: u32,
-    ) -> exn::Result<Vec<BatchStream>, ExecError> {
-        let mut parts: Vec<_> = (0..8)
-            .map(|_| self.resources.collector(1).spill_output(true))
-            .collect();
-        self.visit(input, |b, h| {
-            let mut ids: [Vec<u32>; 8] = Default::default();
-            for (i, &hash) in h.iter().enumerate() {
-                let part = (goose_ir::hash::hash_u64(hash ^ u64::from(depth)) & 7) as usize;
-                ids[part].push(i as u32);
-            }
-            for (part, rows) in parts.iter_mut().zip(ids) {
-                if !rows.is_empty() {
-                    part.push(b.take(&rows))?;
-                }
-            }
-            Ok(())
-        })?;
-        parts
-            .into_iter()
-            .map(SpillableBatchBuffer::finish)
-            .collect()
-    }
-
-    fn partition_consuming(
+    pub fn partition_consuming(
         &self,
         input: BatchStream,
         depth: u32,

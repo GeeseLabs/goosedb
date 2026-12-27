@@ -35,17 +35,17 @@ use crate::memory_pool::MemoryReservation;
 use crate::spill_arbiter::CheckCancelled;
 
 /// Shared by all writers of one exchange. The partitioning owns the expressions.
-pub struct CompiledPartitioning<'a> {
-    partitioning: &'a Partitioning,
+pub struct CompiledPartitioning {
+    partitioning: Partitioning,
     pool: Option<Arc<MemoryPool>>,
     null_key_tracker: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub keys: Vec<PreparedValue>,
 }
 
-impl<'a> CompiledPartitioning<'a> {
-    pub fn new(partitioning: &'a Partitioning) -> Self {
+impl CompiledPartitioning {
+    pub fn new(partitioning: &Partitioning) -> Self {
         Self {
-            partitioning,
+            partitioning: partitioning.clone(),
             pool: None,
             null_key_tracker: None,
             keys: match partitioning {
@@ -80,6 +80,7 @@ impl<'a> CompiledPartitioning<'a> {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn partition_batch_compiled(
         &self,
         batch: RowVector,
@@ -106,7 +107,7 @@ impl<'a> CompiledPartitioning<'a> {
     ) -> exn::Result<(), ExecError> {
         scatter(
             batch,
-            self.partitioning,
+            &self.partitioning,
             Some((self, prepaid)),
             n,
             rr,
@@ -160,7 +161,7 @@ pub fn scatter_batch(
 pub fn scatter(
     batch: RowVector,
     partitioning: &Partitioning,
-    compiled: Option<(&CompiledPartitioning<'_>, usize)>,
+    compiled: Option<(&CompiledPartitioning, usize)>,
     num_partitions: usize,
     rr_counter: &AtomicUsize,
     check: CheckCancelled<'_>,
@@ -432,13 +433,13 @@ struct BoundedScatter {
 // publication. Only this phase can be retried on a different representation.
 fn prepare_bounded(
     batch: &RowVector,
-    compiled: &CompiledPartitioning<'_>,
+    compiled: &CompiledPartitioning,
     num_partitions: usize,
     pool: &Arc<MemoryPool>,
     prepaid: usize,
     check: CheckCancelled<'_>,
 ) -> exn::Result<BoundedScatter, ExecError> {
-    let Partitioning::Hash(exprs, _) = compiled.partitioning else {
+    let Partitioning::Hash(exprs, _) = &compiled.partitioning else {
         unreachable!("only hash partitioning needs bounded scatter");
     };
     check()?;

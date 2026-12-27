@@ -414,3 +414,50 @@ fn nested_legacy_timestamps_reject_arrow_nanosecond_overflow() {
     assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn parquet_reader_nested_windows_obey_admission_and_byte_limit() {
+    struct Refuse;
+    impl goose_vector::eval_memory::EvalMemoryTracker for Refuse {
+        fn try_reserve(&self, _: usize) -> exn::Result<(), goose_vector::VectorError> {
+            Err(goose_vector::VectorError::new(
+                goose_ir::ErrorCode::MemoryLimitExceeded,
+                "no headroom",
+            )
+            .into())
+        }
+        fn release(&self, _: usize) {
+            panic!("failed reservation released")
+        }
+    }
+    let path = std::env::temp_dir().join(format!("{}.parquet", goose_io::new_run_id()));
+    write_nested_parquet_fixture(&path).unwrap();
+    let table = goose_io::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 128))
+        .unwrap();
+    assert_eq!(splits.len(), 1);
+    let mut reader = table
+        .open_morsel_cursor(&splits[0], 128, 1)
+        .unwrap()
+        .unwrap();
+    {
+        let _scope = goose_vector::eval_memory::EvalMemoryScope::enter(Arc::new(Refuse));
+        assert!(
+            matches!(reader.poll_next_batch(), Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+        );
+    }
+    let expected = table.read_morsel(&splits[0], 128).unwrap();
+    for i in 0..3 {
+        let goose_vector::MorselPoll::Batch(row) = reader.poll_next_batch().unwrap() else {
+            panic!("missing row")
+        };
+        assert_eq!(row.num_rows, 1);
+        assert_eq!(row.get_row(0), expected[0].get_row(i));
+    }
+    assert!(matches!(
+        reader.poll_next_batch().unwrap(),
+        goose_vector::MorselPoll::Done
+    ));
+    std::fs::remove_file(path).unwrap();
+}

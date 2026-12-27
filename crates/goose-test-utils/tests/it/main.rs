@@ -14,7 +14,12 @@
 
 mod dst_distributed;
 mod dst_smoke;
+mod exec_ir_regressions;
+mod exec_matrix_hardening;
+mod exec_optimizer_regressions;
+mod exec_topology_differential;
 mod iceberg_partitions;
+mod optimizer_exec_extensions;
 mod set_op_dedup;
 #[path = "../common/sql_logic.rs"]
 mod sql_logic;
