@@ -19,16 +19,28 @@
 //! to override the per-target case count; a failure prints the case number and input bytes.
 
 use goose_io::GooseWriteOptions;
+use goose_io::arrow_ipc::decode_batches_from_arrow_ipc;
+use goose_io::arrow_ipc::encode_batches_to_arrow_ipc;
 use goose_io::goose_format::file::GooseFileView;
 use goose_io::goose_format::file::GooseFileWriter;
 use goose_io::goose_format::paged::PageIndex;
+use goose_io::iceberg::decode_deletion_vector_v1;
+use goose_io::iceberg::encode_deletion_vector_v1;
+use goose_io::parquet_decoder::test_utils::thrift_scan::FastPageScanner;
+use goose_io::parquet_decoder::test_utils::thrift_scan::crc32_ieee;
+use goose_io::test_utils::parquet_reader::decode_parquet_footer_metadata;
+use goose_io::test_utils::parquet_reader::footer_length;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::variant::VariantValue;
+use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::fuzz;
 use goose_test_utils::fuzz::goose_file::Depth;
+use goose_vector::AlignedSlab;
+use goose_vector::GooseFrame;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -246,4 +258,94 @@ fn http_seed_requests() -> Vec<Vec<u8>> {
     .iter()
     .map(|request| request.as_bytes().to_vec())
     .collect()
+}
+
+fn sweep(seed: &[u8], at: usize, bomb: &[u8], decode: impl Fn(&[u8]) -> bool) {
+    assert!(decode(seed), "invalid seed {seed:02x?}");
+    let mut corrupt = seed.to_vec();
+    corrupt[at..at + bomb.len()].copy_from_slice(bomb);
+    assert!(
+        !decode(&corrupt),
+        "accepted oversized length at {at}: {corrupt:02x?}"
+    );
+    fuzz::malformed(seed, setting("GOOSE_FUZZ_SCALE", 1) as usize, decode);
+}
+
+#[test]
+fn malformed_variant_and_puffin_vectors() {
+    let variant = |data: &[u8]| VariantValue::from_bytes(data).is_ok();
+    for seed in fuzz::variant::corpus() {
+        fuzz::malformed(&seed, setting("GOOSE_FUZZ_SCALE", 1) as usize, variant);
+    }
+    sweep(
+        VariantValue::binary(b"abc").unwrap().as_bytes(),
+        0,
+        &[255; 4],
+        variant,
+    );
+
+    let dv = encode_deletion_vector_v1(&[0, 65536, 1 << 32]).unwrap();
+    sweep(&dv, 0, &[255; 4], |data| {
+        decode_deletion_vector_v1(data).is_ok()
+    });
+    // Recompute the envelope CRC to reach Roaring's bucket and container lengths.
+    sweep(&dv, 8, &[255; 8], |data| {
+        let mut blob = data.to_vec();
+        if blob.len() >= 20 {
+            let end = blob.len() - 4;
+            let crc = crc32_ieee(&blob[4..end]);
+            blob[end..].copy_from_slice(&crc.to_be_bytes());
+        }
+        decode_deletion_vector_v1(&blob).is_ok()
+    });
+}
+
+#[test]
+fn malformed_parquet_footer_and_page() {
+    // Compact Thrift FileMetaData with a required INT32 leaf and no row groups.
+    let mut file = b"PAR1\x15\x02\x19\x2c\x48\x01r\x15\x02\x00\x15\x02\x25\x00\x18\x01x\x00\x16\x00\x19\x0c\x00".to_vec();
+    let trailer = file.len();
+    file.extend_from_slice(&((trailer - 4) as u32).to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    sweep(&file, trailer, &[255; 4], |data| {
+        let len = data.len() as u64;
+        footer_length(data, len, String::new).is_ok()
+            && decode_parquet_footer_metadata(data.to_vec().into(), 0, len).is_ok()
+    });
+    // V1 PLAIN data page. Field 3 is the zigzag-encoded compressed size.
+    let page = [
+        0x15, 0, 0x15, 8, 0x15, 8, 0x2c, 0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0, 42, 0, 0, 0,
+    ];
+    sweep(&page, 5, &[0xfe, 0xff, 0xff, 0xff, 0x0f], |data| {
+        matches!(FastPageScanner::new(data).next_page(), Ok(Some(_)))
+    });
+}
+
+#[test]
+fn malformed_ipc_and_spill_frames() {
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let batch = row_batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(7), ScalarValue::Null(DataType::Int64)],
+            vec![
+                ScalarValue::Utf8("hello".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+        ],
+    );
+    let spill = GooseFrame::encode_batch(&batch);
+    sweep(&spill, 16, &[255; 4], |data| {
+        GooseFrame::mount_slab(AlignedSlab::from_slice(data)).is_ok()
+    });
+    sweep(&spill, 16, &[255; 4], |data| {
+        GooseFrame::mount_slab_trusted(AlignedSlab::from_slice(data)).is_ok()
+    });
+    let ipc = encode_batches_to_arrow_ipc(&schema, &[batch]).unwrap();
+    sweep(&ipc, 4, &i32::MAX.to_le_bytes(), |data| {
+        decode_batches_from_arrow_ipc(data).is_ok()
+    });
 }

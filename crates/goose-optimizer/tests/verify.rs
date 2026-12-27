@@ -28,10 +28,12 @@ use goose_ir::UnaryOp;
 use goose_ir::col_ref;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::TraceOptions;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::VerifyErrorKind;
 use goose_optimizer::verify::verify_canonical;
 use goose_optimizer::verify::verify_plan;
+use goose_optimizer::verify_plan_invariants;
 
 fn fields() -> [Field; 3] {
     [
@@ -306,4 +308,157 @@ fn standard_optimizer_enforces_final_canonicality_and_allows_without_canonicaliz
         .optimize(non_canonical)
         .unwrap();
     verify_plan(&skipped, Phase::Optimized).unwrap();
+}
+
+#[test]
+fn rewrites_preserve_output_contracts() {
+    let [a, b, _] = fields();
+    let nullable = project(col_ref(&a));
+    let mut required = nullable.clone();
+    if let LogicalPlan::Project { schema, .. } = &mut required {
+        schema.fields[0].nullable = false;
+    }
+    let check = |before: &LogicalPlan, after: &LogicalPlan| {
+        verify_plan_invariants(Some(before), after, Phase::Bound).map_err(|e| e.kind)
+    };
+    check(&nullable, &required).unwrap();
+    assert!(matches!(
+        check(&required, &nullable),
+        Err(VerifyErrorKind::SchemaNullability { .. })
+    ));
+    assert!(matches!(
+        check(&required, &scan()),
+        Err(VerifyErrorKind::SchemaWidth { .. })
+    ));
+    assert!(matches!(
+        check(&nullable, &project(col_ref(&b))),
+        Err(VerifyErrorKind::SchemaType { .. })
+    ));
+    if let LogicalPlan::Project { exprs, .. } = &mut required {
+        exprs[0] = Expr::Literal(ScalarValue::Null(DataType::Int64));
+    }
+    assert!(matches!(
+        check(&nullable, &required),
+        Err(VerifyErrorKind::SchemaNullability { .. })
+    ));
+}
+
+#[test]
+fn rewrites_require_bound_references() {
+    let outer = |id| Expr::OuterColumn {
+        id: ColumnId(id),
+        qualifier: None,
+        name: "a".into(),
+        data_type: DataType::Int64,
+        nullable: false,
+        depth: 1,
+    };
+    let nested = |id| Expr::ScalarSubquery(Box::new(project(outer(id))));
+    verify_plan_invariants(None, &project(nested(1)), Phase::Bound).unwrap();
+    let grouped = |id| {
+        let mut plan = project(Expr::ScalarSubquery(Box::new(project(goose_ir::sum(
+            outer(id),
+        )))));
+        if let LogicalPlan::Project { input, .. } = &mut plan {
+            **input = LogicalPlan::Aggregate {
+                input: Box::new(scan()),
+                group_exprs: vec![col_ref(&fields()[1])],
+                schema: Schema::new(vec![fields()[1].clone()]),
+                aggr_exprs: vec![],
+                default_groups: vec![],
+                grouping_sets: vec![],
+            };
+        }
+        plan
+    };
+    verify_plan_invariants(None, &grouped(1), Phase::Bound).unwrap();
+    assert!(verify_plan_invariants(None, &grouped(99), Phase::Bound).is_err());
+    for expr in [
+        col_ref(&fields()[0].clone().with_id(ColumnId(99))),
+        outer(1),
+        nested(99),
+    ] {
+        assert!(matches!(
+            verify_plan_invariants(None, &project(expr), Phase::Bound)
+                .unwrap_err()
+                .kind,
+            VerifyErrorKind::UnresolvedColumn { .. }
+        ));
+    }
+}
+
+#[test]
+fn disabling_multiple_rules_keeps_other_rewrites_active() {
+    let plan = LogicalPlan::Filter {
+        input: Box::new(scan()),
+        predicate: Expr::Literal(ScalarValue::Int64(1)).eq(col_ref(&fields()[0])),
+    };
+    let optimizer = Optimizer::with_rules(
+        vec![
+            Box::new(StaleSchema),
+            Box::new(goose_optimizer::rules::Canonicalize),
+            Box::new(goose_optimizer::rules::PredicatePushdown),
+        ],
+        1,
+    )
+    .with_disabled_rules([" stalesCHEMA ", "PREDICATEPUSHDOWN"]);
+    let options = TraceOptions::default()
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_facts(true);
+    let result = optimizer
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(matches!(result.plan, LogicalPlan::Filter { .. }));
+    verify_canonical(&result.plan).unwrap();
+    insta::assert_snapshot!(result.render_trace(&options), @r"
+    == Initial Logical Plan == [verify: ok]
+    Filter: (1 = a)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+
+    == Optimization Passes ==
+    [main iter 0] StaleSchema (skipped) -- why-not: skipped via --without-rule
+    [main iter 0] Canonicalize (APPLIED) [verify: ok]
+    Filter: (a = 1)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+    [main iter 0] PredicatePushdown (skipped) -- why-not: skipped via --without-rule
+
+    == Final Logical Plan == [verify: ok]
+    Filter: (a = 1)
+    │ facts: const={a=1}, not_null=[a]
+    └─ TableScan: t projection=[*]
+    ");
+}
+
+#[test]
+fn rule_environment() {
+    // Each subprocess gets a fresh GlobalContext without changing other tests' environment.
+    if let Some(expected) = goose_ir::GlobalContext::global().env_var("GOOSE_TEST_RULE_OUTCOME") {
+        let actual = Optimizer::with_rules(vec![Box::new(StaleSchema)], 1).optimize(scan());
+        match expected.as_str() {
+            "skipped" => assert_eq!(actual.unwrap(), scan()),
+            "unchecked" => assert!(matches!(actual.unwrap(), LogicalPlan::Project { .. })),
+            _ => assert!(actual.unwrap_err().to_string().contains("StaleSchema")),
+        }
+        return;
+    }
+    for (verify, disabled, expected) in [
+        ("true", "other, staleSCHEMA ", "skipped"),
+        ("1", "", "rejected"),
+        ("0", "", "unchecked"),
+        ("false", "", "unchecked"),
+    ] {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rule_environment"])
+                .env("GOOSE_TEST_RULE_OUTCOME", expected)
+                .env("GOOSE_VERIFY_EACH_RULE", verify)
+                .env("GOOSE_OPT_DISABLE", disabled)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 }

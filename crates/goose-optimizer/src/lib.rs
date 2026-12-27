@@ -27,8 +27,10 @@ pub mod test_utils;
 
 use std::fmt::Write;
 
+use goose_ir::GlobalContext;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
+use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
@@ -41,6 +43,7 @@ pub use trace::OptimizerStage;
 pub use trace::RuleTraceEntry;
 pub use trace::TraceOptions;
 pub use trace::VerifyStatus;
+pub use verify::verify_plan_invariants;
 
 use crate::rules::Canonicalize;
 use crate::rules::ConstantFolding;
@@ -249,8 +252,18 @@ struct RuleEvent<'a> {
     plan: &'a LogicalPlan,
 }
 
-fn verify_status(plan: &LogicalPlan, phase: Phase, check_canonical: bool) -> VerifyStatus {
+fn verify_status(
+    before: Option<&Schema>,
+    plan: &LogicalPlan,
+    phase: Phase,
+    check_canonical: bool,
+) -> VerifyStatus {
     if let Err(err) = verify_plan(plan, phase) {
+        return VerifyStatus::Error(err.to_string());
+    }
+    if let Some(expected) = before
+        && let Err(err) = plan.verify_output_schema(expected)
+    {
         return VerifyStatus::Error(err.to_string());
     }
     if check_canonical && let Err(err) = verify_canonical(plan) {
@@ -262,12 +275,13 @@ fn verify_status(plan: &LogicalPlan, phase: Phase, check_canonical: bool) -> Ver
 fn record_entry(
     trace: &mut Vec<RuleTraceEntry>,
     event: RuleEvent<'_>,
+    before: Option<&Schema>,
     options: &TraceOptions,
     has_stats: bool,
 ) -> bool {
     let is_canon = event.rule_id == Some(BuiltinRuleId::Canonicalize) && !event.skipped;
     let verify = if options.verify_each_pass && (event.changed || is_canon) {
-        verify_status(event.plan, Phase::Bound, is_canon)
+        verify_status(before, event.plan, Phase::Bound, is_canon)
     } else {
         VerifyStatus::NotRun
     };
@@ -308,7 +322,7 @@ fn record_entry(
 
 /// Staged Rule-Based & Cost-Based Optimizer with per-rule trace logging.
 pub struct Optimizer {
-    skipped_rule: Option<String>,
+    disabled_rules: Vec<&'static str>,
     topology: Option<JoinReorder>,
     normalize_rules: Vec<Box<dyn OptimizerRule>>,
     rules: Vec<Box<dyn OptimizerRule>>,
@@ -366,6 +380,18 @@ const NARROW_FOLLOWUP_PROBE: &[&dyn OptimizerRule] = &[
     &rules::existential::ExistentialSelfJoin,
 ];
 
+fn verify_each_default() -> bool {
+    match GlobalContext::global()
+        .env_var("GOOSE_VERIFY_EACH_RULE")
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => cfg!(debug_assertions),
+    }
+}
+
 impl Optimizer {
     pub fn new() -> Self {
         Self::for_worker_pool(1, 0)
@@ -373,7 +399,7 @@ impl Optimizer {
 
     pub fn for_worker_pool(workers: usize, broadcast_threshold: u64) -> Self {
         Self {
-            skipped_rule: None,
+            disabled_rules: Vec::new(),
             topology: Some(JoinReorder {
                 workers,
                 broadcast_threshold,
@@ -405,19 +431,21 @@ impl Optimizer {
                 Box::new(RedundantElimination),
             ],
             max_iterations: 8,
-            verify_each: cfg!(debug_assertions),
+            verify_each: verify_each_default(),
         }
+        .with_env_rules()
     }
 
     pub fn with_rules(rules: Vec<Box<dyn OptimizerRule>>, max_iterations: usize) -> Self {
         Self {
-            skipped_rule: None,
+            disabled_rules: Vec::new(),
             topology: None,
             normalize_rules: Vec::new(),
             rules,
             max_iterations,
-            verify_each: cfg!(debug_assertions),
+            verify_each: verify_each_default(),
         }
+        .with_env_rules()
     }
 
     pub fn max_iterations(&self) -> usize {
@@ -472,15 +500,37 @@ impl Optimizer {
     }
 
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
-    pub fn without_rule(mut self, name: impl Into<String>) -> Self {
-        self.skipped_rule = Some(name.into());
+    pub fn without_rule(self, name: impl Into<String>) -> Self {
+        self.with_disabled_rules([name.into()])
+    }
+
+    fn with_env_rules(self) -> Self {
+        match GlobalContext::global().env_var("GOOSE_OPT_DISABLE") {
+            Some(names) => self.with_disabled_rules(names.split(',')),
+            None => self,
+        }
+    }
+
+    /// Skip the named rules in all stages, in addition to any already disabled.
+    pub fn with_disabled_rules<I, S>(mut self, rules: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let names = self.registered_rule_names();
+        for rule in rules {
+            let target = rule.as_ref().trim();
+            if let Some(&name) = names.iter().find(|name| name.eq_ignore_ascii_case(target))
+                && !self.is_skipped(name)
+            {
+                self.disabled_rules.push(name);
+            }
+        }
         self
     }
 
     fn is_skipped(&self, rule_name: &str) -> bool {
-        self.skipped_rule
-            .as_deref()
-            .is_some_and(|skipped| skipped.eq_ignore_ascii_case(rule_name))
+        self.disabled_rules.contains(&rule_name)
     }
 
     fn has_active_canonicalize(&self) -> bool {
@@ -545,15 +595,21 @@ impl Optimizer {
             String::new()
         };
         let initial_verify = if options.verify_each_pass {
-            verify_status(&plan, Phase::Bound, false)
+            verify_status(None, &plan, Phase::Bound, false)
         } else {
             VerifyStatus::NotRun
         };
         let mut trace = Vec::new();
         let join_trace = std::cell::RefCell::new(JoinTrace::default());
         let has_stats = stats.is_some();
-        let mut observe =
-            |event: RuleEvent<'_>| -> bool { record_entry(&mut trace, event, options, has_stats) };
+        let mut previous = options.verify_each_pass.then(|| plan.schema());
+        let mut observe = |event: RuleEvent<'_>| {
+            let halt = record_entry(&mut trace, event, previous.as_ref(), options, has_stats);
+            if options.verify_each_pass && event.changed {
+                previous = Some(event.plan.schema());
+            }
+            halt
+        };
         // When diagnostic per-pass verification is enabled, record failures into the trace
         // instead of discarding earlier passes via `RuleChecks` early-bail.
         let checks = if options.verify_each_pass {
@@ -593,13 +649,13 @@ impl Optimizer {
             if halted {
                 VerifyStatus::NotRun
             } else {
-                let phase = if self.topology.is_some() && self.skipped_rule.is_none() {
+                let phase = if self.topology.is_some() && self.disabled_rules.is_empty() {
                     Phase::Optimized
                 } else {
                     Phase::Bound
                 };
                 let check_canonical = phase == Phase::Optimized && self.has_active_canonicalize();
-                verify_status(&plan, phase, check_canonical)
+                verify_status(None, &plan, phase, check_canonical)
             }
         } else {
             VerifyStatus::NotRun
@@ -636,7 +692,7 @@ impl Optimizer {
         let (plan, _, next_iteration, _) = {
             let mut observe = |event: RuleEvent<'_>| {
                 if let Some(trace) = &mut trace {
-                    record_entry(trace, event, &options, has_stats);
+                    record_entry(trace, event, None, &options, has_stats);
                 }
                 false
             };
@@ -696,7 +752,7 @@ impl Optimizer {
         let (plan, _) = {
             let mut observe = |event: RuleEvent<'_>| {
                 if let Some(trace) = &mut trace {
-                    record_entry(trace, event, &options, has_stats);
+                    record_entry(trace, event, None, &options, has_stats);
                 }
                 false
             };
@@ -1024,7 +1080,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 return Ok((plan, current_id, next_iter, true));
             }
             if pre_narrow_changed {
-                let mut need_main = self.optimizer.skipped_rule.is_some();
+                let mut need_main = !self.optimizer.disabled_rules.is_empty();
                 if !need_main {
                     let (next, probe_changed, _, halted) = self.apply_rules(
                         plan,
@@ -1270,7 +1326,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 }
                 let layout_structural = cte_changed || narrow_changed || eager_changed;
                 let mut need_post_main = layout_structural
-                    || (narrow_prune_changed && self.optimizer.skipped_rule.is_some());
+                    || (narrow_prune_changed && !self.optimizer.disabled_rules.is_empty());
                 let mut probe_changed = false;
                 if !need_post_main && narrow_prune_changed {
                     let (next, changed, _, halted) = self.apply_rules(
@@ -1336,7 +1392,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
             }
         }
         // Only the complete pipeline promises a plan that physical planning accepts.
-        if pool.is_some() && self.optimizer.skipped_rule.is_none() {
+        if pool.is_some() && self.optimizer.disabled_rules.is_empty() {
             self.checks
                 .output(&plan, self.optimizer.has_active_canonicalize())?;
         }

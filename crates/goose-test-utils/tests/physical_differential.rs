@@ -36,6 +36,9 @@ use goose_exec::config::JoinDistribution;
 use goose_exec::config::PlanOverrides;
 use goose_ir::ScalarValue;
 use goose_sample::lookup_sample_query;
+use goose_test_utils::FixtureOutcomeExt;
+use goose_test_utils::REFINEMENT_ERROR_QUERIES;
+use goose_test_utils::check_refines;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::sql_fixture::SqlFixture;
@@ -232,4 +235,55 @@ fn partial_final_aggregation_preserves_results() {
         aggregate_phases: AggregatePhases::Split,
         ..PlanOverrides::default()
     });
+}
+
+#[test]
+fn physical_alternatives_preserve_runtime_errors() {
+    let base = PlanOverrides::default();
+    let baseline = SessionContext::with_config(config(1, base));
+    let cases: Vec<_> = REFINEMENT_ERROR_QUERIES
+        .iter()
+        .map(|&(sql, code)| {
+            let expected = baseline.fixture_query(sql).unwrap().execute_outcome();
+            assert_eq!(
+                expected.as_ref().unwrap_err().0,
+                code,
+                "{sql}: {expected:?}"
+            );
+            (sql, expected)
+        })
+        .collect();
+    for workers in WORKERS {
+        for overrides in [
+            base,
+            PlanOverrides {
+                join_distribution: JoinDistribution::BroadcastSmaller,
+                ..base
+            },
+            PlanOverrides {
+                join_distribution: JoinDistribution::Repartition,
+                ..base
+            },
+            PlanOverrides {
+                flip_join_build: true,
+                ..base
+            },
+            PlanOverrides {
+                aggregate_phases: AggregatePhases::Single,
+                ..base
+            },
+            PlanOverrides {
+                aggregate_phases: AggregatePhases::Split,
+                ..base
+            },
+        ] {
+            let ctx = SessionContext::with_config(config(workers, overrides));
+            for (sql, expected) in &cases {
+                let query = ctx.fixture_query(sql).unwrap();
+                query.physical_plan().unwrap();
+                check_refines(expected, &query.execute_outcome(), false)
+                    .unwrap_or_else(|e| panic!("{sql} workers={workers} {overrides:?}: {e}"));
+            }
+        }
+    }
 }
