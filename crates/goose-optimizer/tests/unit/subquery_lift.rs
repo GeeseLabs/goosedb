@@ -19,15 +19,19 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinKind;
 use goose_ir::JoinType;
+use goose_ir::LiteralIdentity;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::col_ref;
+use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::next_column_id;
+use goose_ir::unary;
 use goose_optimizer::Optimizer;
 use goose_optimizer::test_utils::subquery::*;
 
@@ -585,4 +589,240 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
         !tree.contains("WithCtes") && tree.contains("Join (LeftSemi)"),
         "fallible EXISTS on unfiltered TableScan should lift directly to LeftSemi without redundant WithCtes:\n{tree}"
     );
+}
+
+fn exists(subquery: LogicalPlan) -> Expr {
+    Expr::Exists {
+        subquery: Box::new(subquery),
+        negated: false,
+    }
+}
+
+fn in_subquery(probe: Expr, subquery: LogicalPlan, comparison: BinaryOp, negated: bool) -> Expr {
+    Expr::InSubquery {
+        expr: Box::new(probe),
+        subquery: Box::new(subquery),
+        negated,
+        comparison,
+    }
+}
+
+fn max_qty(filter: Option<Expr>) -> Expr {
+    let scan = sales_scan();
+    let qty = col_ref(scan.schema().field(0));
+    scalar_agg_subquery(scan, filter, AggFunc::Max, Some(qty), DataType::Int64)
+}
+
+#[test]
+fn uncorrelated_conjunct_kinds() {
+    #[derive(Debug, PartialEq)]
+    enum Want {
+        Scalar,
+        In,
+        Exists(bool),
+        Neither,
+    }
+    let outer = outer_scan();
+    let schema = outer.schema();
+    let field = schema.field(0);
+    let flag = || col_ref(field);
+    let outer_ref = || Expr::OuterColumn {
+        id: field.id,
+        qualifier: None,
+        name: field.name.clone(),
+        data_type: field.data_type.clone(),
+        nullable: field.nullable,
+        depth: 1,
+    };
+    let ids = |filter: Option<Expr>| {
+        let scan = sales_scan();
+        let qty = col_ref(scan.schema().field(0));
+        let output = scan.schema().project(&[0]).unwrap();
+        let input = match filter {
+            Some(predicate) => LogicalPlan::Filter {
+                input: Box::new(scan),
+                predicate,
+            },
+            None => scan,
+        };
+        LogicalPlan::Project {
+            input: Box::new(input),
+            exprs: vec![qty],
+            schema: output,
+        }
+    };
+    let correlated = || Some(lit(1i64).eq(outer_ref()));
+    let fallible = || binary(lit(1i64), BinaryOp::Div, flag());
+    let max = || max_qty(None);
+    let cases = [
+        ("comparison", flag().gt(max()), Want::Scalar),
+        ("two scalars", max().eq(max()), Want::Scalar),
+        ("no subquery", flag().gt(lit(1i64)), Want::Neither),
+        (
+            "correlated scalar",
+            flag().gt(max_qty(correlated())),
+            Want::Neither,
+        ),
+        (
+            "fallible around scalar",
+            binary(flag(), BinaryOp::Div, max()).gt(lit(1i64)),
+            Want::Neither,
+        ),
+        ("under AND", flag().gt(max()).and(lit(true)), Want::Neither),
+        ("under OR", flag().gt(max()).or(lit(true)), Want::Neither),
+        (
+            "under CASE",
+            Expr::Case {
+                operand: None,
+                when_then: vec![(flag().gt(max()), lit(true))],
+                else_expr: None,
+                data_type: DataType::Boolean,
+            },
+            Want::Neither,
+        ),
+        ("beside outer column", outer_ref().gt(max()), Want::Neither),
+        ("EXISTS", exists(ids(None)), Want::Exists(false)),
+        (
+            "EXISTS negated",
+            Expr::Exists {
+                subquery: Box::new(ids(None)),
+                negated: true,
+            },
+            Want::Exists(true),
+        ),
+        (
+            "correlated EXISTS",
+            exists(ids(correlated())),
+            Want::Neither,
+        ),
+        (
+            "NOT EXISTS",
+            unary(UnaryOp::Not, exists(ids(None))),
+            Want::Neither,
+        ),
+        (
+            "beside EXISTS",
+            is_null(max()).eq(exists(ids(None))),
+            Want::Neither,
+        ),
+        (
+            "IN",
+            in_subquery(flag(), ids(None), BinaryOp::Eq, false),
+            Want::In,
+        ),
+        (
+            "NOT IN",
+            in_subquery(flag(), ids(None), BinaryOp::Eq, true),
+            Want::Neither,
+        ),
+        (
+            "quantified",
+            in_subquery(flag(), ids(None), BinaryOp::Lt, false),
+            Want::Neither,
+        ),
+        (
+            "fallible probe",
+            in_subquery(fallible(), ids(None), BinaryOp::Eq, false),
+            Want::Neither,
+        ),
+        (
+            "subquery probe",
+            in_subquery(max(), ids(None), BinaryOp::Eq, false),
+            Want::Neither,
+        ),
+        (
+            "correlated IN",
+            in_subquery(flag(), ids(correlated()), BinaryOp::Eq, false),
+            Want::Neither,
+        ),
+    ];
+    for (name, expr, want) in cases {
+        let got = match UncorrelatedConjunctKind::classify(&expr, &schema) {
+            Some(UncorrelatedConjunctKind::Scalar) => Want::Scalar,
+            Some(UncorrelatedConjunctKind::In { .. }) => Want::In,
+            Some(UncorrelatedConjunctKind::Exists { negated, .. }) => Want::Exists(negated),
+            None => Want::Neither,
+        };
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+#[test]
+fn subquery_guard_policies() {
+    use SubqueryGuardPolicy::Free;
+    use SubqueryGuardPolicy::Fusible;
+    use SubqueryGuardPolicy::Required;
+
+    let (a, b) = (max_qty(None), max_qty(None));
+    let siblings = [a.clone(), b];
+    let exists = exists(sales_scan());
+    let cases = [
+        ("no subquery", lit(1i64).gt(lit(0i64)), &siblings[..], Free),
+        ("shared aggregate", a.clone(), &siblings[..], Fusible),
+        ("unshared aggregate", a.clone(), &siblings[..1], Required),
+        ("EXISTS", exists.clone(), &siblings[..], Required),
+        (
+            "IN",
+            in_subquery(lit(1i64), sales_scan(), BinaryOp::Eq, false),
+            &siblings[..],
+            Required,
+        ),
+        (
+            "shared aggregate, then EXISTS",
+            is_null(a.clone()).or(exists),
+            &siblings[..],
+            Required,
+        ),
+    ];
+    for (name, expr, siblings, want) in cases {
+        assert_eq!(guard_policy(&expr, siblings), want, "{name}");
+    }
+    for (policy, unmasked, masked) in [
+        (Free, false, false),
+        (Fusible, false, true),
+        (Required, true, true),
+    ] {
+        assert_eq!(policy.needs_mask(false), unmasked, "{policy:?}");
+        assert_eq!(policy.needs_mask(true), masked, "{policy:?}");
+    }
+}
+
+#[test]
+fn values_subquery_keys_keep_literal_representation() {
+    let variant = |json| ScalarValue::Variant(goose_ir::variant::json::parse_json(json).unwrap());
+    let key = |value: &ScalarValue| {
+        let schema = Schema::new(vec![Field::new("v", value.data_type(), false)]);
+        subquery_key(&Expr::ScalarSubquery(Box::new(LogicalPlan::Values {
+            schema,
+            rows: vec![vec![value.clone()]],
+        })))
+        .1
+    };
+    for (left, right) in [
+        (variant("1"), variant("1.0")),
+        (ScalarValue::Float32(-0.0), ScalarValue::Float32(0.0)),
+        (ScalarValue::Float64(-0.0), ScalarValue::Float64(0.0)),
+        (
+            ScalarValue::Decimal128(10, 4, 1),
+            ScalarValue::Decimal128(100, 4, 2),
+        ),
+    ] {
+        assert!(LiteralIdentity::needs_representation_identity(&left));
+        assert_ne!(
+            LiteralIdentity(left.clone()),
+            LiteralIdentity(right.clone())
+        );
+        assert!(key(&left) == key(&left), "{left:?}");
+        assert!(key(&left) != key(&right), "{left:?} {right:?}");
+        assert_eq!(key(&left).literal_count(), 1);
+        let set = std::collections::HashSet::from([
+            LiteralIdentity(left.clone()),
+            LiteralIdentity(left),
+            LiteralIdentity(right),
+        ]);
+        assert_eq!(set.len(), 2);
+    }
+    let integer = ScalarValue::Int64(1);
+    assert!(!LiteralIdentity::needs_representation_identity(&integer));
+    assert_eq!(key(&integer).literal_count(), 0);
 }

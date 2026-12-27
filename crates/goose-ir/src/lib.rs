@@ -103,6 +103,7 @@ pub use expr::Expr;
 pub use expr::ExprEffects;
 pub use expr::ExprProperties;
 pub use expr::Fallibility;
+pub use expr::LiteralIdentity;
 pub use expr::ScalarFunc;
 pub use expr::UnaryOp;
 pub use expr::Volatility;

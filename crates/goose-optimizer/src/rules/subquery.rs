@@ -17,7 +17,7 @@ mod cte;
 mod decorrelate;
 pub(crate) mod dependent;
 pub(crate) mod domain;
-mod guard_tree;
+pub(crate) mod guard_tree;
 mod join_on;
 pub(crate) mod lift;
 mod quantified;
