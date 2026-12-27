@@ -355,11 +355,11 @@ async fn mounted_catalog_is_visible_to_http() {
 catalog="ledger"
 [catalogs.ledger]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false
 [catalogs.lake]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false
 [catalogs.reachable]
 type="iceberg_rest"
@@ -513,7 +513,7 @@ read_only=false"#,
             Some(&crate::common::workspace(&format!(
                 r#"[catalogs.lake]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=true"#,
                 lake.display()
             ))),

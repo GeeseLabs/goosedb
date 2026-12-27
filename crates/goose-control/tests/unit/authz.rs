@@ -267,7 +267,7 @@ fn unauthorized_write_to_read_only_mount_does_not_leak_read_only_status() {
         r#"version = 1
 [catalogs.marketing]
 type = "directory"
-uri = "{}"
+uri = '{}'
 read_only = true"#,
         marketing.display()
     ))

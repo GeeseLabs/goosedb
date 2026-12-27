@@ -116,7 +116,7 @@ fn directory_mount_can_append_purge_and_detach_cached_tables() {
         &format!(
             r#"[catalogs.main]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
             mount.display()
         ),
@@ -177,7 +177,7 @@ read_only=false"#,
         &format!(
             r#"[catalogs.locked]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=true"#,
             sibling.display()
         ),
@@ -230,7 +230,7 @@ fn explicitly_qualified_creates_use_the_named_mount_without_use() {
         &format!(
             r#"[catalogs.d]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
             lake.display()
         ),
@@ -240,7 +240,7 @@ read_only=false"#,
         &format!(
             r#"[catalogs.native]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
             native.display()
         ),

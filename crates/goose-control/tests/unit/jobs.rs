@@ -1370,7 +1370,7 @@ fn script_dry_run_honors_use_statement_across_subsequent_statements() {
         ..Default::default()
     });
     let workspace = format!(
-        "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+        "[catalogs.lake]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
         dir.path().display()
     );
     control

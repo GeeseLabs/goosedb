@@ -546,7 +546,7 @@ async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_databas
 catalog="db"
 [catalogs.db]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false
 [catalogs.{name}]
 type="sample"

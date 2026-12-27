@@ -1620,7 +1620,7 @@ fn native_directory(work: &Path) -> ControlPlane {
 catalog="files"
 [catalogs.files]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
         work.display()
     ));
@@ -1677,7 +1677,7 @@ fn native_copy_invalidates_another_sessions_registered_reader() {
 catalog="files"
 [catalogs.files]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
         work.display()
     ));

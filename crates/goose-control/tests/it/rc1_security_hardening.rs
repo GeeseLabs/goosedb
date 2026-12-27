@@ -436,11 +436,11 @@ fn session_overlay_filters_local_roots_by_rbac_and_denies_internal_dirs() {
         r#"
 [catalogs.pub_cat]
 type = "directory"
-uri = "{}"
+uri = '{}'
 
 [catalogs.sec_cat]
 type = "directory"
-uri = "{}"
+uri = '{}'
 "#,
         public_dir.display(),
         secret_dir.display()
