@@ -103,9 +103,9 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 | --- | --- |
 | `auto`（默认） | 当所有参与 Worker 均有直连 TCP 时走 `direct-tcp`；若多机查询包含出站隧道（无直连 TCP）Worker，自动切换至 `object-store`（单 Worker 查询仅在节点内完成，不依赖 `shuffle_uri`） |
 | `direct-tcp` | Worker 之间通过 TCP 流式交换 Shuffle 分区，内存不足时溢写到各自节点的本地 `--scratch-dir/spill`；多机包含无直连隧道 Worker 时拒绝执行 |
-| `object-store` | 通过远程对象存储 `--shuffle-uri`（`<shuffle_uri>/job_<id>/...`，远程 warehouse 默认自动派生 `<warehouse>/_goose_shuffle`）交换物化分区，作业结束后自动清理 |
+| `object-store` | 通过显式配置的远程对象存储 `--shuffle-uri`（`<shuffle_uri>/job_<id>/...`）交换物化分区，作业结束后自动清理 |
 
-两类临时存储职责完全解耦：**`--scratch-dir` 仅用于节点本地 spill 与 L2 对象缓存**（无盘或只读容器环境省略即可）；**`--shuffle-uri`（`GOOSE_SHUFFLE_URI`）必须为跨节点共享的远程对象存储 URI**（如 `s3://bucket/_goose_shuffle`），入口会直接拒绝本地目录路径。
+两类临时存储职责完全解耦：**`--scratch-dir` 仅用于节点本地 spill 与 L2 对象缓存**（无盘或只读容器环境省略即可）；**`--shuffle-uri`（`GOOSE_SHUFFLE_URI`）必须显式指定为跨节点共享的远程对象存储 URI**（如 `s3://bucket/goose-shuffle`，不会从 warehouse 路径隐式派生），入口会直接拒绝本地目录路径。
 
 在共享或公开只读 Flock 中，可在服务端 `Goosefile` 中为运维级存储凭证（如 `[auth.<name>]` 配合 `type = "aws_chain"` 等）加上 `internal = true`（仅对 Coordinator 托管 Shuffle 及服务端显式绑定的 `[catalogs.<name>]` 生效，对用户即席 SQL 与客户端 `Goosefile` 叠加层完全不可见），并配合 `goose serve --read-only`（`GOOSE_READ_ONLY=true`）强制只读沙箱边界。
 

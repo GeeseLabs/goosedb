@@ -171,12 +171,12 @@ catalog = "lake"
 uri = "./events"
 
 [catalogs.lake]
-type = "iceberg"
+type = "cas"
 uri = "./warehouse"
 read_only = false
 
 [profiles.prod.catalogs.lake]
-type = "iceberg"
+type = "cas"
 uri = "s3://company-lake/warehouse"
 auth = "prod_s3"
 read_only = false
@@ -192,7 +192,7 @@ goose workspace check --show
 - **Strict submission envelope (`POST /api/v1/query` & `POST /api/v1/jobs`)**: Both routes share the same strict submission schema (`deny_unknown_fields`), enforce a Single-DML script guard (at most one mutating DDL/DML statement per non-transactional multi-statement script; `400 invalid_sql` otherwise), accept `ephemeral: true` for read-only helper queries hidden from default `GET /api/v1/jobs` (`?include_internal=true` reveals them), and honor `write_origin` gated by `authorize_write_origin` RBAC (defaulting to `"adhoc"`, echoed on `JobRecord.write_origin`; CLI `goose sql -C <target>` passes `--write-origin adhoc|override|managed:<owner>` and `--idempotency-key <key>`). Omit `write_origin` for ad hoc writes; pass `"write_origin": {"managed": "<owner>"}` (requires `query:write` or `query:maintain` with role `managed-writer:<owner>`, `cluster:admin`, or an unauthenticated local server — with `query:maintain`-only callers restricted to statement-level `OPTIMIZE`) to stamp, mutate, or compact `goose.managed_by`-owned Iceberg tables and views, or `"write_origin": "override"` (authenticated `cluster:admin` only).
 - **Upload integrity (`POST /api/v1/uploads`)**: Optional `X-Content-SHA256` (64-hex SHA-256) verifies staged upload bytes on arrival (`400` malformed, `422` mismatch), and the `201` receipt returns the verified `sha256` digest.
 - **Retryable idempotency & snapshot replay**: Reusing an `idempotency_key` with the same payload replays in-flight or `SUCCEEDED` jobs, allows clean re-execution after `FAILED` or `CANCELLED`, and checks `goose.idempotency_key` in Iceberg snapshot summaries to prevent duplicate commits across retries or coordinator restarts (returning `503` on uncertain durability without locking the key).
-- **Atomic Iceberg SQL & compaction health**: `INSERT INTO tbl WITH ('summary.batch' = 'b1', 'expected_snapshot_id' = '123') SELECT ...` fails fast with `409 cas_conflict` on snapshot mismatch (use `'0'` or `'null'` when expecting no snapshot yet), while pure physical `replace` `OPTIMIZE` commits fast-forward cleanly across `expected_snapshot_id` when schema and partition spec are unchanged. `CREATE OR REPLACE TABLE tbl WITH ('retired.key' = NULL) AS ...` preserves existing properties (including `goose.managed_by`), clears explicitly nulled keys, and preserves compatible column field IDs; `adhoc` writes cannot squat `goose.managed_by` on create or replace. Iceberg snapshot summaries emit four canonical compaction health watermarks: `goose.small_data_files`, `goose.puffin_dv_files`, `goose.delete_row_ratio`, and `goose.unclustered_bytes` (inspectable via `iceberg_snapshots('tbl')`).
+- **Atomic CAS commits & compaction health**: `INSERT INTO tbl WITH ('commit.batch' = 'b1', 'expected_version' = '123') SELECT ...` (with Iceberg `'summary.<k>'` and `'expected_snapshot_id'` aliases) fails fast with `409 cas_conflict` on version mismatch (use `'0'` or `'null'` when expecting no prior version), while pure physical `replace` `OPTIMIZE` commits fast-forward cleanly across `expected_version` / `expected_snapshot_id` when schema and partition spec are unchanged. `CREATE OR REPLACE TABLE tbl WITH ('retired.key' = NULL) AS ...` preserves existing properties (including `goose.managed_by`), clears explicitly nulled keys, and preserves compatible column field IDs; `adhoc` writes cannot squat `goose.managed_by` on create or replace. Iceberg snapshot summaries emit four canonical compaction health watermarks: `goose.small_data_files`, `goose.puffin_dv_files`, `goose.delete_row_ratio`, and `goose.unclustered_bytes` (inspectable via `iceberg_snapshots('tbl')`).
 - **Persisted views (`SECURITY INVOKER`)**: `CREATE [OR REPLACE] VIEW` / `DROP VIEW` / `SHOW VIEWS` bind live upstream query types at execution time and never expose raw view SQL in `SHOW VIEWS`, `system.views`, or `information_schema.views`.
 
 ### Query Plans & Profiling
@@ -217,5 +217,7 @@ goose --perf-out report.html "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lin
 - Full English docs (single Markdown): `https://goosedb.org/llms-full.txt`
 - Quickstart guide: `https://goosedb.org/guide/quickstart`
 - Installation & platforms: `https://goosedb.org/guide/installation`
-- v1.0 stability & public `GOOSE_*` env allowlist: `https://goosedb.org/reference/stability`
+- v1.0 stability policy: `https://goosedb.org/reference/stability`
+- `goose.toml` & `GOOSE_*` env reference: `https://goosedb.org/reference/configuration`
+- System views & session settings: `https://goosedb.org/reference/sql/system-views`
 - GitHub repository: `https://github.com/GeeseLabs/GooseDB`

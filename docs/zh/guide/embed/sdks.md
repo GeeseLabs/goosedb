@@ -241,4 +241,4 @@ func main() {
 - **`interactive`**：低延迟流水线式 MPP 执行，适合交互探索与短查询。
 - **`batch`**：按 Stage 物化中间结果，支持自适应查询执行（AQE）重规划与单分片故障重放。
 
-调用 `wait()` / `Wait(ctx)` 时，客户端利用 Coordinator 的有界长轮询（`?wait_ms=...`）避免高频空转请求；显式调用 `progress()` / `Progress(ctx)` 则立即返回当前最新执行快照。完整的 `/api/v1/jobs` 报文规范请参阅 [HTTP API 与控制台参考 (EN)](../../../reference/api/protocols-and-console.md) 与 [Coordinator 与 Worker 集群](../cluster/coordinator-and-workers.md)。
+调用 `wait()` / `Wait(ctx)` 时，客户端利用 Coordinator 的有界长轮询（`?wait_ms=...`）避免高频空转请求；显式调用 `progress()` / `Progress(ctx)` 则立即返回当前最新执行快照。完整的客户端方法签名请参阅 [Go 与 TypeScript SDK 参考 (EN)](/reference/clients/sdks)，`/api/v1/jobs` 报文规范请参阅 [HTTP API 与控制台参考 (EN)](/reference/api/protocols-and-console) 与 [Coordinator 与 Worker 集群](../cluster/coordinator-and-workers.md)。

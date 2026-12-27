@@ -128,4 +128,4 @@ with pygoose.connect(
 - [Python 嵌入（`pygoose`）](../embed/python.md)
 - [从本地到集群](../local-to-cluster.md)
 - [内存预算、缓存与落盘](../caching-and-spill.md)
-- [Workspace DSL（Goosefile）](../../reference/workspace-dsl.md) · [Python API 参考 (EN)](/reference/clients/python)
+- [`Goosefile.toml` 参考](../../reference/workspace-dsl.md) · [Python API 参考 (EN)](/reference/clients/python)

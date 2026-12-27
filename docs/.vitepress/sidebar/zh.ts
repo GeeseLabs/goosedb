@@ -16,26 +16,14 @@ import type { DefaultTheme } from 'vitepress'
 
 export const navZh: DefaultTheme.NavItem[] = [
   { text: '指南', link: '/zh/guide/', activeMatch: '^/zh/guide/' },
-  {
-    text: '参考手册',
-    activeMatch: '^/zh/reference/',
-    items: [
-      { text: '参考手册速查目录', link: '/zh/reference/' },
-      { text: '01 · 稳定契约与术语', link: '/zh/reference/stability' },
-      { text: '02 · SQL 与函数 (EN)', link: '/reference/sql/queries' },
-      { text: '03 · CLI 与 Goosefile', link: '/zh/reference/workspace-dsl' },
-      { text: '04 · HTTP API 与 Profile 格式', link: '/zh/reference/profile-format' },
-      { text: '05 · Python 与 C11 API (EN)', link: '/reference/clients/python' },
-      { text: '06 · 文件与表格式 (EN)', link: '/reference/formats/open-formats' },
-    ],
-  },
+  { text: '参考手册', link: '/zh/reference/', activeMatch: '^/zh/reference/' },
   { text: '架构', link: '/zh/architecture/', activeMatch: '^/zh/architecture/' },
   { text: '基准测试', link: '/zh/benchmarks/', activeMatch: '^/zh/benchmarks/' },
   { text: '博客', link: '/zh/blog/', activeMatch: '^/zh/blog/' },
   {
     text: 'v1.0-rc',
     items: [
-      { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
+      { text: 'v1.0 稳定策略', link: '/zh/reference/stability' },
       { text: '安装与源码构建', link: '/zh/guide/installation' },
       { text: '参与贡献', link: '/zh/contributing/' },
       { text: '变更日志 (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
@@ -94,56 +82,54 @@ export const sidebarZh: DefaultTheme.Sidebar = {
     {
       text: '参考（Reference）',
       items: [
-        { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
-        { text: '参考手册速查目录', link: '/zh/reference/' },
+        { text: 'v1.0 稳定策略', link: '/zh/reference/stability' },
+        { text: '参考手册', link: '/zh/reference/' },
       ],
     },
   ],
   '/zh/reference/': [
     {
-      text: '01 · 稳定契约与术语',
+      text: 'SQL',
       items: [
-        { text: '参考手册速查目录', link: '/zh/reference/' },
-        { text: 'v1.0 稳定接口与环境变量', link: '/zh/reference/stability' },
-        { text: '术语表 (EN)', link: '/reference/glossary' },
+        { text: '总览', link: '/zh/reference/' },
+        { text: 'SELECT 与查询 (EN)', link: '/reference/sql/queries' },
+        { text: 'DDL、DML 与 OPTIMIZE (EN)', link: '/reference/sql/dml-and-ddl' },
+        { text: '系统视图与会话配置 (EN)', link: '/reference/sql/system-views' },
+        { text: '数据类型 (EN)', link: '/reference/sql/data-types' },
+        { text: '类型转换规则 (EN)', link: '/reference/sql/type-rules' },
+        { text: '内置函数 (EN)', link: '/reference/sql/functions' },
       ],
     },
     {
-      text: '02 · SQL 语言 (EN)',
+      text: 'CLI 与配置',
       items: [
-        { text: '查询语法 (EN)', link: '/reference/sql/queries' },
-        { text: '数据类型与表达式 (EN)', link: '/reference/sql/data-types' },
-        { text: 'SQL 类型规则 (EN)', link: '/reference/sql/type-rules' },
-        { text: 'SQL 函数索引 (EN)', link: '/reference/sql/functions' },
-        { text: 'DDL / DML 与维护 (EN)', link: '/reference/sql/dml-and-ddl' },
+        { text: 'CLI (goose) (EN)', link: '/reference/cli' },
+        { text: 'Goosefile.toml', link: '/zh/reference/workspace-dsl' },
+        { text: 'goose.toml 与环境变量 (EN)', link: '/reference/configuration' },
       ],
     },
     {
-      text: '03 · CLI 与工作区配置',
+      text: 'API 与 SDK',
       items: [
-        { text: 'CLI 参考 (EN)', link: '/reference/cli' },
-        { text: 'Workspace DSL (Goosefile)', link: '/zh/reference/workspace-dsl' },
-      ],
-    },
-    {
-      text: '04 · 服务协议与剖析格式',
-      items: [
-        { text: 'HTTP API、指标与控制台 (EN)', link: '/reference/api/protocols-and-console' },
-        { text: 'Profile 格式 (goose-profile-v1)', link: '/zh/reference/profile-format' },
-      ],
-    },
-    {
-      text: '05 · 客户端 API 与 ABI (EN)',
-      items: [
-        { text: 'Python API (pygoose) (EN)', link: '/reference/clients/python' },
+        { text: 'HTTP API 与 Web 控制台 (EN)', link: '/reference/api/protocols-and-console' },
+        { text: 'Python (pygoose) (EN)', link: '/reference/clients/python' },
+        { text: 'Go 与 TypeScript SDK (EN)', link: '/reference/clients/sdks' },
         { text: 'C11 ABI (goose.h) (EN)', link: '/reference/clients/c-abi' },
       ],
     },
     {
-      text: '06 · 存储与格式 (EN)',
+      text: '存储与格式',
       items: [
-        { text: '开放格式 (Parquet / Iceberg) (EN)', link: '/reference/formats/open-formats' },
+        { text: 'Parquet、Iceberg、CSV 与 JSONL (EN)', link: '/reference/formats/open-formats' },
         { text: '原生 .goose 格式 (EN)', link: '/reference/formats/goose-format' },
+        { text: 'Profile 格式 (.gprof.jsonl)', link: '/zh/reference/profile-format' },
+      ],
+    },
+    {
+      text: '附录',
+      items: [
+        { text: 'v1.0 稳定策略', link: '/zh/reference/stability' },
+        { text: '术语表 (EN)', link: '/reference/glossary' },
       ],
     },
   ],

@@ -34,7 +34,7 @@
 
 > [!NOTE]
 > **v1.0 Release Candidate — Interface Stability Contract Active**
-> GooseDB follows the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) across analytical SQL, the CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`. Core Tier 1 interfaces are stabilizing for `1.0`, while the native `.goose` file format and composable pipeline (`ScopeQL`) syntax remain experimental. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
+> GooseDB follows the [v1.0 Stability Policy](docs/reference/stability.md) across analytical SQL, the CLI, HTTP `/api/v1/*`, `Goosefile.toml`, C11 ABI, and `pygoose`. Core Tier 1 interfaces are stabilizing for `1.0`, while the native `.goose` file format remains experimental. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
 
 **GooseDB by GeeseLabs** is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or run the exact same SQL across a stateless static worker pool (a Flock).
 
@@ -136,7 +136,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 ## Why GooseDB
 
 - **One engine, zero client sizing.** Write SQL or `pygoose.Relation` chains once. Clients connect to an embedded session or a logical Flock (`--connect`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
-- **Analytical SQL, zero-SQL CLI & built-in MCP.** Run standard analytical SQL (`QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `GROUP BY ALL`, recursive CTEs, and `system.*` catalog views, plus optional experimental composable pipeline extensions), inspect/copy/diff files from the shell, explore results interactively in the inline TUI Data Explorer (`Ctrl+O`), or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
+- **Analytical SQL, zero-SQL CLI & built-in MCP.** Run standard analytical SQL (`QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `GROUP BY ALL`, recursive CTEs, and `system.*` catalog views), inspect/copy/diff files from the shell, explore results interactively in the inline TUI Data Explorer (`Ctrl+O`), or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
 - **Open formats & Iceberg v2/v3 DML.** Read and write Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), JSONL, Avro (read), and CSV/TSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), with row-level `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `OPTIMIZE`, zero-copy `CLONE`, `AT (...)` time travel, `iceberg_*` metadata/diff functions, and catalog-free `iceberg` warehouses.
 - **Stateless, topology-aware execution.** One lightweight zero-external-database coordinator schedules queries across a static worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
