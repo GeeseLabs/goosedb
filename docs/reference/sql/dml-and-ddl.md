@@ -152,9 +152,9 @@ WHEN NOT MATCHED THEN INSERT (o_orderkey, o_custkey, o_orderstatus, o_totalprice
 
 ## Storage & Sink Options
 
-A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `WITH (...)` become Iceberg table properties on creation and require an Iceberg target. When replacing an existing Iceberg table, omitted properties survive, including the managed owner. Supply new values in `WITH (...)` to override them. Use an unquoted SQL `NULL` to remove a property, for example `WITH ('retired.key' = NULL)`. Removal fails if the table does not exist. Compatible columns with the same name retain their field IDs. New and incompatible columns receive IDs above the previous high-water mark.
+A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `WITH (...)` become Iceberg table properties on creation and require an Iceberg target; ad hoc writes cannot set `goose.managed_by` when creating or replacing tables or views. When replacing an existing Iceberg table, omitted properties survive, including the managed owner. Supply new values in `WITH (...)` to override them. Use an unquoted SQL `NULL` to remove a property, for example `WITH ('retired.key' = NULL)`. Removal fails if the table does not exist. Compatible columns with the same name retain their field IDs. New and incompatible columns receive IDs above the previous high-water mark.
 
-Iceberg inserts accept only snapshot summaries and an expected snapshot ID after the optional column list. For example, `INSERT INTO events (id) WITH ('summary.batch'='a', 'expected_snapshot_id'='0') SELECT 1` requires a table without a current snapshot. Use `NULL` or zero for that condition, or supply an existing snapshot ID. A mismatch or competing commit returns `cas_conflict` without retry. A query starting with `WITH name AS (...)` still introduces a CTE.
+Iceberg inserts accept only snapshot summaries and an expected snapshot ID after the optional column list. For example, `INSERT INTO events (id) WITH ('summary.batch'='a', 'expected_snapshot_id'='0') SELECT 1` requires a table without a current snapshot. Use `NULL` or zero for that condition, or supply an existing snapshot ID. A competing logical commit or layout change returns `cas_conflict` without retry; an intervening pure physical `replace` `OPTIMIZE` commit with unchanged schema and partition layout fast-forwards cleanly across `expected_snapshot_id`. Snapshot summaries also honor `goose.idempotency_key` for duplicate-free replay across retries or restarts. A query starting with `WITH name AS (...)` still introduces a CTE.
 
 Pass table and sink options via `WITH (...)` or `COPY ... [WITH] (...)`:
 
@@ -268,7 +268,7 @@ For Iceberg `OPTIMIZE TABLE ... (DATA)`, the file counts include live data and d
 
 Compaction uses the table's write settings. For Parquet, the default `balanced` profile uses Zstd, while `fast_query` uses Snappy unless a compression override applies. File size can grow when the codec or row group layout changes. Iceberg v3 rewrites also store `_row_id` and `_last_updated_sequence_number` to preserve row lineage. These columns take space even when the user columns compress to the same size.
 
-`OPTIMIZE` also accepts the names of tables in writable `iceberg` and `iceberg_rest` catalogs and publishes through the catalog. All phases are available.
+`OPTIMIZE` also accepts the names of tables in writable `iceberg` and `iceberg_rest` catalogs and publishes through the catalog. All phases are available; `query:maintain` (with role `managed-writer:<owner>` for `goose.managed_by` tables) authorizes statement-level `OPTIMIZE` without granting arbitrary table writes. Maintenance commits carry forward custom snapshot summary entries and update the four canonical compaction health watermarks (`goose.small_data_files`, `goose.puffin_dv_files`, `goose.delete_row_ratio`, and `goose.unclustered_bytes`) alongside every Iceberg snapshot summary.
 
 ## Iceberg REST Catalog Tables
 

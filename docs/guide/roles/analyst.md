@@ -95,8 +95,8 @@ goose "COPY (
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
 ) TO './daily_kpis.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
-# Or convert format and filter in one zero-SQL command
-goose convert ./daily_kpis.parquet ./daily_kpis.csv --where "revenue > 1000" --overwrite
+# Or copy/convert format and filter in one zero-SQL command
+goose copy ./daily_kpis.parquet ./daily_kpis.csv --where "revenue > 1000" --overwrite
 ```
 
 If your team uses `psql`, DBeaver, DataGrip, or BI tools that speak PostgreSQL wire protocol, connect straight to a coordinator started with `--pg-port 5432`:
@@ -122,15 +122,16 @@ GROUP BY c.region;
 
 Look at `planned_pruned_files` vs. `executed_pruned_files` on scans and compare estimated vs. actual row counts on joins.
 
-2. **Open the job in Console `Profile ⌘4` (or capture locally with `goose perf`):**
+2. **Open the job in Console `Profile ⌘4` (or capture locally with `--perf-out`):**
 
 ```sh
-goose perf --out ./slow_capture -f daily_kpis.sql
-# Share a redacted profile safely (strips SQL text and literals)
-goose perf export ./slow_capture --no-sql --out slow_redacted.gprof.jsonl
+goose --perf-out slow_profile.html -f daily_kpis.sql
+goose --perf-out slow_profile.gprof.jsonl -f daily_kpis.sql
 ```
 
-Drag `slow_redacted.gprof.jsonl` into **Console → Profile (`⌘4`)** (or open `slow_capture/profile.html`) to see which operator dominated wall time, whether memory spilled to disk, or whether threads were idle waiting on S3.
+For a redacted `.gprof.jsonl` archive safe to share externally (strips SQL text and literals), download `GET /api/v1/jobs/{id}/profile?redacted=true` from the coordinator or run `.perf export --no-sql slow_redacted.gprof.jsonl` in the REPL.
+
+Drag `slow_profile.gprof.jsonl` into **Console → Profile (`⌘4`)** (or open `slow_profile.html`) to see which operator dominated wall time, whether memory spilled to disk, or whether threads were idle waiting on S3.
 
 ## Related Guides & Reference
 

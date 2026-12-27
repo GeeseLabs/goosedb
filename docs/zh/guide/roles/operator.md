@@ -13,16 +13,16 @@ GooseDB 集群刻意保持“无聊且确定”的运维模型：Coordinator 与
 每次值班巡检或变更发布前，先确认成员健康与队列背压：
 
 ```sh
-export GOOSE_URL="http://127.0.0.1:8080"
+export GOOSE_CONNECT="http://127.0.0.1:8080"
 export GOOSE_ADMIN_TOKEN="$(cat /run/secrets/admin-token)"
 
 # 查看在线 Worker、沙箱姿态与缓存状态
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/api/v1/cluster"
+  "$GOOSE_CONNECT/api/v1/cluster"
 
 # 检查 Prometheus 关键指标（租户公平、I/O 队列、推测执行与作业数）
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/metrics" | grep -E '^goose_(tenant_|io_|speculative_|jobs_)' | head -n 30
+  "$GOOSE_CONNECT/metrics" | grep -E '^goose_(tenant_|io_|speculative_|jobs_)' | head -n 30
 ```
 
 告警大盘建议盯紧四个信号：
@@ -33,13 +33,13 @@ curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
 
 ## 2. 无重启热重载 Catalog、策略与 Token
 
-新增 Catalog 挂载、调整 `[access]` 策略或更新静态 Token 无需重启 Coordinator。GooseDB 按“请求级代际固定（Generation Pinning）”原子热重载，在途作业继续用旧快照跑完，非法配置直接拒绝且不影响现网：
+新增 Catalog 挂载、调整 `[auth.catalogs]` 策略或更新静态 Token 无需重启 Coordinator。GooseDB 按“请求级代际固定（Generation Pinning）”原子热重载，在途作业继续用旧快照跑完，非法配置直接拒绝且不影响现网：
 
 - **命令行触发（CI/CD 或运维终端）：**
 
 ```sh
 goose workspace check ./Goosefile.toml
-goose workspace reload --url "$GOOSE_URL" --token "$GOOSE_ADMIN_TOKEN"
+goose workspace reload -C "$GOOSE_CONNECT" --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 - **自动监听文件变更（`--watch`）：** 启动 `goose serve --watch -w /etc/goose/Goosefile.toml`（`goose flock up` 与 `goose ui` 同样支持）。500 ms 轻量内容哈希/mtime 轮询天然兼容 Kubernetes ConfigMap 原子 symlink 切换；遇到语法错误的 TOML 仅记告警日志并保留旧配置。
@@ -59,7 +59,7 @@ kubectl scale deployment/goose-worker --replicas=8
 curl -fsS -X PATCH -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"state":"draining"}' \
-  "$GOOSE_URL/api/v1/workers/$WORKER_ID"
+  "$GOOSE_CONNECT/api/v1/workers/$WORKER_ID"
 ```
 
 升级时保持 Coordinator 与 Worker 处于同一协议版本标签（`PROTOCOL_VERSION` 不一致会在握手期拒绝）。开启 `--state-uri` 的 Coordinator 在 Kubernetes 中请使用 `strategy: type: Recreate`，防止新 Pod 在旧 Pod 排空前抢占 `<state-uri>/lease.json`。
@@ -79,7 +79,7 @@ curl -fsS -X PATCH -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
 
 ```sh
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
   -o "incident-${JOB_ID}.gprof.jsonl"
 ```
 

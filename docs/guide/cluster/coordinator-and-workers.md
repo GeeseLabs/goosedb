@@ -119,7 +119,7 @@ The password is a client token. It alone selects the principal, so the user and 
 
 ## Pool Routing & Lifecycle Flags
 
-Configure static pool routing via CLI flags, environment variables, or `[pool]` in `server.toml`:
+Configure static pool routing via CLI flags, environment variables, or `[server]` in `server.toml`:
 
 | Flag | Env Var | Default | Purpose |
 | --- | --- | --- | --- |
@@ -138,9 +138,9 @@ Pass `--config /etc/goose/server.toml` (`GOOSE_SERVER_CONFIG`) for reproducible 
 [server]
 http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
-scratch_dir = "/scratch"
 shuffle_mode = "auto"
 drain_timeout = "25s"
+scale_out_threshold = "64MiB"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -148,15 +148,11 @@ token_file = "/etc/goose-auth/client-token"
 
 [execution]
 threads = 4
-
-[cache]
+scratch_dir = "/scratch"
 cache_disk = "4GiB"
-
-[pool]
-scale_out_threshold = "64MiB"
 ```
 
 - **Atomic `Goosefile` reload**: Sending `SIGHUP` to `goose serve` on Unix re-validates `-w` / `workspace` and swaps mounts and secrets atomically for new jobs while in-flight queries finish undisturbed.
-- **Multi-coordinator sticky routing**: Because coordinators keep job state in memory without peer gossip, configure your load balancer for session affinity or route `/api/v1/jobs/{id}*` using the `X-Goose-Coordinator-Id` response header (handled automatically by `pygoose`, TypeScript, and Go SDKs).
+- **Single active coordinator per flock**: Each flock runs one active coordinator (`replicas: 1`, `strategy: type: Recreate`); scale compute horizontally by adding stateless workers. Clients send `X-Goose-Coordinator-Id` (and `X-Goose-State-Id` when `--state-uri` is configured) automatically on `/api/v1/jobs/{id}*` follow-ups to verify coordinator ownership.
 
 Continue to [Security & Deployment](./security-and-deployment.md) and [Operations Runbook](./operations-runbook.md) for authentication, Kubernetes manifests, and production monitoring.

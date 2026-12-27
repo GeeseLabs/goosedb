@@ -220,7 +220,7 @@ goose sql --param low=10 --param high=50 --format json \
 
 An explicit SQL `--scratch-dir` retains each foreground tabular result in a new `<query_id>.goose` file with one table named `result`. The client saves the full result before printing the preview. `--format json` includes `scratch_id`; other non-agent formats print `scratch: <query_id>.goose` on `stderr`. Environment and configuration defaults alone never enable retention. Use a private directory under an existing parent and remove drafts when finished. The exporter rejects recognized credential markers. Keep secrets out of parameters and result data.
 
-Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory. Paths cannot traverse parents or symlinks. With a coordinator, inputs refer to retained remote jobs and local files are never uploaded.
+Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet, or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory, and paths cannot traverse parents or symlinks. With a coordinator (`--connect`), `--input` accepts both retained remote job IDs/references and local files (staged automatically via `POST /api/v1/uploads` with `X-Content-SHA256` and released after the job reaches a terminal state).
 
 Bind `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format json` for one JSON envelope per statement, each with its own `wall_ms` and optional `scratch_id`.
 
@@ -234,7 +234,7 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | Flag | Short / Alias | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--catalog <NAME_OR_PATH>` | `<CATALOG>` | `GOOSE_CATALOG` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
-| `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` or a single TOML, YAML or JSON variant locally; never auto-discovered with `--connect`). |
+| `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile.toml` or extensionless TOML `./Goosefile` locally; never auto-discovered with `--connect`). |
 | `--profile <NAME>` | — | `GOOSE_PROFILE` | none | Select a named workspace profile overlay from the active `Goosefile`. |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |

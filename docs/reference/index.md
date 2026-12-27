@@ -18,8 +18,8 @@ Authoritative technical specifications for GooseDB, organized into **6 categorie
 | `goose` subcommands, zero-SQL verbs, MCP, REPL/TUI, `goose.toml` | [CLI Reference](./cli.md) | `goose ./orders.parquet` · `goose diff a.parquet b.parquet --key id` |
 | Declarative catalogs, `[auth.*]` credentials, `[profiles.*]` | [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --posture remote --format json` |
 | HTTP `/api/v1/query`, `/api/v1/jobs`, `/metrics`, Web Console | [HTTP API, Metrics & Console](./api/protocols-and-console.md) | `curl -sS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
-| Canonical `.gprof.jsonl` profile schema & compaction rules | [Profile Format (`goose-profile-v1`)](./profile-format.md) | `goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl` |
-| `pygoose` sessions, lazy `Relation`, Arrow `PyCapsule`, remote `Job` | [Python API (`pygoose`)](./clients/python.md) | `pygoose.read_parquet("./orders.parquet").filter("amount > 0").to_pylist()` |
+| Canonical `.gprof.jsonl` profile schema & compaction rules | [Profile Format (`goose-profile-v1`)](./profile-format.md) | `goose --perf-out query.gprof.jsonl "CALL sample_query('tpch', 6)"` |
+| `pygoose` sessions, lazy `Relation`, Arrow `PyCapsule`, remote `Job` | [Python API (`pygoose`)](./clients/python.md) | `pygoose.read("./orders.parquet").filter("amount > 0").to_pylist()` |
 | 16-symbol C11 ABI (`goose.h`) & Arrow C Stream | [C11 ABI (`goose.h`)](./clients/c-abi.md) | `goose_db_open` → `goose_session_query_arrow_stream` → `goose_session_last_error_json` |
 | Parquet, Iceberg v1–v3, CSV/JSONL & native `.goose` options | [Open Formats](./formats/open-formats.md) · [`.goose` Format](./formats/goose-format.md) | `SELECT * FROM read_iceberg('s3://bucket/warehouse/orders', snapshot_id = 42);` |
 | SemVer tiers, `GOOSE_*` env allowlist & shared terms | [v1.0 Stability](./stability.md) · [Glossary](./glossary.md) | Tier-1 `GOOSE_CONNECT`, `GOOSE_TOKEN`, `GOOSE_WORKSPACE`, `GOOSE_STATE_URI` |
@@ -60,14 +60,14 @@ ORDER BY priority, revenue DESC;
 
 | Page | Covers |
 | --- | --- |
-| [CLI Reference (`goose`)](./cli.md) | All 15 subcommands (`inspect`, `convert`, `diff`, `completions`, `mcp`, `copy`, `sql`, `ui`, `serve`, `worker`, `perf`, `config`, `job`, `flock`, `workspace`), bare-file & stdin auto-sniffing, `goose.toml` precedence, output formats, exit codes, and TUI Data Explorer / REPL dot-commands. |
+| [CLI Reference (`goose`)](./cli.md) | All 12 subcommands (`mcp`, `inspect`, `diff`, `copy`, `completions`, `sql`, `ui`, `serve`, `worker`, `job`, `flock`, `workspace`), bare-file & stdin auto-sniffing, 5-section `goose.toml` precedence, 6 orthogonal output formats + `-x`/`--agent`, exit codes, and TUI Data Explorer / REPL dot-commands. |
 | [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | Declarative `[catalogs.*]`, `[tables.*]`, `[views.*]`, `[auth.*]`, `[limits]`, `[profiles.*]`, `include`, `job:<ref>` tables, and `TrustedHost` vs. `RemoteUntrusted` boundaries. |
 
 ```sh
 # Validate workspace, run a query as Markdown, and hot-reload a coordinator
 goose workspace check ./Goosefile.toml --format json
 goose sql -w ./Goosefile.toml "SELECT region, COUNT(*) FROM sales GROUP BY 1" --format markdown
-goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
+goose workspace reload -C http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 ## 04 · Service Protocols & Console
@@ -91,7 +91,7 @@ curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$JOB_ID/profile?redacted=true&max_b
 
 | Page | Covers |
 | --- | --- |
-| [Python API (`pygoose`)](./clients/python.md) | `connect`, `Database`, `Session`, lazy `Relation` builder, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, Flock compute routing, and zero-copy Arrow `PyCapsule` interop. |
+| [Python API (`pygoose`)](./clients/python.md) | `connect`, `Session` (with `.fork()`), `read`, `table`, `sql`, lazy `Relation` builder (`.write(...)`), `Job`, `QueryResult`, `pygoose.dbapi` (PEP 249 `Cursor` & exceptions), `Flock` compute routing, and zero-copy Arrow `PyCapsule` interop. |
 | [C11 ABI (`goose.h`)](./clients/c-abi.md) | All 16 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports (`goose_session_last_error_json`), and Arrow C Data / Stream ownership rules. |
 
 ```python

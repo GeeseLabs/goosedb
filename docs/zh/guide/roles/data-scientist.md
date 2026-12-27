@@ -71,16 +71,15 @@ with pygoose.connect(workspace="./Goosefile.toml") as db:
 
 ## 3. 限制笔记本内存并显式开启本地落盘
 
-在笔记本上整理大训练集时，显式指定 `memory_limit` 与 `scratch_dir`，让大排序或大 Join 平滑落盘到 SSD 而不触发系统 OOM：
+在笔记本上整理大训练集时，显式指定 `memory_limit_bytes` 与 `scratch_dir`，让大排序或大 Join 平滑落盘到 SSD 而不触发系统 OOM：
 
 ```python
 import pygoose
 
 with pygoose.connect(
     workspace="./Goosefile.toml",
-    memory_limit="6GiB",
+    memory_limit_bytes=6 * 1024**3,
     scratch_dir="/tmp/goose-scratch",
-    cache_dir="/tmp/goose-cache",
 ) as db:
     db.sql("""
         COPY (

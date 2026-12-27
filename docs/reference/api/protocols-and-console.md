@@ -77,11 +77,11 @@ After dispatch, `progress.routing_reason` describes the decision.
 | --- | --- | --- | --- |
 | `GET /`, `GET /index.html` | Ops | Unauthenticated | Embedded Web Console single-file HTML bundle |
 | `GET /api/v1`, `GET /` with JSON preferred | Introspection | `query:read` / `query:write` / `cluster:admin` | Discovery manifest |
-| `POST /api/v1/query` | Control and data | `query:read` / `query:write` | Preview SQL (`dry_run`), return rows inline or hand off to a job; shares the submission schema with `/api/v1/jobs` (`read_only`, `inputs`, typed `params`, strict `limits`, synchronous wait by default or explicit `wait_ms` up to `30000`, `Idempotency-Key` header) |
+| `POST /api/v1/query` | Control and data | `query:read` / `query:maintain` / `query:write` | Preview SQL (`dry_run`), return rows inline or hand off to a job; shares the submission schema with `/api/v1/jobs` (`read_only`, `inputs`, typed `params`, strict `limits`, synchronous wait by default or explicit `wait_ms` up to `30000`, `Idempotency-Key` header) |
 | `GET /healthz` | Ops | Unauthenticated | Liveness probe (`{"status":"ok","draining":bool}`) |
 | `GET /readyz` | Ops | Unauthenticated | Readiness probe (`200` ready, `503` draining) |
-| `GET /metrics` | Ops | `cluster:admin` | Prometheus text exposition (`0.0.4`) |
-| `POST /api/v1/jobs` | Control | `query:read` / `query:write` | Submit pure SQL statements (multi-`SELECT` read-only scripts or at most one mutating DML/DDL statement per non-transactional job; single read-only statement when `result_mode` is `"stream"`, with `"stream_arrow"` accepted as a compatibility alias; also supports `dry_run: true` and read-only `ephemeral: true`) with optional `workspace`, strict `limits`, `wait_ms` (`0..=30000`, default `1000`), and `Idempotency-Key` header (`idempotency_key` body field accepted as a compatibility alias); returns `200`/`202` job metadata JSON (never inline rows) |
+| `GET /metrics` | Ops | `metrics:read` / `cluster:admin` | Prometheus text exposition (`0.0.4`) |
+| `POST /api/v1/jobs` | Control | `query:read` / `query:maintain` / `query:write` | Submit pure SQL statements (multi-`SELECT` read-only scripts or at most one mutating DML/DDL statement per non-transactional job; single read-only statement when `result_mode` is `"stream"`, with `"stream_arrow"` accepted as a compatibility alias; also supports `dry_run: true` and read-only `ephemeral: true`) with optional `workspace`, strict `limits`, `wait_ms` (`0..=30000`, default `1000`), and `Idempotency-Key` header (`idempotency_key` body field accepted as a compatibility alias); returns `200`/`202` job metadata JSON (never inline rows) |
 | `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List caller's own job history and profiles (`?state=...&limit=50`, hiding `ephemeral: true` UI helper jobs unless `?include_internal=true`). Administrators can list jobs across callers |
 | `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll caller's own job state, progress, schema, `write_origin`, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
 | `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result for caller's own job using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
@@ -108,7 +108,7 @@ Paths in remote SQL refer to the server. Use `--input` to join a client file or 
 ```sh
 goose --connect "$URL" --input raw=events.parquet "SELECT count(*) FROM raw"
 goose copy events.parquet lake.ns.events --connect "$URL"
-goose copy - lake.ns.events --connect "$URL" --append --format csv < more.csv
+goose copy - lake.ns.events --connect "$URL" --append --from-format csv < more.csv
 ```
 
 Omit `--connect` and select a local workspace with `-w Goosefile.toml` for a local copy. Creation fails if the destination exists. Use `--overwrite` to replace it or `--append` to insert rows. Stdin defaults to CSV.
@@ -131,7 +131,7 @@ Treat worker `instance_id`, job `progress.distributed_execution_id` and `progres
 
 - **Single-DML script guard & live streaming**: `POST /api/v1/jobs` and `POST /api/v1/query` accept multi-`SELECT` read-only scripts as well as scripts combining read-only statements with at most **one** mutating DML/DDL statement per non-transactional job request. Scripts containing two or more mutating DML/DDL statements are rejected with `400` (`invalid_sql`) before execution; submit independent idempotent jobs or orchestrate multi-step DAGs with `GooseFlow`. Setting `"result_mode": "stream"` (or compatibility alias `"stream_arrow"`) requires a single read-only SQL statement; wire format is negotiated via the `Accept` header on `/results`. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected in stateless serve mode.
 - **Request fields & quotas**:
-  - Unknown submission fields and unknown `limits` fields are rejected with HTTP 400. `/api/v1/query` and `/api/v1/jobs` share the same submission schema (`sql`, `dry_run`, `params`, `write_origin`, `read_only`, `ephemeral`, `inputs`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, `limits`), with optional `max_rows`/`include` on `/api/v1/query`. Setting `ephemeral: true` requires read-only SQL (writes return 400), hides the job from default `GET /api/v1/jobs` listings (pass `?include_internal=true` to inspect), and stores its result in an isolated cache partition so UI drill-downs never evict parent user jobs or results. Omit `write_origin` for ad hoc writes; a managed origin such as `{"managed":"team"}` requires `query:write` and `managed-writer:team` (or `cluster:admin`), and `"override"` requires `cluster:admin`.
+  - Unknown submission fields and unknown `limits` fields are rejected with HTTP 400. `/api/v1/query` and `/api/v1/jobs` share the same submission schema (`sql`, `dry_run`, `params`, `write_origin`, `read_only`, `ephemeral`, `inputs`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, `limits`), with optional `max_rows`/`include` on `/api/v1/query`. Setting `ephemeral: true` requires read-only SQL (writes return 400), hides the job from default `GET /api/v1/jobs` listings (pass `?include_internal=true` to inspect), and stores its result in an isolated cache partition so UI drill-downs never evict parent user jobs or results. Omit `write_origin` for ad hoc writes; a managed origin such as `{"managed":"team"}` requires `query:write` (or `query:maintain` for statement-level `OPTIMIZE`) with role `managed-writer:team` (or `cluster:admin`), and `"override"` requires authenticated `cluster:admin`.
   - `params` accepts JSON scalar shorthands as well as explicit typed objects `{"type":"DATE"|"TIMESTAMP"|"TIMESTAMPTZ"|"DECIMAL"|"DECIMAL(p,s)"|"DOUBLE"|"FLOAT"|"INT64"|"UINT64"|"BINARY"|...,"value":"..."}` (invalid type or value returns 400).
   - With table policies enabled, direct remote URIs must lie under a configured mount.
   - `limits` accepts `timeout_ms`, `memory_limit`, `max_scan_bytes`, and `max_inflight_reads` (unknown keys return 400).
@@ -161,7 +161,7 @@ A terminal job record arrives with HTTP 200. Inspect its state and error code. D
 
 The default materialized result mode and `spill_parquet` allow repeated paged reads after `SUCCEEDED`. Pending jobs return `409`, expired results return `410`, unknown jobs or chunks return `404`, and unsupported `Accept` media types return `406` (`Vary: Accept`).
 
-For single-statement read-only streaming, submit `"result_mode": "stream"` (or `"stream_arrow"` for compatibility) and immediately request `GET /api/v1/jobs/{id}/results?wait_ms=5000` on the same coordinator (`X-Goose-Coordinator-Id`) with the desired `Accept` media type (for example `application/vnd.apache.arrow.stream` or `application/x-ndjson`). Repeat while `202` JSON records indicate the first batch is pending; once `200` arrives, one reader streams the response body with backpressure. Closing the stream early cancels the job, and re-reading a consumed live cursor returns `410`. In `pygoose`, `RemoteSession.sql()` uses streaming automatically while `submit()` retains results for repeated reads.
+For single-statement read-only streaming, submit `"result_mode": "stream"` (or `"stream_arrow"` for compatibility) and immediately request `GET /api/v1/jobs/{id}/results?wait_ms=5000` on the same coordinator (`X-Goose-Coordinator-Id`) with the desired `Accept` media type (for example `application/vnd.apache.arrow.stream` or `application/x-ndjson`). Repeat while `202` JSON records indicate the first batch is pending; once `200` arrives, one reader streams the response body with backpressure. Closing the stream early cancels the job, and re-reading a consumed live cursor returns `410`. In `pygoose`, a remote `Session.sql()` uses streaming automatically while `submit()` retains results for repeated reads.
 
 | `Accept` Header | Format & Lossless Types |
 | --- | --- |
@@ -174,7 +174,7 @@ For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/result
 
 ### Authorization and reload
 
-Scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, upload creation and deletion, and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[access]` / `policies.d/*.toml` catalog policies (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
+Scopes are independent. Writes that read tables require both query scopes; `query:maintain` permits statement-level `OPTIMIZE` maintenance without granting arbitrary writes. Read-only servers block SQL writes, upload creation and deletion, and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[auth]` / `[auth.catalogs.<name>]` catalog policies (`default_deny`, `public`, `allow_roles`, `maintain_roles`, and `write_roles`), the configured `TableAuthorizer`, and downstream catalog delegation.
 
 Reading table rows requires `TableAccess::Select` in addition to metadata access. With only `TableAccess::Show`, table descriptions omit variant paths inferred from rows.
 
@@ -184,7 +184,7 @@ Unix `SIGHUP` invokes the same reload. For dual-key rotation, supply one key per
 
 ## Prometheus `/metrics`
 
-`GET /metrics` (`cluster:admin`) exposes Prometheus text format (`0.0.4`) across five metric families:
+`GET /metrics` (`metrics:read` or `cluster:admin`) exposes Prometheus text format (`0.0.4`) across five metric families:
 
 - **Build & lifecycle**: `goose_build_info`, `goose_draining`, and `goose_idle_seconds`.
 - **Query & job throughput**: `goose_queries_total`, `goose_active_queries`, `goose_queued_queries`, and `goose_queued_jobs`.

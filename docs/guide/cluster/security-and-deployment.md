@@ -67,15 +67,13 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | Scope | Permitted Operations |
 | --- | --- |
 | `query:read` | Read SQL (`SELECT`, `FROM` pipelines, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
-| `query:maintain` | Run `OPTIMIZE` compaction and table maintenance without granting general DML/DDL writes |
+| `query:maintain` | Run statement-level `OPTIMIZE` compaction and table maintenance (including on `goose.managed_by` tables when paired with role `managed-writer:<owner>`) without granting general DML/DDL writes |
 | `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `CLONE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
-| `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
-| `notebook:read` | List and read notebooks and check source versions |
-| `notebook:write` | Save and delete notebooks |
+| `workspace:override` | Supply a non-empty workspace when submitting a job or `dry_run` query |
 | `metrics:read` | Read Prometheus `GET /metrics` without requiring `cluster:admin` |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots, drain, and undrain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots, drain, and undrain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, `override` writes, and `X-Goose-Tenant*` headers |
 
-A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. In `--read-only` mode, `query:write` alone cannot validate a workspace. This mode blocks SQL writes, upload creation and deletion, workspace edits, non-empty overrides and notebook mutations.
+A write that reads a source table also requires `query:read`. In `--read-only` mode, the server blocks SQL writes, upload creation and deletion, and non-empty workspace overrides. To validate SQL and permissions against the server baseline without executing queries, send `POST /api/v1/query` with `dry_run: true`.
 
 Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Storage prefixes can also be confined at server startup with repeatable `--grant <r|m|rw>:<path-or-uri>` flags (`GOOSE_GRANTS` or `[server].grants`).
 

@@ -77,7 +77,7 @@ Resize the static worker pool at any time with `kubectl scale deployment/goose-w
 
 The included manifests enforce:
 - **Pod Security Standards (`restricted`)**: `runAsNonRoot: true`, UID/GID `10001`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `defaultMode: 0400` on auth secrets.
-- **Rollout strategy & graceful drains**: Use `strategy: type: Recreate` on `goose-coordinator` whenever `--state-uri` is enabled — a `RollingUpdate` with `maxSurge: 1` starts a replacement coordinator that acquires the state lease before the old pod drains, cancelling all in-flight jobs on the old coordinator. Workers use `preStop: sleep 5` before `SIGTERM` and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout 25s`), and automatically call `/api/v1/internal/worker/{id}/drain` on `SIGTERM` before exiting.
+- **Single-coordinator rollout strategy & graceful drains**: Each flock runs a single active coordinator (`replicas: 1`, enforced by the Helm chart) with `strategy: type: Recreate` so the old coordinator finishes draining before the replacement pod claims worker registrations or the `--state-uri` state lease. Scale compute horizontally through stateless `goose-worker` replicas. Workers use `preStop: sleep 5` before `SIGTERM` and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout 25s`), and automatically call `/api/v1/internal/worker/{id}/drain` on `SIGTERM` before exiting.
 - **Automatic cgroup sizing (80% RAM envelope)**: Workers omit `--threads` and `--memory-limit` so thread count, operator memory envelope (**80%** of container/host RAM shared across stages), and shuffle inbox cap (**15%** of container/host RAM) adjust automatically when you resize pod requests/limits.
 - **Network isolation (`networkpolicy.yaml`)**: Worker RPC port `9001` accepts traffic exclusively from `app: goose-coordinator` and peer `app: goose-worker` pods, while coordinator port `8080` serves client API, Console, probes, and worker registration/heartbeats.
 
@@ -160,8 +160,7 @@ goose job --no-config --connect "$url" result "$job_id" --format jsonl
 
 The worker protocol is **v1**. Handshake and registration check `protocol_version` and `engine_version` (rejecting mismatches with `409 Conflict`) and log a warning when `git_sha` differs across compatible builds.
 
-- **Without `--state-uri` (within the same protocol & engine version)**: Roll `goose-coordinator`, then drain and roll `goose-worker` pods.
-- **With `--state-uri` enabled**: Use `strategy: type: Recreate` on `goose-coordinator` so the old coordinator finishes draining before the new pod claims the state lease, then roll workers.
+- **Within the same protocol & engine version**: Recreate `goose-coordinator` (`replicas: 1`, `strategy: type: Recreate`) so the old coordinator drains cleanly before its replacement takes over worker registrations or the `--state-uri` lease, then drain and roll `goose-worker` pods.
 - **Across an engine or protocol version change**: Drain and roll coordinator and workers together to the matching `ghcr.io/geeselabs/goosedb:<tag>` image; verify all workers report `Healthy` and matching versions via `goose worker list` or `goose_healthy_workers`.
 
 ## 4. Hot-Reloading `Goosefile` Without Restart
@@ -174,7 +173,7 @@ kill -HUP "$(pidof goose)"
 
 GooseDB re-parses and validates the `Goosefile` atomically before swapping it into active sessions. In-flight queries finish against their original snapshot; invalid syntax or unreachable mounts leave the previous configuration intact and log an error.
 
-For HTTP jobs, set `timeout` and `max_scan` under `[limits]`. The server also accepts `memory` in the root local TOML file. Reload with SIGHUP or `POST /api/v1/cluster/reload` to change these defaults for new requests. Explicit server flags take precedence. Principal quotas and request limits can tighten the resulting ceilings. Configure notebook input caps at startup.
+For HTTP jobs, set `timeout` and `max_scan` under `[limits]` in `Goosefile.toml` and reload with `SIGHUP` or `POST /api/v1/cluster/reload` to update defaults for new requests. Configure execution memory caps under `[execution]` in `goose.toml` and upstream materialized input caps (`--max-input-rows` / `--max-input-bytes`) at startup. Explicit server flags take precedence, and principal quotas and per-request limits can further tighten ceilings.
 
 ## 5. Graceful Worker Drain, Undrain & Maintenance
 
@@ -246,4 +245,4 @@ The default filter is `warn,goose_execution=info`. Set `RUST_LOG=warn,goose_exec
 | `409` with `error.reason: "idempotency_mismatch"` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
 | `429 Too Many Requests` | Tenant or principal concurrency quota reached | Inspect `goose_tenant_active_queries`, `goose_queued_jobs`, or raise `PrincipalQuota.max_concurrency`. |
 | OOM or heavy disk spill | Memory limit exceeded on wide joins/aggregations | Verify disk-backed `/scratch` (`emptyDir`, not `Memory` tmpfs), check Console **Profile DAG** spill metrics, switch large multi-stage ETL to `stage_execution_mode = "batch"`, or raise worker memory limits. |
-| `404` polling `/api/v1/jobs/{id}` behind multi-coordinator LB | Follow-up request landed on a different coordinator | Enable sticky routing on `X-Goose-Coordinator-Id` (or load-balancer session affinity). |
+| `404` / `409` polling `/api/v1/jobs/{id}` after restart or across instances | Job state lived in an evicted/restarted coordinator or request hit a different flock | Run a single active coordinator per flock (`replicas: 1`, `strategy: type: Recreate`) and enable `--job-store-tier object-store --state-uri` for cross-restart lookups via `X-Goose-State-Id`. |

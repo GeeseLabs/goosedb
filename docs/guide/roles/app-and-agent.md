@@ -15,7 +15,7 @@ Applications and AI agents need predictable latency, machine-readable diagnostic
 | **C / C++ / Zig / Go (cgo) / FFI** | 16-symbol C11 ABI (`goose.h`) | Stable `struct_size` structs, zero-copy Arrow C Stream, structured JSON errors via `goose_session_last_error_json`. |
 | **Python service or agent tool** | `pygoose` (`sql` + lazy `Relation`) | Zero mandatory dependencies (`ctypes` + `PyCapsule`), immutable `Relation` builder, works identically locally or against a remote coordinator. |
 | **Claude Desktop / Cursor / MCP host** | `goose mcp` (`2025-03-26`) | Built-in stdio MCP server with 8 bounded catalog, statistics, plan, and SQL tools plus tool safety annotations. |
-| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --format agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
+| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
 
 ## 2. Agent-Ready CLI Automation (`--agent` & `goose workspace`)
 
@@ -33,7 +33,7 @@ goose inspect ./dataset/ --format json --sample 5
 
 # Expose GooseDB directly to MCP-compatible AI agents over stdio (local or remote coordinator)
 goose mcp -w ./Goosefile.toml --max-scan-bytes 64MiB
-goose mcp --url "$GOOSE_URL" --token-file /run/secrets/agent-token
+goose mcp -C "$GOOSE_CONNECT" --token-file /run/secrets/agent-token
 ```
 
 To register GooseDB in Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`), configure `goose mcp` under `mcpServers` — exposing `workspace_status`, `list_catalogs`, `list_tables`, `describe_table`, `summarize_table`, `sample_table`, `explain_query`, and `query` (read-only by default unless `--allow-writes` is passed):
@@ -56,11 +56,11 @@ Always enforce tight limits (`LIMIT`, `--max-scan-bytes`, or query timeouts) on 
 Every remote job carries its own scoped token and optional validated workspace overlay—no session affinity required:
 
 ```sh
-export GOOSE_URL="http://127.0.0.1:8080"
+export GOOSE_CONNECT="http://127.0.0.1:8080"
 export GOOSE_TOKEN="goose-dev-token"
 
 # 1. Submit a parameterized read-only job with an explicit timeout
-JOB_ID=$(curl -fsS -X POST "$GOOSE_URL/api/v1/jobs" \
+JOB_ID=$(curl -fsS -X POST "$GOOSE_CONNECT/api/v1/jobs" \
   -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -71,12 +71,12 @@ JOB_ID=$(curl -fsS -X POST "$GOOSE_URL/api/v1/jobs" \
 
 # 2. Long-poll until terminal state (SUCCEEDED / FAILED / CANCELLED)
 curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID?wait_ms=5000"
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000"
 
 # 3. Fetch lossless NDJSON (or request application/vnd.apache.arrow.stream for Arrow IPC)
 curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Accept: application/x-ndjson" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID/results"
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
 ```
 
 Need low-latency streaming for large result sets without coordinator materialization? Set `"result_mode": "stream_arrow"` and attach once to `/api/v1/jobs/{id}/results`—GooseDB withholds the Arrow EOS marker until the job's terminal state commits so your client never mistakes a mid-stream failure for a clean end-of-stream.

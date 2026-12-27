@@ -133,11 +133,11 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 ## Why GooseDB
 
 - **One engine, zero client sizing.** Write SQL or `pygoose.Relation` chains once. Clients connect to an embedded session or a logical Flock (`--connect`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
-- **Composable SQL, zero-SQL CLI & built-in MCP.** Chain `FROM ... WHERE ... GROUP BY ... AGGREGATE ... WINDOW ...` stages directly, inspect/convert/diff files from the shell, pivot results interactively in the inline TUI Data Explorer (`Ctrl+O`), or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
+- **Composable SQL, zero-SQL CLI & built-in MCP.** Chain `FROM ... WHERE ... GROUP BY ... AGGREGATE ... WINDOW ...` stages directly, inspect/copy/diff files from the shell, pivot results interactively in the inline TUI Data Explorer (`Ctrl+O`), or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
 - **Open formats & Iceberg v2/v3 DML.** Read and write Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), JSONL, and CSV/TSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), with row-level `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `OPTIMIZE`, zero-copy `CLONE`, branch/tag time travel, and catalog-free `iceberg-s3` tables.
 - **Stateless, topology-aware execution.** One lightweight zero-external-database coordinator schedules queries across a static worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
-- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose --perf` / `--perf-out` exports self-contained JSON, HTML, and SVG operator profiles.
+- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 4-tab Web Console (`SQL`, `Jobs`, `Cluster`, `Profile`), and `goose --perf` / `--perf-out` exports self-contained JSON, `.gprof.jsonl`, HTML, and SVG operator profiles.
 
 See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
 

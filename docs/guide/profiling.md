@@ -1,11 +1,11 @@
 ---
 title: Profiling & Observability
-description: Inspect query plans and diagnose bottlenecks with EXPLAIN ANALYZE, offline HTML operator reports, goose perf CPU flame graphs, and goose-flow-v0 timeline traces.
+description: Inspect query plans and diagnose bottlenecks with EXPLAIN ANALYZE, offline HTML/SVG operator profiles (--perf-out), HTTP /profile archives, and goose-flow-v0 timeline traces.
 ---
 
 # Profiling & Observability
 
-GooseDB provides four complementary ways to inspect query plans and execution bottlenecks without external APM agents: `EXPLAIN` plan trees, per-query HTML operator profiles, `goose perf` thread and CPU stack captures, and `goose-flow-v0` live dataflow traces.
+GooseDB provides four complementary ways to inspect query plans and execution bottlenecks without external APM agents: `EXPLAIN` plan trees, `--perf` / `--perf-out` operator profiles (`.html`, `.gprof.jsonl`, `.svg`, `.json`), HTTP `GET /api/v1/jobs/{id}/profile` captures (viewed in Console `Profile ⌘4`), and `goose-flow-v0` live dataflow traces.
 
 ## 1. `EXPLAIN` & `EXPLAIN ANALYZE`
 
@@ -32,53 +32,35 @@ EXPLAIN ANALYZE FORMAT JSON SELECT 1;
 
 The `Explain` root groups the optimized logical and physical plans. With `ANALYZE`, the `Execution Profile` root reports query totals and contains the observed operators. Each node has an `operator` name, an ordered `attributes` object and a `children` array. Measured nodes also have a `metrics` object. Attribute and metric values are strings.
 
-## 2. Offline HTML Operator Profiles (`goose perf` & REPL `.perf`)
+## 2. Offline Operator Profiles (`--perf`, `--perf-out` & REPL `.perf`)
 
-Capture a self-contained offline HTML operator tree from any local or remote query with `goose perf` (or inspect JSON profiles from `goose sql --perf --format json` / `job.profile` in `pygoose`):
+Capture a self-contained offline HTML operator tree, `.gprof.jsonl` archive, `.svg` preview, or `.json` profile from any local or remote query with `--perf` / `--perf-out` (or inspect `job.profile` in `pygoose`):
 
 ```sh
-goose perf --out ./capture "CALL sample_query('tpch', 9)"
-goose perf export ./capture --out operators.html
+goose --perf-out operators.html "CALL sample_query('tpch', 9)"
+goose --perf-out query.gprof.jsonl "CALL sample_query('tpch', 9)"
+goose --perf-out preview.svg "CALL sample_query('tpch', 9)"
 ```
 
-In the interactive REPL, enable continuous profile export with `.perf export operators.html` (or `.perf export --no-sql operators.html` to omit SQL text and literals) and disable it with `.perf off`.
+In the interactive REPL, enable continuous profile export with `.perf export operators.html` (or `.perf export --no-sql query.gprof.jsonl` to omit SQL text and literals) and disable it with `.perf off`.
 
-For distributed queries executed on workers (`goose perf --connect http://127.0.0.1:8080 --out ./capture ...`), open the **Critical path** panel in `operators.html`:
+For distributed queries executed on workers (`goose --connect http://127.0.0.1:8080 --perf-out operators.html ...`), open the **Critical path** panel in `operators.html`:
 - **Saved at 2×** estimates how much earlier the final result would arrive if a given stage group ran twice as fast.
 - **Show all groups** highlights parallel stage branches that bound the overall speedup.
 
-Machine-readable operator trees are also embedded under the `profile` key when running `goose sql --perf --format json` or inspecting `job.profile` in `pygoose`.
+Machine-readable operator trees are also printed to `stderr` with `goose sql --perf`, embedded under the `profile` key when running `goose sql --perf --format json`, and exposed via `job.profile` in `pygoose`.
 
-## 3. Thread Timelines & CPU Flame Graphs (`goose perf`)
+## 3. Coordinator Profiles & Console Profile Player (`Profile ⌘4`)
 
-When operator counters point to a CPU-bound or stalled stage, `goose perf` executes one SQL statement in a dedicated process and captures exclusive thread intervals alongside `199 Hz` CPU stack samples (on Linux, CPU stack sampling uses `perf` when available and gracefully falls back to an operator-only timeline report with a notice if `perf` is missing or restricted):
-
-```sh
-# Build goose with debug symbols preserved so stack frames resolve cleanly
-cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
-
-# Capture operator intervals, Perfetto trace, and CPU samples into ./capture/
-target/release/goose perf --file query.sql --threads 4 --out capture
-```
-
-Each capture writes a fresh output directory containing:
-- **`capture/profile.gprof.jsonl`** — Single-file `goose-profile-v1` NDJSON archive unifying the operator DAG, timeline lanes, memory samples, and distributed shuffle/critical-path summaries (see [Profile Format](../reference/profile-format.md)).
-- **`capture/profile.html`** — Zero-dependency offline interactive viewer combining the operator tree, zoomable thread/driver timeline, wait reasons, and sampled CPU stacks.
-- **`capture/trace.json`** — Chrome/Perfetto trace showing OS thread tracks and logical morsel drivers.
-- **`capture/profile.json`** — Raw operator counts, exclusive thread CPU nanoseconds, and OS scheduler counters (Linux `procfs` context switches, runqueue time, page faults, and `host_vcpu_steal`; macOS instructions and cycles).
-- **`capture/cpu.json`** — `199 Hz` stack recording compatible with `samply load capture/cpu.json` (requires `perf` access on Linux).
-
-Re-export a saved capture directory or `.gprof.jsonl` profile to HTML, redacted `.gprof.jsonl`, or static SVG (`<= 16 MiB`) without re-running the query:
+For queries run on a coordinator (`goose serve` / `goose ui`), download any visible job's `goose-profile-v1` archive directly over HTTP — appending `?redacted=true` to strip SQL text, plans, and literals, or `?max_bytes=` (up to `64 MiB`) to control compacted size:
 
 ```sh
-goose perf export capture --out query.gprof.jsonl
-goose perf export capture --out report.html
-goose perf export capture --out shared.html --no-sql
-goose perf export query.gprof.jsonl --out report.html
-goose perf export capture --out preview.svg
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
+  -o query-redacted.gprof.jsonl
 ```
 
-For queries run on a coordinator (`goose serve` / `goose ui`), download any job's `goose-profile-v1` archive directly via `GET /api/v1/jobs/{id}/profile` (append `?redacted=true` to strip SQL text and plans).
+Drag any `.gprof.jsonl` or `.json` profile into **Console → Profile (`⌘4`)** (or open a generated `.html` report directly in a browser) to inspect the operator DAG, timeline swimlanes, memory curves, distributed shuffle edges, and side-by-side diffs without external tooling. See [Profile Format](../reference/profile-format.md) for the `.gprof.jsonl` schema and 4-stage compaction rules.
 
 ## 4. Recording `goose-flow-v0` Execution Timelines
 

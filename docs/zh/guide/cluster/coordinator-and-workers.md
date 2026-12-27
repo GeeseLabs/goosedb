@@ -89,7 +89,7 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 初始并行宽度按每个 Worker 约 256 MiB 估算，受当前健康 Worker 总数约束。分布式只读查询内存不足时，可在健康 Worker 总数上限内按两倍 Worker 数重试一次。
 
-在 `Goosefile`、REPL（`set stage_execution_mode = "..."`）或作业请求中可选择多阶段执行策略：
+在 `goose.toml`（`[execution]`）、REPL（`SET stage_execution_mode = "..."`）或作业请求中可选择多阶段执行策略：
 
 | `stage_execution_mode` | 执行方式与适用场景 |
 | --- | --- |
@@ -159,7 +159,7 @@ PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst la
 
 | 启动参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用远端 Worker，可通过 `[pool].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
+| `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用远端 Worker，可通过 `[server].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
 | `--scale-out-threshold` | `64MiB` | 开始考虑分发到健康 Worker 的扫描估算阈值 |
 | `--drain-timeout` | `25s` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时（`GOOSE_DRAIN_TIMEOUT` / `GOOSE_DRAIN_TIMEOUT_SECS`，兼容旧别名 `--drain-timeout-secs`） |
 | `--default-timeout` | 无 | 默认单作业超时时间，如 `5m`（`GOOSE_DEFAULT_TIMEOUT`，兼容旧别名 `--default-timeout-secs`） |
@@ -173,9 +173,9 @@ PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst la
 [server]
 http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
-scratch_dir = "/scratch"
 shuffle_mode = "auto"
 drain_timeout = "25s"
+scale_out_threshold = "64MiB"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -184,14 +184,10 @@ token_file = "/etc/goose-auth/token" # 或配置 [[auth.tokens]]、hmac_* (HS256
 [execution]
 threads = 4
 memory_limit = "512MiB" # 可选，每阶段的上限
-
-[cache]
+scratch_dir = "/scratch"
 cache_disk = "4GiB"
-
-[pool]
-scale_out_threshold = "64MiB"
 ```
 
 在 Unix 系统上向 `goose serve` 发送 `SIGHUP` 会重新校验 `-w` / `--workspace` 指定的 `Goosefile`，校验通过后原子切换至新配置，不中断正在运行的查询；若新文件校验失败则保留原配置不变。
 
-**多 Coordinator 粘性路由**：每个 Coordinator 仅在内存中维护本节点受理的作业状态，节点间不共享会话存储；负载均衡器需基于响应头 `X-Goose-Coordinator-Id`（或会话亲和性）将 `/api/v1/jobs/{id}*` 路由回原节点。
+**单 Flock 单活跃 Coordinator 模型**：每个 Flock 运行单一活跃 Coordinator（`replicas: 1`、`strategy: type: Recreate`），通过增加无状态 Worker 水平扩展算力；客户端在 `/api/v1/jobs/{id}*` 后续请求中自动携带 `X-Goose-Coordinator-Id`（启用 `--state-uri` 时也接受 `X-Goose-State-Id`）以核验归属。

@@ -1,6 +1,6 @@
 ---
 title: 查询剖析与执行流回放
-description: 使用 EXPLAIN、EXPLAIN ANALYZE、goose perf 离线火焰图报告与 goose-flow-v0 执行流轨迹定位查询性能瓶颈。
+description: 使用 EXPLAIN、EXPLAIN ANALYZE、--perf / --perf-out 离线算子报告、HTTP /profile 导出与 goose-flow-v0 执行流轨迹定位查询性能瓶颈。
 ---
 
 # 查询剖析与执行流回放
@@ -11,7 +11,7 @@ GooseDB 内置从静态计划检视到毫秒级逐线程数据流回放的四层
 | --- | --- | --- |
 | `EXPLAIN` | 仅编译与优化（不执行） | 检查谓词与投影下推、连接顺序、已证明基数上界与点估计 |
 | `EXPLAIN ANALYZE [VERBOSE]` | 极低（算子级原子计数与抽样计时） | 对比每个物理算子的真实输入/输出行数、累计耗时与估计误差 |
-| `goose sql --perf` / `goose perf` | 低至中（支持 199 Hz CPU 栈与内存采样） | 导出单文件离线交互式 HTML 报告、Perfetto 时间线、火焰图与分布式关键路径 |
+| `goose --perf` / `--perf-out` | 低（算子时间轴与指标收集） | 直接导出单文件离线交互式 `.html`、`.gprof.jsonl`、`.svg` 或 `.json` 报告与分布式关键路径 |
 | `GOOSE_FLOW_SAMPLE_MS` + `GOOSE_FLOW_SAMPLE_OUT` | 低（默认 20–100 ms 周期快照） | 录制 `goose-flow-v0` JSONL 轨迹，在浏览器中交互回放算子 DAG 流速与逐线程热度 |
 
 ## 1. `EXPLAIN` 与 `EXPLAIN ANALYZE`
@@ -38,48 +38,31 @@ GROUP BY 1;
 EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 ```
 
-## 2. 离线算子报告与 `goose perf` 采样剖析
+## 2. 离线算子报告（`--perf` / `--perf-out`）与 Console `Profile ⌘4`
 
 ### 导出常规查询的算子树与分布式关键路径
 
-对于任意本地或远程查询，可以使用 `goose perf` 采集并将算子指标树导出为自包含的离线 HTML 报告（或在交互式 REPL 中执行 `.perf export operators.html`）：
+对于任意本地或远程查询，可通过 `--perf-out <PATH>` 按扩展名直接导出离线自包含 `.html`、标准 `.gprof.jsonl`、静态 `.svg` 或 `.json` 剖析报告（交互式 REPL 中执行 `.perf export operators.html` 或 `.perf export --no-sql shared.gprof.jsonl` 导出脱敏报告）：
 
 ```sh
-goose perf --out ./capture "SELECT COUNT(*) FROM sample.tpch.lineitem"
-goose perf export ./capture --out operators.html
+goose --perf-out operators.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out query.gprof.jsonl "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out preview.svg "SELECT COUNT(*) FROM sample.tpch.lineitem"
 ```
 
-如果查询在远程 Worker 集群上执行（`goose perf --connect http://127.0.0.1:8080 --out ./capture ...`），双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md)。
+如果查询在远程 Worker 集群上执行（`goose --connect http://127.0.0.1:8080 --perf-out operators.html ...`），双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md)。
 
-### `goose perf` 进程级时间线与 CPU 调用栈采集
+### 从 Coordinator 下载并脱敏剖析包
 
-当需要深入分析单机线程调度、锁等待、内存曲线与函数级 CPU 火焰图时，使用 `goose perf` 子命令。在 Linux 上若安装了 `perf` 且具备权限，会自动采集 199 Hz CPU 调用栈；当环境缺少 Linux `perf` 时，`goose perf` 会输出提示并优雅降级为纯算子时间线报告（不会直接失败退出）：
+对于在 `goose serve` / `goose ui` 上运行的作业，可直接通过 HTTP 下载任意可见作业的 `goose-profile-v1` 文件（传 `?redacted=true` 剔除 SQL 文本与字面量，传 `?max_bytes=` 控制压缩后体积上限至 `64 MiB`）：
 
 ```sh
-# 可选：构建保留函数符号的 release 二进制，使火焰图显示完整 Rust 函数名
-cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
-
-# 在全新的输出文件目录 capture 中运行剖析，同时记录内存曲线与静态 SVG 预览
-target/release/goose perf \
-  --file query.sql \
-  --threads 4 \
-  --memory \
-  --svg \
-  --out capture
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
+  -o shared.gprof.jsonl
 ```
 
-每次采样都会在新建的 `capture/` 文件目录中生成离线诊断产物：
-
-- `capture/profile.html` 与 `capture/profile.svg`：零网络依赖的单文件交互式报告与静态矢量图（上限 `16 MiB`，包含算子树、等待原因、OS 线程与逻辑 Driver 时间轴以及 CPU 样本）。
-- `capture/trace.json` 与 `capture/profile.json`：可在 Perfetto 中直接打开的排他时间线，以及包含线程 CPU 纳秒、Linux 上下文切换、主缺页中断与宿主机 `host_vcpu_steal` 的结构化指标。
-- `capture/cpu.json`：供 `samply load capture/cpu.json` 交互查看的 199 Hz 调用栈样本。
-
-无需重新运行 SQL，也可随时从已有采样目录重新导出报告（添加 `--no-sql` 可脱敏移除 SQL 文本与计划字面量以便对外分享）：
-
-```sh
-goose perf export capture --out shared.html --no-sql
-goose perf export capture --out preview.svg
-```
+将 `.gprof.jsonl` 文件拖入 **Console → Profile (`⌘4`)**（或直接打开 `--perf-out` 生成的 `.html` 报告），即可离线查看算子 DAG、时间轴泳道、内存曲线、分布式 Shuffle 与双剖析 Diff。格式详见 [Profile 格式规范](../reference/profile-format.md)。
 
 ## 3. 录制执行流轨迹并在 `/zh/benchmarks/flow` 回放
 

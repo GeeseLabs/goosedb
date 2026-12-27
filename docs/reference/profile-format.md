@@ -20,7 +20,7 @@ description: Specification for the goose-profile-v1 NDJSON execution profile for
 1. **`header` (required, line 1)**
    - `format`: `"goose-profile-v1"`, `schema_version`: `1`.
    - `capabilities`: subset of `["dag", "flow", "timeline", "memory", "shuffle", "critical_path", "plans"]` telling viewers which panels apply.
-   - `redacted`: `true` when SQL text, query plans, and operator arguments were stripped (`--no-sql` / `?redacted=true`).
+   - `redacted`: `true` when SQL text, query plans, and operator arguments were stripped (REPL `.perf export --no-sql` / HTTP `?redacted=true`).
    - `query`: `{ id, hash, sql?, routing_mode?, started_at_ms?, engine_version?, build_commit?, sample_ms?, workers? }`.
    - `nodes`: flat canonical operator DAG array (`{ id: "op_0", parent_id?, children, kind, label, table?, pipeline?, stage_id?, local_operator_ids }`).
    - `plans`: optional `{ logical?, optimized?, physical?, rbo_trace? }` (omitted when `redacted: true`).
@@ -46,7 +46,7 @@ Each line is one standalone JSON object discriminated by `"t"`:
 
 ## Size Control & Deterministic Compaction
 
-Every `goose-profile-v1` export enforces a configurable byte budget (default **`16 MiB`**, configurable via `--max-bytes <SIZE>` in CLI or `?max_bytes=<bytes>` on HTTP up to `64 MiB`). If the raw document exceeds the budget, the writer compacts deterministically in stages while always preserving the canonical DAG and terminal summary totals:
+Every `goose-profile-v1` export enforces a configurable byte budget (default **`16 MiB`**, configurable via HTTP `?max_bytes=<bytes>` up to **`64 MiB`**). If the raw document exceeds the budget, the writer compacts deterministically in stages while always preserving the canonical DAG and terminal summary totals:
 
 1. **Swimlane coarsening**: Progressively merges adjacent timeline bars (2× per pass) before dropping raw lanes.
 2. **Time-series decimation**: Uniformly downsamples `tick` and `mem` records while preserving each worker's first and last tick and the peak-RSS memory sample.
@@ -56,14 +56,12 @@ Every `goose-profile-v1` export enforces a configurable byte budget (default **`
 ## Exporting Profiles
 
 - **HTTP API**: `GET /api/v1/jobs/{id}/profile` (optional `?redacted=true` and `?max_bytes=2097152`) downloads a `goose-profile-v1` `.gprof.jsonl` file for any visible job.
-- **CLI capture**: `goose perf --out ./capture "SELECT ..."` writes `capture/profile.gprof.jsonl` alongside `profile.html`, `trace.json`, and `profile.json`.
-- **CLI export**: Convert between capture directories, `.gprof.jsonl`, and self-contained `.html`:
+- **CLI export (`--perf-out`)**: Pass `--perf-out <PATH>` on `goose` / `goose sql` to write `.gprof.jsonl`, self-contained `.html`, `.svg`, or `.json` directly (works locally and with `--connect`):
 
 ```sh
-goose perf export ./capture --out query.gprof.jsonl
-goose perf export ./capture --out query-compact.gprof.jsonl --max-bytes 2MiB
-goose perf export ./capture --out query-redacted.gprof.jsonl --no-sql
-goose perf export query.gprof.jsonl --out report.html
+goose --perf-out query.gprof.jsonl "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out report.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out preview.svg "SELECT COUNT(*) FROM sample.tpch.lineitem"
 ```
 
-- **REPL**: `.perf export query.gprof.jsonl` or `.perf export --no-sql query.gprof.jsonl` writes a live `goose-profile-v1` file after each query.
+- **REPL**: `.perf export query.gprof.jsonl` or `.perf export --no-sql query.gprof.jsonl` (also `.html`, `.svg`, `.json`) exports the latest interactive query profile.

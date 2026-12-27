@@ -31,7 +31,7 @@ When a query runs distributed, the coordinator cuts the physical plan at every e
 | `interactive` | Pipelines stages aggressively so all stages run concurrently and stream directly. |
 | `batch` | Materializes every exchange so any failed stage replays cheaply from its upstream inputs; enables adaptive execution (AQE). |
 
-Callers can set `stage_execution_mode` in the workspace (`set stage_execution_mode`), per HTTP job request, or in Python/C configuration; `JobRecord.stage_execution_mode` always echoes the effective mode.
+Callers can set `stage_execution_mode` in `goose.toml` (`[execution]`), via SQL `SET stage_execution_mode`, per HTTP job request, or in Python/C configuration; `JobRecord.stage_execution_mode` always echoes the effective mode.
 
 ## Scan Placement: Keeping Stateless Worker Caches Hot
 

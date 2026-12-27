@@ -6,11 +6,11 @@ source: /architecture/coordinator
 
 # 13. Coordinator 服务与 `goose` CLI
 
-有状态的数据库协调节点容易堆积粘性会话表和脆弱的临时目录，重启即断服。GooseDB 的 HTTP Coordinator（`goose-control`，由 `goose serve` 启动）选择相反路线：**服务端不保存客户端会话**。每次请求自带经校验的工作区叠加层或依托 Coordinator 代际固定的基线 `Goosefile`，多台 Coordinator 可双活并行，所有 Worker 完全可互换。
+有状态的数据库协调节点容易堆积粘性会话表和脆弱的临时目录，重启即断服。GooseDB 的 HTTP Coordinator（`goose-control`，由 `goose serve` 启动）选择相反路线：**服务端不保存客户端会话**。每个 Flock 运行单一活跃无状态 Coordinator，每次请求自带经校验的工作区叠加层或依托 Coordinator 代际固定的基线 `Goosefile`，通过水平扩展完全可互换的无状态 Worker 承担计算。
 
 ## 单一 `goose` 二进制（`goose-cli`）
 
-一份可执行文件覆盖 12 个子命令：`sql`（本地/远端执行与 TUI REPL）、`inspect`、`mcp`、`copy`、`ui`、`flock`、`serve`、`worker`、`perf`、`config`、`job`、`workspace`（含 `reload`）。参数优先级严格为 **CLI 参数 → `GOOSE_*` 环境变量 → `--config` TOML → 默认值**；REPL 自动发现当前目录 `Goosefile` 且绝不把凭据写入 `~/.goose_history`；交互终端超过 2 秒自动展示进度条（远端长轮询 `wait_ms=150`）。
+一份可执行文件覆盖 12 个子命令：`mcp`、`inspect`、`diff`、`copy`、`completions`、`sql`（本地/远端执行、TUI REPL 与 `--perf`/`--perf-out` 剖析）、`ui`、`serve`、`worker`、`job`、`flock`、`workspace`（`init`/`check`/`diff`/`reload`）。参数优先级严格为 **CLI 参数 → `GOOSE_*` 环境变量 → `--config` TOML → 默认值**；REPL 自动发现当前目录 `Goosefile.toml` 且绝不把凭据写入 `~/.goose_history`；交互终端超过 2 秒自动展示进度条（远端长轮询 `wait_ms=150`）。
 
 ## 作业准入、三级结果存储与两阶段流式终止
 
@@ -22,7 +22,7 @@ source: /architecture/coordinator
 
 主要路由涵盖 `/api/v1/query`、`/api/v1/jobs`（含 `GET /results` 与 `/profile`；结果的过滤、排序与 `SUMMARIZE` 统计通过 `inputs` 提交标准 SQL / ScopeQL 作业完成）、`/api/v1/uploads`、`/api/v1/tables`、`/api/v1/workers/{id}`、`/api/v1/cluster`、`/api/v1/cluster/reload` 与 `/metrics`。嵌入式 Web Console 为零外链单 HTML 文件，提供 **`SQL ⌘1`、`Jobs ⌘2`、`Cluster ⌘3`、`Profile ⌘4`** 四大工作区，Unlock Token 仅存浏览器 `sessionStorage`。
 
-`POST /api/v1/cluster/reload`、Unix `SIGHUP` 与 `--watch`（500 ms 无外部依赖内容哈希/mtime 轮询，兼容 K8s ConfigMap symlink）全部收敛到同一事务化重载流水线：内存校验通过后单写锁发布新代际，在途作业继续用原代际执行，不可热更启动项显式报告在 `restart_required_fields`；`--cluster-token-file` 按行支持多密钥平滑滚动轮换。表级访问由 `CatalogPolicyAuthorizer` 按 `[access]` 与 `policies.d/*.toml` 强制执行。
+`POST /api/v1/cluster/reload`、Unix `SIGHUP` 与 `--watch`（500 ms 无外部依赖内容哈希/mtime 轮询，兼容 K8s ConfigMap symlink）全部收敛到同一事务化重载流水线：内存校验通过后单写锁发布新代际，在途作业继续用原代际执行，不可热更启动项显式报告在 `restart_required_fields`；`--cluster-token-file` 按行支持多密钥平滑滚动轮换。表级访问由 `CatalogPolicyAuthorizer` 按 `[auth]` 与 `[auth.catalogs.<name>]`（`default_deny`、`public`、`allow_roles`、`maintain_roles`、`write_roles`）强制执行。
 
 ## 代码入口与导航
 
