@@ -50,7 +50,13 @@ use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 pub use store::LocalFsCasStore;
 use store::OpenDalCasStore;
+#[cfg(feature = "test-utils")]
+pub use store::WINDOWS_FS_RETRY_DELAYS_MS;
+#[cfg(feature = "test-utils")]
+pub use store::is_transient_windows_fs_error;
 use store::json_str;
+#[cfg(feature = "test-utils")]
+pub use store::retry_windows_transient_op;
 
 use super::metadata::IcebergTableMetadata;
 use crate::IoError;
