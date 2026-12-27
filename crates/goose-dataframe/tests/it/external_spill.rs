@@ -18,8 +18,13 @@ use std::sync::atomic::AtomicBool;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionMode;
 use goose_io::DiskSpillRuntime;
+use goose_io::GooseTableSource;
+use goose_io::GooseWriteOptions;
+use goose_io::SinkWriteMode;
 use goose_io::StreamingParquetWriter;
+use goose_io::write_goose_file;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -1330,4 +1335,130 @@ fn tight_budget_wide_count_distinct_spills_stacked_hash_aggs() {
             ScalarValue::Int64(24_000),
         ]
     );
+}
+
+/// Rows in `customers`, `facts` and `returns`.
+type TableRows = [i64; 3];
+
+fn write_stacked_join_tables(
+    dir: &Path,
+    [customers, facts, returns]: TableRows,
+) -> Vec<(&'static str, Arc<GooseTableSource>)> {
+    let table = |name: &'static str, columns: &[&str], rows: i64, row: &dyn Fn(i64) -> Vec<i64>| {
+        let fields = columns
+            .iter()
+            .map(|column| Field::new(*column, DataType::Int64, false))
+            .collect();
+        let schema = Schema::new(fields);
+        let mut values = vec![Vec::new(); columns.len()];
+        for i in 0..rows {
+            for (column, value) in values.iter_mut().zip(row(i)) {
+                column.push(ScalarValue::Int64(value));
+            }
+        }
+        let path = dir.join(format!("{name}.goose"));
+        // Small stripes keep the scans well inside the memory budget of the joins.
+        let options = GooseWriteOptions {
+            stripe_rows: Some(512),
+            ..Default::default()
+        };
+        write_goose_file(
+            &path,
+            &schema,
+            &[crate::parquet_fixture::make_batch(&schema, values)],
+            options,
+            &[],
+            SinkWriteMode::Overwrite,
+        )
+        .unwrap();
+        let source =
+            GooseTableSource::open_location(name, path.to_str().unwrap(), Default::default());
+        (name, Arc::new(source.unwrap()))
+    };
+    // Some keys on each side have no match, and three returns share each fact.
+    let keys = customers * 6 / 5;
+    vec![
+        table("customers", &["id", "nation"], customers, &|i| {
+            vec![i, i % 25]
+        }),
+        table("facts", &["id", "cust", "day", "qty"], facts, &|i| {
+            vec![i, i * 7919 % keys, i * 31 % 365, i * 17 % 60]
+        }),
+        table(
+            "returns",
+            &["fact_id", "cust", "day", "amount"],
+            returns,
+            &|i| {
+                let fact = i / 3 * 13 % (facts * 6 / 5);
+                vec![fact, i * 101 % keys, i * 37 % 365, i * 53 % 500]
+            },
+        ),
+    ]
+}
+
+/// A worker reads the exchange behind each join build once. When one of the stacked
+/// builds spills, the rows already read for the others must still reach the result.
+#[test]
+fn stacked_joins_keep_every_match_when_an_exchange_build_spills() {
+    let cases: [(TableRows, &str); 2] = [
+        (
+            [30_000, 140_000, 12_000],
+            "SELECT c.nation AS k, COUNT(f.id), SUM(f.qty), COUNT(*)
+             FROM customers c
+             LEFT JOIN facts f ON f.cust = c.id AND f.qty > 52
+             LEFT JOIN returns r ON r.fact_id = f.id
+             GROUP BY c.nation ORDER BY k LIMIT 3",
+        ),
+        (
+            [2_000, 30_000, 1_500],
+            "SELECT COUNT(*), SUM(r.amount), MIN(r.fact_id)
+             FROM returns r
+             WHERE EXISTS (SELECT 1 FROM facts f1 WHERE f1.cust = r.cust AND f1.day > r.day)
+               AND NOT EXISTS (SELECT 1 FROM facts f2
+                               WHERE f2.cust = r.cust AND f2.day > r.day AND f2.qty > 6)
+               AND r.amount < 210",
+        ),
+    ];
+    for (rows, sql) in cases {
+        let dir = TestDir::new("stacked_join_spill");
+        let spill_dir = dir.path().join("spill");
+        let tables = write_stacked_join_tables(dir.path(), rows);
+        let context = |config: ExecutionConfig| {
+            let mut ctx = SessionContext::with_config(config).with_spill_dir(&spill_dir);
+            for (name, source) in &tables {
+                ctx.register_table(*name, source.clone());
+            }
+            ctx
+        };
+        let reference = context(ExecutionConfig::default().with_num_drivers(1));
+        let (expected, _) = run_sql_with_profile(&reference, sql).unwrap();
+        let expected = collect_rows(&expected);
+        for drivers in [1, 2] {
+            let mut config = ExecutionConfig::default()
+                .with_num_drivers(drivers)
+                .with_batch_size(1024)
+                .with_morsel_size(2048)
+                .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 });
+            config.memory_limit_bytes = Some(2 << 20);
+            let ctx = context(config);
+            let (mut completed, mut refused) = (0, 0);
+            while completed < 20 {
+                match run_sql_with_profile(&ctx, sql) {
+                    Ok((batches, profile)) => {
+                        assert_eq!(collect_rows(&batches), expected, "drivers={drivers}\n{sql}");
+                        assert!(profile.spilled_bytes > 0, "drivers={drivers}\n{sql}");
+                        completed += 1;
+                    }
+                    // Both workers draw on the same 2 MiB, so an unlucky interleaving may
+                    // refuse a run. It must never return other rows.
+                    Err(err) => {
+                        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{err:?}");
+                        refused += 1;
+                        assert!(refused < 20, "drivers={drivers}\n{sql}");
+                    }
+                }
+            }
+        }
+        assert_dir_empty_or_missing(&spill_dir);
+    }
 }

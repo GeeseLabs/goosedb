@@ -1169,3 +1169,137 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     }
     assert_eq!(run(&ordinary), expected);
 }
+
+/// An exchange yields its rows once. Whichever build in a join chain spills, the
+/// builds above and below it must be probed as they are, not read again.
+#[test]
+fn grace_spill_never_reopens_the_exchanges_of_adjacent_builds() {
+    use std::collections::VecDeque;
+
+    use goose_exec::error::ExecError;
+    use goose_exec::memory_pool::MemoryPool;
+    use goose_io::spill::DiskSpillRuntime;
+    use goose_ir::col;
+    use parking_lot::Mutex;
+
+    use crate::engine::ExchangeBatchStream;
+    use crate::engine::HashMap;
+
+    struct Drain(Mutex<VecDeque<RowVector>>);
+    impl ExchangeBatchStream for Drain {
+        fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+            Ok(self.0.lock().pop_front())
+        }
+    }
+
+    const PROBE_ROWS: i64 = 3_000;
+    let schema = |id: u64| {
+        Schema::new(vec![
+            Field::new(format!("k{id}"), DataType::Int64, false),
+            Field::new(format!("pad{id}"), DataType::Utf8, false),
+        ])
+    };
+    // Every build matches a different subset of the probe keys, some of them twice.
+    let input = |id: u64, rows: i64, width: usize| -> VecDeque<RowVector> {
+        let key = |i: i64| i % PROBE_ROWS * (id as i64 + 1);
+        (0..rows)
+            .step_by(250)
+            .map(|start| {
+                let ids = start..(start + 250).min(rows);
+                let keys: Vec<_> = ids.clone().map(|i| ScalarValue::Int64(key(i))).collect();
+                let pads: Vec<_> = ids
+                    .map(|i| ScalarValue::Utf8(format!("{i:0width$}")))
+                    .collect();
+                let columns = vec![
+                    Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                ];
+                RowVector::new(Arc::new(schema(id)), columns).unwrap()
+            })
+            .collect()
+    };
+    let source = |id: u64| PhysicalPlan::ExchangeSource {
+        has_filter_or_reduction: false,
+        estimated_base_rows: None,
+        exchange_id: id,
+        schema: schema(id),
+    };
+    let chain = |types: [JoinType; 3]| {
+        (1..).zip(types).fold(source(0), |left, (id, join_type)| {
+            let right = source(id);
+            let schema = match join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti => left.schema(),
+                _ => left.schema().merge(&right.schema()),
+            };
+            PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type,
+                on: vec![(col("k0"), col(format!("k{id}")))],
+                null_equals_null: vec![false],
+                filter: None,
+                schema,
+                output_projection: None,
+            }
+        })
+    };
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    let run = |plan: &PhysicalPlan, wide: &[u64], drivers: usize, limit: Option<usize>| {
+        let inputs: HashMap<u64, _> = (0..4)
+            .map(|id| match id {
+                0 => (id, input(id, PROBE_ROWS, 8)),
+                _ if wide.contains(&id) => (id, input(id, 6_000, 400)),
+                _ => (id, input(id, 500, 8)),
+            })
+            .collect();
+        let inputs = Mutex::new(inputs);
+        let dir = tempfile::tempdir().unwrap();
+        let config = ExecutionConfig::default()
+            .with_num_drivers(drivers)
+            .with_batch_size(256)
+            .with_morsel_size(500)
+            .with_memory_limit_bytes(limit);
+        let mut ctx = ExecutionContext::local(&config, &catalog);
+        if let Some(bytes) = limit {
+            ctx = ctx
+                .with_memory_pool(MemoryPool::new(bytes))
+                .with_spill_runtime(Arc::new(DiskSpillRuntime::new(dir.path())));
+        }
+        ctx.exchange_stream_override = Some(Arc::new(move |node| {
+            let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
+                unreachable!()
+            };
+            let rows = inputs.lock().remove(exchange_id);
+            let rows = rows.unwrap_or_else(|| panic!("exchange {exchange_id} opened twice"));
+            Ok(Some(Arc::new(Drain(Mutex::new(rows))) as _))
+        }));
+        let (out, profile) = execute_node(plan, &ctx, &mut None).unwrap();
+        let mut rows: Vec<_> = out
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .active_indices()
+                    .map(|i| format!("{:?}", batch.get_row(i)))
+            })
+            .collect();
+        rows.sort_unstable();
+        (rows, format!("{profile:?}").matches("grace-spill").count())
+    };
+    for types in [
+        [JoinType::Left, JoinType::Left, JoinType::Left],
+        [JoinType::LeftSemi, JoinType::LeftAnti, JoinType::Inner],
+        [JoinType::Inner, JoinType::LeftSemi, JoinType::LeftAnti],
+    ] {
+        let plan = chain(types);
+        for wide in [&[1][..], &[2], &[3], &[1, 3], &[1, 2, 3]] {
+            let (expected, _) = run(&plan, wide, 1, None);
+            assert!(!expected.is_empty(), "{types:?} {wide:?}");
+            for drivers in [1, 2] {
+                let (rows, spilled) = run(&plan, wide, drivers, Some(1 << 20));
+                assert_eq!(spilled, wide.len(), "{types:?} {wide:?} drivers={drivers}");
+                assert!(rows == expected, "{types:?} {wide:?} drivers={drivers}");
+            }
+        }
+    }
+}

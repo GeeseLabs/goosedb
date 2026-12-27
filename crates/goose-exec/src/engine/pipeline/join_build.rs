@@ -84,9 +84,11 @@ pub struct GraceSpilledJoin {
     build_keys: JoinKeys,
 }
 
-pub(super) enum GraceProbeInput<'a> {
-    Plan(&'a PhysicalPlan, Vec<RuntimeFilter>),
-    Decomposed(Box<PipelineSource<'a>>, Vec<StreamStep>),
+impl GraceSpilledJoin {
+    /// The key range of the spilled build, for the scan that feeds its probe.
+    pub(super) fn take_filter(&mut self) -> Option<RuntimeFilter> {
+        self.filter.take()
+    }
 }
 
 /// Follow the input a pinned hash table will probe. Blocking operators below it can
@@ -536,6 +538,31 @@ pub(super) fn full_join_step(
     }
 }
 
+pub(super) fn elided_join_step(
+    node: &PhysicalPlan,
+    charge: MemoryReservation,
+    metrics: Arc<OperatorMetrics>,
+    right_profile: ExecutionProfileNode,
+) -> StreamStep {
+    let PhysicalPlan::HashJoin {
+        join_type,
+        schema,
+        output_projection,
+        ..
+    } = node
+    else {
+        unreachable!()
+    };
+    StreamStep::ElidedJoinProject {
+        _filter_charge: charge,
+        left_indices: output_projection.as_ref().map(|(l, _)| l.clone()),
+        output_schema: Arc::new(schema.clone()),
+        metrics,
+        name: format!("HashJoinExec ({join_type}, elided-exact-rf)"),
+        right_profile,
+    }
+}
+
 /// Resume a regular join from captured candidates before consuming its witness subtree.
 pub(in crate::engine) fn join_materialized_probe<'plan>(
     node: &PhysicalPlan,
@@ -582,16 +609,29 @@ pub(super) fn attach_built_join<'plan>(
             )),
         )),
         BuiltJoin::GraceSpilled(spilled) => {
-            let probe = GraceProbeInput::Decomposed(Box::new(source), std::mem::take(probe_steps));
-            Ok((execute_grace_join_step(node, probe, spilled, ctx)?, None))
+            let steps = std::mem::take(probe_steps);
+            Ok((
+                execute_grace_join_step(node, source, steps, spilled, ctx)?,
+                None,
+            ))
         }
-        BuiltJoin::ElidedExactRf { .. } => unreachable!("no scan filter requested"),
+        // The caller has already routed the exact filter to the scan below.
+        BuiltJoin::ElidedExactRf {
+            charge,
+            metrics,
+            right_profile,
+            ..
+        } => Ok((
+            source,
+            Some(elided_join_step(node, charge, metrics, right_profile)),
+        )),
     }
 }
 
 pub(super) fn execute_grace_join_step(
     node: &PhysicalPlan,
-    probe_input: GraceProbeInput<'_>,
+    probe: PipelineSource<'_>,
+    probe_steps: Vec<StreamStep>,
     spilled: GraceSpilledJoin,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
@@ -627,24 +667,13 @@ pub(super) fn execute_grace_join_step(
         .with_memory_pool(ctx.memory_pool.clone())
         .with_drivers(ctx.config.num_drivers),
     );
-    let left_pipe = match probe_input {
-        GraceProbeInput::Plan(plan, mut filters) => {
-            filters.extend(spilled.filter);
-            run_pipeline_with_filters(
-                plan,
-                PipelineSinkKind::GracePartition(Arc::clone(&probe_writers)),
-                ctx,
-                filters,
-            )?
-        }
-        GraceProbeInput::Decomposed(source, tail_steps) => run_decomposed_pipeline(
-            *source,
-            tail_steps,
-            false,
-            PipelineSinkKind::GracePartition(Arc::clone(&probe_writers)),
-            ctx,
-        )?,
-    };
+    let left_pipe = run_decomposed_pipeline(
+        probe,
+        probe_steps,
+        false,
+        PipelineSinkKind::GracePartition(Arc::clone(&probe_writers)),
+        ctx,
+    )?;
     let probe_readers = Arc::try_unwrap(probe_writers)
         .map_err(|_| ExecError::internal("Grace probe writers still referenced"))?
         .finish()?;
