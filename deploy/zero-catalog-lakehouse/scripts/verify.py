@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run from the sample directory. Each backend gets an isolated project."""
+"""Run from any directory. Each backend gets an isolated Compose project."""
 import argparse
 import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import tempfile
@@ -28,13 +29,23 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import unquote
 
+ROOT = Path(__file__).resolve().parent.parent
 FLOW = "curated.default.clean_orders"
+REVENUE = "curated.default.regional_revenue"
 VIEW = "curated.default.regional_revenue_view"
 RAW = "raw.public.orders"
+CUSTOMERS = "raw.public.customers"
 MODEL = "/etc/gooseflow/models.sql"
 WORKSPACE = "/etc/goose/Goosefile.toml"
 DEFAULT_FLOW_TOKEN = "goose-lakehouse-flow-token"
 DEFAULT_CLIENT_TOKEN = "goose-lakehouse-client-token"
+HEALTH_WATERMARK_KEYS = (
+    "goose.small_data_files",
+    "goose.puffin_dv_files",
+    "goose.delete_row_ratio",
+    "goose.unclustered_bytes",
+)
+RATIO_RE = re.compile(r"^[01]\.\d{6}$")
 EXPECTED = [["eu-central", "growth", 1, 9500], ["us-east", "enterprise", 3, 81000],
             ["us-west", "enterprise", 1, 18900]]
 REPORT = f"SELECT region,tier,paid_orders,revenue_cents FROM {VIEW} ORDER BY region,tier"
@@ -62,7 +73,7 @@ def render_goose_config(flow_token, client_token):
 
 
 def validate_goose_config():
-    cfg = tomllib.loads(Path("goose.toml").read_text())
+    cfg = tomllib.loads((ROOT / "goose.toml").read_text())
     assert set(cfg).issubset({"client", "connection", "execution", "server", "auth"}), cfg
     tokens = cfg.get("auth", {}).get("tokens", [])
     assert len(tokens) == 2, tokens
@@ -84,19 +95,41 @@ def validate_goose_config():
     assert not any(role.startswith("managed-writer:") for role in client.get("roles", [])), client
 
 
+def validate_models_sql():
+    assert not (ROOT / "gooseflow" / "views.sql").exists(), "views.sql must be folded into models.sql"
+    models = (ROOT / "gooseflow" / "models.sql").read_text()
+    assert f"CREATE FLOW TABLE {FLOW}" in models, models
+    assert f"CREATE FLOW TABLE {REVENUE}" in models, models
+    assert f"CREATE VIEW {VIEW}" in models, models
+    assert f"FROM {RAW} WHERE status = 'paid'" in models, models
+    assert f"FROM {REVENUE}" in models, models
+
+
 def validate_compose_config(stack):
     rendered = json.loads(stack.dc("config", "--format", "json"))
     services = rendered["services"]
+    assert "views" not in services, "redundant views service must be removed"
+
     goose = services["goose"]
     assert "GOOSE_TOKEN" not in goose.get("environment", {}), goose
     cmd = goose.get("command", [])
     assert "--config" in cmd and "/etc/goose/goose.toml" in cmd, goose
+
     expected_flow = stack.env.get("GOOSE_FLOW_TOKEN", DEFAULT_FLOW_TOKEN)
-    for service in ("gooseflow", "views"):
-        env = services[service]["environment"]
-        assert env.get("GOOSE_CONNECT") == "http://goose:8080", (service, env)
-        assert env.get("GOOSE_ENDPOINT") == "http://goose:8080", (service, env)
-        assert env.get("GOOSE_TOKEN") == expected_flow, (service, env)
+    gf = services["gooseflow"]
+    env = gf["environment"]
+    assert env.get("GOOSE_CONNECT") == "http://goose:8080", env
+    assert "GOOSE_ENDPOINT" not in env, env
+    assert env.get("GOOSE_TOKEN") == expected_flow, env
+
+    gf_cmd = gf.get("command", [])
+    assert MODEL in gf_cmd, gf_cmd
+    assert "--tenant" in gf_cmd and "gooseflow" in gf_cmd, gf_cmd
+    assert "--metrics-addr" in gf_cmd and "0.0.0.0:9108" in gf_cmd, gf_cmd
+
+    hc = gf.get("healthcheck", {})
+    hc_text = " ".join(hc.get("test", []))
+    assert "/readyz" in hc_text and "9108" in hc_text, hc
 
 
 def wait(check):
@@ -132,7 +165,7 @@ class Stack:
             self.env["GOOSE_CLIENT_TOKEN"] = client_token
             with tempfile.NamedTemporaryFile(
                 "w",
-                dir=Path.cwd(),
+                dir=ROOT,
                 prefix=".goose-verify-",
                 suffix=".toml",
                 delete=False,
@@ -149,15 +182,31 @@ class Stack:
             self.config_file = None
 
     def dc(self, *args, check=True):
-        return subprocess.run(self.prefix + list(args), env=self.env, stdout=subprocess.PIPE,
-                              text=True, check=check, timeout=240).stdout.strip()
+        return subprocess.run(self.prefix + list(args), cwd=ROOT, env=self.env,
+                              stdout=subprocess.PIPE, text=True, check=check,
+                              timeout=240).stdout.strip()
 
     def pg(self, sql):
         return self.dc("exec", "-T", "postgres", "psql", "-XAt", "-U", "postgres",
                        "-d", "shop", "-v", "ON_ERROR_STOP=1", "-c", sql)
 
+    def http_get(self, url, headers=None):
+        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return response.status, response.read().decode("utf-8")
+
+    def api_get(self, path, token):
+        status, body = self.http_get(
+            self.base_url + path,
+            headers={"Authorization": "Bearer " + token},
+        )
+        assert status == 200, (path, status, body)
+        return json.loads(body)
+
     def query(self, sql, denied=False, write_origin=None, endpoint="/api/v1/query"):
-        payload = {"sql": sql, "wait_ms": 30000}
+        payload = {"sql": sql}
+        if endpoint != "/api/v1/query":
+            payload["wait_ms"] = 30000
         if write_origin is not None:
             payload["write_origin"] = write_origin
         req = urllib.request.Request(self.base_url + endpoint, json.dumps(payload).encode(),
@@ -193,18 +242,70 @@ class Stack:
         assert path.startswith("/warehouse/")
         return self.read(path.removeprefix("/warehouse/"))
 
-    def snapshot(self, *modes):
-        meta = self.metadata(FLOW)
+    def current_summary(self, name):
+        meta = self.metadata(name)
         snap = next(s for s in meta["snapshots"] if s["snapshot-id"] == meta["current-snapshot-id"])
-        summary = snap["summary"]
+        return snap["snapshot-id"], snap["summary"]
+
+    def check_health_watermarks(self, name):
+        _, summary = self.current_summary(name)
+        for key in HEALTH_WATERMARK_KEYS:
+            assert key in summary, (name, key, summary)
+        for int_key in ("goose.small_data_files", "goose.puffin_dv_files", "goose.unclustered_bytes"):
+            assert int(summary[int_key]) >= 0, (name, int_key, summary[int_key])
+        assert RATIO_RE.match(summary["goose.delete_row_ratio"]), (name, summary["goose.delete_row_ratio"])
+
+    def check_gooseflow_observability(self):
+        status, body = self.http_get(self.gooseflow_metrics_url + "/healthz")
+        assert status == 200 and body.strip() == "ok", (status, body)
+        status, body = self.http_get(self.gooseflow_metrics_url + "/readyz")
+        assert status == 200 and body.strip() == "ready", (status, body)
+        status, metrics = self.http_get(self.gooseflow_metrics_url + "/metrics")
+        assert status == 200, (status, metrics)
+        for expected in (
+            "gooseflow_ticks_total",
+            f'gooseflow_model_refresh_total{{model="{FLOW}"',
+            f'gooseflow_model_refresh_total{{model="{REVENUE}"',
+            f'gooseflow_model_refresh_lag_ms{{model="{FLOW}"}}',
+            f'gooseflow_model_error_total{{model="{FLOW}"}} 0',
+            f'gooseflow_model_error_total{{model="{REVENUE}"}} 0',
+        ):
+            assert expected in metrics, (expected, metrics)
+
+    def check_postberg_observability(self):
+        status, body = self.http_get(self.postberg_metrics_url + "/readyz")
+        assert status == 200, (status, body)
+        status, metrics = self.http_get(self.postberg_metrics_url + "/metrics")
+        assert status == 200, (status, metrics)
+        assert "postberg_gc_runs_total" in metrics, metrics
+        assert "postberg_gc_errors_total 0" in metrics, metrics
+
+    def check_job_write_origin(self):
+        flow_jobs = self.api_get("/api/v1/jobs?limit=100", self.env["GOOSE_FLOW_TOKEN"])["jobs"]
+        assert flow_jobs, "expected managed gooseflow jobs on GET /api/v1/jobs"
+        for job in flow_jobs:
+            assert job["owner_subject"] == "gooseflow", job
+            assert job["write_origin"] == {"managed": "gooseflow"}, job
+        succeeded_sql = [job["sql"].lower() for job in flow_jobs if job["state"] == "SUCCEEDED"]
+        for needle in ("clean_orders", "regional_revenue", "regional_revenue_view"):
+            assert any(needle in sql for sql in succeeded_sql), (needle, succeeded_sql)
+
+        client_jobs = self.api_get("/api/v1/jobs?limit=100", self.env["GOOSE_CLIENT_TOKEN"])["jobs"]
+        assert client_jobs, "expected ad-hoc lakehouse-client jobs on GET /api/v1/jobs"
+        for job in client_jobs:
+            assert job["owner_subject"] == "lakehouse-client", job
+            assert job["write_origin"] == "adhoc", job
+
+    def snapshot(self, *modes):
+        snap_id, summary = self.current_summary(FLOW)
         assert summary["gooseflow.refresh_mode"] in modes, summary
         assert RAW in summary["gooseflow.upstream_watermarks"]
-        return snap["snapshot-id"]
+        return snap_id
 
     def tick(self, endpoint="http://goose:8080", check=True):
         self.dc("run", "--rm", "--no-deps", "gooseflow", "up", MODEL, "--watch", "--once",
-                "--force", "-w", WORKSPACE, "--endpoint", endpoint, "--token-env", "GOOSE_TOKEN",
-                check=check)
+                "--force", "-w", WORKSPACE, "--connect", endpoint, "--tenant", "gooseflow",
+                "--token-env", "GOOSE_TOKEN", check=check)
 
     def fault(self, *args):
         return self.dc("exec", "-T", "fault", *args)
@@ -215,12 +316,17 @@ class Stack:
         assert self.query(f"SELECT SUM(paid_orders),SUM(revenue_cents) FROM {VIEW}") == [[count, total]]
 
     def run(self):
-        self.dc("up", "-d", "--no-build", "fault", "gooseflow", "views")
+        self.dc("up", "-d", "--no-build", "fault", "gooseflow")
         self.base_url = "http://" + self.dc("port", "goose", "8080")
+        self.gooseflow_metrics_url = "http://" + self.dc("port", "gooseflow", "9108")
+        self.postberg_metrics_url = "http://" + self.dc("port", "postberg", "9108")
         wait(lambda: self.query(REPORT) == EXPECTED)
-        for table in (RAW, "raw.public.customers", FLOW, "curated.default.regional_revenue"):
-            self.metadata(table)
+        self.check_gooseflow_observability()
+        self.check_postberg_observability()
+        for table in (RAW, CUSTOMERS, FLOW, REVENUE):
+            self.check_health_watermarks(table)
         assert self.read("curated/_catalog/views/default/regional_revenue_view.json")
+        self.check_job_write_origin()
         self.exact(5, 109400)
         old = self.metadata(RAW)
         self.pg("ALTER TABLE orders ADD COLUMN discount_cents BIGINT DEFAULT 0; "
@@ -298,9 +404,15 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Run without PYTHONOPTIMIZE")
-    spec = tomllib.loads(Path("Goosefile.toml").read_text())
+    spec = tomllib.loads((ROOT / "Goosefile.toml").read_text())
+    assert spec["defaults"]["catalog"] == "curated", spec
     assert spec["catalogs"]["raw"]["read_only"] and not spec["catalogs"]["curated"]["read_only"]
-    assert tomllib.loads(Path("postberg/postberg.toml").read_text())["destination"]["workspace"] == WORKSPACE
+    pb_cfg = tomllib.loads((ROOT / "postberg" / "postberg.toml").read_text())
+    assert pb_cfg["destination"]["workspace"] == WORKSPACE
+    retention = pb_cfg["destination"].get("retention", {})
+    assert retention.get("retention_owner") == "postberg" and retention.get("list_delete_granted") is True, pb_cfg
+    assert pb_cfg["scratch"]["metrics_addr"]
+    validate_models_sql()
     validate_goose_config()
     results = []
     for prod in (False, True):

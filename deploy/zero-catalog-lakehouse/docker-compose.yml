@@ -136,28 +136,39 @@ services:
       <<: *env
       GOOSE_TOKEN: "${GOOSE_FLOW_TOKEN:-goose-lakehouse-flow-token}"
       GOOSE_CONNECT: http://goose:8080
-      GOOSE_ENDPOINT: http://goose:8080
-    command: ["up", "/etc/gooseflow/models.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
+    command:
+      [
+        "up",
+        "/etc/gooseflow/models.sql",
+        "--watch",
+        "-w",
+        "/etc/goose/Goosefile.toml",
+        "--tenant",
+        "gooseflow",
+        "--token-env",
+        "GOOSE_TOKEN",
+        "--poll-interval-ms",
+        "5000",
+        "--metrics-addr",
+        "0.0.0.0:9108",
+      ]
     volumes:
       - *config
       - ./gooseflow:/etc/gooseflow:ro
       - lakehouse-warehouse:/warehouse
-
-  views:
-    image: "${GOOSEFLOW_IMAGE:-gooseflow:local}"
-    user: "0:0"
-    restart: on-failure
-    depends_on: [gooseflow]
-    environment:
-      <<: *env
-      GOOSE_TOKEN: "${GOOSE_FLOW_TOKEN:-goose-lakehouse-flow-token}"
-      GOOSE_CONNECT: http://goose:8080
-      GOOSE_ENDPOINT: http://goose:8080
-    command: ["up", "/etc/gooseflow/views.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
-    volumes:
-      - *config
-      - ./gooseflow:/etc/gooseflow:ro
-      - lakehouse-warehouse:/warehouse
+    ports:
+      - "${LAKEHOUSE_GOOSEFLOW_PORT:-127.0.0.1:9108}:9108"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9108 && printf 'GET /readyz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
 volumes:
   postberg-scratch:
