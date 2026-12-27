@@ -382,11 +382,10 @@ const KNOWN_ISSUES: &[(&str, Check, &str)] = &[
     // loss depends on timing and needs no fast path. No other row mismatch is excused.
     (DISTRIBUTED_SPILL, Check::Rows, "outer_join"),
     (DISTRIBUTED_SPILL, Check::Rows, "witness_semi_anti"),
-    // Expands every row once per DISTINCT argument even when the arguments have few values.
+    // Under a tight memory budget (or high cardinality) with 3-4 DISTINCT/plain copies,
+    // legitimate `Expand` decomposition inherently multiplies tuple counts by (copies + 1) > 4
+    // even when it reduces spill.
     ("agg-distributed-distinct", Check::Work, "multi_distinct"),
-    // Chosen before the scan can take over an ungrouped aggregate over a `.goose` table.
-    ("agg-streaming-partial", Check::Work, "clustered_range"),
-    ("agg-streaming-partial", Check::Work, "cte_branches"),
     // The chosen join order or build side costs a scan its runtime filter pruning.
     ("JoinReorder", Check::Pruning, "eager_aggregate"),
     ("optimizer", Check::Pruning, "eager_aggregate"),
@@ -1756,7 +1755,33 @@ fn reproduce(storage: &'static str, drivers: usize, workers: usize, sql: &str) {
 }
 
 #[test]
-#[ignore = "known issue: agg-distributed-distinct multiplies rows for low-cardinality arguments"]
+fn distributed_distinct_skips_expand_on_unbounded_low_cardinality() {
+    let tables = FuzzTables::new();
+    let sql = "SELECT f.cat, COUNT(DISTINCT f.cust), COUNT(DISTINCT f.region), \
+         SUM(DISTINCT f.qty), MAX(f.price) FROM facts f WHERE f.qty > 74 GROUP BY f.cat";
+    let setup = Setup {
+        storage: "native",
+        drivers: 2,
+        workers: 2,
+        budget: TIGHT_BUDGETS[0],
+    };
+    let ctx = setup.context(&tables, None, FastPathSet::default());
+    let bound = ctx.fixture_query(sql).unwrap().logical_plan().clone();
+    ctx.prepare_statistics(&bound).unwrap();
+    let plan = setup
+        .optimizer(&ctx)
+        .optimize_with_stats(bound.clone(), Some(&ctx))
+        .unwrap();
+    let run = execute(&ctx, &bound, &plan).unwrap();
+    assert!(
+        !run.selected.contains(FastPath::AggDistributedDistinct),
+        "low-cardinality unbounded multi-DISTINCT should skip Expand: {}",
+        run.counters()
+    );
+}
+
+#[test]
+#[ignore = "known issue: tight-memory multi-DISTINCT Expand exceeds PATH_WORK_RATIO (copies+1) even when cutting spill"]
 fn known_issue_distributed_distinct_amplifies_low_cardinality_arguments() {
     reproduce(
         "native",
@@ -1768,8 +1793,7 @@ fn known_issue_distributed_distinct_amplifies_low_cardinality_arguments() {
 }
 
 #[test]
-#[ignore = "known issue: agg-streaming-partial is chosen before agg-scan-pushdown"]
-fn known_issue_streaming_partial_preempts_scan_aggregates() {
+fn streaming_partial_pushes_scan_aggregates() {
     reproduce("native", 2, 2, "SELECT COUNT(f.price) FROM facts f");
 }
 

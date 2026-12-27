@@ -416,30 +416,32 @@ impl PhysicalPlanner<'_> {
             && let Some(spec) =
                 analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
         {
-            let use_expand_distinct = if num_workers > 1 {
-                true
-            } else if (spec.distinct_exprs.len() >= 2 || !spec.non_distinct.is_empty())
-                && spec
-                    .non_distinct
-                    .iter()
-                    .all(|plain| is_lightweight_expand_plain_func(plain.func))
-            {
-                // Single-node multi-distinct / mixed-distinct aggregates otherwise fall back
-                // to unspillable single-stage per-group hash sets. Expand decomposition lets
-                // them run in parallel with spillable hash deduplication on high-cardinality
-                // or memory-bounded inputs. An unknown NDV counts as one key per row. Heavy
-                // sketch/collection plain aggregates (such as HLL or T-Digest) stay on the
-                // single-stage path because Stage 2 groups by `(group_keys, gid, distinct_val)` and
-                // would multiply per-group sketch state by distinct-value cardinality.
+            // Expand emits one copy of every input row per DISTINCT argument, plus one for
+            // the plain aggregates.
+            let copies = spec.distinct_exprs.len() + usize::from(!spec.non_distinct.is_empty());
+            // Heavy sketch/collection plain aggregates (such as HLL or T-Digest) stay on the
+            // single-stage path because Stage 2 groups by `(group_keys, gid, distinct_val)` and
+            // would multiply per-group sketch state by distinct-value cardinality.
+            let lightweight = spec
+                .non_distinct
+                .iter()
+                .all(|plain| is_lightweight_expand_plain_func(plain.func));
+            let use_expand_distinct = if !lightweight {
+                false
+            } else if copies == 1 {
+                // Without extra copies, local deduplication only shrinks the exchange.
+                num_workers > 1
+            } else {
+                // The single-stage alternative keeps unspillable per-group hash sets. Expand
+                // decomposition runs in parallel with spillable hash deduplication, which
+                // pays for its row copies on high-cardinality or memory-bounded inputs. An
+                // unknown NDV counts as one key per row.
                 let input_size = sizes.size(input);
+                let rows = input_size.est_rows;
                 let max_distinct_ndv = spec
                     .distinct_exprs
                     .iter()
-                    .map(|e| {
-                        sizes
-                            .ndv(input, e)
-                            .map_or(input_size.est_rows, |n| n as f64)
-                    })
+                    .map(|expr| sizes.ndv(input, expr).map_or(rows, |n| n as f64))
                     .fold(0.0_f64, f64::max);
                 let high_card = max_distinct_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS;
                 let tight_mem = self.config.memory_limit_bytes.is_some_and(|limit| {
@@ -448,9 +450,25 @@ impl PhysicalPlanner<'_> {
                         .saturating_mul(spec.distinct_exprs.len() as u64)
                         >= (limit / 2) as u64
                 });
-                high_card || tight_mem
-            } else {
-                false
+                // Across workers the single stage also moves every input row. That stays
+                // cheaper than copying the rows only while the input is small enough to
+                // broadcast and every DISTINCT argument has a known NDV whose `(group, distinct)`
+                // pair count stays below the high-card threshold.
+                let costly_exchange = num_workers > 1 && {
+                    let groups =
+                        goose_ir::stats::cardinality::grouped_rows(group_exprs, rows, |key| {
+                            sizes.ndv(input, key)
+                        });
+                    let pairs: Option<f64> =
+                        spec.distinct_exprs.iter().try_fold(0.0_f64, |acc, expr| {
+                            let ndv = sizes.ndv(input, expr)? as f64;
+                            Some(acc + (groups * ndv).min(rows))
+                        });
+                    input_size.est_bytes
+                        > self.config.effective_broadcast_threshold_bytes(num_workers)
+                        || pairs.is_none_or(|p| p >= UNGROUPED_PAIR_COUNT_MIN_KEYS)
+                };
+                high_card || tight_mem || costly_exchange
             };
             if use_expand_distinct
                 && self

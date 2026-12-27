@@ -15893,63 +15893,51 @@ TopNExec: fetch=100, [order count ASC NULLS LAST]
 ---- physical plan, workers=4
 TopNExec: fetch=100, [order count ASC NULLS LAST]
 └─ ProjectExec
-   └─ HashAggExec (Final): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
+   └─ HashAggExec (Single): keys=[], aggs=[COUNT(DISTINCT ws_order_number), SUM(ws_ext_ship_cost), SUM(ws_net_profit)]
       └─ ShuffleExchangeExec: Single
-         └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
-            └─ HashAggExec (Final): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-               └─ ShuffleExchangeExec: Hash([__dist_gid, __dist_val_0], 4)
-                  └─ HashAggExec (Partial): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                     └─ FilterExec
-                        └─ ExpandExec: 2 grouping sets
-                           └─ HashJoinExec (LeftAnti): on=[ws_order_number = __subquery_47], build=right
-                              ├─ HashJoinExec (LeftSemi): on=[ws_order_number = __subquery_17], filter=(ws_warehouse_sk != __subquery_15), pruned_cols=(3+0), build=right
-                              │  ├─ ShuffleExchangeExec: Hash([ws_order_number], 4)
-                              │  │  └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(4+0), build=right
-                              │  │     ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(5+0), build=right
-                              │  │     │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(6+0), build=right
-                              │  │     │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_warehouse_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
-                              │  │     │  │  └─ ShuffleExchangeExec: Broadcast
-                              │  │     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
-                              │  │     │  └─ ShuffleExchangeExec: Broadcast
-                              │  │     │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
-                              │  │     └─ ShuffleExchangeExec: Broadcast
-                              │  │        └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
-                              │  └─ ShuffleExchangeExec: Hash([__subquery_17], 4)
-                              │     └─ ProjectExec
-                              │        └─ MorselScanExec: web_sales projection=[ws_warehouse_sk, ws_order_number]
-                              └─ ShuffleExchangeExec: Hash([__subquery_47], 4)
-                                 └─ ProjectExec
-                                    └─ MorselScanExec: web_returns projection=[wr_order_number]
+         └─ HashJoinExec (LeftAnti): on=[ws_order_number = __subquery_47], build=right
+            ├─ HashJoinExec (LeftSemi): on=[ws_order_number = __subquery_17], filter=(ws_warehouse_sk != __subquery_15), pruned_cols=(3+0), build=right
+            │  ├─ ShuffleExchangeExec: Hash([ws_order_number], 4)
+            │  │  └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(4+0), build=right
+            │  │     ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(5+0), build=right
+            │  │     │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(6+0), build=right
+            │  │     │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_warehouse_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
+            │  │     │  │  └─ ShuffleExchangeExec: Broadcast
+            │  │     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
+            │  │     │  └─ ShuffleExchangeExec: Broadcast
+            │  │     │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
+            │  │     └─ ShuffleExchangeExec: Broadcast
+            │  │        └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
+            │  └─ ShuffleExchangeExec: Hash([__subquery_17], 4)
+            │     └─ ProjectExec
+            │        └─ MorselScanExec: web_sales projection=[ws_warehouse_sk, ws_order_number]
+            └─ ShuffleExchangeExec: Hash([__subquery_47], 4)
+               └─ ProjectExec
+                  └─ MorselScanExec: web_returns projection=[wr_order_number]
 ---- physical plan, workers=16
 TopNExec: fetch=100, [order count ASC NULLS LAST]
 └─ ProjectExec
-   └─ HashAggExec (Final): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
+   └─ HashAggExec (Single): keys=[], aggs=[COUNT(DISTINCT ws_order_number), SUM(ws_ext_ship_cost), SUM(ws_net_profit)]
       └─ ShuffleExchangeExec: Single
-         └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
-            └─ HashAggExec (Final): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-               └─ ShuffleExchangeExec: Hash([__dist_gid, __dist_val_0], 16)
-                  └─ HashAggExec (Partial): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                     └─ FilterExec
-                        └─ ExpandExec: 2 grouping sets
-                           └─ HashJoinExec (LeftAnti): on=[ws_order_number = __subquery_47], build=right
-                              ├─ HashJoinExec (LeftSemi): on=[ws_order_number = __subquery_17], filter=(ws_warehouse_sk != __subquery_15), pruned_cols=(3+0), build=right
-                              │  ├─ ShuffleExchangeExec: Hash([ws_order_number], 16)
-                              │  │  └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(4+0), build=right
-                              │  │     ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(5+0), build=right
-                              │  │     │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(6+0), build=right
-                              │  │     │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_warehouse_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
-                              │  │     │  │  └─ ShuffleExchangeExec: Broadcast
-                              │  │     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
-                              │  │     │  └─ ShuffleExchangeExec: Broadcast
-                              │  │     │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
-                              │  │     └─ ShuffleExchangeExec: Broadcast
-                              │  │        └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
-                              │  └─ ShuffleExchangeExec: Hash([__subquery_17], 16)
-                              │     └─ ProjectExec
-                              │        └─ MorselScanExec: web_sales projection=[ws_warehouse_sk, ws_order_number]
-                              └─ ShuffleExchangeExec: Hash([__subquery_47], 16)
-                                 └─ ProjectExec
-                                    └─ MorselScanExec: web_returns projection=[wr_order_number]
+         └─ HashJoinExec (LeftAnti): on=[ws_order_number = __subquery_47], build=right
+            ├─ HashJoinExec (LeftSemi): on=[ws_order_number = __subquery_17], filter=(ws_warehouse_sk != __subquery_15), pruned_cols=(3+0), build=right
+            │  ├─ ShuffleExchangeExec: Hash([ws_order_number], 16)
+            │  │  └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(4+0), build=right
+            │  │     ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(5+0), build=right
+            │  │     │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(6+0), build=right
+            │  │     │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_warehouse_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
+            │  │     │  │  └─ ShuffleExchangeExec: Broadcast
+            │  │     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
+            │  │     │  └─ ShuffleExchangeExec: Broadcast
+            │  │     │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
+            │  │     └─ ShuffleExchangeExec: Broadcast
+            │  │        └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
+            │  └─ ShuffleExchangeExec: Hash([__subquery_17], 16)
+            │     └─ ProjectExec
+            │        └─ MorselScanExec: web_sales projection=[ws_warehouse_sk, ws_order_number]
+            └─ ShuffleExchangeExec: Hash([__subquery_47], 16)
+               └─ ProjectExec
+                  └─ MorselScanExec: web_returns projection=[wr_order_number]
 
 == DS95
 WITH ws_wh AS
@@ -16021,34 +16009,28 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [order count ASC NULLS LAST]
       └─ ProjectExec
-         └─ HashAggExec (Final): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
+         └─ HashAggExec (Single): keys=[], aggs=[COUNT(DISTINCT ws_order_number), SUM(ws_ext_ship_cost), SUM(ws_net_profit)]
             └─ ShuffleExchangeExec: Single
-               └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
-                  └─ HashAggExec (Final): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                     └─ ShuffleExchangeExec: Hash([__dist_gid, __dist_val_0], 4)
-                        └─ HashAggExec (Partial): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                           └─ FilterExec
-                              └─ ExpandExec: 2 grouping sets
-                                 └─ HashJoinExec (RightSemi): on=[__subquery_1 = ws_order_number], pruned_cols=(0+3), build=right
-                                    ├─ ProjectExec
-                                    │  └─ HashJoinExec (Inner): on=[wr_order_number = ws_order_number], pruned_cols=(1+0), build=right
-                                    │     ├─ ShuffleExchangeExec: Hash([wr_order_number], 4)
-                                    │     │  └─ MorselScanExec: web_returns projection=[wr_order_number]
-                                    │     └─ CteRefExec 1
-                                    └─ HashJoinExec (RightSemi): on=[__subquery_0 = ws_order_number], pruned_cols=(0+3), build=right
-                                       ├─ ProjectExec
-                                       │  └─ CteRefExec 1
-                                       └─ ShuffleExchangeExec: Hash([ws_order_number], 4)
-                                          └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(3+0), build=right
-                                             ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(4+0), build=right
-                                             │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(5+0), build=right
-                                             │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
-                                             │  │  └─ ShuffleExchangeExec: Broadcast
-                                             │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
-                                             │  └─ ShuffleExchangeExec: Broadcast
-                                             │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
-                                             └─ ShuffleExchangeExec: Broadcast
-                                                └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
+               └─ HashJoinExec (RightSemi): on=[__subquery_1 = ws_order_number], pruned_cols=(0+3), build=right
+                  ├─ ProjectExec
+                  │  └─ HashJoinExec (Inner): on=[wr_order_number = ws_order_number], pruned_cols=(1+0), build=right
+                  │     ├─ ShuffleExchangeExec: Hash([wr_order_number], 4)
+                  │     │  └─ MorselScanExec: web_returns projection=[wr_order_number]
+                  │     └─ CteRefExec 1
+                  └─ HashJoinExec (RightSemi): on=[__subquery_0 = ws_order_number], pruned_cols=(0+3), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ ShuffleExchangeExec: Hash([ws_order_number], 4)
+                        └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(4+0), build=right
+                           │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(5+0), build=right
+                           │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
+                           │  │  └─ ShuffleExchangeExec: Broadcast
+                           │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -16061,34 +16043,28 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [order count ASC NULLS LAST]
       └─ ProjectExec
-         └─ HashAggExec (Final): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
+         └─ HashAggExec (Single): keys=[], aggs=[COUNT(DISTINCT ws_order_number), SUM(ws_ext_ship_cost), SUM(ws_net_profit)]
             └─ ShuffleExchangeExec: Single
-               └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__dist_val_0) FILTER (WHERE (__dist_gid = 0)), ANY_VALUE(__dist_plain_final_0) FILTER (WHERE (__dist_gid = 1)), ANY_VALUE(__dist_plain_final_1) FILTER (WHERE (__dist_gid = 1))]
-                  └─ HashAggExec (Final): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                     └─ ShuffleExchangeExec: Hash([__dist_gid, __dist_val_0], 16)
-                        └─ HashAggExec (Partial): keys=[__dist_gid, __dist_val_0], aggs=[SUM(__dist_plain_arg_0) FILTER (WHERE __dist_is_plain), SUM(__dist_plain_arg_1) FILTER (WHERE __dist_is_plain)]
-                           └─ FilterExec
-                              └─ ExpandExec: 2 grouping sets
-                                 └─ HashJoinExec (RightSemi): on=[__subquery_1 = ws_order_number], pruned_cols=(0+3), build=right
-                                    ├─ ProjectExec
-                                    │  └─ HashJoinExec (Inner): on=[wr_order_number = ws_order_number], pruned_cols=(1+0), build=right
-                                    │     ├─ ShuffleExchangeExec: Hash([wr_order_number], 16)
-                                    │     │  └─ MorselScanExec: web_returns projection=[wr_order_number]
-                                    │     └─ CteRefExec 1
-                                    └─ HashJoinExec (RightSemi): on=[__subquery_0 = ws_order_number], pruned_cols=(0+3), build=right
-                                       ├─ ProjectExec
-                                       │  └─ CteRefExec 1
-                                       └─ ShuffleExchangeExec: Hash([ws_order_number], 16)
-                                          └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(3+0), build=right
-                                             ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(4+0), build=right
-                                             │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(5+0), build=right
-                                             │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
-                                             │  │  └─ ShuffleExchangeExec: Broadcast
-                                             │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
-                                             │  └─ ShuffleExchangeExec: Broadcast
-                                             │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
-                                             └─ ShuffleExchangeExec: Broadcast
-                                                └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
+               └─ HashJoinExec (RightSemi): on=[__subquery_1 = ws_order_number], pruned_cols=(0+3), build=right
+                  ├─ ProjectExec
+                  │  └─ HashJoinExec (Inner): on=[wr_order_number = ws_order_number], pruned_cols=(1+0), build=right
+                  │     ├─ ShuffleExchangeExec: Hash([wr_order_number], 16)
+                  │     │  └─ MorselScanExec: web_returns projection=[wr_order_number]
+                  │     └─ CteRefExec 1
+                  └─ HashJoinExec (RightSemi): on=[__subquery_0 = ws_order_number], pruned_cols=(0+3), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ ShuffleExchangeExec: Hash([ws_order_number], 16)
+                        └─ HashJoinExec (Inner): on=[ws_web_site_sk = web_site_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[ws_ship_addr_sk = ca_address_sk], pruned_cols=(4+0), build=right
+                           │  ├─ HashJoinExec (Inner): on=[ws_ship_date_sk = d_date_sk], pruned_cols=(5+0), build=right
+                           │  │  ├─ MorselScanExec: web_sales projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit]
+                           │  │  └─ ShuffleExchangeExec: Broadcast
+                           │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '1999-02-01' AND DATE '1999-04-02')]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'IL')]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: web_site projection=[web_site_sk], filters=[(web_company_name = 'pri')]
 
 == DS96
 SELECT count(*)

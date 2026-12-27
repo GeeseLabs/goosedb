@@ -3316,6 +3316,116 @@ fn single_node_multi_distinct_expands_only_for_many_keys_or_tight_memory() {
 }
 
 #[test]
+fn distributed_multi_distinct_expands_when_the_copies_pay_off() {
+    let plan_selects_expand =
+        |rows: u64, ndvs: Vec<(&'static str, u64)>, aggr_exprs: Vec<Expr>, limit| {
+            let table_schema = fields(&["g", "a", "b"]);
+            let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+                "t".to_string(),
+                Arc::new(MockTable {
+                    name: "t",
+                    schema: table_schema.clone(),
+                    rows,
+                    bytes: rows * 24,
+                    ndvs,
+                    eq_rows: vec![],
+                }) as Arc<dyn TableSource>,
+            )]);
+            let agg = L::Aggregate {
+                input: Box::new(L::TableScan(TableScanSpec::new("t", table_schema))),
+                group_exprs: vec![col("g")],
+                schema: fields(&["g", "x", "y"][..=aggr_exprs.len()]),
+                aggr_exprs,
+                grouping_sets: vec![],
+                default_groups: vec![],
+            };
+            let cfg = ExecutionConfig::default()
+                .with_memory_limit_bytes(limit)
+                .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+            let plan = PhysicalPlanner::new(&cfg, &catalog)
+                .plan(&bind_test_plan(agg))
+                .unwrap();
+            let selected = cfg
+                .fast_paths
+                .selections()
+                .count(FastPath::AggDistributedDistinct)
+                > 0;
+            assert_eq!(plan.display_tree().contains("Expand"), selected);
+            selected
+        };
+    let distinct = || {
+        vec![
+            goose_ir::count_distinct(col("a")),
+            goose_ir::count_distinct(col("b")),
+        ]
+    };
+    let ndvs = |g, a, b| vec![("g", g), ("a", a), ("b", b)];
+    let ample = Some(16 << 30);
+    for limit in [None, ample] {
+        // 80 pairs from 100,000 rows: one small shuffle beats three copies per row.
+        assert!(!plan_selects_expand(
+            100_000,
+            ndvs(10, 5, 3),
+            distinct(),
+            limit
+        ));
+        // The same domains over a large input: deduplicating first saves the shuffle.
+        assert!(plan_selects_expand(
+            100_000_000,
+            ndvs(10, 5, 3),
+            distinct(),
+            limit
+        ));
+        // Many distinct values, many pairs across groups, and an unknown NDV.
+        assert!(plan_selects_expand(
+            100_000,
+            ndvs(10, 5, 90_000),
+            distinct(),
+            limit
+        ));
+        assert!(plan_selects_expand(
+            100_000,
+            ndvs(1_000, 100, 100),
+            distinct(),
+            limit
+        ));
+        assert!(plan_selects_expand(
+            100_000,
+            vec![("g", 10), ("a", 5)],
+            distinct(),
+            limit
+        ));
+    }
+    assert!(plan_selects_expand(
+        100_000,
+        ndvs(10, 5, 3),
+        distinct(),
+        Some(4 << 20)
+    ));
+
+    // Expand would keep one sketch per DISTINCT value.
+    let sketch = vec![
+        goose_ir::count_distinct(col("a")),
+        Expr::Aggregate {
+            func: goose_ir::AggFunc::ApproxCountDistinct,
+            args: vec![col("b")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        },
+    ];
+    assert!(!plan_selects_expand(
+        100_000,
+        ndvs(10, 90_000, 3),
+        sketch,
+        None
+    ));
+}
+
+#[test]
 fn small_preserved_semi_join_builds_the_preserved_rows() {
     use goose_exec::WorkerNode;
     use goose_io::MemoryTableSource;

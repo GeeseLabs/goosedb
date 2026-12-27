@@ -18,18 +18,27 @@
 use goose_dataframe::Database;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionMode;
+use goose_exec::ExecutionProfile;
 use goose_exec::FastPath;
 use goose_exec::FastPathSet;
 use goose_ir::ScalarValue;
+use goose_test_kit::fixtures::TestDir;
 
 fn collect_rows(config: &ExecutionConfig, sql: &str) -> Vec<Vec<ScalarValue>> {
-    let db = Database::from_context(SessionContext::with_config(config.clone()));
-    let (batches, _) = db
+    collect_with_profile(SessionContext::with_config(config.clone()), sql).0
+}
+
+fn collect_with_profile(
+    ctx: SessionContext,
+    sql: &str,
+) -> (Vec<Vec<ScalarValue>>, ExecutionProfile) {
+    let (batches, profile) = Database::from_context(ctx)
         .query(sql, &[])
         .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e}"))
         .collect_with_profile()
         .unwrap_or_else(|e| panic!("collect failed ({sql}): {e}"));
-    batches
+    let rows = batches
         .iter()
         .flat_map(|batch| {
             let dense = batch.compact();
@@ -43,7 +52,8 @@ fn collect_rows(config: &ExecutionConfig, sql: &str) -> Vec<Vec<ScalarValue>> {
                 })
                 .collect::<Vec<_>>()
         })
-        .collect()
+        .collect();
+    (rows, profile)
 }
 
 #[test]
@@ -300,4 +310,148 @@ fn fd_group_by_pruning_and_outer_join_limit_sql_parity() {
             ],
         ]
     );
+}
+
+/// Writes `rows` rows with low-NDV text columns to a native `.goose` file.
+fn write_facts(dir: &TestDir, rows: usize) -> std::path::PathBuf {
+    let path = dir.path().join("facts.goose");
+    SessionContext::new()
+        .execute_etl_sql(&format!(
+            "COPY (SELECT value AS id,
+                          'c' || CAST(value % 8 AS VARCHAR) AS cat,
+                          'r' || CAST(value % 5 AS VARCHAR) AS region,
+                          's' || CAST(value % 3 AS VARCHAR) AS status,
+                          value % 100 AS qty,
+                          CAST(value % 1000 AS DECIMAL(12, 2)) AS price
+                   FROM generate_series(1, {rows}) t(value))
+             TO '{}' WITH (FORMAT GOOSE)",
+            path.display()
+        ))
+        .unwrap();
+    path
+}
+
+struct WorkerRun {
+    rows: Vec<Vec<ScalarValue>>,
+    selected: FastPathSet,
+    /// `rows_in + rows_out` over every operator of every stage.
+    row_work: u64,
+}
+
+/// Runs `sql` over `facts` on two in-process workers with `disabled` paths off.
+fn run_on_two_workers(
+    facts: &std::path::Path,
+    sql: &str,
+    disabled: FastPathSet,
+    memory_limit: Option<usize>,
+) -> WorkerRun {
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_memory_limit_bytes(memory_limit)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 })
+        .with_disabled_fast_paths(disabled);
+    let mut ctx = SessionContext::with_config(config.clone());
+    ctx.register_goose("facts", facts).unwrap();
+    let before = config.fast_paths.selections();
+    let (rows, profile) = collect_with_profile(ctx, sql);
+    WorkerRun {
+        rows,
+        selected: config.fast_paths.selections().since(&before),
+        row_work: profile
+            .root
+            .iter()
+            .chain(profile.exchange_profiles.values())
+            .map(|node| node.sum_metric(|n| n.metrics.rows_in + n.metrics.rows_out))
+            .sum(),
+    }
+}
+
+#[test]
+fn distributed_partial_aggregates_push_into_goose_scans() {
+    let dir = TestDir::new("distributed_partial_pushdown");
+    let facts = write_facts(&dir, 20_000);
+    let streaming_off = FastPathSet::default().with(FastPath::AggStreamingPartial);
+    for sql in [
+        "SELECT COUNT(f.price) FROM facts f",
+        "SELECT COUNT(*), COUNT(f.price), MIN(f.id), MAX(f.id), SUM(f.qty), SUM(f.price)
+         FROM facts f WHERE f.id > 15000",
+        "WITH totals AS (
+             SELECT 1 AS branch, COUNT(f.price) AS n FROM facts f
+             UNION ALL
+             SELECT 2, SUM(f.qty) FROM facts f
+         )
+         SELECT branch, n FROM totals ORDER BY branch",
+    ] {
+        let on = run_on_two_workers(&facts, sql, FastPathSet::default(), None);
+        let off = run_on_two_workers(&facts, sql, streaming_off, None);
+        assert_eq!(on.rows, off.rows, "{sql}");
+        assert!(on.selected.contains(FastPath::AggScanPushdown), "{sql}");
+        assert!(off.selected.contains(FastPath::AggScanPushdown), "{sql}");
+        assert!(
+            !on.selected.contains(FastPath::AggStreamingPartial),
+            "a pushed aggregate leaves nothing to stream: {sql}"
+        );
+        assert_eq!(on.row_work, off.row_work, "{sql}");
+        assert!(
+            on.row_work < 100,
+            "expected work per morsel, not per row: {} rows for {sql}",
+            on.row_work
+        );
+    }
+
+    // Pruning every morsel leaves no scan to push into. The partial still emits its identity.
+    let sql = "SELECT COUNT(f.price), SUM(f.qty) FROM facts f WHERE f.id < 0";
+    let on = run_on_two_workers(&facts, sql, FastPathSet::default(), None);
+    assert_eq!(
+        on.rows,
+        run_on_two_workers(&facts, sql, streaming_off, None).rows
+    );
+    assert_eq!(on.rows[0][0], ScalarValue::Int64(0));
+    assert!(on.rows[0][1].is_null());
+
+    // A grouped partial still streams, over 64-bit decimals from the scan.
+    let sql = "SELECT f.cat, SUM(f.price), AVG(f.price) FROM facts f GROUP BY f.cat ORDER BY f.cat";
+    let on = run_on_two_workers(&facts, sql, FastPathSet::default(), None);
+    let off = run_on_two_workers(&facts, sql, streaming_off, None);
+    assert_eq!(on.rows, off.rows);
+    assert!(on.selected.contains(FastPath::AggStreamingPartial));
+    assert!(on.selected.contains(FastPath::AggNarrowDecimalScan));
+}
+
+#[test]
+fn distributed_multi_distinct_copies_rows_only_when_it_pays() {
+    let dir = TestDir::new("distributed_multi_distinct");
+    let facts = write_facts(&dir, 70_000);
+    let expand_off = FastPathSet::default().with(FastPath::AggDistributedDistinct);
+    let low_ndv = "SELECT f.cat, COUNT(DISTINCT f.region), COUNT(DISTINCT f.status), SUM(f.qty)
+                   FROM facts f WHERE f.qty > 74 GROUP BY f.cat ORDER BY f.cat";
+    let low_ndv_full =
+        "SELECT f.cat, COUNT(DISTINCT f.region), COUNT(DISTINCT f.status), SUM(f.qty)
+                        FROM facts f GROUP BY f.cat ORDER BY f.cat";
+    let global_low_ndv =
+        "SELECT COUNT(DISTINCT f.region), COUNT(DISTINCT f.status), SUM(f.qty) FROM facts f";
+    let high_ndv = "SELECT f.cat, COUNT(DISTINCT f.id), COUNT(DISTINCT f.status), SUM(f.qty)
+                    FROM facts f GROUP BY f.cat ORDER BY f.cat";
+    for (sql, limit, expands) in [
+        (low_ndv, None, false),
+        (low_ndv, Some(1 << 30), false),
+        (global_low_ndv, None, false),
+        (high_ndv, None, true),
+        // A lone DISTINCT argument needs no copies.
+        ("SELECT COUNT(DISTINCT f.region) FROM facts f", None, true),
+        // The scanned columns are too large to exchange cheaply under a small memory limit.
+        (low_ndv_full, Some(8 << 20), true),
+    ] {
+        let run = run_on_two_workers(&facts, sql, FastPathSet::default(), limit);
+        let single = run_on_two_workers(&facts, sql, expand_off, limit);
+        assert_eq!(run.rows, single.rows, "{sql}");
+        assert_eq!(
+            run.selected.contains(FastPath::AggDistributedDistinct),
+            expands,
+            "limit={limit:?}: {sql}"
+        );
+        if !expands {
+            assert_eq!(run.row_work, single.row_work, "limit={limit:?}: {sql}");
+        }
+    }
 }
