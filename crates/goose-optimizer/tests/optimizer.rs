@@ -24,6 +24,7 @@ use goose_ir::TableStatistics;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_optimizer::Optimizer;
+use goose_optimizer::OptimizerStage;
 
 #[derive(Default)]
 struct MockStats {
@@ -317,7 +318,8 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
     );
     assert!(
         res.trace.iter().any(|step| {
-            step.rule_name == "FinalProjectionPruning"
+            step.stage == OptimizerStage::PostLayout
+                && step.rule_name == "ProjectionPruning"
                 && step.iteration < optimizer.max_iterations()
         }),
         "join reordering and projection pruning must converge"

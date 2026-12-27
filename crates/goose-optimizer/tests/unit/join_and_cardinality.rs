@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Regression tests for FD-driven GROUP BY key pruning, LEFT/RIGHT JOIN
+//! Regression tests for functional dependencies across outer joins, LEFT/RIGHT JOIN
 //! LIMIT/TopN pushdown, directed inequality propagation, and cardinality
 //! estimation refinements.
 
@@ -41,6 +41,7 @@ use goose_ir::col_ref;
 use goose_ir::join_condition;
 use goose_ir::lit;
 use goose_ir::next_column_id;
+use goose_ir::properties::LogicalProperties;
 use goose_ir::stats::ColumnStatistics;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
@@ -48,37 +49,15 @@ use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 use goose_ir::stats::cardinality::resolved_filter_selectivity;
 use goose_ir::stats::estimate_predicate_selectivity;
-use goose_ir::sum;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::EquivalencePropagation;
 use goose_optimizer::rules::LimitPushdown;
-use goose_optimizer::rules::PruneGroupByKeys;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
 
 fn bind(name: &str, dt: DataType, nullable: bool) -> Field {
     Field::new(name, dt, nullable).with_id(next_column_id())
-}
-
-fn find_first_aggregate(plan: &LogicalPlan) -> Option<(&[Expr], &[Expr])> {
-    match plan {
-        LogicalPlan::Aggregate {
-            group_exprs,
-            aggr_exprs,
-            ..
-        } => Some((group_exprs, aggr_exprs)),
-        _ => {
-            let mut found = None;
-            for child in plan.children() {
-                if let Some(agg) = find_first_aggregate(child) {
-                    found = Some(agg);
-                    break;
-                }
-            }
-            found
-        }
-    }
 }
 
 fn scan_filters_for<'a>(plan: &'a LogicalPlan, table: &str) -> Vec<&'a Expr> {
@@ -98,204 +77,11 @@ fn scan_filters_for<'a>(plan: &'a LogicalPlan, table: &str) -> Vec<&'a Expr> {
 }
 
 #[test]
-fn fd_group_by_prunes_wide_columns_from_unique_dimension_join() {
-    // Pattern: fact JOIN unique customer dimension (grouped by c_custkey)
-    // followed by GROUP BY c_custkey, c_name, c_address, c_comment.
-    // FD `c_custkey -> {c_name, c_address, c_comment}` moves all three wide
-    // strings out of group_exprs into ANY_VALUE(...) while keeping c_custkey.
-    let o_cust = bind("o_custkey", DataType::Int64, false);
-    let o_amt = bind("o_amt", DataType::Int64, false);
-    let orders = LogicalPlan::TableScan(TableScanSpec::new(
-        "orders",
-        Schema::new(vec![o_cust.clone(), o_amt.clone()]),
-    ));
-
-    let c_key = bind("c_custkey", DataType::Int64, false);
-    let c_name = bind("c_name", DataType::Utf8, false);
-    let c_addr = bind("c_address", DataType::Utf8, true);
-    let c_comment = bind("c_comment", DataType::Utf8, true);
-    let cust_scan = LogicalPlan::TableScan(TableScanSpec::new(
-        "customer",
-        Schema::new(vec![
-            c_key.clone(),
-            c_name.clone(),
-            c_addr.clone(),
-            c_comment.clone(),
-        ]),
-    ));
-    // Unique dimension subquery keyed on c_custkey (e.g. deduplicated customer table).
-    let d_key = bind("c_custkey", DataType::Int64, false);
-    let d_name = bind("c_name", DataType::Utf8, false);
-    let d_addr = bind("c_address", DataType::Utf8, true);
-    let d_comment = bind("c_comment", DataType::Utf8, true);
-    let unique_cust = LogicalPlan::Aggregate {
-        input: Box::new(cust_scan),
-        group_exprs: vec![col_ref(&c_key)],
-        grouping_sets: vec![],
-        aggr_exprs: vec![
-            Expr::Aggregate {
-                func: AggFunc::AnyValue,
-                args: vec![col_ref(&c_name)],
-                distinct: false,
-                ignore_nulls: false,
-                limit: None,
-                filter: None,
-                order_by: vec![],
-                data_type: DataType::Utf8,
-            },
-            Expr::Aggregate {
-                func: AggFunc::AnyValue,
-                args: vec![col_ref(&c_addr)],
-                distinct: false,
-                ignore_nulls: false,
-                limit: None,
-                filter: None,
-                order_by: vec![],
-                data_type: DataType::Utf8,
-            },
-            Expr::Aggregate {
-                func: AggFunc::AnyValue,
-                args: vec![col_ref(&c_comment)],
-                distinct: false,
-                ignore_nulls: false,
-                limit: None,
-                filter: None,
-                order_by: vec![],
-                data_type: DataType::Utf8,
-            },
-        ],
-        default_groups: vec![],
-        schema: Schema::new(vec![
-            d_key.clone(),
-            d_name.clone(),
-            d_addr.clone(),
-            d_comment.clone(),
-        ]),
-    };
-
-    let joined_schema = orders.schema().merge(&unique_cust.schema());
-    let joined = LogicalPlan::Join {
-        left: Box::new(orders),
-        right: Box::new(unique_cust),
-        kind: JoinKind::Regular(JoinType::Inner),
-        condition: join_condition(vec![(col_ref(&o_cust), col_ref(&d_key))], None),
-        schema: joined_schema,
-    };
-
-    let out_key = bind("c_custkey", DataType::Int64, false);
-    let out_name = bind("c_name", DataType::Utf8, false);
-    let out_addr = bind("c_address", DataType::Utf8, true);
-    let out_comment = bind("c_comment", DataType::Utf8, true);
-    let out_rev = bind("revenue", DataType::Int64, false);
-    let agg = LogicalPlan::Aggregate {
-        input: Box::new(joined),
-        group_exprs: vec![
-            col_ref(&d_key),
-            col_ref(&d_name),
-            col_ref(&d_addr),
-            col_ref(&d_comment),
-        ],
-        grouping_sets: vec![],
-        aggr_exprs: vec![sum(col_ref(&o_amt))],
-        default_groups: vec![],
-        schema: Schema::new(vec![out_key, out_name, out_addr, out_comment, out_rev]),
-    };
-    verify_plan(&agg, Phase::Bound).unwrap();
-
-    let (rewritten, changed) = PruneGroupByKeys.optimize(agg).unwrap();
-    assert!(changed, "PruneGroupByKeys must prune FD-determined columns");
-    verify_plan(&rewritten, Phase::Bound).unwrap();
-
-    let (groups, aggs) = find_first_aggregate(&rewritten).expect("aggregate preserved");
-    assert_eq!(
-        groups.len(),
-        1,
-        "only c_custkey should remain in GROUP BY: {groups:?}"
-    );
-    let any_value_count = aggs
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                Expr::Aggregate {
-                    func: AggFunc::AnyValue,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(any_value_count, 3, "three wide strings moved to ANY_VALUE");
-
-    // Second pass must be idempotent.
-    let (_, changed_again) = PruneGroupByKeys.optimize(rewritten).unwrap();
-    assert!(!changed_again, "PruneGroupByKeys must be idempotent");
-}
-
-#[test]
-fn fd_group_by_prunes_equivalent_join_key_and_respects_non_unique_guard() {
-    let a_k = bind("a_k", DataType::Int64, false);
-    let a_v = bind("a_v", DataType::Int64, false);
-    let b_k = bind("b_k", DataType::Int64, false);
-    let b_s = bind("b_s", DataType::Utf8, true);
-
-    let left = LogicalPlan::TableScan(TableScanSpec::new(
-        "a",
-        Schema::new(vec![a_k.clone(), a_v.clone()]),
-    ));
-    let right = LogicalPlan::TableScan(TableScanSpec::new(
-        "b",
-        Schema::new(vec![b_k.clone(), b_s.clone()]),
-    ));
-    let joined = LogicalPlan::Join {
-        left: Box::new(left),
-        right: Box::new(right),
-        kind: JoinKind::Regular(JoinType::Inner),
-        condition: join_condition(vec![(col_ref(&a_k), col_ref(&b_k))], None),
-        schema: Schema::new(vec![a_k.clone(), a_v.clone(), b_k.clone(), b_s.clone()]),
-    };
-
-    // Equivalence `a_k = b_k` allows pruning `b_k`, while non-unique `b_s` MUST remain in GROUP BY.
-    let agg = LogicalPlan::Aggregate {
-        input: Box::new(joined),
-        group_exprs: vec![col_ref(&a_k), col_ref(&b_k), col_ref(&b_s)],
-        grouping_sets: vec![],
-        aggr_exprs: vec![sum(col_ref(&a_v))],
-        default_groups: vec![],
-        schema: Schema::new(vec![
-            bind("a_k", DataType::Int64, false),
-            bind("b_k", DataType::Int64, false),
-            bind("b_s", DataType::Utf8, true),
-            bind("total", DataType::Int64, false),
-        ]),
-    };
-    verify_plan(&agg, Phase::Bound).unwrap();
-
-    let (rewritten, changed) = PruneGroupByKeys.optimize(agg).unwrap();
-    assert!(changed, "equivalent key b_k should be pruned");
-    verify_plan(&rewritten, Phase::Bound).unwrap();
-
-    let (groups, aggs) = find_first_aggregate(&rewritten).expect("aggregate preserved");
-    assert_eq!(groups.len(), 2, "a_k and non-unique b_s must remain");
-    assert_eq!(
-        aggs.iter()
-            .filter(|e| matches!(
-                e,
-                Expr::Aggregate {
-                    func: AggFunc::AnyValue,
-                    ..
-                }
-            ))
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn fd_group_by_does_not_prune_outer_join_with_extra_expression_equality() {
+fn outer_join_with_extra_expression_equality_does_not_determine_nullable_side() {
     // Regression guard: `LEFT JOIN unique_right ON l.k = r.k AND l.x + 1 = r.y` has
     // `lk.len() < on.len()` because `l.x + 1 = r.y` is an expression equality. Two left rows
     // with the same `l.k` can produce one matched row (`r.val = 'A'`) and one NULL-padded row
-    // (`r.val = NULL`), so `l.k -> r.val` does NOT hold and `GROUP BY l.k, r.val` must stay intact.
+    // (`r.val = NULL`), so `l.k -> r.val` does NOT hold.
     for join_type in [JoinType::Left, JoinType::Right] {
         let l_k = bind("l_k", DataType::Int64, false);
         let l_x = bind("l_x", DataType::Int64, false);
@@ -425,24 +211,18 @@ fn fd_group_by_does_not_prune_outer_join_with_extra_expression_equality() {
             condition: join_condition(cond_on, None),
             schema: join_schema,
         };
-        let agg = LogicalPlan::Aggregate {
-            input: Box::new(joined),
-            group_exprs: vec![col_ref(&group_k), col_ref(&group_dep)],
-            grouping_sets: vec![],
-            aggr_exprs: vec![goose_ir::count_star()],
-            default_groups: vec![],
-            schema: Schema::new(vec![
-                bind("k", DataType::Int64, false),
-                bind("dep", DataType::Utf8, true),
-                bind("cnt", DataType::Int64, false),
-            ]),
+        verify_plan(&joined, Phase::Bound).unwrap();
+        let slot = |field: &Field| {
+            let schema = joined.schema();
+            (0..schema.len())
+                .find(|&i| schema.field(i).column_id() == field.column_id())
+                .unwrap()
         };
-        verify_plan(&agg, Phase::Bound).unwrap();
-        let (out, changed) = PruneGroupByKeys.optimize(agg).unwrap();
         assert!(
-            !changed,
-            "{join_type:?} join with extra expression equality must NOT prune nullable-side key:\n{}",
-            out.display_tree()
+            !LogicalProperties::derive(&joined)
+                .functionally_determines(&[slot(&group_k)], slot(&group_dep)),
+            "{join_type:?} join key must not determine the nullable side:\n{}",
+            joined.display_tree()
         );
     }
 }

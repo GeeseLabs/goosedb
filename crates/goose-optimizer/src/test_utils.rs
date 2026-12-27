@@ -398,17 +398,6 @@ pub mod equivalence {
     }
 }
 
-pub mod filter_merge {
-    use goose_ir::Expr;
-    use goose_ir::Schema;
-
-    pub use crate::rules::FilterMerge;
-
-    pub fn simplify(predicate: &Expr, schema: &Schema) -> Option<Expr> {
-        crate::rules::filter_merge::simplify(predicate, schema)
-    }
-}
-
 pub mod intersect_inputs {
     pub use crate::rules::intersect_inputs::IntersectInputs;
 }
@@ -740,9 +729,8 @@ pub mod projection_pruning {
     pub fn prune_node(
         plan: LogicalPlan,
         required: &HashSet<ColumnId>,
-        allow_drop_unused: bool,
     ) -> Result<(LogicalPlan, bool), IrError> {
-        crate::rules::projection_pruning::prune_node(plan, required, allow_drop_unused)
+        crate::rules::projection_pruning::prune_node(plan, required)
     }
 }
 

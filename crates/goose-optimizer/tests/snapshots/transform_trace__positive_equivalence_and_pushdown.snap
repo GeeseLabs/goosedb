@@ -48,25 +48,16 @@ Project: [o_id, 42 AS c_id]
 Project: [o_id, 42 AS c_id]
 │ facts: const={c_id=42}, not_null=[c_id]
 └─ Join (Inner): on=[o_cust = c_id]
-   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id], equiv=[[o_cust, c_id]]
    ├─ Filter: (o_cust = 42)
    │  │ facts: const={o_cust=42}, not_null=[o_cust]
    │  └─ TableScan: orders projection=[o_id, o_cust], filters=[(o_cust = 42)]
-   └─ Filter: ((c_tier > 5) AND (c_id = 42))
-      │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
-      └─ TableScan: customers projection=[*], filters=[(c_tier > 5), (c_id = 42)]
+   └─ Project: [c_id]
+      │ facts: const={c_id=42}, not_null=[c_id]
+      └─ Filter: ((c_tier > 5) AND (c_id = 42))
+         │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
+         └─ TableScan: customers projection=[*], filters=[(c_tier > 5), (c_id = 42)]
 [main iter 1] Canonicalize (APPLIED) [verify: ok]
-Project: [o_id, 42 AS c_id]
-│ facts: const={c_id=42}, not_null=[c_id]
-└─ Join (Inner): on=[o_cust = c_id]
-   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
-   ├─ Filter: (o_cust = 42)
-   │  │ facts: const={o_cust=42}, not_null=[o_cust]
-   │  └─ TableScan: orders projection=[o_id, o_cust], filters=[(o_cust = 42)]
-   └─ Filter: ((c_id = 42) AND (c_tier > 5))
-      │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
-      └─ TableScan: customers projection=[*], filters=[(c_id = 42), (c_tier > 5)]
-[pre-reorder iter 3] FinalProjectionPruning (APPLIED) [verify: ok]
 Project: [o_id, 42 AS c_id]
 │ facts: const={c_id=42}, not_null=[c_id]
 └─ Join (Inner): on=[o_cust = c_id]
@@ -79,7 +70,7 @@ Project: [o_id, 42 AS c_id]
       └─ Filter: ((c_id = 42) AND (c_tier > 5))
          │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
          └─ TableScan: customers projection=[*], filters=[(c_id = 42), (c_tier > 5)]
-[main iter 3] EquivalencePropagation (APPLIED) [verify: ok]
+[main iter 1] EquivalencePropagation (APPLIED) [verify: ok]
 Project: [o_id, 42 AS c_id]
 │ facts: const={c_id=42}, not_null=[c_id]
 └─ Join (Inner): on=[o_cust = c_id]

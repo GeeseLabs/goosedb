@@ -29,7 +29,7 @@ pub fn thresholds(direction: &str) -> &[(&str, u64)] {
             ("PredicatePushdown", 50),
             ("JoinReorder", 25),
             ("JoinReductions", 25),
-            ("FilterMerge", 25),
+            ("Canonicalize", 25),
             ("RedundantElimination", 25),
             ("EquivalencePropagation", 25),
         ],

@@ -37,7 +37,6 @@ use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
-use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
@@ -349,20 +348,14 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
         _ => None,
     }
 }
-/// In a duplicate-insensitive consumer (`DISTINCT`, `INTERSECT`, `EXCEPT`, semi/anti right),
-/// if an `InnerJoin(fact, dim)` projects columns exclusively from `dim` and `fact` is much
-/// larger than `dim`, deduplicating `fact` on its equijoin keys before the join preserves set
-/// semantics (`δ(L ⋈ R) == δ(δ(L) ⋈ R)`) while shrinking both the join probe and downstream
-/// set operations by orders of magnitude.
+
+/// An inner equijoin without residual filters whose inputs expose disjoint bound columns.
 struct DisjointInnerEquiJoin<'a> {
     left: &'a LogicalPlan,
     right: &'a LogicalPlan,
-    ls: Schema,
-    rs: Schema,
     left_keys: HashSet<ColumnId>,
     right_keys: HashSet<ColumnId>,
     on: Vec<(Expr, Expr)>,
-    condition: &'a Option<Expr>,
     schema: &'a Schema,
 }
 
@@ -405,12 +398,9 @@ fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEqui
     Some(DisjointInnerEquiJoin {
         left: left.as_ref(),
         right: right.as_ref(),
-        ls,
-        rs,
         left_keys,
         right_keys,
         on,
-        condition,
         schema,
     })
 }
@@ -459,107 +449,6 @@ impl<'a> ExistentialCtx<'a, '_> {
     }
 }
 
-fn dedup_unprojected_join_side<'a>(
-    p: &LogicalPlan,
-    ctx: &mut ExistentialCtx<'a, '_>,
-) -> Option<LogicalPlan> {
-    let LogicalPlan::Project {
-        input,
-        exprs,
-        schema,
-    } = p
-    else {
-        return None;
-    };
-    let eq = match_disjoint_inner_equijoin(input.as_ref())?;
-    let mut refs = HashSet::new();
-    for e in exprs {
-        e.referenced_ids_in(eq.schema, &mut refs);
-    }
-    let fact_is_left = eq.unprojected_side_is_left(&refs)?;
-    let (fact, dim, fact_schema) = if fact_is_left {
-        (eq.left, eq.right, &eq.ls)
-    } else {
-        (eq.right, eq.left, &eq.rs)
-    };
-    if matches!(fact, LogicalPlan::Aggregate { .. }) {
-        return None;
-    }
-    let mut key_fields = Vec::new();
-    let mut seen = HashSet::new();
-    for (l, r) in &eq.on {
-        let fk = if fact_is_left { l } else { r };
-        let Expr::Column { .. } = fk else {
-            return None;
-        };
-        let slot = crate::support::bindings::slot(fk, fact_schema)?;
-        let field = fact_schema.field(slot);
-        if seen.insert(field.column_id()) {
-            key_fields.push(field.clone());
-        }
-    }
-    if key_fields.is_empty() {
-        return None;
-    }
-    ctx.ensure_cte_cards();
-    let cte_plan = |id| ctx.cte_defs.get(&id).copied();
-    let fact_est = estimate_cardinality_with_ctes(fact, ctx.stats, &ctx.cards, cte_plan).est_rows;
-    let dim_est = estimate_cardinality_with_ctes(dim, ctx.stats, &ctx.cards, cte_plan).est_rows;
-    let key_width: f64 = key_fields
-        .iter()
-        .map(|f| f.data_type.nominal_byte_width() as f64)
-        .sum::<f64>()
-        .max(4.0);
-    let out_width: f64 = schema
-        .fields
-        .iter()
-        .map(|f| f.data_type.nominal_byte_width() as f64)
-        .sum::<f64>()
-        .max(4.0);
-    let dedup_est = ctx
-        .stats
-        .and_then(|stats| {
-            key_fields.iter().try_fold(1.0, |product, field| {
-                let ndv = key_ndv_expr_with_ctes(fact, &col_ref(field), stats, &ctx.cte_defs)?;
-                Some((product * ndv as f64).min(fact_est))
-            })
-        })
-        .unwrap_or_else(|| dim_est.min(fact_est))
-        .max(1.0);
-    // Compare joining raw fact rows and deduplicating wide output against deduplicating narrow
-    // join keys on the fact side first, requiring meaningful reduction above a small-table floor.
-    let without_rewrite = fact_est * (16.0 + out_width);
-    let with_rewrite = fact_est * key_width + dedup_est * (16.0 + out_width);
-    if fact_est < 4_096.0 || fact_est <= dedup_est * 2.0 || with_rewrite >= without_rewrite * 0.75 {
-        return None;
-    }
-
-    let proj_exprs = key_fields.iter().map(col_ref).collect();
-    let proj_schema = Schema::new(key_fields);
-    let dedup_fact = LogicalPlan::distinct(LogicalPlan::Project {
-        input: Box::new(fact.clone()),
-        exprs: proj_exprs,
-        schema: proj_schema,
-    });
-    let (new_left, new_right) = if fact_is_left {
-        (dedup_fact, dim.clone())
-    } else {
-        (dim.clone(), dedup_fact)
-    };
-    let new_join_schema = new_left.schema().merge(&new_right.schema());
-    Some(LogicalPlan::Project {
-        input: Box::new(LogicalPlan::Join {
-            left: Box::new(new_left),
-            right: Box::new(new_right),
-            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            condition: eq.condition.clone(),
-            schema: new_join_schema,
-        }),
-        exprs: exprs.clone(),
-        schema: schema.clone(),
-    })
-}
-
 /// In a duplicate-insensitive grouping (`GROUP BY ...` with no aggregate expressions),
 /// an inner equijoin whose columns are referenced strictly from one side (`dim`) is
 /// set-equivalent to `LeftSemi(dim, fact)`. Converting it to `LeftSemi` eliminates join
@@ -590,7 +479,7 @@ fn semi_unprojected_join_side<'a>(
     }
 
     // Handle both `Aggregate -> Join(Inner)` and `Aggregate -> Project -> Join(Inner)`
-    // (the latter appears right after `JoinReorder` before `FinalProjectionPruning`).
+    // (the latter appears right after `JoinReorder` before `ProjectionPruning`).
     let (project_opt, join_plan) = match input.as_ref() {
         LogicalPlan::Project {
             input: inner,
@@ -755,15 +644,8 @@ impl OptimizerRule for ExistentialSelfJoin {
             {
                 return Ok(Some(q));
             }
-            if mode {
-                if let Some(q) = simplify(p) {
-                    return Ok(Some(q));
-                }
-                if matches!(p, LogicalPlan::Project { .. })
-                    && let Some(q) = dedup_unprojected_join_side(p, ctx)
-                {
-                    return Ok(Some(q));
-                }
+            if mode && let Some(q) = simplify(p) {
+                return Ok(Some(q));
             }
             if let LogicalPlan::WithCtes { ctes, body } = p {
                 let (orig_children, body_id) =

@@ -175,3 +175,80 @@ Sort: [id ASC NULLS LAST]
 └─ Project: [id]
    └─ Project: [id, (100 % val) AS rem]
       └─ TableScan: null_only projection=[*]
+
+
+== positive_narrow_intermediate_join_payload_after_join_reorder
+SELECT r.k, u.a1, d.region
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+WHERE d.region = 'south'
+ORDER BY r.k, u.a1, d.region
+---- optimized
+Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST]
+└─ Project: [k, a1, 'south' AS region]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: rep_fact projection=[k]
+      └─ Project: [id, a1]
+         └─ Join (Inner): on=[id = id]
+            ├─ TableScan: uniq_keys projection=[id, a1]
+            └─ Project: [id]
+               └─ Filter: (region = 'south')
+                  └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+
+
+== positive_narrow_inner_join_payload_below_left_join
+SELECT d.region, u.a1, m.val
+FROM dim d
+JOIN uniq_keys u ON d.id = u.id
+LEFT JOIN metrics m ON u.id = m.grp
+ORDER BY d.region NULLS LAST, u.a1 NULLS LAST, m.val NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST, a1 ASC NULLS LAST, val ASC NULLS LAST]
+└─ Project: [region, a1, val]
+   └─ Join (Left): on=[id = grp]
+      ├─ Project: [region, id, a1]
+      │  └─ Join (Inner): on=[id = id]
+      │     ├─ TableScan: uniq_keys projection=[id, a1]
+      │     └─ TableScan: dim projection=[id, region]
+      └─ TableScan: metrics projection=[grp, val]
+
+
+== positive_filtered_scan_join_input_drops_filter_only_columns
+SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag >= 10 AND f.flag = 1
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [region, qty]
+   └─ Join (Inner): on=[id = k]
+      ├─ Project: [id, region]
+      │  └─ Filter: (tag >= 10)
+      │     └─ TableScan: dim projection=[id, region, tag], filters=[(tag >= 10)]
+      └─ Project: [k, qty]
+         └─ Filter: (flag = 1)
+            └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+
+
+== negative_single_table_scan_unchanged
+SELECT id, val
+FROM null_only
+ORDER BY id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ TableScan: null_only projection=[*]
+
+
+== negative_two_way_join_needing_all_scan_columns_unchanged
+SELECT a.id, a.val, b.id AS bid, b.val AS bval
+FROM null_only a
+JOIN null_only b ON a.id = b.id
+ORDER BY a.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, val, id AS bid, val AS bval]
+   └─ Join (Inner): on=[id = id]
+      ├─ TableScan: null_only projection=[*]
+      └─ TableScan: null_only projection=[*]
