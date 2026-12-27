@@ -498,6 +498,7 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/tests/unit/pool.rs", 4),
     ("crates/goose-exec/tests/unit/pool_sim.rs", 1),
     ("crates/goose-io/tests/it/remote_storage.rs", 1),
+    ("crates/goose-io/tests/it/storage_fastpath.rs", 1),
     ("crates/goose-io/tests/text_storage.rs", 1),
     ("crates/goose-io/tests/unit/aws_credentials.rs", 1),
     ("crates/goose-io/tests/unit/goose_db/remote.rs", 1),

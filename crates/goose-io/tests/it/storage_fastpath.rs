@@ -415,7 +415,19 @@ async fn goose_upload_sends_parts_before_finish() {
         for _ in 0..48 {
             writer.write_batch(&batch).unwrap();
         }
-        let counts = &stats.snapshot(None)["by_request_type"];
+        let deadline = fastant::Instant::now() + std::time::Duration::from_secs(5);
+        let counts = loop {
+            let counts = stats.snapshot(None)["by_request_type"].clone();
+            if counts["upload_part"]["requests"].as_u64().unwrap_or(0) >= 1
+                || fastant::Instant::now() >= deadline
+            {
+                break counts;
+            }
+            // Real loopback HTTP multipart upload against `s1`, whose `Stats` only
+            // exposes polling snapshots; wait briefly for the in-flight part to land
+            // before asserting `multipart_complete == 0` and calling `writer.finish()`.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(
             counts["upload_part"]["requests"].as_u64().unwrap_or(0) >= 1,
             "{counts}"
