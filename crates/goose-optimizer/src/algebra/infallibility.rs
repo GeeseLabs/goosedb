@@ -781,11 +781,6 @@ fn plan_is_infallible_in_scope_impl(
             .all(|child| plan_is_infallible_in_scope_impl(child, scope, outer_in_scope))
 }
 
-#[stacksafe::stacksafe]
-pub(crate) fn plan_is_infallible_in_scope_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
-    plan_is_infallible_in_scope_impl(plan, scope, false)
-}
-
 /// Semantic infallibility check for a subquery plan whose `OuterColumn` references are
 /// bound by an enclosing scope.
 #[stacksafe::stacksafe]

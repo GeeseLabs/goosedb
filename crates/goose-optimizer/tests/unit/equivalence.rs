@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-use std::rc::Rc;
-
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -29,7 +26,6 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::test_utils::bindings::slot;
@@ -84,33 +80,20 @@ fn exclusions(n: usize) -> Expr {
 }
 
 #[test]
-fn propagation_bounds_interval_visits_on_both_ends_of_an_equality() {
+fn exclusions_stay_on_their_own_side_of_an_equality() {
     const N: usize = 4096;
     let plan = filter(
         scan("t", &["k", "z"]),
         col("k").eq(col("z")).and(exclusions(N)),
     );
     TEST_KNOWN_INTERVALS.with(|c| c.set(0));
-    let (out, changed) = EquivalencePropagation.optimize(plan).unwrap();
-    assert!(changed);
+    let (out, changed) = EquivalencePropagation.optimize(plan.clone()).unwrap();
+    assert!(!changed && out == plan);
     let work = TEST_KNOWN_INTERVALS.with(std::cell::Cell::get);
     assert!(
-        (2 * (N - 1)..=2 * (MAX_PROP_DOMAIN_RANGES + 2) * N).contains(&work),
+        (N - 1..=(MAX_PROP_DOMAIN_RANGES + 2) * N).contains(&work),
         "{work} input intervals"
     );
-    let LogicalPlan::Filter { predicate, .. } = &out else {
-        panic!()
-    };
-    let inferred = split_conjunction(predicate.clone());
-    assert_eq!(inferred.len(), N);
-    assert!(inferred.iter().all(|p| matches!(
-        p,
-        Expr::BinaryExpr {
-            left,
-            op: BinaryOp::NotEq,
-            ..
-        } if left.to_string() == "z"
-    )));
 }
 
 #[test]
@@ -262,19 +245,16 @@ fn projected_conjunction_enforcement_reuses_both_proofs_at_each_level() {
             schema: schema.clone(),
         };
     }
-    TEST_ENFORCED_VISITS.set(0);
     assert_eq!(
         enforced(&left, &c.clone().or(d.clone()), &mut Scope::new()),
         Enforced::Yes
     );
-    assert!((DEPTH..=2 * DEPTH + 1).contains(&TEST_ENFORCED_VISITS.get()));
     let right = scan("s", &["b"]);
     let b = col_ref(right.schema_ref().field(0));
     let plan = filter(
         goose_optimizer::test_utils::join(left, right, JoinType::Cross, vec![], None),
         c.and(b.clone().eq(lit(0i64))).or(d.and(b.eq(lit(10i64)))),
     );
-    TEST_ENFORCED_VISITS.set(0);
     let (first, changed) = goose_optimizer::rules::PredicatePushdown
         .optimize(plan)
         .unwrap();
@@ -284,11 +264,10 @@ fn projected_conjunction_enforcement_reuses_both_proofs_at_each_level() {
         .unwrap();
     assert!(!changed);
     assert_eq!(first, second);
-    assert!((2 * DEPTH..=5 * DEPTH).contains(&TEST_ENFORCED_VISITS.get()));
 }
 
 #[test]
-fn enforcement_reuses_large_predicates_and_cached_proofs_after_exhaustion() {
+fn large_literals_stay_enforced_through_wrappers_and_aliases() {
     let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
     let s = col_ref(schema.field(0));
     let pred = s.clone().eq(lit("a".repeat(1024 * 1024)));
@@ -311,35 +290,23 @@ fn enforcement_reuses_large_predicates_and_cached_proofs_after_exhaustion() {
             },
         };
     }
-    let mut state = EnforcedState::new();
     let mut scope = Scope::new();
-    assert_eq!(state.prove_root(&plan, &pred, &mut scope), Enforced::Yes);
-    assert_eq!(state.memo.len(), 501);
-    assert_eq!(state.pred_interner.len(), 1);
-    state.visits_remaining = 0;
-    assert_eq!(state.prove_root(&plan, &pred, &mut scope), Enforced::Yes);
-    assert_eq!(
-        Enforced::all([Enforced::Exhausted, Enforced::No]),
-        Enforced::No
-    );
-
-    // Remapping a second copy of the literal would exceed the byte limit.
+    assert_eq!(enforced(&plan, &pred, &mut scope), Enforced::Yes);
     let projected = project_named(plan, vec![(s, "renamed")]);
-    let renamed = col_ref(projected.schema_ref().field(0)).eq(lit("a".repeat(1024 * 1024)));
-    let mut state = EnforcedState::new();
-    assert_eq!(
-        state.prove_root(&projected, &renamed, &mut scope),
-        Enforced::Exhausted
-    );
-    assert_eq!(state.pred_interner.len(), 1);
+    let renamed = col_ref(projected.schema_ref().field(0));
+    let same = renamed.clone().eq(lit("a".repeat(1024 * 1024)));
+    assert_eq!(enforced(&projected, &same, &mut scope), Enforced::Yes);
+    let other = renamed.eq(lit("b"));
+    assert_eq!(enforced(&projected, &other, &mut scope), Enforced::No);
+    assert_eq!(Enforced::all([Enforced::Yes, Enforced::No]), Enforced::No);
 }
 
 #[test]
-fn wide_union_enforcement_stops_before_copying_a_large_literal() {
+fn unfiltered_union_branches_enforce_nothing() {
     const BYTES: usize = 1024 * 1024;
     let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
     let pred = col_ref(schema.field(0)).eq(lit("a".repeat(BYTES)));
-    for (name, expected, visits) in [("s", Enforced::No, 2), ("renamed", Enforced::Exhausted, 1)] {
+    for name in ["s", "renamed"] {
         let branch = LogicalPlan::TableScan(TableScanSpec::new(
             "t",
             Schema::new(vec![Field::new(name, DataType::Utf8, true)]),
@@ -348,26 +315,12 @@ fn wide_union_enforcement_stops_before_copying_a_large_literal() {
             inputs: vec![branch; 4096],
             schema: schema.clone(),
         };
-        TEST_ENFORCED_BRANCHES.set(0);
-        TEST_ENFORCED_VISITS.set(0);
-        TEST_ENFORCED_COPY_BYTES.set(0);
-        let mut state = EnforcedState::new();
-        let mut scope = Scope::new();
-        assert_eq!(state.prove_root(&plan, &pred, &mut scope), expected);
-        state.visits_remaining = 0;
-        assert_eq!(state.prove_root(&plan, &pred, &mut scope), expected);
-        assert_eq!(TEST_ENFORCED_BRANCHES.get(), 1);
-        assert_eq!(TEST_ENFORCED_VISITS.get(), visits);
-        // The interner owns the only copy, including the one-byte column name.
-        assert_eq!(
-            TEST_ENFORCED_COPY_BYTES.get(),
-            BYTES + 3 * size_of::<Expr>() + 1
-        );
+        assert_eq!(enforced(&plan, &pred, &mut Scope::new()), Enforced::No);
     }
 }
 
 #[test]
-fn projected_inequality_reaches_a_fixed_point() {
+fn projected_bound_reaches_a_fixed_point() {
     let t = LogicalPlan::TableScan(TableScanSpec::new(
         "t",
         Schema::new(vec![
@@ -413,20 +366,13 @@ fn projected_inequality_reaches_a_fixed_point() {
             .unwrap();
         assert!(changed);
         let wide = matches!(&left, LogicalPlan::Union { inputs, .. } if inputs.len() == 256);
-        assert_eq!(
-            enforced(&pushed, &pred, &mut Scope::new()),
-            if wide {
-                Enforced::Exhausted
-            } else {
-                Enforced::Yes
-            }
-        );
+        assert_eq!(enforced(&pushed, &pred, &mut Scope::new()), Enforced::Yes);
         let join = goose_optimizer::test_utils::join(
             if wide { pushed } else { left },
             scan("u", &["b"]),
             JoinType::Inner,
             vec![],
-            Some(col("x").lt(col("b"))),
+            Some(col("x").eq(col("b"))),
         );
         crate::assert_converges(&filter(join, col("b").lte(lit(5i64))));
     }
@@ -453,7 +399,7 @@ fn inverted_date_bound_reaches_a_fixed_point() {
         vec![lit("day"), lit(1i64), d],
     );
     let q = project_named(bounded, vec![(x, "x"), (b.clone(), "b")]);
-    let plan = filter(q, col("x").lt(b));
+    let plan = filter(q, col("x").eq(b));
     crate::assert_converges(&plan);
     let (inferred, changed) = EquivalencePropagation.optimize(plan).unwrap();
     assert!(changed);
@@ -497,7 +443,7 @@ fn advisory_scan_filters_are_not_facts() {
         unreachable!()
     };
     s.filters.push(col("b").lte(lit(3i64)));
-    let plan = filter(t, col("a").lt(col("b")));
+    let plan = filter(t, col("a").eq(col("b")));
     assert_eq!(
         EquivalencePropagation.optimize(plan.clone()).unwrap(),
         (plan, false)
@@ -566,19 +512,18 @@ fn projected_group_and_union_bounds_reach_matching_keys() {
     let join = inner_join(grouped, scan("u", &["b", "c"]), vec![(col("a"), col("b"))]);
     let out = infer(filter(join, col("c").gt(col("b"))));
     assert!(out.any_expr(&mut |e| e.to_string() == "(b >= 1)"));
-    assert!(out.any_expr(&mut |e| e.to_string() == "(c > 1)"));
+    assert!(!out.any_expr(&mut |e| e.to_string() == "(c > 1)"));
 }
 
 #[test]
-fn strictness_travels_in_both_directions_but_never_through_floats() {
+fn bounds_never_cross_ordering_comparisons_or_float_equalities() {
     let chain = col("a")
         .lt(col("b"))
         .and(col("b").lte(lit(10i64)))
         .and(col("c").gte(col("d")))
         .and(col("d").gt(lit(5i64)));
-    let out = infer(filter(scan("t", &["a", "b", "c", "d"]), chain));
-    assert!(out.any_expr(&mut |e| e.to_string() == "(a < 10)"));
-    assert!(out.any_expr(&mut |e| e.to_string() == "(c > 5)"));
+    let ordered = filter(scan("t", &["a", "b", "c", "d"]), chain);
+    assert_eq!(infer(ordered.clone()), ordered);
     let floats = LogicalPlan::TableScan(TableScanSpec::new(
         "t",
         Schema::new(
@@ -960,7 +905,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     }));
 
     // Grouping-set Aggregate inference (`x AS k` invariant across sets with
-    // `k < v AND v <= 5` -> `x < 5` pushed below Aggregate) must both push the bound
+    // `k = v AND v <= 5` -> `x <= 5` pushed below Aggregate) must both push the bound
     // to the child and converge without alias oscillation.
     let exp_input = scan("e", &["x", "v"]);
     let exp_schema = Schema::new(vec![
@@ -987,7 +932,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     };
     let exp_plan = goose_ir::test_support::bind_test_plan(filter(
         expand,
-        col("k").lt(col("v")).and(col("v").lte(lit(5i64))),
+        col("k").eq(col("v")).and(col("v").lte(lit(5i64))),
     ));
     crate::assert_converges(&exp_plan);
     let opt_exp = goose_optimizer::Optimizer::new()
@@ -1003,14 +948,14 @@ fn right_deep_left_semi_chain_stays_linear() {
     {
         pushed_to_child = split_conjunction(predicate.clone())
             .iter()
-            .any(|p| p.to_string() == "(x < 5)");
+            .any(|p| p.to_string() == "(x <= 5)");
     }
     assert!(
         pushed_to_child,
-        "expected inferred bound `x < 5` to reach grouping-set Aggregate child, got {opt_exp:?}"
+        "expected inferred bound `x <= 5` to reach grouping-set Aggregate child, got {opt_exp:?}"
     );
 
-    // Materialized WithCtes joined on `x < v` with `v <= 5` converges without oscillation.
+    // Materialized WithCtes joined on `x = v` with `v <= 5` converges without oscillation.
     let cte_src = scan("wc", &["x"]);
     let cte_schema = cte_src.schema();
     let cte_left = LogicalPlan::WithCtes {
@@ -1030,7 +975,7 @@ fn right_deep_left_semi_chain_stays_linear() {
         left: Box::new(cte_left),
         right: Box::new(cte_right),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col("x").lt(col("v"))),
+        condition: Some(col("x").eq(col("v"))),
         schema: cte_join_schema,
     };
     crate::assert_converges(&cte_join);
@@ -1247,11 +1192,11 @@ fn right_deep_left_semi_chain_stays_linear() {
     let (_, chain_changed) = EquivalencePropagation.optimize(chain_plan).unwrap();
     assert!(!chain_changed);
 
-    // Reverse chain `x0 < x1 < ... < x499` with `xi > 500 - i` propagates strongest endpoint
+    // Reverse chain `x0 = x1 = ... = x499` with `xi > 500 - i` propagates strongest endpoint
     // first and emits only the final 499 bounds (not 124,750 intermediate bounds).
     let mut rev_preds = Vec::with_capacity(999);
     for i in 0..499 {
-        rev_preds.push(col(&chain_cols[i]).lt(col(&chain_cols[i + 1])));
+        rev_preds.push(col(&chain_cols[i]).eq(col(&chain_cols[i + 1])));
     }
     for (i, name) in chain_cols.iter().enumerate() {
         rev_preds.push(col(name).gt(lit((500 - i) as i64)));
@@ -1267,11 +1212,11 @@ fn right_deep_left_semi_chain_stays_linear() {
     };
     assert_eq!(split_conjunction(predicate.clone()).len(), 499);
 
-    // Reverse BETWEEN chain `x0 < x1 < ... < x499` with `xi BETWEEN (500 - i) AND 2000`
-    // splits endpoints into heap priorities so both lower and upper transfer in O(N).
+    // Reverse BETWEEN chain `x0 = x1 = ... = x499` with `xi BETWEEN (500 - i) AND 2000`
+    // splits endpoints so only the strongest lower bound is copied.
     let mut bet_preds = Vec::with_capacity(999);
     for i in 0..499 {
-        bet_preds.push(col(&chain_cols[i]).lt(col(&chain_cols[i + 1])));
+        bet_preds.push(col(&chain_cols[i]).eq(col(&chain_cols[i + 1])));
     }
     for (i, name) in chain_cols.iter().enumerate() {
         bet_preds.push(Expr::Between {
@@ -1290,9 +1235,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     let LogicalPlan::Filter { predicate, .. } = &bet_out else {
         panic!("expected outer inferred filter for BETWEEN chain");
     };
-    // 499 lower bounds (`x1 > 500` .. `x499 > 500`) + 499 upper bounds (`x0 < 2000` .. `x498 <
-    // 2000`).
-    assert_eq!(split_conjunction(predicate.clone()).len(), 998);
+    // Every column already has the shared upper bound.
+    assert_eq!(split_conjunction(predicate.clone()).len(), 499);
 
     // 400-leaf right-deep inner join with independent singletons merges DirectConsts in
     // O(N log N) via lazy shift + small-to-large merging.
@@ -1318,7 +1262,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     // reverse order) still prioritizes the matching Int64 lower bound in O(N).
     let mut mixed_bet_preds = Vec::with_capacity(999);
     for i in 0..499 {
-        mixed_bet_preds.push(col(&chain_cols[i]).lt(col(&chain_cols[i + 1])));
+        mixed_bet_preds.push(col(&chain_cols[i]).eq(col(&chain_cols[i + 1])));
     }
     for i in (0..500).rev() {
         mixed_bet_preds.push(Expr::Between {
@@ -1340,9 +1284,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     };
     assert_eq!(split_conjunction(predicate.clone()).len(), 499);
 
-    // 200 nested Filter(Distinct(prev), x < y AND x > i) ABOVE a Project with an
-    // unrelated computed column `TRIM(s) AS z` over Filter(s IS NOT NULL, Scan):
-    // per-slot opacity keeps `x`/`y` non-opaque so each level skips enforcement walk in O(1).
+    // 200 nested Filter(Distinct(prev), x = y AND x > i) ABOVE a Project with an
+    // unrelated computed column `TRIM(s) AS z` over Filter(s IS NOT NULL, Scan).
     let base_s = LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
         "nested_dist",
         Schema::new(vec![
@@ -1371,7 +1314,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     for i in 1..=200i64 {
         nested_dist = filter(
             LogicalPlan::distinct(nested_dist),
-            col("x").lt(col("y")).and(col("x").gt(lit(i))),
+            col("x").eq(col("y")).and(col("x").gt(lit(i))),
         );
     }
     let (_, nested_dist_changed) = EquivalencePropagation
@@ -1380,7 +1323,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     assert!(nested_dist_changed);
 
     // 200 nested Filter(Distinct(prev), x = y AND x <> i) rooted at Filter(x IS NOT NULL, Scan)
-    // preserves ExactDomainMap so checks stay O(1).
+    // copy no exclusion to `y`.
     let neq_scan = scan("nested_neq", &["x", "y"]);
     let neq_x = neq_scan.schema_ref().field(0).clone();
     let neq_y = neq_scan.schema_ref().field(1).clone();
@@ -1394,10 +1337,9 @@ fn right_deep_left_semi_chain_stays_linear() {
         );
     }
     let (_, nested_neq_changed) = EquivalencePropagation.optimize(nested_neq).unwrap();
-    assert!(nested_neq_changed);
+    assert!(!nested_neq_changed);
 
-    // Deferred Filter inside CrossJoin under Project(x, ...) for 200 levels must not
-    // deep-clone ExactDomainMap while PropArena still holds its boundary Rc.
+    // Exclusions accumulate through 200 levels of CrossJoin under Project(x, ...).
     let mut proj_cj: LogicalPlan = scan("pcj_0", &["x"]);
     let pcj_x = proj_cj.schema_ref().field(0).clone();
     for i in 1..=200i64 {
@@ -1419,8 +1361,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     let _ = EquivalencePropagation.optimize(proj_cj).unwrap();
 
     // Discarded projection slots must NOT leak into subsequent join slots:
-    // Join(Filter(a <> 1, L(a)), Distinct(CrossJoin(Project(x, Filter(y <> 1, A(x, y))),
-    // B(y))), a = y) must still infer `y <> 1` for B(y).
+    // Join(Filter(a >= 1, L(a)), Distinct(CrossJoin(Project(x, Filter(y >= 1, A(x, y))),
+    // B(y))), a = y) must still infer `y >= 1` for B(y).
     let leak_l = scan("leak_l", &["a"]);
     let leak_a_field = Field::new("a", DataType::Int64, true);
     let leak_x_field = Field::new("x", DataType::Int64, true);
@@ -1434,7 +1376,7 @@ fn right_deep_left_semi_chain_stays_linear() {
         Schema::new(vec![leak_y_field.clone()]),
     ));
     let leak_proj = LogicalPlan::Project {
-        input: Box::new(filter(leak_a_scan, col_ref(&leak_y_field).neq(lit(1i64)))),
+        input: Box::new(filter(leak_a_scan, col_ref(&leak_y_field).gte(lit(1i64)))),
         exprs: vec![col_ref(&leak_x_field)],
         schema: Schema::new(vec![leak_x_field.clone()]),
     };
@@ -1447,7 +1389,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     });
     let leak_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
         schema: leak_l.schema().merge(&leak_rhs.schema()),
-        left: Box::new(filter(leak_l, col_ref(&leak_a_field).neq(lit(1i64)))),
+        left: Box::new(filter(leak_l, col_ref(&leak_a_field).gte(lit(1i64)))),
         right: Box::new(leak_rhs),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         condition: Some(col_ref(&leak_a_field).eq(col_ref(&leak_y_field))),
@@ -1455,8 +1397,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     let (leak_out, leak_changed) = EquivalencePropagation.optimize(leak_join).unwrap();
     assert!(
         leak_changed
-            && matches!(&leak_out, LogicalPlan::Filter { predicate, .. } if predicate.any_expr(&mut |e| e.to_string() == "(y != 1)")),
-        "dropped slot A.y <> 1 must not suppress inferring B.y <> 1: {leak_out}"
+            && matches!(&leak_out, LogicalPlan::Filter { predicate, .. } if predicate.any_expr(&mut |e| e.to_string() == "(y >= 1)")),
+        "dropped slot A.y >= 1 must not suppress inferring B.y >= 1: {leak_out}"
     );
 
     // Stronger existing date bound below DATE_ADD('day', 1, d) must suppress weaker
@@ -1492,7 +1434,7 @@ fn right_deep_left_semi_chain_stays_linear() {
         left: Box::new(dt_l_proj),
         right: Box::new(dt_r_flt),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col_ref(&dt_x).lt(col_ref(&dt_b))),
+        condition: Some(col_ref(&dt_x).eq(col_ref(&dt_b))),
     };
     crate::assert_converges(&dt_join);
 
@@ -1596,10 +1538,8 @@ fn right_deep_left_semi_chain_stays_linear() {
 
     // 250-outer-CTE WithCtes where EACH outer definition wraps a nested WithCtes
     // containing Filter(k < Date32(6), CteRef) beneath negative DateAdd
-    // (`DATE_ADD('day', -1, k) AS x`) and outer Filter(x < b AND b <= Date32(5)):
-    // negative `-1` overflows `i32::MIN`, so `offset::inverse` MUST get `k >= Date32(0)`
-    // from `inner_id` via `ScopeLayer::apply_to` (stopping at `active_layer` without
-    // copying the 250 ancestor defs) to suppress `x < Date32(5)`.
+    // (`DATE_ADD('day', -1, k) AS x`) and outer Filter(x = b AND b <= Date32(5)):
+    // the bound on `k` must reach `x` through the inner CTE to suppress `x <= Date32(5)`.
     let mut nested_outer_ctes = Vec::with_capacity(250);
     let kb_scan = LogicalPlan::TableScan(TableScanSpec::new(
         "fb",
@@ -1651,7 +1591,7 @@ fn right_deep_left_semi_chain_stays_linear() {
             plan: filter(
                 inner_with,
                 col_ref(&x_field)
-                    .lt(col_ref(&b_field))
+                    .eq(col_ref(&b_field))
                     .and(col_ref(&b_field).lte(lit(ScalarValue::Date32(5)))),
             ),
         });
@@ -1667,48 +1607,16 @@ fn right_deep_left_semi_chain_stays_linear() {
     let (flat_out, flat_changed) = EquivalencePropagation.optimize(flat_plan).unwrap();
     assert!(
         !flat_changed
-            && !flat_out.any_expr(&mut |e| e == &col_ref(&x_field).lt(lit(ScalarValue::Date32(5)))),
-        "ScopeLayer::apply_to + offset::inverse must resolve inner CTE lower bound for negative DateAdd"
+            && !flat_out
+                .any_expr(&mut |e| e == &col_ref(&x_field).lte(lit(ScalarValue::Date32(5)))),
+        "a shifted date bound must resolve through the inner CTE"
     );
-    // Directly assert ScopeLayer::apply_to stops at `active` (O(1) overlay, not 250 copies).
-    let outer_map = Rc::new(std::cell::RefCell::new(HashMap::new()));
-    for id in 1..=250u64 {
-        outer_map.borrow_mut().insert(
-            id,
-            vec![(id as usize, Some(Rc::new(LogicalProperties::default())))],
-        );
-    }
-    let outer_layer = Rc::new(ScopeLayer {
-        parent: None,
-        map: outer_map,
-        limit: 251,
-        def_count: 250,
-    });
-    let inner_map = Rc::new(std::cell::RefCell::new(HashMap::from([(
-        10_001u64,
-        vec![(0usize, Some(Rc::new(LogicalProperties::default())))],
-    )])));
-    let inner_layer = ScopeLayer {
-        parent: Some(Rc::clone(&outer_layer)),
-        map: inner_map,
-        limit: 1,
-        def_count: 1,
-    };
-    let mut overlay_scope = Scope::new();
-    let mut overlay_undo = Vec::new();
-    inner_layer.apply_to(Some(&outer_layer), &mut overlay_scope, &mut overlay_undo);
-    assert_eq!(
-        overlay_undo.len(),
-        1,
-        "ScopeLayer::apply_to must only overlay the inner layer when parent is active"
-    );
-
-    // Mixed-width literal `y <= 4i32` on Int64 column must NOT suppress transferable
-    // `z <= 5i64` -> `y <= 5i64` -> `x < 5i64`.
+    // Mixed-width literal `y <= 4i32` on an Int64 column must NOT stop
+    // `z <= 5i64` -> `y <= 5i64` -> `x <= 5i64`.
     let mix_plan = filter(
         scan("mix_w", &["x", "y", "z"]),
         col("x")
-            .lt(col("y"))
+            .eq(col("y"))
             .and(col("y").eq(col("z")))
             .and(col("y").lte(lit(4i32)))
             .and(col("z").lte(lit(5i64))),
@@ -1716,8 +1624,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     let (mix_out, mix_changed) = EquivalencePropagation.optimize(mix_plan).unwrap();
     assert!(mix_changed);
     assert!(
-        mix_out.any_expr(&mut |e| e.to_string() == "(x < 5)"),
-        "expected `x < 5i64` despite non-transferable Int32 literal: {mix_out}"
+        mix_out.any_expr(&mut |e| e.to_string() == "(x <= 5)"),
+        "expected `x <= 5i64` despite non-transferable Int32 literal: {mix_out}"
     );
 }
 
@@ -1727,7 +1635,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     use goose_ir::col_typed;
 
     // 1. Widening integer Cast under Project with a cast-level filter (`CAST(b32 AS BIGINT) > 5`)
-    //    must keep `opaque = true` so `enforced_in_scope` converges in 1 round.
+    //    must restrict the projected column so the rule converges in 1 round.
     let l_scan = LogicalPlan::TableScan(TableScanSpec::new(
         "wl",
         Schema::new(vec![Field::new("a", DataType::Int64, true)]),
@@ -1751,7 +1659,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         left: Box::new(l_filt),
         right: Box::new(r_proj),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col_typed(None, "a", DataType::Int64).lt(col_typed(
+        condition: Some(col_typed(None, "a", DataType::Int64).eq(col_typed(
             None,
             "v",
             DataType::Int64,
@@ -1812,7 +1720,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         "UNION ALL branches with stronger sparse IN subsets must converge immediately"
     );
 
-    // 3. Discrete gap [1, 2] covered by excluded_points {1, 2, 4, ..., 128} must converge.
+    // 3. Exclusions on both sides of an equality must converge.
     let left_gap = filter(
         LogicalPlan::TableScan(TableScanSpec::new(
             "gl",
@@ -1851,12 +1759,9 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         schema: gj_schema,
     };
     let (_, gj_changed) = EquivalencePropagation.optimize(gj).unwrap();
-    assert!(
-        !gj_changed,
-        "a NOT IN (1, 2) must be implied by b <> 1 AND b NOT IN (2, 4, ..., 128)"
-    );
+    assert!(!gj_changed, "a NOT IN (1, 2) must not be copied to b");
 
-    // 4. 1,000 projected aliases of x over large NOT IN share Rc<ExactSlotDomain> in O(1).
+    // 4. 1,000 projected aliases of x over large NOT IN.
     let big_not_in = filter(
         LogicalPlan::TableScan(TableScanSpec::new(
             "dup",
@@ -1882,7 +1787,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let (_, dup_changed) = EquivalencePropagation.optimize(dup_proj).unwrap();
     assert!(!dup_changed);
 
-    // 5. 200-deep right-deep deferred joins merge pending/bases in O(N log N).
+    // 5. 200-deep right-deep joins of filtered leaves.
     let mk_leaf = |i: usize| {
         let name = format!("k{i}");
         filter(
@@ -1908,8 +1813,8 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let (_, rd_changed) = EquivalencePropagation.optimize(rd).unwrap();
     assert!(!rd_changed);
 
-    // 6. Redundant `ExactSlotDomain::record_domain` with large UTF-8 IN + 1,000 alternating
-    //    Distinct / Filter(NOT BETWEEN 'y' AND 'z') short-circuits via `is_subset_of`.
+    // 6. Redundant restrictions with large UTF-8 IN + 1,000 alternating Distinct / Filter(NOT
+    //    BETWEEN 'y' AND 'z') are recognized without copying the list.
     let str_list: Vec<Expr> = (0..65)
         .map(|i| lit(format!("a{i:03}_{}", "p".repeat(1024))))
         .collect();
@@ -1939,7 +1844,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     assert!(!s_changed);
 
     // 7. Single-interval inference `x >= 3` on `Distinct(Filter(x IN (1,3,...,129) AND x > 1))`
-    //    must consult `ExactDomainMap` so widened `[2, 129]` does not re-emit `x >= 3`.
+    //    must consult the exact domain so widened `[2, 129]` does not re-emit `x >= 3`.
     let odd65: Vec<i64> = (0..65).map(|i| i * 2 + 1).collect();
     let right_odd = LogicalPlan::distinct(filter(
         LogicalPlan::TableScan(TableScanSpec::new(
@@ -1963,7 +1868,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         left: Box::new(left_y),
         right: Box::new(right_odd),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
+        condition: Some(col_typed(None, "y", DataType::Int64).eq(col_typed(
             None,
             "x",
             DataType::Int64,
@@ -1973,11 +1878,11 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let (_, odd_changed) = EquivalencePropagation.optimize(odd_join).unwrap();
     assert!(
         !odd_changed,
-        "single-interval x >= 3 must be recognized via ExactDomainMap"
+        "single-interval x >= 3 must be recognized via the exact domain"
     );
 
     // 8. Chained projection over widened cast (`Project(b64 AS v, Project(CAST(b32 AS BIGINT) AS
-    //    b64))`) must preserve exact multi-range facts independently of `opaque`.
+    //    b64))`) must preserve exact multi-range facts.
     let odd_i32: Vec<Expr> = (0..65i32).map(|i| lit(i * 2 + 1)).collect();
     let r_cast_src = filter(
         LogicalPlan::TableScan(TableScanSpec::new(
@@ -2028,7 +1933,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         "Project(b64 AS v) over widened cast must forward exact domain"
     );
 
-    // 9. Second projection widening 1,000 Int32 aliases to Int64 deduplicates by Rc pointer.
+    // 9. Second projection widening 1,000 Int32 aliases to Int64.
     let i32_not_in = filter(
         LogicalPlan::TableScan(TableScanSpec::new(
             "wdup",
@@ -2069,17 +1974,10 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         widen_proj,
         col_typed(None, "w0", DataType::Int64).gt(lit(0i64)),
     );
-    TEST_WIDEN_CALLS.with(|c| c.set(0));
     let (_, widen_dup_changed) = EquivalencePropagation.optimize(widen_filter).unwrap();
     assert!(!widen_dup_changed);
-    assert_eq!(
-        TEST_WIDEN_CALLS.with(std::cell::Cell::get),
-        1,
-        "widening 1,000 shared Int32 aliases must invoke widen_integer exactly once"
-    );
 
-    // 10. Bounded filter enforcement work: 500 `b NOT BETWEEN 4*i AND 4*i+1` conjuncts must stay
-    //     bounded in `enforced_in_scope`.
+    // 10. 500 `b NOT BETWEEN 4*i AND 4*i+1` conjuncts on the target of an outer join.
     let many_not_between = combine_conjunction(
         (0..500i64)
             .map(|i| Expr::Between {
@@ -2117,15 +2015,11 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         ))),
         schema: nb_schema,
     };
-    TEST_FILTER_ACC_WORK.with(|w| w.set(0));
-    let _ = EquivalencePropagation.optimize(nb_join).unwrap();
-    assert!(
-        TEST_FILTER_ACC_WORK.with(std::cell::Cell::get) <= 8192,
-        "filter accumulator work must stay bounded"
-    );
+    let (nb_once, _) = EquivalencePropagation.optimize(nb_join).unwrap();
+    assert!(!EquivalencePropagation.optimize(nb_once).unwrap().1);
 
-    // 11. UNION ALL with two branches each enforcing `x IN (1,3,...,4095) AND x > 1` joined on `y
-    //     <= x` with `y >= 3` must converge without oscillating (even when work budget hits).
+    // 11. UNION ALL with two branches each enforcing `x IN (1,3,...,4095) AND x > 1` joined on `y =
+    //     x` with `y >= 3` must converge without oscillating.
     let odd_4095: Vec<i64> = (0..2048).map(|i| i * 2 + 1).collect();
     let ux_schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
     let mk_ux_branch = |name: &str| {
@@ -2153,7 +2047,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         left: Box::new(uy_left),
         right: Box::new(ux_union),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
+        condition: Some(col_typed(None, "y", DataType::Int64).eq(col_typed(
             None,
             "x",
             DataType::Int64,
@@ -2166,44 +2060,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         "UNION ALL branches with x IN (1,3,...,4095) AND x > 1 must converge immediately"
     );
 
-    // 12. Per-alias `c_i <> val_i` filters above 1,000 aliases share the immutable parent
-    //     excluded_layers[0] by Rc pointer identity without cloning 2,000 strings 1,000 times.
-    let mut parent_dom = ExactSlotDomain::default();
-    let big_str_schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
-    let big_str_pred = Expr::InList {
-        expr: Box::new(col_typed(None, "s", DataType::Utf8)),
-        list: (0..2000)
-            .map(|i| lit(format!("p{i:04}_{}", "z".repeat(128))))
-            .collect(),
-        negated: true,
-    };
-    let (_, d_big) = ProvenDomain::from_predicate(&big_str_pred, &big_str_schema).unwrap();
-    parent_dom.record_domain(d_big);
-    let shared_parent = Rc::new(parent_dom);
-    let mut alias_map = ExactDomainMap {
-        shift: 0,
-        total_cost: 0,
-        slots: (0..1000isize)
-            .map(|i| (i, Rc::clone(&shared_parent)))
-            .collect(),
-    };
-    let one_col = Schema::new(vec![Field::new("c", DataType::Utf8, true)]);
-    for i in 0..1000usize {
-        let p = col_typed(None, "c", DataType::Utf8).neq(lit(format!("extra_{i}")));
-        let (_, d) = ProvenDomain::from_predicate(&p, &one_col).unwrap();
-        alias_map.record(i, d);
-    }
-    assert!(
-        Rc::ptr_eq(
-            &alias_map.slot_entry(0).unwrap().excluded_layers[0],
-            &alias_map.slot_entry(999).unwrap().excluded_layers[0],
-        ),
-        "per-alias updates must preserve shared immutable excluded_layers[0] by Rc identity"
-    );
-    assert_eq!(alias_map.slot_entry(0).unwrap().excluded_layers.len(), 2);
-
-    // 13. Repeated implication checks across 100 aliases sharing a large exclusion set memoize
-    //     `ExactSlotDomain::implies` so the discrete scan runs only once.
+    // 12. 100 aliases of one column share its large exclusion sets.
     let n_alt = 1000i64;
     let alt_evens: Vec<Expr> = (1..=n_alt).map(|i| lit(i * 2)).collect();
     let alt_odds: Vec<Expr> = (0..n_alt).map(|i| lit(i * 2 + 1)).collect();
@@ -2245,7 +2102,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let alt_eqs = combine_conjunction(
         (0..100)
             .map(|i| {
-                col_typed(None, "y", DataType::Int64).lte(col_typed(
+                col_typed(None, "y", DataType::Int64).eq(col_typed(
                     None,
                     format!("c{i}"),
                     DataType::Int64,
@@ -2262,12 +2119,6 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         condition: Some(alt_eqs),
         schema: alt_join_schema,
     });
-    TEST_IMPLIES_CALLS.with(|c| c.set(0));
     let (_, alt_changed) = EquivalencePropagation.optimize(alt_join).unwrap();
     assert!(!alt_changed);
-    assert_eq!(
-        TEST_IMPLIES_CALLS.with(std::cell::Cell::get),
-        1,
-        "implies must run once across 100 shared aliases via implies_memo"
-    );
 }

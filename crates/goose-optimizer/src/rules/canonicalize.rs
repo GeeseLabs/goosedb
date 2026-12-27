@@ -17,6 +17,7 @@
 mod expr;
 mod plan;
 
+#[cfg(feature = "test-utils")]
 pub(crate) use expr::canonicalize_expr;
 pub(crate) use expr::canonicalize_expr_with_index;
 #[cfg(feature = "test-utils")]

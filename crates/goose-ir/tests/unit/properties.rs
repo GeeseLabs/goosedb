@@ -1212,4 +1212,93 @@ mod tests {
         assert!(props.functionally_determines(&[0], 1));
         assert!(props.functionally_determines(&[1], 0));
     }
+
+    fn scan(name: &str, names: &[&str]) -> LogicalPlan {
+        LogicalPlan::TableScan(TableScanSpec::new(name, integers(names)))
+    }
+
+    fn filter(input: LogicalPlan, predicate: Expr) -> LogicalPlan {
+        LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        }
+    }
+
+    fn implies(plan: &LogicalPlan, predicate: &Expr) -> bool {
+        let schema = plan.schema_ref();
+        LogicalProperties::derive(plan).implies(predicate, &SchemaSlotIndex::new(&schema))
+    }
+
+    #[test]
+    fn filters_imply_weaker_domains_and_the_same_multi_column_predicates() {
+        let ordered = col("x").lt(col("y"));
+        let evens = |n: i64| Expr::InList {
+            expr: Box::new(col("x")),
+            list: (0..n).map(|v| lit(2 * v)).collect(),
+            negated: false,
+        };
+        let plan = filter(
+            scan("t", &["x", "y"]),
+            ordered.clone().and(evens(200)).and(col("y").lt(lit(9_i64))),
+        );
+        assert!(implies(&plan, &ordered));
+        assert!(implies(&plan, &col("y").gt(col("x"))));
+        assert!(implies(&plan, &col("y").lt(lit(10_i64)).and(evens(201))));
+        assert!(implies(&plan, &col("x").eq(lit(1_i64)).or(ordered.clone())));
+        // More values than `domains` keeps apart, so only the exact set can refuse this.
+        assert!(!implies(&plan, &evens(199)));
+        assert!(!implies(
+            &plan,
+            &col("x").lte(col("y")).and(col("x").eq(lit(2_i64)))
+        ));
+        assert!(!implies(&plan, &col("y").lt(lit(8_i64))));
+        // A scan filter is advisory until a Filter enforces it.
+        assert!(!implies(&scan("t", &["x", "y"]), &ordered));
+    }
+
+    #[test]
+    fn unions_keep_only_the_predicates_of_every_live_branch() {
+        let ordered = col("x").lt(col("y"));
+        let union = |second: Expr| LogicalPlan::Union {
+            inputs: vec![
+                filter(scan("a", &["x", "y"]), ordered.clone()),
+                filter(scan("b", &["x", "y"]), second),
+            ],
+            schema: integers(&["x", "y"]),
+        };
+        assert!(implies(
+            &union(ordered.clone().and(col("x").gt(lit(3_i64)))),
+            &ordered
+        ));
+        assert!(!implies(&union(col("x").gt(lit(3_i64))), &ordered));
+        let empty = col("x").eq(lit(1_i64)).and(col("x").eq(lit(2_i64)));
+        assert!(implies(&union(empty), &ordered));
+    }
+
+    #[test]
+    fn computed_flags_keep_facts_about_dropped_inputs() {
+        let flag = Schema::new(vec![Field::new("flag", DataType::Boolean, true)]);
+        let weaker = col("x").lt(lit(10_i64));
+        let project = |input: LogicalPlan| LogicalPlan::Project {
+            input: Box::new(input),
+            exprs: vec![weaker.clone()],
+            schema: flag.clone(),
+        };
+        let enforced = |plan: &LogicalPlan| {
+            let p = LogicalProperties::derive(plan);
+            let (e, inputs) = p
+                .expand(&col("flag"), &SchemaSlotIndex::new(&flag))
+                .expect("the flag has a definition");
+            p.implies_expanded(&e, &inputs)
+        };
+        assert!(enforced(&project(filter(
+            scan("t", &["x"]),
+            col("x").lt(lit(5_i64))
+        ))));
+        assert!(!enforced(&project(filter(
+            scan("t", &["x"]),
+            col("x").lt(lit(50_i64))
+        ))));
+        assert!(!enforced(&project(scan("t", &["x"]))));
+    }
 }

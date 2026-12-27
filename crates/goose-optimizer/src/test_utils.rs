@@ -373,22 +373,11 @@ pub mod equivalence {
     pub use crate::algebra::Scope;
     pub use crate::rules::EquivalencePropagation;
     pub use crate::rules::equivalence::test_counters::TEST_DIRECT_CONST_INTERVALS;
-    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_BRANCHES;
-    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_COPY_BYTES;
-    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_VISITS;
-    pub use crate::rules::equivalence::test_counters::TEST_FILTER_ACC_WORK;
-    pub use crate::rules::equivalence::test_counters::TEST_IMPLIES_CALLS;
     pub use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
     pub use crate::rules::equivalence::test_counters::TEST_KNOWN_INTERVALS;
     pub use crate::rules::equivalence::test_counters::TEST_UNION_BRANCH_CHECKS;
-    pub use crate::rules::equivalence::test_counters::TEST_WIDEN_CALLS;
     pub use crate::rules::equivalence::types::DirectConsts;
     pub use crate::rules::equivalence::types::Enforced;
-    pub use crate::rules::equivalence::types::EnforcedState;
-    pub use crate::rules::equivalence::types::ExactDomainMap;
-    pub use crate::rules::equivalence::types::ExactSlotDomain;
-    pub use crate::rules::equivalence::types::ScopeLayer;
-    pub use crate::rules::equivalence::types::ScopeLog;
 
     pub const MAX_PROP_DOMAIN_RANGES: usize = crate::rules::equivalence::MAX_PROP_DOMAIN_RANGES;
 

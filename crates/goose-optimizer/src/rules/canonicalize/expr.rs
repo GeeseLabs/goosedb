@@ -45,6 +45,7 @@ pub(super) enum SlotIndexRef<'a, 'b, 'c> {
     Lazy(&'b OnceCell<SchemaSlotIndex<'a>>),
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn canonicalize_expr(
     expr: Expr,
     schema: &Schema,

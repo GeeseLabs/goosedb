@@ -15,13 +15,14 @@
 //! Propagate literal comparisons, ranges and membership tests within an inner-join region.
 mod classes;
 mod constants;
-mod enforced;
 mod propagate;
 
 use classes::literal;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::TableScanSpec;
+use goose_ir::Transformed;
 use goose_ir::domain::DomainCut;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
@@ -38,6 +39,9 @@ use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
+use crate::rules::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
+use crate::rules::predicate_pushdown::normalize_predicate;
+use crate::rules::predicate_pushdown::predicate_bytes;
 use crate::support::bindings::column_id;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::resolved_col_ref;
@@ -46,12 +50,6 @@ use crate::support::bindings::slot;
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_counters {
     std::thread_local! {
-        pub static TEST_WIDEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_IMPLIES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_ENFORCED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_ENFORCED_BRANCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_ENFORCED_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_FILTER_ACC_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_UNION_BRANCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_KNOWN_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_KEY_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -179,11 +177,8 @@ pub(super) fn constrained_column_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Op
 
 #[cfg(feature = "test-utils")]
 pub(crate) use constants::derive_direct_consts;
-use enforced::PropArena;
-pub(crate) use enforced::enforced;
 use propagate::PropagateCtx;
 use propagate::PropagateFlags;
-use propagate::rewrite_equivalence_node;
 
 pub(crate) fn constrained_column(e: &Expr, schema: &Schema) -> Option<usize> {
     constrained_column_by(e, |col| resolved_slot(col, schema))
@@ -243,103 +238,65 @@ pub(crate) fn domain_bounds(col: Expr, domain: &ProvenDomain) -> Vec<Expr> {
     out
 }
 
-impl ScopeLayer {
-    pub(super) fn matches_ctes(&self, ctes: &[goose_ir::CteDef]) -> bool {
-        if self.def_count != ctes.len() {
-            return false;
-        }
-        let map = self.map.borrow();
-        ctes.iter().all(|d| {
-            map.get(&d.id).is_some_and(|entries| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|(step, _)| *step < self.limit)
-                    .is_some_and(|(_, val)| val.is_some())
-            })
-        })
+/// Whether every row of `plan` already satisfies `pred`.
+pub(crate) fn enforced(plan: &LogicalPlan, pred: &Expr, scope: &mut Scope) -> Enforced {
+    // Literal rows can satisfy a filter by chance. Pushdown still narrows them.
+    let mut pending = vec![plan];
+    let mut literal_rows = false;
+    while let Some(p) = pending.pop() {
+        literal_rows |= matches!(p, LogicalPlan::Values { rows, .. } if !rows.is_empty());
+        pending.extend(p.children());
     }
-
-    pub fn apply_to(
-        &self,
-        active: Option<&ScopeLayer>,
-        scope: &mut Scope,
-        undo: &mut Vec<(u64, Option<LogicalProperties>)>,
-    ) {
-        let mut chain = Vec::new();
-        let mut cur = Some(self);
-        while let Some(layer) = cur {
-            if active.is_some_and(|a| std::ptr::eq(layer, a)) {
-                break;
-            }
-            chain.push(layer);
-            cur = layer.parent.as_deref();
+    let opaque = literal_rows.then(|| {
+        goose_ir::transform_plan_up_infallible(plan.clone(), &mut |p| match &p {
+            LogicalPlan::Values { schema, rows } if !rows.is_empty() => Transformed::yes(
+                LogicalPlan::TableScan(TableScanSpec::new("", schema.clone())),
+            ),
+            _ => Transformed::no(p),
+        })
+        .data
+    });
+    let props = LogicalProperties::in_scope_mut(opaque.as_ref().unwrap_or(plan), scope);
+    let schema = plan.schema_ref();
+    if implied(&props, pred, &schema) {
+        return Enforced::Yes;
+    }
+    // Pushdown substitutes constants for the columns that carry them.
+    let mut bytes = predicate_bytes(pred);
+    pred.any_expr(&mut |e| {
+        if let Some(v) = slot(e, &schema).and_then(|i| props.constants.get(&i)) {
+            bytes = bytes.saturating_add(predicate_bytes(&lit(v.clone())));
         }
-        for layer in chain.into_iter().rev() {
-            for (&id, entries) in layer.map.borrow().iter() {
-                if let Some((_, val)) = entries.iter().rev().find(|(step, _)| *step < layer.limit) {
-                    let prev = match val {
-                        Some(props) => scope.insert(id, (**props).clone()),
-                        None => scope.remove(&id),
-                    };
-                    undo.push((id, prev));
-                }
-            }
-        }
+        bytes > MAX_PROJECTED_PREDICATE_BYTES
+    });
+    if bytes > MAX_PROJECTED_PREDICATE_BYTES {
+        Enforced::Exhausted
+    } else {
+        Enforced::No
     }
 }
 
-/// Small-to-large coordinate-frame merge for shifted join-slot collections in O(N log N).
-pub(super) fn merge_shifted<T>(
-    left: &mut Vec<T>,
-    left_shift: &mut isize,
-    mut right: Vec<T>,
-    right_shift: isize,
-    lw: usize,
-    adjust: impl Fn(T, isize) -> T,
-) {
-    if right.is_empty() {
-        return;
-    }
-    let r_shift = right_shift + lw as isize;
-    if left.is_empty() {
-        *left = right;
-        *left_shift = r_shift;
-        return;
-    }
-    if right.len() > left.len() {
-        let delta = *left_shift - r_shift;
-        right.extend(std::mem::take(left).into_iter().map(|v| adjust(v, delta)));
-        *left = right;
-        *left_shift = r_shift;
-    } else {
-        let delta = r_shift - *left_shift;
-        left.extend(right.into_iter().map(|v| adjust(v, delta)));
-    }
+/// Filters are stored in canonical form, so try that spelling of `pred` as well.
+pub(super) fn implied(props: &LogicalProperties, pred: &Expr, schema: &Schema) -> bool {
+    let index = SchemaSlotIndex::new(schema);
+    props.implies(pred, &index)
+        || crate::rules::canonicalize::canonicalize_expr_with_index(
+            pred.clone(),
+            schema,
+            &index,
+            None,
+        )
+        .is_ok_and(|c| c.transformed && props.implies(&c.data, &index))
+        || props.expand(pred, &index).is_some_and(|(e, inputs)| {
+            // Factoring can expose terms enforced on different inputs.
+            normalize_predicate(e, &inputs).is_ok_and(|e| props.implies_expanded(&e.data, &inputs))
+        })
 }
 
 pub(crate) mod types {
-    use std::borrow::Cow;
     use std::collections::HashMap;
-    use std::collections::HashSet;
-    use std::rc::Rc;
 
-    use goose_ir::Expr;
     use goose_ir::ScalarValue;
-    use goose_ir::domain::ProvenDomain;
-    use goose_ir::properties::LogicalProperties;
-
-    use crate::support::bindings::ExprKey;
-
-    pub type ScopeLog = HashMap<u64, Vec<(usize, Option<Rc<LogicalProperties>>)>>;
-
-    #[derive(Default)]
-    pub struct ScopeLayer {
-        pub parent: Option<Rc<ScopeLayer>>,
-        pub map: Rc<std::cell::RefCell<ScopeLog>>,
-        pub limit: usize,
-        pub def_count: usize,
-    }
 
     #[derive(Default)]
     pub struct DirectConsts {
@@ -347,46 +304,30 @@ pub(crate) mod types {
         pub(super) shift: isize,
     }
 
-    /// Only a definite miss justifies adding an optional inferred filter.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum Enforced {
         Yes,
         No,
+        /// The predicate is too large to push down, so do not add it either.
         Exhausted,
     }
 
-    pub struct EnforcedState {
-        pub visits_remaining: usize,
-        pub(super) bytes_remaining: usize,
-        pub pred_interner: HashMap<ExprKey<Cow<'static, Expr>>, u32>,
-        pub memo: HashMap<(usize, u32), Enforced>,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct ExactSlotDomain {
-        pub(super) base: Option<Rc<ProvenDomain>>,
-        // Immutable shared layers avoid copying large parent exclusion sets when
-        // individual projected aliases receive their own `c_i <> val_i` filters.
-        pub excluded_layers: Vec<Rc<HashSet<ScalarValue>>>,
-        pub(super) excludes_null: bool,
-        pub(super) excludes_nan: bool,
-        pub(super) overflow: bool,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct ExactDomainMap {
-        pub shift: isize,
-        pub total_cost: usize,
-        pub slots: HashMap<isize, Rc<ExactSlotDomain>>,
+    impl Enforced {
+        pub fn all(checks: impl IntoIterator<Item = Self>) -> Self {
+            let mut result = Self::Yes;
+            for check in checks {
+                match check {
+                    Self::No => return Self::No,
+                    Self::Exhausted => result = Self::Exhausted,
+                    Self::Yes => {}
+                }
+            }
+            result
+        }
     }
 }
 pub(crate) use types::DirectConsts;
 pub(crate) use types::Enforced;
-pub(super) use types::EnforcedState;
-pub(super) use types::ExactDomainMap;
-pub(super) use types::ExactSlotDomain;
-pub(super) use types::ScopeLayer;
-pub(super) use types::ScopeLog;
 
 impl OptimizerRule for EquivalencePropagation {
     fn name(&self) -> &'static str {
@@ -405,25 +346,18 @@ impl OptimizerRule for EquivalencePropagation {
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         let analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, memo);
-        let mut arena = PropArena::default();
         let mut root_scope = Scope::new();
         let empty_env = CteEnv::empty();
-        let mut rewrite = rewrite_equivalence_node;
         let mut ctx = PropagateCtx {
             scope: &mut root_scope,
             analysis: &analysis,
-            arena: &mut arena,
             memo,
-            rewrite: &mut rewrite,
         };
         let out = ctx.propagate(
             plan,
-            None,
             PropagateFlags {
-                defer: false,
-                keep_cache: false,
+                in_region: false,
                 allow_ineq: true,
-                need_region_facts: false,
                 need_props: false,
             },
             Some(root_id),
