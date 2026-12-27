@@ -378,10 +378,6 @@ const DISTRIBUTED_SPILL: &str = "distributed-spill";
 /// are still printed. Each cause has an ignored `known_issue_*` test below that fails until it
 /// is fixed, and its entries should go with it.
 const KNOWN_ISSUES: &[(&str, Check, &str)] = &[
-    // WRONG RESULTS: stacked joins on in-process workers lose build rows when they spill. The
-    // loss depends on timing and needs no fast path. No other row mismatch is excused.
-    (DISTRIBUTED_SPILL, Check::Rows, "outer_join"),
-    (DISTRIBUTED_SPILL, Check::Rows, "witness_semi_anti"),
     // Under a tight memory budget (or high cardinality) with 3-4 DISTINCT/plain copies,
     // legitimate `Expand` decomposition inherently multiplies tuple counts by (copies + 1) > 4
     // even when it reduces spill.
@@ -1823,8 +1819,7 @@ fn known_issue_join_reorder_loses_runtime_filter_pruning() {
 }
 
 #[test]
-#[ignore = "known issue: stacked joins on in-process workers silently drop rows when they spill"]
-fn known_issue_distributed_spill_drops_join_matches() {
+fn distributed_spill_preserves_join_matches() {
     let tables = FuzzTables::new();
     let sql = "SELECT c.nation AS k, COUNT(f.id), SUM(f.qty), COUNT(*) FROM customers c \
          LEFT JOIN facts f ON f.cust = c.id AND f.qty > 52 \
@@ -1835,7 +1830,7 @@ fn known_issue_distributed_spill_drops_join_matches() {
         workers: 2,
         budget: TIGHT_BUDGETS[0],
     };
-    // No fast path is needed to lose the rows.
+    // Exercise the generic stacked-join spill path without any fast path enabled.
     let generic: FastPathSet = FastPath::ALL.iter().copied().collect();
     let run = |budget| {
         let ctx = setup.context(&tables, budget, generic);

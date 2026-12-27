@@ -364,7 +364,11 @@ fn build_in_process_exchange_override(
                 };
                 stream
             }
-            None => BatchStream::default(),
+            None => {
+                exn::bail!(ExecError::internal(format!(
+                    "Exchange {exchange_id} was opened again after worker {wid} consumed it"
+                )))
+            }
         };
         Ok(Some(Arc::new(LocalReader {
             stream,

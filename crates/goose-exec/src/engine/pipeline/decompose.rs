@@ -22,9 +22,9 @@ use goose_vector::RuntimeFilter;
 
 use super::Rank;
 use super::join_build::BuiltJoin;
-use super::join_build::GraceProbeInput;
 use super::join_build::attach_built_join;
 use super::join_build::build_one_join;
+use super::join_build::elided_join_step;
 use super::join_build::execute_grace_join_step;
 use super::join_build::full_join_step;
 use super::join_filters::sibling_filters;
@@ -88,7 +88,7 @@ fn use_external_sweep(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
 pub(super) fn decompose_for_sink<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-    mut runtime_filters: Vec<RuntimeFilter>,
+    runtime_filters: Vec<RuntimeFilter>,
     rank: Option<Rank<'_>>,
     table_sink: bool,
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
@@ -520,21 +520,66 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
 
-    // If any join in the spine overflowed into Grace Hash Join, execute the highest spilled join
-    // via 16-way radix partitioning (releasing all other join hash tables first) and continue the
-    // remaining upper pipeline steps from its materialized output.
-    if let Some(spill_idx) = built_joins
+    assemble_pipeline(
+        PipelineSpine {
+            leaf: plan,
+            preserved_build,
+            materialized: pre_materialized_source,
+            grouped,
+            nodes: rev_nodes,
+            set_ops: rev_set_ops,
+            joins: built_joins,
+            preceding_rf_used,
+        },
+        runtime_filters,
+        rank,
+        table_sink,
+        ctx,
+    )
+}
+
+/// A decomposed probe spine, leaf first, with every join build completed.
+struct PipelineSpine<'plan> {
+    leaf: &'plan PhysicalPlan,
+    preserved_build: Option<&'plan LeftBuild>,
+    /// Rows already read from the leaf, or from a prefix that replaced it.
+    materialized: Option<PipelineSource<'plan>>,
+    grouped: Option<filter_lineage::GroupedColumns>,
+    nodes: Vec<&'plan PhysicalPlan>,
+    set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+    joins: Vec<Option<BuiltJoin>>,
+    /// Joins whose build was pruned by the membership of the join above.
+    preceding_rf_used: Vec<bool>,
+}
+
+/// Opens the leaf and attaches each built join to it.
+///
+/// A build may have drained a one-shot input such as an exchange, which has no rows left
+/// for a second read. Completed builds are therefore probed as they are. Only a build above
+/// a spilled join, and only one whose input can be read again, is dropped and rebuilt.
+fn assemble_pipeline<'plan>(
+    mut spine: PipelineSpine<'plan>,
+    mut runtime_filters: Vec<RuntimeFilter>,
+    rank: Option<Rank<'_>>,
+    table_sink: bool,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
+    // If any join in the spine overflowed into Grace Hash Join, partition the probe of the highest
+    // spilled join through the joins built below it, then continue the remaining upper pipeline
+    // steps from its output.
+    if let Some(spill_idx) = spine
+        .joins
         .iter()
         .rposition(|j| matches!(j, Some(BuiltJoin::GraceSpilled(_))))
     {
-        let Some(BuiltJoin::GraceSpilled(spilled)) = built_joins[spill_idx].take() else {
+        let mut tail_joins = spine.joins.split_off(spill_idx + 1);
+        let mut tail_set_ops = spine.set_ops.split_off(spill_idx + 1);
+        let tail_nodes = spine.nodes.split_off(spill_idx + 1);
+        let Some(Some(BuiltJoin::GraceSpilled(mut spilled))) = spine.joins.pop() else {
             unreachable!()
         };
-        let mut tail_joins = built_joins.split_off(spill_idx + 1);
-        drop(built_joins);
-        // The grace step re-executes the spilled join's whole probe subtree, so release
-        // fused set operations built for nodes inside it before that subtree runs.
-        rev_set_ops[..=spill_idx].fill_with(|| None);
+        spine.set_ops.pop();
+        let spilled_node = spine.nodes.pop().expect("spilled join node");
         // A small dimension can still filter the probe before it reaches disk.
         // Reuse the same build at probe time so its filter and joined rows refer
         // to the same evaluation, even for a one-shot build input.
@@ -542,43 +587,47 @@ pub(super) fn decompose_for_sink<'plan>(
             .memory_pool
             .as_ref()
             .map_or(0, |p| p.available_bytes() / 8);
-        let mut must_retain = preceding_rf_used[spill_idx];
-        for (tail_offset, join) in tail_joins.iter_mut().enumerate() {
+        let mut must_retain = spine.preceding_rf_used[spill_idx];
+        for (tail_offset, (node, join)) in tail_nodes.iter().zip(&mut tail_joins).enumerate() {
             let rev_idx = spill_idx + 1 + tail_offset;
-            if let Some(BuiltJoin::Full { table, filters, .. }) = join {
-                let bytes = table.pool_charge();
-                // Retain any upper build whose membership filter pruned a retained
-                // (or spilled) lower join, propagating through multi-hop chains so
-                // the exact same build checks the final join even for volatile or
-                // one-shot inputs.
-                if must_retain || (!filters.is_empty() && bytes <= budget) {
-                    budget = budget.saturating_sub(bytes);
-                    runtime_filters.append(filters);
-                    must_retain = preceding_rf_used[rev_idx];
+            match join {
+                Some(BuiltJoin::Full { table, filters, .. }) => {
+                    let bytes = table.pool_charge();
+                    let PhysicalPlan::HashJoin { right, .. } = node else {
+                        unreachable!()
+                    };
+                    // Retain any upper build whose membership filter pruned a retained
+                    // (or spilled) lower join, propagating through multi-hop chains so
+                    // the exact same build checks the final join even for volatile or
+                    // one-shot inputs.
+                    if must_retain
+                        || (!filters.is_empty() && bytes <= budget)
+                        || plan_is_volatile_or_oneshot(right)
+                    {
+                        budget = budget.saturating_sub(bytes);
+                        runtime_filters.append(filters);
+                        must_retain = spine.preceding_rf_used[rev_idx];
+                        continue;
+                    }
+                }
+                // The leaf scan enforces this join, so nothing remains to rebuild.
+                Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
+                    runtime_filters.push(rf.clone());
+                    must_retain = spine.preceding_rf_used[rev_idx];
                     continue;
                 }
+                Some(BuiltJoin::GraceSpilled(_)) => unreachable!("highest spilled join"),
+                None => {}
             }
             must_retain = false;
             *join = None;
         }
-        let PhysicalPlan::HashJoin { left, .. } = rev_nodes[spill_idx] else {
-            unreachable!()
-        };
-        let probe_input = if spill_idx == 0
-            && let Some(source) = pre_materialized_source.take()
-        {
-            GraceProbeInput::Decomposed(Box::new(source), vec![])
-        } else {
-            GraceProbeInput::Plan(left, runtime_filters)
-        };
-        let mut source = execute_grace_join_step(rev_nodes[spill_idx], probe_input, spilled, ctx)?;
+        runtime_filters.extend(spilled.take_filter());
+        let (source, steps) = assemble_pipeline(spine, runtime_filters, None, false, ctx)?;
+        let mut source = execute_grace_join_step(spilled_node, source, steps, spilled, ctx)?;
         let mut tail_steps = Vec::new();
-        for (offset, (node, retained)) in rev_nodes[spill_idx + 1..]
-            .iter()
-            .zip(tail_joins)
-            .enumerate()
-        {
-            if let Some(fused) = rev_set_ops[spill_idx + 1 + offset].take() {
+        for ((node, retained), fused) in tail_nodes.iter().zip(tail_joins).zip(&mut tail_set_ops) {
+            if let Some(fused) = fused.take() {
                 tail_steps.push(StreamStep::SetOpDedup(fused));
                 continue;
             }
@@ -602,6 +651,17 @@ pub(super) fn decompose_for_sink<'plan>(
         }
         return Ok((source, tail_steps));
     }
+
+    let PipelineSpine {
+        leaf: plan,
+        preserved_build,
+        materialized: mut pre_materialized_source,
+        grouped,
+        nodes: mut rev_nodes,
+        set_ops: mut rev_set_ops,
+        joins: mut built_joins,
+        ..
+    } = spine;
 
     // Physical SSOT empty-build guard: only when a built join has 0 build rows, its join type
     // guarantees 0 output rows on an empty right side (`Inner`, `Cross`, `LeftSemi`, `Right`,
@@ -696,41 +756,30 @@ pub(super) fn decompose_for_sink<'plan>(
             continue;
         }
         match node {
-            PhysicalPlan::HashJoin {
-                join_type,
-                schema,
-                output_projection,
-                ..
-            } => match built_joins[rev_idx].take().expect("Missing HashJoinTable") {
-                BuiltJoin::Full {
-                    table: ht,
-                    probe_keys,
-                    right_profile: right_prof,
-                    filters,
-                    ..
-                } => {
-                    runtime_filters.extend(filters);
-                    steps.push(full_join_step(node, ht, probe_keys, right_prof, ctx, None));
-                }
-                BuiltJoin::ElidedExactRf {
-                    charge,
-                    rf,
-                    metrics,
-                    right_profile,
-                } => {
-                    runtime_filters.push(rf);
-                    let left_indices = output_projection.as_ref().map(|(l, _)| l.clone());
-                    steps.push(StreamStep::ElidedJoinProject {
-                        _filter_charge: charge,
-                        left_indices,
-                        output_schema: Arc::new(schema.clone()),
+            PhysicalPlan::HashJoin { .. } => {
+                match built_joins[rev_idx].take().expect("Missing HashJoinTable") {
+                    BuiltJoin::Full {
+                        table: ht,
+                        probe_keys,
+                        right_profile: right_prof,
+                        filters,
+                        ..
+                    } => {
+                        runtime_filters.extend(filters);
+                        steps.push(full_join_step(node, ht, probe_keys, right_prof, ctx, None));
+                    }
+                    BuiltJoin::ElidedExactRf {
+                        charge,
+                        rf,
                         metrics,
-                        name: format!("HashJoinExec ({join_type}, elided-exact-rf)"),
                         right_profile,
-                    });
+                    } => {
+                        runtime_filters.push(rf);
+                        steps.push(elided_join_step(node, charge, metrics, right_profile));
+                    }
+                    BuiltJoin::GraceSpilled(_) => unreachable!(),
                 }
-                BuiltJoin::GraceSpilled(_) => unreachable!(),
-            },
+            }
             _ => unreachable!(),
         }
     }
@@ -937,7 +986,7 @@ fn scan_is_statically_non_empty(
 }
 
 #[stacksafe::stacksafe]
-fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
+pub(in crate::engine) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
     let is_non_det = |e: &goose_ir::Expr| !e.is_deterministic();
     match plan {
         PhysicalPlan::ExchangeSource { .. } => true,

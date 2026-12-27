@@ -42,6 +42,7 @@ use parking_lot::Mutex;
 
 use super::ExecutionContext;
 use super::grouping::bare_column_index;
+use super::pipeline::decompose::plan_is_volatile_or_oneshot;
 use super::pipeline::join_build::BuiltJoin;
 use super::pipeline::join_build::build_one_join;
 use crate::ProfileHashAggMode as AggProfile;
@@ -261,8 +262,9 @@ impl<'a> MatchedPlan<'a> {
             let right_est = plan_base_rows(right, ctx.catalog).map(|rows| {
                 (rows as usize).saturating_mul(right_schema.nominal_row_bytes().max(8))
             });
-            // Without an estimate the build may spill, which would run it twice.
-            if right_est.is_none_or(|bytes| bytes > avail / 2) {
+            // A build that spills runs twice, so it needs an estimate and a repeatable input.
+            if right_est.is_none_or(|bytes| bytes > avail / 2) || plan_is_volatile_or_oneshot(right)
+            {
                 return None;
             }
             // The anti overflow set cannot spill, so it must fit every distinct left key.
