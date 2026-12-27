@@ -82,7 +82,7 @@ impl Lake {
     fn directory() -> Self {
         let dir = TestDir::new("iceberg-ddl");
         let workspace = format!(
-            "[catalogs.lake]\ntype=\"iceberg\"\nuri=\"{}\"\nread_only=false\n",
+            "[catalogs.lake]\ntype=\"iceberg\"\nuri='{}'\nread_only=false\n",
             dir.path().display()
         );
         Self::new(Backend::Directory(dir), workspace)

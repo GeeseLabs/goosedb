@@ -653,7 +653,7 @@ fn iceberg_register_table_nested_list_struct_map_e2e() {
     let ws = format!(
         r#"[catalogs.ice]
 type = "iceberg"
-uri = "{}"
+uri = '{}'
 read_only = false
 "#,
         warehouse.path().display()

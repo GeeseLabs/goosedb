@@ -163,7 +163,7 @@ async fn maintain_scope_and_roles_separate_compaction_from_data_writes() {
         .unwrap();
 
     let spec = WorkspaceSpec::parse(&format!(
-        "version = 1\n[catalogs.lake]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
+        "version = 1\n[catalogs.lake]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
         wh.display()
     ))
     .unwrap();
@@ -460,7 +460,7 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     seed.execute_sql("INSERT INTO t VALUES (1)", None).unwrap();
 
     let rw_spec = WorkspaceSpec::parse(&format!(
-        "version = 1\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
+        "version = 1\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
         wh.display()
     ))
     .unwrap();
@@ -484,7 +484,7 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     .with_job_store(Arc::new(MemoryJobStore::new(20)), JobOptions::default())
     .unwrap();
     let ro_spec = WorkspaceSpec::parse(&format!(
-        "version = 1\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = \"{}\"\nread_only = true\n",
+        "version = 1\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = '{}'\nread_only = true\n",
         wh.display()
     ))
     .unwrap();
@@ -532,7 +532,7 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     .with_job_store(Arc::new(MemoryJobStore::new(20)), JobOptions::default())
     .unwrap();
     let ro_defaults_spec = WorkspaceSpec::parse(&format!(
-        "version = 1\n[defaults]\nread_only = true\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
+        "version = 1\n[defaults]\nread_only = true\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
         wh.display()
     ))
     .unwrap();
@@ -555,7 +555,7 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     std::fs::create_dir_all(&cas_wh).unwrap();
     let mut seed_cas = SessionContext::new().with_location_policy(LocationPolicy::default());
     let cas_spec = WorkspaceSpec::parse(&format!(
-        "version = 1\n[catalogs.cas]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+        "version = 1\n[catalogs.cas]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
         cas_wh.display()
     ))
     .unwrap();

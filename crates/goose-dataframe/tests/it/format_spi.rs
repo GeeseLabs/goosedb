@@ -200,7 +200,7 @@ fn session_formats_are_inherited_and_copy_on_write() {
             &format!(
                 r#"[catalogs.files]
 type="directory"
-uri="{}"
+uri='{}'
 read_only=false"#,
                 dir.path().display()
             ),

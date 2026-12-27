@@ -447,7 +447,7 @@ async fn put_workspace_rejects_security_downgrade_and_reports_shadowed_tables() 
     let wh_dir = dir.path().join("wh");
     std::fs::create_dir_all(&wh_dir).unwrap();
     let v1 = format!(
-        "[defaults]\ncatalog = \"old_wh\"\n\n[catalogs.old_wh]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
+        "[defaults]\ncatalog = \"old_wh\"\n\n[catalogs.old_wh]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
         wh_dir.display()
     );
     std::fs::write(&ws_path, &v1).unwrap();
@@ -587,7 +587,7 @@ async fn put_workspace_rejects_security_downgrade_and_reports_shadowed_tables() 
 
     // Shadowed table warning appears in BOTH dry-run AND reload summary!
     let shadowed_doc = format!(
-        "[tables.orders]\nuri = \"{}\"\nformat = \"csv\"\n",
+        "[tables.orders]\nuri = '{}'\nformat = \"csv\"\n",
         csv_b.display()
     );
     let shadowed_payload = serde_json::to_vec(&json!({
