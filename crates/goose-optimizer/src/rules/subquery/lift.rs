@@ -633,7 +633,7 @@ impl Rewrite {
                     //   `UNKNOWN`, and deferring `expr` to the end rejects `UNKNOWN` afterwards.
                     let mut base = input.take();
                     let mut deferred_null_checks = Vec::new();
-                    let mut has_leading_filter = false;
+                    let mut may_be_empty = LogicalProperties::derive(&base).min_rows == 0;
                     let mut iter = conjuncts.into_iter();
                     while let Some(expr) = iter.next() {
                         let rest_has_fallible = iter.as_slice().iter().any(|e| {
@@ -646,7 +646,7 @@ impl Rewrite {
                                     && !expr.nullable(&cur_schema))
                             {
                                 base = wrap_filter(base, vec![expr]);
-                                has_leading_filter = true;
+                                may_be_empty = true;
                                 continue;
                             }
                             let plain_more = iter
@@ -669,7 +669,7 @@ impl Rewrite {
                                     run.push(iter.next().unwrap());
                                 }
                                 base = wrap_filter(base, vec![combine_conjunction(run).unwrap()]);
-                                has_leading_filter = true;
+                                may_be_empty = true;
                                 continue;
                             }
                             if expr_infallible_in_scope(&expr, &cur_schema)
@@ -680,12 +680,12 @@ impl Rewrite {
                                     conditional(expr.clone().eq(lit(false)), lit(false), lit(true));
                                 base = wrap_filter(base, vec![not_false]);
                                 deferred_null_checks.push(expr);
-                                has_leading_filter = true;
+                                may_be_empty = true;
                                 continue;
                             }
                             let mut remaining = vec![expr];
                             remaining.extend(iter);
-                            let guard = has_leading_filter.then(|| lit(true));
+                            let guard = may_be_empty.then(|| lit(true));
                             let pred = this.guarded_expr(
                                 combine_conjunction(remaining).unwrap(),
                                 &mut base,
@@ -697,7 +697,7 @@ impl Rewrite {
                         if rest_has_fallible && expr.nullable(&cur_schema) {
                             let mut remaining = vec![expr];
                             remaining.extend(iter);
-                            let guard = has_leading_filter.then(|| lit(true));
+                            let guard = may_be_empty.then(|| lit(true));
                             let pred = this.guarded_expr(
                                 combine_conjunction(remaining).unwrap(),
                                 &mut base,
@@ -708,14 +708,14 @@ impl Rewrite {
                         }
                         let needs_guard = match &expr {
                             Expr::Exists { subquery, .. } => {
-                                has_leading_filter
+                                may_be_empty
                                     && exists_needs_empty_outer_guard(
                                         subquery,
                                         &mut filter_safe_ctes,
                                     )
                             }
                             _ => {
-                                has_leading_filter
+                                may_be_empty
                                     && !expr_with_subqueries_infallible(
                                         &expr,
                                         &cur_schema,
@@ -729,7 +729,7 @@ impl Rewrite {
                         } else {
                             base = this.lift_filter_conjunct(base, expr)?;
                         }
-                        has_leading_filter = true;
+                        may_be_empty = true;
                     }
                     if !deferred_null_checks.is_empty() {
                         base = wrap_filter(base, deferred_null_checks);

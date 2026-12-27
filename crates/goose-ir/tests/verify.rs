@@ -402,4 +402,63 @@ fn outer_references_resolve_against_the_enclosing_scope() {
             column: "a#1".into()
         }
     );
+
+    // `LATERAL` joins emit `Expr::OuterColumn` in the join's right subtree referencing the left
+    // input (`depth = 1`), and must record the reference as correlated in `Phase::Bound` while
+    // rejecting it in `Phase::Optimized` or when `depth` / stored type is out of bounds.
+    let v_field = Field::new("v", DataType::Int64, false).with_id(ColumnId(10));
+    let right_base = LogicalPlan::Values {
+        schema: Schema::new(vec![v_field.clone()]),
+        rows: vec![],
+    };
+    let lateral_join = |pred_expr: Expr| LogicalPlan::Join {
+        left: Box::new(scan()),
+        right: Box::new(filter(right_base.clone(), pred_expr)),
+        kind: JoinType::Left.into(),
+        condition: None,
+        schema: Schema::new(vec![
+            fields()[0].clone(),
+            fields()[1].clone(),
+            v_field.clone().with_nullable(true),
+        ]),
+    };
+
+    let bound_lateral = lateral_join(gt(outer("a", 1), lit(0i64)));
+    let report = bound_lateral.verify_with(Phase::Bound, &NoTypes).unwrap();
+    assert_eq!(report.correlated.len(), 1);
+    assert_eq!(report.correlated[0].column, "a#1");
+    assert_eq!(
+        kind(&bound_lateral, Phase::Optimized),
+        VerifyErrorKind::BinderOnly {
+            construct: "outer column reference"
+        }
+    );
+    assert_eq!(
+        kind(&lateral_join(gt(outer("a", 0), lit(0i64))), Phase::Bound),
+        VerifyErrorKind::UnresolvedColumn {
+            column: "a#1".into()
+        }
+    );
+    assert_eq!(
+        kind(&lateral_join(gt(outer("a", 2), lit(0i64))), Phase::Bound),
+        VerifyErrorKind::UnresolvedColumn {
+            column: "a#1".into()
+        }
+    );
+    let wrong_type_outer = Expr::OuterColumn {
+        id: a.column_id(),
+        qualifier: None,
+        name: "a".into(),
+        data_type: DataType::Int32,
+        nullable: false,
+        depth: 1,
+    };
+    assert_eq!(
+        kind(&lateral_join(gt(wrong_type_outer, lit(0i32))), Phase::Bound),
+        VerifyErrorKind::ColumnType {
+            column: "a#1".into(),
+            stored: DataType::Int32,
+            resolved: DataType::Int64,
+        }
+    );
 }

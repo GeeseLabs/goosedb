@@ -196,3 +196,333 @@ fn truncated_nan_counts_do_not_panic_and_reject_unsafe_column_index() {
             .is_none()
     );
 }
+
+#[test]
+fn bloom_filter_pruning_covers_types_signed_zero_nan_cancellation_and_adaptive_bailout() {
+    use bytes::Bytes;
+    use goose_ir::ErrorCode;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_parquet::IoError;
+    use goose_parquet::pruning::IndexFile;
+    use goose_parquet::pruning::bloom::ADAPTIVE_BAILOUT_PROBES;
+    use goose_parquet::pruning::bloom::BloomProbeState;
+    use goose_parquet::pruning::bloom::excludes;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::ByteArrayType;
+    use parquet::data_type::DoubleType;
+    use parquet::data_type::FloatType;
+    use parquet::data_type::Int32Type;
+    use parquet::data_type::Int64Type;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let pq_schema = Arc::new(
+        parse_message_type(
+            "message m {
+                REQUIRED INT32 i32_col;
+                REQUIRED INT64 i64_col;
+                REQUIRED FLOAT f32_col;
+                REQUIRED DOUBLE f64_col;
+                REQUIRED BYTE_ARRAY s_col (UTF8);
+                REQUIRED BYTE_ARRAY b_col;
+                REQUIRED INT32 d_col (DATE);
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_max_ndv(32)
+            .build(),
+    );
+    let mut raw_buf = Vec::new();
+    {
+        let mut w = SerializedFileWriter::new(&mut raw_buf, pq_schema, props).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<Int32Type>()
+            .write_batch(&[10, 20], None, None)
+            .unwrap();
+        c0.close().unwrap();
+
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<Int64Type>()
+            .write_batch(&[1000, 2000], None, None)
+            .unwrap();
+        c1.close().unwrap();
+
+        // Store +0.0 so probing -0.0 MUST NOT exclude the row group, and NaN never proves absence.
+        let mut c2 = rg.next_column().unwrap().unwrap();
+        c2.typed::<FloatType>()
+            .write_batch(&[0.0f32, 3.5f32], None, None)
+            .unwrap();
+        c2.close().unwrap();
+
+        let mut c3 = rg.next_column().unwrap().unwrap();
+        c3.typed::<DoubleType>()
+            .write_batch(&[-0.0f64, 7.25f64], None, None)
+            .unwrap();
+        c3.close().unwrap();
+
+        let mut c4 = rg.next_column().unwrap().unwrap();
+        c4.typed::<ByteArrayType>()
+            .write_batch(
+                &[ByteArray::from("alpha"), ByteArray::from("beta")],
+                None,
+                None,
+            )
+            .unwrap();
+        c4.close().unwrap();
+
+        let mut c5 = rg.next_column().unwrap().unwrap();
+        c5.typed::<ByteArrayType>()
+            .write_batch(
+                &[
+                    ByteArray::from(&b"\x01\x02"[..]),
+                    ByteArray::from(&b"\x03\x04"[..]),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        c5.close().unwrap();
+
+        let mut c6 = rg.next_column().unwrap().unwrap();
+        c6.typed::<Int32Type>()
+            .write_batch(&[19_000, 19_001], None, None)
+            .unwrap();
+        c6.close().unwrap();
+
+        rg.close().unwrap();
+        w.close().unwrap();
+    }
+
+    let bytes = Bytes::from(raw_buf);
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .unwrap();
+    let file_schema = Schema::new(vec![
+        Field::new("i32_col", DataType::Int32, false),
+        Field::new("i64_col", DataType::Int64, false),
+        Field::new("f32_col", DataType::Float32, false),
+        Field::new("f64_col", DataType::Float64, false),
+        Field::new("s_col", DataType::Utf8, false),
+        Field::new("b_col", DataType::Binary, false),
+        Field::new("d_col", DataType::Date32, false),
+    ]);
+    let index_file = IndexFile {
+        file_size: bytes.len() as u64,
+        metadata: &meta,
+        file_schema: &file_schema,
+    };
+    let leaf_ranges: Vec<std::ops::Range<usize>> = (0..7).map(|i| i..i + 1).collect();
+    let loader = |ranges: &[ByteRange]| -> exn::Result<Vec<Bytes>, IoError> {
+        Ok(ranges
+            .iter()
+            .map(|r| bytes.slice(r.start as usize..(r.start as usize + r.len)))
+            .collect())
+    };
+
+    // 1. Absent values are pruned across all physical/logical scalar types (Eq and InSet <= 64).
+    let absent_cases: &[(usize, EarlyPredicate)] = &[
+        (
+            0,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Int32(999),
+            },
+        ),
+        (
+            1,
+            EarlyPredicate::InSet(vec![ScalarValue::Int64(8888), ScalarValue::Int64(9999)]),
+        ),
+        (
+            2,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float64(12.5), // exact f32-representable f64 literal coercion
+            },
+        ),
+        (
+            3,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float64(99.5),
+            },
+        ),
+        (
+            4,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Utf8("gamma".into()),
+            },
+        ),
+        (
+            5,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Binary(vec![0xfe, 0xff]),
+            },
+        ),
+        (
+            6,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Date32(20_500),
+            },
+        ),
+    ];
+    let state = BloomProbeState::for_columns(7);
+    for (col_idx, pred) in absent_cases {
+        assert!(
+            excludes(
+                &index_file,
+                &leaf_ranges,
+                0,
+                &[(*col_idx, vec![pred.clone()])],
+                loader,
+                &state
+            )
+            .unwrap(),
+            "expected Bloom filter to prune col {col_idx} for {pred:?}"
+        );
+    }
+    assert_eq!(state.probes(0), 1);
+    assert_eq!(state.pruned(0), 1);
+    assert_eq!(state.probes(99), 0);
+    assert_eq!(state.pruned(99), 0);
+
+    // 2. Signed-zero equivalence (+0.0 matches -0.0 and vice versa), NaN safety, and oversized
+    //    InSet (> 64 elements) must NEVER prune.
+    let must_keep_cases: &[(usize, EarlyPredicate)] = &[
+        (
+            2,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float32(-0.0),
+            },
+        ),
+        (
+            3,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float64(0.0),
+            },
+        ),
+        (
+            2,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float32(f32::NAN),
+            },
+        ),
+        (
+            3,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Float64(f64::NAN),
+            },
+        ),
+        (
+            0,
+            EarlyPredicate::InSet((1000..1070).map(ScalarValue::Int32).collect()),
+        ),
+    ];
+    for (col_idx, pred) in must_keep_cases {
+        let fresh = BloomProbeState::for_columns(7);
+        assert!(
+            !excludes(
+                &index_file,
+                &leaf_ranges,
+                0,
+                &[(*col_idx, vec![pred.clone()])],
+                loader,
+                &fresh
+            )
+            .unwrap(),
+            "must NOT prune col {col_idx} for {pred:?}"
+        );
+    }
+
+    // 3. Truncated file_size, non-cancelled I/O errors, and corrupted Bloom payloads keep the row
+    //    group (`Ok(false)`), whereas `ErrorCode::Cancelled` propagates immediately.
+    let pred_absent = [(
+        0usize,
+        vec![EarlyPredicate::Cmp {
+            op: BinaryOp::Eq,
+            lit: ScalarValue::Int32(999),
+        }],
+    )];
+    let truncated_file = IndexFile {
+        file_size: 4,
+        metadata: &meta,
+        file_schema: &file_schema,
+    };
+    assert!(
+        !excludes(
+            &truncated_file,
+            &leaf_ranges,
+            0,
+            &pred_absent,
+            loader,
+            &BloomProbeState::for_columns(7),
+        )
+        .unwrap()
+    );
+    assert!(
+        !excludes(
+            &index_file,
+            &leaf_ranges,
+            0,
+            &pred_absent,
+            |_| Err(IoError::data_corruption("corrupt bloom region").into()),
+            &BloomProbeState::for_columns(7),
+        )
+        .unwrap()
+    );
+    let cancel_err = excludes(
+        &index_file,
+        &leaf_ranges,
+        0,
+        &pred_absent,
+        |_| Err(IoError::new(ErrorCode::Cancelled, "query cancelled").into()),
+        &BloomProbeState::for_columns(7),
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err.code, ErrorCode::Cancelled);
+
+    // 4. Adaptive bailout stops probing a column after ADAPTIVE_BAILOUT_PROBES (16) misses.
+    let bailout_state = BloomProbeState::for_columns(7);
+    let pred_present = [(
+        0usize,
+        vec![EarlyPredicate::Cmp {
+            op: BinaryOp::Eq,
+            lit: ScalarValue::Int32(10),
+        }],
+    )];
+    let mut loader_calls = 0usize;
+    for _ in 0..(ADAPTIVE_BAILOUT_PROBES + 5) {
+        assert!(
+            !excludes(
+                &index_file,
+                &leaf_ranges,
+                0,
+                &pred_present,
+                |ranges| {
+                    loader_calls += 1;
+                    loader(ranges)
+                },
+                &bailout_state,
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(bailout_state.probes(0), ADAPTIVE_BAILOUT_PROBES);
+    assert_eq!(bailout_state.pruned(0), 0);
+    assert_eq!(loader_calls, ADAPTIVE_BAILOUT_PROBES);
+}

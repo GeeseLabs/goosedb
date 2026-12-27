@@ -291,6 +291,19 @@ impl LogicalPlan {
     }
 }
 
+enum EnclosingScope {
+    Subquery(Schema),
+    Lateral(Schema),
+}
+
+impl EnclosingScope {
+    fn schema(&self) -> &Schema {
+        match self {
+            Self::Subquery(schema) | Self::Lateral(schema) => schema,
+        }
+    }
+}
+
 struct Verifier<'a> {
     phase: Phase,
     oracle: Option<&'a dyn ExprTypeOracle>,
@@ -299,12 +312,10 @@ struct Verifier<'a> {
     ctes: Vec<(u64, Schema)>,
     /// Definitions of enclosing `WithCtes` nodes that are not complete yet.
     pending: Vec<u64>,
-    /// Lexical scopes for outer references, innermost last.
-    outer: Vec<Schema>,
-    /// Inputs before grouping, keyed by lexical query level for outer aggregate arguments.
+    /// Enclosing subquery and lateral-join left-input scopes, innermost last.
+    enclosing: Vec<EnclosingScope>,
+    /// Inputs before grouping, keyed by `enclosing` index for outer aggregate arguments.
     group_inputs: Vec<(usize, Schema)>,
-    /// Left inputs of enclosing joins, visible to a lateral right input. Innermost last.
-    lateral: Vec<Schema>,
     report: VerifyReport,
 }
 
@@ -357,9 +368,8 @@ impl<'a> Verifier<'a> {
             path: Vec::new(),
             ctes: Vec::new(),
             pending: Vec::new(),
-            outer: Vec::new(),
+            enclosing: Vec::new(),
             group_inputs: Vec::new(),
-            lateral: Vec::new(),
             report: VerifyReport::default(),
         }
     }
@@ -431,9 +441,9 @@ impl<'a> Verifier<'a> {
             }
             LogicalPlan::Join { left, right, .. } => {
                 self.plan(left, "left:".into())?;
-                self.lateral.push(left.schema());
+                self.enclosing.push(EnclosingScope::Lateral(left.schema()));
                 let result = self.plan(right, "right:".into());
-                self.lateral.pop();
+                self.enclosing.pop();
                 result
             }
             LogicalPlan::Union { inputs, .. } => inputs
@@ -462,7 +472,8 @@ impl<'a> Verifier<'a> {
         let LogicalPlan::Aggregate { input, .. } = source else {
             return self.check_node(plan);
         };
-        self.group_inputs.push((self.outer.len(), input.schema()));
+        self.group_inputs
+            .push((self.enclosing.len(), input.schema()));
         let result = self.check_node(plan);
         self.group_inputs.pop();
         result
@@ -930,37 +941,68 @@ impl<'a> Verifier<'a> {
                 ..
             } => {
                 let column = column_name(qualifier.as_deref(), name, *id);
-                let Some(scope) = self
-                    .outer
-                    .len()
-                    .checked_sub(*depth)
-                    .and_then(|i| self.outer.get(i))
-                else {
+                if *depth == 0 {
                     return self.fail(VerifyErrorKind::UnresolvedColumn { column });
-                };
-                match scope.resolve_column(*id, qualifier.as_deref(), name) {
-                    Some(index) if scope.field(index).data_type == *data_type => Ok(()),
-                    Some(index) => {
-                        let resolved = scope.field(index).data_type.clone();
-                        self.fail(VerifyErrorKind::ColumnType {
-                            column,
-                            stored: data_type.clone(),
-                            resolved,
-                        })
-                    }
-                    None if aggregate_arg
-                        && self.group_inputs.iter().any(|(level, input)| {
-                            *level == self.outer.len() - depth
-                                && input
-                                    .resolve_column(*id, qualifier.as_deref(), name)
-                                    .is_some_and(|i| input.field(i).data_type == *data_type)
-                        }) =>
-                    {
-                        self.note_correlated(&column);
-                        Ok(())
-                    }
-                    None => self.fail(VerifyErrorKind::UnresolvedColumn { column }),
                 }
+                // Subquery boundaries always count +1 in `depth`. Intermediate join-right
+                // boundaries count +1 when bound as `LATERAL` and +0 for non-lateral joins or
+                // after an enclosing dependent-join scope has been lowered.
+                let mut inner_subqueries = 0usize;
+                let mut inner_laterals = 0usize;
+                let mut type_mismatch = None;
+                for (i, enclosing) in self.enclosing.iter().enumerate().rev() {
+                    let reachable = *depth > inner_subqueries
+                        && *depth <= inner_subqueries + inner_laterals + 1;
+                    if reachable {
+                        let scope = enclosing.schema();
+                        match scope.resolve_column(*id, qualifier.as_deref(), name) {
+                            Some(index) if scope.field(index).data_type == *data_type => {
+                                if matches!(enclosing, EnclosingScope::Lateral(_)) {
+                                    self.note_correlated(&column);
+                                }
+                                return Ok(());
+                            }
+                            Some(index) => {
+                                let resolved = scope.field(index).data_type.clone();
+                                if id.is_bound() && scope.index_of_id(*id).is_some() {
+                                    return self.fail(VerifyErrorKind::ColumnType {
+                                        column,
+                                        stored: data_type.clone(),
+                                        resolved,
+                                    });
+                                }
+                                type_mismatch.get_or_insert(resolved);
+                            }
+                            None if aggregate_arg
+                                && matches!(enclosing, EnclosingScope::Subquery(_))
+                                && self.group_inputs.iter().any(|(level, input)| {
+                                    *level == i
+                                        && input
+                                            .resolve_column(*id, qualifier.as_deref(), name)
+                                            .is_some_and(|idx| {
+                                                input.field(idx).data_type == *data_type
+                                            })
+                                }) =>
+                            {
+                                self.note_correlated(&column);
+                                return Ok(());
+                            }
+                            None => {}
+                        }
+                    }
+                    match enclosing {
+                        EnclosingScope::Subquery(_) => inner_subqueries += 1,
+                        EnclosingScope::Lateral(_) => inner_laterals += 1,
+                    }
+                }
+                if let Some(resolved) = type_mismatch {
+                    return self.fail(VerifyErrorKind::ColumnType {
+                        column,
+                        stored: data_type.clone(),
+                        resolved,
+                    });
+                }
+                self.fail(VerifyErrorKind::UnresolvedColumn { column })
             }
             Expr::ScalarSubquery(subquery)
             | Expr::Exists { subquery, .. }
@@ -969,9 +1011,10 @@ impl<'a> Verifier<'a> {
                     return self
                         .invalid(IrError::invalid_plan("Scalar subquery requires one column"));
                 }
-                self.outer.push(schema.clone());
+                self.enclosing
+                    .push(EnclosingScope::Subquery(schema.clone()));
                 let result = self.plan(subquery, "subquery:".into());
-                self.outer.pop();
+                self.enclosing.pop();
                 result
             }
             Expr::Aggregate {
@@ -1011,7 +1054,10 @@ impl<'a> Verifier<'a> {
         if self.phase != Phase::Bound {
             return None;
         }
-        self.lateral.iter().rev().find_map(|scope| {
+        self.enclosing.iter().rev().find_map(|enclosing| {
+            let EnclosingScope::Lateral(scope) = enclosing else {
+                return None;
+            };
             scope
                 .resolve_column(id, qualifier, name)
                 .map(|index| scope.field(index).data_type.clone())

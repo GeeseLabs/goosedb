@@ -521,8 +521,9 @@ pub(super) fn is_flatten(factor: &TableFactor) -> bool {
 }
 
 pub(super) fn is_lateral(factor: &TableFactor) -> bool {
-    matches!(
-        factor,
-        TableFactor::Derived { lateral: true, .. } | TableFactor::Flatten { lateral: true, .. }
-    )
+    match factor {
+        TableFactor::Derived { lateral, .. } | TableFactor::Flatten { lateral, .. } => *lateral,
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => is_lateral(table),
+        _ => false,
+    }
 }

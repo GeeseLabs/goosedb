@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic seeded SQL generator covering high-risk logical optimizer rule combinations.
+//! Deterministic seeded SQL generator covering high-risk SQL binder, logical optimizer, and
+//! physical execution combinations over Parquet-backed `NOT NULL`, unique/primary key, wide
+//! `Decimal`, `Date32`/`TimestampMicros`, and nested `Variant` schemas.
 
 use goose_test_utils::fixtures::SplitMixRng;
 
@@ -27,6 +29,9 @@ pub enum QueryFamily {
     MultiRefCteAndFallible,
     OrderLimitOffset,
     CombinedPipeline,
+    FromPipeline,
+    PivotUnpivot,
+    TypedVariantDecimalTemporal,
 }
 
 impl QueryFamily {
@@ -40,6 +45,9 @@ impl QueryFamily {
         Self::MultiRefCteAndFallible,
         Self::OrderLimitOffset,
         Self::CombinedPipeline,
+        Self::FromPipeline,
+        Self::PivotUnpivot,
+        Self::TypedVariantDecimalTemporal,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -53,6 +61,9 @@ impl QueryFamily {
             Self::MultiRefCteAndFallible => "cte_and_fallible",
             Self::OrderLimitOffset => "order_limit_offset",
             Self::CombinedPipeline => "combined_pipeline",
+            Self::FromPipeline => "from_pipeline",
+            Self::PivotUnpivot => "pivot_unpivot",
+            Self::TypedVariantDecimalTemporal => "typed_variant_dec_temporal",
         }
     }
 }
@@ -64,9 +75,13 @@ pub struct GeneratedQuery {
     pub sql: String,
     /// Optional semantically equivalent SQL rewrite for metamorphic comparison.
     pub metamorphic_sql: Option<String>,
-    /// True when the query contains a guarded fallible expression (`100 / v`, `CAST(s AS BIGINT)`)
-    /// where short-circuiting matters (skip non-short-circuiting row interpreter on those).
+    /// True when the query contains a guarded fallible expression (`100 / v`, `CAST(s AS BIGINT)`,
+    /// or guarded fallible subquery) where short-circuiting matters.
     pub has_fallible_short_circuit: bool,
+    /// True when the query is intentionally allowed to fail with a non-Internal error (e.g.,
+    /// cardinality error on a live scalar subquery or unguarded division/cast), in which case all
+    /// differential arms must agree on the exact [`goose_ir::ErrorCode`].
+    pub may_error: bool,
 }
 
 fn pick<'a, T>(rng: &mut SplitMixRng, items: &'a [T]) -> &'a T {
@@ -74,7 +89,7 @@ fn pick<'a, T>(rng: &mut SplitMixRng, items: &'a [T]) -> &'a T {
 }
 
 fn pick_table(rng: &mut SplitMixRng) -> &'static str {
-    // Weight non-empty tables higher while still hitting `t_empty` regularly.
+    // Weight non-empty Parquet and Memory tables higher while still hitting `t_empty` regularly.
     match rng.gen_range(0, 12) {
         0 => "t_empty",
         1..=3 => "t0",
@@ -98,6 +113,10 @@ fn int_lit(rng: &mut SplitMixRng) -> String {
     }
 }
 
+fn nn_int_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(rng, &["-1", "0", "1", "2", "3", "5"])
+}
+
 fn float_lit(rng: &mut SplitMixRng) -> &'static str {
     pick(
         rng,
@@ -112,11 +131,65 @@ fn str_lit(rng: &mut SplitMixRng) -> &'static str {
     )
 }
 
+fn nn_str_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(rng, &["'a'", "'b'", "'0'", "'1'", "''"])
+}
+
+fn dec10_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(
+        rng,
+        &[
+            "CAST('0.00' AS DECIMAL(10, 2))",
+            "CAST('12.50' AS DECIMAL(10, 2))",
+            "CAST('-5.25' AS DECIMAL(10, 2))",
+            "CAST('10.00' AS DECIMAL(10, 2))",
+            "CAST(NULL AS DECIMAL(10, 2))",
+        ],
+    )
+}
+
+fn dec18_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(
+        rng,
+        &[
+            "CAST('0.0000' AS DECIMAL(18, 4))",
+            "CAST('100.0000' AS DECIMAL(18, 4))",
+            "CAST('-50.1250' AS DECIMAL(18, 4))",
+            "CAST('25.0000' AS DECIMAL(18, 4))",
+        ],
+    )
+}
+
+fn date_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(
+        rng,
+        &[
+            "DATE '2024-01-01'",
+            "DATE '2024-01-03'",
+            "DATE '2024-01-05'",
+            "DATE '2024-01-07'",
+        ],
+    )
+}
+
+fn ts_lit(rng: &mut SplitMixRng) -> &'static str {
+    pick(
+        rng,
+        &[
+            "TIMESTAMP '2024-01-01 00:00:10'",
+            "TIMESTAMP '2024-01-03 00:00:00'",
+            "TIMESTAMP '2024-01-05 00:00:00'",
+            "CAST(NULL AS TIMESTAMP)",
+        ],
+    )
+}
+
 fn cmp_op(rng: &mut SplitMixRng) -> &'static str {
     pick(rng, &["=", "<>", "<", "<=", ">", ">="])
 }
 
-/// Generates a rich 3VL predicate over one or more table aliases (`a`, `b`, ...).
+/// Generates a rich 3VL predicate over one or more table aliases (`a`, `b`, ...), covering
+/// `NOT NULL` and nullable columns, Decimal, Date32/TimestampMicros, and Variant path extraction.
 fn gen_predicate(rng: &mut SplitMixRng, aliases: &[&str], depth: usize) -> String {
     if depth > 0 {
         match rng.gen_range(0, 6) {
@@ -148,9 +221,9 @@ fn gen_predicate(rng: &mut SplitMixRng, aliases: &[&str], depth: usize) -> Strin
 
     let a = *pick(rng, aliases);
     let b = *pick(rng, aliases);
-    match rng.gen_range(0, 35) {
+    match rng.gen_range(0, 48) {
         0 => format!("{a}.k {} {}", cmp_op(rng), int_lit(rng)),
-        1 => format!("{} {} {a}.v", int_lit(rng), cmp_op(rng)), // constant on left
+        1 => format!("{} {} {a}.v", int_lit(rng), cmp_op(rng)),
         2 => format!("{a}.k = {b}.k"),
         3 => format!("{a}.v {} {b}.v", cmp_op(rng)),
         4 => format!("{a}.k IS NULL"),
@@ -176,30 +249,51 @@ fn gen_predicate(rng: &mut SplitMixRng, aliases: &[&str], depth: usize) -> Strin
             int_lit(rng)
         ),
         17 => format!("({a}.v + 0) {} ({b}.v * 1)", cmp_op(rng)),
-        18 => format!("({a}.v * 0) = 0"), // NULL when v IS NULL, 0 otherwise
+        18 => format!("({a}.v * 0) = 0"),
         19 => format!("{a}.b IS NOT DISTINCT FROM TRUE"),
         20 => format!("({a}.k IS NULL OR {a}.v > 0)"),
         21 => format!("(COALESCE({a}.k, 0) = 0)"),
-        22 => format!("({a}.k + 1 = {b}.k)"), // arithmetic offset equivalence
-        23 => format!("({a}.f = {b}.f)"),     // float -0.0/0.0/NaN equivalence
-        24 => format!("(NOT ({a}.v = {}))", int_lit(rng)), // 3VL negated equality (preserves NULL)
-        25 => format!("(CAST({a}.k AS DOUBLE) = {b}.f)"), // mixed int/float cast
-        26 => format!("({a}.b OR NOT {a}.b)"), // 3VL excluded middle (NULL when b IS NULL)
-        27 => format!("(NULLIF({a}.k, 1) IS NULL)"), // NULLIF NULL-folding trap
-        28 => format!("(CASE WHEN {a}.k = 1 THEN TRUE WHEN {a}.k = 2 THEN FALSE END)"), /* implicit ELSE NULL */
-        29 => format!("({a}.k NOT IN (1, CAST(NULL AS BIGINT)))"), // NULL in NOT IN list
-        30 => format!("({a}.k BETWEEN 3 AND 1)"),                  // inverted BETWEEN bounds
-        31 => format!("({a}.f IS NOT DISTINCT FROM {b}.f)"),       // NaN / NULL distinctness
+        22 => format!("({a}.k + 1 = {b}.k)"),
+        23 => format!("({a}.f = {b}.f)"),
+        24 => format!("(NOT ({a}.v = {}))", int_lit(rng)),
+        25 => format!("(CAST({a}.k AS DOUBLE) = {b}.f)"),
+        26 => format!("({a}.b OR NOT {a}.b)"),
+        27 => format!("(NULLIF({a}.k, 1) IS NULL)"),
+        28 => format!("(CASE WHEN {a}.k = 1 THEN TRUE WHEN {a}.k = 2 THEN FALSE END)"),
+        29 => format!("({a}.k NOT IN (1, CAST(NULL AS BIGINT)))"),
+        30 => format!("({a}.k BETWEEN 3 AND 1)"),
+        31 => format!("({a}.f IS NOT DISTINCT FROM {b}.f)"),
         32 => format!("({a}.f IS DISTINCT FROM {b}.f)"),
         33 => format!("({a}.s LIKE '{}')", *pick(rng, &["a%", "%0", "_", "%"])),
-        _ => format!("({a}.k = {a}.k OR {a}.b IS NOT DISTINCT FROM FALSE)"),
+        // NOT NULL column predicates (2VL folding & non-nullable constraint propagation).
+        34 => format!("{a}.nn_k {} {}", cmp_op(rng), nn_int_lit(rng)),
+        35 => format!("{a}.nn_k = {b}.nn_k"),
+        36 => format!("{a}.uk = {b}.uk"),
+        37 => format!("({a}.nn_b OR NOT {a}.nn_b)"),
+        38 => format!("{a}.nn_s {} {}", cmp_op(rng), nn_str_lit(rng)),
+        39 => format!("{a}.nn_k IS NOT NULL AND {a}.nn_b = TRUE"),
+        // Decimal(10,2) / Decimal(18,4) / Decimal(38,6) predicates.
+        40 => format!("{a}.d10 {} {}", cmp_op(rng), dec10_lit(rng)),
+        41 => format!("{a}.d18 {} {}", cmp_op(rng), dec18_lit(rng)),
+        42 => format!("{a}.d38 IS DISTINCT FROM {b}.d38"),
+        // Date32 & TimestampMicros predicates.
+        43 => format!("{a}.dt {} {}", cmp_op(rng), date_lit(rng)),
+        44 => format!("{a}.ts {} {}", cmp_op(rng), ts_lit(rng)),
+        // Variant nested JSON path extraction predicates.
+        45 => format!(
+            "CAST({a}.j['k'] AS BIGINT) {} {}",
+            cmp_op(rng),
+            nn_int_lit(rng)
+        ),
+        46 => format!("{a}.j['k'] IS NULL"),
+        _ => format!("CAST({a}.j['tag'] AS VARCHAR) = {}", nn_str_lit(rng)),
     }
 }
 
 fn gen_scalar_expr(rng: &mut SplitMixRng, alias: &str) -> String {
-    match rng.gen_range(0, 10) {
+    match rng.gen_range(0, 15) {
         0 => format!("{alias}.id"),
-        1 => format!("{alias}.k"),
+        1 => format!("{alias}.nn_k"),
         2 => format!("{alias}.v + 0"),
         3 => format!("{alias}.v * 1"),
         4 => format!("{alias}.v - {alias}.v"),
@@ -207,7 +301,126 @@ fn gen_scalar_expr(rng: &mut SplitMixRng, alias: &str) -> String {
         6 => format!("CASE WHEN {alias}.k IS NULL THEN -1 ELSE {alias}.k + 1 END"),
         7 => format!("CASE WHEN {alias}.f = 0.0 THEN 0.0 ELSE {alias}.f END"),
         8 => format!("COALESCE({alias}.s, 'null')"),
-        _ => format!("({alias}.k + COALESCE({alias}.v, 0))"),
+        9 => format!("{alias}.d10 + CAST('1.25' AS DECIMAL(10, 2))"),
+        10 => format!("{alias}.d18 * CAST('2.0000' AS DECIMAL(18, 4))"),
+        11 => format!("COALESCE({alias}.d38, CAST('0.000000' AS DECIMAL(38, 6)))"),
+        12 => format!("EXTRACT(DAY FROM {alias}.dt)"),
+        13 => format!("COALESCE(CAST({alias}.j['k'] AS BIGINT), {alias}.nn_k)"),
+        _ => format!("({alias}.nn_k + COALESCE({alias}.v, 0))"),
+    }
+}
+
+/// Generates a fallible uncorrelated or correlated `IN`, `EXISTS`, or scalar subquery predicate
+/// over `alias` (optionally referencing `other_alias`) to test placement before/between/after
+/// non-nullable equi-join predicates.
+///
+/// Returns `(predicate_sql, may_error)` where `may_error` is `true` if a surviving row can raise
+/// a non-Internal error (e.g. scalar subquery returning >1 row or unguarded division).
+fn gen_fallible_subquery_pred(
+    rng: &mut SplitMixRng,
+    alias: &str,
+    other_alias: Option<&str>,
+) -> (String, bool) {
+    let sub_tbl = pick_table(rng);
+    let inner_tbl = pick_table(rng);
+    match rng.gen_range(0, 10) {
+        0 => {
+            // Uncorrelated IN with nested uncorrelated scalar subquery (classic multi-row risk).
+            let target_s = nn_str_lit(rng);
+            (
+                format!(
+                    "{alias}.nn_k IN (SELECT s.nn_k FROM {sub_tbl} AS s \
+                     WHERE s.nn_k = (SELECT s2.nn_k FROM {inner_tbl} AS s2 WHERE s2.nn_s = {target_s}))"
+                ),
+                true,
+            )
+        }
+        1 => {
+            // Uncorrelated scalar subquery with potential >1 row error.
+            let k_val = nn_int_lit(rng);
+            (
+                format!(
+                    "{alias}.nn_k = (SELECT s.nn_k FROM {sub_tbl} AS s WHERE s.nn_k = {k_val})"
+                ),
+                true,
+            )
+        }
+        2 => {
+            // Uncorrelated EXISTS with guarded division inside.
+            (
+                format!("EXISTS (SELECT 1 FROM {sub_tbl} AS s WHERE s.v <> 0 AND 100 / s.v > -50)"),
+                false,
+            )
+        }
+        3 => {
+            // Uncorrelated EXISTS with unguarded division that never matches a finite quotient, so
+            // it deterministically throws DivisionByZero iff outer rows survive (regardless of scan
+            // order or Limit(1)) and must return 0 rows when the outer relation is empty.
+            (
+                format!("EXISTS (SELECT 1 FROM {sub_tbl} AS s WHERE 100 / s.v = 999999)"),
+                true,
+            )
+        }
+        4 => {
+            // Correlated EXISTS with guarded cast / division referencing outer alias.
+            (
+                format!(
+                    "EXISTS (SELECT 1 FROM {sub_tbl} AS s \
+                     WHERE s.nn_k = {alias}.nn_k AND s.v <> 0 AND 100 / s.v >= -100)"
+                ),
+                false,
+            )
+        }
+        5 => {
+            // Correlated IN with division on inner column (may divide by zero if matched).
+            (
+                format!(
+                    "{alias}.nn_k IN (SELECT s.nn_k FROM {sub_tbl} AS s \
+                     WHERE s.uk = {alias}.uk AND 100 / s.v > -100)"
+                ),
+                true,
+            )
+        }
+        6 => {
+            // Correlated scalar subquery that may return >1 row on duplicate `nn_k`.
+            (
+                format!(
+                    "{alias}.uk = (SELECT s.uk FROM {sub_tbl} AS s WHERE s.nn_k = {alias}.nn_k)"
+                ),
+                true,
+            )
+        }
+        7 => {
+            // Correlated IN with safe aggregate subquery + Variant extraction.
+            (
+                format!(
+                    "{alias}.nn_k IN (SELECT COALESCE(CAST(s.j['k'] AS BIGINT), s.nn_k) \
+                     FROM {sub_tbl} AS s WHERE s.d18 >= CAST('0.0000' AS DECIMAL(18, 4)))"
+                ),
+                false,
+            )
+        }
+        8 => {
+            // Uncorrelated IN with guarded `CAST(s.nn_s AS BIGINT)`.
+            (
+                format!(
+                    "{alias}.nn_k IN (SELECT CAST(s.nn_s AS BIGINT) FROM {sub_tbl} AS s \
+                     WHERE s.nn_s IN ('0', '1'))"
+                ),
+                false,
+            )
+        }
+        _ => {
+            // Correlated scalar subquery referencing two join aliases when available.
+            let rhs = other_alias.unwrap_or(alias);
+            (
+                format!(
+                    "EXISTS (SELECT 1 FROM {sub_tbl} AS s \
+                     WHERE s.nn_k = {alias}.nn_k AND s.dt <= {rhs}.dt AND s.v <> 0 AND 100 / s.v > -200)"
+                ),
+                false,
+            )
+        }
     }
 }
 
@@ -218,13 +431,15 @@ fn gen_join_clause(
     allow_semi_anti: bool,
 ) -> (String, bool) {
     let join_kind = if allow_semi_anti {
-        match rng.gen_range(0, 7) {
+        match rng.gen_range(0, 9) {
             0 | 1 => "INNER JOIN",
             2 => "LEFT JOIN",
             3 => "RIGHT JOIN",
             4 => "FULL JOIN",
             5 => "LEFT SEMI JOIN",
-            _ => "LEFT ANTI JOIN",
+            6 => "LEFT ANTI JOIN",
+            7 => "LEFT ASOF JOIN",
+            _ => "ASOF INNER JOIN",
         }
     } else {
         match rng.gen_range(0, 5) {
@@ -235,28 +450,48 @@ fn gen_join_clause(
         }
     };
     let is_semi_anti = join_kind.contains("SEMI") || join_kind.contains("ANTI");
+    let is_asof = join_kind.contains("ASOF");
     let right_tbl = pick_table(rng);
     let left_a = *pick(rng, left_aliases);
 
-    let on_cond = match rng.gen_range(0, 13) {
+    if is_asof {
+        let ineq = *pick(rng, &[">=", ">", "<=", "<"]);
+        let on_cond = match rng.gen_range(0, 3) {
+            0 => format!(
+                "{left_a}.nn_k = {right_alias}.nn_k AND {left_a}.dt {ineq} {right_alias}.dt"
+            ),
+            1 => format!(
+                "{left_a}.nn_k = {right_alias}.nn_k AND {left_a}.ts {ineq} {right_alias}.ts"
+            ),
+            _ => format!("{left_a}.dt {ineq} {right_alias}.dt"),
+        };
+        return (
+            format!("{join_kind} {right_tbl} AS {right_alias} ON {on_cond}"),
+            false,
+        );
+    }
+
+    let on_cond = match rng.gen_range(0, 16) {
         0 | 1 => format!("{left_a}.k = {right_alias}.k"),
-        2 => format!(
-            "{left_a}.k = {right_alias}.k AND {left_a}.v {} {right_alias}.v",
+        2 => format!("{left_a}.nn_k = {right_alias}.nn_k"),
+        3 => format!(
+            "{left_a}.nn_k = {right_alias}.nn_k AND {left_a}.v {} {right_alias}.v",
             *pick(rng, &["<", ">", "<>", "<="])
         ),
-        3 => format!("{left_a}.id = {right_alias}.k"),
-        4 => format!("({left_a}.k = {right_alias}.k OR {left_a}.s = {right_alias}.s)"),
-        5 => format!("{left_a}.k IS NOT DISTINCT FROM {right_alias}.k"),
-        6 => format!(
-            "{left_a}.k = {right_alias}.k AND {}",
+        4 => format!("{left_a}.uk = {right_alias}.uk"),
+        5 => format!("({left_a}.k = {right_alias}.k OR {left_a}.nn_s = {right_alias}.nn_s)"),
+        6 => format!("{left_a}.k IS NOT DISTINCT FROM {right_alias}.k"),
+        7 => format!(
+            "{left_a}.nn_k = {right_alias}.nn_k AND {}",
             gen_predicate(rng, &[left_a, right_alias], 0)
         ),
-        7 => format!("{left_a}.k + 1 = {right_alias}.k"),
-        8 => format!("{left_a}.f = {right_alias}.f"),
-        // Left-side / both-side filters inside OUTER JOIN ON (must NOT push into preserved side!).
-        9 => format!("{left_a}.k = {right_alias}.k AND {left_a}.v > 0"),
-        10 => format!("{left_a}.k = {right_alias}.k AND {left_a}.v > 0 AND {right_alias}.v >= 0"),
-        11 => format!("COALESCE({left_a}.k, -1) = COALESCE({right_alias}.k, -1)"),
+        8 => format!("{left_a}.nn_k + 1 = {right_alias}.nn_k"),
+        9 => format!("{left_a}.f = {right_alias}.f"),
+        10 => format!("{left_a}.k = {right_alias}.k AND {left_a}.v > 0"),
+        11 => format!("{left_a}.k = {right_alias}.k AND {left_a}.v > 0 AND {right_alias}.v >= 0"),
+        12 => format!("COALESCE({left_a}.k, -1) = COALESCE({right_alias}.k, -1)"),
+        13 => format!("{left_a}.d18 = {right_alias}.d18"),
+        14 => format!("{left_a}.dt = {right_alias}.dt"),
         _ => format!(
             "{left_a}.v {} {right_alias}.v",
             *pick(rng, &["<", ">", "<>"])
@@ -268,16 +503,75 @@ fn gen_join_clause(
     )
 }
 
-fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
-    match rng.gen_range(0, 10) {
-        0 => {
-            // Self-join + DISTINCT / existential pattern (stresses ExistentialSelfJoin &
-            // CommonSubplans).
+fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
+    match rng.gen_range(0, 12) {
+        0..=2 => {
+            // Comma joins (`FROM t0 AS a, t1 AS b, t2 AS c`) with fallible uncorrelated or
+            // correlated `IN` / `EXISTS` / scalar subqueries BEFORE, BETWEEN, and AFTER
+            // non-nullable equi-join predicates!
+            let t0 = pick_table(rng);
+            let t1 = pick_table(rng);
+            let t2 = pick_table(rng);
+            let (sub_pred, sub_may_err) = gen_fallible_subquery_pred(rng, "a", Some("c"));
+            let leading_guard = rng.gen_range(0, 4) == 0;
+            let eq1 = if rng.gen_range(0, 2) == 0 {
+                "a.nn_k = b.nn_k"
+            } else {
+                "a.uk = b.uk"
+            };
+            let eq2 = if rng.gen_range(0, 2) == 0 {
+                "b.nn_k = c.nn_k"
+            } else {
+                "b.dt = c.dt"
+            };
+            // Position 0: BEFORE, 1: BETWEEN, 2: AFTER non-nullable equi-join predicates.
+            let where_clause = match rng.gen_range(0, 3) {
+                0 => {
+                    if leading_guard {
+                        format!("a.nn_s = 'NO_SUCH_KEY' AND ({sub_pred}) AND {eq1} AND {eq2}")
+                    } else {
+                        format!("({sub_pred}) AND {eq1} AND {eq2}")
+                    }
+                }
+                1 => {
+                    if leading_guard {
+                        format!("{eq1} AND a.nn_k = -999 AND ({sub_pred}) AND {eq2}")
+                    } else {
+                        format!("{eq1} AND ({sub_pred}) AND {eq2}")
+                    }
+                }
+                _ => {
+                    if leading_guard {
+                        format!("{eq1} AND {eq2} AND b.nn_k = -999 AND ({sub_pred})")
+                    } else {
+                        format!("{eq1} AND {eq2} AND ({sub_pred})")
+                    }
+                }
+            };
+            let select_sql = if rng.gen_range(0, 3) == 0 {
+                "a.nn_k, COUNT(*) AS cnt, SUM(a.d18) AS total_d18"
+            } else {
+                "a.id AS aid, b.id AS bid, c.id AS cid, a.nn_k"
+            };
+            let group_sql = if select_sql.contains("COUNT(*)") {
+                " GROUP BY a.nn_k"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT {select_sql} FROM {t0} AS a, {t1} AS b, {t2} AS c WHERE {where_clause}{group_sql}"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _cj WHERE 1 = 1");
+            // If leading_guard eliminates all rows, a fallible subquery MUST short-circuit!
+            return (sql, Some(meta), true, sub_may_err && !leading_guard);
+        }
+        3 => {
+            // Self-join + DISTINCT / existential pattern.
             let tbl = pick_table(rng);
             let j = *pick(rng, &["INNER JOIN", "LEFT JOIN", "FULL JOIN"]);
             let p = gen_predicate(rng, &["a", "b"], 1);
             let select_list = match rng.gen_range(0, 3) {
-                0 => "DISTINCT a.k",
+                0 => "DISTINCT a.nn_k",
                 1 => "COUNT(*) AS cnt",
                 _ => "DISTINCT a.id, a.k, b.k AS bk",
             };
@@ -285,11 +579,10 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
                 "SELECT {select_list} FROM {tbl} AS a {j} {tbl} AS b ON a.k = b.k WHERE {p}"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _sj WHERE 1 = 1");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
-        1 => {
-            // Float -0.0 / +0.0 / NaN equivalence projection trap (substituting a.f <-> b.f or 0.0
-            // breaks -0.0).
+        4 => {
+            // Float -0.0 / +0.0 / NaN equivalence projection trap.
             let t0 = pick_table(rng);
             let t1 = pick_table(rng);
             let j = *pick(rng, &["INNER JOIN", "LEFT JOIN", "FULL JOIN"]);
@@ -302,9 +595,9 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
                  FROM {t0} AS a {j} {t1} AS b ON a.f = b.f WHERE {p}"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _flt WHERE 1 = 1");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
-        2 => {
+        5 => {
             // Chained outer join + COALESCE / IS NULL trap.
             let t0 = pick_table(rng);
             let t1 = pick_table(rng);
@@ -313,8 +606,8 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
                 format!(
                     "SELECT a.id, b.id AS bid, c.id AS cid \
                      FROM {t0} AS a \
-                     LEFT JOIN {t1} AS b ON a.k = b.k AND a.v > 0 \
-                     LEFT JOIN {t2} AS c ON b.k = c.k \
+                     LEFT JOIN {t1} AS b ON a.nn_k = b.nn_k AND a.v > 0 \
+                     LEFT JOIN {t2} AS c ON b.nn_k = c.nn_k \
                      WHERE c.k IS NULL OR b.v > 0"
                 )
             } else {
@@ -328,7 +621,7 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
                 )
             };
             let meta = format!("SELECT * FROM ({sql}) AS _coj");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
         _ => {}
     }
@@ -350,15 +643,14 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
     let depth = rng.gen_range(1, 3) as usize;
     let where_pred = gen_predicate(rng, &visible, depth);
     if rng.gen_range(0, 6) == 0 {
-        // 0-column projection pruning over multi-way joins.
         let sql = format!("SELECT COUNT(*) AS cnt FROM {from_sql} WHERE {where_pred}");
         let meta = format!("SELECT COUNT(*) AS cnt FROM {from_sql} WHERE NOT (NOT ({where_pred}))");
-        return (sql, Some(meta), false);
+        return (sql, Some(meta), false, false);
     }
     let proj: Vec<String> = visible
         .iter()
         .enumerate()
-        .map(|(i, a)| format!("{a}.id AS id_{i}, {a}.k AS k_{i}, {a}.v AS v_{i}"))
+        .map(|(i, a)| format!("{a}.id AS id_{i}, {a}.nn_k AS nnk_{i}, {a}.v AS v_{i}"))
         .collect();
     let distinct = if rng.gen_range(0, 4) == 0 {
         "DISTINCT "
@@ -373,17 +665,18 @@ fn gen_multi_join(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
         "SELECT {distinct}{} FROM {from_sql} WHERE (NOT (NOT ({where_pred}))) AND (1 = 1)",
         proj.join(", ")
     );
-    (sql, Some(meta), false)
+    (sql, Some(meta), false, false)
 }
 
-fn gen_scalar_3vl(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_scalar_3vl(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
     let use_join = rng.gen_range(0, 2) == 0;
     let (from_sql, aliases): (String, Vec<&str>) = if use_join {
         let j = *pick(rng, &["INNER JOIN", "LEFT JOIN"]);
+        let key = *pick(rng, &["k", "nn_k", "uk"]);
         (
-            format!("{t0} AS a {j} {t1} AS b ON a.k = b.k"),
+            format!("{t0} AS a {j} {t1} AS b ON a.{key} = b.{key}"),
             vec!["a", "b"],
         )
     } else {
@@ -395,62 +688,100 @@ fn gen_scalar_3vl(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
     let p = gen_predicate(rng, &aliases, 2);
     let sql = format!("SELECT a.id, {e1} AS e1, {e2} AS e2, a.f FROM {from_sql} WHERE {p}");
     let meta = format!("SELECT * FROM ({sql}) AS _wrap WHERE 1 = 1");
-    (sql, Some(meta), false)
+    (sql, Some(meta), false, false)
 }
 
-fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let outer_tbl = pick_table(rng);
     let inner_tbl = pick_table(rng);
     let inner_tbl2 = pick_table(rng);
 
-    // 25% targeted scalar/HAVING/CASE-EXISTS subquery traps.
-    match rng.gen_range(0, 12) {
+    match rng.gen_range(0, 14) {
         0 => {
-            // Same-table scalar aggregate subqueries (exercises MergeSameTableAggregates).
+            // Same-table scalar aggregate subqueries.
             let p1 = gen_predicate(rng, &["s1"], 0);
             let p2 = gen_predicate(rng, &["s2"], 0);
             let sql = format!(
                 "SELECT \
                    (SELECT COUNT(*) FROM {outer_tbl} AS s1 WHERE {p1}) AS c1, \
-                   (SELECT SUM(s2.v) FROM {outer_tbl} AS s2 WHERE {p2}) AS s2"
+                   (SELECT SUM(s2.d18) FROM {outer_tbl} AS s2 WHERE {p2}) AS s2"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _m_agg");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
         1 => {
             // Correlated EXISTS inside CASE WHEN in SELECT list.
             let sql = format!(
-                "SELECT a.id, a.k, \
-                        CASE WHEN EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.k = a.k AND s.v IS NOT NULL) \
+                "SELECT a.id, a.nn_k, \
+                        CASE WHEN EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k AND s.v IS NOT NULL) \
                              THEN 1 ELSE 0 END AS has_match \
                  FROM {outer_tbl} AS a \
                  WHERE {}",
                 gen_predicate(rng, &["a"], 1)
             );
             let meta = format!("SELECT * FROM ({sql}) AS _ce");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
         2 => {
-            // Correlated scalar subquery inside HAVING (count comparison against another table).
+            // Correlated scalar subquery inside HAVING.
             let sql = format!(
-                "SELECT a.k, COUNT(*) AS cnt \
+                "SELECT a.nn_k, COUNT(*) AS cnt \
                  FROM {outer_tbl} AS a \
-                 GROUP BY a.k \
-                 HAVING COUNT(*) >= (SELECT COUNT(*) FROM {inner_tbl} AS s WHERE s.k = a.k)"
+                 GROUP BY a.nn_k \
+                 HAVING COUNT(*) >= (SELECT COUNT(*) FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k)"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _sh");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
+        }
+        3 | 4 => {
+            // Explicit JOIN (INNER/LEFT/RIGHT/FULL) with fallible subquery BEFORE, BETWEEN, or
+            // AFTER non-nullable equi-join predicates in WHERE.
+            let j = *pick(rng, &["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+            let (sub_pred, sub_may_err) = gen_fallible_subquery_pred(rng, "a", Some("b"));
+            let guard = rng.gen_range(0, 3) == 0;
+            let where_sql = match rng.gen_range(0, 3) {
+                0 => {
+                    if guard {
+                        format!("COALESCE(a.nn_k, -1) = -777 AND ({sub_pred}) AND a.nn_b = TRUE")
+                    } else {
+                        format!("({sub_pred}) AND a.nn_k >= 0")
+                    }
+                }
+                1 => {
+                    if guard {
+                        format!("COALESCE(a.nn_k, -1) = -777 AND ({sub_pred}) AND b.nn_k >= 0")
+                    } else {
+                        format!("a.nn_k >= 0 AND ({sub_pred}) AND COALESCE(b.nn_k, 0) >= 0")
+                    }
+                }
+                _ => {
+                    if guard {
+                        format!(
+                            "COALESCE(a.nn_k, -1) >= 0 AND COALESCE(a.nn_s, '') = 'NONE' AND ({sub_pred})"
+                        )
+                    } else {
+                        format!("a.nn_k >= 0 AND COALESCE(b.nn_k, 0) >= 0 AND ({sub_pred})")
+                    }
+                }
+            };
+            let sql = format!(
+                "SELECT a.id, b.id AS bid, a.nn_k FROM {outer_tbl} AS a \
+                 {j} {inner_tbl} AS b ON a.nn_k = b.nn_k \
+                 WHERE {where_sql}"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _fjs");
+            return (sql, Some(meta), true, sub_may_err && !guard);
         }
         _ => {}
     }
 
-    let sub_pred = match rng.gen_range(0, 13) {
+    let sub_pred = match rng.gen_range(0, 14) {
         0 => format!(
             "EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.k = a.k AND {})",
             gen_predicate(rng, &["s"], 1)
         ),
         1 => format!(
-            "NOT EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.k = a.k AND {})",
+            "NOT EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k AND {})",
             gen_predicate(rng, &["s"], 0)
         ),
         2 => format!(
@@ -462,10 +793,9 @@ fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
             gen_predicate(rng, &["s"], 0)
         ),
         4 => {
-            format!("a.v > (SELECT COALESCE(MIN(s.v), -100) FROM {inner_tbl} AS s WHERE s.k = a.k)")
+            format!("a.v > (SELECT COALESCE(MIN(s.v), -100) FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k)")
         }
         5 => {
-            // Classic correlated COUNT(*) == 0 bug trap (must yield 0, not NULL, on empty match).
             format!(
                 "(SELECT COUNT(*) FROM {inner_tbl} AS s WHERE s.k = a.k AND {}) {}",
                 gen_predicate(rng, &["s"], 0),
@@ -473,31 +803,38 @@ fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
             )
         }
         6 => {
-            // Disjunctive correlated EXISTS (`OR EXISTS`).
             format!(
-                "a.v > 5 OR EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.k = a.k AND s.v IS NOT NULL)"
+                "a.v > 5 OR EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k AND s.v IS NOT NULL)"
             )
         }
         7 => {
-            // Non-equi correlated scalar aggregate.
             format!(
                 "(SELECT COALESCE(SUM(s.v), 0) FROM {inner_tbl} AS s WHERE s.k = a.k AND s.v <= a.v) >= 0"
             )
         }
         8 => {
-            // Aggregate membership (`IN (SELECT ... GROUP BY ... HAVING ...)`).
-            format!("a.k IN (SELECT s.k FROM {inner_tbl} AS s GROUP BY s.k HAVING COUNT(*) >= 1)")
+            format!("a.nn_k IN (SELECT s.nn_k FROM {inner_tbl} AS s GROUP BY s.nn_k HAVING COUNT(*) >= 1)")
+        }
+        9 => {
+            // Variant-extracted key in subquery.
+            format!(
+                "CAST(a.j['k'] AS BIGINT) IN (SELECT s.nn_k FROM {inner_tbl} AS s WHERE s.dt >= DATE '2024-01-02')"
+            )
         }
         10 => {
-            // Negated IN subquery (`NOT (a.k IN (...))`) with NULLs in inner & outer.
             format!(
                 "NOT (a.k IN (SELECT s.k FROM {inner_tbl} AS s WHERE {}))",
                 gen_predicate(rng, &["s"], 0)
             )
         }
         11 => {
-            // Uncorrelated empty-table scalar subquery (COUNT=0 vs MAX=NULL).
             "a.v >= COALESCE((SELECT MAX(e.v) FROM t_empty AS e), -100) AND (SELECT COUNT(*) FROM t_empty AS e2) = 0".to_owned()
+        }
+        12 => {
+            // Decimal scalar aggregate subquery.
+            format!(
+                "a.d18 >= (SELECT COALESCE(MIN(s.d18), CAST('-999.0000' AS DECIMAL(18, 4))) FROM {inner_tbl} AS s WHERE s.nn_k = a.nn_k)"
+            )
         }
         _ => format!(
             "EXISTS (SELECT 1 FROM {inner_tbl} AS s WHERE s.k = a.k) AND \
@@ -507,7 +844,9 @@ fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
 
     let scalar_sel = match rng.gen_range(0, 4) {
         0 => format!(", (SELECT MAX(s3.v) FROM {inner_tbl2} AS s3 WHERE s3.k = a.k) AS sub_max"),
-        1 => format!(", (SELECT COUNT(*) FROM {inner_tbl2} AS s3 WHERE s3.k = a.k) AS sub_cnt"),
+        1 => {
+            format!(", (SELECT COUNT(*) FROM {inner_tbl2} AS s3 WHERE s3.nn_k = a.nn_k) AS sub_cnt")
+        }
         _ => String::new(),
     };
     let extra_pred = if rng.gen_range(0, 2) == 0 {
@@ -516,44 +855,42 @@ fn gen_subqueries(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
         String::new()
     };
     let sql = format!(
-        "SELECT a.id, a.k, a.v{scalar_sel} FROM {outer_tbl} AS a WHERE ({sub_pred}){extra_pred}"
+        "SELECT a.id, a.nn_k, a.v{scalar_sel} FROM {outer_tbl} AS a WHERE ({sub_pred}){extra_pred}"
     );
     let meta = format!("SELECT * FROM ({sql}) AS _sub_wrap");
-    (sql, Some(meta), false)
+    (sql, Some(meta), false, false)
 }
 
-fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
 
-    // 25% outer-join-over-aggregate or dual same-table aggregate join (stresses outer_aggregate &
-    // MergeSameTableAggregates).
     match rng.gen_range(0, 8) {
         0 => {
             let j = *pick(rng, &["LEFT JOIN", "FULL JOIN", "INNER JOIN"]);
             let p1 = gen_predicate(rng, &["x"], 0);
             let p2 = gen_predicate(rng, &["y"], 0);
             let sql = format!(
-                "WITH g1 AS (SELECT x.k, COUNT(*) AS c1, SUM(x.v) AS s1 FROM {t0} AS x WHERE {p1} GROUP BY x.k), \
-                      g2 AS (SELECT y.k, COUNT(*) AS c2, MAX(y.v) AS m2 FROM {t0} AS y WHERE {p2} GROUP BY y.k) \
-                 SELECT COALESCE(g1.k, g2.k) AS k, g1.c1, g1.s1, g2.c2, g2.m2 \
-                 FROM g1 {j} g2 ON g1.k = g2.k \
+                "WITH g1 AS (SELECT x.nn_k, COUNT(*) AS c1, SUM(x.d18) AS s1 FROM {t0} AS x WHERE {p1} GROUP BY x.nn_k), \
+                      g2 AS (SELECT y.nn_k, COUNT(*) AS c2, MAX(y.v) AS m2 FROM {t0} AS y WHERE {p2} GROUP BY y.nn_k) \
+                 SELECT COALESCE(g1.nn_k, g2.nn_k) AS nn_k, g1.c1, g1.s1, g2.c2, g2.m2 \
+                 FROM g1 {j} g2 ON g1.nn_k = g2.nn_k \
                  WHERE g1.c1 IS NULL OR g2.c2 IS NULL OR g1.c1 >= 1"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _oa");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
         1 => {
             let p = gen_predicate(rng, &["b"], 0);
             let sql = format!(
-                "SELECT a.id, a.k, g.cnt, COALESCE(g.cnt, 0) AS cnt0 \
+                "SELECT a.id, a.uk, g.cnt, COALESCE(g.cnt, 0) AS cnt0 \
                  FROM {t0} AS a \
-                 LEFT JOIN (SELECT b.k, COUNT(*) AS cnt FROM {t1} AS b WHERE {p} GROUP BY b.k) AS g \
-                   ON a.k = g.k \
+                 LEFT JOIN (SELECT b.uk, COUNT(*) AS cnt FROM {t1} AS b WHERE {p} GROUP BY b.uk) AS g \
+                   ON a.uk = g.uk \
                  WHERE g.cnt IS NULL OR g.cnt >= 1"
             );
             let meta = format!("SELECT * FROM ({sql}) AS _lja");
-            return (sql, Some(meta), false);
+            return (sql, Some(meta), false, false);
         }
         _ => {}
     }
@@ -561,7 +898,7 @@ fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bo
     let (from_sql, aliases): (String, Vec<&str>) = match rng.gen_range(0, 3) {
         0 => (format!("{t0} AS a"), vec!["a"]),
         1 => (
-            format!("{t0} AS a INNER JOIN {t1} AS b ON a.k = b.k"),
+            format!("{t0} AS a INNER JOIN {t1} AS b ON a.nn_k = b.nn_k"),
             vec!["a", "b"],
         ),
         _ => (
@@ -576,24 +913,27 @@ fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bo
     };
 
     if rng.gen_range(0, 4) == 0 {
-        // SELECT DISTINCT path (exercises EagerDistinctPushdown).
-        let sql = format!("SELECT DISTINCT a.k, a.s FROM {from_sql}{where_sql}");
-        let meta = format!("SELECT DISTINCT k, s FROM ({sql}) AS _d");
-        return (sql, Some(meta), false);
+        let sql = format!("SELECT DISTINCT a.nn_k, a.nn_s, a.dt FROM {from_sql}{where_sql}");
+        let meta = format!("SELECT DISTINCT nn_k, nn_s, dt FROM ({sql}) AS _d");
+        return (sql, Some(meta), false, false);
     }
 
-    let group_mode = rng.gen_range(0, 5);
-    let (group_cols, group_clause) = match group_mode {
-        0 => ("a.k".to_owned(), " GROUP BY a.k".to_owned()),
-        1 => ("a.k, a.s".to_owned(), " GROUP BY a.k, a.s".to_owned()),
-        2 => ("a.id".to_owned(), " GROUP BY a.id".to_owned()), // unique PK key
-        3 => ("a.f".to_owned(), " GROUP BY a.f".to_owned()),   // IEEE -0.0/+0.0/NaN grouping
-        _ => (String::new(), String::new()),                   // global aggregate
+    let group_mode = rng.gen_range(0, 8);
+    let (group_cols, group_clause, first_col) = match group_mode {
+        0 => ("a.k", " GROUP BY a.k", "a.k"),
+        1 => ("a.nn_k, a.nn_s", " GROUP BY a.nn_k, a.nn_s", "a.nn_k"),
+        2 => ("a.uk", " GROUP BY a.uk", "a.uk"),
+        3 => ("a.f", " GROUP BY a.f", "a.f"),
+        4 => ("a.d10", " GROUP BY a.d10", "a.d10"),
+        5 => ("a.dt", " GROUP BY a.dt", "a.dt"),
+        6 => ("a.j['k'] AS jk", " GROUP BY a.j['k']", "a.j['k']"),
+        _ => ("", "", ""),
     };
-    let agg_exprs = match rng.gen_range(0, 3) {
+    let agg_exprs = match rng.gen_range(0, 4) {
         0 => "COUNT(*) AS cnt, SUM(a.v) AS sum_v, MIN(a.v) AS min_v",
         1 => "COUNT(a.v) AS cnt_v, COUNT(DISTINCT a.v) AS cnt_dv, MAX(a.k) AS max_k",
-        _ => "COUNT(*) AS cnt, SUM(COALESCE(a.v, 0)) AS sum_c",
+        2 => "COUNT(*) AS cnt, SUM(a.d10) AS sum_d10, SUM(a.d18) AS sum_d18, SUM(a.d38) AS sum_d38",
+        _ => "COUNT(*) AS cnt, MIN(a.dt) AS min_dt, MAX(a.ts) AS max_ts",
     };
     let select_list = if group_cols.is_empty() {
         agg_exprs.to_owned()
@@ -601,18 +941,13 @@ fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bo
         format!("{group_cols}, {agg_exprs}")
     };
     let having_clause = if !group_clause.is_empty() && rng.gen_range(0, 2) == 0 {
-        let first_group_col = match group_mode {
-            0 | 1 => "a.k",
-            2 => "a.id",
-            _ => "a.f",
-        };
         match rng.gen_range(0, 3) {
             0 => " HAVING COUNT(*) >= 1".to_owned(),
             1 => format!(
                 " HAVING SUM(COALESCE(a.v, 0)) {}",
                 *pick(rng, &[">= 0", "< 50", "<> -999"])
             ),
-            _ => format!(" HAVING {first_group_col} IS NOT NULL OR COUNT(*) > 1"),
+            _ => format!(" HAVING {first_col} IS NOT NULL OR COUNT(*) > 1"),
         }
     } else {
         String::new()
@@ -621,25 +956,26 @@ fn gen_agg_distinct_having(rng: &mut SplitMixRng) -> (String, Option<String>, bo
     let sql =
         format!("SELECT {select_list} FROM {from_sql}{where_sql}{group_clause}{having_clause}");
     let meta = format!("SELECT * FROM ({sql}) AS _agg_wrap");
-    (sql, Some(meta), false)
+    (sql, Some(meta), false, false)
 }
 
-fn gen_window_qualify(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_window_qualify(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
     let from_sql = if rng.gen_range(0, 2) == 0 {
         format!("{t0} AS a")
     } else {
-        format!("{t0} AS a LEFT JOIN {t1} AS b ON a.k = b.k")
+        format!("{t0} AS a LEFT JOIN {t1} AS b ON a.nn_k = b.nn_k")
     };
     let wf = *pick(
         rng,
         &[
-            "ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.id ASC NULLS LAST)",
-            "RANK() OVER (PARTITION BY a.k ORDER BY a.v DESC NULLS LAST, a.id ASC)",
-            "DENSE_RANK() OVER (PARTITION BY a.s ORDER BY a.id ASC)",
+            "ROW_NUMBER() OVER (PARTITION BY a.nn_k ORDER BY a.id ASC NULLS LAST)",
+            "RANK() OVER (PARTITION BY a.k ORDER BY a.d18 DESC NULLS LAST, a.id ASC)",
+            "DENSE_RANK() OVER (PARTITION BY a.nn_s ORDER BY a.dt ASC, a.id ASC)",
             "COUNT(*) OVER (PARTITION BY a.k)",
-            "SUM(a.v) OVER (PARTITION BY a.k ORDER BY a.id ASC)",
+            "SUM(a.d10) OVER (PARTITION BY a.nn_k ORDER BY a.id ASC)",
+            "SUM(a.v) OVER (PARTITION BY a.j['tag'] ORDER BY a.id ASC)",
         ],
     );
     let use_qualify = rng.gen_range(0, 2) == 0;
@@ -655,73 +991,80 @@ fn gen_window_qualify(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
             1 => format!("{wf} = 1 AND a.k IS NOT NULL"),
             _ => format!("{wf} >= 1"),
         };
-        format!("SELECT a.id, a.k, a.v, {wf} AS w FROM {from_sql}{where_part} QUALIFY {qual}")
+        format!("SELECT a.id, a.nn_k, a.v, {wf} AS w FROM {from_sql}{where_part} QUALIFY {qual}")
     } else {
         let outer_pred = match rng.gen_range(0, 4) {
             0 => "w <= 2 AND k IS NOT NULL",
-            1 => "k IN (1, 2, 3) OR w = 1",
-            // Non-partition column filter above window: MUST NOT push `v > 0` below window!
-            2 => "k IS NOT NULL AND v > 0",
+            1 => "nn_k IN (1, 2, 3) OR w = 1",
+            2 => "nn_k >= 0 AND v > 0",
             _ => "w >= 1 AND (v IS NULL OR v >= -10)",
         };
         format!(
-            "SELECT id, k, v, w FROM (\
-               SELECT a.id, a.k, a.v, {wf} AS w FROM {from_sql}{where_part}\
+            "SELECT id, nn_k, k, v, w FROM (\
+               SELECT a.id, a.nn_k, a.k, a.v, {wf} AS w FROM {from_sql}{where_part}\
              ) AS _win WHERE {outer_pred}"
         )
     };
-    (sql, None, false)
+    (sql, None, false, false)
 }
 
-fn gen_set_ops(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_set_ops(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
     let t2 = pick_table(rng);
     let op1 = *pick(rng, &["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]);
     let p0 = gen_predicate(rng, &["a"], 1);
     let p1 = gen_predicate(rng, &["b"], 1);
-    let b0 = format!("SELECT a.k, a.v FROM {t0} AS a WHERE {p0}");
-    let b1 = format!("SELECT b.k, b.v FROM {t1} AS b WHERE {p1}");
+    let (cols_a, cols_b, cols_c, out_cols) = match rng.gen_range(0, 3) {
+        0 => ("a.nn_k, a.v", "b.k, b.v", "c.nn_k, c.v", "u.nn_k, u.v"),
+        1 => (
+            "a.nn_k, a.d18, a.dt",
+            "b.nn_k, b.d18, b.dt",
+            "c.nn_k, c.d18, c.dt",
+            "u.nn_k, u.d18, u.dt",
+        ),
+        _ => ("a.nn_k, a.d10", "b.k, b.d10", "c.k, c.d10", "u.nn_k, u.d10"),
+    };
+    let b0 = format!("SELECT {cols_a} FROM {t0} AS a WHERE {p0}");
+    let b1 = format!("SELECT {cols_b} FROM {t1} AS b WHERE {p1}");
 
-    // 25% UNION ALL joined with a third table + outer filter (stresses pushdown across UNION).
     if rng.gen_range(0, 4) == 0 {
         let j = *pick(rng, &["INNER JOIN", "LEFT JOIN"]);
         let p_outer = gen_predicate(rng, &["u", "c"], 1);
         let sql = format!(
-            "SELECT u.id, u.k, u.v, c.v AS cv FROM (\
-               SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p0} \
+            "SELECT u.id, u.nn_k, u.v, c.d18 AS cd18 FROM (\
+               SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p0} \
                UNION ALL \
-               SELECT b.id, b.k, b.v, b.f, b.s, b.b FROM {t1} AS b WHERE {p1}\
-             ) AS u {j} {t2} AS c ON u.k = c.k WHERE {p_outer}"
+               SELECT b.id, b.nn_k, b.uk, b.k, b.v, b.f, b.s, b.nn_s, b.b, b.nn_b, b.d10, b.d18, b.d38, b.dt, b.ts, b.j FROM {t1} AS b WHERE {p1}\
+             ) AS u {j} {t2} AS c ON u.nn_k = c.nn_k WHERE {p_outer}"
         );
         let meta = format!("SELECT * FROM ({sql}) AS _uj");
-        return (sql, Some(meta), false);
+        return (sql, Some(meta), false, false);
     }
 
     let core = if rng.gen_range(0, 2) == 0 {
         let op2 = *pick(rng, &["UNION ALL", "UNION", "INTERSECT", "EXCEPT"]);
         let p2 = gen_predicate(rng, &["c"], 0);
-        let b2 = format!("SELECT c.k, c.v FROM {t2} AS c WHERE {p2}");
+        let b2 = format!("SELECT {cols_c} FROM {t2} AS c WHERE {p2}");
         format!("({b0} {op1} {b1}) {op2} ({b2})")
     } else {
         format!("{b0} {op1} {b1}")
     };
 
     let outer_pred = match rng.gen_range(0, 3) {
-        0 => " WHERE u.k IS NOT NULL",
-        1 => " WHERE u.v >= -5 OR u.k = 1",
+        0 => " WHERE u.nn_k IS NOT NULL",
+        1 => " WHERE u.nn_k >= 0",
         _ => "",
     };
-    let sql = format!("SELECT u.k, u.v FROM ({core}) AS u{outer_pred}");
-    let meta = format!("SELECT k, v FROM ({sql}) AS _su WHERE 1 = 1");
-    (sql, Some(meta), false)
+    let sql = format!("SELECT {out_cols} FROM ({core}) AS u{outer_pred}");
+    let meta = format!("SELECT * FROM ({sql}) AS _su WHERE 1 = 1");
+    (sql, Some(meta), false, false)
 }
 
-fn gen_cte_and_fallible(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_cte_and_fallible(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
 
-    // 40% guarded fallible barrier (division by zero or string->int cast).
     if rng.gen_range(0, 5) < 2 {
         let use_div = rng.gen_range(0, 2) == 0;
         if use_div {
@@ -732,99 +1075,93 @@ fn gen_cte_and_fallible(rng: &mut SplitMixRng) -> (String, Option<String>, bool)
             };
             let sql = match rng.gen_range(0, 3) {
                 0 => format!(
-                    "WITH c AS {mat}(SELECT a.id, a.k, a.v FROM {t0} AS a WHERE a.v <> 0) \
-                     SELECT c.id, 100 / c.v AS q FROM c WHERE c.k IS NOT NULL OR c.id > 0"
+                    "WITH c AS {mat}(SELECT a.id, a.nn_k, a.v FROM {t0} AS a WHERE a.v <> 0) \
+                     SELECT c.id, 100 / c.v AS q FROM c WHERE c.nn_k >= 0 OR c.id > 0"
                 ),
                 1 => format!(
                     "SELECT a.id, CASE WHEN a.v <> 0 THEN 100 / a.v ELSE 0 END AS q \
-                     FROM {t0} AS a LEFT JOIN {t1} AS b ON a.k = b.k \
+                     FROM {t0} AS a LEFT JOIN {t1} AS b ON a.nn_k = b.nn_k \
                      WHERE a.v IS NULL OR (a.v <> 0 AND 100 / a.v > -50)"
                 ),
                 _ => format!(
-                    "WITH c AS {mat}(SELECT a.id, a.k, a.v FROM {t0} AS a WHERE a.v IS NOT NULL AND a.v <> 0) \
+                    "WITH c AS {mat}(SELECT a.id, a.nn_k, a.v FROM {t0} AS a WHERE a.v IS NOT NULL AND a.v <> 0) \
                      SELECT c1.id, 100 / c1.v AS q1, 100 / c2.v AS q2 \
-                     FROM c AS c1 INNER JOIN c AS c2 ON c1.k = c2.k WHERE c1.id <= c2.id"
+                     FROM c AS c1 INNER JOIN c AS c2 ON c1.nn_k = c2.nn_k WHERE c1.id <= c2.id"
                 ),
             };
-            return (sql, None, true);
+            return (sql, None, true, false);
         } else {
             let sql = format!(
-                "WITH c AS (SELECT a.id, a.k, a.s FROM {t0} AS a WHERE a.s IN ('0', '1')) \
-                 SELECT c.id, CAST(c.s AS BIGINT) + COALESCE(c.k, 0) AS n FROM c WHERE c.id > 0"
+                "WITH c AS (SELECT a.id, a.nn_k, a.nn_s FROM {t0} AS a WHERE a.nn_s IN ('0', '1')) \
+                 SELECT c.id, CAST(c.nn_s AS BIGINT) + c.nn_k AS n FROM c WHERE c.id > 0"
             );
-            return (sql, None, true);
+            return (sql, None, true, false);
         }
     }
 
-    // 15% nested chained CTE (`c1` -> `c2`, both referenced in outer query).
     if rng.gen_range(0, 7) == 0 {
         let p1 = gen_predicate(rng, &["a"], 1);
         let p2 = gen_predicate(rng, &["x", "y"], 0);
         let sql = format!(
-            "WITH c1 AS (SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p1}), \
-                  c2 AS (SELECT x.id, x.k, x.v + COALESCE(y.v, 0) AS sv \
-                         FROM c1 AS x LEFT JOIN {t1} AS y ON x.k = y.k WHERE {p2}) \
-             SELECT c2.id, c2.k, c2.sv, c1.v \
+            "WITH c1 AS (SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p1}), \
+                  c2 AS (SELECT x.id, x.nn_k, x.v + COALESCE(y.v, 0) AS sv \
+                         FROM c1 AS x LEFT JOIN {t1} AS y ON x.nn_k = y.nn_k WHERE {p2}) \
+             SELECT c2.id, c2.nn_k, c2.sv, c1.v \
              FROM c2 LEFT JOIN c1 ON c2.id = c1.id \
              WHERE c2.sv IS NULL OR c1.k IS NOT NULL"
         );
         let meta = format!(
-            "WITH c1 AS MATERIALIZED (SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p1}), \
-                  c2 AS MATERIALIZED (SELECT x.id, x.k, x.v + COALESCE(y.v, 0) AS sv \
-                         FROM c1 AS x LEFT JOIN {t1} AS y ON x.k = y.k WHERE {p2}) \
-             SELECT c2.id, c2.k, c2.sv, c1.v \
+            "WITH c1 AS MATERIALIZED (SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p1}), \
+                  c2 AS MATERIALIZED (SELECT x.id, x.nn_k, x.v + COALESCE(y.v, 0) AS sv \
+                         FROM c1 AS x LEFT JOIN {t1} AS y ON x.nn_k = y.nn_k WHERE {p2}) \
+             SELECT c2.id, c2.nn_k, c2.sv, c1.v \
              FROM c2 LEFT JOIN c1 ON c2.id = c1.id \
              WHERE c2.sv IS NULL OR c1.k IS NOT NULL"
         );
-        return (sql, Some(meta), false);
+        return (sql, Some(meta), false, false);
     }
 
-    // Multi-reference CTE with divergent outer filters + metamorphic AS vs AS MATERIALIZED pair.
     let cte_body = format!(
-        "SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {}",
+        "SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {}",
         gen_predicate(rng, &["a"], 1)
     );
     let outer = match rng.gen_range(0, 5) {
         0 => format!(
-            "SELECT c1.id AS id1, c2.id AS id2, c1.v + COALESCE(c2.v, 0) AS sv \
-             FROM c AS c1 INNER JOIN c AS c2 ON c1.k = c2.k \
+            "SELECT c1.id AS id1, c2.id AS id2, c1.d18 + c2.d18 AS sd \
+             FROM c AS c1 INNER JOIN c AS c2 ON c1.nn_k = c2.nn_k \
              WHERE {} AND {}",
             gen_predicate(rng, &["c1"], 0),
             gen_predicate(rng, &["c2"], 0)
         ),
         1 => format!(
-            "SELECT c.id, c.k, c.v FROM c WHERE {} \
+            "SELECT c.id, c.nn_k, c.v FROM c WHERE {} \
              UNION ALL \
-             SELECT c.id, c.k, c.v FROM c WHERE {}",
+             SELECT c.id, c.nn_k, c.v FROM c WHERE {}",
             gen_predicate(rng, &["c"], 0),
             gen_predicate(rng, &["c"], 0)
         ),
-        2 => "SELECT c1.id, c1.k, c2.v \
-             FROM c AS c1 LEFT JOIN c AS c2 ON c1.k = c2.k \
+        2 => "SELECT c1.id, c1.nn_k, c2.v \
+             FROM c AS c1 LEFT JOIN c AS c2 ON c1.nn_k = c2.nn_k \
              WHERE c1.v > 0 OR c2.v IS NULL"
             .to_owned(),
-        3 => {
-            // 3-reference CTE: filtered + IS NULL filtered + unfiltered (stresses
-            // SharedCteFilters!).
-            "SELECT c.id, c.k, c.v FROM c WHERE c.k = 1 \
-                 UNION ALL \
-                 SELECT c.id, c.k, c.v FROM c WHERE c.k IS NULL \
-                 UNION ALL \
-                 SELECT c.id, c.k, c.v FROM c"
-                .to_owned()
-        }
+        3 => "SELECT c.id, c.k, c.v FROM c WHERE c.k = 1 \
+              UNION ALL \
+              SELECT c.id, c.k, c.v FROM c WHERE c.k IS NULL \
+              UNION ALL \
+              SELECT c.id, c.k, c.v FROM c"
+            .to_owned(),
         _ => format!(
-            "SELECT c1.id, c1.k, b.v \
-             FROM c AS c1 LEFT JOIN {t1} AS b ON c1.k = b.k \
-             WHERE c1.k IN (SELECT c2.k FROM c AS c2 WHERE c2.v IS NOT NULL)"
+            "SELECT c1.id, c1.nn_k, b.v \
+             FROM c AS c1 LEFT JOIN {t1} AS b ON c1.nn_k = b.nn_k \
+             WHERE c1.nn_k IN (SELECT c2.nn_k FROM c AS c2 WHERE c2.v IS NOT NULL)"
         ),
     };
     let sql = format!("WITH c AS ({cte_body}) {outer}");
     let meta = format!("WITH c AS MATERIALIZED ({cte_body}) {outer}");
-    (sql, Some(meta), false)
+    (sql, Some(meta), false, false)
 }
 
-fn gen_order_limit_offset(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_order_limit_offset(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
     let limit = rng.gen_range(0, 6);
@@ -834,39 +1171,38 @@ fn gen_order_limit_offset(rng: &mut SplitMixRng) -> (String, Option<String>, boo
         &["ASC NULLS FIRST", "DESC NULLS LAST", "ASC NULLS LAST"],
     );
 
-    let sql = match rng.gen_range(0, 5) {
+    let sql = match rng.gen_range(0, 6) {
         0 => {
             let p = gen_predicate(rng, &["a", "b"], 1);
             format!(
-                "SELECT a.id, b.id AS bid, a.k, a.v \
-                 FROM {t0} AS a LEFT JOIN {t1} AS b ON a.k = b.k \
+                "SELECT a.id, b.id AS bid, a.nn_k, a.d18 \
+                 FROM {t0} AS a LEFT JOIN {t1} AS b ON a.nn_k = b.nn_k \
                  WHERE {p} \
-                 ORDER BY a.k {dir}, a.id ASC NULLS LAST, b.id ASC NULLS LAST \
+                 ORDER BY a.d18 {dir}, a.id ASC NULLS LAST, b.id ASC NULLS LAST \
                  LIMIT {limit} OFFSET {offset}"
             )
         }
         1 => format!(
-            "SELECT a.k, COUNT(*) AS cnt, SUM(a.v) AS sv \
+            "SELECT a.nn_k, COUNT(*) AS cnt, SUM(a.d38) AS sd38 \
              FROM {t0} AS a \
-             GROUP BY a.k \
-             ORDER BY cnt DESC, a.k ASC NULLS LAST \
+             GROUP BY a.nn_k \
+             ORDER BY cnt DESC, a.nn_k ASC \
              LIMIT {limit} OFFSET {offset}"
         ),
         2 => format!(
-            "SELECT id, k, v FROM (\
-               SELECT a.id, a.k, a.v FROM {t0} AS a \
+            "SELECT id, dt, ts FROM (\
+               SELECT a.id, a.dt, a.ts FROM {t0} AS a \
                UNION ALL \
-               SELECT b.id + 1000 AS id, b.k, b.v FROM {t1} AS b\
+               SELECT b.id + 1000 AS id, b.dt, b.ts FROM {t1} AS b\
              ) AS u \
-             ORDER BY u.v {dir}, u.id ASC \
+             ORDER BY u.ts {dir}, u.id ASC \
              LIMIT {limit} OFFSET {offset}"
         ),
         3 => {
-            // Outer filter above LIMIT/OFFSET: predicate MUST NOT be pushed past LIMIT!
             let p = gen_predicate(rng, &["sub"], 0);
             format!(
-                "SELECT sub.id, sub.k, sub.v FROM (\
-                   SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a \
+                "SELECT sub.id, sub.nn_k, sub.v FROM (\
+                   SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a \
                    ORDER BY a.id ASC LIMIT {} OFFSET {offset}\
                  ) AS sub \
                  WHERE {p} \
@@ -874,22 +1210,28 @@ fn gen_order_limit_offset(rng: &mut SplitMixRng) -> (String, Option<String>, boo
                 limit + 2
             )
         }
+        4 => format!(
+            "SELECT a.id, CAST(a.j['k'] AS BIGINT) AS jk, a.d38 \
+             FROM {t0} AS a \
+             ORDER BY jk {dir}, a.d38 {dir}, a.id ASC \
+             LIMIT {limit} OFFSET {offset}"
+        ),
         _ => format!(
             "WITH top_a AS (\
-               SELECT a.id, a.k, a.v FROM {t0} AS a \
+               SELECT a.id, a.nn_k, a.v FROM {t0} AS a \
                ORDER BY a.id ASC LIMIT {}\
              ) \
-             SELECT top_a.id, top_a.k, b.id AS bid \
-             FROM top_a LEFT JOIN {t1} AS b ON top_a.k = b.k \
+             SELECT top_a.id, top_a.nn_k, b.id AS bid \
+             FROM top_a LEFT JOIN {t1} AS b ON top_a.nn_k = b.nn_k \
              ORDER BY top_a.id ASC, b.id ASC NULLS LAST \
              LIMIT {limit} OFFSET {offset}",
             limit + 3
         ),
     };
-    (sql, None, false)
+    (sql, None, false, false)
 }
 
-fn gen_combined_pipeline(rng: &mut SplitMixRng) -> (String, Option<String>, bool) {
+fn gen_combined_pipeline(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
     let t0 = pick_table(rng);
     let t1 = pick_table(rng);
     let t2 = pick_table(rng);
@@ -899,51 +1241,356 @@ fn gen_combined_pipeline(rng: &mut SplitMixRng) -> (String, Option<String>, bool
 
     let sql = match rng.gen_range(0, 4) {
         0 => format!(
-            "WITH base AS (SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p_cte}) \
-             SELECT base.k, COUNT(*) AS cnt, SUM(COALESCE(b.v, base.v, 0)) AS total \
-             FROM base {j} {t1} AS b ON base.k = b.k \
-             WHERE {p_outer} AND EXISTS (SELECT 1 FROM {t2} AS c WHERE c.k = base.k OR c.v IS NULL) \
-             GROUP BY base.k \
+            "WITH base AS (SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p_cte}) \
+             SELECT base.nn_k, COUNT(*) AS cnt, SUM(COALESCE(b.d18, base.d18)) AS total \
+             FROM base {j} {t1} AS b ON base.nn_k = b.nn_k \
+             WHERE {p_outer} AND EXISTS (SELECT 1 FROM {t2} AS c WHERE c.nn_k = base.nn_k OR c.v IS NULL) \
+             GROUP BY base.nn_k \
              HAVING COUNT(*) >= 1 \
-             ORDER BY base.k ASC NULLS LAST, cnt DESC \
+             ORDER BY base.nn_k ASC, cnt DESC \
              LIMIT 5"
         ),
         1 => format!(
-            "WITH base AS (SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p_cte}) \
-             SELECT id, k, v, rn FROM (\
-               SELECT base.id, base.k, base.v, \
-                      ROW_NUMBER() OVER (PARTITION BY base.k ORDER BY base.id ASC) AS rn \
-               FROM base {j} {t1} AS b ON base.k = b.k \
+            "WITH base AS (SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p_cte}) \
+             SELECT id, nn_k, v, rn FROM (\
+               SELECT base.id, base.nn_k, base.v, \
+                      ROW_NUMBER() OVER (PARTITION BY base.nn_k ORDER BY base.id ASC) AS rn \
+               FROM base {j} {t1} AS b ON base.nn_k = b.nn_k \
                WHERE {p_outer}\
              ) AS ranked \
              WHERE rn <= 2 \
-             ORDER BY k ASC NULLS LAST, id ASC, rn ASC"
+             ORDER BY nn_k ASC, id ASC, rn ASC"
         ),
         2 => {
-            // Nested derived-table join over grouped aggregate + outer disjunction.
             let j2 = *pick(rng, &["LEFT JOIN", "FULL JOIN", "RIGHT JOIN"]);
             format!(
-                "SELECT d1.id, d1.k AS k1, d2.k AS k2, d2.cnt, d2.mv \
-                 FROM (SELECT a.id, a.k, a.v FROM {t0} AS a {j} {t1} AS b ON a.k = b.k WHERE {p_cte}) AS d1 \
-                 {j2} (SELECT c.k, COUNT(*) AS cnt, MAX(c.v) AS mv FROM {t2} AS c GROUP BY c.k) AS d2 \
-                   ON d1.k = d2.k \
-                 WHERE (d1.k = 1 AND d2.cnt >= 1) OR (d1.k = 2 AND d2.cnt >= 1) OR (d1.k IS NULL AND d2.k IS NULL)"
+                "SELECT d1.id, d1.nn_k AS k1, d2.nn_k AS k2, d2.cnt, d2.mv \
+                 FROM (SELECT a.id, a.nn_k, a.v FROM {t0} AS a {j} {t1} AS b ON a.nn_k = b.nn_k WHERE {p_cte}) AS d1 \
+                 {j2} (SELECT c.nn_k, COUNT(*) AS cnt, MAX(c.d18) AS mv FROM {t2} AS c GROUP BY c.nn_k) AS d2 \
+                   ON d1.nn_k = d2.nn_k \
+                 WHERE (d1.nn_k = 1 AND d2.cnt >= 1) OR (d1.nn_k = 2 AND d2.cnt >= 1) OR (d1.nn_k IS NULL AND d2.nn_k IS NULL)"
             )
         }
         _ => format!(
-            "WITH base AS (SELECT a.id, a.k, a.v, a.f, a.s, a.b FROM {t0} AS a WHERE {p_cte}) \
-             SELECT DISTINCT base.id, base.k \
-             FROM base {j} {t1} AS b ON base.k = b.k \
+            "WITH base AS (SELECT a.id, a.nn_k, a.uk, a.k, a.v, a.f, a.s, a.nn_s, a.b, a.nn_b, a.d10, a.d18, a.d38, a.dt, a.ts, a.j FROM {t0} AS a WHERE {p_cte}) \
+             SELECT DISTINCT base.id, base.nn_k \
+             FROM base {j} {t1} AS b ON base.nn_k = b.nn_k \
              WHERE base.k NOT IN (SELECT c.k FROM {t2} AS c WHERE c.v < 0) AND ({p_outer})"
         ),
     };
-    (sql, None, false)
+    (sql, None, false, false)
+}
+
+/// Composable `FROM`-first relational pipelines (`FROM ... WHERE ... SELECT * EXCLUDE/RENAME ...
+/// GROUP BY ... AGGREGATE ... WINDOW ... ORDER BY ... LIMIT ...`).
+fn gen_from_pipeline(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
+    let t0 = pick_table(rng);
+    let t1 = pick_table(rng);
+    let limit = rng.gen_range(1, 6);
+
+    match rng.gen_range(0, 6) {
+        0 => {
+            // FROM -> WHERE -> SELECT * EXCLUDE / RENAME -> post-SELECT WHERE -> ORDER BY -> LIMIT.
+            let p = gen_predicate(rng, &["a"], 1);
+            let sql = format!(
+                "FROM {t0} AS a \
+                 WHERE {p} \
+                 SELECT * EXCLUDE (f, s, b, ts, j) RENAME (nn_k AS nk, d18 AS amt) \
+                 WHERE nk >= -1 \
+                 ORDER BY nk ASC, id ASC \
+                 LIMIT {limit}"
+            );
+            let meta = format!(
+                "SELECT id, nn_k AS nk, uk, k, v, nn_s, nn_b, d10, d18 AS amt, d38, dt \
+                 FROM {t0} AS a \
+                 WHERE ({p}) AND a.nn_k >= -1 \
+                 ORDER BY nk ASC, id ASC \
+                 LIMIT {limit}"
+            );
+            (sql, Some(meta), false, false)
+        }
+        1 => {
+            // FROM -> WHERE -> SELECT * EXCLUDE -> GROUP BY -> AGGREGATE -> post-agg WHERE -> ORDER
+            // BY.
+            let p = gen_predicate(rng, &["a"], 1);
+            let sql = format!(
+                "FROM {t0} AS a \
+                 WHERE {p} \
+                 SELECT * EXCLUDE (f, j, ts) \
+                 GROUP BY nn_k \
+                 AGGREGATE COUNT(*) AS cnt, SUM(d18) AS sum_d18, MAX(dt) AS max_dt \
+                 WHERE cnt >= 1 \
+                 ORDER BY nn_k ASC \
+                 LIMIT {limit}"
+            );
+            let meta = format!(
+                "SELECT a.nn_k, COUNT(*) AS cnt, SUM(a.d18) AS sum_d18, MAX(a.dt) AS max_dt \
+                 FROM {t0} AS a \
+                 WHERE {p} \
+                 GROUP BY a.nn_k \
+                 HAVING COUNT(*) >= 1 \
+                 ORDER BY a.nn_k ASC \
+                 LIMIT {limit}"
+            );
+            (sql, Some(meta), false, false)
+        }
+        2 => {
+            // FROM -> JOIN -> WHERE -> GROUP BY ... WITHIN GROUP ORDER BY -> WINDOW -> WHERE ->
+            // ORDER BY -> LIMIT.
+            let j = *pick(rng, &["INNER JOIN", "LEFT JOIN"]);
+            let p = gen_predicate(rng, &["a"], 0);
+            let sql = format!(
+                "FROM {t0} AS a \
+                 {j} {t1} AS b ON a.nn_k = b.nn_k \
+                 WHERE {p} \
+                 SELECT a.id, a.nn_k, a.v, b.id AS bid, b.d10 \
+                 GROUP BY nn_k WITHIN GROUP ORDER BY id ASC, bid ASC NULLS LAST \
+                 WINDOW ROW_NUMBER() AS rn \
+                 WHERE rn <= 2 \
+                 ORDER BY nn_k ASC, id ASC, bid ASC NULLS LAST \
+                 LIMIT {limit}"
+            );
+            (sql, None, false, false)
+        }
+        3 => {
+            // Ungrouped pipeline AGGREGATE over filtered table with Decimal & Variant.
+            let p = gen_predicate(rng, &["a"], 1);
+            let sql = format!(
+                "FROM {t0} AS a \
+                 WHERE {p} \
+                 AGGREGATE COUNT(*) AS cnt, SUM(a.d10) AS sd10, SUM(a.d38) AS sd38, COUNT(a.j['k']) AS jk_cnt"
+            );
+            let meta = format!(
+                "SELECT COUNT(*) AS cnt, SUM(a.d10) AS sd10, SUM(a.d38) AS sd38, COUNT(a.j['k']) AS jk_cnt \
+                 FROM {t0} AS a WHERE {p}"
+            );
+            (sql, Some(meta), false, false)
+        }
+        4 => {
+            // CTE defined with FROM-first pipeline composed with FROM-first outer query +
+            // EXCLUDE/RENAME.
+            let p1 = gen_predicate(rng, &["a"], 0);
+            let p2 = gen_predicate(rng, &["b"], 0);
+            let sql = format!(
+                "WITH base AS (FROM {t0} AS a WHERE {p1} SELECT * EXCLUDE (f, s) RENAME (nn_k AS bk)) \
+                 FROM base \
+                 LEFT JOIN {t1} AS b ON base.bk = b.nn_k \
+                 WHERE {p2} OR b.id IS NULL \
+                 SELECT base.id, base.bk, b.id AS bid, base.d18, CAST(base.j['k'] AS BIGINT) AS jk \
+                 ORDER BY id ASC, bid ASC NULLS LAST \
+                 LIMIT {limit}"
+            );
+            (sql, None, false, false)
+        }
+        _ => {
+            // Multi-stage pipeline: WHERE -> SELECT RENAME -> GROUP BY -> AGGREGATE -> SELECT ->
+            // ORDER BY.
+            let p = gen_predicate(rng, &["a"], 0);
+            let sql = format!(
+                "FROM {t0} AS a \
+                 WHERE {p} \
+                 SELECT a.id, a.nn_k AS grp, a.v, a.d18 \
+                 GROUP BY grp \
+                 AGGREGATE COUNT(*) AS n, SUM(COALESCE(v, 0)) AS sv, MAX(d18) AS md \
+                 WHERE n >= 1 \
+                 SELECT grp, n, sv, md \
+                 ORDER BY grp ASC"
+            );
+            (sql, None, false, false)
+        }
+    }
+}
+
+/// `PIVOT` and `UNPIVOT` composed with CTEs, subqueries, joins, and predicates.
+fn gen_pivot_unpivot(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
+    let t0 = pick_table(rng);
+    let t1 = pick_table(rng);
+
+    match rng.gen_range(0, 6) {
+        0 => {
+            // CTE -> PIVOT on non-nullable string domain with SUM over Decimal/Int64.
+            let p = gen_predicate(rng, &["a"], 1);
+            let agg = *pick(rng, &["SUM(v)", "COUNT(*)", "SUM(d18)"]);
+            let sql = format!(
+                "WITH src AS (SELECT a.nn_k, a.nn_s, a.v, a.d18 FROM {t0} AS a WHERE {p}) \
+                 PIVOT src ON nn_s IN ('a', 'b', '0', '1') USING {agg} GROUP BY nn_k ORDER BY nn_k ASC"
+            );
+            (sql, None, false, false)
+        }
+        1 => {
+            // Subquery PIVOT joined with another table + outer filter.
+            let p = gen_predicate(rng, &["a"], 0);
+            let j = *pick(rng, &["INNER JOIN", "LEFT JOIN"]);
+            let sql = format!(
+                "SELECT p.nn_k, p.\"a\" AS col_a, p.\"1\" AS col_1, b.id AS bid, b.d18 \
+                 FROM (SELECT a.nn_k, a.nn_s, a.v FROM {t0} AS a WHERE {p}) AS src \
+                 PIVOT(SUM(v) FOR nn_s IN ('a', 'b', '1')) AS p \
+                 {j} {t1} AS b ON p.nn_k = b.nn_k \
+                 WHERE p.nn_k >= -1"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _pj WHERE 1 = 1");
+            (sql, Some(meta), false, false)
+        }
+        2 => {
+            // PIVOT over JOIN input wrapped with distinct aliases.
+            let sql = format!(
+                "PIVOT (SELECT l.nn_k AS lk, l.nn_s AS ls, r.v AS rv \
+                        FROM {t0} AS l INNER JOIN {t1} AS r ON l.nn_k = r.nn_k) \
+                 ON ls IN ('a', 'b', '0') USING SUM(rv) GROUP BY lk ORDER BY lk ASC"
+            );
+            (sql, None, false, false)
+        }
+        3 => {
+            // CTE -> UNPIVOT (default exclude nulls vs INCLUDE NULLS) + ORDER BY.
+            let p = gen_predicate(rng, &["a"], 1);
+            let inc = if rng.gen_range(0, 2) == 0 {
+                " INCLUDE NULLS"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "WITH src AS (SELECT a.id, a.nn_k, a.k, a.v FROM {t0} AS a WHERE {p}) \
+                 UNPIVOT src ON nn_k, k, v{inc} INTO NAME col_name VALUE col_val \
+                 ORDER BY id ASC, col_name ASC"
+            );
+            (sql, None, false, false)
+        }
+        4 => {
+            // Subquery UNPIVOT composed with subquery IN predicate and GROUP BY.
+            let p = gen_predicate(rng, &["a"], 0);
+            let sql = format!(
+                "SELECT u.col_name, COUNT(*) AS cnt, SUM(u.col_val) AS total_val \
+                 FROM (SELECT a.id, a.nn_k, a.k, a.v FROM {t0} AS a WHERE {p}) AS src \
+                 UNPIVOT (col_val FOR col_name IN (nn_k, k, v)) AS u \
+                 WHERE u.col_val IN (SELECT b.nn_k FROM {t1} AS b WHERE b.nn_b = TRUE) \
+                 GROUP BY u.col_name"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _ug");
+            (sql, Some(meta), false, false)
+        }
+        _ => {
+            // CTE -> UNPIVOT INCLUDE NULLS -> outer filter & EXISTS subquery.
+            let p = gen_predicate(rng, &["a"], 0);
+            let sql = format!(
+                "WITH src AS (SELECT a.id, a.nn_k, a.uk, a.v FROM {t0} AS a WHERE {p}) \
+                 SELECT u.id, u.col_name, u.col_val \
+                 FROM src UNPIVOT INCLUDE NULLS (col_val FOR col_name IN (nn_k, uk, v)) AS u \
+                 WHERE u.col_val IS NULL OR EXISTS (SELECT 1 FROM {t1} AS b WHERE b.nn_k = u.col_val)"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _wrap");
+            (sql, Some(meta), false, false)
+        }
+    }
+}
+
+/// Dedicated family for Parquet `NOT NULL` + `Decimal(10,2)`/`Decimal(18,4)`/`Decimal(38,6)` +
+/// `Date32`/`TimestampMicros` + nested JSON `Variant` (`j['k']`, `j['nested']['x']`, `j['arr'][1]`)
+/// + `ASOF` joins.
+fn gen_typed_variant_dec_temporal(rng: &mut SplitMixRng) -> (String, Option<String>, bool, bool) {
+    let t0 = pick_table(rng);
+    let t1 = pick_table(rng);
+    let t2 = pick_table(rng);
+
+    match rng.gen_range(0, 6) {
+        0 => {
+            // Variant path extraction + GROUP BY normalizing JSON null and SQL NULL into one
+            // bucket.
+            let p = gen_predicate(rng, &["a"], 1);
+            let sql = format!(
+                "SELECT CAST(a.j['k'] AS BIGINT) AS jk, CAST(a.j['tag'] AS VARCHAR) AS jtag, \
+                        COUNT(*) AS cnt, SUM(a.d18) AS sum_d18 \
+                 FROM {t0} AS a \
+                 WHERE {p} \
+                 GROUP BY a.j['k'], a.j['tag']"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _vg");
+            (sql, Some(meta), false, false)
+        }
+        1 => {
+            // Nested object & 1-based array subscript extraction across a join.
+            let j = *pick(rng, &["INNER JOIN", "LEFT JOIN", "FULL JOIN"]);
+            let sql = format!(
+                "SELECT a.id, b.id AS bid, \
+                        CAST(a.j['nested']['x'] AS BIGINT) AS nx, \
+                        CAST(a.j['arr'][1] AS BIGINT) AS a1, \
+                        CAST(b.j['tag'] AS VARCHAR) AS btag \
+                 FROM {t0} AS a \
+                 {j} {t1} AS b ON COALESCE(CAST(a.j['k'] AS BIGINT), a.nn_k) = b.nn_k \
+                 WHERE a.j['nested']['x'] IS NULL OR CAST(a.j['nested']['x'] AS BIGINT) >= -5"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _vn");
+            (sql, Some(meta), false, false)
+        }
+        2 => {
+            // Wide Decimal(10,2) / Decimal(18,4) / Decimal(38,6) join, arithmetic, and aggregation.
+            let j = *pick(rng, &["INNER JOIN", "LEFT JOIN"]);
+            let p = gen_predicate(rng, &["a", "b"], 1);
+            let sql = format!(
+                "SELECT a.nn_k, \
+                        SUM(a.d10 + COALESCE(b.d10, CAST('0.00' AS DECIMAL(10, 2)))) AS s10, \
+                        SUM(a.d18 - COALESCE(b.d18, CAST('0.0000' AS DECIMAL(18, 4)))) AS s18, \
+                        SUM(a.d38) AS s38 \
+                 FROM {t0} AS a {j} {t1} AS b ON a.nn_k = b.nn_k \
+                 WHERE {p} \
+                 GROUP BY a.nn_k"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _dec");
+            (sql, Some(meta), false, false)
+        }
+        3 => {
+            // ASOF join on Date32 / TimestampMicros with equi-key `nn_k`, outer filter & aggregate.
+            let asof = *pick(rng, &["LEFT ASOF JOIN", "ASOF INNER JOIN"]);
+            let ineq = *pick(rng, &[">=", ">", "<=", "<"]);
+            let use_ts = rng.gen_range(0, 2) == 0;
+            let on_cond = if use_ts {
+                format!("a.nn_k = b.nn_k AND a.ts {ineq} b.ts")
+            } else {
+                format!("a.nn_k = b.nn_k AND a.dt {ineq} b.dt")
+            };
+            let p = gen_predicate(rng, &["a"], 0);
+            let sql = format!(
+                "SELECT a.id, a.nn_k, a.dt, b.id AS bid, b.dt AS bdt, b.d18 \
+                 FROM {t0} AS a {asof} {t1} AS b ON {on_cond} \
+                 WHERE {p}"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _asof WHERE 1 = 1");
+            (sql, Some(meta), false, false)
+        }
+        4 => {
+            // ASOF join composed with a third table + CTE + Variant projection.
+            let asof = *pick(rng, &["LEFT ASOF JOIN", "ASOF INNER JOIN"]);
+            let sql = format!(
+                "WITH matched AS (\
+                   SELECT a.id, a.nn_k, a.dt, a.j, b.d18 AS bd18 \
+                   FROM {t0} AS a {asof} {t1} AS b ON a.nn_k = b.nn_k AND a.dt >= b.dt\
+                 ) \
+                 SELECT m.id, m.nn_k, m.bd18, c.d38, CAST(m.j['k'] AS BIGINT) AS jk \
+                 FROM matched AS m LEFT JOIN {t2} AS c ON m.nn_k = c.nn_k \
+                 WHERE m.dt >= DATE '2024-01-02' OR m.bd18 IS NULL"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _asof3");
+            (sql, Some(meta), false, false)
+        }
+        _ => {
+            // Date/Timestamp EXTRACT + Decimal comparisons + NOT NULL key subquery.
+            let sql = format!(
+                "SELECT a.id, EXTRACT(YEAR FROM a.dt) AS yr, EXTRACT(DAY FROM a.dt) AS dy, \
+                        a.d18, CAST(a.j['tag'] AS VARCHAR) AS tag \
+                 FROM {t0} AS a \
+                 WHERE a.dt BETWEEN DATE '2024-01-01' AND DATE '2024-01-07' \
+                   AND a.d18 >= CAST('-100.0000' AS DECIMAL(18, 4)) \
+                   AND EXISTS (SELECT 1 FROM {t1} AS b WHERE b.nn_k = a.nn_k AND b.dt <= a.dt)"
+            );
+            let meta = format!("SELECT * FROM ({sql}) AS _dtv");
+            (sql, Some(meta), false, false)
+        }
+    }
 }
 
 pub fn generate_query(seed: u64) -> GeneratedQuery {
     let mut rng = SplitMixRng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
     let family = QueryFamily::ALL[(seed as usize) % QueryFamily::ALL.len()];
-    let (sql, metamorphic_sql, has_fallible_short_circuit) = match family {
+    let (sql, metamorphic_sql, has_fallible_short_circuit, may_error) = match family {
         QueryFamily::MultiJoin => gen_multi_join(&mut rng),
         QueryFamily::ScalarAlgebra3VL => gen_scalar_3vl(&mut rng),
         QueryFamily::Subqueries => gen_subqueries(&mut rng),
@@ -953,6 +1600,9 @@ pub fn generate_query(seed: u64) -> GeneratedQuery {
         QueryFamily::MultiRefCteAndFallible => gen_cte_and_fallible(&mut rng),
         QueryFamily::OrderLimitOffset => gen_order_limit_offset(&mut rng),
         QueryFamily::CombinedPipeline => gen_combined_pipeline(&mut rng),
+        QueryFamily::FromPipeline => gen_from_pipeline(&mut rng),
+        QueryFamily::PivotUnpivot => gen_pivot_unpivot(&mut rng),
+        QueryFamily::TypedVariantDecimalTemporal => gen_typed_variant_dec_temporal(&mut rng),
     };
     GeneratedQuery {
         seed,
@@ -960,5 +1610,6 @@ pub fn generate_query(seed: u64) -> GeneratedQuery {
         sql,
         metamorphic_sql,
         has_fallible_short_circuit,
+        may_error,
     }
 }

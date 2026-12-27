@@ -1041,3 +1041,221 @@ fn alter_and_schema_statements_parse_into_one_action() {
         ));
     }
 }
+
+#[test]
+fn catalog_sandbox_optimize_and_parse_error_diagnostic_branches() {
+    use goose_parser::CatalogCommand;
+    use goose_parser::CatalogStatement;
+    use goose_parser::ContextTarget;
+    use goose_parser::OptimizeKind;
+    use goose_parser::ParseError;
+    use goose_parser::SandboxSetting;
+    use goose_parser::SourceSpan;
+    use goose_parser::ast::Ident;
+    use goose_parser::ast::ObjectName;
+    use goose_parser::ast::Value;
+    use goose_parser::ast::ValueWithSpan;
+    use goose_parser::catalog_command;
+
+    // 1. All 7 SandboxSetting variants, value forms (DEFAULT, quoted, negative, unit, word),
+    //    `as_str()`, and redacted `CatalogStatement` Debug output.
+    let sandbox_cases = [
+        (
+            "SET sandbox_read_only = true",
+            SandboxSetting::ReadOnly,
+            "sandbox_read_only",
+            Some("true"),
+        ),
+        (
+            "SET LOCAL sandbox_deny_local TO false",
+            SandboxSetting::DenyLocal,
+            "sandbox_deny_local",
+            Some("false"),
+        ),
+        (
+            "SET SESSION sandbox_max_scan_bytes = 64 MB",
+            SandboxSetting::MaxScanBytes,
+            "sandbox_max_scan_bytes",
+            Some("64MB"),
+        ),
+        (
+            "SET sandbox_max_memory = '256MiB'",
+            SandboxSetting::MaxMemory,
+            "sandbox_max_memory",
+            Some("256MiB"),
+        ),
+        (
+            "SET sandbox_timeout_ms = -1",
+            SandboxSetting::TimeoutMs,
+            "sandbox_timeout_ms",
+            Some("-1"),
+        ),
+        (
+            "SET sandbox_max_recursion_depth = DEFAULT",
+            SandboxSetting::MaxRecursionDepth,
+            "sandbox_max_recursion_depth",
+            None,
+        ),
+        (
+            "RESET sandbox_lock",
+            SandboxSetting::Lock,
+            "sandbox_lock",
+            None,
+        ),
+    ];
+    for (sql, expected_setting, expected_str, expected_val) in sandbox_cases {
+        assert_eq!(expected_setting.as_str(), expected_str);
+        let stmt = parse(sql).unwrap();
+        let Statement::Catalog(cmd) = stmt else {
+            panic!("expected Catalog for `{sql}`, got {stmt:?}");
+        };
+        assert!(
+            matches!(
+                *cmd,
+                CatalogCommand::SetSandbox((s, ref v))
+                    if s == expected_setting && v.as_deref() == expected_val
+            ),
+            "`{sql}` -> {cmd:?}"
+        );
+    }
+    assert!(matches!(
+        catalog_command("SHOW SANDBOX").unwrap(),
+        Some(CatalogStatement::ShowSandbox)
+    ));
+    let redacted_dbg = format!("{:?}", CatalogCommand::ShowSandbox);
+    assert_eq!(redacted_dbg, "CatalogStatement([redacted])");
+
+    // 2. Recursion depth SET (positive & signed negative), RESET, SHOW, and OPTIMIZE Auto vs Table.
+    assert!(matches!(
+        catalog_command("SET LOCAL MAX_RECURSION_DEPTH = -5").unwrap(),
+        Some(CatalogStatement::SetRecursionDepth(Some(ref d))) if d == "-5"
+    ));
+    assert!(matches!(
+        catalog_command("RESET MAX_RECURSION_DEPTH").unwrap(),
+        Some(CatalogStatement::SetRecursionDepth(None))
+    ));
+    assert!(matches!(
+        catalog_command("SHOW MAX_RECURSION_DEPTH").unwrap(),
+        Some(CatalogStatement::ShowRecursionDepth)
+    ));
+    assert!(matches!(
+        parse("OPTIMIZE 's3://bucket/tbl'").unwrap(),
+        Statement::Catalog(cmd)
+            if matches!(
+                *cmd,
+                CatalogCommand::Optimize {
+                    kind: OptimizeKind::Auto,
+                    target: Some(ContextTarget::Location(_)),
+                    ..
+                }
+            )
+    ));
+    assert!(matches!(
+        parse("OPTIMIZE TABLE cat.ns.tbl").unwrap(),
+        Statement::Catalog(cmd)
+            if matches!(
+                *cmd,
+                CatalogCommand::Optimize {
+                    kind: OptimizeKind::Table,
+                    target: Some(ContextTarget::Name(ref parts)),
+                    ..
+                } if parts.len() == 3
+            )
+    ));
+    for (bad_sql, expected_msg) in [
+        (
+            "OPTIMIZE DATABASE analytics",
+            "OPTIMIZE DATABASE is not supported",
+        ),
+        (
+            "CREATE OR REPLACE TEMP SECRET s1 (TYPE S3)",
+            "Declare secrets in a workspace",
+        ),
+        ("SHOW SECRETS", "Inspect redacted secrets in the workspace"),
+        (
+            "ATTACH 'db.goose' AS db",
+            "Configure mounts, settings and defaults in a workspace",
+        ),
+        (
+            "DETACH db",
+            "Configure mounts, settings and defaults in a workspace",
+        ),
+        (
+            "SET custom_var = 1",
+            "Configure mounts, settings and defaults in a workspace",
+        ),
+    ] {
+        let err = parse(bad_sql).unwrap_err();
+        assert!(
+            err.message.contains(expected_msg),
+            "`{bad_sql}`: expected `{expected_msg}`, got `{}`",
+            err.message
+        );
+    }
+
+    // 3. SourceSpan & ParseError offset/at/related/remap/did-you-mean/format_with_source branches.
+    let sub_sql = "SELECT selct\nFROM tbl";
+    let script = format!("SELECT 1;\n{sub_sql}");
+    let base = "SELECT 1;\n".len();
+
+    let plain_err = ParseError::invalid_sql("bare error without span");
+    assert_eq!(plain_err.line_column(sub_sql), None);
+    assert_eq!(plain_err.display_location(), "");
+    assert_eq!(
+        plain_err.format_with_source(sub_sql),
+        "bare error without span"
+    );
+
+    // Out-of-bounds and mid-UTF8-codepoint spans are safely ignored by `line_column` / `at`.
+    let utf8_sql = "SELECT '雪'";
+    let mid_utf8 = SourceSpan { start: 9, end: 10 };
+    assert_eq!(mid_utf8.line_column(utf8_sql), None);
+    let oob_span = SourceSpan {
+        start: 999,
+        end: 1005,
+    };
+    assert_eq!(ParseError::new("err").at(sub_sql, oob_span).span, None);
+
+    // Valid primary + related span, idempotent `.at(...)`, `.remap(...)`, and
+    // `.with_did_you_mean(...)`.
+    let primary = SourceSpan { start: 7, end: 12 };
+    let related = SourceSpan { start: 18, end: 21 };
+    let ignore_second = SourceSpan { start: 0, end: 6 };
+    let rich_err = ParseError::new("Unexpected identifier")
+        .at(sub_sql, primary)
+        .at(sub_sql, ignore_second)
+        .with_related_span(sub_sql, oob_span)
+        .with_related_span(sub_sql, related)
+        .with_did_you_mean("zzz_no_match", ["SELECT", "FROM"])
+        .with_did_you_mean("selct", ["SELECT", "FROM"]);
+    assert_eq!(rich_err.span, Some(primary));
+    assert_eq!(rich_err.related_span, Some(related));
+    assert_eq!(rich_err.line_column(sub_sql), Some((1, 8)));
+    assert!(rich_err.message.contains("did you mean 'SELECT'?"));
+    assert!(
+        rich_err
+            .display_location()
+            .contains("related expression at line 2, column 6"),
+        "{}",
+        rich_err.display_location()
+    );
+
+    let remapped = rich_err.remap(&script, |s| s.offset(base));
+    assert_eq!(remapped.line_column(&script), Some((2, 8)));
+    let formatted = remapped.format_with_source(&script);
+    assert!(formatted.contains("at line 2, column 8"), "{formatted}");
+    assert!(formatted.contains("^^^^^"), "{formatted}");
+
+    // 4. AST Display & literal helpers (`Ident` quote escaping, multi-part `ObjectName`, `X'...'`).
+    let quoted = Ident::with_quote('"', "a\"b");
+    let obj = ObjectName::from(vec![Ident::new("cat"), quoted]);
+    assert_eq!(obj.to_string(), "cat.\"a\"\"b\"");
+    let hex_val = ValueWithSpan::from(Value::HexStringLiteral("CAFE".to_owned()));
+    assert_eq!(hex_val.value.to_string(), "X'CAFE'");
+    assert_eq!(hex_val.into_string(), None);
+    assert_eq!(Value::Boolean(true).to_string(), "true");
+    assert_eq!(Value::Boolean(false).to_string(), "false");
+    let str_val = ValueWithSpan::from(Value::String("o'k".to_owned()));
+    assert_eq!(str_val.value.to_string(), "'o''k'");
+    assert_eq!(str_val.into_string().as_deref(), Some("o'k"));
+}

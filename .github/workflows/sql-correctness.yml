@@ -179,6 +179,39 @@ jobs:
           path: fuzz/artifacts
           if-no-files-found: ignore
 
+  differential-fuzzers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Function registry & vector encoding differential fuzz
+        env:
+          GOOSE_FUNC_FUZZ_CASES: "25000"
+        run: >-
+          cargo test --locked --release -p goose-test-utils
+          --test primitives_differential_oracle -- --nocapture
+      - name: Structured Parquet layout, pushdown & corruption fuzz
+        env:
+          GOOSE_FUZZ_SMOKE_CASES: "1500"
+        run: >-
+          cargo test --locked --release -p goose-test-utils
+          --test fuzz_smoke -- --nocapture
+      - name: Execution engine reservation-fault & morsel spill fuzz
+        env:
+          GOOSE_EXEC_FUZZ_SEEDS: "2000"
+        run: |
+          export GOOSE_EXEC_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_EXEC_FUZZ_SEEDS + 1 ))
+          cargo test --locked --release -p goose-exec \
+            --test full_pool_spill_invariants -- --nocapture
+      - name: Iceberg v2/v3 linearizability & OCC fault fuzz
+        env:
+          GOOSE_ICEBERG_FUZZ_SEEDS: "400"
+        run: |
+          export GOOSE_ICEBERG_FUZZ_BASE_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_ICEBERG_FUZZ_SEEDS ))
+          cargo test --locked --release -p goose-io \
+            --test it dst_iceberg::linearizability::iceberg_v2_v3_linearizability_fuzzer -- --nocapture
+
   extended-differential-fuzzers:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

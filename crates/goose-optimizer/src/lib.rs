@@ -1367,7 +1367,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                             return Ok((plan, true));
                         }
                     }
-                    if eager_changed || cte_changed || main_changed || probe_changed {
+                    if layout_structural || main_changed || probe_changed {
                         needs_another_round = true;
                     }
                 } else {

@@ -29,7 +29,33 @@ from pathlib import Path
 SOURCES = {
     ("CI", "push"): ".github/workflows/ci.yml",
     ("Seeded SQL correctness", "schedule"): ".github/workflows/sql-correctness.yml",
+    ("Seeded SQL correctness", "workflow_dispatch"): ".github/workflows/sql-correctness.yml",
 }
+LABEL_COLORS = {
+    "ci-failure": "B60205",
+    "bug": "d73a4a",
+    "found-by:fuzz": "5319E7",
+    "kind:wrong-result": "B60205",
+    "kind:crash": "D93F0B",
+}
+WRONG_RESULT = re.compile(
+    r"(?:result|row count|sorted row|data|oracle|differential|fixpoint|metamorphic|"
+    r"equivalence|projection|pruning|plan|schema|value|output|checksum|cardinality)\s+mismatch|"
+    r"assertion `left == right` failed|"
+    r"non-fixpoint|oracle disagreement|diverged from|wrong result",
+    re.IGNORECASE,
+)
+CRASH = re.compile(
+    r"panicked at |\b(?:SIG[A-Z0-9]+|ABORT|TIMEOUT|EXEC FAIL)\b|"
+    r"stack overflow|fatal runtime error|leaked \d+ |orphan spill files|"
+    r"memory pool leaked|live spill bytes|segmentation fault",
+    re.IGNORECASE,
+)
+REPLAY_LINE = re.compile(
+    r"^replay=((?:(?:[A-Z][A-Z0-9_]*=[A-Za-z0-9_.-]+) +)*"
+    r"cargo (?:test|run)(?: +(?:--|--?[A-Za-z0-9_-]+|[A-Za-z0-9_.:-]+))*)$",
+    re.MULTILINE,
+)
 INFRA = re.compile(
     r"no space left on device|disk quota exceeded|ld: write\(\) failed, errno=28|"
     r"lost communication with the server|runner (?:has )?received a shutdown signal|"
@@ -40,7 +66,68 @@ INFRA = re.compile(
 )
 PANIC = re.compile(r"^thread '([^'\n]+)'(?: \(\d+\))? panicked at (.+)$", re.MULTILINE)
 FAILED = re.compile(r"^test (.+?) \.\.\. FAILED$", re.MULTILINE)
-AREA = re.compile(r"crates/goose-(exec|optimizer|io|sql|control|cli|dataframe|bench|vector|ir)/")
+BUG_REPORT_TEMPLATE = (
+    Path(__file__).resolve().parent.parent / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+)
+AREA_RULES = {
+    "sql": r"crates/goose-(?:sql|parser|ir|function)/",
+    "optimizer": r"crates/goose-optimizer/",
+    "exec": r"crates/goose-(?:exec|bench|common)/",
+    "vector": r"crates/goose-(?:vector|variant|types|value)/",
+    "io": r"crates/goose-(?:io|parquet|format|sample|test-s3)/",
+    "control": r"crates/goose-control/",
+    "cli": r"crates/goose-cli/",
+    "clients": r"(?:crates/(?:goose-dataframe|goosedb)|(?:^|[\s\"'`(/])(?:python|sdks|console))/",
+}
+AREAS = tuple(AREA_RULES)
+AREA = re.compile("|".join(f"(?P<{area}>{pattern})" for area, pattern in AREA_RULES.items()))
+JOB_AREA = re.compile(
+    r"(?P<clients>\b(?:Go SDK|TypeScript SDK|Web Console|Python (?:wheel|install gate)|pygoose)\b)|"
+    r"(?P<cli>\bStatic musl CLI\b)|"
+    r"(?P<optimizer>\b(?:optimizer_shapes|sql_metamorphic_fuzzer|optimizer (?:soak|search))\b)|"
+    r"(?P<sql>\b(?:seeded_sql|sql_logic|primitives_differential_oracle|universal_func_registry)\b)|"
+    r"(?P<io>\b(?:fuzz_smoke|parquet_layout_pushdown|dst_iceberg)\b)|"
+    r"(?P<exec>\b(?:goose-dst|simulation|layout_property|layout properties|full_pool_spill_invariants|f4_exec)\b)",
+    re.IGNORECASE,
+)
+
+
+def template_areas(path: Path = BUG_REPORT_TEMPLATE) -> tuple[str, ...]:
+    in_area = False
+    in_options = False
+    options: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- type:") and in_area:
+            break
+        if stripped == "id: area":
+            in_area = True
+        elif in_area and stripped == "options:":
+            in_options = True
+        elif in_area and in_options:
+            if stripped.startswith("- "):
+                options.append(stripped[2:].strip().strip("\"'"))
+            else:
+                break
+    return tuple(options)
+
+
+if BUG_REPORT_TEMPLATE.is_file() and template_areas() != AREAS:
+    raise RuntimeError(f"{BUG_REPORT_TEMPLATE} area options must match AREAS {AREAS}")
+
+
+def classify_area(*texts: str, context: str = "") -> str:
+    for text in texts:
+        match = AREA.search(text.replace("\\", "/"))
+        if match and match.lastgroup:
+            return match.lastgroup
+    if context:
+        match = JOB_AREA.search(context)
+        if match and match.lastgroup:
+            return match.lastgroup
+    return ""
 SECRET = re.compile(
     r"authorization\s*[:=]|(?:token|password|secret|api[_-]?key|credential)\S*\s*[:=]|"
     r"bearer\s|gh[pousr]_|github_pat_|AKIA[A-Z0-9]{16}|-----BEGIN .*PRIVATE KEY|"
@@ -75,7 +162,34 @@ def safe(text):
     return "\n".join(lines).replace("```", "'''").replace("@", "＠").replace("<!--", "‹!--")
 
 
-def replay(job, log, test):
+def classify_kind(evidence: str) -> str:
+    if WRONG_RESULT.search(evidence):
+        return "wrong-result"
+    if CRASH.search(evidence):
+        return "crash"
+    return ""
+
+
+def issue_labels(run, failure) -> list[str]:
+    out = ["ci-failure", "bug"]
+    if run.get("name") == "Seeded SQL correctness":
+        out.append("found-by:fuzz")
+    kind = classify_kind(failure.evidence)
+    if kind:
+        out.append(f"kind:{kind}")
+    if failure.area:
+        out.append(f"area:{failure.area}")
+    return out
+
+
+def replay(job, log, test, evidence=""):
+    # Prefer strict allowlisted single-seed `replay=...` lines emitted by F1..F5 and DST harnesses.
+    for text in (evidence, log):
+        if not text:
+            continue
+        match = REPLAY_LINE.search(text)
+        if match:
+            return match[1]
     # Only interpolate known identifiers and numeric settings into fixed commands.
     layout = re.search(
         r"^Replay locally with PROPTEST_CASES=(\d+) PROPTEST_RNG_SEED=(\d+)",
@@ -191,6 +305,7 @@ def diagnostics(job, log):
     steps = [s["name"] for s in job["steps"] if s["conclusion"] == "failure"]
     if not steps:
         return
+    job_context = job["name"] + "\n" + "\n".join(steps)
     # Nextest indents libtest output and repeats failures in its summary.
     # Separate its test blocks so a timeout or process exit also has a name.
     if "Nextest run ID" in log:
@@ -209,15 +324,20 @@ def diagnostics(job, log):
             output = log[match.start() : end]
             if INFRA.search(output):
                 continue
-            area = AREA.search("crates/" + binary.split("::")[0] + "/")
             start = output.find("thread '")
             detail = output[start:] if start >= 0 else output[len(match[0]) :]
+            body = excerpt(detail)
+            area = classify_area(
+                f"crates/{binary.split('::')[0]}/",
+                body,
+                context=f"{test}\n{job_context}",
+            )
             yield Failure(
                 "rust:" + test,
                 test,
-                area[1] if area else "ci",
-                match[0] + "\n" + excerpt(detail),
-                replay(job, log, test),
+                area,
+                match[0] + "\n" + body,
+                replay(job, log, test, body),
             )
         if seen:
             return
@@ -242,19 +362,19 @@ def diagnostics(job, log):
             if INFRA.search(output):
                 continue
             detail = excerpt(output)
-        area = AREA.search(detail.replace("\\", "/"))
+        area = classify_area(detail, context=f"{test}\n{job_context}")
         yield Failure(
             "rust:" + test,
             test,
-            area[1] if area else "ci",
+            area,
             detail,
-            replay(job, log, test),
+            replay(job, log, test, detail),
         )
     if failed:
         return
     # Build, lint, package and simulation failures may have no Rust test harness.
     diagnostic = re.search(
-        r"^(?:error(?:\[\w+\])?:|##\[error\]|seed=|FAILED |FAIL |Traceback |AssertionError).+",
+        r"^(?:error(?:\[\w+\])?:|##\[error\]|seed=|FAILED |FAIL[\t ]|--- FAIL: |Traceback |AssertionError).+",
         log,
         re.MULTILINE,
     )
@@ -262,7 +382,6 @@ def diagnostics(job, log):
         return
     detail = log[diagnostic.start() : diagnostic.start() + 2500].split("##[group]")[0]
     scenario = re.search(r"^scenario=([\w-]+)$", log, re.MULTILINE)
-    area = AREA.search(detail.replace("\\", "/"))
     if scenario:
         name = "simulation " + scenario[1]
         key = name
@@ -270,7 +389,8 @@ def diagnostics(job, log):
         name = job["name"] + " / " + ", ".join(steps)
         # Keep different compiler diagnostics distinct while ignoring line numbers.
         key = name + ":" + re.sub(r"\b\d+\b", "#", diagnostic[0])
-    yield Failure("job:" + key, name, area[1] if area else "ci", detail, replay(job, log, ""))
+    area = classify_area(detail, context=f"{name}\n{job_context}")
+    yield Failure("job:" + key, name, area, detail, replay(job, log, "", detail))
 
 
 def api(path, *, pages=False, data=None, raw=False, method="POST"):
@@ -433,14 +553,17 @@ def record(repo, run, groups, publish):
         else:
             print(f"New issue for job {jobs[0]['id']}.")
             if publish:
-                area = f"area:{failure.area}"
-                for label in ("ci-failure", area):
+                labels_to_apply = issue_labels(run, failure)
+                for label in labels_to_apply:
                     if label not in labels:
-                        api(f"{root}/labels", data={"name": label, "color": "1D76DB"})
+                        api(
+                            f"{root}/labels",
+                            data={"name": label, "color": LABEL_COLORS.get(label, "1D76DB")},
+                        )
                         labels.add(label)
                 created = api(
                     f"{root}/issues",
-                    data={"title": title, "body": body, "labels": ["ci-failure", area]},
+                    data={"title": title, "body": body, "labels": labels_to_apply},
                 )
                 print(f"Created #{created['number']}.")
         if not publish:
