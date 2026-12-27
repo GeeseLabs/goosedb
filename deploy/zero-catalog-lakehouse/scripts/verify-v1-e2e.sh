@@ -15,4 +15,4 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec python3 scripts/verify.py "$@"
+exec env -u PYTHONOPTIMIZE python3 scripts/verify.py "$@"

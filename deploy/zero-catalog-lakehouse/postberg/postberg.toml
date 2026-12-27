@@ -28,6 +28,11 @@ catalog = "raw"
 namespace = "public"
 workspace = "/etc/goose/Goosefile.toml"
 
+[destination.retention]
+exclusion = "inception_exclusion"
+list_delete_granted = true
+retention_owner = "postberg"
+
 [scratch]
 directory = "/var/lib/postberg"
 flush_interval_ms = 500
