@@ -12,6 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "unit/boundaries_expr.rs"]
+mod boundaries_expr;
+#[path = "unit/boundaries_memo.rs"]
+mod boundaries_memo;
+#[path = "unit/boundaries_numeric.rs"]
+mod boundaries_numeric;
+#[path = "unit/boundaries_plan.rs"]
+mod boundaries_plan;
 #[path = "unit/domain.rs"]
 mod domain;
 #[path = "unit/expr.rs"]

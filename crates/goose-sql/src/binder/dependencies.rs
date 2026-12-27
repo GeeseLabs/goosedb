@@ -161,12 +161,19 @@ fn quote_dotted_ident(dotted: &str) -> String {
         .join(".")
 }
 
-fn trim_trailing_semicolon_end(sql: &str) -> usize {
-    let mut trimmed = sql.trim_end();
-    while let Some(stripped) = trimmed.strip_suffix(';') {
-        trimmed = stripped.trim_end();
-    }
-    trimmed.len()
+/// Byte offset just past the last token of a parsed statement. Text appended
+/// here precedes trailing semicolons and cannot fall inside a trailing comment.
+fn statement_end(sql: &str) -> usize {
+    goose_parser::lex(sql)
+        .ok()
+        .and_then(|tokens| {
+            tokens
+                .iter()
+                .rev()
+                .find(|token| token.kind != goose_parser::Kind::Trivia && token.text != ";")
+                .map(|token| token.span.end)
+        })
+        .unwrap_or(sql.len())
 }
 
 impl StatementSources {
@@ -256,7 +263,7 @@ impl SourceCollector<'_> {
                 if let Some(rw) = &mut self.rewrite
                     && let Some(default_db) = rw.ctx.default_db
                 {
-                    let pos = trim_trailing_semicolon_end(raw_sql);
+                    let pos = statement_end(raw_sql);
                     rw.edits.push((
                         pos,
                         pos,
@@ -279,7 +286,7 @@ impl SourceCollector<'_> {
                         && let Some(default_db) = rw.ctx.default_db
                     {
                         let default_cat = default_db.split('.').next().unwrap_or(default_db);
-                        let pos = trim_trailing_semicolon_end(raw_sql);
+                        let pos = statement_end(raw_sql);
                         rw.edits.push((
                             pos,
                             pos,

@@ -249,7 +249,8 @@ fn producer_keys(schema: &Schema, slots: Option<&HashSet<usize>>) -> HashSet<Col
 struct PruneState {
     join_payloads: bool,
     uses: HashMap<u64, HashSet<usize>>,
-    projections: HashMap<u64, Vec<usize>>,
+    /// Producer width before pruning and the slots it retained.
+    projections: HashMap<u64, (usize, Vec<usize>)>,
     scope: ScopeId,
     track_cte_facts: bool,
 }
@@ -1251,7 +1252,11 @@ fn prune_inner(
             Ok((plan, any_changed, out_id))
         }
         LogicalPlan::CteRef { id, schema } => {
-            if let Some(indices) = uses.projections.get(id) {
+            // Join elimination prunes its preserved side again, where this reference
+            // already has the narrow layout.
+            if let Some((width, indices)) = uses.projections.get(id)
+                && schema.len() == *width
+            {
                 *schema = schema.project(indices)?;
                 let out_id = orig_id.map(|_| memo.intern_with_children(&plan, &[]));
                 return Ok((plan, true, out_id));
@@ -1326,9 +1331,10 @@ fn prune_inner(
                         .map(Field::column_id)
                         .filter(|id| id.is_bound())
                         .collect();
-                    local
-                        .projections
-                        .insert(cte.id, required_indices(&original, &retained));
+                    local.projections.insert(
+                        cte.id,
+                        (original.len(), required_indices(&original, &retained)),
+                    );
                 }
                 cte.plan = child;
             }

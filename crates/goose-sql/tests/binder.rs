@@ -17,14 +17,20 @@ mod binder {
 
     mod catalog;
     mod cte;
+    mod dml;
     mod etl_options;
     mod function;
     mod grouping;
     mod guardrails;
+    mod interval;
     mod join;
+    mod remote_rewrite;
     mod sample;
     mod scope;
     mod scope_pipeline;
+    mod set_operation;
     mod sql_regressions;
+    mod table_function;
     mod wide_schema_binder;
+    mod window_frame;
 }

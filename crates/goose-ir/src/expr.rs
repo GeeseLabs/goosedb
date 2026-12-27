@@ -235,6 +235,37 @@ pub(crate) use impl_node_clone;
 
 impl_ir_clone!(Expr, data_type);
 
+/// Structural equality on literals: preserves decimal precision/scale,
+/// float bit patterns (`-0.0` vs `+0.0`), and Variant encodings (`1` vs `1.0`).
+pub(crate) fn literal_identity_eq(left: &ScalarValue, right: &ScalarValue) -> bool {
+    match (left, right) {
+        // Equal decimal values can have different output types and text forms.
+        // Substitution (e.g. a GROUP BY key) must preserve the literal's type.
+        (ScalarValue::Decimal128(v, p, s), ScalarValue::Decimal128(w, q, t)) => {
+            (v, p, s) == (w, q, t)
+        }
+        // SQL equality collapses signed zeros, but division observes the sign.
+        (ScalarValue::Float32(v), ScalarValue::Float32(w)) => v.to_bits() == w.to_bits(),
+        (ScalarValue::Float64(v), ScalarValue::Float64(w)) => v.to_bits() == w.to_bits(),
+        // Variant equality is numeric (1 = 1.0), but the two render differently.
+        (ScalarValue::Variant(v), ScalarValue::Variant(w)) => v.as_bytes() == w.as_bytes(),
+        _ => left == right,
+    }
+}
+
+/// Hash matching [`literal_identity_eq`]. Keeps `ScalarValue`'s existing hash order
+/// before appending representation-specific fields for consumers that fingerprint expressions.
+pub(crate) fn literal_identity_hash<H: Hasher>(value: &ScalarValue, state: &mut H) {
+    value.hash(state);
+    match value {
+        ScalarValue::Decimal128(_, precision, scale) => (precision, scale).hash(state),
+        ScalarValue::Float32(v) => v.to_bits().hash(state),
+        ScalarValue::Float64(v) => v.to_bits().hash(state),
+        ScalarValue::Variant(v) => v.as_bytes().hash(state),
+        _ => {}
+    }
+}
+
 // Equality and hashing must use the same semantic fields. Bound columns are identified
 // by ID, and the result type cached on an operator is not part of its identity.
 // Keep each field's existing hash order for consumers that fingerprint expressions.
@@ -250,16 +281,8 @@ macro_rules! impl_expr_identity {
                     Self::OuterColumn { id, qualifier, name, depth, .. } => matches!(other,
                         Self::OuterColumn { id: other_id, qualifier: q, name: n, depth: d, .. }
                             if depth == d && col_identity_eq(*id, qualifier, name, *other_id, q, n)),
-                    // Equal decimal values can have different output types and text forms.
-                    // Substitution (e.g. a GROUP BY key) must preserve the literal's type.
-                    Self::Literal(ScalarValue::Decimal128(v, p, s)) => matches!(other,
-                        Self::Literal(ScalarValue::Decimal128(w, q, t)) if (v, p, s) == (w, q, t)),
-                    // SQL equality collapses signed zeros, but division observes the sign.
-                    Self::Literal(ScalarValue::Float32(v)) => matches!(other,
-                        Self::Literal(ScalarValue::Float32(w)) if v.to_bits() == w.to_bits()),
-                    Self::Literal(ScalarValue::Float64(v)) => matches!(other,
-                        Self::Literal(ScalarValue::Float64(w)) if v.to_bits() == w.to_bits()),
-                    Self::Literal(left) => matches!(other, Self::Literal(right) if left == right),
+                    Self::Literal(left) => matches!(other,
+                        Self::Literal(right) if literal_identity_eq(left, right)),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => {
                         let left = ($($field,)+);
@@ -280,15 +303,7 @@ macro_rules! impl_expr_identity {
                         col_identity_hash(*id, qualifier, name, state);
                         depth.hash(state);
                     }
-                    Self::Literal(value) => {
-                        value.hash(state);
-                        match value {
-                            ScalarValue::Decimal128(_, precision, scale) => (precision, scale).hash(state),
-                            ScalarValue::Float32(v) => v.to_bits().hash(state),
-                            ScalarValue::Float64(v) => v.to_bits().hash(state),
-                            _ => {}
-                        }
-                    }
+                    Self::Literal(value) => literal_identity_hash(value, state),
                     $(Self::$tuple(inner) => inner.hash(state),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => { $($field.hash(state);)+ },)*
                 }

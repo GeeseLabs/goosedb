@@ -293,8 +293,15 @@ impl SqlBinder<'_> {
             {
                 return Ok(Width::new(part(value, &unit)?));
             }
+            // A signed or parenthesized number folds to a numeric literal. Parse it
+            // like a bare one, since casting it to BIGINT would round a fraction.
             let width = match expr {
-                UntypedExpr::Literal(ScalarValue::Utf8(ref s)) => part(s, &unit)?,
+                UntypedExpr::Literal(
+                    ref value @ (ScalarValue::Utf8(_)
+                    | ScalarValue::Decimal128(..)
+                    | ScalarValue::Float32(_)
+                    | ScalarValue::Float64(_)),
+                ) => part(&value.to_string(), &unit)?,
                 _ => Component::new(
                     &unit,
                     UntypedExpr::Cast {
