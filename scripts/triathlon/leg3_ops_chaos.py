@@ -248,6 +248,7 @@ class ClusterHandle:
             worker_id,
             "--cluster-token-file",
             str(self.cluster_token_file),
+            "--allow-local-paths",
             "--scratch-dir",
             str(scratch),
             "--direct-bind",

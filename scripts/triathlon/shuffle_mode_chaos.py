@@ -1786,6 +1786,7 @@ class ShuffleChaosCluster:
             transport,
             "--cluster-token-file",
             str(self.cluster_token_file),
+            "--allow-local-paths",
             "--scratch-dir",
             "/worker-scratch" if self.docker_workers else str(scratch),
             "--cache-disk",
