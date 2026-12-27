@@ -193,7 +193,7 @@ fn build_salted_serial<K: Copy + Default, T: Copy + Default>(
     fill_chunk: impl Fn(usize, &mut [K]),
     hash_key: impl Fn(K) -> u64,
     make_entry: impl Fn(usize, K) -> T,
-) -> (Vec<u64>, Vec<(u32, u32)>, Vec<T>) {
+) -> SaltedTable<T> {
     debug_assert!(slots.is_power_of_two());
     let mask = slots - 1;
     let mut directory = vec![0u64; slots];
@@ -260,7 +260,11 @@ fn build_salted_serial<K: Copy + Default, T: Copy + Default>(
         }
         end = chunk_start;
     }
-    (directory, overflow_lens, entries)
+    SaltedTable {
+        directory,
+        overflow_lens,
+        entries,
+    }
 }
 
 /// Naturally aligned per-shard scatter item (avoids cross-cache-line unaligned stores
@@ -287,7 +291,7 @@ fn build_salted_sharded<K: Copy + Default, T: Copy + Default + Send + Sync>(
     fill_chunk: impl Fn(usize, &mut [K]) + Sync,
     hash_key: impl Fn(K) -> u64 + Sync,
     make_entry: impl Fn(usize, K) -> T + Sync,
-) -> (Vec<u64>, Vec<(u32, u32)>, Vec<T>) {
+) -> SaltedTable<T> {
     debug_assert!(slots.is_power_of_two() && u32::try_from(slots - 1).is_ok());
     let pool = MorselThreadPool::global();
     let chunk = rows.div_ceil(workers);
@@ -425,7 +429,11 @@ fn build_salted_sharded<K: Copy + Default, T: Copy + Default + Send + Sync>(
     for part in shard_overflows {
         overflow_lens.extend(part);
     }
-    (directory, overflow_lens, entries)
+    SaltedTable {
+        directory,
+        overflow_lens,
+        entries,
+    }
 }
 
 pub fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
@@ -453,6 +461,273 @@ pub(in super::super) fn existence_bitset_bytes(
         .min(1024 * 1024 * 1024)
         .min(valid.saturating_mul(8).max(4096));
     (span / 64 < (cap / 8) as u64).then(|| (span / 64 + 1) as usize * 8)
+}
+
+/// Reserves an optional structure. A memory limit declines it; other errors propagate.
+fn fits_budget(reserved: exn::Result<(), ExecError>) -> exn::Result<bool, ExecError> {
+    match reserved {
+        Ok(()) => Ok(true),
+        Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Salted directory layout for keys that no direct-mapped structure serves.
+enum SaltedPlan {
+    DomainU64(NarrowDomain),
+    DomainU128(Vec<DomainField>),
+    Generic,
+}
+
+impl SaltedPlan {
+    fn entry_width(&self) -> usize {
+        match self {
+            Self::DomainU64(_) => size_of::<EntryU64>(),
+            Self::DomainU128(_) => size_of::<EntryU128>(),
+            Self::Generic => size_of::<EntryGeneric>(),
+        }
+    }
+
+    fn shard_item_bytes(&self) -> usize {
+        match self {
+            Self::DomainU64(_) => size_of::<ShardItem<EntryU64>>(),
+            Self::DomainU128(_) => size_of::<ShardItem<EntryU128>>(),
+            Self::Generic => size_of::<ShardItem<EntryGeneric>>(),
+        }
+    }
+}
+
+/// Lookup structure chosen for a non-empty key list.
+enum Layout {
+    /// No build row can match.
+    Empty,
+    /// Membership bits replace the rows of an `EXISTS` probe.
+    ExistenceBitset {
+        min: i64,
+        max: i64,
+        words: Vec<u64>,
+    },
+    Direct(Storage),
+    Salted(SaltedPlan),
+}
+
+/// Facts about one build side that decide and size its lookup layout.
+struct BuildShape<'a> {
+    keys: &'a [FlatVector],
+    valid: Option<&'a Bitmap>,
+    rows: usize,
+    matchable_rows: usize,
+    workers: usize,
+    /// Bytes held by the key columns, validity bits and null-safe flags.
+    key_bytes: usize,
+    hashed_slots: usize,
+    exists_only: bool,
+    max_direct_bytes: usize,
+    fast_paths: &'a FastPathSwitches,
+    reserve: &'a mut dyn FnMut(usize) -> exn::Result<(), ExecError>,
+}
+
+impl BuildShape<'_> {
+    fn select_layout(&mut self, all_int: bool) -> exn::Result<Layout, ExecError> {
+        if !all_int {
+            return Ok(Layout::Salted(SaltedPlan::Generic));
+        }
+        // These bounds also drive packing, so sparse domains scan the keys only once.
+        let Some(bounds) = compute_domain_bounds(self.keys, self.valid, self.rows, self.workers)
+        else {
+            return Ok(Layout::Empty);
+        };
+        if let [(min, max)] = bounds[..] {
+            if self.exists_only
+                && self.fast_paths.enabled(FastPath::JoinExistenceBitset)
+                && let Some(words) = self.existence_words(min, max)
+            {
+                self.fast_paths.record(FastPath::JoinExistenceBitset);
+                return Ok(Layout::ExistenceBitset { min, max, words });
+            }
+            let single = || Layout::Salted(SaltedPlan::DomainU64(NarrowDomain::SingleInt));
+            return Ok(self
+                .try_direct(min, max)?
+                .map_or_else(single, Layout::Direct));
+        }
+        if !self.fast_paths.enabled(FastPath::JoinPackedKeys) {
+            return Ok(Layout::Salted(SaltedPlan::Generic));
+        }
+        let (fields, total_bits) = build_domain_fields(&bounds);
+        Ok(Layout::Salted(match total_bits {
+            0..=64 => SaltedPlan::DomainU64(NarrowDomain::Integer(fields)),
+            65..=128 => SaltedPlan::DomainU128(fields),
+            _ => SaltedPlan::Generic,
+        }))
+    }
+
+    fn existence_words(&mut self, min: i64, max: i64) -> Option<Vec<u64>> {
+        let span = min.abs_diff(max);
+        let bytes = existence_bitset_bytes(span, self.matchable_rows, self.max_direct_bytes)?;
+        (self.reserve)(self.key_bytes.saturating_add(bytes)).ok()?;
+        let chunk = self.rows.div_ceil(self.workers);
+        let chunks: Vec<_> = (0..self.rows)
+            .step_by(chunk)
+            .map(|start| {
+                let range = start..start.saturating_add(chunk).min(self.rows);
+                IntKeyChunk::new(IntKeySource::Flat(&self.keys[0]), None, range)
+            })
+            .collect();
+        fill_exact_bitset_chunks(&chunks, (min, max), false, false, self.workers > 1, None)
+    }
+
+    /// A direct row-id array when it is worth its footprint: always up to L1 size
+    /// (16 KiB), up to 8x the hashed footprint when L2-sized (<= 1 MiB), and up to
+    /// 2x above that.
+    fn try_direct(&mut self, min: i64, max: i64) -> exn::Result<Option<Storage>, ExecError> {
+        if !self.fast_paths.enabled(FastPath::JoinDirectLookup) {
+            return Ok(None);
+        }
+        let valid_rows = self.matchable_rows;
+        let span = (i128::from(max) - i128::from(min)) as u128;
+        let direct_bytes = (span + 1).saturating_mul(size_of::<u32>() as u128);
+        if direct_bytes > self.max_direct_bytes as u128 {
+            return Ok(None);
+        }
+        let hash_bytes = (salted_bucket_count(valid_rows)? as u128)
+            .saturating_mul(size_of::<u64>() as u128)
+            .saturating_add((valid_rows as u128).saturating_mul(size_of::<EntryU64>() as u128));
+        let use_direct = direct_bytes <= 16_384
+            || (direct_bytes <= 1_048_576 && direct_bytes <= hash_bytes.saturating_mul(8))
+            || direct_bytes <= hash_bytes.saturating_mul(2);
+        if !use_direct {
+            return Ok(None);
+        }
+        let slots = (span + 1) as usize;
+        // Budget the duplicate links before attempting this layout. Return the unused
+        // portion once uniqueness has been established from the input itself.
+        let unique_bytes = self.key_bytes.saturating_add(slots.saturating_mul(4));
+        let linked_bytes = unique_bytes.saturating_add(self.rows.saturating_mul(4));
+        if !fits_budget((self.reserve)(linked_bytes))? {
+            return Ok(None);
+        }
+        self.fast_paths.record(FastPath::JoinDirectLookup);
+        let (buckets, next, distinct) = with_int_slice!(&self.keys[0], |s| {
+            build_direct(s, self.valid, min, slots, self.workers, valid_rows)
+        });
+        if next.is_empty() {
+            (self.reserve)(unique_bytes)?;
+        }
+        Ok(Some(Storage::Direct {
+            min,
+            max,
+            distinct,
+            buckets,
+            next,
+        }))
+    }
+
+    /// Bytes a salted table retains, excluding its overflow lengths.
+    fn salted_bytes(&self, plan: &SaltedPlan) -> usize {
+        self.key_bytes
+            .saturating_add(self.hashed_slots.saturating_mul(size_of::<u64>()))
+            .saturating_add(self.matchable_rows.saturating_mul(plan.entry_width()))
+    }
+
+    /// Admits the parallel sharded builder when its scatter workspace fits beside the
+    /// `retained` table, returning its worker count.
+    fn try_admit_sharded_build(
+        &mut self,
+        plan: &SaltedPlan,
+        retained: usize,
+    ) -> exn::Result<Option<usize>, ExecError> {
+        let workers = self.workers.min(MAX_SHARD_WORKERS);
+        let slots = self.hashed_slots;
+        let eligible = self.fast_paths.enabled(FastPath::JoinShardedBuild)
+            && self.rows > 131_072
+            && workers > 1
+            && slots >= workers
+            && u32::try_from(slots - 1).is_ok();
+        if !eligible {
+            return Ok(None);
+        }
+        let shards = salted_build_shards(slots, workers);
+        let item_bytes = plan.shard_item_bytes();
+        let page_slack = workers
+            .saturating_mul(shards)
+            .saturating_mul(SHARD_PAGE_LEN)
+            .saturating_mul(item_bytes);
+        let offsets = workers
+            .saturating_mul(shards + 1)
+            .saturating_mul(4 * size_of::<usize>());
+        let workspace = self
+            .rows
+            .saturating_mul(item_bytes)
+            .saturating_add(page_slack)
+            .saturating_add(offsets);
+        if !fits_budget((self.reserve)(retained.saturating_add(workspace)))? {
+            return Ok(None);
+        }
+        self.fast_paths.record(FastPath::JoinShardedBuild);
+        Ok(Some(workers))
+    }
+
+    /// Returns the table and the capacity of its overflow lengths.
+    fn build_salted_table<K: Copy + Default + Send, T: Copy + Default + Send + Sync>(
+        &self,
+        shard_workers: Option<usize>,
+        fill_chunk: impl Fn(usize, &mut [K]) + Sync,
+        hash_key: impl Fn(K) -> u64 + Sync,
+        make_entry: impl Fn(usize, K) -> T + Sync,
+    ) -> (SaltedTable<T>, usize) {
+        let (rows, slots, valid) = (self.rows, self.hashed_slots, self.valid);
+        let table = if let Some(workers) = shard_workers {
+            build_salted_sharded(
+                rows, slots, valid, workers, fill_chunk, hash_key, make_entry,
+            )
+        } else {
+            build_salted_serial(rows, slots, valid, fill_chunk, hash_key, make_entry)
+        };
+        let overflow_cap = table.overflow_lens.capacity();
+        (table, overflow_cap)
+    }
+
+    fn build_salted(&self, plan: SaltedPlan, shard_workers: Option<usize>) -> (Storage, usize) {
+        let keys = self.keys;
+        match plan {
+            SaltedPlan::DomainU64(layout) => {
+                let make = |r, v| EntryU64::new(v, r as u32);
+                let (table, cap) = match &layout {
+                    NarrowDomain::SingleInt => self.build_salted_table(
+                        shard_workers,
+                        |start, out| pack_single_u64(&keys[0], start, out),
+                        hash_u64,
+                        make,
+                    ),
+                    NarrowDomain::Integer(fields) => self.build_salted_table(
+                        shard_workers,
+                        |start, out| pack_domain_build(keys, fields, start, out),
+                        hash_u64,
+                        make,
+                    ),
+                };
+                (Storage::DomainU64 { layout, table }, cap)
+            }
+            SaltedPlan::DomainU128(fields) => {
+                let (table, cap) = self.build_salted_table(
+                    shard_workers,
+                    |start, out| pack_domain_build(keys, &fields, start, out),
+                    hash_wide,
+                    |r, v| EntryU128::new(v, r as u32),
+                );
+                (Storage::DomainU128 { fields, table }, cap)
+            }
+            SaltedPlan::Generic => {
+                let (table, cap) = self.build_salted_table(
+                    shard_workers,
+                    |start, out| hashed(keys, start, out),
+                    |h| h,
+                    |r, h| EntryGeneric::new(h, r as u32),
+                );
+                (Storage::Generic { table }, cap)
+            }
+        }
+    }
 }
 
 impl Lookup {
@@ -575,351 +850,44 @@ impl Lookup {
         if let Some(bits) = &valid {
             bits.visit_allocation(&mut visit);
         }
-        let hashed_slots = salted_bucket_count(rows)?;
-        let direct_cost = |slots: usize| {
-            key_bytes
-                .saturating_add(rows.saturating_mul(4))
-                .saturating_add(slots.saturating_mul(4))
+        let mut shape = BuildShape {
+            keys: &keys,
+            valid: valid.as_ref(),
+            rows,
+            matchable_rows,
+            workers,
+            key_bytes,
+            hashed_slots: salted_bucket_count(rows)?,
+            exists_only: matches!(usage, LookupUse::Exists),
+            max_direct_bytes,
+            fast_paths,
+            reserve: &mut reserve,
         };
-        let salted_cost = |slots: usize, entry_width: usize| {
-            key_bytes
-                .saturating_add(slots.saturating_mul(size_of::<u64>()))
-                .saturating_add(matchable_rows.saturating_mul(entry_width))
-        };
-        enum SaltedPlan {
-            DomainU64(NarrowDomain),
-            DomainU128(Vec<DomainField>),
-            Generic,
-        }
-        let plan = if keys.len() == 1 && all_int {
-            let valid_cnt = matchable_rows;
-            let single_stats = compute_domain_bounds(&keys, valid.as_ref(), rows, workers)
-                .map(|bounds| (bounds[0].0, bounds[0].1, valid_cnt));
-            let Some((min, max, valid_cnt)) = single_stats else {
-                return Ok(Self {
-                    keys,
-                    key_types,
-                    null_equals_null: null_equals_null.to_vec(),
-                    storage: Storage::Empty,
-                    rows,
-                    matchable_rows: 0,
-                    unique_single_int: OnceLock::new(),
-                });
-            };
-            // Reuse the bounds that drive direct and hashed lookup selection.
-            // Sparse domains must not pay for a second pass over the keys.
-            if matches!(usage, LookupUse::Exists)
-                && fast_paths.enabled(FastPath::JoinExistenceBitset)
-                && let Some(bytes) =
-                    existence_bitset_bytes(min.abs_diff(max), valid_cnt, max_direct_bytes)
-                && reserve(key_bytes.saturating_add(bytes)).is_ok()
-            {
-                let chunk = rows.div_ceil(workers);
-                let chunks = (0..rows)
-                    .step_by(chunk)
-                    .map(|start| {
-                        IntKeyChunk::new(
-                            IntKeySource::Flat(&keys[0]),
-                            None,
-                            start..start.saturating_add(chunk).min(rows),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(words) =
-                    fill_exact_bitset_chunks(&chunks, (min, max), false, false, workers > 1, None)
-                {
-                    fast_paths.record(FastPath::JoinExistenceBitset);
-                    return Ok(Self::from_int_bitset(
-                        min,
-                        max,
-                        keys[0].data_type(),
-                        Arc::new(words),
-                        rows,
-                        false,
-                    ));
-                }
+        let storage = match shape.select_layout(all_int)? {
+            Layout::Empty => Storage::Empty,
+            Layout::Direct(storage) => storage,
+            Layout::ExistenceBitset { min, max, words } => {
+                let (dt, words) = (keys[0].data_type(), Arc::new(words));
+                return Ok(Self::from_int_bitset(min, max, dt, words, rows, false));
             }
-            let direct = (|| {
-                if !fast_paths.enabled(FastPath::JoinDirectLookup) {
-                    return None;
+            Layout::Salted(plan) => {
+                let retained = shape.salted_bytes(&plan);
+                (shape.reserve)(retained)?;
+                if matches!(
+                    plan,
+                    SaltedPlan::DomainU128(_) | SaltedPlan::DomainU64(NarrowDomain::Integer(_))
+                ) {
+                    fast_paths.record(FastPath::JoinPackedKeys);
                 }
-                let span = i128::from(max) - i128::from(min);
-                let num_slots = (span as u128).checked_add(1)?;
-                let direct_bytes = num_slots.checked_mul(std::mem::size_of::<u32>() as u128)?;
-                if direct_bytes > max_direct_bytes as u128 {
-                    return None;
+                let shard_workers = shape.try_admit_sharded_build(&plan, retained)?;
+                let (storage, overflow_cap) = shape.build_salted(plan, shard_workers);
+                if shard_workers.is_some() || overflow_cap > 0 {
+                    let overflow = overflow_cap.saturating_mul(size_of::<(u32, u32)>());
+                    (shape.reserve)(retained.saturating_add(overflow))?;
                 }
-                let hash_buckets = salted_bucket_count(valid_cnt).ok()? as u128;
-                let hash_bytes = hash_buckets
-                    .saturating_mul(std::mem::size_of::<u64>() as u128)
-                    .saturating_add(
-                        (valid_cnt as u128).saturating_mul(std::mem::size_of::<EntryU64>() as u128),
-                    );
-                // Prefer direct array unconditionally when L1-sized (<= 16 KiB), up to 8x hash
-                // footprint when L2-sized (<= 1 MiB), and up to 2x hash footprint above L2.
-                let use_direct = direct_bytes <= 16_384
-                    || (direct_bytes <= 1_048_576 && direct_bytes <= hash_bytes.saturating_mul(8))
-                    || direct_bytes <= hash_bytes.saturating_mul(2);
-                use_direct.then_some(num_slots as usize)
-            })();
-            if let Some(slots) = direct {
-                // Budget the duplicate links before attempting this layout. Return the unused
-                // portion once uniqueness has been established from the input itself.
-                match reserve(direct_cost(slots)) {
-                    Ok(()) => {
-                        fast_paths.record(FastPath::JoinDirectLookup);
-                        let (buckets, next, distinct) = with_int_slice!(&keys[0], |s| {
-                            build_direct(s, valid.as_ref(), min, slots, workers, valid_cnt)
-                        });
-                        if next.is_empty() {
-                            reserve(key_bytes.saturating_add(slots.saturating_mul(4)))?;
-                        }
-                        return Ok(Self {
-                            keys,
-                            key_types,
-                            null_equals_null: null_equals_null.to_vec(),
-                            storage: Storage::Direct {
-                                min,
-                                max,
-                                distinct,
-                                buckets,
-                                next,
-                            },
-                            rows,
-                            matchable_rows: valid_cnt,
-                            unique_single_int: OnceLock::new(),
-                        });
-                    }
-                    Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            reserve(salted_cost(hashed_slots, size_of::<EntryU64>()))?;
-            SaltedPlan::DomainU64(NarrowDomain::SingleInt)
-        } else if keys.len() >= 2 && all_int {
-            match compute_domain_bounds(&keys, valid.as_ref(), rows, workers) {
-                None => {
-                    return Ok(Self {
-                        keys,
-                        key_types,
-                        null_equals_null: Vec::new(),
-                        storage: Storage::Empty,
-                        rows,
-                        matchable_rows: 0,
-                        unique_single_int: OnceLock::new(),
-                    });
-                }
-                Some(_) if !fast_paths.enabled(FastPath::JoinPackedKeys) => {
-                    reserve(salted_cost(hashed_slots, size_of::<EntryGeneric>()))?;
-                    SaltedPlan::Generic
-                }
-                Some(bounds) => {
-                    let (fields, total_bits) = build_domain_fields(&bounds);
-                    let entry_w = if total_bits > 64 && total_bits <= 128 {
-                        size_of::<EntryU128>()
-                    } else {
-                        size_of::<EntryU64>()
-                    };
-                    reserve(salted_cost(hashed_slots, entry_w))?;
-                    if total_bits <= 128 {
-                        fast_paths.record(FastPath::JoinPackedKeys);
-                    }
-                    if total_bits <= 64 {
-                        SaltedPlan::DomainU64(NarrowDomain::Integer(fields))
-                    } else if total_bits <= 128 {
-                        SaltedPlan::DomainU128(fields)
-                    } else {
-                        SaltedPlan::Generic
-                    }
-                }
-            }
-        } else {
-            reserve(salted_cost(hashed_slots, size_of::<EntryGeneric>()))?;
-            SaltedPlan::Generic
-        };
-        let slots = hashed_slots;
-        let entry_width = match &plan {
-            SaltedPlan::DomainU64(_) => size_of::<EntryU64>(),
-            SaltedPlan::DomainU128(_) => size_of::<EntryU128>(),
-            SaltedPlan::Generic => size_of::<EntryGeneric>(),
-        };
-        let retained = salted_cost(slots, entry_width);
-        let shard_workers = workers.min(MAX_SHARD_WORKERS);
-        let sharded = if fast_paths.enabled(FastPath::JoinShardedBuild)
-            && rows > 131_072
-            && shard_workers > 1
-            && slots >= shard_workers
-            && u32::try_from(slots - 1).is_ok()
-        {
-            let shards = salted_build_shards(slots, shard_workers);
-            let item_bytes = match &plan {
-                SaltedPlan::DomainU64(_) => size_of::<ShardItem<EntryU64>>(),
-                SaltedPlan::DomainU128(_) => size_of::<ShardItem<EntryU128>>(),
-                SaltedPlan::Generic => size_of::<ShardItem<EntryGeneric>>(),
-            };
-            let page_slack = shard_workers
-                .saturating_mul(shards)
-                .saturating_mul(SHARD_PAGE_LEN)
-                .saturating_mul(item_bytes);
-            let workspace = rows
-                .saturating_mul(item_bytes)
-                .saturating_add(page_slack)
-                .saturating_add(
-                    shard_workers
-                        .saturating_mul(shards + 1)
-                        .saturating_mul(4 * size_of::<usize>()),
-                );
-            match reserve(retained.saturating_add(workspace)) {
-                Ok(()) => {
-                    fast_paths.record(FastPath::JoinShardedBuild);
-                    true
-                }
-                Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => false,
-                Err(e) => return Err(e),
-            }
-        } else {
-            false
-        };
-        let (storage, overflow_cap) = match plan {
-            SaltedPlan::DomainU64(NarrowDomain::SingleInt) => {
-                let (directory, overflow_lens, entries) = if sharded {
-                    build_salted_sharded(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        shard_workers,
-                        |start, out| pack_single_u64(&keys[0], start, out),
-                        hash_u64,
-                        |r, v| EntryU64::new(v, r as u32),
-                    )
-                } else {
-                    build_salted_serial(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        |start, out| pack_single_u64(&keys[0], start, out),
-                        hash_u64,
-                        |r, v| EntryU64::new(v, r as u32),
-                    )
-                };
-                let cap = overflow_lens.capacity();
-                (
-                    Storage::DomainU64 {
-                        layout: NarrowDomain::SingleInt,
-                        table: SaltedTable {
-                            directory,
-                            overflow_lens,
-                            entries,
-                        },
-                    },
-                    cap,
-                )
-            }
-            SaltedPlan::DomainU64(NarrowDomain::Integer(fields)) => {
-                let (directory, overflow_lens, entries) = if sharded {
-                    build_salted_sharded(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        shard_workers,
-                        |start, out| pack_domain_build(&keys, &fields, start, out),
-                        hash_u64,
-                        |r, v| EntryU64::new(v, r as u32),
-                    )
-                } else {
-                    build_salted_serial(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        |start, out| pack_domain_build(&keys, &fields, start, out),
-                        hash_u64,
-                        |r, v| EntryU64::new(v, r as u32),
-                    )
-                };
-                let cap = overflow_lens.capacity();
-                (
-                    Storage::DomainU64 {
-                        layout: NarrowDomain::Integer(fields),
-                        table: SaltedTable {
-                            directory,
-                            overflow_lens,
-                            entries,
-                        },
-                    },
-                    cap,
-                )
-            }
-            SaltedPlan::DomainU128(fields) => {
-                let (directory, overflow_lens, entries) = if sharded {
-                    build_salted_sharded(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        shard_workers,
-                        |start, out| pack_domain_build(&keys, &fields, start, out),
-                        hash_wide,
-                        |r, v| EntryU128::new(v, r as u32),
-                    )
-                } else {
-                    build_salted_serial(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        |start, out| pack_domain_build(&keys, &fields, start, out),
-                        hash_wide,
-                        |r, v| EntryU128::new(v, r as u32),
-                    )
-                };
-                let cap = overflow_lens.capacity();
-                (
-                    Storage::DomainU128 {
-                        fields,
-                        table: SaltedTable {
-                            directory,
-                            overflow_lens,
-                            entries,
-                        },
-                    },
-                    cap,
-                )
-            }
-            SaltedPlan::Generic => {
-                let (directory, overflow_lens, entries) = if sharded {
-                    build_salted_sharded(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        shard_workers,
-                        |start, out| hashed(&keys, start, out),
-                        |h| h,
-                        |r, h| EntryGeneric::new(h, r as u32),
-                    )
-                } else {
-                    build_salted_serial(
-                        rows,
-                        slots,
-                        valid.as_ref(),
-                        |start, out| hashed(&keys, start, out),
-                        |h| h,
-                        |r, h| EntryGeneric::new(h, r as u32),
-                    )
-                };
-                let cap = overflow_lens.capacity();
-                (
-                    Storage::Generic {
-                        table: SaltedTable {
-                            directory,
-                            overflow_lens,
-                            entries,
-                        },
-                    },
-                    cap,
-                )
+                storage
             }
         };
-        if sharded || overflow_cap > 0 {
-            reserve(retained.saturating_add(overflow_cap.saturating_mul(size_of::<(u32, u32)>())))?;
-        }
         Ok(Self {
             keys,
             key_types,
