@@ -1,6 +1,5 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
-assertion_line: 716
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -18,7 +17,7 @@ Limit: skip=0, fetch=Some(5)
             └─ TableScan: dead_c projection=[*]
 
 == Optimization Passes ==
-[main iter 0] FilterMerge (APPLIED) [verify: ok]
+[main iter 0] Canonicalize (APPLIED) [verify: ok]
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Project: [k]

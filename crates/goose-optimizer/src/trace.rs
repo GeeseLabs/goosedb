@@ -857,13 +857,6 @@ pub(crate) fn diagnose_why_not(
                 "no compatible join of same-table aggregates matched merge preconditions".to_owned()
             }
         }
-        Some(BuiltinRuleId::FilterMerge) => {
-            if inv.adjacent_filters == 0 {
-                "no adjacent Filter(Filter(..)) nodes to merge".to_owned()
-            } else {
-                "adjacent filters not eligible for merge".to_owned()
-            }
-        }
         Some(BuiltinRuleId::JoinReductions) => {
             if inv.joins == 0 {
                 "no Join nodes in plan".to_owned()
@@ -917,7 +910,7 @@ pub(crate) fn diagnose_why_not(
                 )
             }
         }
-        Some(BuiltinRuleId::ProjectionPruning | BuiltinRuleId::FinalProjectionPruning) => {
+        Some(BuiltinRuleId::ProjectionPruning) => {
             "no unused, infallible output can be removed".to_owned()
         }
         Some(BuiltinRuleId::ExistentialSelfJoin) => {
@@ -938,13 +931,6 @@ pub(crate) fn diagnose_why_not(
                     "{} Limit node(s) already at lowest valid pushdown boundary",
                     inv.limits
                 )
-            }
-        }
-        Some(BuiltinRuleId::PruneGroupByKeys) => {
-            if inv.aggregates == 0 {
-                "no Aggregate nodes in plan".to_owned()
-            } else {
-                "no functionally determined GROUP BY keys found".to_owned()
             }
         }
         Some(BuiltinRuleId::RedundantElimination) => {

@@ -192,7 +192,7 @@ fn push(
             }
             // Pulling a non-widening column-only projection above a membership join never
             // avoids expression computation and widens the probe payload (fighting
-            // `FinalProjectionPruning`).
+            // `ProjectionPruning`).
             let pure_columns = exprs.len() <= source.len()
                 && exprs.iter().all(|e| matches!(e, Expr::Column { .. }));
             if pure_columns {

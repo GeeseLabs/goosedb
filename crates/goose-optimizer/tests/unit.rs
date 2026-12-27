@@ -26,7 +26,6 @@ mod unit {
     mod disjunction;
     mod equivalence;
     mod existential;
-    mod filter_merge;
     mod generalization;
     mod intersect_inputs;
     mod join_and_cardinality;

@@ -14,7 +14,7 @@
 
 //! Regression tests for:
 //! - Capped FK NDV not erasing filtered PK dimension selectivity in join cardinality estimation
-//! - Constant & constraint propagation through `ANY_VALUE`/`MIN`/`MAX` after `PruneGroupByKeys`
+//! - Constant & constraint propagation through `ANY_VALUE`/`MIN`/`MAX`
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
@@ -232,14 +232,13 @@ fn properties_propagate_constants_and_non_null_through_min_max_any_value() {
 }
 
 #[test]
-fn pruned_constant_any_value_propagates_across_left_join_including_fallible_target() {
+fn constant_any_value_propagates_across_left_join_including_fallible_target() {
     // Models the DS78 pattern:
-    //   ss = (SELECT d_year AS ss_sold_year, ss_item, SUM(ss_qty)
-    //         FROM ss_fact WHERE d_year = 2000 GROUP BY d_year, ss_item)
+    //   ss = (SELECT ANY_VALUE(d_year) AS ss_sold_year, ss_item, SUM(ss_qty)
+    //         FROM ss_fact WHERE d_year = 2000 GROUP BY ss_item)
     //   ws = (SELECT ws_year, ws_item, 100 / ws_qty AS ratio FROM ws_fact)
     //   SELECT ... FROM ss LEFT JOIN ws ON ss_sold_year = ws_year AND ss_item = ws_item
     //
-    // PruneGroupByKeys moves constant `d_year` into `ANY_VALUE(d_year)`.
     // Even when `ws` contains a fallible division (`target_infallible == false`),
     // `constraints()` must still descend through `ANY_VALUE(d_year)` and push
     // `ws_year = 2000` into `ws_fact`.
@@ -254,18 +253,21 @@ fn pruned_constant_any_value_propagates_across_left_join_including_fallible_targ
         input: Box::new(ss_scan),
         predicate: binary(col_ref(&ss_year), BinaryOp::Eq, lit(2000_i32)),
     };
-    let ss_out_year = bind("ss_sold_year", DataType::Int32, false);
+    let ss_out_year = bind("ss_sold_year", DataType::Int32, true);
     let ss_out_item = bind("ss_out_item", DataType::Int64, false);
     let ss_sum = bind("ss_sum", DataType::Int64, true);
     let ss_agg = LogicalPlan::Aggregate {
         input: Box::new(ss_filtered),
-        group_exprs: vec![col_ref(&ss_year), col_ref(&ss_item)],
+        group_exprs: vec![col_ref(&ss_item)],
         grouping_sets: vec![],
-        aggr_exprs: vec![sum(col_ref(&ss_qty))],
+        aggr_exprs: vec![
+            agg_expr(AggFunc::AnyValue, col_ref(&ss_year), DataType::Int32, None),
+            sum(col_ref(&ss_qty)),
+        ],
         default_groups: vec![],
         schema: Schema::new(vec![
-            ss_out_year.clone(),
             ss_out_item.clone(),
+            ss_out_year.clone(),
             ss_sum.clone(),
         ]),
     };
@@ -295,8 +297,8 @@ fn pruned_constant_any_value_propagates_across_left_join_including_fallible_targ
     let mut ws_item_out = ws_item.clone();
     ws_item_out.nullable = true;
     let join_schema = Schema::new(vec![
-        ss_out_year.clone(),
         ss_out_item.clone(),
+        ss_out_year.clone(),
         ss_sum,
         ws_year_out,
         ws_item_out,

@@ -35,42 +35,18 @@ use crate::OptimizerRule;
 
 /// Top-down column pruning: tracks required column keys (`ColumnId` when bound) from root to
 /// leaves, pruning unused `Project` outputs and populating `TableScan.projection`.
-/// When `narrow_payloads` is `true`, also installs narrow exchange payload projections after
-/// join reordering reaches its fixed point.
+/// Join inputs also get narrow payload projections, so exchanges carry only the columns their
+/// consumers read.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ProjectionPruning {
-    pub narrow_payloads: bool,
-}
-
-impl ProjectionPruning {
-    pub const fn new() -> Self {
-        Self {
-            narrow_payloads: false,
-        }
-    }
-
-    pub(crate) const fn final_pass() -> Self {
-        Self {
-            narrow_payloads: true,
-        }
-    }
-}
+pub struct ProjectionPruning;
 
 impl OptimizerRule for ProjectionPruning {
     fn name(&self) -> &'static str {
-        if self.narrow_payloads {
-            "FinalProjectionPruning"
-        } else {
-            "ProjectionPruning"
-        }
+        "ProjectionPruning"
     }
 
     fn builtin_id(&self) -> Option<BuiltinRuleId> {
-        Some(if self.narrow_payloads {
-            BuiltinRuleId::FinalProjectionPruning
-        } else {
-            BuiltinRuleId::ProjectionPruning
-        })
+        Some(BuiltinRuleId::ProjectionPruning)
     }
 
     fn optimize_with_memo_id(
@@ -80,13 +56,12 @@ impl OptimizerRule for ProjectionPruning {
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        prune_output(plan, self.narrow_payloads, Some(root_id), memo)
+        prune_output(plan, Some(root_id), memo)
     }
 }
 
 fn prune_output(
     plan: LogicalPlan,
-    join_payloads: bool,
     root_id: Option<PlanId>,
     memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
@@ -105,17 +80,16 @@ fn prune_output(
             .filter(|id| id.is_bound())
             .collect()
     };
-    prune_node_with_memo(plan, &required, join_payloads, root_id, memo)
+    prune_node_with_memo(plan, &required, root_id, memo)
 }
 
 #[cfg(feature = "test-utils")]
 pub(crate) fn prune_node(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
-    join_payloads: bool,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let mut memo = PlanMemo::new();
-    let (plan, changed, _) = prune_node_with_memo(plan, required, join_payloads, None, &mut memo)?;
+    let (plan, changed, _) = prune_node_with_memo(plan, required, None, &mut memo)?;
     Ok((plan, changed))
 }
 
@@ -143,7 +117,6 @@ fn contains_left_or_right_join(plan: &LogicalPlan) -> bool {
 fn prune_node_with_memo(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
-    join_payloads: bool,
     root_id: Option<PlanId>,
     memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
@@ -169,7 +142,6 @@ fn prune_node_with_memo(
         _ => contains_left_or_right_join(&plan),
     };
     let state = PruneState {
-        join_payloads,
         uses: uses.slots,
         projections: HashMap::new(),
         scope: ScopeId::EMPTY,
@@ -247,7 +219,6 @@ fn producer_keys(schema: &Schema, slots: Option<&HashSet<usize>>) -> HashSet<Col
 
 #[derive(Clone)]
 struct PruneState {
-    join_payloads: bool,
     uses: HashMap<u64, HashSet<usize>>,
     /// Producer width before pruning and the slots it retained.
     projections: HashMap<u64, (usize, Vec<usize>)>,
@@ -720,16 +691,14 @@ fn prune_join_input(
     memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
     let (plan, changed, inner_id) = prune_with_id(plan, required, uses, orig_id, memo)?;
-    if uses.join_payloads
-        && matches!(
-            plan,
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
-                ..
-            } | LogicalPlan::TableScan(_)
-                | LogicalPlan::Filter { .. }
-        )
-    {
+    if matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
+            ..
+        } | LogicalPlan::TableScan(_)
+            | LogicalPlan::Filter { .. }
+    ) {
         let schema_arc = inner_id.map(|id| memo.schema_of(id));
         let schema = match &schema_arc {
             Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
@@ -763,11 +732,6 @@ fn prune_with_id(
     orig_id: Option<PlanId>,
     memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-    let skip_tag = if uses.join_payloads {
-        crate::SUBTREE_PRUNE_ALL_PAYLOAD
-    } else {
-        crate::SUBTREE_PRUNE_ALL_NORMAL
-    };
     let can_memo_all = orig_id.is_some_and(|id| {
         !memo.features_of(id).intersects(
             PlanFeatures::HAS_CTE
@@ -783,7 +747,7 @@ fn prune_with_id(
     });
     if can_memo_all
         && let Some(id) = orig_id
-        && memo.is_subtree_fixed(id, ScopeId::EMPTY, skip_tag)
+        && memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL)
     {
         return Ok((plan, false, Some(id)));
     }
@@ -792,7 +756,7 @@ fn prune_with_id(
         && can_memo_all
         && let Some(id) = orig_id
     {
-        memo.mark_subtree_fixed(id, ScopeId::EMPTY, skip_tag);
+        memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_PRUNE_ALL);
     }
     Ok((out, changed, out_id))
 }

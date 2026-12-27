@@ -783,7 +783,7 @@ fn unused_outer_join_requires_proof_on_every_fanout_path() {
                 None,
             );
             let query = project(outer, vec![col("a")]);
-            let (plan, _) = ProjectionPruning::new().optimize(query).unwrap();
+            let (plan, _) = ProjectionPruning.optimize(query).unwrap();
             assert_eq!(
                 count_nodes(&plan, |p| matches!(p, LogicalPlan::Join { .. })),
                 if one_build { 0 } else { 2 },

@@ -24,11 +24,14 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::domain::ProvenDomain;
+use goose_ir::lit;
 use goose_ir::memo::CteEnv;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::MAX_DOMAIN_RANGES;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::column_slot;
@@ -40,8 +43,8 @@ use super::expr::canonicalize_conjunct_list_lazy;
 use super::expr::canonicalize_expr_with_lazy_index;
 use super::expr::check_expr_canonical;
 use super::expr::compatible_cmp_types;
-use crate::rules::filter_merge::collapse_literal_filter;
 use crate::support::bindings::memo_node_expr_schema;
+use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::scan_schema;
 use crate::support::bindings::skip_trivial_expr_node;
@@ -92,6 +95,72 @@ fn plan_node_may_need_bounds(plan: &LogicalPlan) -> bool {
         }
         _ => false,
     }
+}
+
+/// Reduces a filter whose two sides constrain one column to a single equivalent predicate.
+/// Only a complete filter can discard UNKNOWN. Leave subexpressions, including the
+/// operands of NOT and OR, intact even when their TRUE sets are empty.
+pub(crate) fn simplify_filter_domain(predicate: &Expr, schema: &Schema) -> Option<Expr> {
+    let Expr::BinaryExpr {
+        left, op, right, ..
+    } = predicate
+    else {
+        return None;
+    };
+    if !op.is_logical() {
+        return None;
+    }
+    let (i, a) = ProvenDomain::from_predicate(left, schema)?;
+    let (j, b) = ProvenDomain::from_predicate(right, schema)?;
+    if i != j || a.ranges().len() > MAX_DOMAIN_RANGES || b.ranges().len() > MAX_DOMAIN_RANGES {
+        return None;
+    }
+    let d = if *op == BinaryOp::And {
+        a.intersect(&b)
+    } else {
+        a.union(&b)
+    };
+    if d.is_empty() {
+        return Some(lit(false));
+    }
+    if let Some(v) = d.singleton_literal() {
+        return Some(resolved_col_ref(schema, i)?.eq(Expr::Literal(v)));
+    }
+    // When both sides prove the same domain, keep a single predicate such as an IN list
+    // instead of a pair of bounds.
+    let left_is_pair = matches!(left.as_ref(), Expr::BinaryExpr { op, .. } if op.is_logical());
+    if d == b && (d != a || left_is_pair) {
+        Some((**right).clone())
+    } else if d == a {
+        Some((**left).clone())
+    } else {
+        None
+    }
+}
+
+/// Collapses a `Filter` whose predicate is a boolean/null literal or an inverted `BETWEEN`
+/// range into either its child plan or an empty `Values` relation.
+fn collapse_literal_filter(
+    input: &mut LogicalPlan,
+    predicate: &Expr,
+    child_id: PlanId,
+    memo: &mut PlanMemo,
+    contradictory: bool,
+) -> Option<(LogicalPlan, PlanId)> {
+    if matches!(predicate, Expr::Literal(ScalarValue::Boolean(true))) {
+        return Some((input.take(), child_id));
+    }
+    if matches!(
+        predicate,
+        Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
+    ) || contradictory
+    {
+        let in_schema = memo.schema_of(child_id);
+        let empty_plan = LogicalPlan::empty((*in_schema).clone());
+        let out_id = memo.intern_with_children(&empty_plan, &[]);
+        return Some((empty_plan, out_id));
+    }
+    None
 }
 
 pub(super) fn canonicalize_plan_node_lazy(
@@ -196,6 +265,10 @@ pub(super) fn canonicalize_plan_node_lazy(
                 changed = true;
             }
             let in_schema = memo.schema_of(cur_cid);
+            while let Some(reduced) = simplify_filter_domain(predicate, &in_schema) {
+                *predicate = reduced;
+                changed = true;
+            }
             let contradictory_between = is_contradictory_filter_between(predicate, &in_schema);
             if let Some((collapsed, out_id)) =
                 collapse_literal_filter(input, predicate, cur_cid, memo, contradictory_between)

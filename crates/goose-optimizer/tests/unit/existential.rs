@@ -26,67 +26,6 @@ use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::count_nodes;
 
 #[test]
-fn deduplicates_large_unprojected_join_side_under_intersect() {
-    let sales = LogicalPlan::TableScan(TableScanSpec::new(
-        "sales",
-        Schema::new(vec![Field::new("s_item_sk", DataType::Int32, false)]),
-    ));
-    let item = LogicalPlan::TableScan(TableScanSpec::new(
-        "item",
-        Schema::new(vec![
-            Field::new("i_item_sk", DataType::Int32, false),
-            Field::new("i_brand_id", DataType::Int32, true),
-        ]),
-    ));
-    let branch = || {
-        let join = LogicalPlan::Join {
-            schema: sales.schema().merge(&item.schema()),
-            left: Box::new(sales.clone()),
-            right: Box::new(item.clone()),
-            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            condition: Some(col("s_item_sk").eq(col("i_item_sk"))),
-        };
-        LogicalPlan::Project {
-            input: Box::new(join),
-            exprs: vec![col("i_brand_id")],
-            schema: Schema::new(vec![Field::new("i_brand_id", DataType::Int32, true)]),
-        }
-    };
-    let left = branch();
-    let right = branch();
-    let ls = left.schema();
-    let rs = right.schema();
-    let intersect =
-        goose_ir::test_support::bind_test_plan(LogicalPlan::distinct(LogicalPlan::Join {
-            left: Box::new(left),
-            right: Box::new(right),
-            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-            condition: Some(goose_ir::binary(
-                goose_ir::col_ref(ls.field(0)),
-                goose_ir::BinaryOp::IsNotDistinctFrom,
-                goose_ir::col_ref(rs.field(0)),
-            )),
-            schema: ls,
-        }));
-    let stats = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]);
-    let unique = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]).with_ndvs([(
-        "sales",
-        "s_item_sk",
-        50_000_000,
-    )]);
-    for (provider, expected) in [(stats, 3), (unique, 1)] {
-        let (plan, changed) = ExistentialSelfJoin
-            .optimize_with_stats(intersect.clone(), Some(&provider))
-            .unwrap();
-        assert!(expected == 1 || changed);
-        assert_eq!(
-            count_nodes(&plan, LogicalPlan::is_distinct_aggregate),
-            expected
-        );
-    }
-}
-
-#[test]
 fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
     let item = LogicalPlan::TableScan(TableScanSpec::new(
         "item",
@@ -162,7 +101,7 @@ fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
     assert_eq!(on[0].1.to_string(), "ss_item_sk");
 
     // Post-`JoinReorder` shape: `Aggregate -> Project -> Join(Inner, left=sales, right=dim)`
-    // where `Project` still carries unused `ss_item_sk` before `FinalProjectionPruning`.
+    // where `Project` still carries unused `ss_item_sk` before `ProjectionPruning`.
     let proj_schema = Schema::new(vec![
         Field::new("i_item_id", DataType::Utf8, false),
         Field::new("ss_item_sk", DataType::Int32, false),

@@ -81,3 +81,71 @@ ORDER BY k NULLS LAST, qty NULLS LAST
 Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Filter: (qty NOT BETWEEN 10 AND 5)
    └─ TableScan: fact projection=[k, qty], filters=[(qty NOT BETWEEN 10 AND 5)]
+
+
+== positive_redundant_range_conjunction_simplified
+SELECT k, qty
+FROM fact
+WHERE qty > 5 AND qty > 2
+ORDER BY k, qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Filter: (qty > 5)
+   └─ TableScan: fact projection=[k, qty], filters=[(qty > 5)]
+
+
+== positive_singleton_range_collapsed_to_equality
+SELECT k, qty
+FROM fact
+WHERE qty >= 5 AND qty <= 5
+ORDER BY k, qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, 5 AS qty]
+   └─ Filter: (qty = 5)
+      └─ TableScan: fact projection=[k, qty], filters=[(qty = 5)]
+
+
+== positive_contradictory_range_simplified_to_false
+SELECT k, qty
+FROM fact
+WHERE qty > 10 AND qty < 5
+ORDER BY k, qty
+---- optimized
+Values: 0 rows, schema=[k: Int32, qty: Int64]
+
+
+== positive_tautological_true_filter_removed
+SELECT k, qty
+FROM fact
+WHERE true
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ TableScan: fact projection=[k, qty]
+
+
+== negative_independent_column_predicates_unchanged
+SELECT k, qty
+FROM fact
+WHERE flag = 1 AND qty > 5
+ORDER BY k, qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty]
+   └─ Filter: ((flag = 1) AND (qty > 5))
+      └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1), (qty > 5)]
+
+
+== negative_limit_barrier_blocks_filter_merging
+SELECT id, val
+FROM (SELECT id, val FROM metrics WHERE flag = 1 ORDER BY id LIMIT 3) t
+WHERE val > 10
+ORDER BY id
+---- optimized
+Filter: (val > 10)
+└─ Limit: skip=0, fetch=Some(3)
+   └─ Sort: [id ASC NULLS LAST]
+      └─ Project: [id, val]
+         └─ Filter: (flag = 1)
+            └─ TableScan: metrics projection=[id, val, flag], filters=[(flag = 1)]

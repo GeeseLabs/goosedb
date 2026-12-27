@@ -1402,7 +1402,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     );
 
     // Stronger existing date bound below DATE_ADD('day', 1, d) must suppress weaker
-    // inferred bound and reach a fixed point across EquivalencePropagation + FilterMerge.
+    // inferred bound and reach a fixed point across EquivalencePropagation + Canonicalize.
     let dt_l = LogicalPlan::TableScan(TableScanSpec::new(
         "dt_l",
         Schema::new(vec![Field::new("d", DataType::Date32, true)]),

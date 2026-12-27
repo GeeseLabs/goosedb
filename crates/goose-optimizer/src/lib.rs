@@ -47,12 +47,10 @@ pub use verify::verify_plan_invariants;
 
 use crate::rules::Canonicalize;
 use crate::rules::ConstantFolding;
-use crate::rules::FilterMerge;
 use crate::rules::JoinReorder;
 use crate::rules::LimitPushdown;
 use crate::rules::PredicatePushdown;
 use crate::rules::ProjectionPruning;
-use crate::rules::PruneGroupByKeys;
 use crate::rules::RedundantElimination;
 use crate::verify::Phase;
 use crate::verify::RuleChecks;
@@ -68,12 +66,9 @@ pub(crate) const SUBTREE_PREDICATE_PUSHDOWN_NOINV: u8 = 6;
 pub(crate) const SUBTREE_EQUIV_INV: u8 = 7;
 pub(crate) const SUBTREE_EXISTENTIAL_TRUE: u8 = 8;
 pub(crate) const SUBTREE_EXISTENTIAL_FALSE: u8 = 9;
-pub(crate) const SUBTREE_FILTER_MERGE: u8 = 10;
-pub(crate) const SUBTREE_PRUNE_ALL_NORMAL: u8 = 11;
-pub(crate) const SUBTREE_PRUNE_ALL_PAYLOAD: u8 = 12;
+pub(crate) const SUBTREE_PRUNE_ALL: u8 = 11;
 pub(crate) const SUBTREE_SHARED_CTE_FILTERS: u8 = 13;
 pub(crate) const SUBTREE_FUSE_AGGREGATES: u8 = 14;
-pub(crate) const SUBTREE_PRUNE_GROUP_KEYS: u8 = 15;
 
 pub(crate) const FACT_INFALLIBLE: u8 = 1;
 pub(crate) const FACT_STRUCT_INFALLIBLE: u8 = 2;
@@ -90,7 +85,6 @@ pub enum BuiltinRuleId {
     InlineCte,
     ConstantFolding,
     MergeSameTableAggregates,
-    FilterMerge,
     Canonicalize,
     JoinReductions,
     EquivalencePropagation,
@@ -105,11 +99,9 @@ pub enum BuiltinRuleId {
     IntersectInputs,
     PreReorderCommonSubplans,
     CommonSubplans,
-    FinalProjectionPruning,
     NarrowJoinProject,
     EagerDistinctPushdown,
     JoinReorder,
-    PruneGroupByKeys,
     ReorderWindows,
 }
 
@@ -121,7 +113,6 @@ impl BuiltinRuleId {
             Self::InlineCte => 2,
             Self::ConstantFolding => 3,
             Self::MergeSameTableAggregates => 4,
-            Self::FilterMerge => 5,
             Self::Canonicalize => 6,
             Self::JoinReductions => 7,
             Self::EquivalencePropagation => 8,
@@ -136,11 +127,9 @@ impl BuiltinRuleId {
             Self::IntersectInputs => 17,
             Self::PreReorderCommonSubplans => 18,
             Self::CommonSubplans => 19,
-            Self::FinalProjectionPruning => 20,
             Self::NarrowJoinProject => 21,
             Self::EagerDistinctPushdown => 22,
             Self::JoinReorder => 23,
-            Self::PruneGroupByKeys => 24,
             Self::ReorderWindows => 25,
         }
     }
@@ -164,7 +153,6 @@ impl BuiltinRuleId {
                 features.contains(PlanFeatures::HAS_AGGREGATE)
                     && features.contains(PlanFeatures::HAS_JOIN)
             }
-            Self::FilterMerge => features.intersects(PlanFeatures::HAS_FILTER),
             Self::LimitPushdown => {
                 features.intersects(PlanFeatures::HAS_LIMIT.union(PlanFeatures::HAS_JOIN))
             }
@@ -175,9 +163,7 @@ impl BuiltinRuleId {
             | Self::JoinReorder => features.intersects(PlanFeatures::HAS_JOIN),
             Self::PredicatePushdown => features
                 .intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION)),
-            Self::GroupedMembership | Self::PruneGroupByKeys => {
-                features.intersects(PlanFeatures::HAS_AGGREGATE)
-            }
+            Self::GroupedMembership => features.intersects(PlanFeatures::HAS_AGGREGATE),
             Self::EagerDistinctPushdown => {
                 features.contains(PlanFeatures::HAS_AGGREGATE)
                     && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
@@ -187,7 +173,6 @@ impl BuiltinRuleId {
             | Self::Canonicalize
             | Self::EquivalencePropagation
             | Self::ProjectionPruning
-            | Self::FinalProjectionPruning
             | Self::RedundantElimination
             | Self::PreReorderCommonSubplans
             | Self::CommonSubplans => true,
@@ -342,43 +327,28 @@ const PRE_REORDER_COMMON_SUBPLANS: rules::common_subplans::CommonSubplans =
     rules::common_subplans::CommonSubplans::pre_reorder();
 const POST_LAYOUT_COMMON_SUBPLANS: rules::common_subplans::CommonSubplans =
     rules::common_subplans::CommonSubplans::new();
-const FINAL_PROJECTION_PRUNING: ProjectionPruning = ProjectionPruning::final_pass();
 
 const PRE_REORDER_STRUCTURAL_RULES: &[&dyn OptimizerRule] = &[
     &rules::grouped_membership::GroupedMembership,
     &rules::intersect_inputs::IntersectInputs,
     &PRE_REORDER_COMMON_SUBPLANS,
-    &rules::shared_cte_filters::SharedCteFilters,
 ];
 
 const PRE_REORDER_NARROW_RULES: &[&dyn OptimizerRule] =
-    &[&FINAL_PROJECTION_PRUNING, &RedundantElimination];
+    &[&ProjectionPruning, &RedundantElimination];
 
-const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[
-    &PredicatePushdown,
-    &rules::join_reductions::JoinReductions,
-    &rules::existential::ExistentialSelfJoin,
-    &PredicatePushdown,
-];
+const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[&rules::join_reductions::JoinReductions];
 
-const POST_LAYOUT_CTE_RULES: &[&dyn OptimizerRule] = &[
-    &POST_LAYOUT_COMMON_SUBPLANS,
-    &rules::shared_cte_filters::SharedCteFilters,
-];
+const POST_LAYOUT_CTE_RULES: &[&dyn OptimizerRule] = &[&POST_LAYOUT_COMMON_SUBPLANS];
 
 const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] =
-    &[&FINAL_PROJECTION_PRUNING, &RedundantElimination];
+    &[&ProjectionPruning, &RedundantElimination];
 
 const POST_LAYOUT_NARROW_JOIN_PROJECT: &[&dyn OptimizerRule] =
     &[&rules::narrow_join_project::NarrowJoinProject];
 
 const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
-
-const NARROW_FOLLOWUP_PROBE: &[&dyn OptimizerRule] = &[
-    &rules::EquivalencePropagation,
-    &rules::existential::ExistentialSelfJoin,
-];
 
 fn verify_each_default() -> bool {
     match GlobalContext::global()
@@ -412,11 +382,10 @@ impl Optimizer {
             ],
             // Stage 2: Main RBO/CBO fixed-point without CommonSubplans CTE barriers.
             rules: vec![
-                Box::new(rules::SubqueryDecorrelation),
+                // Folding a CTE's predicates can turn it into a repeatable scan after Stage 1.
                 Box::new(rules::InlineCte),
                 Box::new(ConstantFolding),
                 Box::new(rules::MergeSameTableAggregates),
-                Box::new(FilterMerge),
                 Box::new(Canonicalize),
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),
@@ -424,10 +393,9 @@ impl Optimizer {
                 Box::new(rules::shared_cte_filters::SharedCteFilters),
                 Box::new(rules::WindowTopNPushdown),
                 Box::new(rules::ReorderWindows),
-                Box::new(ProjectionPruning::new()),
+                Box::new(ProjectionPruning),
                 Box::new(rules::existential::ExistentialSelfJoin),
                 Box::new(LimitPushdown),
-                Box::new(PruneGroupByKeys),
                 Box::new(RedundantElimination),
             ],
             max_iterations: 8,
@@ -1028,26 +996,15 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 }
             }
         }
-        // Stage 2 + 3: budgeted fixpoint across Main and structural PreReorder rules so
-        // pre-reorder rewrites (e.g. GroupedMembership, IntersectInputs, SharedCteFilters)
-        // immediately expose follow-up Main simplifications before JoinReorder.
-        let mut next_iter = 0usize;
-        let max_rounds = if self.optimizer.topology.is_some() && self.optimizer.max_iterations > 0 {
-            MAX_STAGE_ROUNDS
-        } else {
-            1
-        };
-        for round in 0..max_rounds {
-            let (next, _, iter_after, halted) =
-                self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
-            plan = next;
-            next_iter = iter_after;
-            if halted {
-                return Ok((plan, current_id, next_iter, true));
-            }
-            if self.optimizer.topology.is_none() {
-                break;
-            }
+        // Stage 2: Main fixpoint.
+        let (next, _, mut next_iter, halted) = self.run_main_fixpoint(plan, &mut current_id, 0)?;
+        plan = next;
+        if halted {
+            return Ok((plan, current_id, next_iter, true));
+        }
+        // Stage 3: structural PreReorder rules (GroupedMembership, IntersectInputs, non-join
+        // CommonSubplans), followed by one Main cleanup of the simplifications they expose.
+        if self.optimizer.topology.is_some() {
             let (next, pre_changed, _, halted) = self.apply_rules(
                 plan,
                 &mut current_id,
@@ -1059,8 +1016,14 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
             if halted {
                 return Ok((plan, current_id, next_iter, true));
             }
-            if !pre_changed || round + 1 == max_rounds {
-                break;
+            if pre_changed {
+                let (next, _, iter_after, halted) =
+                    self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
+                plan = next;
+                next_iter = iter_after;
+                if halted {
+                    return Ok((plan, current_id, next_iter, true));
+                }
             }
         }
         // Admission and execution must see the same materialized scans and projected widths,
@@ -1068,7 +1031,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
         // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
         // freeze an unselective fact-dimension prefix across selective dimensions.
         if self.optimizer.topology.is_some() {
-            let (next, pre_narrow_changed, _, halted) = self.apply_rules(
+            let (next, _, _, halted) = self.apply_rules(
                 plan,
                 &mut current_id,
                 PRE_REORDER_NARROW_RULES,
@@ -1078,33 +1041,6 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
             plan = next;
             if halted {
                 return Ok((plan, current_id, next_iter, true));
-            }
-            if pre_narrow_changed {
-                let mut need_main = !self.optimizer.disabled_rules.is_empty();
-                if !need_main {
-                    let (next, probe_changed, _, halted) = self.apply_rules(
-                        plan,
-                        &mut current_id,
-                        NARROW_FOLLOWUP_PROBE,
-                        OptimizerStage::Main,
-                        next_iter,
-                    )?;
-                    plan = next;
-                    next_iter += 1;
-                    if halted {
-                        return Ok((plan, current_id, next_iter, true));
-                    }
-                    need_main = probe_changed;
-                }
-                if need_main {
-                    let (next, _, iter_after, halted) =
-                        self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
-                    plan = next;
-                    next_iter = iter_after;
-                    if halted {
-                        return Ok((plan, current_id, next_iter, true));
-                    }
-                }
             }
         }
         Ok((plan, current_id, next_iter, false))
@@ -1225,8 +1161,9 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                         return Ok((plan, true));
                     }
                     // Reordering exposes new join inputs for predicate, membership, and
-                    // existential placement. Revisit those rules and fold any new constants
-                    // or canonical forms before layout rules run.
+                    // existential placement. Reduce joins and fold the restored column order,
+                    // then return to Main so layout rules see pushed predicates and canonical
+                    // forms. Only a change beyond that column cleanup warrants another search.
                     if changed {
                         next_iter += 1;
                         let (next, post_reorder_changed, _, halted) = self.apply_rules(
@@ -1240,16 +1177,25 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                         if halted {
                             return Ok((plan, true));
                         }
-                        if post_reorder_changed {
-                            let (next, _, iter_after, halted) =
-                                self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
-                            plan = next;
-                            next_iter = iter_after;
-                            if halted {
-                                return Ok((plan, true));
-                            }
-                            needs_another_round = true;
+                        let (next, _, _, halted) = self.apply_rules(
+                            plan,
+                            &mut current_id,
+                            POST_LAYOUT_NARROW_RULES,
+                            OptimizerStage::PostReorder,
+                            next_iter,
+                        )?;
+                        plan = next;
+                        if halted {
+                            return Ok((plan, true));
                         }
+                        let (next, main_changed, iter_after, halted) =
+                            self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
+                        plan = next;
+                        next_iter = iter_after;
+                        if halted {
+                            return Ok((plan, true));
+                        }
+                        needs_another_round = post_reorder_changed || main_changed;
                     }
                 }
                 // Lift shared inner-join subplans and apply post-layout payload/distinct
@@ -1267,7 +1213,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 if halted {
                     return Ok((plan, true));
                 }
-                let (next, narrow_prune_changed, _, halted) = self.apply_rules(
+                let (next, _, _, halted) = self.apply_rules(
                     plan,
                     &mut current_id,
                     POST_LAYOUT_NARROW_RULES,
@@ -1301,17 +1247,6 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                     if halted {
                         return Ok((plan, true));
                     }
-                    let (next, _, _, halted) = self.apply_rules(
-                        plan,
-                        &mut current_id,
-                        POST_LAYOUT_NARROW_JOIN_PROJECT,
-                        OptimizerStage::PostLayout,
-                        layout_iter,
-                    )?;
-                    plan = next;
-                    if halted {
-                        return Ok((plan, true));
-                    }
                 }
                 let (next, eager_changed, _, halted) = self.apply_rules(
                     plan,
@@ -1324,52 +1259,26 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 if halted {
                     return Ok((plan, true));
                 }
-                let layout_structural = cte_changed || narrow_changed || eager_changed;
-                let mut need_post_main = layout_structural
-                    || (narrow_prune_changed && !self.optimizer.disabled_rules.is_empty());
-                let mut probe_changed = false;
-                if !need_post_main && narrow_prune_changed {
-                    let (next, changed, _, halted) = self.apply_rules(
-                        plan,
-                        &mut current_id,
-                        NARROW_FOLLOWUP_PROBE,
-                        OptimizerStage::Main,
-                        layout_iter,
-                    )?;
-                    plan = next;
-                    if halted {
-                        return Ok((plan, true));
-                    }
-                    probe_changed = changed;
-                    need_post_main = changed;
-                }
-                if need_post_main {
-                    let (next, main_changed, iter_after, halted) = self.run_main_fixpoint(
-                        plan,
-                        &mut current_id,
-                        layout_iter + usize::from(probe_changed),
-                    )?;
+                if cte_changed || narrow_changed || eager_changed {
+                    let (next, _, iter_after, halted) =
+                        self.run_main_fixpoint(plan, &mut current_id, layout_iter)?;
                     plan = next;
                     next_iter = iter_after;
                     if halted {
                         return Ok((plan, true));
                     }
-                    if layout_structural || main_changed || probe_changed {
-                        let (next, _, _, halted) = self.apply_rules(
-                            plan,
-                            &mut current_id,
-                            POST_LAYOUT_NARROW_RULES,
-                            OptimizerStage::PostLayout,
-                            next_iter,
-                        )?;
-                        plan = next;
-                        if halted {
-                            return Ok((plan, true));
-                        }
+                    let (next, _, _, halted) = self.apply_rules(
+                        plan,
+                        &mut current_id,
+                        POST_LAYOUT_NARROW_RULES,
+                        OptimizerStage::PostLayout,
+                        next_iter,
+                    )?;
+                    plan = next;
+                    if halted {
+                        return Ok((plan, true));
                     }
-                    if layout_structural || main_changed || probe_changed {
-                        needs_another_round = true;
-                    }
+                    needs_another_round = true;
                 } else {
                     next_iter = layout_iter;
                 }

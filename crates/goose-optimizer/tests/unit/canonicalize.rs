@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -21,17 +22,23 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::Transformed;
+use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::col_ref;
+use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::properties::NumericBound;
+use goose_ir::transform_expr_up;
+use goose_ir::unary;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::test_utils::canonicalize::Canonicalize;
 use goose_optimizer::test_utils::canonicalize::canonicalize_expr;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
+use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::scan;
 use goose_optimizer::verify::verify_canonical;
 
@@ -741,4 +748,125 @@ fn non_deterministic_scalar_predicates_are_not_deduplicated() {
         ),
         "volatile RANDOM() must not be factored out of OR branches: {predicate}"
     );
+}
+
+fn filter_predicate(plan: &LogicalPlan) -> &Expr {
+    let LogicalPlan::Filter { predicate, .. } = plan else {
+        panic!("expected Filter:\n{}", plan.display_tree());
+    };
+    predicate
+}
+
+#[test]
+fn stacked_interval_filters_reduce_to_the_tightest_bound_or_empty() {
+    let input = scan("t", &["x"]);
+    let x = col_ref(input.schema().field(0));
+
+    let tightest = canon_and_verify_plan(filter(
+        filter(input.clone(), x.clone().gt(lit(10i64))),
+        x.clone().gt(lit(5i64)),
+    ));
+    assert_eq!(*filter_predicate(&tightest), x.clone().gt(lit(10i64)));
+
+    let empty = canon_and_verify_plan(filter(
+        filter(input, x.clone().lt(lit(5i64))),
+        x.gt(lit(10i64)),
+    ));
+    assert!(empty.is_empty_values(), "{}", empty.display_tree());
+}
+
+#[test]
+fn singleton_range_keeps_its_qualified_slot() {
+    let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
+    let x = goose_ir::qualified_col("r", "x");
+    let pred = x.clone().gte(lit(3i64)).and(x.clone().lte(lit(3i64)));
+    let over = |fields| {
+        canon_and_verify_plan(filter(
+            LogicalPlan::empty(Schema::new(fields)),
+            pred.clone(),
+        ))
+    };
+    assert_eq!(
+        *filter_predicate(&over(vec![field("l"), field("r")])),
+        x.eq(lit(3i64))
+    );
+    assert_eq!(*filter_predicate(&over(vec![field("r"), field("r")])), pred);
+}
+
+#[test]
+fn filter_truth_sets_reduce_only_at_the_filter_root() {
+    let input = scan("t", &["x"]);
+    let x = col_ref(input.schema().field(0));
+    let five = lit(5i64);
+    let gt = x.clone().gt(five.clone());
+    let list = |n| Expr::InList {
+        expr: Box::new(x.clone()),
+        list: (1i64..=n).map(lit).collect(),
+        negated: false,
+    };
+    let contradiction = gt.clone().and(x.clone().lt(lit(3i64)));
+    for pred in [
+        contradiction.clone(),
+        x.clone().eq(five.clone()).and(x.clone().eq(lit(2i64))),
+        is_null(x.clone()).and(gt.clone()),
+    ] {
+        let out = canon_and_verify_plan(filter(input.clone(), pred));
+        assert!(out.is_empty_values(), "{}", out.display_tree());
+    }
+    let eq = x.clone().eq(five.clone());
+    let weaker = x.clone().gt(lit(2i64));
+    for (pred, expected) in [
+        (
+            x.clone().gte(five.clone()).and(x.clone().lte(five)),
+            eq.clone(),
+        ),
+        (x.clone().gt(lit(4i64)).and(x.clone().lt(lit(6i64))), eq),
+        (list(3).and(weaker.clone()), x.clone().eq(lit(3i64))),
+        (list(2).and(x.clone().lt(lit(10i64))), list(2)),
+        (gt.clone().and(weaker.clone()), gt.clone()),
+        (
+            x.clone().gt(lit(1i64)).and(weaker.clone()).and(gt.clone()),
+            gt.clone(),
+        ),
+        (gt.or(weaker.clone()), weaker),
+    ] {
+        let out = canon_and_verify_plan(filter(input.clone(), pred));
+        assert_eq!(*filter_predicate(&out), expected);
+    }
+
+    // UNKNOWN is observable below NOT and in projected values, so those stay intact.
+    let neg = unary(UnaryOp::Not, contradiction.clone());
+    let out = canon_and_verify_plan(filter(input.clone(), neg.clone()));
+    assert_eq!(*filter_predicate(&out), neg);
+    let on_null = transform_expr_up(neg.clone(), &mut |e| {
+        Ok(if matches!(e, Expr::Column { .. }) {
+            Transformed::yes(Expr::Literal(ScalarValue::Null(DataType::Int64)))
+        } else {
+            Transformed::no(e)
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        FuncRegistry::get().eval_constant_expr(&on_null.data),
+        Some(ScalarValue::Null(DataType::Boolean))
+    );
+    let case = Expr::Case {
+        operand: None,
+        when_then: vec![(neg.clone(), lit(true))],
+        else_expr: Some(Box::new(lit(false))),
+        data_type: DataType::Boolean,
+    };
+    let plan = project(input, vec![contradiction, neg, case]);
+    assert_eq!(canon_and_verify_plan(plan.clone()), plan);
+}
+
+#[test]
+fn float_filters_keep_signed_zero_ranges_and_nan_matches() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Float64, true)]);
+    let x = col_ref(schema.field(0));
+    let over = |pred| canon_and_verify_plan(filter(LogicalPlan::empty(schema.clone()), pred));
+    let zero = x.clone().gte(lit(-0.0f64)).and(x.clone().lte(lit(0.0f64)));
+    assert_eq!(*filter_predicate(&over(zero.clone())), zero);
+    let nan = x.clone().gt(lit(f64::INFINITY)).and(x.eq(lit(f64::NAN)));
+    assert!(matches!(over(nan), LogicalPlan::Filter { .. }));
 }

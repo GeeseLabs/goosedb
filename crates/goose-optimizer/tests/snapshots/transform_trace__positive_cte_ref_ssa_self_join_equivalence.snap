@@ -70,7 +70,7 @@ WithCtes
             │ facts: const={k=7}, not_null=[k]
             └─ CteRef 1
                  facts: const={k=7}, not_null=[k]
-[pre-reorder iter 2] FinalProjectionPruning (APPLIED) [verify: ok]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
 WithCtes
 │ facts: const={k=7}, not_null=[k]
 ├─ CTE 1:
@@ -92,7 +92,7 @@ WithCtes
             │ facts: const={k=7}, not_null=[k]
             └─ CteRef 1
                  facts: const={k=7}, not_null=[k]
-[main iter 2] EquivalencePropagation (APPLIED) [verify: ok]
+[main iter 1] EquivalencePropagation (APPLIED) [verify: ok]
 WithCtes
 │ facts: const={k=7}, not_null=[k]
 ├─ CTE 1:

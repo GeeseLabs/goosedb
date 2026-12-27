@@ -383,8 +383,8 @@ fn run_rule_suite(
 
         // 2. Canonicality & strict 1-pass idempotence: the optimized plan must satisfy
         //    `verify_canonical`, the target rule must never fire a second time (except cooperating
-        //    `JoinReorder`/`FinalProjectionPruning` projection-flattening pairs), and every
-        //    registered rule must reach an exact 1-pass fixed point.
+        //    `JoinReorder`/`ProjectionPruning` projection-flattening pairs), and every registered
+        //    rule must reach an exact 1-pass fixed point.
         goose_optimizer::verify::verify_canonical(&opt_on.plan).unwrap_or_else(|e| {
             panic!(
                 "[{snapshot_name}::{}] optimized plan is not canonical: {e}\n{}",
@@ -406,7 +406,7 @@ fn run_rule_suite(
             .trace
             .iter()
             .any(|step| step.rule_name == rule_name && step.changed);
-        if !matches!(rule_name, "JoinReorder" | "FinalProjectionPruning") {
+        if !matches!(rule_name, "JoinReorder" | "ProjectionPruning") {
             assert!(
                 !fired_again,
                 "[{snapshot_name}::{}] rule `{rule_name}` fired a second time (not idempotent)\nPass 1:\n{}\nPass 2:\n{}",
@@ -1356,66 +1356,6 @@ ORDER BY r.k, cross_sum",
 }
 
 #[test]
-fn rule_filter_merge() {
-    let ctx = rule_fixture_ctx();
-    run_rule_suite(
-        &ctx,
-        "FilterMerge",
-        "filter_merge",
-        &[
-            RuleCase {
-                name: "positive_redundant_range_conjunction_simplified",
-                sql: "SELECT k, qty
-FROM fact
-WHERE qty > 5 AND qty > 2
-ORDER BY k, qty",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_singleton_range_collapsed_to_equality",
-                sql: "SELECT k, qty
-FROM fact
-WHERE qty >= 5 AND qty <= 5
-ORDER BY k, qty",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_contradictory_range_simplified_to_false",
-                sql: "SELECT k, qty
-FROM fact
-WHERE qty > 10 AND qty < 5
-ORDER BY k, qty",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_tautological_true_filter_removed",
-                sql: "SELECT k, qty
-FROM fact
-WHERE true
-ORDER BY k NULLS LAST, qty NULLS LAST",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "negative_independent_column_predicates_unchanged",
-                sql: "SELECT k, qty
-FROM fact
-WHERE flag = 1 AND qty > 5
-ORDER BY k, qty",
-                expect_fired: false,
-            },
-            RuleCase {
-                name: "negative_limit_barrier_blocks_filter_merge",
-                sql: "SELECT id, val
-FROM (SELECT id, val FROM metrics WHERE flag = 1 ORDER BY id LIMIT 3) t
-WHERE val > 10
-ORDER BY id",
-                expect_fired: false,
-            },
-        ],
-    );
-}
-
-#[test]
 fn rule_constant_folding() {
     let ctx = rule_fixture_ctx();
     run_rule_suite(
@@ -1741,18 +1681,6 @@ FROM (SELECT id, 100 % val AS rem FROM null_only) t
 ORDER BY t.id",
                 expect_fired: false,
             },
-        ],
-    );
-}
-
-#[test]
-fn rule_final_projection_pruning() {
-    let ctx = rule_fixture_ctx_with_stats();
-    run_rule_suite(
-        &ctx,
-        "FinalProjectionPruning",
-        "final_projection_pruning",
-        &[
             RuleCase {
                 name: "positive_narrow_intermediate_join_payload_after_join_reorder",
                 sql: "SELECT r.k, u.a1, d.region
@@ -2354,53 +2282,52 @@ WHERE qty NOT BETWEEN 10 AND 5
 ORDER BY k NULLS LAST, qty NULLS LAST",
                 expect_fired: false,
             },
-        ],
-    );
-}
-
-#[test]
-fn rule_prune_group_by_keys() {
-    let ctx = rule_fixture_ctx();
-    run_rule_suite(
-        &ctx,
-        "PruneGroupByKeys",
-        "prune_group_by_keys",
-        &[
             RuleCase {
-                name: "positive_prunes_fd_dependent_columns_from_unique_subquery_join",
-                sql: "WITH u_dim AS (
-    SELECT id, MIN(region) AS region, MAX(tag) AS tag
-    FROM dim
-    GROUP BY id
-)
-SELECT u.id, u.region, u.tag, SUM(f.qty) AS total_qty
-FROM fact f
-INNER JOIN u_dim u ON f.k = u.id
-GROUP BY u.id, u.region, u.tag
-ORDER BY u.id NULLS LAST",
+                name: "positive_redundant_range_conjunction_simplified",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty > 5 AND qty > 2
+ORDER BY k, qty",
                 expect_fired: true,
             },
             RuleCase {
-                name: "positive_prunes_equivalent_join_key_into_any_value",
-                sql: "WITH u_dim AS (
-    SELECT id, MIN(region) AS region
-    FROM dim
-    GROUP BY id
-)
-SELECT f.k, u.id, u.region, COUNT(*) AS cnt
-FROM fact f
-INNER JOIN u_dim u ON f.k = u.id
-GROUP BY f.k, u.id, u.region
-ORDER BY f.k NULLS LAST",
+                name: "positive_singleton_range_collapsed_to_equality",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty >= 5 AND qty <= 5
+ORDER BY k, qty",
                 expect_fired: true,
             },
             RuleCase {
-                name: "negative_non_unique_dim_keeps_all_group_keys",
-                sql: "SELECT d.id, d.region, SUM(f.qty) AS total_qty
-FROM fact f
-INNER JOIN dim d ON f.k = d.id
-GROUP BY d.id, d.region
-ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                name: "positive_contradictory_range_simplified_to_false",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty > 10 AND qty < 5
+ORDER BY k, qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_tautological_true_filter_removed",
+                sql: "SELECT k, qty
+FROM fact
+WHERE true
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_independent_column_predicates_unchanged",
+                sql: "SELECT k, qty
+FROM fact
+WHERE flag = 1 AND qty > 5
+ORDER BY k, qty",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_limit_barrier_blocks_filter_merging",
+                sql: "SELECT id, val
+FROM (SELECT id, val FROM metrics WHERE flag = 1 ORDER BY id LIMIT 3) t
+WHERE val > 10
+ORDER BY id",
                 expect_fired: false,
             },
         ],
@@ -2460,7 +2387,6 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("InlineCte", "inline_cte"),
     ("ConstantFolding", "constant_folding"),
     ("MergeSameTableAggregates", "merge_same_table_aggregates"),
-    ("FilterMerge", "filter_merge"),
     ("Canonicalize", "canonicalize"),
     ("JoinReductions", "join_reductions"),
     ("EquivalencePropagation", "equivalence_propagation"),
@@ -2472,11 +2398,9 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("ExistentialSelfJoin", "existential_self_join"),
     ("LimitPushdown", "limit_pushdown"),
     ("RedundantElimination", "redundant_elimination"),
-    ("PruneGroupByKeys", "prune_group_by_keys"),
     ("GroupedMembership", "grouped_membership"),
     ("IntersectInputs", "intersect_inputs"),
     ("CommonSubplans", "common_subplans"),
-    ("FinalProjectionPruning", "final_projection_pruning"),
     ("JoinReorder", "join_reorder"),
     ("NarrowJoinProject", "narrow_join_project"),
     ("EagerDistinctPushdown", "eager_distinct_pushdown"),

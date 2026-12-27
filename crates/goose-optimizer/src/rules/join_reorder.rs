@@ -373,7 +373,7 @@ impl JoinReorder {
         if !shaped.transformed {
             return None;
         }
-        super::projection_pruning::ProjectionPruning::final_pass()
+        super::projection_pruning::ProjectionPruning
             .optimize(shaped.data)
             .ok()
             .map(|(p, _)| p)

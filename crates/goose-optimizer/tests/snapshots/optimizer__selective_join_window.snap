@@ -1,12 +1,13 @@
 ---
-source: crates/goose-optimizer/src/tests.rs
+source: crates/goose-optimizer/tests/optimizer.rs
 expression: tree
 ---
 Window: [ROW_NUMBER() OVER () AS rownum], partition_limit=None
-└─ Project: [h_k, h_a, h_b, h_c, m_k, m_t, t_k]
+└─ Project: [h_k, 1 AS h_a, 2 AS h_b, 3 AS h_c, m_k, m_t, t_k]
    └─ Join (Inner): on=[m_t = t_k]
       ├─ Join (Inner): on=[m_k = h_k]
       │  ├─ TableScan: mid projection=[*]
-      │  └─ Filter: (((h_a = 1) AND (h_b = 2)) AND (h_c = 3))
-      │     └─ TableScan: huge projection=[*], filters=[(h_a = 1), (h_b = 2), (h_c = 3)]
+      │  └─ Project: [h_k]
+      │     └─ Filter: (((h_a = 1) AND (h_b = 2)) AND (h_c = 3))
+      │        └─ TableScan: huge projection=[*], filters=[(h_a = 1), (h_b = 2), (h_c = 3)]
       └─ TableScan: tiny projection=[*]

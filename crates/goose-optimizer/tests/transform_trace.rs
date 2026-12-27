@@ -2636,7 +2636,7 @@ fn unused_sum_preserves_accumulation_errors() {
                 Field::new("v", DataType::Int64, false).with_id(ColumnId(3)),
             ]),
         };
-        let result = Optimizer::with_rules(vec![Box::new(ProjectionPruning::new())], 1)
+        let result = Optimizer::with_rules(vec![Box::new(ProjectionPruning)], 1)
             .optimize_with_trace_options(plan, None, &options)
             .unwrap();
         assert!(!result.has_verify_errors());
@@ -2673,10 +2673,7 @@ fn positive_scope_pipeline_select_where_pushdown_trace_snapshot() {
     };
     let options = TraceOptions::default().with_facts(true).with_verify(true);
     let result = Optimizer::with_rules(
-        vec![
-            Box::new(PredicatePushdown),
-            Box::new(ProjectionPruning::new()),
-        ],
+        vec![Box::new(PredicatePushdown), Box::new(ProjectionPruning)],
         2,
     )
     .optimize_with_trace_options(plan, None, &options)

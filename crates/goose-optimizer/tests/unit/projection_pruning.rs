@@ -38,9 +38,9 @@ fn row_count_projection_is_stable_and_drops_the_scan_payload() {
         exprs: vec![col("payload")],
         schema,
     };
-    let (pruned, changed) = prune_node(project, &HashSet::new(), false).unwrap();
+    let (pruned, changed) = prune_node(project, &HashSet::new()).unwrap();
     assert!(changed);
-    let (pruned, changed) = prune_node(pruned, &HashSet::new(), false).unwrap();
+    let (pruned, changed) = prune_node(pruned, &HashSet::new()).unwrap();
     assert!(!changed);
     let LogicalPlan::Project { input, exprs, .. } = &pruned else {
         panic!()
@@ -79,10 +79,10 @@ fn count_uses_the_same_narrow_slot_across_branches_and_shared_inputs() {
             }],
             body: Box::new(body),
         };
-        let (out, changed) = prune_node(plan, &HashSet::new(), false).unwrap();
+        let (out, changed) = prune_node(plan, &HashSet::new()).unwrap();
         assert!(changed);
         assert_eq!(out.schema(), schema.project(&[1]).unwrap());
-        assert!(!prune_node(out, &HashSet::new(), false).unwrap().1);
+        assert!(!prune_node(out, &HashSet::new()).unwrap().1);
     }
 }
 
@@ -155,7 +155,7 @@ fn wide_cte_replay_indexes_the_producer_once_only_when_narrowing() {
         }
         TEST_REPLAY_FIELDS.set(0);
         TEST_PRUNE_FIELD_COMPARISONS.set(0);
-        let (pruned, changed) = prune_node(input, &required, false).unwrap();
+        let (pruned, changed) = prune_node(input, &required).unwrap();
         assert!(changed);
         let LogicalPlan::WithCtes { ctes, body } = &pruned else {
             unreachable!()
@@ -191,14 +191,14 @@ fn swapped_cte_keys_prevent_positional_pruning() {
         }),
     };
     let required = HashSet::from([consumer.field(1).column_id()]);
-    let (out, changed) = prune_node(plan, &required, false).unwrap();
+    let (out, changed) = prune_node(plan, &required).unwrap();
     assert!(!changed);
     let LogicalPlan::WithCtes { ctes, body } = &out else {
         panic!()
     };
     assert_eq!(ctes[0].plan.schema(), producer);
     assert_eq!(body.schema(), consumer);
-    assert!(!prune_node(out, &required, false).unwrap().1);
+    assert!(!prune_node(out, &required).unwrap().1);
 }
 
 #[test]
@@ -227,10 +227,7 @@ fn cte_replay_checks_every_slot_retained_by_a_duplicate_key() {
     };
     let required = HashSet::from([ColumnId(1)]);
     TEST_CTE_USE_VISITS.set(0);
-    assert_eq!(
-        prune_node(plan.clone(), &required, false).unwrap(),
-        (plan, false)
-    );
+    assert_eq!(prune_node(plan.clone(), &required).unwrap(), (plan, false));
     assert_eq!(TEST_CTE_USE_VISITS.get(), 3);
 }
 
@@ -257,8 +254,7 @@ fn cte_projection_requires_each_retained_reference_to_round_trip() {
         }),
     };
     TEST_PRUNE_VISITS.set(0);
-    let (out, changed) =
-        prune_node(plan, &HashSet::from([schema.field(1).column_id()]), false).unwrap();
+    let (out, changed) = prune_node(plan, &HashSet::from([schema.field(1).column_id()])).unwrap();
     assert_eq!(TEST_PRUNE_VISITS.get(), 3);
     assert!(changed);
     let LogicalPlan::WithCtes { ctes, body } = &out else {
@@ -288,11 +284,11 @@ fn pruning_only_removes_visible_scan_slots() {
         .push(col_ref(schema.field(0)).gt(goose_ir::lit(0i64)));
     let required = HashSet::from([schema.field(1).column_id()]);
     TEST_PRUNE_VISITS.set(0);
-    let (out, changed) = prune_node(LogicalPlan::TableScan(scan), &required, false).unwrap();
+    let (out, changed) = prune_node(LogicalPlan::TableScan(scan), &required).unwrap();
     assert!(changed);
     assert_eq!(TEST_PRUNE_VISITS.get(), 1);
     assert!(matches!(&out, LogicalPlan::TableScan(s) if s.projection.as_deref() == Some(&[1])));
-    assert!(!prune_node(out, &required, false).unwrap().1);
+    assert!(!prune_node(out, &required).unwrap().1);
 }
 
 #[test]
@@ -319,7 +315,7 @@ fn deep_union_cte_is_visited_once_per_pruning_walk() {
     };
     TEST_CTE_USE_VISITS.set(0);
     TEST_PRUNE_VISITS.set(0);
-    let (_, changed) = ProjectionPruning::new().optimize(plan).unwrap();
+    let (_, changed) = ProjectionPruning.optimize(plan).unwrap();
     assert!(!changed);
     // Memo feature flags let collect_cte_uses skip the CTE-free producer in O(1)
     // (visiting only WithCtes and CteRef), and PlanMemo hash-consing caches the
@@ -351,8 +347,7 @@ fn right_join_requires_a_unique_infallible_left_key() {
             condition: Some(col_ref(left.field(0)).eq(col_ref(right.field(0)))),
             schema: left.merge(&right),
         };
-        let (plan, _) =
-            prune_node(plan, &HashSet::from([right.field(0).column_id()]), false).unwrap();
+        let (plan, _) = prune_node(plan, &HashSet::from([right.field(0).column_id()])).unwrap();
         assert_eq!(matches!(plan, LogicalPlan::TableScan(_)), rows == 1);
     }
 }
@@ -385,7 +380,7 @@ fn join_elimination_prunes_a_shared_reference_once() {
     };
     // Eliminating the join walks the preserved side again, which already reads [a, c].
     let required = HashSet::from([shared.field(2).column_id()]);
-    let (pruned, changed) = prune_node(plan, &required, false).unwrap();
+    let (pruned, changed) = prune_node(plan, &required).unwrap();
     assert!(changed);
     let LogicalPlan::WithCtes { body, .. } = &pruned else {
         panic!()
