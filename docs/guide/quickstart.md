@@ -87,7 +87,7 @@ with pygoose.connect() as db:
 
     # 4. Or chain queries lazily with the zero-dependency Relation builder
     (
-        db.read_parquet("./orders.parquet")
+        db.read("./orders.parquet")
         .filter("o_orderstatus = $status", params={"status": "F"})
         .group_by("o_orderpriority")
         .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
@@ -131,12 +131,12 @@ mkdir goose-demo && cd goose-demo
 goose "CALL sample_query('tpch', 6)"
 printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
 
-# 2. Materialize, preview, inspect, convert, and query a local Parquet file
+# 2. Materialize, preview, inspect, copy/convert, and query a local Parquet file
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
 goose ./orders.parquet | head
 goose inspect ./orders.parquet
 goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY o_orderstatus"
-goose convert ./orders.parquet ./orders_top.jsonl --where "o_totalprice > 250000" --limit 20 --overwrite
+goose copy ./orders.parquet ./orders_top.jsonl --where "o_totalprice > 250000" --limit 20 --overwrite
 goose diff ./orders.parquet ./orders.parquet --key o_orderkey
 
 # 3. Materialize and query a local Apache Iceberg v3 table

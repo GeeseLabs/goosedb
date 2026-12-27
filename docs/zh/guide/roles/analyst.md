@@ -90,7 +90,7 @@ goose "COPY (
 ) TO './daily_kpis.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
 ```
 
-如果团队习惯使用 `psql`、DBeaver、DataGrip 或其他支持 PostgreSQL 协议的 BI 工具，直接连启用了 `--pgwire` 的 Coordinator：
+如果团队习惯使用 `psql`、DBeaver、DataGrip 或其他支持 PostgreSQL 协议的 BI 工具，直接连启用了 `--pg-port 5432` 的 Coordinator：
 
 ```sh
 psql "host=127.0.0.1 port=5432 user=analyst dbname=analytics"
@@ -113,15 +113,16 @@ GROUP BY c.region;
 
 重点观察扫描节点上的 `planned_pruned_files` / `executed_pruned_files`，以及关联节点上的预估行数与实际行数差异。
 
-2. **在 Console `Profile ⌘4` 中打开（或本地用 `goose perf` 抓取）：**
+2. **在 Console `Profile ⌘4` 中打开（或本地用 `--perf-out` 导出）：**
 
 ```sh
-goose perf --out ./slow_capture -f daily_kpis.sql
-# 导出脱敏版 .gprof.jsonl（自动剔除 SQL 文本与字面量）以便安全分享
-goose perf export ./slow_capture --no-sql --out slow_redacted.gprof.jsonl
+goose --perf-out slow_profile.html -f daily_kpis.sql
+goose --perf-out slow_profile.gprof.jsonl -f daily_kpis.sql
 ```
 
-把 `slow_redacted.gprof.jsonl` 拖进 **Console → Profile (`⌘4`)**（或直接打开 `slow_capture/profile.html`），即可直观看到哪个算子占用了墙钟时间、是否发生磁盘落盘，或线程是否在等待 S3 I/O。
+需要脱敏版本（剔除 SQL 文本与字面量）以便安全分享时，可从 Coordinator 下载 `GET /api/v1/jobs/{id}/profile?redacted=true`，或在 REPL 中运行 `.perf export --no-sql slow_redacted.gprof.jsonl`。
+
+把 `slow_profile.gprof.jsonl` 拖进 **Console → Profile (`⌘4`)**（或直接打开 `slow_profile.html`），即可直观看到哪个算子占用了墙钟时间、是否发生磁盘落盘，或线程是否在等待 S3 I/O。
 
 ## 相关指南与参考
 

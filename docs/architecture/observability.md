@@ -16,7 +16,7 @@ GooseDB unifies query observability around one canonical, streamable artifact—
 Every bottleneck traces directly to an operator node, OS thread, worker fragment, or I/O device across four surfaces:
 
 1. **`EXPLAIN ANALYZE`**: joins optimizer row estimates directly to measured physical operator costs and Iceberg file/row-group pruning counts.
-2. **`goose-profile-v1` (`.gprof.jsonl`) & `goose perf`**: captures static operator metrics, live dataflow ticks, OS thread CPU heat, allocator/RSS curves, swimlanes, distributed shuffle edges, and critical-path counterfactuals into one bounded, redactable NDJSON file.
+2. **`goose-profile-v1` (`.gprof.jsonl`) & `--perf` / `--perf-out`**: captures static operator metrics, live dataflow ticks, OS thread CPU heat, allocator/RSS curves, swimlanes, distributed shuffle edges, and critical-path counterfactuals into one bounded, redactable NDJSON file.
 3. **Unified Console Profile Player (`Profile ⌘4` / offline HTML / `?mode=player`)**: replays dataflow over the plan DAG, plots per-thread CPU heatmaps and timeline swimlanes, and diffs two captures side by side.
 4. **Prometheus `/metrics`**: exposes live fleet counters for tenants (`goose_tenant_*`), `HostIoScheduler` device queues, speculation, and cluster health.
 
@@ -26,13 +26,13 @@ Full wire specification: [Profile Format Reference](../reference/profile-format.
 
 A `.gprof.jsonl` file is UTF-8 newline-delimited JSON with a single `"t"` discriminator (`header`, `tick`, `mem`, `lanes`, `summary`) and explicit unit suffixes (`_ms`, `_ns`, `_us`, `_bytes`). Three architectural design decisions make it safe in production:
 
-- **Capability-driven viewer chrome:** line 1 (`header`) declares `capabilities` (`["dag", "flow", "timeline", "memory", "shuffle", "critical_path", "plans"]`), so the Console Profile Player shows only the panels backed by real data—whether the capture came from a lightweight coordinator job (`GET /api/v1/jobs/{id}/profile`) or a full `goose perf` run with OS stack sampling.
-- **Deterministic 4-stage byte-budget compaction:** every export enforces a strict byte cap (default **`16 MiB`**, configurable via `--max-bytes` or `?max_bytes=` up to **`64 MiB`**). When raw telemetry exceeds the budget, the writer compacts deterministically while **always preserving the canonical plan DAG and terminal summary totals**:
+- **Capability-driven viewer chrome:** line 1 (`header`) declares `capabilities` (`["dag", "flow", "timeline", "memory", "shuffle", "critical_path", "plans"]`), so the Console Profile Player shows only the panels backed by real data—whether the capture came from a lightweight coordinator job (`GET /api/v1/jobs/{id}/profile`) or a local `goose --perf-out` capture.
+- **Deterministic 4-stage byte-budget compaction:** every export enforces a strict byte cap (default **`16 MiB`**, configurable via `?max_bytes=` up to **`64 MiB`**). When raw telemetry exceeds the budget, the writer compacts deterministically while **always preserving the canonical plan DAG and terminal summary totals**:
   1. Coarsen adjacent swimlane bars (2× per pass) before dropping lanes.
   2. Uniformly decimate `tick` and `mem` time series while pinning each worker's first/last tick and peak-RSS sample.
   3. Trim verbose optional sections (`groups`, `driver_intervals`, `rbo_trace`, `plans`, raw `shuffle.edges` while keeping `critical_path` and `stages`).
   4. Record exact loss accounting in `summary.compaction` (`budget_bytes`, `original_bytes`, `final_bytes`, dropped counts) so the player displays an honest `Compacted` badge rather than pretending a downsampled capture is lossless.
-- **First-class redaction (`--no-sql` / `?redacted=true`):** strips raw SQL text, query plans, and operator literals before export and sets `header.redacted = true`, letting teams attach profiles to public bug reports without leaking query data.
+- **First-class redaction (REPL `.perf export --no-sql` / HTTP `?redacted=true`):** strips raw SQL text, query plans, and operator literals before export and sets `header.redacted = true`, letting teams attach profiles to public bug reports without leaking query data.
 
 ## Analyzed Plans & Iceberg Pruning Accounting
 
@@ -48,21 +48,21 @@ On an Iceberg scan, `planned_pruned_files=2/3` means pushed filters ruled out 2 
 - Counts aggregate across workers (shared files count as pruned only under shared filters; local worker filters count skipped row groups in assigned ranges). If a skipped manifest lacks a reliable live-file count, `executed_pruned_files=unknown` appears alongside row-group counts and structured profiles set `file_counts_incomplete=true` (signaling a lower bound).
 - Global `TopN` nodes additionally carry a `topn` summary (`ingest_ns`, `merge_ns`, key comparisons, replacements, payload copies, pruned scan splits).
 
-## Measured Cost per Node & Local Profiling (`goose perf`)
+## Measured Cost per Node & Local Profiling (`--perf` / `--perf-out`)
 
 <a id="profiling-a-local-query"></a>
 
 A local capture attributes exclusive thread CPU time and waits to each physical operator instance, summing instances per plan node and dividing CPU time by input rows (or output rows for sources). Costs stay explicitly unmeasured when an operator lacks identity, ran remotely, or lacked a usable thread clock.
 
-`goose perf` runs a SQL statement in an isolated process and samples CPU stacks externally:
+Running `goose --perf` or `goose --perf-out <PATH>` instruments the statement directly inside the engine:
 
 - Synchronous operator boundaries and scheduler transitions report into an optional observer in `goose-ir::timeline`.
-- Nested spans attribute **exclusively** (child time is never double-counted in its parent), separating runnable-queue wait from physical-thread wait, and aligning external OS CPU samples by OS thread ID and startup clock anchors.
-- Captures emit `profile.gprof.jsonl` alongside `profile.html` (embedded Console Profile Player), `profile.json`, and `trace.json`; `goose perf export` converts between capture directories, compacted/redacted `.gprof.jsonl`, and standalone HTML. (See the [Profiling & Observability Guide](../guide/profiling.md).)
+- Nested spans attribute **exclusively** (child time is never double-counted in its parent), separating runnable-queue wait from physical-thread wait.
+- `--perf-out` writes the artifact selected by file extension (`.gprof.jsonl`, `.html` with the embedded Console Profile Player, `.svg`, or `.json`), while REPL `.perf export [--no-sql] <file>` exports and optionally redacts the last interactive query. (See the [Profiling & Observability Guide](../guide/profiling.md).)
 
 ## Distributed Shuffle & Output Scheduling Telemetry
 
-Running `goose perf --connect http://localhost:8080 --out capture 'SELECT …'` collects process-local worker counters without needing an external stack sampler.
+Running `goose --connect http://localhost:8080 --perf-out profile.gprof.jsonl 'SELECT …'` collects process-local worker counters without needing an external stack sampler.
 
 `shuffle.edges` groups additive counters by `(exchange_id, logical_sender, logical_receiver)` (`null` marks shared work such as broadcast encoding or packed multi-bucket objects, counted once). `EXPLAIN ANALYZE` surfaces producer counters at `ShuffleExchange` and consumer counters at `ExchangeSource`. Missing workers mark collection incomplete; discarded root retries invalidate CPU percentages. Each worker and coordinator retains up to **8** detailed peers per exchange and **192** across the query—overflow rolls into `omitted_counters` (counted once in totals; exact up to 256 distinct hashes, ~6.3% RSE via smallest-256 hash beyond that).
 
@@ -77,7 +77,7 @@ Running `goose perf --connect http://localhost:8080 --out capture 'SELECT …'` 
 | `inbox_spill_bytes`, `retained_spill_bytes` | Receiver inbox spill and sender retention spill bytes. |
 | `object_get_*`, `object_put_*` | Physical GET/PUT attempts, post-admission elapsed ns, bytes, and 6 exclusive latency buckets (`1, 5, 20, 100, 500 ms`; multipart init/complete use POST). |
 
-On dedicated Linux benchmarks, `python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose perf …` computes shuffle CPU as a fraction of total user+sys CPU across those PIDs (comparable against `GOOSE_SHUFFLE_PROFILE=0` for overhead measurement).
+On dedicated Linux benchmarks, `python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose --connect http://localhost:8080 --perf-out capture/profile.gprof.jsonl …` computes shuffle CPU as a fraction of total user+sys CPU across those PIDs (comparable against `GOOSE_SHUFFLE_PROFILE=0` for overhead measurement).
 
 <a id="output-scheduling"></a>
 
@@ -116,7 +116,7 @@ Coordinators and workers expose Prometheus metrics at `/metrics`, including tena
 ## Code Entry Points & Further Reading
 
 - `crates/goose-control/src/profile_v1.rs`: `goose-profile-v1` NDJSON schema, 4-stage compaction, redaction, and `GET /api/v1/jobs/{id}/profile`.
-- `crates/goose-cli/src/profile/`: `goose perf`, `goose perf export`, and offline HTML bundler.
+- `crates/goose-cli/src/profile.rs` and `crates/goose-cli/src/profile/`: `--perf`, `--perf-out`, timeline recorder, and offline HTML/SVG exporter.
 - `console/src/lib/profile.ts` and `console/src/components/ProfilePlayer.tsx`: unified Console Profile Player (`⌘4`, offline HTML, `?mode=player`).
 - `crates/goose-ir/src/timeline.rs`, `crates/goose-exec/src/metrics.rs`, `crates/goose-exec/src/flow.rs`: timeline observer, operator/shuffle metrics, and `goose-flow-v0` sampler.
 - `crates/goose-control/src/metrics.rs`: Prometheus `/metrics` endpoint.

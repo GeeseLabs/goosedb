@@ -24,16 +24,16 @@ For local development, `--dev-token` provisions a single development token. Work
 
 ## Layer 2: Scopes, Table Authorization & Multi-Tenant Fairness
 
-Every authenticated principal carries a subset of six explicit scopes:
+Every authenticated principal carries a subset of six explicit active scopes:
 
-- `query:read` / `query:write`
+- `query:read` / `query:maintain` / `query:write` (`query:maintain` permits statement-level `OPTIMIZE` maintenance, including on `goose.managed_by` tables when paired with role `managed-writer:<owner>`)
 - `workspace:override` (required for non-empty per-request client workspace overlays)
-- `notebook:read` / `notebook:write`
-- `cluster:admin` (required for cluster management, hot reload, workspace writes, cross-caller job access, and scheduling overrides)
+- `metrics:read` (least-privilege Prometheus `/metrics` scraping)
+- `cluster:admin` (required for cluster management, hot reload, worker drain/undrain, cross-caller job access, `override` writes, and scheduling overrides)
 
 Access control and resource fairness stay strictly orthogonal:
 
-- **Data access** is governed by `CatalogPolicyAuthorizer` (`[access]` / `policies.d/*.toml` mount roles) and delegated catalog grants (`auth.passthrough` / `auth.oidc_sts`). Job read/cancel access follows `owner_subject`.
+- **Data access** is governed by `CatalogPolicyAuthorizer` (`[auth]` / `[auth.catalogs.<name>]` roles: `allow_roles`, `maintain_roles`, `write_roles`) and delegated catalog grants (`auth.passthrough` / `auth.oidc_sts`). Job read/cancel access follows `owner_subject`.
 - **Resource fairness** is governed by `PrincipalQuota` (returning `HTTP 429` on quota overflow) and the `tenant` scheduling label—enforced across coordinator admission, `MorselThreadPool` (`WfqClock`), and `HostIoScheduler` (`WeightedIoLimiter`). Having a `tenant` label never grants access to another tenant's catalogs or jobs.
 
 ## Layer 3: Browser, Loopback & WebSocket Guards (`goose-control`)

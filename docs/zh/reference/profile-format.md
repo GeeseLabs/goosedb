@@ -21,7 +21,7 @@ source: /reference/profile-format
 1. **`header`（必需，第 1 行）**
    - `format`：`"goose-profile-v1"`，`schema_version`：`1`。
    - `capabilities`：`["dag", "flow", "timeline", "memory", "shuffle", "critical_path", "plans"]` 的子集，告知播放器当前文件实际包含哪些面板数据。
-   - `redacted`：当通过 `--no-sql` 或 `?redacted=true` 剔除了 SQL 文本、计划树与算子字面量时为 `true`。
+   - `redacted`：当通过 REPL `.perf export --no-sql` 或 HTTP `?redacted=true` 剔除了 SQL 文本、计划树与算子字面量时为 `true`。
    - `query`：`{ id, hash, sql?, routing_mode?, started_at_ms?, engine_version?, build_commit?, sample_ms?, workers? }`。
    - `nodes`：扁平规范算子 DAG 数组（`{ id: "op_0", parent_id?, children, kind, label, table?, pipeline?, stage_id?, local_operator_ids }`）。
    - `plans`：可选 `{ logical?, optimized?, physical?, rbo_trace? }`（脱敏时省略）。
@@ -45,7 +45,7 @@ source: /reference/profile-format
 
 ## 体积控制与 4 阶段确定性压缩
 
-每次导出 `goose-profile-v1` 都会强制执行可配置的字节预算（默认 **`16 MiB`**，CLI 通过 `--max-bytes <SIZE>`、HTTP 通过 `?max_bytes=<bytes>` 可配置，服务端硬上限 **`64 MiB`**）。若原始采样超出预算，写入端会按以下四阶段确定性压缩，且**始终保留完整算子 DAG 与终结汇总指标**：
+每次导出 `goose-profile-v1` 都会强制执行可配置的字节预算（默认 **`16 MiB`**，HTTP 可通过 `?max_bytes=<bytes>` 配置，服务端硬上限 **`64 MiB`**）。若原始采样超出预算，写入端会按以下四阶段确定性压缩，且**始终保留完整算子 DAG 与终结汇总指标**：
 
 1. **泳道粗化**：优先按每轮 2× 合并相邻时间轴条块，尽量不直接丢弃泳道。
 2. **时序抽稀**：均匀降采样 `tick` 与 `mem` 记录，但强制保留每个 Worker 的首尾 tick 以及峰值 RSS 采样点。
@@ -55,12 +55,12 @@ source: /reference/profile-format
 ## 导出方式
 
 - **HTTP API**：`GET /api/v1/jobs/{id}/profile`（支持 `?redacted=true` 与 `?max_bytes=2097152`）直接下载任意可见作业的 `.gprof.jsonl`。
-- **CLI 抓取**：`goose perf --out ./capture "SELECT ..."` 在输出目录同时写入 `profile.gprof.jsonl`、`profile.html`、`trace.json` 与 `profile.json`。
-- **CLI 转换与压缩**：在抓取目录、`.gprof.jsonl` 与自包含离线 `.html` 之间无损/有预算转换：
+- **CLI 导出（`--perf-out`）**：在 `goose` / `goose sql` 上传入 `--perf-out <PATH>`，按扩展名直接输出 `.gprof.jsonl`、离线自包含 `.html`、`.svg` 或 `.json`（支持本地与 `--connect` 远端）：
 
 ```sh
-goose perf export ./capture --out query.gprof.jsonl
-goose perf export ./capture --out query-compact.gprof.jsonl --max-bytes 2MiB
-goose perf export ./capture --out query-redacted.gprof.jsonl --no-sql
-goose perf export query.gprof.jsonl --out report.html
+goose --perf-out query.gprof.jsonl "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out report.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --perf-out preview.svg "SELECT COUNT(*) FROM sample.tpch.lineitem"
 ```
+
+- **REPL 导出**：在交互式 REPL 中执行 `.perf export query.gprof.jsonl` 或 `.perf export --no-sql query.gprof.jsonl`（同样支持 `.html`、`.svg`、`.json`）导出最近一次查询的剖析文件。

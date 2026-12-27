@@ -12,16 +12,16 @@ GooseDB clusters are intentionally boring to operate: one binary serves both coo
 Start every shift or deployment check by inspecting live membership and queue backpressure:
 
 ```sh
-export GOOSE_URL="http://127.0.0.1:8080"
+export GOOSE_CONNECT="http://127.0.0.1:8080"
 export GOOSE_ADMIN_TOKEN="$(cat /run/secrets/admin-token)"
 
 # Inspect active workers, sandbox posture, and cache health
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/api/v1/cluster"
+  "$GOOSE_CONNECT/api/v1/cluster"
 
 # Check Prometheus metrics (tenant fairness, I/O queues, speculation, active jobs)
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/metrics" | grep -E '^goose_(tenant_|io_|speculative_|jobs_)' | head -n 30
+  "$GOOSE_CONNECT/metrics" | grep -E '^goose_(tenant_|io_|speculative_|jobs_)' | head -n 30
 ```
 
 Watch four core SRE indicators in Grafana / Prometheus:
@@ -32,14 +32,14 @@ Watch four core SRE indicators in Grafana / Prometheus:
 
 ## 2. Update Catalogs, Policies & Tokens Without Restarting
 
-Never restart a live coordinator just to add a catalog mount, tighten `[access]` policies, or update static tokens. GooseDB reloads `Goosefile.toml` atomically under a pinned generation so in-flight jobs finish cleanly and invalid configs are rejected without touching live traffic:
+Never restart a live coordinator just to add a catalog mount, tighten `[auth.catalogs]` policies, or update static tokens. GooseDB reloads `Goosefile.toml` atomically under a pinned generation so in-flight jobs finish cleanly and invalid configs are rejected without touching live traffic:
 
 - **From CLI (CI/CD or operator workstation):**
 
 ```sh
 # Validate first, then trigger an atomic hot reload
 goose workspace check ./Goosefile.toml
-goose workspace reload --url "$GOOSE_URL" --token "$GOOSE_ADMIN_TOKEN"
+goose workspace reload -C "$GOOSE_CONNECT" --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 - **Automatic ConfigMap / file watch (`--watch`):** start `goose serve --watch -w /etc/goose/Goosefile.toml` (also supported on `goose flock up` and `goose ui`). Lightweight 500 ms content-hash/mtime polling automatically handles Kubernetes ConfigMap atomic symlink swaps—invalid TOML logs a warning and keeps the active generation intact.
@@ -59,7 +59,7 @@ kubectl scale deployment/goose-worker --replicas=8
 curl -fsS -X PATCH -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"state":"draining"}' \
-  "$GOOSE_URL/api/v1/workers/$WORKER_ID"
+  "$GOOSE_CONNECT/api/v1/workers/$WORKER_ID"
 ```
 
 During upgrades, keep coordinator and workers on the **same protocol release tag** (`PROTOCOL_VERSION` mismatch is rejected at handshake). When `--state-uri` is enabled on the coordinator, use `strategy: type: Recreate` in Kubernetes so the replacement coordinator does not steal `<state-uri>/lease.json` while the old pod is still draining live jobs.
@@ -79,7 +79,7 @@ When investigating a production timeout or bad query without exposing customer S
 
 ```sh
 curl -fsS -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/profile?redacted=true&max_bytes=4194304" \
   -o "incident-${JOB_ID}.gprof.jsonl"
 ```
 

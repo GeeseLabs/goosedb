@@ -48,19 +48,19 @@ auth = "s3_lake"
 read_only = false
 ```
 
-`[defaults]` declares only `catalog` and `read_only`; `[limits]` declares only `timeout` and `max_scan`. Engine execution settings (`stage_execution_mode`, `max_recursion_depth`, `max_inflight_reads`, and notebook cell input limits) belong in server/CLI configuration, per-job requests, or SQL `SET` statements rather than `Goosefile.toml`.
+`[defaults]` declares only `catalog` and `read_only`; `[limits]` declares only `timeout` and `max_scan`. Engine execution settings (`stage_execution_mode`, `max_recursion_depth`, `max_inflight_reads`, and upstream materialized input limits `max_input_rows` / `max_input`) belong in server/CLI configuration (`goose.toml`), per-job requests, or SQL `SET` statements rather than `Goosefile.toml`.
 
 Put `include = ["base.toml"]` at the top of the file. Includes load in order, followed by this file and then the selected profile. Each relative path uses the directory of the file declaring it. Duplicate resource names are errors. Views require a single read-only query. Use explicit values in a pivot so validation can determine columns without running a discovery query.
 
 ```sh
 goose workspace init
 goose workspace check
-goose workspace plan --profile prod --format json
+goose workspace check --show --profile prod --format json
 goose workspace diff base.toml candidate.toml
-goose workspace schema
+goose workspace check --schema
 ```
 
-Initialization preserves existing files. The default check and plan operate offline. Reference credentials under `[auth.*]` using IAM roles (`aws_chain`), an environment variable, or a file in a trusted configuration; in server `Goosefile` files, set `internal = true` on `[auth.*]` (including `aws_chain`) to restrict operator credentials to server-declared catalogs and managed shuffle. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
+Initialization preserves existing files. The default `check` and `check --show` commands operate offline. Reference credentials under `[auth.*]` using IAM roles (`aws_chain`), an environment variable, or a file in a trusted configuration; in server `Goosefile` files, set `internal = true` on `[auth.*]` (including `aws_chain`) to restrict operator credentials to server-declared catalogs and managed shuffle. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
 
 ## Read local and remote catalogs in one session
 
@@ -92,7 +92,7 @@ uri = "job:@nightly"
 
 Catalogs, tables and views accept an optional `description` for business definitions and caveats. Local paths with no extension or a trailing slash infer a directory. Use `archive.2026/` or an explicit type for a directory with a suffix. Declare individual data files under `tables`.
 
-`plan --format json` prints the resolved configuration with an additional `sources` map. The `sources` map uses JSON pointers such as `/catalogs/raw/uri` to identify the declaring file, profile, inference or default. Credential references retain the variable name or file path. Literal credentials are masked.
+`goose workspace check --show --format json` prints the resolved configuration with an additional `sources` map. The `sources` map uses JSON pointers such as `/catalogs/raw/uri` to identify the declaring file, profile, inference or default. Credential references retain the variable name or file path. Literal credentials are masked.
 
 `goose workspace check Goosefile.toml --online` resolves credentials, opens tables, binds views and lists catalog contents. For remote compute, specify the file explicitly to test access to the configured coordinator's job list. This read-only check cannot establish write access.
 
@@ -107,4 +107,4 @@ CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
 .workspace save snapshot.toml
 ```
 
-Omitting the destination saves to `Goosefile.toml` (rendering multi-line `views.*.sql` as TOML multiline literal strings `'''...'''` when possible). Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile prod -c "USE raw"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.
+Omitting the destination saves to `Goosefile.toml` (rendering multi-line `views.*.sql` as TOML multiline literal strings `'''...'''` when possible). Export never executes queries, copies data, or persists temporary tables. It rejects existing destinations and literal credentials; use environment or file references instead.

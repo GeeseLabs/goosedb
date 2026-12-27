@@ -112,7 +112,7 @@ token_file = "prod.token"
 | **工作区与会话** | `.workspace [show\|init\|load <file>\|save [path]\|reset]` / `.settings [key]` | 查看脱敏工作区、加载或保存 `Goosefile`、检查会话参数（用 `set k = v;` 修改） |
 | **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地 `.goose` 或远程 Coordinator；执行 SQL 文件 |
 | **显示与重定向** | `.mode <fmt>` / `.maxrows <N\|off>` / `.output [path\|stdout]` / `.once <path>` | 切换输出格式、调整终端预览行数上限（默认 `40`）或将结果重定向到文件 |
-| **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.perf [on\|off\|--export FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 HTML 报告 |
+| **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.perf [on\|off\|export [--no-sql] FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 `.html`/`.gprof.jsonl`/`.svg`/`.json` 报告（`--no-sql` 脱敏） |
 | **退出** | `.quit`（`.exit`、`\q`） | 退出 REPL 会话 |
 
 REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOSE_HISTORY` 覆盖，上限 `2,000` 条），并自动过滤前导空格行、`secret ...` 块、含查询参数或用户信息的 URI 以及包含 `TOKEN`、`SECRET_KEY`、`PASSWORD` 等凭证关键字的输入。
@@ -146,6 +146,6 @@ goose sql --format json --param n=10 -c 'SELECT $n AS n; SELECT $n + 1 AS next_n
 
 显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到 `<查询 ID>.goose`，表名为 `result`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
 
-本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID。路径禁止父目录跳转和符号链接。连接协调器时，输入为远端作业 ID，不上传本地文件。
+本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID，路径禁止父目录跳转和符号链接。连接协调器（`-C`/`--connect`）时，`--input` 既支持保留的远端作业 ID/引用，也支持本地文件（自动通过 `POST /api/v1/uploads` 附带 `X-Content-SHA256` 校验上传，并在作业终态后释放）。
 
 `--param` 为 `-c`、`-f` 或标准输入中的 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format json` 时，每条查询单独输出一行包含 `rows`、`columns`、`wall_ms` 与可选 `scratch_id` 的 JSON 对象。

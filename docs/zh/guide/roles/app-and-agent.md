@@ -33,7 +33,7 @@ goose inspect ./dataset/ --format json --sample 5
 
 # 直接通过 stdio 向兼容 MCP 的 AI Agent 暴露受限只读查询工具
 goose mcp -w ./Goosefile.toml
-goose mcp --url "$GOOSE_URL" --token-file /run/secrets/agent-token
+goose mcp -C "$GOOSE_CONNECT" --token-file /run/secrets/agent-token
 ```
 
 对模型生成的 SQL 务必加上 `LIMIT`、`--max-scan-bytes` 或查询超时，避免探索性查询无界扫描整桶对象存储。
@@ -43,11 +43,11 @@ goose mcp --url "$GOOSE_URL" --token-file /run/secrets/agent-token
 远端作业无需会话粘性，每次请求携带作用域 Token 与可选校验工作区即可：
 
 ```sh
-export GOOSE_URL="http://127.0.0.1:8080"
+export GOOSE_CONNECT="http://127.0.0.1:8080"
 export GOOSE_TOKEN="goose-dev-token"
 
 # 1. 提交带参数与超时限制的只读作业
-JOB_ID=$(curl -fsS -X POST "$GOOSE_URL/api/v1/jobs" \
+JOB_ID=$(curl -fsS -X POST "$GOOSE_CONNECT/api/v1/jobs" \
   -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -58,12 +58,12 @@ JOB_ID=$(curl -fsS -X POST "$GOOSE_URL/api/v1/jobs" \
 
 # 2. 长轮询直至终态（SUCCEEDED / FAILED / CANCELLED）
 curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID?wait_ms=5000"
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000"
 
 # 3. 拉取无损 NDJSON（或传 Accept: application/vnd.apache.arrow.stream 拉取 Arrow IPC）
 curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Accept: application/x-ndjson" \
-  "$GOOSE_URL/api/v1/jobs/$JOB_ID/results"
+  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
 ```
 
 若大结果集需要边算边流而不经过 Coordinator 全量物化，设置 `"result_mode": "stream_arrow"` 并拉取 `/results`：Coordinator 会在作业终态提交前扣留 Arrow 结束标记，防止客户端把中途失败误判为正常结束。

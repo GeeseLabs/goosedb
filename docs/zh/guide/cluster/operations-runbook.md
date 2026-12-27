@@ -78,7 +78,7 @@ kubectl rollout status deployment/goose-worker
 
 - **存活与就绪探针**：Coordinator 暴露 `GET /healthz`（进程存活）与 `GET /readyz`（工作区加载完成且就绪；进入优雅排空后立即返回非就绪状态以便网关摘流）。
 - **受限 Pod 安全标准（`restricted`）**：启用 `runAsNonRoot: true`、UID/GID `10001`、`seccompProfile: RuntimeDefault`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`，并将密钥卷权限设为 `0400`。
-- **更新策略与优雅排空**：启用 `--state-uri` 时，Coordinator 必须使用 `strategy: type: Recreate`（避免 `RollingUpdate` + `maxSurge: 1` 新 Pod 抢占 lease 导致旧 Coordinator 在飞作业全部被 cancel）。Worker 配置 `preStop: sleep 5` 与 `terminationGracePeriodSeconds: 40`（大于默认的 `--drain-timeout 25s`），收到 `SIGTERM` 时主动向 Coordinator 发起 `drain` 并等待在飞片段排空。
+- **单 Coordinator 更新策略与优雅排空**：每个 Flock 运行单一活跃 Coordinator（`replicas: 1`，Helm Chart 强制校验）并使用 `strategy: type: Recreate`，确保旧 Coordinator 排空退出后新 Pod 再接管 Worker 注册与 `--state-uri` 租约；通过增减无状态 `goose-worker` 副本水平扩缩算力。Worker 配置 `preStop: sleep 5` 与 `terminationGracePeriodSeconds: 40`（大于默认的 `--drain-timeout 25s`），收到 `SIGTERM` 时主动向 Coordinator 发起 `drain` 并等待在飞片段排空。
 - **cgroup 自动定容（80% 内存包络）**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器/宿主机内存上限的 **80%** 由并发阶段共享）与 Shuffle 收件箱上限（**15%**）随 Pod 资源规格自动缩放。
 - **网络策略隔离（`networkpolicy.yaml`）**：Worker RPC 端口 `9001` 仅允许 `app: goose-coordinator` 与同集群 `app: goose-worker` Pod 访问；Coordinator 端口 `8080` 承载客户端 API、Web Console、健康探针与 Worker 心跳注册。
 
@@ -138,10 +138,9 @@ goose job --no-config --connect "$url" result "$job_id" --format jsonl
 
 当前 Worker 内部通信协议版本为 **v1**，握手与作业准入阶段都会校验交换哈希与 CTE 剖析标识的布局标记：
 
-- **启用 `--state-uri` 时**：Coordinator 必须使用 `strategy: type: Recreate`，先完全停止旧 Coordinator 再启动新实例，避免 `RollingUpdate` + `maxSurge: 1` 抢占 lease 导致在飞作业被取消；随后滚动升级 `goose-worker`。
-- **未启用 `--state-uri` 且协议版本与布局标记未变**：可先滚动升级 `goose-coordinator`，再滚动升级 `goose-worker`。
+- **同协议版本与引擎版本内升级**：以 `replicas: 1`、`strategy: type: Recreate` 重建 `goose-coordinator`，待旧实例排空并释放 `--state-uri` 租约后由新实例接管，随后滚动升级 `goose-worker`。
 - **跨越协议版本或布局变更**：
-  1. 确保入口网关按 `X-Goose-Coordinator-Id` 开启粘性路由，或部署一套短暂并行的蓝绿集群。
+  1. 如需零停机切换，可部署一套短暂并行的蓝绿 Flock 并切流。
   2. 将 Coordinator 与 Worker 同步切换至同一镜像版本，随后在 Web Console 的 **Cluster** 页面或通过指标 `goose_healthy_workers` 确认所有节点处于 `HEALTHY` 状态。
 
 ## 4. 无重启热重载 `Goosefile`
@@ -217,4 +216,4 @@ jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jso
 | `POST /api/v1/jobs` 返回 `409 Conflict` | 复用了相同的 `idempotency_key`，但 SQL、参数、`workspace` 或 `stage_execution_mode` 发生变化 | 每次修改查询文本或会话参数时生成新的 `idempotency_key` |
 | 返回 `429 Too Many Requests` | 达到租户或调用方主体的并发配额上限 | 查看 `goose_tenant_active_queries` 与 `goose_queued_jobs`，或调高 `PrincipalQuota.max_concurrency` |
 | 内存不足（OOM）或大量磁盘落盘 | 宽表关联或高基数聚合超出单阶段内存预算 | 确认 `/scratch` 挂载在磁盘 `emptyDir`（而非内存 `tmpfs`），在控制台 **Profile DAG** 检查落盘算子，将大型多阶段 ETL 切换为 `stage_execution_mode = "batch"` 或调高 Worker 内存上限 |
-| 多 Coordinator 负载均衡下轮询 `/api/v1/jobs/{id}` 返回 `404` | 后续轮询请求落到了另一台无共享状态的 Coordinator | 在负载均衡器上按 `X-Goose-Coordinator-Id`（或会话亲和性）开启粘性路由 |
+| 重启或跨实例轮询 `/api/v1/jobs/{id}` 返回 `404` / `409` | 作业状态已随旧 Coordinator 退出，或请求发往了不同 Flock | 每个 Flock 保持单活跃 Coordinator（`replicas: 1`、`strategy: type: Recreate`），需要跨重启读取作业结果时启用 `--job-store-tier object-store --state-uri` 并使用 `X-Goose-State-Id` |

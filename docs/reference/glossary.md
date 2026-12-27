@@ -13,13 +13,13 @@ Database / Flock  ──▶  Session  ──▶  Workspace (Catalog)  +  Job
 | Concept | Role | Meaning | Reference |
 | --- | --- | --- | --- |
 | **Database / Flock** | Execution host | `Database` is an in-process embedded engine instance owning a shared cache and scheduler; `Flock` is a zero-external-database coordinator plus a static worker pool executing queries over a shared workspace. | [Rust & C11 ABI](../guide/embed/c-abi-and-rust.md), [Flock control plane](../architecture/compute-control-plane.md) |
-| **Session** | Execution context | An isolated copy-on-write SQL session opened on a `Database`, remote coordinator, or `Flock`. Holds temporary tables, active workspace overlays, read-only posture, and tenant identity (`RemoteSession` and `FlockSession` are aliases of the unified `Session` surface). | [Python API](./clients/python.md) |
+| **Session** | Execution context | An isolated copy-on-write SQL session opened on a `Database`, remote coordinator, or `Flock`. Holds temporary tables, active workspace overlays, read-only posture, and tenant identity. | [Python API](./clients/python.md) |
 | **Workspace (`Catalog`)** | Data & policy declaration | A declarative `Goosefile` (`Goosefile.toml`) binding named **Catalog**s (`iceberg`, `iceberg_rest`, `directory`, `goose`, `sample`, `remote`), tables, views, credentials, limits, and environment overlays. Public interfaces standardize on **Catalog** rather than *mount*. | [Workspace DSL (Goosefile)](./workspace-dsl.md) |
 | **Job** | Tracked execution | A submitted SQL execution (`submit()` / `POST /api/v1/jobs` / `goose sql --detach`) with unified local and remote `wait()`, `result()`, `progress()`, and `cancel()` semantics, resource limits, idempotency keys, and live streaming or materialized results. | [Protocols & Console](./api/protocols-and-console.md) |
 | **Table & View** | Data relations | A persisted or temporary relation inside a **Catalog**. Persisted Iceberg tables carry atomic CAS snapshots and optional `goose.managed_by` ownership; persisted views (`CREATE VIEW`) execute with `SECURITY INVOKER` live query binding. | [DML & DDL](./sql/dml-and-ddl.md) |
 
 > [!NOTE]
-> **Tier 2 Console concepts**: **Notebook** (`.goose.nb` / Web Console notebooks) is a Tier 2 Web Console workflow built on top of `Session` and `Job`; it is not a core storage or execution primitive.
+> **Tier 2 Console UI**: The embedded Web Console hosts four stateless browser tabs (`SQL ⌘1`, `Jobs ⌘2`, `Cluster ⌘3`, `Profile ⌘4`) built directly on `/api/v1/query` and `/api/v1/jobs`, keeping SQL scratchpads in browser `localStorage` without server-side notebook storage.
 
 ## Frozen Terminology Disambiguation
 
@@ -30,7 +30,7 @@ To prevent naming collisions across CLI flags, `Goosefile` keys, and SDK options
 | **`Catalog`** | Public name for any attached namespace tree in SQL (`SHOW CATALOGS`), `Goosefile` (`[catalogs.<name>]`), CLI (`--catalog`), and documentation. | Do not call public catalogs *"mounts"* (`mount` is reserved for internal storage runtime attachments only). |
 | **`profile`** | Named **Workspace overlay** declared in a `Goosefile` (`[profiles.<name>]`, selected via `--profile <name>` or `GOOSE_PROFILE`). | Do not use for query execution profiling (use **`perf`**) or physical hardware sizing (use **`node-size`** / physical `threads` + `memory_limit`). |
 | **`node-size`** | Physical per-node compute sizing (`threads`, `memory_limit`, and host-validated sizing presets listed by `goose flock profiles`). | Do not conflate with Workspace `profile` overlays or query performance captures. |
-| **`perf`** | Execution performance profiling (`--perf`, `goose perf`, REPL `.perf`) capturing operator timelines, CPU flamegraphs, and memory telemetry. | Do not use `.profile` in CLI or REPL commands. |
+| **`perf`** | Execution performance profiling (`--perf`, `--perf-out`, REPL `.perf`) capturing operator timelines, CPU flamegraphs, and memory telemetry. | Do not use `.profile` in CLI or REPL commands. |
 
 ## Architecture & Internal Terms
 

@@ -74,22 +74,18 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 
-七个权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
+六个活跃权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
-| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
-| `query:write` | 创建和删除上传文件，以及引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL load_sample`） |
-| `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
-| `notebook:read` | 列出、读取笔记本并检查数据源版本 |
-| `notebook:write` | 保存和删除笔记本 |
+| `query:read` | 只读 SQL（`SELECT`、`FROM` 管道、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、`EXPLAIN`、`CALL sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
+| `query:maintain` | 执行语句级 `OPTIMIZE` 压缩与表维护（配合 `managed-writer:<owner>` 角色可用于 `goose.managed_by` 受管表），不授予通用 DML/DDL 写权限 |
+| `query:write` | 创建和删除上传文件，以及引擎支持的写与维护 SQL（`CREATE`、`CLONE`、`ALTER`、`DROP`、`INSERT`、`UPDATE`、`DELETE`、`MERGE`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL` 样本装载） |
+| `workspace:override` | 提交作业或 `dry_run` 查询时提供非空的 `workspace` 叠加层 |
 | `metrics:read` | 仅抓取 Prometheus `GET /metrics`（面向监控采集的最小权限作用域） |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空/恢复）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空/恢复）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业、`override` 写入以及 `X-Goose-Tenant` 请求头 |
 
-写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、创建和删除上传文件、编辑工作区、非空工作区覆盖和笔记本修改。此时仅有 `query:write` 无法校验工作区。
-
-> [!NOTE]
-> 引擎当前未实现的其余 SQL 写关键字（如 `UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
+写入语句读取源表时还需 `query:read`。`--read-only` 模式禁止 SQL 写入、创建和删除上传文件以及非空工作区覆盖。如需在不执行 SQL 的前提下校验语法、计划与权限，请向 `POST /api/v1/query` 传入 `dry_run: true`。
 
 - **多租户标签与作业归属**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户标签（`tenant_id`）用于公平调度分组与指标归因；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 请求头覆写租户标识（否则返回 `403`）。
 - **租户资源配额**：单次作业的 `limits`（`memory_limit`、`timeout_ms`、`max_scan_bytes`）取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。

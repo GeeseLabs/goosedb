@@ -19,9 +19,9 @@ GooseDB 的权威技术规格手册，按 **6 大分类** 组织并附带可直�
 | `goose` 12 个子命令、参数、REPL 点命令、`goose.toml` | [CLI 参考 (EN)](/reference/cli) | `goose sql -f report.sql --format markdown` · `goose workspace reload` |
 | 声明式 Catalog、`[auth.*]` 凭据、`[profiles.*]` | [Workspace DSL（Goosefile）](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --posture remote --format json` |
 | HTTP `/api/v1/query`、`/api/v1/jobs`、`/metrics`、Web Console | [HTTP API 与控制台 (EN)](/reference/api/protocols-and-console) | `curl -sS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
-| 标准 `.gprof.jsonl` 剖析格式、4 阶段压缩与脱敏 | [Profile 格式（`goose-profile-v1`）](./profile-format.md) | `goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl` |
-| `pygoose` 会话、Arrow `PyCapsule`、远端 `Job` | [Python API (EN)](/reference/clients/python) | `pygoose.connect().sql("SELECT 1").fetchall()` |
-| 16 符号 C11 ABI（`goose.h`）与 Arrow C Stream | [C11 ABI (EN)](/reference/clients/c-abi) | `goose_database_open` → `goose_session_query` → `goose_session_last_error_json` |
+| 标准 `.gprof.jsonl` 剖析格式、4 阶段压缩与脱敏 | [Profile 格式（`goose-profile-v1`）](./profile-format.md) | `goose --perf-out query.gprof.jsonl "CALL sample_query('tpch', 6)"` |
+| `pygoose` 会话、惰性 `Relation`、Arrow `PyCapsule`、远端 `Job` | [Python API (EN)](/reference/clients/python) | `pygoose.read("./orders.parquet").filter("amount > 0").to_pylist()` |
+| 16 符号 C11 ABI（`goose.h`）与 Arrow C Stream | [C11 ABI (EN)](/reference/clients/c-abi) | `goose_db_open` → `goose_session_query_arrow_stream` → `goose_session_last_error_json` |
 | Parquet、Iceberg v1–v3、CSV/JSONL 与原生 `.goose` | [开放格式 (EN)](/reference/formats/open-formats) · [`.goose` 格式 (EN)](/reference/formats/goose-format) | `SELECT * FROM read_iceberg('s3://bucket/warehouse/orders', snapshot_id = 42);` |
 | SemVer 分级、`GOOSE_*` 环境变量白名单与术语 | [v1.0 稳定契约](./stability.md) · [术语表 (EN)](/reference/glossary) | Tier-1 `GOOSE_CONNECT`、`GOOSE_TOKEN`、`GOOSE_WORKSPACE`、`GOOSE_STATE_URI` |
 
@@ -61,14 +61,14 @@ ORDER BY priority, revenue DESC;
 
 | 页面 | 涵盖内容 |
 | --- | --- |
-| [CLI 参考（`goose`）(EN)](/reference/cli) | 全部 12 个子命令（`sql`、`inspect`、`mcp`、`copy`、`ui`、`serve`、`worker`、`perf`、`config`、`job`、`flock`、`workspace`）、参数、`goose.toml` 优先级、输出格式与 REPL 点命令。 |
+| [CLI 参考（`goose`）(EN)](/reference/cli) | 全部 12 个子命令（`mcp`、`inspect`、`diff`、`copy`、`completions`、`sql`、`ui`、`serve`、`worker`、`job`、`flock`、`workspace`）、参数、5 段式 `goose.toml` 优先级、6 种正交输出格式与 REPL 点命令。 |
 | [Workspace DSL（`Goosefile`）](./workspace-dsl.md) | 声明式 `[catalogs.*]`、`[tables.*]`、`[views.*]`、`[auth.*]`、`[limits]`、`[profiles.*]`、`include`、`job:<ref>` 及信任姿态边界。 |
 
 ```sh
 # 校验工作区、以 Markdown 输出查询结果，并热重载运行中的 Coordinator
 goose workspace check ./Goosefile.toml --format json
 goose sql -w ./Goosefile.toml "SELECT region, COUNT(*) FROM sales GROUP BY 1" --format markdown
-goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
+goose workspace reload -C http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
 ```
 
 ## 04 · 服务协议、监控指标与剖析格式
@@ -92,7 +92,7 @@ curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$JOB_ID/profile?redacted=true&max_b
 
 | 页面 | 涵盖内容 |
 | --- | --- |
-| [Python API（`pygoose`）(EN)](/reference/clients/python) | `connect`、`Database`、`Session`、`Cursor`、`QueryResult`、`RemoteSession`、`Job`、Flock 算力路由与 Arrow `PyCapsule`。 |
+| [Python API（`pygoose`）(EN)](/reference/clients/python) | `connect`、`Session`（含 `.fork()`）、`read`、`table`、`sql`、惰性 `Relation`（含 `.write(...)`）、`Job`、`QueryResult`、`pygoose.dbapi`（PEP 249 `Cursor` 与异常）、`Flock` 算力路由与 Arrow `PyCapsule`。 |
 | [C11 ABI（`goose.h`）(EN)](/reference/clients/c-abi) | 全部 16 个 `GOOSE_API` 导出符号、`struct_size` ABI 兼容规则、结构化错误 JSON 与 Arrow C Stream 所有权契约。 |
 
 ```python
