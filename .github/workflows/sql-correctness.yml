@@ -239,3 +239,10 @@ jobs:
           export GOOSE_DIST_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_DIST_FUZZ_SEEDS + 1 ))
           cargo test --locked --release -p goose-test-utils \
             --test distributed_parity_tests -- --nocapture
+      - name: Work amplification, spill & cardinality differential fuzz
+        env:
+          GOOSE_WORK_FUZZ_SEEDS: "300"
+        run: |
+          export GOOSE_WORK_FUZZ_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_WORK_FUZZ_SEEDS + 1 ))
+          cargo test --locked --release -p goose-test-utils \
+            --test optimization_toggle_differential -- --nocapture
