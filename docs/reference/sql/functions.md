@@ -188,7 +188,8 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 
 | Function / Signature | Return Type | Description |
 | --- | --- | --- |
-| `COUNT(*)` / `COUNT(x)` | `Int64` | Counts input rows (`*`) or non-`NULL` values (`x`). |
+| `COUNT(*)` / `COUNT()` / `COUNT(x)` | `Int64` | Counts input rows (`*` or 0-arg `COUNT()`) or non-`NULL` values (`x`). |
+| `COUNT_DISTINCT(x)` | `Int64` | Counts distinct non-`NULL` values of `x` (shorthand for `COUNT(DISTINCT x)`). |
 | `COUNT_IF(cond)` | `Int64` | Counts rows where Boolean `cond` evaluates to `TRUE` (`DISTINCT` disallowed). |
 | `SUM(x)` | Widened numeric | Signed integers → `Int64`, unsigned → `UInt64`, `Decimal(_, s)` → `Decimal(38, s)`, floats → `Float64`. |
 | `AVG(x)` | `Float64` | Arithmetic mean of non-`NULL` values. |

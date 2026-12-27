@@ -116,10 +116,11 @@ where
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
-        let explore_target = promote_sql_catalog(&mut raw);
+        let (explore_target, shorthand_file) = promote_sql_catalog(&mut raw);
         let mut cli = Cli::try_parse_from(raw)?;
         if let Command::Sql(args) = &mut cli.command {
             args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+            args.shorthand_file = shorthand_file;
             args.explore_target = explore_target;
         }
         return Ok(cli);
@@ -212,30 +213,34 @@ where
         };
         if command_len > 0 {
             raw[1..index + command_len].rotate_right(command_len);
-            let explore_target = if raw[1] == "sql" {
+            let (explore_target, shorthand_file) = if raw[1] == "sql" {
                 promote_sql_catalog(&mut raw)
             } else {
-                None
+                (None, None)
             };
             let mut cli = Cli::try_parse_from(raw)?;
             if let Command::Sql(args) = &mut cli.command {
                 args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+                args.shorthand_file = shorthand_file;
                 args.explore_target = explore_target;
             }
             return Ok(cli);
         }
     }
     raw.insert(1, "sql".into());
-    let explore_target = promote_sql_catalog(&mut raw);
+    let (explore_target, shorthand_file) = promote_sql_catalog(&mut raw);
     let mut cli = Cli::try_parse_from(raw)?;
     if let Command::Sql(args) = &mut cli.command {
         args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+        args.shorthand_file = shorthand_file;
         args.explore_target = explore_target;
     }
     Ok(cli)
 }
 
-fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) -> Option<ExploreTarget> {
+fn promote_sql_catalog(
+    args: &mut Vec<std::ffi::OsString>,
+) -> (Option<ExploreTarget>, Option<PathBuf>) {
     let mut positionals = Vec::new();
     let mut end_of_options = None;
     let mut has_sql_input_flag = false;
@@ -257,7 +262,7 @@ fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) -> Option<ExploreTarg
             .split_once('=')
             .map_or((arg, false), |(key, _)| (key, true));
         if option == "--catalog" {
-            return None;
+            return (None, None);
         }
         if matches!(option, "-c" | "--command" | "-f" | "--file")
             || arg.starts_with("-c")
@@ -272,36 +277,61 @@ fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) -> Option<ExploreTarg
         }
         index += 1;
     }
-    let &position = positionals.first()?;
+    let Some(&position) = positionals.first() else {
+        return (None, None);
+    };
     let bare_single_positional = !has_sql_input_flag && positionals.len() == 1;
     if bare_single_positional {
         let path = Path::new(&args[position]);
-        if path.is_file() && is_explorable_data_file(path) {
+        let missing_non_goose_data_file = args[position]
+            .to_str()
+            .is_some_and(is_missing_local_data_file_arg);
+        if (path.is_file() && is_explorable_data_file(path)) || missing_non_goose_data_file {
             let removed = args.remove(position);
-            return Some(ExploreTarget::File(PathBuf::from(removed)));
+            return (Some(ExploreTarget::File(PathBuf::from(removed))), None);
         }
     }
     if !args[position].to_str().is_some_and(is_catalog_shorthand) {
-        return None;
+        return (None, None);
     }
-    let explore_dir = if bare_single_positional {
-        let path = Path::new(&args[position]);
-        path.is_dir()
-            .then(|| ExploreTarget::Dir(path.to_path_buf()))
+    let path = Path::new(&args[position]);
+    let explore_dir = if bare_single_positional && path.is_dir() {
+        Some(ExploreTarget::Dir(path.to_path_buf()))
     } else {
         None
     };
+    let shorthand_file =
+        if !bare_single_positional && path.is_file() && is_explorable_data_file(path) {
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
     if let Some(delimiter) = end_of_options.filter(|delimiter| *delimiter < position) {
         let catalog = args.remove(position);
         args.splice(delimiter..delimiter, ["--catalog".into(), catalog]);
     } else {
         args.insert(position, "--catalog".into());
     }
-    explore_dir
+    (explore_dir, shorthand_file)
 }
 
 fn is_explorable_data_file(path: &Path) -> bool {
     crate::inspect::reader(path).is_some()
+}
+
+fn is_missing_local_data_file_arg(arg: &str) -> bool {
+    let path = Path::new(arg);
+    !arg.is_empty()
+        && !path.exists()
+        && !begins_with_sql_keyword(arg)
+        && !arg.starts_with(['-', '\'', '"', '('])
+        && !arg.starts_with("/*")
+        && !arg.contains(char::is_whitespace)
+        && !arg.contains([';', '(', ')', '\'', '"', '='])
+        && !goose_io::is_sample_uri(arg)
+        && !goose_io::is_remote_uri(arg)
+        && !goose_io::goose_db::is_goose_location(arg)
+        && is_explorable_data_file(path)
 }
 
 fn begins_with_sql_keyword(arg: &str) -> bool {

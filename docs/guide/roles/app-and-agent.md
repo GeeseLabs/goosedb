@@ -13,8 +13,9 @@ Applications and AI agents need predictable latency, machine-readable diagnostic
 | --- | --- | --- |
 | **Rust service** | `goosedb` (`goose-dataframe`) | Multiple isolated `Arc<Database>` instances per process, copy-on-write `Session`, lock-free `progress()`/`cancel()`. |
 | **C / C++ / Zig / Go (cgo) / FFI** | 16-symbol C11 ABI (`goose.h`) | Stable `struct_size` structs, zero-copy Arrow C Stream, structured JSON errors via `goose_session_last_error_json`. |
-| **Python service or agent tool** | `pygoose` | Zero mandatory dependencies (`ctypes` + `PyCapsule`), works identically locally or against a remote coordinator. |
-| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
+| **Python service or agent tool** | `pygoose` (`sql` + lazy `Relation`) | Zero mandatory dependencies (`ctypes` + `PyCapsule`), immutable `Relation` builder, works identically locally or against a remote coordinator. |
+| **Claude Desktop / Cursor / MCP host** | `goose mcp` (`2025-03-26`) | Built-in stdio MCP server with 8 bounded catalog, statistics, plan, and SQL tools plus tool safety annotations. |
+| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --format agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
 
 ## 2. Agent-Ready CLI Automation (`--agent` & `goose workspace`)
 
@@ -31,11 +32,24 @@ goose sql --format json "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMI
 goose inspect ./dataset/ --format json --sample 5
 
 # Expose GooseDB directly to MCP-compatible AI agents over stdio (local or remote coordinator)
-goose mcp -w ./Goosefile.toml
+goose mcp -w ./Goosefile.toml --max-scan-bytes 64MiB
 goose mcp --url "$GOOSE_URL" --token-file /run/secrets/agent-token
 ```
 
-Always enforce tight limits (`LIMIT`, `max_scan_bytes`, or query timeouts) on model-generated SQL so an exploratory agent query never scans an unbounded bucket.
+To register GooseDB in Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`), configure `goose mcp` under `mcpServers` — exposing `workspace_status`, `list_catalogs`, `list_tables`, `describe_table`, `summarize_table`, `sample_table`, `explain_query`, and `query` (read-only by default unless `--allow-writes` is passed):
+
+```json
+{
+  "mcpServers": {
+    "goosedb": {
+      "command": "goose",
+      "args": ["mcp", "--workspace", "./Goosefile.toml", "--max-scan-bytes", "64MiB"]
+    }
+  }
+}
+```
+
+Always enforce tight limits (`LIMIT`, `--max-scan-bytes`, or query timeouts) on model-generated SQL so an exploratory agent query never scans an unbounded bucket.
 
 ## 3. Stateless HTTP Jobs API Pattern (3-Request Loop)
 

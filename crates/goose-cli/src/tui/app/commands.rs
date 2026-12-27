@@ -57,12 +57,12 @@ impl WorkbenchApp {
         }
         let submitted = trimmed.to_owned();
         self.editor.clear();
-        if let Some(prompt) = ai::parse_ai_prompt(&submitted) {
-            self.handle_ai_prompt(&submitted, prompt, now_ns);
-            return;
-        }
         if is_meta {
             self.handle_meta_command(&submitted, now_ns);
+            return;
+        }
+        if let Some(prompt) = ai::parse_ai_prompt(&submitted) {
+            self.handle_ai_prompt(&submitted, prompt, now_ns);
             return;
         }
         self.dispatch_sql(&submitted, None, plan_only, now_ns);

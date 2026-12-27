@@ -11,6 +11,9 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 goose ./exports/orders.parquet | head
 goose ./exports | head
 
+# Query a positional file directly as `_` (and its file-stem alias)
+goose ./exports/orders.parquet "FROM _ WHERE o_totalprice > 250000 LIMIT 5"
+
 # Pipe JSONL/CSV/TSV/Parquet/.goose directly into goose without quoting '-'
 cat events.jsonl | goose
 cat events.jsonl | goose "FROM _ WHERE latency_ms > 20 LIMIT 10"
@@ -58,7 +61,7 @@ goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console (supports `--watch`). |
 | `goose worker` | Starts a stateless distributed execution worker (`--join`) or manages registered workers (`list`, `drain`, `undrain`). |
 | `goose perf` | Captures `goose-profile-v1` (`.gprof.jsonl`), offline HTML/SVG execution, CPU, and memory timelines, or re-exports/compacts saved captures via `goose perf export`. |
-| `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
+| `goose config` | Displays effective client settings (`goose config show`) or exports redacted TOML/JSON configuration (`goose config export`). |
 | `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
 | `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--connect flock://<NAME>`. |
 | `goose workspace` | Manages a declarative `Goosefile` (`init`, `check`, `plan`, `diff`, `schema`, `save`, `reload`). |
@@ -82,18 +85,40 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 
 ### `goose mcp`
 
-Configure a Model Context Protocol (MCP) client to start one of these commands. Each line on standard output is a JSON-RPC response. Diagnostics go to standard error.
+Configure a Model Context Protocol (MCP) client to launch `goose mcp` over standard input and output. `goose mcp` negotiates protocol versions `2025-03-26` (default) and `2024-11-05`, advertises tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), writes newline-delimited JSON-RPC responses to standard output, and routes diagnostics to standard error.
 
 ```sh
 goose mcp --workspace Goosefile.toml --profile dev --max-scan-bytes 64MiB
 goose mcp --url http://127.0.0.1:8080 --token-file ./client.token
 ```
 
-Without an endpoint, GooseDB discovers the local workspace and keeps one embedded session open. Remote connections also accept `--connect` and `--token`. Read-only mode is the default. Only use `--allow-writes` with a trusted client. Local SQL can read files accessible to the process.
+Example `mcpServers` entry for Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), or other MCP hosts:
 
-Start with `workspace_status` and `list_catalogs`. Filter `list_tables` by catalog, schema or a SQL LIKE pattern. Pass a qualified table name to `describe_table` and request up to five sample rows. Use `explain_query` to check the plan before sending one statement to `query`.
+```json
+{
+  "mcpServers": {
+    "goosedb": {
+      "command": "goose",
+      "args": ["mcp", "--workspace", "Goosefile.toml", "--max-scan-bytes", "64MiB"]
+    }
+  }
+}
+```
 
-Tool replies contain JSON in a text block. `row_count` counts returned rows. Check `truncated` for clipped cells, rows or plans. The default is 100 rows, adjustable up to 1,000 with `--max-rows`. The encoded tool reply defaults to 32,768 bytes with a minimum of 256 via `--max-output-bytes`. These output limits do not cap scan work. Set `--max-scan-bytes` or `GOOSE_DEFAULT_MAX_SCAN` to bound each scan budget.
+Without an endpoint, GooseDB discovers the local workspace and keeps one embedded session open. Remote connections accept `--url` / `--connect` and `--token` / `--token-file`. Read-only mode is the default; pass `--allow-writes` only for trusted clients that need DDL or DML in `query`.
+
+| MCP Tool | Arguments | Purpose |
+| --- | --- | --- |
+| `workspace_status` | `{}` | Report engine mode (`local` or `remote`), active catalog/schema, read-only state, and response/scan limits. |
+| `list_catalogs` | `{}` | List mounted catalogs visible to the active session. |
+| `list_tables` | `{catalog?, schema?, pattern?}` | List tables and views, optionally filtered by catalog, schema, or SQL `LIKE` pattern. |
+| `describe_table` | `{table, sample_rows?}` | Return column names, SQL types, nullability, and up to `5` preview rows (`sample_rows` `0..=5`). |
+| `summarize_table` | `{table, max_scan_rows?}` | Compute 12-column summary statistics (`min`, `max`, `approx_unique`, `avg`, `std`, quartiles, `null_percentage`) over `table` or an optional bounded `max_scan_rows` sample (`1..=10,000,000`). |
+| `sample_table` | `{table, rows?, seed?}` | Sample `1..=100` rows (default `10`) using `TABLESAMPLE`, optionally repeatable via integer `seed`. |
+| `explain_query` | `{sql}` | Return the logical and physical `EXPLAIN` plan for a single read-only query (`SELECT`, `WITH`, `FROM`, `VALUES`, `SUMMARIZE`, `PIVOT`, `UNPIVOT`, `TABLE`) without executing writes. |
+| `query` | `{sql}` | Execute a single SQL statement (read-only unless `--allow-writes` is set) and return bounded rows, column types, and truncation flags. |
+
+Explicit `null` values on optional tool properties are ignored automatically so structured-output LLM tool calls succeed without special client filtering. Tool replies contain JSON in a text block: `row_count` counts returned rows and `truncated` flags clipped cells, rows, or plans. Output rows default to `100` (`1..=1,000` via `--max-rows`) and encoded tool payloads default to `32,768` bytes (minimum `256` via `--max-output-bytes`). Bound scan work separately with `--max-scan-bytes` or `GOOSE_DEFAULT_MAX_SCAN`.
 
 ### `goose inspect`
 
@@ -290,6 +315,7 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--dev-token` | — | — | `false` | Generate a one-time 256-bit Bearer token and print it to `stderr`. |
 | `--insecure-no-auth` | `GOOSE_INSECURE_NO_AUTH` | — | `false` | Allow unauthenticated non-loopback listening (logs a startup warning). |
 | `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` | Permit local filesystem reads outside declared mounts. |
+| `--grant <MODE:URI>` | `GOOSE_GRANTS` | `[server].grants` | `[]` | Repeatable storage prefix confinement grant (`<r\|m\|rw>:<path-or-uri>`, e.g. `rw:s3://bucket/prefix/*`). |
 | `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Restrict SQL and API access to read-only queries and disable client workspace/notebook writes. |
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
 | `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`/`direct_tcp`, or `object-store`/`object_store`. |
@@ -372,6 +398,7 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | Command | Flags & Arguments | Behavior |
 | --- | --- | --- |
 | `goose config show` | Global config/connection flags + `goose sql` option overrides | Prints effective client settings and their resolved sources without reading token contents. |
+| `goose config export` | `--format <toml\|json>`, `-o/--output <FILE>`, `--server`, `--grant <GRANT>`, `--config`, `--no-config` | Exports effective client (or `--server`) configuration as redacted TOML or JSON without inline secrets. |
 | `goose job ls` | `--connect`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
 | `goose job show <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters (pass `-v`/`--verbose` for full plans and profiles). |
 | `goose job wait <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Long-polls until the job finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
@@ -436,8 +463,8 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[output]` | `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
 | `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
-| `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `write_roles`) |
+| `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
+| `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `maintain_roles`, `write_roles`) |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |
 
 ## Output Formats & Exit Codes
@@ -493,5 +520,23 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Session** | `.cd [path]` | — | Change the process working directory. |
 | **Session** | `.clear` | `clear` | Clear the terminal screen. |
 | **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit the REPL. |
+
+### TUI Data Explorer (`ResultGrid`) & Optional `? <question>` Hook
+
+In an interactive terminal, opening a bare file (`goose ./orders.parquet`) or pressing **`Ctrl+O`** (`F2`) after any read-only query focuses the inline `ResultGrid` Data Explorer. Every keyboard or mouse action compiles and runs an undoable GooseDB SQL step without hiding the underlying query:
+
+| Key / Action | Compiled SQL Step |
+| --- | --- |
+| `f` | Open column filter modal (`=`, `!=`, `>`, `>=`, `<`, `<=`, `ILIKE`). |
+| `=` | Quick-filter the selected column to the highlighted cell value (`IS NULL` on `NULL` cells). |
+| `s` or header click | Cycle sort on the selected column (`ASC` → `DESC` → cleared). |
+| `g` | Group by the selected column and show the top 50 counts (`GROUP BY col AGGREGATE count() AS count ORDER BY count DESC LIMIT 50`). |
+| `n` | Cycle null filter on the selected column (`IS NOT NULL` → `IS NULL` → cleared). |
+| `S` | Toggle `SUMMARIZE` over the current pipeline. |
+| `u` / `Backspace` | Undo the most recent exploration step. |
+| `e` | Load the compiled SQL pipeline into the prompt editor for manual editing. |
+| `x` / `Ctrl+S` | Export the current result (`csv`, `tsv`, `jsonl`, `json`, `markdown`). |
+
+At the prompt, typing `? <question>` invokes the optional external command configured in `GOOSE_AI_CMD`, passing a bounded (`<= 16 KiB`) schema-only JSON payload (`version: 1`, `dialect: "goosedb"`, active catalog/schema, and column metadata—never row data or credentials) on `stdin`. The returned SQL populates the prompt editor for review and is never auto-executed. Bare `?` with no question text runs `.help`.
 
 REPL history is written to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`). Lines starting with whitespace, `secret` blocks, URIs containing userinfo or query strings, and lines containing credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `API_KEY`, `BEARER`, `AUTHORIZATION`) are omitted automatically.

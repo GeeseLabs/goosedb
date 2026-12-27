@@ -92,6 +92,9 @@ pub fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<
 }
 
 #[derive(Debug, clap::Args)]
+#[command(after_help = r#"Examples:
+  goose mcp -w Goosefile.toml --profile dev --max-scan-bytes 64MiB
+  goose mcp --url http://127.0.0.1:8080 --token-file ./client.token"#)]
 pub struct Options {
     /// Local Goosefile (otherwise discover in the current directory)
     #[arg(short = 'w', long)]
@@ -402,6 +405,9 @@ fn first_sql_token_starts_query(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("FROM")
         || head.eq_ignore_ascii_case("WITH")
         || head.eq_ignore_ascii_case("VALUES")
+        || head.eq_ignore_ascii_case("SUMMARIZE")
+        || head.eq_ignore_ascii_case("PIVOT")
+        || head.eq_ignore_ascii_case("UNPIVOT")
 }
 
 fn validate_explainable_query(sql: &str) -> exn::Result<String, CliError> {
@@ -499,7 +505,8 @@ impl Server {
                      Discover data with list_catalogs, list_tables, describe_table, \
                      summarize_table (single-call column statistics), and sample_table (representative rows). \
                      Use explain_query to inspect scans before large queries. \
-                     GooseDB supports FROM-first queries (e.g. FROM tbl WHERE ... LIMIT 20) and SUMMARIZE."
+                     GooseDB supports FROM-first queries, composable pipelines \
+                     (e.g. FROM tbl WHERE ... GROUP BY ... AGGREGATE count() AS n LIMIT 20), and SUMMARIZE."
                 );
                 json!({
                     "protocolVersion": version,
@@ -514,9 +521,22 @@ impl Server {
                 if params.get("arguments").is_none() {
                     params["arguments"] = json!({});
                 }
-                let Some(args) = params["arguments"].as_object() else {
+                let Some(args) = params["arguments"].as_object_mut() else {
                     return invalid();
                 };
+                args.retain(|key, value| {
+                    !(value.is_null()
+                        && matches!(
+                            key.as_str(),
+                            "catalog"
+                                | "schema"
+                                | "pattern"
+                                | "sample_rows"
+                                | "max_scan_rows"
+                                | "rows"
+                                | "seed"
+                        ))
+                });
                 if args.iter().any(|(key, value)| match key.as_str() {
                     "sample_rows" => value.as_u64().is_none_or(|n| n > 5),
                     "max_scan_rows" => value

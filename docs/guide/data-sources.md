@@ -205,6 +205,7 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 
 ## Working Sets & Table Maintenance
 
+- **Row-level Iceberg DML, zero-copy `CLONE` & time travel**: Writable Iceberg v2/v3 tables support `INSERT INTO [BY NAME]`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables, with automatic rebase across disjoint concurrent commits), zero-copy `CREATE [OR REPLACE] TABLE dst CLONE src [AT (...)]`, and snapshot/timestamp/branch/tag time travel (`AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)`).
 - **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE '128MiB')` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
 - **Single-table `.goose` snapshots (experimental)**: Use `.goose` files (`FILE_VERSION = 1`, immutable single-table columnar format, excluded from `v1.0` stability guarantees) for portable local snapshots via `COPY ... TO './table.goose' (FORMAT GOOSE)` and `read_goose('./table.goose')`. For durable multi-engine tables, use Parquet or Apache Iceberg.
 

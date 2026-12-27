@@ -228,6 +228,8 @@ pub struct SqlArgs {
     #[arg(skip)]
     pub shorthand_directory: bool,
     #[arg(skip)]
+    pub shorthand_file: Option<PathBuf>,
+    #[arg(skip)]
     pub explore_target: Option<ExploreTarget>,
     /// Input format for piped stdin (auto-detected by default)
     #[arg(

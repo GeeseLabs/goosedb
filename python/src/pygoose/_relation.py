@@ -1021,6 +1021,22 @@ class Relation:
             timeout=timeout,
         )
 
+    def write_jsonl(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        overwrite: bool = True,
+        timeout: float | int | None = None,
+    ) -> None:
+        """Write the relation directly to a JSON Lines (.jsonl / .ndjson) file via COPY."""
+        self._write_sink(
+            "JSONL",
+            path,
+            overwrite=overwrite,
+            options={},
+            timeout=timeout,
+        )
+
     def write_goose(
         self,
         path: str | os.PathLike[str],

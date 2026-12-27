@@ -408,6 +408,45 @@ fn summarize_sample_annotations_and_injection_guardrails() {
     );
     assert!(clipped[0].to_string().len() < 320, "{}", clipped[0]);
 
+    // Optional null arguments sent by structured-output LLM agents are treated as omitted,
+    // while null on required arguments still returns -32602, and explain_query accepts SUMMARIZE.
+    let null_opt_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml"],
+        vec![
+            call(
+                "list_tables",
+                json!({"catalog": null, "schema": null, "pattern": "id%"}),
+            ),
+            call(
+                "describe_table",
+                json!({"table": "labels", "sample_rows": null}),
+            ),
+            call(
+                "summarize_table",
+                json!({"table": "labels", "max_scan_rows": null}),
+            ),
+            call(
+                "sample_table",
+                json!({"table": "labels", "rows": null, "seed": null}),
+            ),
+            call("explain_query", json!({"sql": "SUMMARIZE labels"})),
+            call("summarize_table", json!({"table": null})),
+        ],
+    );
+    assert_eq!(payload(&null_opt_replies[0], false)["rows"][0][2], "ids");
+    assert_eq!(payload(&null_opt_replies[1], false)["rows"], json!([]));
+    assert_eq!(payload(&null_opt_replies[2], false)["column_count"], 2);
+    assert_eq!(
+        payload(&null_opt_replies[3], false)["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(payload(&null_opt_replies[4], false)["plan"].is_string());
+    assert_eq!(null_opt_replies[5]["error"]["code"], -32602);
+
     // Verify scan byte budget applies to summarize_table and sample_table.
     let budget_replies = exchange(
         goose(&home),

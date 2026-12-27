@@ -43,6 +43,11 @@ pub enum ShellArg {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = r#"Examples:
+  goose completions bash > ~/.local/share/bash-completion/completions/goose
+  goose completions zsh > ~/.zfunc/_goose
+  goose completions fish > ~/.config/fish/completions/goose.fish
+  goose completions powershell | Out-String | Invoke-Expression"#)]
 pub struct CompletionsArgs {
     /// Target shell: bash, zsh, fish, or powershell
     #[arg(value_enum)]

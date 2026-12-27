@@ -452,9 +452,24 @@ async fn run_sql(
     let mut warehouse = settings.catalog;
     let mut tui_startup = crate::tui::TuiStartupMode::Prompt;
 
+    if let Some(ref path) = args.shorthand_file {
+        warehouse = None;
+        let abs = goose_ir::GlobalContext::current()
+            .absolute_path(path)
+            .unwrap_or_else(|_| path.clone());
+        let source_sql = crate::cli::file_source_sql(&abs);
+        crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
+    }
+
     if let Some(ExploreTarget::File(ref path)) = args.explore_target
         && script.is_none()
     {
+        if !path.exists() {
+            exn::bail!(CliError::invalid_arg(format!(
+                "File not found: '{}'",
+                path.display()
+            )));
+        }
         warehouse = None;
         let abs = goose_ir::GlobalContext::current()
             .absolute_path(path)

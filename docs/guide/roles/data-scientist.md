@@ -42,19 +42,18 @@ import pygoose
 import polars as pl
 
 with pygoose.connect(workspace="./Goosefile.toml") as db:
-    # Filter & aggregate billions of rows in Rust, pull only the compact feature table
-    arrow_stream = db.sql("""
-        SELECT
-            user_id,
-            COUNT(*) AS txn_30d,
-            AVG(amount) AS avg_amount,
-            STDDEV_POP(amount) AS std_amount
-        FROM features.transactions
-        WHERE event_ts >= TIMESTAMP '2026-11-25 00:00:00'
-        GROUP BY user_id
-    """).to_arrow_reader()
-
-    df = pl.from_arrow(arrow_stream)
+    # Filter & aggregate billions of rows in Rust via lazy Relation or SQL, pull only the compact feature table
+    df = (
+        db.table("features.transactions")
+        .filter("event_ts >= TIMESTAMP '2026-11-25 00:00:00'")
+        .group_by("user_id")
+        .agg(
+            txn_30d="COUNT(*)",
+            avg_amount="AVG(amount)",
+            std_amount="STDDEV_POP(amount)",
+        )
+        .to_polars()
+    )
 
     # Register an in-memory DataFrame back into GooseDB with zero copy for SQL joins
     labels = pl.DataFrame({"user_id": [101, 204, 309], "churned": [1, 0, 1]})
@@ -77,9 +76,8 @@ import pygoose
 
 with pygoose.connect(
     workspace="./Goosefile.toml",
-    memory_limit="6GiB",
+    memory_limit_bytes=6 * 1024**3,
     scratch_dir="/tmp/goose-scratch",
-    cache_dir="/tmp/goose-cache",
 ) as db:
     db.sql("""
         COPY (

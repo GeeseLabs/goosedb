@@ -849,7 +849,8 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let help_text = String::from_utf8(help.stdout).unwrap();
     assert!(
         help_text.contains("GooseDB by GeeseLabs")
-            && help_text.contains("goose sql")
+            && help_text.contains("goose inspect")
+            && help_text.contains("sql")
             && help_text.contains("perf")
     );
     std::fs::create_dir(fixture.0.join("events")).unwrap();

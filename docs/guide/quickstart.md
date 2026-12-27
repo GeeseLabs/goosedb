@@ -84,6 +84,16 @@ with pygoose.connect() as db:
         ORDER BY 1
         """
     ).show()
+
+    # 4. Or chain queries lazily with the zero-dependency Relation builder
+    (
+        db.read_parquet("./orders.parquet")
+        .filter("o_orderstatus = $status", params={"status": "F"})
+        .group_by("o_orderpriority")
+        .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
+        .order_by("revenue DESC")
+        .show()
+    )
 ```
 
 ### Export to PyArrow and Polars
@@ -117,14 +127,17 @@ Then run the same Parquet and Iceberg workflow from a fresh directory:
 ```sh
 mkdir goose-demo && cd goose-demo
 
-# 1. Query built-in sample catalogs and piped CSV on stdin
+# 1. Query built-in sample catalogs and auto-sniffed CSV on stdin (`_` or `stdin`)
 goose "CALL sample_query('tpch', 6)"
-printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
+printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
 
-# 2. Materialize and query a local Parquet file
+# 2. Materialize, preview, inspect, convert, and query a local Parquet file
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
-goose "DESCRIBE './orders.parquet'"
-goose "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY 1 ORDER BY 1"
+goose ./orders.parquet | head
+goose inspect ./orders.parquet
+goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY o_orderstatus"
+goose convert ./orders.parquet ./orders_top.jsonl --where "o_totalprice > 250000" --limit 20 --overwrite
+goose diff ./orders.parquet ./orders.parquet --key o_orderkey
 
 # 3. Materialize and query a local Apache Iceberg v3 table
 goose "CREATE TABLE cli_orders USING ICEBERG LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"

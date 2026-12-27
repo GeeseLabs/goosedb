@@ -12,11 +12,15 @@ As an analyst, your day revolves around answering questions quickly from Parquet
 Never guess column names or date ranges on a new folder of files. Use `goose inspect` or `SUMMARIZE` to inspect schemas and value distributions first:
 
 ```sh
-# Inspect schema, row counts, and file stats without loading everything
+# Preview a local file directly (opens the TUI Data Explorer on a TTY)
+goose ./exports/orders.parquet
+
+# Inspect schema, distinct counts, top values, percentiles, and data-quality flags
 goose inspect ./exports/orders/
 
-# Quick one-liner summary directly from the shell
-goose "SUMMARIZE SELECT * FROM './exports/orders/*.parquet'"
+# Quick 12-column summary or keyed dataset diff directly from the shell
+goose "SUMMARIZE './exports/orders/*.parquet'"
+goose diff ./exports/orders_yesterday.parquet ./exports/orders_today.parquet --key order_id
 ```
 
 When exploring interactively, launch the inline TUI REPL (`goose`):
@@ -29,7 +33,7 @@ When exploring interactively, launch the inline TUI REPL (`goose`):
 .summarize analytics.sales.orders
 ```
 
-Inside the REPL, press **`Ctrl+B`** for the inline Catalog & Schema Explorer, **`Ctrl+O`** to pan wide result tables horizontally (with `Enter` to inspect nested JSON/`Variant` cells), and **`Ctrl+S`** to export the last result to CSV, TSV, JSONL, JSON, or Markdown.
+Inside the REPL, press **`Ctrl+B`** for the inline Catalog & Schema Explorer, **`Ctrl+O`** (`F2`) to focus the interactive `ResultGrid` Data Explorer (`f` column filter, `=` exact match, `s` sort, `g` group-by top-50 counts, `n` null filter, `S` summarize, `u` undo, `e` load compiled SQL into the prompt, `Enter` to inspect nested JSON/`Variant` cells), and **`Ctrl+S`** (`x`) to export to CSV, TSV, JSONL, JSON, or Markdown. Configure `GOOSE_AI_CMD` to ask `? <question>` using schema-only metadata without auto-executing generated SQL.
 
 ## 2. Work Visually in the Web Console (`SQL ⌘1`)
 
@@ -49,15 +53,19 @@ goose ui
 GooseDB's analytical SQL cuts down repetitive boilerplate during exploration:
 
 ```sql
--- Leading FROM + wildcard modifiers to drop noisy columns on wide event tables
+-- Composable FROM-first pipelines: filter, aggregate, filter aggregates, and rank in evaluation order
 FROM './events/dt=2026-12-*.parquet'
-SELECT * EXCLUDE (raw_payload) RENAME (event_ts AS ts)
 WHERE status >= 500
-LIMIT 50;
+SELECT * EXCLUDE (raw_payload) RENAME (event_ts AS ts)
+GROUP BY service
+AGGREGATE count() AS errors, count_distinct(user_id) AS affected_users
+WHERE errors >= 10
+ORDER BY errors DESC
+LIMIT 20;
 
--- Time-travel an Iceberg table to compare today vs. yesterday's snapshot
+-- Time-travel an Iceberg table by snapshot, timestamp, branch, or tag
 SELECT region, SUM(amount) AS revenue
-FROM analytics.sales.orders VERSION AS OF 48291042
+FROM analytics.sales.orders AT (VERSION => 48291042)
 GROUP BY ALL
 ORDER BY revenue DESC;
 
@@ -87,9 +95,11 @@ goose "COPY (
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
 ) TO './daily_kpis.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
+# Or convert format and filter in one zero-SQL command
+goose convert ./daily_kpis.parquet ./daily_kpis.csv --where "revenue > 1000" --overwrite
 ```
 
-If your team uses `psql`, DBeaver, DataGrip, or BI tools that speak PostgreSQL wire protocol, connect straight to a coordinator started with `--pgwire`:
+If your team uses `psql`, DBeaver, DataGrip, or BI tools that speak PostgreSQL wire protocol, connect straight to a coordinator started with `--pg-port 5432`:
 
 ```sh
 psql "host=127.0.0.1 port=5432 user=analyst dbname=analytics"

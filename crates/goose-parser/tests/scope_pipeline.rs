@@ -219,6 +219,14 @@ fn contextual_keywords_stay_identifiers_and_sql_contracts_hold() {
             "FROM t GROUP BY ROLLUP(a) AS r AGGREGATE count()",
             "GROUP BY alias is not supported with ROLLUP",
         ),
+        (
+            "FROM t |> WHERE a > 1",
+            "Unexpected '|>'; chain pipeline clauses directly without '|>'",
+        ),
+        (
+            "SELECT * FROM t |> ORDER BY a",
+            "Unexpected '|>'; chain pipeline clauses directly without '|>'",
+        ),
     ] {
         let err = parse(sql).expect_err(&format!("expected error for `{sql}`"));
         assert!(

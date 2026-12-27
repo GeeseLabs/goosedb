@@ -11,20 +11,31 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 
 | Subcommand | Purpose |
 | --- | --- |
-| `goose sql` | Run SQL non-interactively or open an interactive local or remote REPL |
-| `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and the Web Console |
-| `goose worker` | Join a coordinator as a stateless direct-TCP execution worker |
-| `goose perf` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML report |
-| `goose workspace` | Manage a `Goosefile` with `init`, `check`, `plan`, `diff`, `schema` and `save` |
-| `goose job` | List (`ls`), inspect (`show`), wait for (`wait`), fetch (`result`), or cancel (`cancel`) remote jobs |
-| `goose config show` | Print effective client settings and their TOML, environment, or flag sources |
+| `goose sql` | Run SQL or composable pipelines, preview bare files/directories, auto-sniff piped `stdin`, or open the TUI REPL |
+| `goose inspect` | Profile schema, row counts, distinct counts, top values, numeric percentiles, and data diagnostics |
+| `goose convert` | Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` across files, URIs, and stdio (`--show-sql` dry-run) |
+| `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset row deltas (`0` identical, `1` diff, `2` error) |
+| `goose completions` | Generate shell completions for `bash`, `zsh`, `fish`, or `powershell` |
+| `goose mcp` | Serve bounded MCP (`2025-03-26`) catalog, plan, and SQL tools over stdio for AI clients |
+| `goose copy` | Load a local file or `stdin` (`-`) into a local or remote table (`--overwrite` or `--append`) |
+| `goose ui` | Launch the loopback local Web Console on `127.0.0.1` (`--watch` hot-reloads `Goosefile`) |
+| `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, optional `--pg-port`, `/metrics`, and the Web Console |
+| `goose worker` | Join a coordinator as a stateless worker (`--join`) or manage workers (`list`, `drain`, `undrain`) |
+| `goose perf` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML/JSONL report |
+| `goose workspace` | Manage a `Goosefile` with `init`, `check`, `plan`, `diff`, `schema`, `save`, and `reload` |
+| `goose job` | List (`ls`), inspect (`show`), wait (`wait`), preview (`preview`), query (`sql`), fetch (`result`/`fetch`), or cancel jobs |
+| `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `--connect flock://<name>` |
+| `goose config` | Show effective client settings (`show`) or export redacted TOML/JSON configuration (`export`) |
 
-When the first argument is not a subcommand, `goose` defaults to `goose sql`:
+When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, piped `stdin` auto-sniffing (`_` / `stdin`), and composable `FROM`-first pipelines:
 
 ```sh
-goose "SELECT o_orderstatus, COUNT(*) FROM './orders.parquet' GROUP BY 1"
-goose sql -f report.sql --format markdown
-printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
+goose ./orders.parquet                                                    # TTY opens explorer; pipe prints preview
+goose ./orders.parquet "FROM _ WHERE o_totalprice > 250000 LIMIT 5"
+printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
+goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY orders DESC"
+goose convert ./orders.parquet ./orders.csv --where "o_orderstatus = 'F'" --limit 100 --overwrite
+goose diff ./before.parquet ./after.parquet --key o_orderkey
 goose --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
@@ -46,8 +57,9 @@ Select an output mode with `--format <MODE>` (default `box` on a TTY, `table` wh
 Run `goose` (or `goose sql`) in an interactive terminal to open the modern inline TUI REPL. Piped and redirected `stdin` continue to run non-interactively in plain text.
 
 - **Native Scrollback & Inline Results**: Runs inline in your terminal without entering the alternate screen or capturing the mouse, so native scrollback, text selection, and copy-paste work naturally and completed output stays visible after exit. Every query commits syntax-highlighted SQL, crisp hairline tables with column type subtitles, execution timing, and bytes scanned to scrollback, while live scan/CPU progress renders above the prompt (`Ctrl+C` cancels without exiting).
-- **Auto-Growing Prompt & Hierarchical Completions**: Press `Enter` to run complete SQL (ending with `;` or `\G`) or dot-commands, or auto-continue incomplete multiline SQL (`Shift+Enter` / `Alt+Enter` forces a newline). Type `.` or `table.` or press `Tab` for a floating completion menu that expands level by level (`catalog.` → `schema.` → `table` → `column`, directory paths, and `.set` keys/values — press `Right`/`Enter` to drill down and `Left` to step back), accept dimmed history ghost hints with `Right` / `End`, browse history with `Up` / `Down`, or fuzzy-search `~/.goose_history` (mode `0600`) with `Ctrl+R`.
-- **Inline Drawers & Auto Light/Dark Theme**: Startup auto-detects light or dark terminal backgrounds (OSC 11 / `COLORFGBG`) and selects **Paper Light** or **Studio Dark** automatically (`Ctrl+T` / `F8` toggles anytime; `NO_COLOR` selects `Mono`). Press `Ctrl+O` (`F2`) to expand an inline 2D pannable result grid right below your scrollback (with `Enter` Cell Inspector for JSON/Variant, Plan, and White-Box Operator Profile bars), `Ctrl+B` for the inline Catalog & Schema Explorer (`/` filter, `Enter` preview, `i` insert), `Ctrl+S` to export (CSV, TSV, JSONL, JSON, Markdown), `F1` for shortcuts, and `Ctrl+Q` to exit (`Esc` collapses any panel back to the prompt without touching scrollback).
+- **Auto-Growing Prompt & Stage-Aware Completions**: Press `Enter` to run complete SQL (ending with `;` or `\G`) or dot-commands, or auto-continue incomplete multiline SQL (`Shift+Enter` / `Alt+Enter` forces a newline). Type `.` or `table.` or press `Tab` for a floating completion menu that expands level by level (`catalog.` → `schema.` → `table` → `column`, directory paths, `.set` keys/values, and stage-aware column tracking across composable `FROM ... SELECT ... AGGREGATE ... WINDOW ... JOIN ...` pipelines — press `Right`/`Enter` to drill down and `Left` to step back), accept dimmed history ghost hints with `Right` / `End`, browse history with `Up` / `Down`, or fuzzy-search `~/.goose_history` (mode `0600`) with `Ctrl+R`.
+- **Inline Data Explorer (`ResultGrid`) & Auto Light/Dark Theme**: Startup auto-detects light or dark terminal backgrounds (OSC 11 / `COLORFGBG`) and selects **Paper Light** or **Studio Dark** automatically (`Ctrl+T` / `F8` toggles anytime; `NO_COLOR` selects `Mono`). Press `Ctrl+O` (`F2`) — or run `goose ./orders.parquet` in a TTY — to focus the inline 2D `ResultGrid` Data Explorer: press `f` for column filters, `=` for exact cell match, `s` (or click a column header) to cycle sort, `g` for group-by top-50 counts, `n` to cycle null filters, `S` to toggle `SUMMARIZE`, `u` (`Backspace`) to undo, `e` to load the compiled SQL pipeline into the prompt editor, `x` (`Ctrl+S`) to export, and `Enter` for the Cell Inspector (`Variant`, Plan, and White-Box Operator Profile bars). Press `Ctrl+B` for the Catalog & Schema Explorer (`/` filter, `Enter` preview, `i` insert), `F1` for shortcuts, and `Ctrl+Q` to exit (`Esc` collapses any panel back to the prompt without touching scrollback).
+- **Optional Natural-Language Hook (`? <question>`)**: Set `GOOSE_AI_CMD` to an external helper executable and type `? <question>` at the prompt. GooseDB pipes a bounded (`<= 16 KiB`) schema-only JSON payload (`dialect: "goosedb"`, active catalog/schema, and column types — never row values or credentials) to `stdin` and places the returned SQL into the prompt editor without auto-executing it. Bare `?` runs `.help`.
 
 All dot-commands work directly at the prompt (and in piped scripts):
 
@@ -57,7 +69,7 @@ All dot-commands work directly at the prompt (and in piped scripts):
 | `.catalogs` / `.use <catalog[.ns]>` / `.tables [pattern]` | `\l` / — / `\dt` | List mounted catalogs, switch active catalog/namespace (or run SQL `USE <catalog>[.<ns>]`), or list tables |
 | `.schema [table]` / `.describe <target>` / `.summarize <target>` | `\d` | Run `DESCRIBE` or `SUMMARIZE` on a table or file |
 | `.workspace [show\|init\|load <file>\|save [path]\|reset]` | — | Inspect, create, load or save a `Goosefile` |
-| `.set [key [value]]` / `.settings [key]` | — | Inspect or change unified REPL settings and SQL workspace settings |
+| `.set [key [value]]` / `.settings [key]` / `.config export` | — | Inspect or change unified REPL settings and SQL workspace settings, or export redacted client TOML/JSON config |
 | `.mode <fmt>` / `.expanded [off\|on\|auto]` / `.maxrows <N\|off>` / `.timer [on\|off]` | `\x` / `\timing` | Quick-toggles for format, expanded cards (or trailing `\G`), row cap, or timing |
 | `.explain [on\|off]` / `.perf [on\|off\|export [--no-sql] FILE]` | — | Toggle query plans or export per-query HTML operator profiles |
 | `.connect [target\|local]` | — | Switch live between embedded `local`, a local `.goose`/directory, or an HTTP(S) coordinator |

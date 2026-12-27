@@ -11,16 +11,16 @@ Authoritative technical specifications for GooseDB, organized into **6 categorie
 
 | Looking for… | Jump to | Minimal example |
 | --- | --- | --- |
-| `SELECT`, `QUALIFY`, `ASOF JOIN`, `PIVOT`, time travel | [Query Syntax](./sql/queries.md) | `FROM orders SELECT * EXCLUDE (raw) QUALIFY row_number() OVER (...) = 1;` |
+| `SELECT`, composable pipelines, `QUALIFY`, `ASOF JOIN`, `PIVOT`, time travel | [Query Syntax](./sql/queries.md) | `FROM orders WHERE status = 'F' GROUP BY region AGGREGATE count() AS n;` |
 | Built-in scalar, `Variant`, aggregate & window functions | [Functions Reference](./sql/functions.md) | `SELECT DATE_BIN(INTERVAL '5 minutes', ts), APPROX_COUNT_DISTINCT(uid) FROM events;` |
 | Checked arithmetic, casts, `TRY_*`, `Decimal128`, `Variant` | [Data Types](./sql/data-types.md) · [Type Rules](./sql/type-rules.md) | `SELECT TRY_CAST('42' AS BIGINT), PARSE_JSON('{"k":1}')['k']::INT;` |
-| `CREATE TABLE`, `INSERT`, `COPY TO`, `OPTIMIZE` | [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `COPY (SELECT * FROM sales) TO './out.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
-| `goose` subcommands, flags, REPL dot-commands, `goose.toml` | [CLI Reference](./cli.md) | `goose sql -f report.sql --format markdown` · `goose workspace reload` |
+| `CREATE TABLE`, `CLONE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `OPTIMIZE` | [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `COPY (SELECT * FROM sales) TO './out.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
+| `goose` subcommands, zero-SQL verbs, MCP, REPL/TUI, `goose.toml` | [CLI Reference](./cli.md) | `goose ./orders.parquet` · `goose diff a.parquet b.parquet --key id` |
 | Declarative catalogs, `[auth.*]` credentials, `[profiles.*]` | [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --posture remote --format json` |
 | HTTP `/api/v1/query`, `/api/v1/jobs`, `/metrics`, Web Console | [HTTP API, Metrics & Console](./api/protocols-and-console.md) | `curl -sS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
 | Canonical `.gprof.jsonl` profile schema & compaction rules | [Profile Format (`goose-profile-v1`)](./profile-format.md) | `goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl` |
-| `pygoose` sessions, Arrow `PyCapsule`, remote `Job` | [Python API (`pygoose`)](./clients/python.md) | `pygoose.connect().sql("SELECT 1").fetchall()` |
-| 16-symbol C11 ABI (`goose.h`) & Arrow C Stream | [C11 ABI (`goose.h`)](./clients/c-abi.md) | `goose_database_open` → `goose_session_query` → `goose_session_last_error_json` |
+| `pygoose` sessions, lazy `Relation`, Arrow `PyCapsule`, remote `Job` | [Python API (`pygoose`)](./clients/python.md) | `pygoose.read_parquet("./orders.parquet").filter("amount > 0").to_pylist()` |
+| 16-symbol C11 ABI (`goose.h`) & Arrow C Stream | [C11 ABI (`goose.h`)](./clients/c-abi.md) | `goose_db_open` → `goose_session_query_arrow_stream` → `goose_session_last_error_json` |
 | Parquet, Iceberg v1–v3, CSV/JSONL & native `.goose` options | [Open Formats](./formats/open-formats.md) · [`.goose` Format](./formats/goose-format.md) | `SELECT * FROM read_iceberg('s3://bucket/warehouse/orders', snapshot_id = 42);` |
 | SemVer tiers, `GOOSE_*` env allowlist & shared terms | [v1.0 Stability](./stability.md) · [Glossary](./glossary.md) | Tier-1 `GOOSE_CONNECT`, `GOOSE_TOKEN`, `GOOSE_WORKSPACE`, `GOOSE_STATE_URI` |
 
@@ -37,11 +37,11 @@ Authoritative technical specifications for GooseDB, organized into **6 categorie
 
 | Page | Covers |
 | --- | --- |
-| [Query Syntax](./sql/queries.md) | Leading `FROM`, `* EXCLUDE/REPLACE/RENAME/ILIKE`, `COLUMNS('regex')`, `JOIN` / `ASOF JOIN`, Iceberg `VERSION AS OF`, `GROUP BY ALL` / `ROLLUP` / `CUBE`, `WINDOW`, `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs. |
+| [Query Syntax](./sql/queries.md) | Leading `FROM`, composable pipelines (`WHERE`, `AGGREGATE`, `WINDOW`, `SUMMARIZE`), `* EXCLUDE/REPLACE/RENAME/ILIKE`, `COLUMNS('regex')`, `JOIN` / `ASOF JOIN`, Iceberg `AT (VERSION \| TIMESTAMP \| BRANCH \| TAG => ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE`, `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs. |
 | [Data Types & Expressions](./sql/data-types.md) | Full type matrix (`Int8`–`UInt64`, `Decimal128`, `Date32`, `TimestampMicros`, `Binary`, `Variant`), literals, checked overflow, `TRY_*` helpers, bitwise, and `Variant` indexing. |
 | [SQL Type Rules](./sql/type-rules.md) | Implicit widening, variadic common types (`CASE`, `COALESCE`, `VALUES`), `DIV` vs. `/`, function overload resolution, and `NOT IN` three-valued logic. |
 | [Functions Reference](./sql/functions.md) | Complete index of numeric, string/binary/regex, date/timestamp/time-series, conditional/hash/encoding, array/map/`Variant`, aggregate, window, and table functions. |
-| [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `CREATE [ICEBERG] TABLE`, `CREATE TEMP TABLE`, `INSERT [OVERWRITE]`, `COPY TO`, `REGISTER TABLE`, `CREATE VIEW`, `ALTER TABLE`, `OPTIMIZE TABLE`, `SHOW`, `DESCRIBE`, `SUMMARIZE`. |
+| [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `CREATE [ICEBERG] TABLE`, zero-copy `CLONE`, `CREATE TEMP TABLE`, `INSERT [OVERWRITE]`, `UPDATE`, `DELETE`, `MERGE INTO`, `COPY TO`, `REGISTER TABLE`, `CREATE VIEW`, `ALTER TABLE`, `OPTIMIZE TABLE`, `SHOW`, `DESCRIBE`, `SUMMARIZE`. |
 
 ```sql
 -- Representative analytical query: Iceberg scan + Variant extract + QUALIFY
@@ -60,7 +60,7 @@ ORDER BY priority, revenue DESC;
 
 | Page | Covers |
 | --- | --- |
-| [CLI Reference (`goose`)](./cli.md) | All 12 subcommands (`sql`, `inspect`, `mcp`, `copy`, `ui`, `serve`, `worker`, `perf`, `config`, `job`, `flock`, `workspace`), global flags, `goose.toml` precedence, output formats, exit codes, and REPL dot-commands. |
+| [CLI Reference (`goose`)](./cli.md) | All 15 subcommands (`inspect`, `convert`, `diff`, `completions`, `mcp`, `copy`, `sql`, `ui`, `serve`, `worker`, `perf`, `config`, `job`, `flock`, `workspace`), bare-file & stdin auto-sniffing, `goose.toml` precedence, output formats, exit codes, and TUI Data Explorer / REPL dot-commands. |
 | [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | Declarative `[catalogs.*]`, `[tables.*]`, `[views.*]`, `[auth.*]`, `[limits]`, `[profiles.*]`, `include`, `job:<ref>` tables, and `TrustedHost` vs. `RemoteUntrusted` boundaries. |
 
 ```sh
@@ -91,7 +91,7 @@ curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$JOB_ID/profile?redacted=true&max_b
 
 | Page | Covers |
 | --- | --- |
-| [Python API (`pygoose`)](./clients/python.md) | `connect`, `Database`, `Session`, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, Flock compute routing, and zero-copy Arrow `PyCapsule` interop. |
+| [Python API (`pygoose`)](./clients/python.md) | `connect`, `Database`, `Session`, lazy `Relation` builder, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, Flock compute routing, and zero-copy Arrow `PyCapsule` interop. |
 | [C11 ABI (`goose.h`)](./clients/c-abi.md) | All 16 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports (`goose_session_last_error_json`), and Arrow C Data / Stream ownership rules. |
 
 ```python

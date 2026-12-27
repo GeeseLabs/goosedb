@@ -370,12 +370,14 @@ pub(crate) fn is_explorable_sql(sql: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if let Some(word) = repl::first_sql_word(trimmed) {
-        return ["SELECT", "FROM", "WITH", "VALUES"]
+    let starts_query = if let Some(word) = repl::first_sql_word(trimmed) {
+        ["SELECT", "FROM", "WITH", "VALUES"]
             .iter()
-            .any(|verb| word.eq_ignore_ascii_case(verb));
-    }
-    trimmed.starts_with('(')
+            .any(|verb| word.eq_ignore_ascii_case(verb))
+    } else {
+        trimmed.starts_with('(')
+    };
+    starts_query && goose_control::validate_read_only_sql(trimmed).is_ok()
 }
 
 /// Safely double-quotes a SQL identifier, escaping embedded `"` as `""`.

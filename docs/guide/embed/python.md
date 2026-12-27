@@ -63,6 +63,40 @@ with pygoose.connect(
 - **Parameter & cursor support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for DB-API 2.0 methods (`execute`, `executemany`, `fetchone`, `fetchall`).
 - **Thread-safe control**: Another thread can poll `db.progress()` or call `db.cancel()` while a query is running.
 
+## Lazy `Relation` Builder
+
+Build immutable relational pipelines in pure Python without writing raw string interpolation. `Relation` builders (`db.table`, `db.relation`, `db.read_parquet`, `db.read_csv`, `db.read_tsv`, `db.read_json`, `db.read_goose`, and their module-level `pygoose.*` equivalents) compile to parameterized GooseDB SQL across embedded `Database`, `Session`, `RemoteSession`, and `FlockSession` connections:
+
+```python
+import pygoose
+
+with pygoose.connect() as db:
+    orders = (
+        db.table("sample.tpch.orders")
+        .filter("o_orderstatus = $status", params={"status": "F"})
+        .with_columns(order_year="EXTRACT(YEAR FROM o_orderdate)")
+    )
+    customers = (
+        db.table("sample.tpch.customer")
+        .filter("c_mktsegment = $status", params={"status": "BUILDING"})
+        .select("c_custkey", "c_mktsegment")
+    )
+
+    # Joins hoist inputs into CTEs and rename colliding `$status` parameters automatically
+    summary = (
+        orders.join(customers, left_on="o_custkey", right_on="c_custkey", how="inner")
+        .group_by("order_year", "o_orderpriority")
+        .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
+        .order_by("revenue DESC")
+        .limit(5)
+    )
+    print(summary.sql())
+    summary.show()
+    summary.write_parquet("./top_building_orders.parquet")
+```
+
+- **Zero-copy Arrow export & sinks**: `Relation` implements `__arrow_c_stream__` (`pyarrow.table(summary)`, `polars.from_arrow(summary)`, `db.register("cached", summary)`), `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.summarize()`, `.explain()`, and direct file sinks (`.write_parquet()`, `.write_csv()`, `.write_jsonl()`, `.write_goose()`).
+
 ## Run local and remote queries in one connection
 
 For a complete example with two local processes, follow [From local to cluster](../local-to-cluster.md). These features use the current checkout of the bindings, native library and coordinator.
@@ -164,4 +198,4 @@ with pygoose.connect(
 
 ## Complete API Reference
 
-See [Python API (`pygoose`)](../../reference/clients/python.md) for the complete specification of `connect`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.
+See [Python API (`pygoose`)](../../reference/clients/python.md) for the complete specification of `connect`, `Database`, `Session`, `Relation` (`table`, `relation`, `read_*`), `RemoteSession`, `Flock`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.

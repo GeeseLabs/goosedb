@@ -66,8 +66,9 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 
 | Scope | Permitted Operations |
 | --- | --- |
-| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
-| `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
+| `query:read` | Read SQL (`SELECT`, `FROM` pipelines, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
+| `query:maintain` | Run `OPTIMIZE` compaction and table maintenance without granting general DML/DDL writes |
+| `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `CLONE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
 | `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
 | `notebook:read` | List and read notebooks and check source versions |
 | `notebook:write` | Save and delete notebooks |
@@ -76,7 +77,7 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 
 A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. In `--read-only` mode, `query:write` alone cannot validate a workspace. This mode blocks SQL writes, upload creation and deletion, workspace edits, non-empty overrides and notebook mutations.
 
-Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Unsupported DML or DDL verbs (such as `DELETE`, `UPDATE`, or `MERGE`) are also classified under `query:write` during pre-execution authorization before the SQL binder rejects them.
+Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Storage prefixes can also be confined at server startup with repeatable `--grant <r|m|rw>:<path-or-uri>` flags (`GOOSE_GRANTS` or `[server].grants`).
 
 - **Job isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` is isolated per caller and workspace, and `X-Goose-Tenant` requires `cluster:admin` when AuthN is active (`403`). Per-job `limits` (`memory_limit`, `timeout_ms`, and `max_scan_bytes`) clamp to `min(server, caller, request)`, while `max_concurrency` violations return `429` (`Retry-After: 1`).
 - **HTTP, worker TCP & TLS**: Missing or duplicate security headers return `400`, untrusted `Origin` or loopback `Host` mismatches return `403`, and non-JSON `POST` bodies return `415`. Pre-auth worker TCP handshakes cap frames at `64 KiB` (`256` max concurrent connections). `--cors-allow-origin` requires exact origins (rejecting `*`), permits `Authorization`, `Content-Type`, `X-Goose-Tenant`, and `X-Goose-Timeout-Ms`, and exposes `X-Goose-Coordinator-Id`. Terminate HTTPS at a reverse proxy or Ingress.
@@ -93,6 +94,7 @@ policies_dir = "./policies.d"  # optional; sorted *.toml files, duplicate catalo
 
 [access.catalogs.finance]
 allow_roles = ["analyst", "auditor"]
+maintain_roles = ["compactor"]
 write_roles = ["accountant", "manager"]
 
 [access.catalogs.sample]
@@ -112,7 +114,8 @@ Omitting `[access]` leaves local development servers open by default. Configurin
 
 - `public = true` grants authenticated callers visibility and reads.
 - `allow_roles` grants visibility and reads to the listed roles.
-- `write_roles` grants reads and writes to the listed roles. Omitting it inherits `allow_roles`. Setting `write_roles = []` grants no role permission to write.
+- `maintain_roles` grants `OPTIMIZE` maintenance permissions (and visibility) without enabling arbitrary table writes.
+- `write_roles` grants reads, maintenance, and writes to the listed roles. Omitting it inherits `allow_roles`. Setting `write_roles = []` grants no role permission to write.
 
 Role names are case-sensitive. The `cluster:admin` scope bypasses role checks. Read-only mounts still block writes.
 

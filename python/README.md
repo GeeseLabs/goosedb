@@ -36,6 +36,28 @@ For a remote-only installation from source, run `GOOSE_NO_BUNDLE_LIB=1 python3 -
 
 The library lookup order is `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
+## Lazy Relation Builder
+
+Build composable queries in pure Python without third-party dependencies. `Relation` transforms (`select`, `filter`/`where`, `with_columns`, `drop`, `rename`, `group_by(...).agg(...)`, `join`, `order_by`, `distinct`, `limit`, `summarize`) are immutable and execute only when an action (`show`, `fetchall`, `to_pylist`, `to_arrow`, `to_polars`, `to_pandas`, `__arrow_c_stream__`) or writer (`write_parquet`, `write_csv`, `write_jsonl`, `write_goose`) is called:
+
+```python
+import pygoose
+
+top_priorities = (
+    pygoose.table("sample.tpch.orders")
+    .filter("o_orderstatus = $status", params={"status": "F"})
+    .with_columns(order_year="EXTRACT(YEAR FROM o_orderdate)")
+    .group_by("o_orderpriority")
+    .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
+    .order_by("revenue DESC")
+    .limit(5)
+)
+print(top_priorities.sql())
+top_priorities.show()
+```
+
+File readers (`pygoose.read_parquet`, `read_csv`, `read_tsv`, `read_json`, `read_goose`) and connection-scoped builders (`db.table`, `db.relation`, `db.read_*`) work across embedded `Database`, `Session`, `RemoteSession`, and `FlockSession` handles. Joins hoist inputs into CTEs and rename colliding `$param` placeholders automatically.
+
 ## SQLAlchemy 2
 
 Install `pygoose[sqlalchemy]`. Each statement commits independently, so rollback cannot undo writes.
@@ -103,7 +125,7 @@ import pyarrow as pa
 import pygoose
 
 with pygoose.connect(read_only=True) as db:
-    db.import_arrow_stream("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
+    db.register("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
     arrow_table = pa.table(db.sql("SELECT id, OCTET_LENGTH(raw) AS nbytes FROM events ORDER BY id"))
     db.register("metrics", pl.DataFrame({"k": [1, 2], "v": [10, 20]}))
     polars_df = pl.DataFrame(db.sql("SELECT k, v * 2 AS doubled FROM metrics ORDER BY k"))
@@ -131,15 +153,17 @@ To keep local tables in Python and send reads of one catalog to a remote service
 
 ## API Reference
 
-Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exceptions (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`).
+Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `QueryResult`, `Relation`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `read_csv`, `read_goose`, `read_json`, `read_parquet`, `read_tsv`, `relation`, `sql`, `table`, `version`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exceptions (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`).
 
 | Symbol | Contract |
 | --- | --- |
 | `pygoose.version()` / `pygoose.sql(sql, params=None)` | Linked library version / one-shot `:memory:` query |
+| `pygoose.table(name)` / `relation(sql, params=None)` / `read_parquet` / `read_csv` / `read_tsv` / `read_json` / `read_goose` | Zero-dependency immutable lazy `Relation` builders (also available on `Database`, `Session`, `RemoteSession`, and `FlockSession`) |
 | `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`:memory:`, dir, `sample://`), HTTP(S) coordinator (`http(s)://...`), or Flock (`flock://<name>`); `.session(...)` for CoW sessions |
 | `sql(sql, params=None)` / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async job (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open DB-API `Cursor` (`execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`) |
 | `apply_workspace(ws)` / `mount(...)` / `unmount(...)` / `cancel()` / `progress()` / `close()` | Update workspace or remote mounts, cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
-| `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream/array, `LazyFrame`, or `__dataframe__` producer on `Database` or `Session` |
+| `register(name, obj)` | Register Arrow stream/array, `Relation`, `LazyFrame`, or `__dataframe__` producer on `Database` or `Session` (`import_arrow_stream` is a deprecated alias) |
+| `Relation` | `.select`, `.filter`/`.where`, `.with_columns`, `.drop`, `.rename`, `.group_by(...).agg(...)`, `.join`, `.order_by`, `.distinct`, `.limit`, `.summarize`/`.describe`, `.sql()`, `.explain()`, `.schema`, `.columns`, `.execute()`, `.show()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.write_parquet()`, `.write_csv()`, `.write_jsonl()`, `.write_goose()` |
 | `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
 | `GooseError` | `DatabaseError` / `RuntimeError` subclass raised on engine, stream, closed-handle, HTTP (`status`, `code`, `retryable`), or library errors |
 

@@ -157,6 +157,38 @@ fn shorthand_from_bare_file_preview_and_bare_dir_inventory() {
         "{stderr}"
     );
 
+    // Bare non-existent data file reports File not found instead of a SQL syntax error.
+    let missing_err = goose(root).args(["data/missing.parquet"]).output().unwrap();
+    assert!(!missing_err.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_err.stderr);
+    assert!(
+        missing_stderr.contains("File not found") && missing_stderr.contains("missing.parquet"),
+        "{missing_stderr}"
+    );
+
+    // Positional `<data_file> "<SQL>"` binds `_` and the sanitized file stem for one-liner queries.
+    for query in [
+        "FROM _ WHERE id <= 3 ORDER BY id",
+        "FROM many WHERE id <= 3 ORDER BY id",
+    ] {
+        let file_sql = run_ok(root, &["data/many.parquet", query, "--format", "jsonl"]);
+        assert_eq!(
+            parse_jsonl(&file_sql.stdout),
+            vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})],
+            "{query}"
+        );
+    }
+
+    // Subcommand `--help` screens include runnable Examples sections.
+    for sub in ["sql", "inspect", "convert", "diff", "completions", "mcp"] {
+        let help_out = run_ok(root, &[sub, "--help"]);
+        let help_txt = String::from_utf8_lossy(&help_out.stdout);
+        assert!(
+            help_txt.contains("Examples:"),
+            "missing Examples in `goose {sub} --help`: {help_txt}"
+        );
+    }
+
     // 3. Bare directory in non-TTY stdout with empty stdin prints inventory instead of hanging.
     let dir_inv = pipe_bytes(root, &["data", "--format", "jsonl"], b"");
     assert!(
