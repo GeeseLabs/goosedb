@@ -106,18 +106,28 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   const {value:endpoint} = await lines[Symbol.asyncIterator]().next();
   assert.ok(endpoint);
   const client = connect({endpoint, token:"sdk-test-fixture"});
-  const stream = new ReadableStream({start(c) {
-    c.enqueue(new TextEncoder().encode("id\n1\n2\n"));
-    c.close();
-  }});
-  const handle = await client.upload(stream, {format: "csv"});
-  const inputs = {raw: "upload:" + handle.upload_id};
-  assert.deepEqual(await client.query("SELECT count(*) AS n FROM raw", {inputs}), [{n: 2n}]);
-  await client.deleteUpload(handle.upload_id);
-  await assert.rejects(client.query("SELECT * FROM raw", {inputs}), /404/);
+  const csv = "id\n1\n2\n";
+  const handle = await client.upload(csv, "csv");
+  assert.match(handle.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(
+    await client.withUpload(handle, "raw", "SELECT count(*) AS n FROM raw"),
+    [{n: 2n}],
+  );
+  // Confirmed SUCCEEDED releases the staged upload automatically.
+  await assert.rejects(client.query("SELECT * FROM raw", {inputs: {raw: "upload:" + handle.upload_id}}), /404/);
+  const preview = await client.validate("SELECT CAST($v AS BIGINT) AS n", {
+    params: {v: 9007199254740993n},
+    writeOrigin: "adhoc",
+    ephemeral: true,
+  });
+  assert.equal(preview.dry_run, true);
+  assert.equal(preview.read_only, true);
+  assert.equal(preview.schema[0]?.name, "n");
   const job = await client.submit("SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d",
-    {params:{v:9007199254740993n}});
+    {params:{v:9007199254740993n}, writeOrigin: "adhoc", ephemeral: true});
   await job.wait();
+  assert.equal(job.writeOrigin, "adhoc");
+  assert.equal(job.ephemeral, true);
   assert.ok(await job.progress());
   const rows = [];
   for await (const row of job.result()) rows.push(row);
@@ -197,7 +207,14 @@ test("JobHandle.wait(signal) aborts an in-flight poll immediately", async t => {
 });
 
 test("upload rejects null or malformed handle payloads", async t => {
-  const payloads = ["null", "{}", "not-json", JSON.stringify({upload_id: 123, coordinator_id: "c1"})];
+  const payloads = [
+    "null",
+    "{}",
+    "not-json",
+    JSON.stringify({upload_id: 123, coordinator_id: "c1", sha256: "a".repeat(64)}),
+    JSON.stringify({upload_id: "upl_1", coordinator_id: "c1"}),
+    JSON.stringify({upload_id: "upl_1", coordinator_id: "c1", sha256: "not-hex"}),
+  ];
   let idx = 0;
   const server = http.createServer((_req, res) => {
     res.writeHead(201, {"Content-Type": "application/json"});
