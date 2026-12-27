@@ -13,11 +13,12 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import {getEventListeners, once} from "node:events";
 import {setImmediate as tick} from "node:timers/promises";
 import test, {type TestContext} from "node:test";
-import {connect, JobHandle, GooseHttpError, GooseJobError, type Client} from "./goose.ts";
+import {connect, JobHandle, GooseHttpError, GooseJobError, type Client, type WriteOrigin} from "./goose.ts";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 
@@ -523,4 +524,336 @@ test("live NDJSON 0-202 fast path decodes X-Goose-Schema and detaches abort list
   ac.abort();
   await tick();
   assert.equal(deletes, 0);
+});
+
+const sha256Hex = (data: string | Uint8Array) => crypto.createHash("sha256").update(data).digest("hex");
+
+test("upload computes X-Content-SHA256, normalizes ndjson, enforces 422 and receipt verification", async t => {
+  const seen: {url: string; header: string | undefined; body: Buffer}[] = [];
+  let responseMode: "match" | "uppercase" | "wrong-receipt" | "reject-422" = "match";
+  const client = await serve(t, async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks);
+    const actual = sha256Hex(body);
+    const header = typeof req.headers["x-content-sha256"] === "string" ? req.headers["x-content-sha256"] : undefined;
+    seen.push({url: req.url!, header, body});
+    if (responseMode === "reject-422" || (header && header !== actual)) {
+      res.writeHead(422, {"Content-Type": "application/json"});
+      res.end(JSON.stringify({
+        error: {code: "invalid_request", message: `X-Content-SHA256 mismatch: expected ${header}, got ${actual}`, retryable: false},
+      }));
+      return;
+    }
+    const receiptSha = responseMode === "wrong-receipt"
+      ? "0".repeat(64)
+      : responseMode === "uppercase" ? actual.toUpperCase() : actual;
+    res.setHeader("X-Goose-Coordinator-Id", "coord-u");
+    res.writeHead(201, {"Content-Type": "application/json"});
+    res.end(JSON.stringify({
+      upload_id: "upl_hash1",
+      coordinator_id: "coord-u",
+      format: new URL("http://x" + req.url!).searchParams.get("format"),
+      bytes: body.length,
+      sha256: receiptSha,
+      expires_at_ms: 1_800_000_000_000,
+    }));
+  });
+
+  // In-memory inputs: subarray Uint8Array (non-zero byteOffset), ArrayBuffer, string, Blob.
+  const padded = new TextEncoder().encode("XX{\"a\":1}\nYY");
+  const sub = padded.subarray(2, padded.length - 2);
+  const expected = sha256Hex('{"a":1}\n');
+  const ab = sub.slice().buffer;
+  const h1 = await client.upload(sub, "ndjson");
+  assert.equal(h1.sha256, expected);
+  assert.equal(h1.format, "jsonl");
+  assert.equal(seen[0]!.url, "/api/v1/uploads?format=jsonl");
+  assert.equal(seen[0]!.header, expected);
+
+  responseMode = "uppercase";
+  const h2 = await client.upload(ab, "jsonl");
+  assert.equal(h2.sha256, expected);
+  responseMode = "match";
+
+  const h3 = await client.upload('{"a":1}\n', "jsonl");
+  assert.equal(h3.sha256, expected);
+
+  const h4 = await client.upload(new Blob(['{"a":1}\n']), {format: "jsonl"});
+  assert.equal(h4.sha256, expected);
+
+  // AsyncIterable stream with caller-supplied uppercase SHA-256 and without SHA-256.
+  async function* streamChunks() {
+    yield new TextEncoder().encode('{"a":');
+    yield new TextEncoder().encode("1}\n");
+  }
+  const h5 = await client.upload(streamChunks(), "jsonl", {sha256: expected.toUpperCase()});
+  assert.equal(h5.sha256, expected);
+  assert.equal(seen[4]!.header, expected);
+
+  const h6 = await client.upload(streamChunks(), "jsonl");
+  assert.equal(h6.sha256, expected);
+  assert.equal(seen[5]!.header, undefined);
+
+  // Client rejects malformed sha256 before making a network request.
+  const before = seen.length;
+  await assert.rejects(client.upload("x", "csv", {sha256: "not-a-digest"}), RangeError);
+  assert.equal(seen.length, before);
+
+  // 422 SHA-256 mismatch rejection from server.
+  responseMode = "reject-422";
+  await assert.rejects(client.upload("id\n1\n", "csv", {sha256: "f".repeat(64)}), (err: unknown) => {
+    assert.ok(err instanceof GooseHttpError);
+    assert.equal(err.status, 422);
+    assert.equal(err.code, "invalid_request");
+    assert.equal(err.retryable, false);
+    return true;
+  });
+
+  // Server returns 201 with mismatched sha256 receipt -> rejected client-side.
+  responseMode = "wrong-receipt";
+  await assert.rejects(client.upload("id\n1\n", "csv"), /Upload SHA-256 verification failed/);
+});
+
+test("withUpload enforces terminal-state-only cleanup matrix and deterministic retries", async t => {
+  type Scenario = "succeeded" | "empty-result" | "failed" | "cancelled" | "http-400" | "http-429" | "http-503" | "drop-then-retry" | "abort-poll";
+  const cases: {name: Scenario; expectDeletes: number; expectErr?: RegExp}[] = [
+    {name: "succeeded", expectDeletes: 1},
+    {name: "empty-result", expectDeletes: 1},
+    {name: "failed", expectDeletes: 1, expectErr: /division by zero/},
+    {name: "cancelled", expectDeletes: 1, expectErr: /cancelled/i},
+    {name: "http-400", expectDeletes: 1, expectErr: /Goose HTTP 400/},
+    {name: "http-429", expectDeletes: 0, expectErr: /Goose HTTP 429/},
+    {name: "http-503", expectDeletes: 0, expectErr: /Goose HTTP 503/},
+    {name: "drop-then-retry", expectDeletes: 1},
+    {name: "abort-poll", expectDeletes: 0, expectErr: /poll-timeout/},
+  ];
+
+  for (const tc of cases) {
+    let deletes = 0;
+    let polls = 0;
+    const keys: string[] = [];
+    let pollEntered!: () => void;
+    const pollHolding = new Promise<void>(resolve => { pollEntered = resolve; });
+    const client = await serve(t, async (req, res) => {
+      res.setHeader("X-Goose-Coordinator-Id", "coord-1");
+      if (req.method === "POST" && req.url!.startsWith("/api/v1/uploads")) {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = Buffer.concat(chunks);
+        res.writeHead(201, {"Content-Type": "application/json"});
+        res.end(JSON.stringify({
+          upload_id: "upl_case1",
+          coordinator_id: "coord-1",
+          format: "csv",
+          bytes: body.length,
+          sha256: sha256Hex(body),
+          expires_at_ms: 1_800_000_000_000,
+        }));
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/api/v1/uploads/upl_case1") {
+        deletes++;
+        // Verify cleanup errors never mask a completed query result.
+        if (tc.name === "empty-result") {
+          res.writeHead(500).end(JSON.stringify({error: "cleanup boom"}));
+          return;
+        }
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/v1/jobs") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as {idempotency_key: string; inputs: Record<string, string>};
+        keys.push(body.idempotency_key);
+        assert.equal(body.inputs.raw, "upload:upl_case1");
+        assert.equal(req.headers["x-goose-coordinator-id"], "coord-1");
+        if (tc.name === "http-400") {
+          res.writeHead(400).end(JSON.stringify({error: {code: "invalid_sql", message: "bad sql", retryable: false}}));
+          return;
+        }
+        if (tc.name === "http-429") {
+          res.writeHead(429).end(JSON.stringify({error: {code: "quota_exceeded", message: "busy", retryable: true}}));
+          return;
+        }
+        if (tc.name === "http-503") {
+          res.writeHead(503).end(JSON.stringify({error: {code: "transport", message: "draining", retryable: true}}));
+          return;
+        }
+        const initial = tc.name === "succeeded" || tc.name === "empty-result" ? "SUCCEEDED" : "RUNNING";
+        res.end(JSON.stringify({
+          job_id: "job_u1",
+          state: initial,
+          progress: {},
+          schema: [
+            {name: "big", data_type: "INT64"},
+            {name: "f", data_type: "FLOAT64"},
+            {name: "g", data_type: "FLOAT64"},
+          ],
+        }));
+        return;
+      }
+      if (req.method === "GET" && req.url!.startsWith("/api/v1/jobs/job_u1/results")) {
+        res.setHeader("Content-Type", "application/x-ndjson");
+        if (tc.name === "empty-result") {
+          res.end();
+          return;
+        }
+        res.end('{"big":9007199254740993,"f":"NaN","g":"-Infinity"}\n{"big":-9223372036854775808,"f":"Infinity","g":-0.0}\n');
+        return;
+      }
+      if (req.method === "GET" && req.url!.startsWith("/api/v1/jobs/job_u1")) {
+        polls++;
+        if (tc.name === "failed") {
+          res.end(JSON.stringify({job_id: "job_u1", state: "FAILED", error_code: "division_by_zero", error: "division by zero", progress: {}, schema: []}));
+          return;
+        }
+        if (tc.name === "cancelled") {
+          res.end(JSON.stringify({job_id: "job_u1", state: "CANCELLED", error_code: "cancelled", error: "Job cancelled", progress: {}, schema: []}));
+          return;
+        }
+        if (tc.name === "drop-then-retry" && polls === 1) {
+          req.socket.destroy();
+          return;
+        }
+        if (tc.name === "abort-poll") {
+          pollEntered();
+          return;
+        }
+        res.end(JSON.stringify({
+          job_id: "job_u1",
+          state: "SUCCEEDED",
+          progress: {},
+          schema: [
+            {name: "big", data_type: "INT64"},
+            {name: "f", data_type: "FLOAT64"},
+            {name: "g", data_type: "FLOAT64"},
+          ],
+        }));
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/api/v1/jobs/job_u1") {
+        res.end(JSON.stringify({job_id: "job_u1", state: "CANCELLED", progress: {}, schema: []}));
+      }
+    });
+
+    if (tc.name === "succeeded") {
+      const rows = await client.withUpload("id\n1\n", "csv", "raw", "SELECT * FROM raw");
+      assert.deepEqual(rows, [
+        {big: 9007199254740993n, f: NaN, g: -Infinity},
+        {big: -9223372036854775808n, f: Infinity, g: -0},
+      ]);
+      assert.deepEqual(keys, ["upl-upl_case1"]);
+    } else if (tc.name === "empty-result") {
+      const rows = await client.withUpload("id\n1\n", "csv", "raw", "SELECT * FROM raw WHERE 1=0");
+      assert.deepEqual(rows, []);
+    } else if (tc.name === "drop-then-retry") {
+      const handle = await client.upload("id\n1\n", "csv");
+      await assert.rejects(client.withUpload(handle, "raw", "SELECT * FROM raw"), /fetch failed/);
+      assert.equal(deletes, 0, "mid-poll network drop must preserve staged upload");
+      // Deterministic retry with the same handle reuses upl-upl_case1 and releases after SUCCEEDED.
+      const rows = await client.withUpload(handle, "raw", "SELECT * FROM raw");
+      assert.equal(rows.length, 2);
+      assert.deepEqual(keys, ["upl-upl_case1", "upl-upl_case1"]);
+    } else if (tc.name === "abort-poll") {
+      const handle = await client.upload("id\n1\n", "csv");
+      const ac = new AbortController();
+      const pending = client.withUpload(handle, "raw", "SELECT * FROM raw", {signal: ac.signal});
+      await pollHolding;
+      ac.abort(new Error("poll-timeout"));
+      await assert.rejects(pending, tc.expectErr!);
+    } else {
+      await assert.rejects(client.withUpload("id\n1\n", "csv", "raw", "SELECT * FROM raw"), tc.expectErr!);
+    }
+    assert.equal(deletes, tc.expectDeletes, `scenario ${tc.name} DELETE count`);
+  }
+});
+
+test("serializes writeOrigin, ephemeral, exposes JobRecord metadata, and runs dry-run validate", async t => {
+  const seenJobs: Record<string, unknown>[] = [];
+  const seenQueries: Record<string, unknown>[] = [];
+  const origins: WriteOrigin[] = ["adhoc", {managed: "gooseflow"}, "override"];
+  const client = await serve(t, async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown> : {};
+    if (req.url === "/api/v1/query") {
+      seenQueries.push(body);
+      if (body.sql === "bad-preview") {
+        res.end(JSON.stringify({dry_run: false}));
+        return;
+      }
+      if (body.sql === "empty-ddl") {
+        res.end(JSON.stringify({
+          dry_run: true,
+          schema: [],
+          read_only: false,
+          estimated_scan_bytes: null,
+          estimated_rows: null,
+          plan_summary: "DDL",
+          default_stage_execution_mode: "auto",
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        dry_run: true,
+        schema: [{name: "n", type: "BIGINT"}],
+        read_only: true,
+        estimated_scan_bytes: 1024,
+        estimated_rows: 10,
+        plan_summary: "Projection(n)",
+        default_stage_execution_mode: "interactive",
+      }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/jobs") {
+      seenJobs.push(body);
+      res.end(JSON.stringify({
+        job_id: "job_meta",
+        state: "SUCCEEDED",
+        write_origin: body.write_origin ?? "adhoc",
+        ephemeral: body.ephemeral ?? false,
+        progress: {},
+        schema: [],
+      }));
+      return;
+    }
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.end();
+  });
+
+  for (const origin of origins) {
+    const job = await client.submit("SELECT 1", {writeOrigin: origin, ephemeral: origin === "adhoc"});
+    assert.deepEqual(job.writeOrigin, origin);
+    assert.equal(job.ephemeral, origin === "adhoc");
+    assert.deepEqual(job.record.write_origin, origin);
+  }
+  assert.deepEqual(seenJobs.map(b => b.write_origin), ["adhoc", {managed: "gooseflow"}, "override"]);
+  assert.equal(seenJobs[0]!.ephemeral, true);
+  assert.equal("ephemeral" in seenJobs[1]!, false);
+
+  const preview = await client.validate("SELECT 1 AS n", {
+    writeOrigin: {managed: "gooseflow"},
+    ephemeral: true,
+    limits: {timeoutMs: 2500},
+  });
+  assert.equal(preview.dry_run, true);
+  assert.equal(preview.read_only, true);
+  assert.deepEqual(preview.schema, [{name: "n", type: "BIGINT"}]);
+  assert.equal(preview.estimated_scan_bytes, 1024);
+  assert.equal(preview.estimated_rows, 10);
+  assert.equal(preview.default_stage_execution_mode, "interactive");
+  assert.equal(seenQueries[0]!.dry_run, true);
+  assert.deepEqual(seenQueries[0]!.write_origin, {managed: "gooseflow"});
+  assert.equal(seenQueries[0]!.ephemeral, true);
+
+  const ddlPreview = await client.validate("empty-ddl", {writeOrigin: "override"});
+  assert.deepEqual(ddlPreview.schema, []);
+  assert.equal(ddlPreview.read_only, false);
+  assert.equal(ddlPreview.estimated_scan_bytes, null);
+
+  await assert.rejects(client.validate("bad-preview"), /Invalid dry-run response/);
+  await assert.rejects(client.submit("SELECT 1", {dryRun: true}), RangeError);
+  await assert.rejects(client.submit("SELECT 1", {writeOrigin: {managed: "   "}}), RangeError);
 });

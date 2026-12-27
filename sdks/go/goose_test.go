@@ -17,9 +17,12 @@ package goose
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -163,8 +166,14 @@ func TestUploadCoordinatorMismatchAndDeleteHeaders(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodPost {
+			payload, _ := io.ReadAll(r.Body)
+			sum := sha256.Sum256(payload)
+			digest := hex.EncodeToString(sum[:])
+			if got := r.Header.Get("X-Content-SHA256"); got != digest {
+				t.Errorf("expected X-Content-SHA256=%s, got %q", digest, got)
+			}
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprintf(w, `{"upload_id":"upl_1","coordinator_id":"%s","format":"csv","bytes":5,"expires_at_ms":1000}`, coord)
+			fmt.Fprintf(w, `{"upload_id":"upl_1","coordinator_id":"%s","format":"csv","bytes":%d,"sha256":"%s","expires_at_ms":1000}`, coord, len(payload), digest)
 			return
 		}
 		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -243,20 +252,39 @@ func TestLiveCoordinator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := c.Query(ctx, "SELECT count(*) AS n FROM raw", WithInputs(map[string]string{"raw": "upload:" + upload.UploadID}))
+	if len(upload.SHA256) != 64 {
+		t.Fatalf("expected 64-hex upload SHA256, got %q", upload.SHA256)
+	}
+	gotRows, err := c.RunWithUpload(ctx, upload, "raw", "SELECT count(*) AS n FROM raw")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !raw.Next() || raw.Row()["n"] != int64(2) {
-		t.Fatal(raw.Row(), raw.Err())
+	if len(gotRows) != 1 || gotRows[0]["n"] != int64(2) {
+		t.Fatalf("unexpected RunWithUpload rows: %#v", gotRows)
 	}
-	raw.Close()
-	if err = c.DeleteUpload(ctx, upload.UploadID); err != nil {
-		t.Fatal(err)
+	// Confirmed SUCCEEDED releases the staged upload automatically.
+	if _, err := c.Query(ctx, "SELECT * FROM raw", WithInputs(map[string]string{"raw": "upload:" + upload.UploadID})); err == nil {
+		t.Fatal("expected 404 for released upload")
 	}
-	job, err := c.Submit(ctx, "SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d", WithParams(map[string]any{"v": int64(9007199254740993)}))
+	preview, err := c.DryRun(ctx, "SELECT CAST($v AS BIGINT) AS n",
+		WithParams(map[string]any{"v": int64(9007199254740993)}),
+		WithWriteOrigin(AdhocOrigin()),
+		WithEphemeral(true))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !preview.DryRun || !preview.ReadOnly || len(preview.Schema) != 1 || preview.Schema[0].Name != "n" {
+		t.Fatalf("unexpected DryRun preview: %+v", preview)
+	}
+	job, err := c.Submit(ctx, "SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d",
+		WithParams(map[string]any{"v": int64(9007199254740993)}),
+		WithWriteOrigin(AdhocOrigin()),
+		WithEphemeral(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.WriteOrigin() != AdhocOrigin() || !job.Ephemeral() {
+		t.Fatalf("unexpected job metadata: origin=%+v ephemeral=%v", job.WriteOrigin(), job.Ephemeral())
 	}
 	if _, err = job.Progress(ctx); err != nil {
 		t.Fatal(err)

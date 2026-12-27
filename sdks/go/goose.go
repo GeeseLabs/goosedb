@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,13 +150,102 @@ func (l Limits) empty() bool {
 	return l.TimeoutMs == 0 && l.MemoryLimit == 0 && l.MaxScanBytes == 0 && l.MaxInflightReads == 0
 }
 
+// WriteOrigin identifies the writer authority attached to a job or dry-run query.
+// It marshals to and from the coordinator wire forms: "adhoc", {"managed":"<owner>"}, or "override".
+type WriteOrigin struct {
+	kind  string
+	owner string
+}
+
+// AdhocOrigin returns the default ad-hoc write origin ("adhoc").
+func AdhocOrigin() WriteOrigin { return WriteOrigin{kind: "adhoc"} }
+
+// ManagedOrigin returns a managed orchestrator write origin ({"managed": owner}).
+func ManagedOrigin(owner string) WriteOrigin { return WriteOrigin{kind: "managed", owner: owner} }
+
+// OverrideOrigin returns an explicit override write origin ("override").
+func OverrideOrigin() WriteOrigin { return WriteOrigin{kind: "override"} }
+
+// IsZero reports whether the WriteOrigin is unset.
+func (o WriteOrigin) IsZero() bool { return o.kind == "" }
+
+// Kind returns "adhoc", "managed", "override", or "" when unset.
+func (o WriteOrigin) Kind() string { return o.kind }
+
+// Owner returns the managed owner name for ManagedOrigin, or "" otherwise.
+func (o WriteOrigin) Owner() string { return o.owner }
+
+func (o WriteOrigin) MarshalJSON() ([]byte, error) {
+	switch o.kind {
+	case "", "adhoc":
+		return []byte(`"adhoc"`), nil
+	case "override":
+		return []byte(`"override"`), nil
+	case "managed":
+		if strings.TrimSpace(o.owner) == "" {
+			return nil, errors.New("goose: managed write_origin requires a non-empty owner")
+		}
+		return json.Marshal(struct {
+			Managed string `json:"managed"`
+		}{Managed: o.owner})
+	default:
+		return nil, fmt.Errorf("goose: invalid write_origin %q", o.kind)
+	}
+}
+
+func (o *WriteOrigin) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*o = WriteOrigin{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		switch s {
+		case "adhoc":
+			*o = AdhocOrigin()
+			return nil
+		case "override":
+			*o = OverrideOrigin()
+			return nil
+		default:
+			return fmt.Errorf("goose: invalid write_origin %q", s)
+		}
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		rawOwner, ok := obj["managed"]
+		if !ok || len(obj) != 1 {
+			return fmt.Errorf("goose: invalid write_origin object %s", string(trimmed))
+		}
+		var owner string
+		if err := json.Unmarshal(rawOwner, &owner); err != nil {
+			return err
+		}
+		if strings.TrimSpace(owner) == "" {
+			return errors.New("goose: managed write_origin requires a non-empty owner")
+		}
+		*o = ManagedOrigin(owner)
+		return nil
+	}
+	return fmt.Errorf("goose: invalid write_origin %s", string(trimmed))
+}
+
 type QueryOptions struct {
-	Inputs     map[string]string
-	params     map[string]any
-	key        string
-	stageMode  string
-	resultMode string
-	limits     *Limits
+	Inputs      map[string]string
+	params      map[string]any
+	key         string
+	stageMode   string
+	resultMode  string
+	limits      *Limits
+	writeOrigin *WriteOrigin
+	ephemeral   bool
 }
 type QueryOption func(*QueryOptions)
 
@@ -188,6 +278,20 @@ func WithLimits(limits Limits) QueryOption {
 	}
 }
 
+// WithWriteOrigin sets the writer authority ("adhoc", {"managed": owner}, or "override").
+func WithWriteOrigin(origin WriteOrigin) QueryOption {
+	return func(o *QueryOptions) {
+		v := origin
+		o.writeOrigin = &v
+	}
+}
+
+// WithEphemeral marks a read-only helper job as ephemeral so it is omitted from default
+// job listings and isolated in the coordinator's ephemeral result cache.
+func WithEphemeral(ephemeral bool) QueryOption {
+	return func(o *QueryOptions) { o.ephemeral = ephemeral }
+}
+
 type UploadFormat string
 
 const (
@@ -201,12 +305,44 @@ const (
 	Goose   UploadFormat = "goose"
 )
 
+// UploadOptions configures Client.Upload.
+type UploadOptions struct {
+	sha256 string
+}
+
+// UploadOption mutates UploadOptions.
+type UploadOption func(*UploadOptions)
+
+// WithUploadSHA256 supplies a 64-character hex SHA-256 digest sent via X-Content-SHA256
+// and verified against the coordinator's 201 UploadHandle.SHA256 receipt.
+func WithUploadSHA256(hexDigest string) UploadOption {
+	return func(o *UploadOptions) { o.sha256 = hexDigest }
+}
+
 type UploadHandle struct {
 	UploadID      string       `json:"upload_id"`
 	CoordinatorID string       `json:"coordinator_id"`
 	Format        UploadFormat `json:"format"`
 	Bytes         int64        `json:"bytes"`
+	SHA256        string       `json:"sha256"`
 	ExpiresAtMs   int64        `json:"expires_at_ms"`
+}
+
+// DryRunField describes an output column returned by POST /api/v1/query with dry_run=true.
+type DryRunField struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// DryRunResult is the planning preview returned by Client.DryRun.
+type DryRunResult struct {
+	DryRun                    bool          `json:"dry_run"`
+	Schema                    []DryRunField `json:"schema"`
+	ReadOnly                  bool          `json:"read_only"`
+	EstimatedScanBytes        *uint64       `json:"estimated_scan_bytes"`
+	EstimatedRows             *uint64       `json:"estimated_rows"`
+	PlanSummary               string        `json:"plan_summary"`
+	DefaultStageExecutionMode string        `json:"default_stage_execution_mode,omitempty"`
 }
 
 func (c *Client) coordinatorID() string {
@@ -215,9 +351,92 @@ func (c *Client) coordinatorID() string {
 	return c.coordinator
 }
 
-func (c *Client) Upload(ctx context.Context, body io.Reader, format UploadFormat) (*UploadHandle, error) {
-	path := "/uploads?format=" + url.QueryEscape(string(format))
-	res, err := c.send(ctx, http.MethodPost, path, body, c.coordinatorID(), "application/json", true)
+func normalizeUploadFormat(format UploadFormat) UploadFormat {
+	if strings.EqualFold(strings.TrimSpace(string(format)), "ndjson") {
+		return JSONL
+	}
+	return format
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hashUploadReader(body io.Reader) (string, error) {
+	if body == nil {
+		return "", nil
+	}
+	if buf, ok := body.(*bytes.Buffer); ok {
+		sum := sha256.Sum256(buf.Bytes())
+		return hex.EncodeToString(sum[:]), nil
+	}
+	rs, ok := body.(io.ReadSeeker)
+	if !ok {
+		return "", nil
+	}
+	pos, err := rs.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return "", nil
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, rs); err != nil {
+		return "", fmt.Errorf("hash upload input: %w", err)
+	}
+	if _, err := rs.Seek(pos, io.SeekStart); err != nil {
+		return "", fmt.Errorf("rewind upload input: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Upload stages raw bytes on the coordinator (POST /api/v1/uploads).
+// Seekable readers (*bytes.Reader, *strings.Reader, *os.File, io.ReadSeeker) and *bytes.Buffer
+// automatically compute X-Content-SHA256 unless WithUploadSHA256 is supplied; when a digest is
+// known, the coordinator's 201 UploadHandle.SHA256 receipt is verified against it.
+func (c *Client) Upload(ctx context.Context, body io.Reader, format UploadFormat, opts ...UploadOption) (*UploadHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var o UploadOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	var expectedSHA256 string
+	if o.sha256 != "" {
+		trimmed := strings.TrimSpace(o.sha256)
+		if !isHexSHA256(trimmed) {
+			return nil, errors.New("X-Content-SHA256 must be a 64-character hex SHA-256 digest")
+		}
+		expectedSHA256 = strings.ToLower(trimmed)
+	} else {
+		var err error
+		expectedSHA256, err = hashUploadReader(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var extra http.Header
+	if expectedSHA256 != "" {
+		extra = http.Header{"X-Content-SHA256": {expectedSHA256}}
+	}
+	wireFormat := normalizeUploadFormat(format)
+	path := "/uploads?format=" + url.QueryEscape(string(wireFormat))
+	res, err := c.send(ctx, http.MethodPost, path, body, sendOpts{
+		coord:        c.coordinatorID(),
+		accept:       "application/json",
+		apiRoot:      true,
+		contentType:  "application/octet-stream",
+		extraHeaders: extra,
+		pinCoord:     true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +445,13 @@ func (c *Client) Upload(ctx context.Context, body io.Reader, format UploadFormat
 	if err = json.NewDecoder(io.LimitReader(res.Body, maxErrorBodyBytes)).Decode(&handle); err != nil {
 		return nil, err
 	}
-	if !jobIDText.MatchString(handle.UploadID) || !strings.HasPrefix(handle.UploadID, "upl_") || handle.CoordinatorID == "" {
+	if !jobIDText.MatchString(handle.UploadID) || !strings.HasPrefix(handle.UploadID, "upl_") ||
+		handle.CoordinatorID == "" || !isHexSHA256(handle.SHA256) {
 		return nil, errors.New("invalid upload handle")
+	}
+	handle.SHA256 = strings.ToLower(handle.SHA256)
+	if expectedSHA256 != "" && handle.SHA256 != expectedSHA256 {
+		return nil, fmt.Errorf("upload SHA-256 verification failed: expected %s, got %s", expectedSHA256, handle.SHA256)
 	}
 	return &handle, nil
 }
@@ -236,11 +460,36 @@ func (c *Client) DeleteUpload(ctx context.Context, id string) error {
 	if !jobIDText.MatchString(id) || !strings.HasPrefix(id, "upl_") {
 		return errors.New("invalid upload ID")
 	}
-	res, err := c.send(ctx, http.MethodDelete, "/uploads/"+id, nil, c.coordinatorID(), "application/json", true)
+	res, err := c.send(ctx, http.MethodDelete, "/uploads/"+id, nil, sendOpts{
+		coord:    c.coordinatorID(),
+		accept:   "application/json",
+		apiRoot:  true,
+		pinCoord: true,
+	})
 	if err != nil {
 		return err
 	}
 	return res.Body.Close()
+}
+
+func (c *Client) deleteUploadQuietly(ctx context.Context, id, coord string) {
+	if !jobIDText.MatchString(id) || !strings.HasPrefix(id, "upl_") {
+		return
+	}
+	if coord == "" {
+		coord = c.coordinatorID()
+	}
+	delCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer done()
+	res, err := c.send(delCtx, http.MethodDelete, "/uploads/"+id, nil, sendOpts{
+		coord:    coord,
+		accept:   "application/json",
+		apiRoot:  true,
+		pinCoord: true,
+	})
+	if err == nil && res != nil {
+		_ = res.Body.Close()
+	}
 }
 
 type Field struct {
@@ -252,6 +501,9 @@ var timestampZone = regexp.MustCompile(`(Z|[+-]\d\d:\d\d)$`)
 var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 var jobReadPath = regexp.MustCompile(`^/[A-Za-z0-9_-]{1,64}(/results)?(\?.*)?$`)
 
+// JobRecord is an alias for Record matching the coordinator job record wire schema.
+type JobRecord = Record
+
 type Record struct {
 	TotalRows     *uint64        `json:"total_rows"`
 	JobID         string         `json:"job_id"`
@@ -259,6 +511,8 @@ type Record struct {
 	Progress      map[string]any `json:"progress"`
 	Schema        []Field        `json:"schema"`
 	Coordinator   string         `json:"coordinator_id"`
+	WriteOrigin   WriteOrigin    `json:"write_origin,omitempty"`
+	Ephemeral     bool           `json:"ephemeral,omitempty"`
 	Error         string         `json:"error"`
 	ErrorCode     string         `json:"error_code"`
 	ErrorEnvelope *ErrorEnvelope `json:"error_envelope,omitempty"`
@@ -275,17 +529,41 @@ type Job struct {
 
 func (j *Job) ID() string    { return j.id }
 func (j *Job) State() string { j.mu.Lock(); defer j.mu.Unlock(); return j.record.State }
+func (j *Job) WriteOrigin() WriteOrigin {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.record.WriteOrigin
+}
+func (j *Job) Ephemeral() bool { j.mu.Lock(); defer j.mu.Unlock(); return j.record.Ephemeral }
+func (j *Job) Record() Record  { j.mu.Lock(); defer j.mu.Unlock(); return j.record }
 func terminal(state string) bool {
 	return state == "FAILED" || state == "CANCELLED" || state == "SUCCEEDED"
 }
 
-func (c *Client) request(ctx context.Context, method, path string, body []byte, coord, accept string) (*http.Response, error) {
-	return c.send(ctx, method, path, bytes.NewReader(body), coord, accept, false)
+type sendOpts struct {
+	coord        string
+	accept       string
+	apiRoot      bool
+	contentType  string
+	extraHeaders http.Header
+	pinCoord     bool
 }
 
-func (c *Client) send(ctx context.Context, method, path string, body io.Reader, coord, accept string, upload bool) (*http.Response, error) {
+func (c *Client) request(ctx context.Context, method, path string, body []byte, coord, accept string) (*http.Response, error) {
+	ct := ""
+	if method == http.MethodPost {
+		ct = "application/json"
+	}
+	return c.send(ctx, method, path, bytes.NewReader(body), sendOpts{
+		coord:       coord,
+		accept:      accept,
+		contentType: ct,
+	})
+}
+
+func (c *Client) send(ctx context.Context, method, path string, body io.Reader, opts sendOpts) (*http.Response, error) {
 	base := c.endpoint
-	if upload {
+	if opts.apiRoot {
 		base = strings.TrimSuffix(base, "/jobs")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
@@ -293,19 +571,21 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 		return nil, err
 	}
 	req.Header = c.headers.Clone()
-	req.Header.Set("Accept", accept)
-	if upload && body != nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
-	} else if !upload && method == http.MethodPost {
-		req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", opts.accept)
+	if opts.contentType != "" && body != nil {
+		req.Header.Set("Content-Type", opts.contentType)
+	}
+	for k, vals := range opts.extraHeaders {
+		req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), vals...)
 	}
 	c.mu.Lock()
-	affinity := coord
+	affinity := opts.coord
 	if affinity == "" {
 		affinity = c.coordinator
 	}
 	c.mu.Unlock()
-	if upload && coord == "" {
+	coord := opts.coord
+	if opts.pinCoord && coord == "" {
 		coord = affinity
 	}
 	if affinity != "" {
@@ -318,7 +598,7 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	id := res.Header.Get("X-Goose-Coordinator-Id")
 	// Paths here are relative to /api/v1/jobs. The server can serve durable
 	// status and results on a replacement coordinator.
-	jobRead := !upload && method == http.MethodGet &&
+	jobRead := !opts.apiRoot && method == http.MethodGet &&
 		(res.StatusCode == http.StatusOK || res.StatusCode == http.StatusAccepted) &&
 		jobReadPath.MatchString(path)
 	if coord != "" && id != "" && id != coord && !jobRead {
@@ -592,35 +872,51 @@ func jobFailure(r Record) *JobError {
 	return je
 }
 
-func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*Job, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func isDefinitePreCreationRejection(err error) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		return false
 	}
-	var o QueryOptions
-	for _, opt := range opts {
-		opt(&o)
-	}
-	if o.key == "" {
-		var b [16]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return nil, err
+	return apiErr.StatusCode >= 400 &&
+		apiErr.StatusCode < 500 &&
+		apiErr.StatusCode != http.StatusRequestTimeout &&
+		!apiErr.Retryable
+}
+
+func (c *Client) buildQueryPayload(sql string, o *QueryOptions, dryRun bool) (map[string]any, error) {
+	payload := map[string]any{"sql": sql}
+	if dryRun {
+		payload["dry_run"] = true
+	} else {
+		if o.key == "" {
+			var b [16]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				return nil, err
+			}
+			b[6] = b[6]&15 | 64
+			b[8] = b[8]&63 | 128
+			o.key = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 		}
-		b[6] = b[6]&15 | 64
-		b[8] = b[8]&63 | 128
-		o.key = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+		payload["wait_ms"] = 0
+		payload["idempotency_key"] = o.key
+		if o.resultMode != "" {
+			payload["result_mode"] = o.resultMode
+		}
 	}
-	payload := map[string]any{"sql": sql, "wait_ms": 0, "idempotency_key": o.key}
 	if len(o.Inputs) != 0 {
 		payload["inputs"] = o.Inputs
 	}
 	if o.stageMode != "" {
 		payload["stage_execution_mode"] = o.stageMode
 	}
-	if o.resultMode != "" {
-		payload["result_mode"] = o.resultMode
-	}
 	if o.limits != nil && !o.limits.empty() {
 		payload["limits"] = o.limits
+	}
+	if o.writeOrigin != nil {
+		payload["write_origin"] = *o.writeOrigin
+	}
+	if o.ephemeral {
+		payload["ephemeral"] = true
 	}
 	if o.params != nil {
 		params := make(map[string]any, len(o.params))
@@ -635,6 +931,66 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	}
 	if c.workspace != nil {
 		payload["workspace"] = c.workspace
+	}
+	return payload, nil
+}
+
+// DryRun validates and plans sql via POST /api/v1/query with dry_run=true without executing it.
+func (c *Client) DryRun(ctx context.Context, sql string, opts ...QueryOption) (*DryRunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var o QueryOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	payload, err := c.buildQueryPayload(sql, &o, true)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	submitCoord := ""
+	if len(o.Inputs) != 0 {
+		submitCoord = c.coordinatorID()
+	}
+	res, err := c.send(ctx, http.MethodPost, "/query", bytes.NewReader(body), sendOpts{
+		coord:       submitCoord,
+		accept:      "application/json",
+		apiRoot:     true,
+		contentType: "application/json",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var preview DryRunResult
+	if err = json.NewDecoder(io.LimitReader(res.Body, maxJobRecordBytes)).Decode(&preview); err != nil {
+		return nil, err
+	}
+	if !preview.DryRun {
+		return nil, errors.New("invalid dry-run response")
+	}
+	return &preview, nil
+}
+
+func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*Job, error) {
+	return c.submitWithCoordinator(ctx, sql, "", opts...)
+}
+
+func (c *Client) submitWithCoordinator(ctx context.Context, sql, pinnedCoord string, opts ...QueryOption) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var o QueryOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	payload, err := c.buildQueryPayload(sql, &o, false)
+	if err != nil {
+		return nil, err
 	}
 	submitOnce := func(body []byte, submitCoord string) (Record, error) {
 		// The acknowledgement outlives ctx so that a cancellation during submission can still
@@ -666,8 +1022,8 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	if err != nil {
 		return nil, err
 	}
-	submitCoord := ""
-	if len(o.Inputs) != 0 {
+	submitCoord := pinnedCoord
+	if submitCoord == "" && len(o.Inputs) != 0 {
 		submitCoord = c.coordinatorID()
 	}
 	streaming := o.resultMode == "stream"
@@ -695,6 +1051,71 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 		j.mu.Unlock()
 	}
 	return j, nil
+}
+
+// RunWithUpload executes sql referencing a staged UploadHandle under alias, attaches a
+// deterministic idempotency_key ("upl-" + handle.UploadID unless overridden via WithIdempotencyKey),
+// and calls DELETE /api/v1/uploads/{id} ONLY after a confirmed terminal job state
+// (SUCCEEDED, FAILED, CANCELLED) or a definite non-retryable 4xx pre-creation rejection.
+// Unknown transport failures, 5xx, 408/429, and context cancellations/deadlines preserve the
+// staged upload so retries remain deterministic.
+func (c *Client) RunWithUpload(ctx context.Context, handle *UploadHandle, alias, sql string, opts ...QueryOption) ([]map[string]any, error) {
+	if handle == nil || !jobIDText.MatchString(handle.UploadID) || !strings.HasPrefix(handle.UploadID, "upl_") || handle.CoordinatorID == "" {
+		return nil, errors.New("invalid upload handle")
+	}
+	if strings.TrimSpace(alias) == "" {
+		return nil, errors.New("upload alias must not be empty")
+	}
+	var merged QueryOptions
+	for _, opt := range opts {
+		opt(&merged)
+	}
+	inputs := make(map[string]string, len(merged.Inputs)+1)
+	for k, v := range merged.Inputs {
+		inputs[k] = v
+	}
+	inputs[alias] = "upload:" + handle.UploadID
+	callOpts := make([]QueryOption, 0, len(opts)+2)
+	callOpts = append(callOpts, opts...)
+	callOpts = append(callOpts, WithInputs(inputs))
+	if merged.key == "" {
+		callOpts = append(callOpts, WithIdempotencyKey("upl-"+handle.UploadID))
+	}
+	job, err := c.submitWithCoordinator(ctx, sql, handle.CoordinatorID, callOpts...)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && isDefinitePreCreationRejection(err) {
+			c.deleteUploadQuietly(ctx, handle.UploadID, handle.CoordinatorID)
+		}
+		return nil, err
+	}
+	rows, err := job.Rows(ctx)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var jobErr *JobError
+			if (errors.As(err, &jobErr) && terminal(jobErr.State)) || terminal(job.State()) {
+				c.deleteUploadQuietly(ctx, handle.UploadID, handle.CoordinatorID)
+			}
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var result []map[string]any
+	for rows.Next() {
+		result = append(result, rows.Row())
+	}
+	if err := rows.Err(); err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var jobErr *JobError
+			if (errors.As(err, &jobErr) && terminal(jobErr.State)) || terminal(job.State()) {
+				c.deleteUploadQuietly(ctx, handle.UploadID, handle.CoordinatorID)
+			}
+		}
+		return nil, err
+	}
+	if ctx.Err() == nil {
+		c.deleteUploadQuietly(ctx, handle.UploadID, handle.CoordinatorID)
+	}
+	return result, nil
 }
 func (j *Job) detach() {
 	j.mu.Lock()
