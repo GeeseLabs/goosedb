@@ -75,8 +75,8 @@ fn unknown_tuple_domain_keeps_the_original_input() {
 
 #[test]
 fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
-    let stats = MockStats::rows([("sales", 40_000), ("items", 100)])
-        .with_ndvs([("sales", "sku", 100), ("items", "id", 100)]);
+    let ndvs = [("sales", "sku", 100), ("items", "id", 100)];
+    let stats = MockStats::rows([("sales", 1_000), ("items", 100)]).with_ndvs(ndvs);
     let sale_tags = project(
         inner_join(
             scan("sales", &["sku"]),
@@ -96,6 +96,14 @@ fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
             .unwrap()
             .0,
         intersect_distinct
+    );
+    // Many sales per item: grouping `sales` by its join key below the join is cheaper.
+    let large = MockStats::rows([("sales", 40_000), ("items", 100)]).with_ndvs(ndvs);
+    assert!(
+        !IntersectInputs
+            .optimize_with_stats(intersect_distinct.clone(), Some(&large))
+            .unwrap()
+            .1
     );
     let (opt, changed) = IntersectInputs
         .optimize_with_stats(intersect_distinct, Some(&stats))

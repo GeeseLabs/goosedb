@@ -1084,63 +1084,50 @@ LIMIT 100
 ---- physical plan, workers=1
 TopNExec: fetch=100, [o_totalprice DESC NULLS LAST, o_orderdate ASC NULLS LAST]
 └─ ProjectExec
-   └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(l_quantity)]
-      └─ HashJoinExec (Inner): on=[l_orderkey = o_orderkey], pruned_cols=(1+5), build=right
-         ├─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-         └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(3+2), build=right
-            ├─ HashJoinExec (LeftSemi): on=[o_orderkey = __subquery_0], build=right
-            │  ├─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
-            │  └─ ProjectExec
-            │     └─ FilterExec
-            │        └─ HashAggExec (Single): keys=[l_orderkey], aggs=[SUM(l_quantity)]
-            │           └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-            └─ MorselScanExec: customer projection=[c_custkey, c_name]
+   └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(SUM(l_quantity))]
+      └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(4+2), build=right
+         ├─ HashJoinExec (Inner): on=[o_orderkey = l_orderkey], pruned_cols=(4+1), build=right
+         │  ├─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
+         │  └─ FilterExec
+         │     └─ HashAggExec (Single): keys=[l_orderkey], aggs=[SUM(l_quantity)]
+         │        └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
+         └─ MorselScanExec: customer projection=[c_custkey, c_name]
 ---- physical plan, workers=4
 TopNExec: fetch=100, [o_totalprice DESC NULLS LAST, o_orderdate ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ TopNExec: fetch=100, [o_totalprice DESC NULLS LAST, o_orderdate ASC NULLS LAST]
       └─ ProjectExec
-         └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(l_quantity)]
-            └─ HashJoinExec (Inner): on=[l_orderkey = o_orderkey], pruned_cols=(1+5), build=right
-               ├─ ShuffleExchangeExec: Hash([l_orderkey], 4)
-               │  └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-               └─ ShuffleExchangeExec: Hash([o_orderkey], 4)
-                  └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(3+2), build=right
-                     ├─ ShuffleExchangeExec: Hash([o_custkey], 4)
-                     │  └─ HashJoinExec (LeftSemi): on=[o_orderkey = __subquery_0], build=right
-                     │     ├─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
-                     │     └─ ShuffleExchangeExec: Broadcast
-                     │        └─ ProjectExec
-                     │           └─ FilterExec
-                     │              └─ HashAggExec (Final): keys=[l_orderkey], aggs=[SUM(l_quantity)]
-                     │                 └─ ShuffleExchangeExec: Hash([l_orderkey], 4)
-                     │                    └─ HashAggExec (Partial): keys=[l_orderkey], aggs=[SUM(l_quantity)]
-                     │                       └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-                     └─ ShuffleExchangeExec: Hash([c_custkey], 4)
-                        └─ MorselScanExec: customer projection=[c_custkey, c_name]
+         └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(SUM(l_quantity))]
+            └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(4+2), build=right
+               ├─ ShuffleExchangeExec: Hash([o_custkey], 4)
+               │  └─ HashJoinExec (Inner): on=[o_orderkey = l_orderkey], pruned_cols=(4+1), build=right
+               │     ├─ ShuffleExchangeExec: Hash([o_orderkey], 4)
+               │     │  └─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
+               │     └─ FilterExec
+               │        └─ HashAggExec (Final): keys=[l_orderkey], aggs=[SUM(l_quantity)]
+               │           └─ ShuffleExchangeExec: Hash([l_orderkey], 4)
+               │              └─ HashAggExec (Partial): keys=[l_orderkey], aggs=[SUM(l_quantity)]
+               │                 └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
+               └─ ShuffleExchangeExec: Hash([c_custkey], 4)
+                  └─ MorselScanExec: customer projection=[c_custkey, c_name]
 ---- physical plan, workers=16
 TopNExec: fetch=100, [o_totalprice DESC NULLS LAST, o_orderdate ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ TopNExec: fetch=100, [o_totalprice DESC NULLS LAST, o_orderdate ASC NULLS LAST]
       └─ ProjectExec
-         └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(l_quantity)]
-            └─ HashJoinExec (Inner): on=[l_orderkey = o_orderkey], pruned_cols=(1+5), build=right
-               ├─ ShuffleExchangeExec: Hash([l_orderkey], 16)
-               │  └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-               └─ ShuffleExchangeExec: Hash([o_orderkey], 16)
-                  └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(3+2), build=right
-                     ├─ ShuffleExchangeExec: Hash([o_custkey], 16)
-                     │  └─ HashJoinExec (LeftSemi): on=[o_orderkey = __subquery_0], build=right
-                     │     ├─ ShuffleExchangeExec: Hash([o_orderkey], 16)
-                     │     │  └─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
-                     │     └─ ProjectExec
-                     │        └─ FilterExec
-                     │           └─ HashAggExec (Final): keys=[l_orderkey], aggs=[SUM(l_quantity)]
-                     │              └─ ShuffleExchangeExec: Hash([l_orderkey], 16)
-                     │                 └─ HashAggExec (Partial): keys=[l_orderkey], aggs=[SUM(l_quantity)]
-                     │                    └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
-                     └─ ShuffleExchangeExec: Hash([c_custkey], 16)
-                        └─ MorselScanExec: customer projection=[c_custkey, c_name]
+         └─ HashAggExec (Single): keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice], aggs=[SUM(SUM(l_quantity))]
+            └─ HashJoinExec (Inner): on=[o_custkey = c_custkey], pruned_cols=(4+2), build=right
+               ├─ ShuffleExchangeExec: Hash([o_custkey], 16)
+               │  └─ HashJoinExec (Inner): on=[o_orderkey = l_orderkey], pruned_cols=(4+1), build=right
+               │     ├─ ShuffleExchangeExec: Hash([o_orderkey], 16)
+               │     │  └─ MorselScanExec: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
+               │     └─ FilterExec
+               │        └─ HashAggExec (Final): keys=[l_orderkey], aggs=[SUM(l_quantity)]
+               │           └─ ShuffleExchangeExec: Hash([l_orderkey], 16)
+               │              └─ HashAggExec (Partial): keys=[l_orderkey], aggs=[SUM(l_quantity)]
+               │                 └─ MorselScanExec: lineitem projection=[l_orderkey, l_quantity]
+               └─ ShuffleExchangeExec: Hash([c_custkey], 16)
+                  └─ MorselScanExec: customer projection=[c_custkey, c_name]
 
 == Q19
 SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue

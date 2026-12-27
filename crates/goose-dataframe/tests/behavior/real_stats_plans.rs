@@ -405,6 +405,44 @@ fn tpcds_sf1_physical_plans_99q() {
     );
 }
 
+/// Every `FROM` order and either side of the membership key reads `lineitem` once.
+#[test]
+fn grouped_membership_is_independent_of_from_order() {
+    let catalog = RealStatsCatalog::load(
+        include_str!("../../../../tests/optimizer/real_stats/tpch_sf1_stats.json"),
+        8,
+    );
+    for from in [
+        "customer, orders, lineitem",
+        "customer, lineitem, orders",
+        "orders, customer, lineitem",
+        "orders, lineitem, customer",
+        "lineitem, customer, orders",
+        "lineitem, orders, customer",
+        "customer JOIN (orders JOIN lineitem ON l_orderkey = o_orderkey) ON c_custkey = o_custkey",
+        "(lineitem JOIN orders ON l_orderkey = o_orderkey) JOIN customer ON c_custkey = o_custkey",
+    ] {
+        for key in ["o_orderkey", "l_orderkey"] {
+            let sql = format!(
+                "SELECT c_name, o_orderkey, SUM(l_quantity) FROM {from} \
+                 WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND {key} IN \
+                 (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300) \
+                 GROUP BY c_name, o_orderkey"
+            );
+            let SqlStatement::Query(logical) = sql_to_plan(&sql, &catalog).unwrap() else {
+                panic!("expected a query");
+            };
+            for workers in [1, 4] {
+                let tree = Optimizer::for_worker_pool(workers, 0)
+                    .optimize_with_stats(logical.clone(), Some(&catalog))
+                    .unwrap()
+                    .display_tree();
+                assert_eq!(tree.matches("lineitem").count(), 1, "{sql}\n{tree}");
+            }
+        }
+    }
+}
+
 fn events(ids: std::ops::Range<i64>) -> (Schema, RowVector) {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),

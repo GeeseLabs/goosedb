@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! A single use stays inline so ordinary predicate and projection pushdown can cross it.
+//! Repeated uses of a filtered scan stay shared when buffering it once costs less.
 
 use std::collections::HashMap;
 
@@ -24,6 +25,8 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
+use goose_ir::stats::sharing;
+use goose_ir::stats::sharing::ConsumerRead;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_up;
 
@@ -374,7 +377,7 @@ impl OptimizerRule for InlineCte {
         &self,
         plan: LogicalPlan,
         root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         if !contains_cte(&plan) {
@@ -383,7 +386,15 @@ impl OptimizerRule for InlineCte {
 
         let analysis = crate::algebra::CteBlockAnalysis::analyze_with_memo(&plan, root_id, memo);
         let mut uses = HashMap::new();
-        plan.visit_reachable(&mut uses, &mut |_| {});
+        let mut filtered: HashMap<u64, Vec<ConsumerRead>> = HashMap::new();
+        plan.visit_reachable(&mut uses, &mut |node| {
+            if let LogicalPlan::Filter { input, predicate } = node
+                && let LogicalPlan::CteRef { id, schema } = input.as_ref()
+            {
+                let read = ConsumerRead::filtered(predicate, schema);
+                filtered.entry(*id).or_default().push(read);
+            }
+        });
 
         #[cfg(debug_assertions)]
         let mut removed = std::collections::HashSet::new();
@@ -412,8 +423,14 @@ impl OptimizerRule for InlineCte {
                         cte_plan = r.data;
                     }
                     let allow_registry = !analysis.is_blocked(with_ptr, cte.id);
+                    let mut repeats_cheaply = || {
+                        let mut reads = filtered.remove(&cte.id).unwrap_or_default();
+                        reads.resize(count, ConsumerRead::EVERY_ROW);
+                        stats.is_none_or(|s| sharing::repeats_cheaply(&cte_plan, &reads, s))
+                    };
                     if !cte.materialized
-                        && (count == 1 || is_inlineable_scan(&cte_plan, allow_registry))
+                        && (count == 1
+                            || is_inlineable_scan(&cte_plan, allow_registry) && repeats_cheaply())
                     {
                         to_inline.insert(cte.id, (cte_plan, count));
                     } else {

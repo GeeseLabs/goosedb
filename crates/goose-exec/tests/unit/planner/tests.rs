@@ -4297,6 +4297,14 @@ fn partial_before_join_counts_unmatched_input_keys() {
 }
 
 #[test]
+fn logical_reduction_weights_match_the_physical_cost_profile() {
+    assert_eq!(
+        eager::reduction_weights(CostProfile::default()),
+        goose_ir::stats::reduction::ReductionWeights::default()
+    );
+}
+
+#[test]
 fn filtered_fact_unique_key_declines_eager_agg() {
     // 1M-row fact table with unique-cardinality key (`ndv = 1_000_000`, stats only,
     // no unique constraint) filtered on another column down to 100K rows, joined to a

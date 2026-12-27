@@ -20,6 +20,8 @@ mod cardinality {
 mod evidence;
 #[path = "stats/range_selectivity.rs"]
 mod range_selectivity;
+#[path = "stats/reduction.rs"]
+mod reduction;
 #[path = "stats/scan.rs"]
 mod scan;
 

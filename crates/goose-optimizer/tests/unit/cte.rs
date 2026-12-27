@@ -22,10 +22,12 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::scalar_fn;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::bindings::TEST_SLOT_FIELDS;
 use goose_optimizer::test_utils::cte::*;
 use goose_optimizer::test_utils::filter;
@@ -532,6 +534,57 @@ fn repeated_computed_filter_scan_cte_stays_shared_while_single_use_inlines() {
     let (inlined, changed) = InlineCte.optimize(single).unwrap();
     assert!(changed);
     assert!(!contains_cte(&inlined));
+}
+
+#[test]
+fn repeated_filtered_scan_inlines_only_when_consumers_narrow_it() {
+    let base = scan("facts", &["k", "n", "payload"]);
+    let definition = filter(base.clone(), col("n").gt(lit(1i64)));
+    let schema = definition.schema();
+    let inlines = |definition: &LogicalPlan, consumers: &[Option<Expr>], rows: Option<u64>| {
+        let stats = rows.map(|n| MockStats::rows([("facts", n)]));
+        let inputs = consumers
+            .iter()
+            .map(|predicate| {
+                let reference = LogicalPlan::CteRef {
+                    id: 1,
+                    schema: schema.clone(),
+                };
+                match predicate {
+                    Some(predicate) => filter(reference, predicate.clone()),
+                    None => reference,
+                }
+            })
+            .collect();
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: false,
+                plan: definition.clone(),
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs,
+                schema: schema.clone(),
+            }),
+        };
+        let stats = stats.as_ref().map(|s| s as &dyn StatisticsProvider);
+        !contains_cte(&InlineCte.optimize_with_stats(plan, stats).unwrap().0)
+    };
+    const LARGE: Option<u64> = Some(10_000_000);
+    let point = |k: i64| Some(col("k").eq(lit(k)));
+
+    assert!(!inlines(&definition, &[None, None], LARGE));
+    assert!(inlines(&definition, &[point(1), point(2)], LARGE));
+    // One selective consumer does not pay for repeating the others' whole reads.
+    assert!(!inlines(&definition, &[point(1), None, None], LARGE));
+    // Single uses, small or unmeasured tables and plain projections always inline.
+    assert!(inlines(&definition, &[None], LARGE));
+    assert!(inlines(&definition, &[None, None], Some(10_000)));
+    assert!(inlines(&definition, &[None, None], None));
+    assert!(inlines(&base, &[None, None], LARGE));
+    // Joins and aggregates are never repeated, whatever their consumers select.
+    let distinct = LogicalPlan::distinct(definition);
+    assert!(!inlines(&distinct, &[point(1), point(2)], LARGE));
 }
 
 #[test]

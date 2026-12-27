@@ -18,7 +18,9 @@ pub use evidence::Estimate;
 pub use evidence::Provenance;
 pub mod cardinality;
 mod join_risk;
+pub mod reduction;
 mod scan;
+pub mod sharing;
 pub use scan::RowEstimate;
 pub use scan::default_filter_selectivity;
 pub use scan::literal_domain;
@@ -90,6 +92,12 @@ pub trait StatisticsProvider: Send + Sync {
     fn equality_rows(&self, _table: &str, _column: &str, _value: &ScalarValue) -> Option<f64> {
         None
     }
+    /// Matching rows when `filters` hold exactly one equality with a literal. Splits can share
+    /// values, so their summed frequencies answer it better than table-wide distinct counts.
+    fn split_equality_rows(&self, table: &str, filters: &[Expr]) -> Option<f64> {
+        let (column, value) = single_equality(filters)?;
+        self.equality_rows(table, column, value)
+    }
     fn column_distinct_count(&self, _table: &str, _column: &str) -> Option<u64> {
         None
     }
@@ -99,6 +107,29 @@ pub trait StatisticsProvider: Send + Sync {
     /// enabled and caches the result for the query's later lookups.
     fn sampled_selectivity(&self, _table: &str, _filters: &[Expr]) -> Option<f64> {
         None
+    }
+}
+
+/// The column and literal of `filters` when every entry repeats one equality.
+pub fn single_equality(filters: &[Expr]) -> Option<(&str, &ScalarValue)> {
+    let (predicate, rest) = filters.split_first()?;
+    let Expr::BinaryExpr {
+        left,
+        op: BinaryOp::Eq,
+        right,
+        ..
+    } = predicate
+    else {
+        return None;
+    };
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Column { name, .. }, Expr::Literal(value))
+        | (Expr::Literal(value), Expr::Column { name, .. })
+            if rest.iter().all(|other| other == predicate) =>
+        {
+            Some((name, value))
+        }
+        _ => None,
     }
 }
 

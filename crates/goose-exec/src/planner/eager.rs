@@ -30,6 +30,11 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
+use goose_ir::stats::reduction::CACHED_DIMENSION_ROWS;
+use goose_ir::stats::reduction::JoinReduction;
+use goose_ir::stats::reduction::ReductionWeights;
+use goose_ir::stats::reduction::surviving_groups;
+use goose_ir::stats::reduction::unfiltered_dimension;
 use goose_ir::transform_expr_up;
 use goose_vector::TableSource;
 
@@ -39,6 +44,8 @@ use super::cardinality::bare;
 use super::cardinality::fact_rows as rows;
 use super::cardinality::key_ndv;
 use super::cardinality::selectivity;
+use super::cost_profile::COST_SCALE_MILLI;
+use super::cost_profile::PHYSICAL_STATE_WEIGHT;
 pub(super) use super::eager_dual_split::DualSplitAgg;
 pub(super) use super::eager_dual_split::DualSplitJoin;
 use super::eager_dual_split::side_key_ndv;
@@ -56,18 +63,19 @@ pub(super) struct EagerCostCtx<'a> {
     pub(super) memory_limit: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct PartialCostInputs {
-    fact_rows: f64,
-    partial_groups: f64,
-    dim_rows: f64,
-    joined_rows_no_push: f64,
-    joined_rows_with_push: f64,
-    partial_width: usize,
-    final_width: usize,
-    join_width: usize,
-    expand_state_width: Option<usize>,
-    placement: AggregatePlacement,
+/// Express the physical cost profile in the units of the shared reduction estimate.
+pub fn reduction_weights(profile: CostProfile) -> ReductionWeights {
+    let relative = |milli: u32| f64::from(milli) / COST_SCALE_MILLI as f64;
+    let state = relative(profile.hash_agg_state_per_byte_milli);
+    let retained = PHYSICAL_STATE_WEIGHT as f64;
+    ReductionWeights {
+        scan: relative(profile.scan_per_byte_milli),
+        probe: relative(profile.hash_probe_per_byte_milli),
+        group_input: relative(profile.hash_agg_input_per_byte_milli),
+        group_state: state + retained,
+        compact_group_state: state / 4.0 + retained,
+        spill: relative(profile.spill_state_penalty_milli),
+    }
 }
 
 fn expand(
@@ -191,165 +199,6 @@ fn expand(
     }))
 }
 
-/// Compare weighted scalar [`PhysicalCost`] of pushing partial aggregation below
-/// the join vs aggregating directly above the join.
-///
-/// Accounts for filtered dimension selectivity (a very selective dimension shrinks
-/// the fact table before aggregation, making pushdown counterproductive, whereas a
-/// non-selective or fan-out dimension benefits strongly from pre-aggregation),
-/// join probe/build work, partial/final hash-table work, and optional memory spill.
-fn cheaper_partial_costed(
-    inputs: PartialCostInputs,
-    profile: CostProfile,
-    memory_limit: Option<usize>,
-) -> bool {
-    let PartialCostInputs {
-        fact_rows,
-        partial_groups,
-        dim_rows,
-        joined_rows_no_push,
-        joined_rows_with_push,
-        partial_width,
-        final_width,
-        join_width,
-        expand_state_width,
-        placement,
-    } = inputs;
-    let partial_groups_clamped = partial_groups.min(fact_rows).max(1.0);
-    // If pre-aggregating the fact side yields negligible row reduction (<10%) and the join does
-    // not fan out the fact side, pushing Partial below the join cannot pay for the extra table.
-    if partial_groups_clamped >= fact_rows * 0.90 && joined_rows_no_push <= fact_rows * 1.01 {
-        return false;
-    }
-
-    let base_state = expand_state_width.unwrap_or(0);
-    let post_extra = expand_state_width.map_or(0, |sw| final_width + sw * 2);
-
-    let fact_agg_in_bytes = (fact_rows * (partial_width + base_state).max(8) as f64).ceil() as u64;
-    // Key probing touches only the join key (`partial_width`) for every probe row; wide
-    // dimension payloads (`join_width`) are materialized only for matched rows below.
-    let fact_probe_bytes = (fact_rows * partial_width.max(8) as f64).ceil() as u64;
-    let partial_state_bytes =
-        (partial_groups_clamped * (partial_width + base_state).max(8) as f64).ceil() as u64;
-    let partial_probe_bytes = (partial_groups_clamped * partial_width.max(8) as f64).ceil() as u64;
-    let dim_bytes = (dim_rows.max(1.0) * join_width.max(8) as f64).ceil() as u64;
-
-    // Each matched join row gathers and materializes `join_width` bytes of dimension payload
-    // columns (wide string/decimal attributes such as `customer` in Q10).
-    let join_mat_no_push_bytes =
-        (joined_rows_no_push.max(1.0) * join_width.max(8) as f64).ceil() as u64;
-    let join_mat_with_push_bytes =
-        (joined_rows_with_push.max(1.0) * join_width.max(8) as f64).ceil() as u64;
-
-    let joined_no_push_bytes =
-        (joined_rows_no_push.max(1.0) * (final_width + base_state).max(8) as f64).ceil() as u64;
-    let joined_with_push_bytes =
-        (joined_rows_with_push.max(1.0) * (final_width + post_extra).max(8) as f64).ceil() as u64;
-    let final_groups = partial_groups_clamped.min(joined_rows_no_push.max(1.0));
-    let final_state_bytes = (final_groups * final_width.max(8) as f64).ceil() as u64;
-
-    // Narrow fixed-width integer group keys (`width <= 16`, e.g. single/pair Int32/Int64 keys)
-    // use compact flat/direct-mapped integer tables rather than general varlen row-tuple state.
-    // Apply the same compact state weight symmetrically to both `Partial` and `Final` so a narrow
-    // pre-join partial never gets an artificial advantage over an equally narrow post-join agg
-    // (e.g. TPC-H Q03 where a selective dimension filters 90% of fact rows before aggregation).
-    let compact_profile = |width: usize| {
-        if width <= 16 && expand_state_width.is_none() {
-            CostProfile {
-                hash_agg_state_per_byte_milli: profile.hash_agg_state_per_byte_milli / 4,
-                ..profile
-            }
-        } else {
-            profile
-        }
-    };
-    let partial_profile = compact_profile(partial_width);
-    let final_profile = compact_profile(final_width);
-
-    match placement {
-        AggregatePlacement::Local => {
-            // Local baseline runs a single HashAgg above the join; eager pushdown adds a Partial
-            // HashAgg before the join and a Final HashAgg above it.
-            let no_push = profile
-                .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
-                .saturating_add(final_profile.hash_agg_cost(
-                    0,
-                    joined_no_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            let with_push = partial_profile
-                .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
-                .saturating_add(profile.hash_join_repartition_cost(
-                    0,
-                    dim_bytes,
-                    partial_probe_bytes,
-                    memory_limit,
-                ))
-                .saturating_add(profile.scan_cost(join_mat_with_push_bytes))
-                .saturating_add(final_profile.hash_agg_cost(
-                    0,
-                    joined_with_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            with_push < no_push
-        }
-        AggregatePlacement::Distributed => {
-            // Distributed baseline already runs two-phase Partial+Exchange+Final; both plans share
-            // the post-exchange Final HashAgg, so compare the pre-exchange Join+Partial stages.
-            let no_push = profile
-                .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
-                .saturating_add(final_profile.hash_agg_cost(
-                    0,
-                    joined_no_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            let with_push = partial_profile
-                .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
-                .saturating_add(profile.hash_join_repartition_cost(
-                    0,
-                    dim_bytes,
-                    partial_probe_bytes,
-                    memory_limit,
-                ))
-                .saturating_add(profile.scan_cost(join_mat_with_push_bytes));
-            with_push < no_push
-        }
-        AggregatePlacement::UnderExpand => {
-            // Under Expand/rollup, declining pushdown lets one post-join Partial double as Level 0,
-            // so eager pushdown must pay for both the pre-join Partial and post-join rollup pass.
-            let no_push = profile
-                .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
-                .saturating_add(final_profile.hash_agg_cost(
-                    0,
-                    joined_no_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            let with_push = partial_profile
-                .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
-                .saturating_add(profile.hash_join_repartition_cost(
-                    0,
-                    dim_bytes,
-                    partial_probe_bytes,
-                    memory_limit,
-                ))
-                .saturating_add(profile.scan_cost(join_mat_with_push_bytes))
-                .saturating_add(final_profile.hash_agg_cost(
-                    0,
-                    joined_with_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            with_push < no_push
-        }
-    }
-}
 // Moving a scalar expression below the join also changes its available bindings.
 pub(super) fn total_argument(
     expr: &Expr,
@@ -375,32 +224,6 @@ pub(super) fn total_argument(
             &|func| func == goose_ir::ScalarFunc::Coalesce,
             bounds,
         )
-}
-
-// An unfiltered dimension may itself be a tree of inner equijoins after join
-// reordering. Its duplicate matches still duplicate each fact partial state.
-fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
-    match p {
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            join_type: JoinType::Inner,
-            on,
-            filter: None,
-            ..
-        } => {
-            !on.is_empty()
-                && on
-                    .iter()
-                    .all(|(l, r)| bare(l).is_some() && bare(r).is_some())
-                && unfiltered_dimension(left)
-                && unfiltered_dimension(right)
-        }
-        PhysicalPlan::Project { input, .. } | PhysicalPlan::Exchange { input, .. } => {
-            unfiltered_dimension(input)
-        }
-        _ => !super::cardinality::plan_has_filter_or_reduction(p),
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -636,7 +459,7 @@ pub(super) fn join_with_cost(
     } else {
         (left, right)
     };
-    let dim_unfiltered = unfiltered_dimension(dim);
+    let dim_unfiltered = unfiltered_dimension(dim.as_ref());
     // Keep conditional CASE pivots on unfiltered inner dimensions only, where the
     // existing pivot mask invariants are proven.
     let allow_conditional = !under_expand && !is_outer && dim_unfiltered;
@@ -867,11 +690,8 @@ pub(super) fn join_with_cost(
         }
         key_ndvs.into_iter().product()
     };
-    // After filtering rows, not every distinct group from the full source
-    // survives. A key with n/d occurrences survives with probability 1-(1-f)^(n/d).
-    let base_rows = fact_base_rows;
-    let estimate = if exact && fact_rows < base_rows && estimate < base_rows {
-        -estimate * ((-fact_rows / base_rows).ln_1p() * (base_rows / estimate)).exp_m1()
+    let estimate = if exact {
+        surviving_groups(estimate, fact_rows, fact_base_rows)
     } else {
         estimate
     };
@@ -995,7 +815,8 @@ pub(super) fn join_with_cost(
                 .sum::<Result<usize, goose_ir::IrError>>()
                 .map_err(|e| exn::Exn::new(ExecError::from(e)))
         };
-    let final_width = key_width(&groups, &fs.merge(&ds), small_dict_dim)? + cond_count;
+    let joined_schema = fs.merge(&ds);
+    let final_width = key_width(&groups, &joined_schema, small_dict_dim)? + cond_count;
     let partial_width = key_width(&keys, &fs, false)?;
     let join_width = ds
         .fields
@@ -1016,23 +837,27 @@ pub(super) fn join_with_cost(
             .sum::<usize>()
             .max(8)
     });
+    let slot = |e: &Expr| goose_ir::properties::column_slot(e, &joined_schema);
+    let group_slots: HashSet<_> = groups.iter().filter_map(slot).collect();
+    let is_grouped = |e: &Expr| slot(e).is_some_and(|i| group_slots.contains(&i));
+    let keeps_join_keys = on.iter().all(|(l, r)| is_grouped(l) || is_grouped(r));
     let cheaper = !(small_dict_dim && estimate > SMALL_DICT_MAX_PARTIAL_GROUPS)
-        && cheaper_partial_costed(
-            PartialCostInputs {
-                fact_rows,
-                partial_groups: estimate,
-                dim_rows: dim_est_rows,
-                joined_rows_no_push,
-                joined_rows_with_push,
-                partial_width,
-                final_width,
-                join_width,
-                expand_state_width,
-                placement,
-            },
-            profile,
+        && JoinReduction {
+            rows: fact_rows,
+            groups: estimate,
+            joined_rows: joined_rows_no_push,
+            reduced_joined_rows: joined_rows_with_push,
+            key_width: partial_width,
+            final_width,
+            payload_width: join_width,
+            expanded_state_width: expand_state_width.unwrap_or(0),
+            // Distributed plans already split the aggregate, so both share its final stage.
+            regroups: placement != AggregatePlacement::Distributed,
+            keeps_join_keys,
+            cached_dimension: dim_base_rows <= CACHED_DIMENSION_ROWS as f64,
             memory_limit,
-        );
+        }
+        .is_cheaper(reduction_weights(profile));
     // A wide outer join may have no cheap grouping of its own, while a join
     // further down can aggregate on a narrow foreign key. Allow multi-hop
     // recursion for algebraically decomposable aggregates with total arguments.
@@ -1067,18 +892,6 @@ pub(super) fn join_with_cost(
             // Every partial key other than a join key already comes from GROUP BY.
             // The unique Final fast path can carry a single join key through either
             // equal column. Keep Partial on the receiver so it sees the whole group.
-            let keeps_join_key = || {
-                let [(left, right)] = on.as_slice() else {
-                    return false;
-                };
-                let schema = fs.merge(&ds);
-                let slot = |e: &Expr| goose_ir::properties::column_slot(e, &schema);
-                let key_slots = [slot(left), slot(right)];
-                groups
-                    .iter()
-                    .filter_map(slot)
-                    .any(|i| key_slots.contains(&Some(i)))
-            };
             let exchange = match fact.as_ref() {
                 PhysicalPlan::Exchange {
                     input,
@@ -1086,7 +899,7 @@ pub(super) fn join_with_cost(
                 } => match partitioning {
                     Partitioning::Broadcast => Some((input, partitioning)),
                     Partitioning::Hash(route, _)
-                        if !keeps_join_key()
+                        if !(on.len() == 1 && keeps_join_keys)
                             && route.iter().all(|key| {
                                 matches!(key, Expr::Column { .. }) && keys.contains(key)
                             }) =>
