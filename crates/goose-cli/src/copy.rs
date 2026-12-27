@@ -315,7 +315,7 @@ fn is_local_file_source(src: &str, explicit_format: Option<CopyFormat>) -> bool 
     }
     let path = Path::new(src);
     path.is_file()
-        || (explicit_format.is_some() && !src.contains('.'))
+        || explicit_format.is_some()
         || CopyFormat::from_location(src).is_some()
         || src.contains(['/', '\\'])
 }
@@ -425,29 +425,41 @@ async fn run_copy_to_table(
         let explicit_fmt = args.from_format.map(CopyFormat::as_str);
         let fmt = crate::sql::copy_upload_input_format(&args.source, explicit_fmt)?;
 
-        // When targeting a local table with explicit CSV delimiter/header options (not stdin),
-        // read directly via `read_csv(...)` so options are preserved faithfully.
+        // When targeting a local table with explicit CSV delimiter/header options (including
+        // stdin), read directly via `read_csv(...)` / `read_tsv(...)` so options are preserved
+        // faithfully.
         let remote_target = config::client::resolve_coordinator_target(&args.remote)?;
         if remote_target.is_some() && (delimiter.is_some() || args.no_header) {
             exn::bail!(CliError::invalid_arg(
                 "--delimiter and --no-header are not supported when uploading a local file to a remote coordinator; convert locally first or copy via SQL"
             ));
         }
-        if remote_target.is_none() && args.source != "-" && (delimiter.is_some() || args.no_header)
-        {
-            let abs = goose_ir::GlobalContext::current()
-                .absolute_path(Path::new(&args.source))
-                .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
-            let copy_fmt = args
-                .from_format
-                .or_else(|| CopyFormat::from_location(&args.source))
-                .unwrap_or(CopyFormat::Csv);
-            let reader = format_reader_expr(
-                &abs.to_string_lossy(),
-                Some(copy_fmt),
-                delimiter,
-                args.no_header,
-            );
+        if remote_target.is_none() && (delimiter.is_some() || args.no_header) {
+            let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
+            let (source_path, copy_fmt) = if args.source == "-" {
+                let staged = stdin_sniff::stage_stdin_data(
+                    args.from_format.map(CopyFormat::to_input_format),
+                    None,
+                )?;
+                let detected_fmt = args
+                    .from_format
+                    .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
+                let staged_path = extract_quoted_path(&staged.source_sql)
+                    .ok_or_else(|| CliError::internal("Cannot locate staged stdin file path"))?;
+                _staged_stdin = Some(staged);
+                (staged_path, detected_fmt)
+            } else {
+                let abs = goose_ir::GlobalContext::current()
+                    .absolute_path(Path::new(&args.source))
+                    .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
+                let detected_fmt = args
+                    .from_format
+                    .or_else(|| CopyFormat::from_location(&args.source))
+                    .unwrap_or(CopyFormat::Csv);
+                (abs.to_string_lossy().into_owned(), detected_fmt)
+            };
+            let reader =
+                format_reader_expr(&source_path, Some(copy_fmt), delimiter, args.no_header);
             let select = build_select_sql(&reader, args.filter.as_deref(), args.limit)?;
             let sql = SqlArgs {
                 command: Some(format!("{prefix} SELECT * {select}")),
@@ -549,18 +561,17 @@ async fn run_copy_to_file_or_stdout(
         )));
     }
 
-    // Check if `--connect` routes source reads through a remote coordinator. Local file <-> local
-    // file copies stay local even when GOOSE_CONNECT is set in the environment unless `--connect`
-    // is explicitly passed.
+    // Check if `--connect` routes source reads through a remote coordinator. Local file <->
+    // file/URI copies stay local even when GOOSE_CONNECT or [client].connect is set unless
+    // `--connect` is explicitly passed on the command line.
     let src_is_local_file =
         args.source == "-" || is_local_file_source(&args.source, args.from_format);
-    let remote_target = if args.catalog.is_none()
-        && (!src_is_local_file || dst_is_remote || args.remote.connect.is_some())
-    {
-        config::client::resolve_coordinator_target(&args.remote)?
-    } else {
-        None
-    };
+    let remote_target =
+        if args.catalog.is_none() && (!src_is_local_file || args.remote.connect.is_some()) {
+            config::client::resolve_coordinator_target(&args.remote)?
+        } else {
+            None
+        };
 
     if let Some(target) = remote_target {
         return run_remote_copy_to_file(

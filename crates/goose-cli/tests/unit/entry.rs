@@ -871,6 +871,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
         "[cache]\ncache_disk = \"1GiB\"\n",
         "[pool]\nscale_out_threshold = \"32MiB\"\n",
         "[access]\ndefault_deny = true\n",
+        "[server]\nworkers = 4\n",
         "[server]\nprovisioner = \"manual\"\n",
         "[server]\nmin_workers = 1\n",
         "[server]\nmax_workers = 4\n",

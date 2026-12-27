@@ -945,8 +945,135 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
     assert_eq!(parse_jsonl(&tbl_rows.stdout), vec![json!({"n": 2})]);
 
+    // `--append` with `--where` and `--limit` preserves filters instead of appending all rows.
+    run_ok(
+        root,
+        &[
+            "copy",
+            "raw.csv",
+            "orders",
+            "--catalog",
+            wh_str,
+            "--append",
+            "--where",
+            "amount >= 25",
+            "--limit",
+            "1",
+        ],
+    );
+    let appended_rows = run_ok(
+        root,
+        &[
+            "sql",
+            "--catalog",
+            wh_str,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM orders",
+        ],
+    );
+    assert_eq!(parse_jsonl(&appended_rows.stdout), vec![json!({"n": 3})]);
+
+    // Stdin (`-`) to local table with `--delimiter` and `--no-header` preserves CSV options.
+    let stdin_tbl = pipe_bytes(
+        root,
+        &[
+            "copy",
+            "-",
+            "semi_tbl",
+            "--from-format",
+            "csv",
+            "--delimiter",
+            ";",
+            "--no-header",
+            "--catalog",
+            wh_str,
+        ],
+        b"10;alpha\n20;beta\n",
+    );
+    assert!(
+        stdin_tbl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_tbl.stderr)
+    );
+    let semi_tbl_rows = run_ok(
+        root,
+        &[
+            "sql",
+            "--catalog",
+            wh_str,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM semi_tbl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&semi_tbl_rows.stdout), vec![json!({"n": 2})]);
+
+    // Dotted nonexistent file with `--from-format` reports missing file cleanly.
+    let missing_dot = goose(root)
+        .args([
+            "copy",
+            "missing.dat",
+            "orders",
+            "--from-format",
+            "csv",
+            "--catalog",
+            wh_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_dot.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_dot.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&missing_dot.stderr)
+    );
+
+    // Ambient `GOOSE_CONNECT` does not hijack local file-to-file copy.
+    let ambient = goose(root)
+        .env("GOOSE_CONNECT", "http://127.0.0.1:1")
+        .args(["copy", "raw.csv", "ambient_local.parquet"])
+        .output()
+        .unwrap();
+    assert!(
+        ambient.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ambient.stderr)
+    );
+    assert!(root.join("ambient_local.parquet").is_file());
+
     // Remote table -> local file and local file -> remote table with `--where` / `--limit`.
     let (_server, endpoint) = crate::common::start_server(goose(root), &[wh_str]);
+
+    // `[execution].stage_execution_mode` propagates on remote jobs via `POST /api/v1/jobs`.
+    let stage_cfg = root.join("stage_mode.toml");
+    fs::write(
+        &stage_cfg,
+        "[execution]\nstage_execution_mode = \"batch\"\n",
+    )
+    .unwrap();
+    let detached_out = run_ok(
+        root,
+        &[
+            "sql",
+            "--config",
+            stage_cfg.to_str().unwrap(),
+            "-C",
+            &endpoint,
+            "--detach",
+            "--format",
+            "json",
+            "-c",
+            "SELECT 1 AS ok",
+        ],
+    );
+    let detached_doc: Value = serde_json::from_slice(&detached_out.stdout).unwrap();
+    let detached_id = detached_doc["job_id"].as_str().unwrap();
+    let waited = run_ok(root, &["job", "-C", &endpoint, "wait", detached_id]);
+    let waited_doc: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(waited_doc["stage_execution_mode"], "batch");
     run_ok(
         root,
         &[

@@ -139,6 +139,7 @@ pub struct Remote {
     baseline: WorkspaceSpec,
     layers: crate::workspace::SessionSettings,
     max_recursion_depth: Option<u64>,
+    stage_execution_mode: Option<crate::config::StageExecutionModeArg>,
     active_catalog: Option<String>,
     active_namespace: Option<String>,
     remote_catalogs: std::collections::BTreeSet<String>,
@@ -224,10 +225,19 @@ impl Remote {
             baseline: Default::default(),
             layers: Default::default(),
             max_recursion_depth: None,
+            stage_execution_mode: None,
             active_catalog: None,
             active_namespace: None,
             remote_catalogs: std::collections::BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn with_stage_execution_mode(
+        mut self,
+        mode: Option<crate::config::StageExecutionModeArg>,
+    ) -> Self {
+        self.stage_execution_mode = mode;
+        self
     }
 
     pub fn with_workspace(mut self, spec: WorkspaceSpec) -> exn::Result<Self, CliError> {
@@ -639,6 +649,11 @@ impl Remote {
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
         if let Some(limit) = self.max_recursion_depth {
             body["limits"]["max_recursion_depth"] = json!(limit);
+        }
+        if let Some(mode) = self.stage_execution_mode
+            && body.get("stage_execution_mode").is_none()
+        {
+            body["stage_execution_mode"] = json!(mode.as_str());
         }
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)

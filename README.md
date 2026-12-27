@@ -99,7 +99,7 @@ pygoose.sql("""
 """).show()
 
 rel = (
-    pygoose.read_parquet("./orders.parquet")
+    pygoose.read("./orders.parquet")
     .filter("o_orderstatus = $status", params={"status": "F"})
     .group_by("o_orderpriority")
     .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")

@@ -430,7 +430,6 @@ pub struct ServerSection {
     pub workspace: Option<String>,
     pub http: Option<String>,
     pub pg_port: Option<u16>,
-    pub workers: Option<usize>,
     pub auto_compact: Option<bool>,
     pub shuffle_mode: Option<ShuffleModeArg>,
     pub shuffle_compression: Option<ShuffleCompressionArg>,

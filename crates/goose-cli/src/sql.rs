@@ -170,7 +170,9 @@ pub(crate) async fn run_sql_with_upload(
             )
             .await?;
             (
-                client::Remote::from_target(&target)?.with_workspace(spec)?,
+                client::Remote::from_target(&target)?
+                    .with_stage_execution_mode(settings.stage_execution_mode)
+                    .with_workspace(spec)?,
                 sql[range.clone()].to_owned(),
             )
         } else {
@@ -315,7 +317,9 @@ pub(crate) async fn run_sql_with_upload(
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
-            let mut remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
+            let mut remote = client::Remote::from_target(&target)?
+                .with_stage_execution_mode(settings.stage_execution_mode)
+                .with_workspace(spec)?;
             let mut interrupt = repl::Interrupt::new()?;
             let mut upload_format = format;
             let mut _typed_stage: Vec<tempfile::NamedTempFile> = Vec::new();
@@ -389,6 +393,7 @@ pub(crate) async fn run_sql_with_upload(
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?,
+            settings.stage_execution_mode,
             script.as_deref(),
             &source_name,
             settings.connection_label,
@@ -442,9 +447,13 @@ pub(crate) async fn run_sql_with_upload(
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let reader = if fmt == "tsv" { "read_tsv" } else { "read_csv" };
         let escaped = path.to_string_lossy().replace('\'', "''");
-        script = Some(format!(
-            "INSERT INTO {quoted_target} BY NAME SELECT * FROM {reader}('{escaped}')"
-        ));
+        let replacement = format!("FROM {reader}('{escaped}')");
+        script = Some(match script.take() {
+            Some(existing) if existing.contains("FROM __goose_upload") => {
+                existing.replacen("FROM __goose_upload", &replacement, 1)
+            }
+            _ => format!("INSERT INTO {quoted_target} BY NAME SELECT * {replacement}"),
+        });
     }
     crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
     crate::job::bind_job_tables(&mut spec, files, &job_cache).await?;
@@ -577,12 +586,6 @@ pub(crate) async fn run_sql_with_upload(
         }
     }
 
-    if let Some(stage_mode) = settings.stage_execution_mode
-        && spec.defaults.stage_execution_mode.is_none()
-    {
-        spec.defaults.stage_execution_mode = Some(stage_mode.as_str().to_owned());
-    }
-
     run_local_sql(LocalSqlConfig {
         posture,
         warehouse,
@@ -655,12 +658,15 @@ where
 pub(crate) async fn run_remote_sql(
     target: &config::CoordinatorTarget,
     spec: WorkspaceSpec,
+    stage_execution_mode: Option<config::StageExecutionModeArg>,
     script: Option<&str>,
     source_name: &str,
     connection_label: String,
     mode: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
-    let mut remote = client::Remote::from_target(target)?.with_workspace(spec)?;
+    let mut remote = client::Remote::from_target(target)?
+        .with_stage_execution_mode(stage_execution_mode)
+        .with_workspace(spec)?;
     if let Some(script) = script {
         for range in split_sql_statement_ranges(script) {
             remote
