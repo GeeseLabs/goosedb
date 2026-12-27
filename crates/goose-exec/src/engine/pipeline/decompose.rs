@@ -277,7 +277,11 @@ pub(super) fn decompose_for_sink<'plan>(
                 {
                     let spec = crate::engine::subquery_join::NotInSpec::new(node)
                         .expect("checked NotInSpec");
-                    if plan_may_error(spec.right) {
+                    if join_empty_side_needs_error_guard(
+                        JoinType::LeftMark,
+                        JoinEmptySide::Left,
+                        spec.right,
+                    ) {
                         fallible_join_inputs.push((prefix_end, spec.left));
                     }
                     prefix_end += 1;
@@ -845,8 +849,10 @@ pub(in crate::engine) fn empty_right_means_empty_output(join_type: JoinType) -> 
 }
 
 /// Centralized SSOT predicate: returns `true` when an empty `empty_side` guarantees 0 output
-/// rows AND `skipped_plan` may raise an execution error, so short-circuiting is required for
-/// SQL soundness. Infallible opposite sides keep normal execution to preserve profile trees.
+/// rows, `skipped_plan` may raise an execution error, AND the optimizer has not already
+/// attached a 3VL permission `CteRef` guard inside `skipped_plan` (in which case that CTE
+/// decides `EMPTY/FALSE` vs `UNKNOWN` semantics). Infallible opposite sides keep normal
+/// execution to preserve profile trees.
 #[inline]
 pub(in crate::engine) fn join_empty_side_needs_error_guard(
     join_type: JoinType,
@@ -857,7 +863,41 @@ pub(in crate::engine) fn join_empty_side_needs_error_guard(
         JoinEmptySide::Left => empty_left_means_empty_output(join_type),
         JoinEmptySide::Right => empty_right_means_empty_output(join_type),
     };
-    guarantees_empty && plan_may_error(skipped_plan)
+    guarantees_empty && plan_may_error(skipped_plan) && !plan_contains_cte_ref(skipped_plan)
+}
+
+#[stacksafe::stacksafe]
+fn plan_contains_cte_ref(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::CteRef { .. } => true,
+        PhysicalPlan::Scan { .. }
+        | PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. }
+        | PhysicalPlan::ExchangeSource { .. } => false,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::HashAgg { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::TopN { input, .. }
+        | PhysicalPlan::Expand { input, .. }
+        | PhysicalPlan::Unnest { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::Exchange { input, .. }
+        | PhysicalPlan::OrderedProducer { input }
+        | PhysicalPlan::Sink { input, .. } => plan_contains_cte_ref(input),
+        PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
+            plan_contains_cte_ref(left) || plan_contains_cte_ref(right)
+        }
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(plan_contains_cte_ref),
+        PhysicalPlan::WithCtes { ctes, body } => {
+            ctes.iter().any(|c| plan_contains_cte_ref(&c.plan)) || plan_contains_cte_ref(body)
+        }
+        PhysicalPlan::RecursiveUnion { base, step, .. } => {
+            plan_contains_cte_ref(base) || plan_contains_cte_ref(step)
+        }
+    }
 }
 
 /// Centralized SSOT short-circuit decision for stream-based join entrypoints.
