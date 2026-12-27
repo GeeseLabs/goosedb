@@ -1204,3 +1204,89 @@ fn kernels_unary_extract_case_and_length_matrix_snapshot() {
 
     insta::assert_snapshot!("kernels_unary_extract_case_and_length", report);
 }
+
+#[test]
+fn sparse_all_null_active_lanes_still_reject_unsupported_binary_ops() {
+    let reg = goose_function::FuncRegistry::get();
+    let sparse_sel = goose_vector::SelectivityVector::from_sorted_u32_indices(4, &[1]);
+
+    for (dt, lhs, rhs, op) in [
+        (
+            DataType::Float64,
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(1.0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(-0.0),
+                    ScalarValue::Null(DataType::Float64),
+                    ScalarValue::Float64(-0.0),
+                    ScalarValue::Float64(1.0),
+                ],
+            )
+            .unwrap(),
+            BinaryOp::IntDiv,
+        ),
+        (
+            DataType::Float32,
+            Vector::from_scalars(
+                &DataType::Float32,
+                &[
+                    ScalarValue::Float32(1.0),
+                    ScalarValue::Null(DataType::Float32),
+                    ScalarValue::Float32(2.0),
+                    ScalarValue::Float32(3.0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float32,
+                &[
+                    ScalarValue::Float32(1.0),
+                    ScalarValue::Null(DataType::Float32),
+                    ScalarValue::Float32(2.0),
+                    ScalarValue::Float32(3.0),
+                ],
+            )
+            .unwrap(),
+            BinaryOp::IntDiv,
+        ),
+        (
+            DataType::Float64,
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Null(DataType::Float64),
+                    ScalarValue::Float64(2.0),
+                    ScalarValue::Float64(3.0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(2.0),
+                    ScalarValue::Float64(3.0),
+                    ScalarValue::Float64(4.0),
+                ],
+            )
+            .unwrap(),
+            BinaryOp::BitAnd,
+        ),
+    ] {
+        let err = reg
+            .eval_binary(op, &lhs, &rhs, Some(&sparse_sel), &dt)
+            .expect_err("unsupported operator must fail even when sparse active lanes are NULL");
+        assert_eq!(err.code, ErrorCode::TypeMismatch);
+    }
+}

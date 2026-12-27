@@ -75,6 +75,18 @@ fn parquet_page_indexes_survive_mutations() {
 }
 
 #[test]
+fn parquet_layout_pushdown_and_pruning_differential() {
+    let (seed, cases) = settings(8, 150);
+    let report = fuzz::iceberg_parquet::parquet_layout_differential(seed, cases);
+    println!(
+        "swept {} Parquet layouts, {} differential queries, {} structure-aware mutations",
+        report.files, report.queries, report.mutations
+    );
+    assert_eq!(report.files, cases);
+    assert!(report.queries >= cases * 4);
+}
+
+#[test]
 fn variant_decoding_survives_mutations() {
     run(1, 2000, &fuzz::variant::corpus(), fuzz::variant::fuzz_once);
 }

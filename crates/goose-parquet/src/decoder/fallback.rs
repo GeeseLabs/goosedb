@@ -91,6 +91,7 @@ pub fn open_rg_column_reader(
         descr: descr.clone(),
         rows: row_group_rows(group.metadata())?,
         checks: PageChecks::default(),
+        peeked: None,
     };
     Ok(get_column_reader(descr, Box::new(pages)))
 }
@@ -100,6 +101,7 @@ struct CheckedPages {
     descr: Arc<ColumnDescriptor>,
     rows: usize,
     checks: PageChecks,
+    peeked: Option<Page>,
 }
 
 impl Iterator for CheckedPages {
@@ -112,6 +114,9 @@ impl Iterator for CheckedPages {
 
 impl PageReader for CheckedPages {
     fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
+        if let Some(page) = self.peeked.take() {
+            return Ok(Some(page));
+        }
         let page = self.inner.get_next_page()?;
         if let Some(page) = &page {
             self.checks
@@ -122,7 +127,30 @@ impl PageReader for CheckedPages {
     }
 
     fn peek_next_page(&mut self) -> ParquetResult<Option<PageMetadata>> {
-        self.inner.peek_next_page()
+        if self.peeked.is_none() {
+            self.peeked = self.get_next_page()?;
+        }
+        Ok(self.peeked.as_ref().map(|page| match page {
+            Page::DictionaryPage { .. } => PageMetadata {
+                num_rows: None,
+                num_levels: None,
+                is_dict: true,
+            },
+            Page::DataPage { num_values, .. } => PageMetadata {
+                num_rows: None,
+                num_levels: Some(*num_values as usize),
+                is_dict: false,
+            },
+            Page::DataPageV2 {
+                num_values,
+                num_rows,
+                ..
+            } => PageMetadata {
+                num_rows: Some(*num_rows as usize),
+                num_levels: Some(*num_values as usize),
+                is_dict: false,
+            },
+        }))
     }
 
     fn skip_next_page(&mut self) -> ParquetResult<()> {
@@ -160,6 +188,26 @@ pub fn decode_fallback_payload_column(
         Some(indices) => vec.take(indices),
         None => vec,
     })
+}
+
+pub fn validate_column_chunk<R: parquet::file::reader::ChunkReader>(
+    rg_meta: &RowGroupMetaData,
+    col_idx: usize,
+    source: &R,
+) -> exn::Result<(), IoError> {
+    let column = rg_meta.column(col_idx);
+    crate::metadata::validate_chunk_range(column, source.len())?;
+    let rg_rows = row_group_rows(rg_meta)?;
+    let (start, len) = column.byte_range();
+    let len = usize::try_from(len).map_err(|_| IoError::overflow("Parquet column size"))?;
+    let bytes = source
+        .get_bytes(start, len)
+        .map_err(crate::parquet_error_to_io)?;
+    if bytes.len() != len {
+        exn::bail!(IoError::data_corruption("Truncated Parquet column chunk"));
+    }
+    let slice = ColumnChunkSlice::from_bytes(bytes, start, source.len());
+    validate_fallback_chunk(column, rg_rows, &slice)
 }
 
 pub fn open_slice_column_reader(
@@ -383,6 +431,21 @@ impl PageChecks {
             Encoding::PLAIN | Encoding::BYTE_STREAM_SPLIT => validate_plain(descr, data, defined),
             Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY => {
                 validate_delta_byte_array_page(encoding, data, defined)
+            }
+            Encoding::DELTA_BINARY_PACKED => {
+                if defined != 0 {
+                    let bits = if descr.physical_type() == PhysicalType::INT32 {
+                        32
+                    } else {
+                        64
+                    };
+                    let mut rem = data;
+                    super::packed::deltas(&mut rem, defined..=defined, bits, |_| Ok(()))?;
+                }
+                Ok(())
+            }
+            Encoding::RLE if descr.physical_type() != PhysicalType::BOOLEAN => {
+                exn::bail!(invalid_page());
             }
             _ => Ok(()),
         }

@@ -1311,6 +1311,36 @@ fn eval_sparse_primitive_arith(
     active: &SelectivityVector,
     target_dt: &DataType,
 ) -> Option<exn::Result<Vector, VectorError>> {
+    let supported = match target_dt {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::IntDiv
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+        ),
+        DataType::Float32 | DataType::Float64 => matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+        ),
+        _ => false,
+    };
+    if !supported {
+        return None;
+    }
     let len = lhs.len();
     let act_bm = active.bitmap()?;
     let l_nulls = lhs.null_bitmap();

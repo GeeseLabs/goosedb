@@ -929,3 +929,81 @@ fn fallback_checks_pages_after_checksum_and_plain_lengths() {
         }
     }
 }
+
+#[test]
+fn nested_reader_rejects_mismatched_page_headers_and_oversized_pages_without_panic() {
+    let fields: Fields = vec![Arc::new(ArrowField::new("x", ArrowDataType::Int32, true))].into();
+    let struct_arr: ArrayRef = Arc::new(StructArray::new(
+        fields.clone(),
+        vec![Arc::new(Int32Array::from(vec![Some(10), None, Some(20)])) as ArrayRef],
+        None,
+    ));
+    let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![ArrowField::new(
+        "s",
+        ArrowDataType::Struct(fields),
+        true,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(arrow_schema.clone(), vec![struct_arr]).unwrap();
+
+    for version in [
+        parquet::file::properties::WriterVersion::PARQUET_1_0,
+        parquet::file::properties::WriterVersion::PARQUET_2_0,
+    ] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut valid = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut valid, arrow_schema.clone(), Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        let meta = writer.close().unwrap();
+
+        let (chunk_start, chunk_len) = meta.row_group(0).column(0).byte_range();
+        let start = chunk_start as usize;
+        let len = chunk_len as usize;
+
+        // 1. Forged PageHeader whose `type` is DATA_PAGE (0) or DATA_PAGE_V2 (3) while its
+        // matching sub-header is omitted (previously panicked in upstream
+        // `parquet::column::page::PageMetadata::try_from` via `peek_next_page()`).
+        for page_type in [0_i32, 3_i32] {
+            let mut header_only = Vec::new();
+            let mut prev = 0i16;
+            thrift_field_i32(&mut prev, 1, page_type, &mut header_only);
+            thrift_field_i32(&mut prev, 2, 4, &mut header_only);
+            thrift_field_i32(&mut prev, 3, 4, &mut header_only);
+            header_only.push(0); // STOP with no DataPageHeader / DataPageHeaderV2
+            assert!(header_only.len() < len);
+            let mut corrupt = valid.clone();
+            corrupt[start..start + header_only.len()].copy_from_slice(&header_only);
+            let reader = ParquetReader::from_bytes(Bytes::from(corrupt)).unwrap();
+            let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::DataCorruption);
+        }
+
+        // 2. Forged PageHeader claiming `uncompressed_page_size = i32::MAX` while footer
+        // `total_uncompressed_size` remains tiny.
+        let mut oversized = Vec::new();
+        let mut prev = 0i16;
+        thrift_field_i32(&mut prev, 1, 0, &mut oversized);
+        thrift_field_i32(&mut prev, 2, i32::MAX, &mut oversized);
+        thrift_field_i32(&mut prev, 3, 0, &mut oversized);
+        oversized.push(((5 - prev) as u8) << 4 | 12);
+        let mut sub_prev = 0i16;
+        thrift_field_i32(&mut sub_prev, 1, 3, &mut oversized);
+        thrift_field_i32(&mut sub_prev, 2, 0, &mut oversized);
+        thrift_field_i32(&mut sub_prev, 3, 3, &mut oversized);
+        thrift_field_i32(&mut sub_prev, 4, 3, &mut oversized);
+        oversized.push(0);
+        oversized.push(0);
+        if oversized.len() <= len {
+            let mut corrupt = valid.clone();
+            corrupt[start..start + oversized.len()].copy_from_slice(&oversized);
+            let reader = ParquetReader::from_bytes(Bytes::from(corrupt)).unwrap();
+            let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::DataCorruption);
+        }
+    }
+}

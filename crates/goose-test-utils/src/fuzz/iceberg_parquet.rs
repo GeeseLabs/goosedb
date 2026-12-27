@@ -15,6 +15,11 @@
 //! Mutate one storage component at a time. Only pristine decodes can supply paths or
 //! offsets to the next decoder.
 
+mod corrupt;
+mod generator;
+mod oracle;
+mod queries;
+
 use std::fs;
 use std::sync::Arc;
 
@@ -35,6 +40,9 @@ use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
+pub use queries::ParquetFuzzReport;
+pub use queries::parquet_layout_differential;
+pub use queries::verify_parquet_file_seed;
 
 use super::goose_file::seed_batch;
 use super::smoke;

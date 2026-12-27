@@ -535,6 +535,7 @@ impl<'a> ArrowScan<'a> {
             .fold(0usize, usize::saturating_add);
         for index in (0..parquet_schema.num_columns()).filter(|&i| mask.leaf_included(i)) {
             fallback::charge_column(group, index)?;
+            fallback::validate_column_chunk(group, index, &source)?;
             width = width.saturating_add(
                 (group.column(index).uncompressed_size() as usize)
                     .div_ceil(group.num_rows().max(1) as usize),
