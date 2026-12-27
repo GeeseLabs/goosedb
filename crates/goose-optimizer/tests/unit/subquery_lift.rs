@@ -378,3 +378,147 @@ fn case_unshared_single_table_branch_keeps_left_semi_guard() {
         optimized.display_tree()
     );
 }
+
+fn has_cross_join(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(JoinType::Cross),
+            ..
+        }
+    ) || plan.children().into_iter().any(has_cross_join)
+}
+
+fn cross_join(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
+    let mut fields = left.schema().fields.into_vec();
+    fields.extend(right.schema().fields.iter().cloned());
+    LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Cross),
+        condition: None,
+        schema: Schema::new(fields),
+    }
+}
+
+fn non_null_scan(name: &str, cols: &[(&str, DataType)]) -> LogicalPlan {
+    let fields = cols
+        .iter()
+        .map(|(c, dt)| Field::new(*c, dt.clone(), false).with_id(next_column_id()))
+        .collect();
+    LogicalPlan::TableScan(TableScanSpec::new(name, Schema::new(fields)))
+}
+
+#[test]
+fn non_nullable_and_empty_leading_predicates_lift_fallible_in_subquery_without_cross_join() {
+    for case in [
+        "ds58_non_nullable_lead",
+        "empty_lead",
+        "single_table_lead",
+        "two_key_non_nullable_lead",
+    ] {
+        let ss = non_null_scan(
+            "store_sales",
+            &[
+                ("ss_item_sk", DataType::Int64),
+                ("ss_sold_date_sk", DataType::Int64),
+                ("ss_store_sk", DataType::Int64),
+                ("ss_ext_sales_price", DataType::Float64),
+            ],
+        );
+        let item = non_null_scan(
+            "item",
+            &[
+                ("i_item_sk", DataType::Int64),
+                ("i_store_sk", DataType::Int64),
+                ("i_item_id", DataType::Utf8),
+            ],
+        );
+        let date = non_null_scan(
+            "date_dim",
+            &[
+                ("d_date_sk", DataType::Int64),
+                ("d_date", DataType::Utf8),
+                ("d_week_seq", DataType::Int64),
+            ],
+        );
+
+        let ss_item_sk = col_ref(ss.schema().field(0));
+        let ss_sold_date_sk = col_ref(ss.schema().field(1));
+        let ss_store_sk = col_ref(ss.schema().field(2));
+        let i_item_sk = col_ref(item.schema().field(0));
+        let i_store_sk = col_ref(item.schema().field(1));
+        let i_item_id = col_ref(item.schema().field(2));
+        let d_date_sk = col_ref(date.schema().field(0));
+        let d_date = col_ref(date.schema().field(1));
+
+        // Uncorrelated fallible IN subquery: `d_date IN (SELECT d_date FROM date_dim WHERE
+        // d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03'))`
+        let inner_d = non_null_scan(
+            "date_dim",
+            &[("d_date", DataType::Utf8), ("d_week_seq", DataType::Int64)],
+        );
+        let scalar_d = non_null_scan(
+            "date_dim",
+            &[("d_date", DataType::Utf8), ("d_week_seq", DataType::Int64)],
+        );
+        let scalar_sub = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(scalar_d.clone()),
+                predicate: col_ref(scalar_d.schema().field(0)).eq(lit("2000-01-03")),
+            }),
+            exprs: vec![col_ref(scalar_d.schema().field(1))],
+            schema: Schema::new(vec![scalar_d.schema().field(1).clone()]),
+        };
+        let in_sub = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(inner_d.clone()),
+                predicate: col_ref(inner_d.schema().field(1))
+                    .eq(Expr::ScalarSubquery(Box::new(scalar_sub))),
+            }),
+            exprs: vec![col_ref(inner_d.schema().field(0))],
+            schema: Schema::new(vec![inner_d.schema().field(0).clone()]),
+        };
+        let in_pred = Expr::InSubquery {
+            expr: Box::new(d_date),
+            subquery: Box::new(in_sub),
+            negated: false,
+            comparison: BinaryOp::Eq,
+        };
+
+        let predicate = match case {
+            "ds58_non_nullable_lead" => ss_item_sk
+                .eq(i_item_sk)
+                .and(in_pred)
+                .and(ss_sold_date_sk.eq(d_date_sk)),
+            "empty_lead" => in_pred
+                .and(ss_item_sk.eq(i_item_sk))
+                .and(ss_sold_date_sk.eq(d_date_sk)),
+            "single_table_lead" => i_item_id
+                .eq(lit("A"))
+                .and(in_pred)
+                .and(ss_item_sk.eq(i_item_sk))
+                .and(ss_sold_date_sk.eq(d_date_sk)),
+            "two_key_non_nullable_lead" => ss_item_sk
+                .eq(i_item_sk)
+                .and(ss_store_sk.eq(i_store_sk))
+                .and(in_pred)
+                .and(ss_sold_date_sk.eq(d_date_sk)),
+            _ => unreachable!(),
+        };
+
+        let root = LogicalPlan::Filter {
+            input: Box::new(cross_join(cross_join(ss, item), date)),
+            predicate,
+        };
+        let optimized = Optimizer::new()
+            .with_verify_each(true)
+            .optimize(root)
+            .unwrap();
+        assert!(
+            !has_cross_join(&optimized),
+            "case `{case}` must lift fallible IN subquery without any CrossJoin:\n{}",
+            optimized.display_tree()
+        );
+    }
+}

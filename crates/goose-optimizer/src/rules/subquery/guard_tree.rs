@@ -327,11 +327,9 @@ impl Rewrite {
             }
         }
 
-        if edge_map.is_empty() {
-            return Ok(None);
-        }
-
         // Build adjacency list and verify the join graph is acyclic (a forest).
+        // When `edge_map` is empty (e.g. `leading_plain` is empty or only constrains single
+        // leaves), every leaf is its own isolated component reduced to `LIMIT 1`.
         let n = leaves.len();
         let mut adj: JoinAdj = vec![Vec::new(); n];
         for ((u, v), pairs) in edge_map {
@@ -489,6 +487,19 @@ impl Rewrite {
                     let u2 = &fresh_col_map[u2_cid];
                     let c1 = &fresh_col_map[c1_cid];
                     let c2 = &fresh_col_map[c2_cid];
+                    if !u1.nullable && !u2.nullable && !c1.nullable && !c2.nullable {
+                        let (rhs, rhs_fields) =
+                            self.project_fresh_cols(child_plan, &[c1.clone(), c2.clone()]);
+                        u_plan = left_semi(
+                            u_plan,
+                            rhs,
+                            vec![
+                                (col_ref(u1), col_ref(&rhs_fields[0])),
+                                (col_ref(u2), col_ref(&rhs_fields[1])),
+                            ],
+                        );
+                        continue;
+                    }
                     self.share_outer(&mut child_plan);
 
                     let (rhs_both, f_both) =
@@ -566,10 +577,10 @@ impl Rewrite {
         u_plan
     }
 
-    /// Attempts to lift a `Filter` whose leading conjuncts are nullable infallible plain
-    /// equi-join predicates followed by one fallible uncorrelated scalar/IN subquery
-    /// conjunct (and any remaining infallible conjuncts) without introducing a multi-table
-    /// `Cross` join.
+    /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
+    /// equi-join or single-table predicates followed by one fallible uncorrelated scalar/IN
+    /// subquery conjunct (and any remaining infallible conjuncts) without introducing a
+    /// multi-table `Cross` join.
     pub(super) fn try_lift_with_non_cross_guard(
         &mut self,
         input: &mut LogicalPlan,
@@ -581,7 +592,7 @@ impl Rewrite {
             .iter()
             .take_while(|e| !e.any_expr(&mut is_subquery))
             .count();
-        if plain_len == 0 || plain_len >= conjuncts.len() {
+        if plain_len >= conjuncts.len() {
             return Ok(None);
         }
         let leading_plain = &conjuncts[..plain_len];
@@ -589,7 +600,6 @@ impl Rewrite {
         if !leading_plain
             .iter()
             .all(|e| expr_is_infallible_folded(e, original, true))
-            || !leading_plain.iter().any(|e| e.nullable(original))
         {
             return Ok(None);
         }
@@ -613,7 +623,11 @@ impl Rewrite {
         };
         self.share_outer(&mut permission);
 
-        let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+        let mut base = if leading_plain.is_empty() {
+            input.take()
+        } else {
+            wrap_filter(input.take(), leading_plain.to_vec())
+        };
         if scalar_mode {
             let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
                 let Expr::ScalarSubquery(sub) = &mut node else {
