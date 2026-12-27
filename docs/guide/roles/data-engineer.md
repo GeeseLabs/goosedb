@@ -24,7 +24,7 @@ FROM landing.raw_events
 WHERE event_date = DATE '2026-12-24';
 ```
 
-Need atomic partition replacement for a backfill? Use `INSERT OVERWRITE` or write staged Parquet partitions with `COPY ... TO ... (OVERWRITE TRUE)`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
+Need atomic upserts, row-level corrections, or partition replacement? Writable Iceberg v2/v3 tables support `MERGE INTO`, `UPDATE`, `DELETE` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables with automatic rebase across disjoint concurrent commits), `INSERT OVERWRITE`, and zero-copy `CREATE TABLE ... CLONE` for isolated staging branches. Verify output parity across pipeline runs with `goose diff before.parquet after.parquet --key event_id`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
 
 When exporting to Parquet with `COPY ... TO`, expect one flat `BYTE_ARRAY` column with `LogicalType::Json` per `Variant` column by default. Arrays and objects remain JSON values in that column.
 

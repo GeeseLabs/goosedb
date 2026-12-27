@@ -230,13 +230,35 @@ pub(super) fn query_body(i: Grammar<'_>) -> Parsed<'_, Query> {
 
 #[inline(never)]
 fn select_query(i: Grammar<'_>) -> Parsed<'_, Query> {
-    rule! { #set_expr ~ #modifiers }
-        .map(|(body, modifiers)| Query {
+    let (rest, (body, modifiers)) = rule! { #set_expr ~ #modifiers }.parse(i)?;
+    check_unexpected_pipe_delimiter(rest)?;
+    Ok((
+        rest,
+        Query {
             with: None,
             body: Box::new(body),
             modifiers,
-        })
-        .parse(i)
+        },
+    ))
+}
+
+fn check_unexpected_pipe_delimiter(
+    i: Grammar<'_>,
+) -> std::result::Result<(), nom::Err<SyntaxError>> {
+    if let (Some(bar), Some(gt)) = (i.tokens.get(i.pos), i.tokens.get(i.pos + 1))
+        && bar.text == "|"
+        && gt.text == ">"
+        && bar.span.end == gt.span.start
+    {
+        return Err(nom::Err::Failure(SyntaxError::at_span(
+            SourceSpan {
+                start: bar.span.start,
+                end: gt.span.end,
+            },
+            "Unexpected '|>'; chain pipeline clauses directly without '|>' (for example: FROM tbl WHERE ... AGGREGATE ...)",
+        )));
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -286,6 +308,7 @@ fn finish_scope_source(i: Grammar<'_>, source: SetExpr) -> Parsed<'_, Query> {
             ));
         }
         let (rest, clauses) = rule! { #scope_clause* }.parse(after_set)?;
+        check_unexpected_pipe_delimiter(rest)?;
         if clauses.is_empty() {
             return Ok((
                 rest,
@@ -309,6 +332,7 @@ fn finish_scope_source(i: Grammar<'_>, source: SetExpr) -> Parsed<'_, Query> {
         ));
     }
     let (rest, clauses) = rule! { #scope_clause* }.parse(i)?;
+    check_unexpected_pipe_delimiter(rest)?;
     if clauses.is_empty() {
         return Ok((
             rest,

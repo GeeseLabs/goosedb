@@ -273,6 +273,7 @@ pub mod tui {
     pub use crate::tui::app::StatusKind;
     pub use crate::tui::app::WorkbenchApp;
     pub use crate::tui::editor::highlight_sql_line;
+    pub use crate::tui::explore::ExplorePipeline;
     pub use crate::tui::theme::Theme;
     pub use crate::tui::theme::ThemeKind;
     pub use crate::tui::theme::has_dsr_cursor_reply;

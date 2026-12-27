@@ -46,6 +46,11 @@ const TOP_VALUES_LIMIT: usize = 5;
 const MAX_EXACT_NUMERIC_SAMPLES: usize = 100_000;
 
 #[derive(Debug, Args)]
+#[command(after_help = r#"Examples:
+  goose inspect sales.parquet --sample 3
+  goose inspect ./exports --format json --sample 0
+  cat events.jsonl | goose inspect - --format json
+  goose inspect sales.tsv --show-sql"#)]
 pub struct Inspect {
     /// Local path, remote URI, workspace relation, or `-` for stdin
     target: String,

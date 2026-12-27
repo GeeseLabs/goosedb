@@ -665,7 +665,8 @@ pub fn help(topic: &str) -> exn::Result<String, CliError> {
     writeln!(text, "\nShortcuts\n  {}", slash_aliases.join("   ")).expect("write to String");
     writeln!(
         text,
-        "\n.help <command> shows detailed usage for any command or shortcut."
+        "\n.help <command> shows detailed usage for any command or shortcut.\n\
+         ? <question> runs GOOSE_AI_CMD with schema-only JSON and loads SQL into the prompt (never auto-executes)."
     )
     .expect("write to String");
     text.push_str(concat!(

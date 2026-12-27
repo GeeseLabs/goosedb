@@ -1,8 +1,8 @@
 # DDL, DML & Maintenance
 
-GooseDB creates and drops tables, registers existing Iceberg tables, inserts or copies data, compacts storage with `OPTIMIZE`, and exposes `information_schema` across formats.
+GooseDB creates, clones, alters, and drops tables, registers existing Iceberg tables, inserts, updates, deletes, merges, or copies data, compacts storage with `OPTIMIZE`, and exposes `information_schema` across formats.
 
-**Quick Jump:** [Creating Tables & `TEMP`](#creating-tables-session-temp) · [`INSERT`, `COPY TO` & `COPY FROM`](#insert-copy-to-copy-from) · [Storage & Sink Options](#storage-sink-options) · [`REGISTER TABLE`](#register-table-iceberg) · [Schemas & Views](#create-schema-drop-schema) · [`ALTER TABLE`](#alter-table-iceberg)
+**Quick Jump:** [Creating Tables & `CLONE`](#creating-tables-session-temp) · [`INSERT`, `COPY TO` & `COPY FROM`](#insert-copy-to-copy-from) · [Row-Level DML (`UPDATE`, `DELETE`, `MERGE`)](#row-level-iceberg-dml-update-delete-merge) · [Storage & Sink Options](#storage-sink-options) · [`REGISTER TABLE`](#register-table-iceberg) · [Schemas & Views](#create-schema-drop-schema) · [`ALTER TABLE`](#alter-table-iceberg)
 
 ## Minimal Runnable Examples
 
@@ -66,14 +66,33 @@ Declare Iceberg time-of-day columns as `TIME` or `TIME(6)`. SQL reads and writes
 
 `INSERT INTO` and `INSERT OVERWRITE` use the active partition specification. Tables with unsupported transforms remain readable, but both statements fail if GooseDB cannot reproduce the layout.
 
+### Zero-copy Iceberg table clone (`CLONE`)
+
+`CREATE [OR REPLACE] TABLE ... CLONE` creates an independent Apache Iceberg v2 or v3 table referencing the source snapshot's existing Parquet data and Puffin delete files without copying data bytes:
+
+```sql
+CREATE [OR REPLACE] [ICEBERG] TABLE [IF NOT EXISTS] <dst>
+CLONE <src> [<table_version>] [LOCATION '<path_or_uri>'];
+```
+
+```sql
+CREATE TABLE lake.sales.orders_sandbox CLONE lake.sales.orders;
+CREATE OR REPLACE TABLE lake.sales.orders_audit
+  CLONE lake.sales.orders AT (BRANCH => 'review')
+  LOCATION 's3://warehouse/sales/orders_audit';
+```
+
+- `<table_version>` accepts any [Iceberg time-travel selector](./queries.md#iceberg-time-travel) (`AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)` or `[FOR] ... AS OF ...`), defaulting to the source table's current snapshot.
+- The cloned table inherits the source schema, field IDs, partition specification, and row lineage state. Subsequent writes, `UPDATE`/`DELETE`/`MERGE` mutations, or `OPTIMIZE` runs on `<dst>` and `<src>` diverge independently without mutating shared data files.
+
 ## `INSERT`, `COPY TO` & `COPY FROM`
 
-GooseDB is an analytical engine designed for appends and partition replacement. It intentionally omits row-level `UPDATE`, `DELETE` and `MERGE` and does not enforce `PRIMARY KEY` constraints. Use `INSERT OVERWRITE` to replace the table contents or replace the affected Iceberg partitions.
-
-For Iceberg tables, batch rows in a multi-row `INSERT` or use `COPY FROM` to avoid committing a new snapshot for each row.
+For Iceberg tables, batch rows in multi-row statements, query-driven `INSERT` / `MERGE`, or `COPY FROM` so each commit covers a meaningful batch rather than one snapshot per row.
 
 ```sql
 INSERT INTO events (id, event_date, payload) VALUES (1, DATE '2026-01-15', PARSE_JSON('{"ok":true}'));
+INSERT INTO events BY NAME SELECT payload, id, event_date FROM staging_events;
+FROM staging_events WHERE id > 100 INSERT INTO events (id, event_date, payload);
 INSERT OVERWRITE events SELECT id, event_date, payload FROM staging_events;
 COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' (FORMAT GOOSE, PROFILE 'compact_archive');
 COPY orders TO 's3://bucket/exports/orders/' (FORMAT PARQUET, PARTITION_BY (order_year), OVERWRITE = TRUE);
@@ -83,13 +102,53 @@ COPY orders FROM './imports/orders.avro';
 COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 ```
 
-- `INSERT INTO` appends rows and `INSERT OVERWRITE` replaces the target data. An optional column list must cover every target column and casts or reorders expressions to match the target schema.
+- `INSERT INTO` appends rows (optionally aligning columns by name with `INSERT INTO <table> BY NAME <query>`, or as a trailing sink `<pipeline> INSERT INTO <table> [(<cols>)]`) and `INSERT OVERWRITE` replaces the target data. An explicit column list casts or reorders expressions to match the target schema.
 - `COPY ... TO` defaults to `OVERWRITE = TRUE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`.
 - For Parquet, `COPY ... TO` writes each `Variant` column as a flat `BYTE_ARRAY` annotated with `LogicalType::Json` by default. Arrays and objects stay in that column even when the source used nested Parquet groups.
 - `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces target rows), infers built-in formats from `.parquet`, `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.avro`, or `.goose` (with optional `.gz` / `.zst` compression on text files), accepts explicit `FORMAT` plus built-in scan options (`delimiter`, `header`, `quote`, `escape`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`, `ignore_errors`, `filename`), and also supports registered custom format plugins.
 - Target the enclosing table when writing Hive partitions or Iceberg data. All `COPY` modes reject writes inside these datasets. Every remote write requires access to check each ancestor for Iceberg metadata.
 - Parquet, CSV and JSONL directory overwrites check the format and ownership of every entry, including hidden files and directories. Discovery skips names beginning with a dot or underscore. Choose partition column names without these prefixes.
-- `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE` or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+- `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` accepts `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE`, `CREATE TABLE ... CLONE`, or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+
+## Row-Level Iceberg DML (`UPDATE`, `DELETE` & `MERGE`)
+
+Writable Apache Iceberg v2 and v3 tables (in `iceberg` and `iceberg_rest` catalogs or tables created with `USING ICEBERG LOCATION`) and session `TEMP` tables support row-level `DELETE`, `UPDATE`, and `MERGE INTO`:
+
+```sql
+DELETE [FROM] <table> [[AS] <alias>] [WHERE <predicate>];
+
+UPDATE <table> [[AS] <alias>]
+SET <col> = <expr> [, ...]
+[FROM <source_rel> [, ...]]
+[WHERE <predicate>];
+
+MERGE [INTO] <table> [[AS] <alias>]
+USING <source_rel>
+ON <join_condition>
+  { WHEN MATCHED [AND <cond>] THEN { UPDATE SET <col> = <expr> [, ...] | DELETE }
+  | WHEN NOT MATCHED [BY TARGET] [AND <cond>] THEN INSERT [(<col>, ...)] VALUES (<expr>, ...) }...;
+```
+
+```sql
+DELETE FROM lake.sales.orders WHERE o_orderstatus = 'P' AND o_orderdate < DATE '1993-01-01';
+
+UPDATE lake.sales.orders AS o
+SET o_comment = 'vip-expedite'
+FROM lake.sales.vip_customers AS v
+WHERE o.o_custkey = v.c_custkey AND o.o_orderstatus = 'O';
+
+MERGE INTO lake.sales.orders AS t
+USING staging.order_updates AS s
+ON t.o_orderkey = s.o_orderkey
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED THEN UPDATE SET o_orderstatus = s.o_orderstatus, o_totalprice = s.o_totalprice
+WHEN NOT MATCHED THEN INSERT (o_orderkey, o_custkey, o_orderstatus, o_totalprice, o_orderdate)
+  VALUES (s.o_orderkey, s.o_custkey, s.o_orderstatus, s.o_totalprice, s.o_orderdate);
+```
+
+- **Delete files & Iceberg v3 lineage**: On Iceberg v3 tables, row-level deletes and updates emit Puffin Deletion Vectors (DVs) and preserve `_row_id` and `_last_updated_sequence_number` across updated rows. On Iceberg v2 tables, mutations write Parquet position-delete files.
+- **`MERGE` semantics**: `WHEN MATCHED` and `WHEN NOT MATCHED [BY TARGET]` clauses evaluate in declaration order. If multiple source rows match the same target row under `ON`, the statement fails with a cardinality violation error rather than picking an arbitrary winner. `WHEN NOT MATCHED BY SOURCE` is not supported.
+- **Optimistic concurrency**: Concurrent row-level DML commits rebase automatically when their file- and partition-level write sets are disjoint, and fail with `cas_conflict` when two writers mutate overlapping rows or delete files.
 
 ## Storage & Sink Options
 
@@ -213,7 +272,7 @@ Compaction uses the table's write settings. For Parquet, the default `balanced` 
 
 ## Iceberg REST Catalog Tables
 
-A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `ALTER TABLE`, `DROP TABLE [PURGE]`, `CREATE SCHEMA`, `DROP SCHEMA` and `OPTIMIZE`.
+A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `CREATE TABLE ... CLONE`, `INSERT INTO`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO`, `ALTER TABLE`, `DROP TABLE [PURGE]`, `CREATE SCHEMA`, `DROP SCHEMA` and `OPTIMIZE`.
 
 - **Location**: The catalog assigns the location of a new table, unless the statement names one with `LOCATION`. `CREATE TABLE` creates missing namespaces.
 - **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace. See [AWS Glue and Amazon S3 Tables](../../guide/data-sources.md#aws-glue-and-amazon-s3-tables) for catalogs that require AWS request signatures.

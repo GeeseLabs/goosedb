@@ -524,6 +524,12 @@ class RelationExecutionTest(unittest.TestCase):
                 goose.read_json(json_path).select("id", "name").order_by("id").fetchall(),
                 [(1, "Alice"), (2, "Bob")],
             )
+            jsonl_path = root / "users.jsonl"
+            rel.filter("id <= 2").write_jsonl(jsonl_path, overwrite=True)
+            self.assertEqual(
+                goose.read_json(jsonl_path).select("id", "name").order_by("id").fetchall(),
+                [(1, "Alice"), (2, "Bob")],
+            )
 
             rel.filter("id <= 3").write_goose(goose_path, overwrite=True)
             self.assertEqual(

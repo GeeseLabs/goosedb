@@ -2,7 +2,7 @@
 
 GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](./functions.md).
 
-**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [ScopeQL Pipelines](#scopeql-pipelines) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
+**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [Composable Pipelines](#composable-pipelines) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
 
 ## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
@@ -32,7 +32,7 @@ SELECT id, COLUMNS('^cpu_') REPLACE (cpu_user / 100.0 AS cpu_user) FROM metrics;
 - `COLUMNS` must be a whole `SELECT` item. It cannot be aliased or nested in an expression such as `SUM(COLUMNS('x'))`.
 - A pattern that is invalid or matches no column is an error.
 
-## ScopeQL Pipelines
+## Composable Pipelines
 
 Queries starting with `FROM`, `VALUES`, or a parenthesized query can chain clauses in evaluation order without a pipe delimiter. Each clause consumes the relation produced by the previous clause, and clauses may be repeated or composed in any order:
 
@@ -61,6 +61,7 @@ LIMIT 20;
 | `SUMMARIZE` | Replaces the stream with the 12-column summary table of the current pipeline relation, which can be filtered or sorted further. |
 | `INSERT INTO <table> [(<cols>)]` | Trailing DML sink that inserts the pipeline output into `<table>`. |
 
+- **No `|>` delimiter**: Clauses chain directly (`FROM tbl WHERE ... AGGREGATE ...`). Writing `|>` raises a parse error suggesting direct clause chaining.
 - **Positional columns**: Inside a pipeline with no bound query parameters, `$0`, `$1`, ... address columns of the current relation by 0-based position (for example, `VALUES (1, 'a'), (2, 'b') SELECT $0 AS id, $1 AS label WHERE id > 1`).
 - **Coexistence with SQL**: Queries beginning with `SELECT` remain standard SQL, and leading-`FROM` queries using `HAVING`, `QUALIFY`, or named `WINDOW w AS (...)` clauses retain standard SQL scoping. Pipeline queries also compose with `WITH [RECURSIVE]`, `EXPLAIN [ANALYZE]`, `CREATE VIEW`, `CREATE TABLE ... AS`, `INSERT INTO`, `COPY (...) TO`, and subqueries.
 
@@ -88,18 +89,22 @@ LEFT ASOF JOIN quotes q
 
 ## Iceberg time travel
 
-Place the time travel clause after the Iceberg table name and before any table alias. All four forms accept an optional `FOR`.
+Place the time travel clause after the Iceberg table name and before any table alias. Every `AS OF` form accepts an optional leading `FOR`, and `AT (...)` accepts either `=>` or `=`.
 
-| Clause | Equivalent clause | Snapshot selected |
+| Clause | `AT (...)` form | Snapshot selected |
 | --- | --- | --- |
-| `FOR SYSTEM_VERSION AS OF <snapshot_id>` | `VERSION AS OF <snapshot_id>` | The snapshot with the given non-negative integer ID. |
-| `FOR SYSTEM_TIME AS OF <expr>` | `TIMESTAMP AS OF <expr>` | The latest snapshot at or before the specified time. |
+| `[FOR] SYSTEM_VERSION AS OF <snapshot_id>` / `[FOR] VERSION AS OF <snapshot_id>` | `AT (VERSION => <snapshot_id>)` | The snapshot with the given non-negative integer ID. |
+| `[FOR] SYSTEM_TIME AS OF <expr>` / `[FOR] TIMESTAMP AS OF <expr>` | `AT (TIMESTAMP => <expr>)` | The latest snapshot at or before the specified time. |
+| `[FOR] BRANCH AS OF '<branch>'` | `AT (BRANCH => '<branch>')` | The head snapshot of the named Iceberg branch reference. |
+| `[FOR] TAG AS OF '<tag>'` | `AT (TAG => '<tag>')` | The pinned snapshot of the named Iceberg tag reference. |
 
 Use a constant timestamp, date or ISO 8601 string for the time expression. Snapshot times have millisecond precision.
 
 ```sql
 SELECT * FROM lake.sales.orders FOR SYSTEM_VERSION AS OF 48291042;
 SELECT * FROM lake.sales.orders FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01 12:30:00';
+SELECT * FROM lake.sales.orders AT (BRANCH => 'audit');
+SELECT * FROM lake.sales.orders AT (TAG => 'release-2026-12');
 ```
 
 ## Grouping, Rollups & Ordering

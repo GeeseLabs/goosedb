@@ -1989,6 +1989,29 @@ fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(output.contains("GOOSE_AI_CMD"), "{output}");
+
+        // Bare `?` in the TUI dispatches `.help` consistently with the line REPL, while
+        // mutating trailing `INSERT INTO` pipelines are rejected by ExplorePipeline.
+        app.editor.set_text("?");
+        app.handle_key(key(KeyCode::Enter), 12);
+        let help_out: String = app
+            .take_pending_scrollback(120)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            help_out.contains("Catalog & Exploration") && help_out.contains("GOOSE_AI_CMD"),
+            "{help_out}"
+        );
+        assert!(
+            !ExplorePipeline::new("FROM sample.tpch.region INSERT INTO sink").is_explorable(),
+            "trailing INSERT INTO DML must not be treated as a read-only explorable query"
+        );
+        assert!(
+            ExplorePipeline::new("FROM sample.tpch.region WHERE r_regionkey > 0 AGGREGATE count()")
+                .is_explorable()
+        );
     }
 
     // 2. Configured GOOSE_AI_CMD dispatches GenerateSql; SqlGenerated ONLY populates editor.

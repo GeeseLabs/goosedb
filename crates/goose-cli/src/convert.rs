@@ -105,6 +105,11 @@ impl ConvertFormat {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = r#"Examples:
+  goose convert sales.csv sales.parquet --compression zstd --overwrite
+  goose convert events.jsonl report.tsv --where "status = 'ok'" --limit 500
+  cat raw.csv | goose convert - - --to-format jsonl
+  goose convert sales.csv sales.parquet --show-sql"#)]
 pub struct ConvertArgs {
     /// Source file path, remote URI, workspace relation, or `-` for stdin
     pub source: String,

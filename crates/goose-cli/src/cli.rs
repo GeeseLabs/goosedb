@@ -108,15 +108,16 @@ impl LogFormatArg {
     about = "GooseDB by GeeseLabs — analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
     after_help = r#"Examples:
-  goose
-  goose "SELECT 1"
-  goose -c "SELECT * FROM 'data.parquet' LIMIT 10"
-  goose -w Goosefile.toml --profile prod "SHOW CATALOGS"
-  goose --agent -c "SELECT * FROM 'data.parquet'"
-  goose --connect flock://dev "SELECT 1"
-  goose sql ./warehouse
-  goose ui
-  goose serve --http 127.0.0.1:8080"#
+  goose                                                       # interactive TUI REPL
+  goose data.parquet                                          # preview file (TUI explorer on TTY)
+  cat events.jsonl | goose "FROM _ WHERE latency_ms > 20"     # auto-sniff piped stdin as `_`
+  goose "FROM sample.tpch.orders GROUP BY o_orderstatus AGGREGATE count() AS n"
+  goose inspect data.parquet --sample 5                       # schema, stats & top values
+  goose convert raw.csv clean.parquet --compression zstd      # zero-SQL format conversion
+  goose diff before.parquet after.parquet --key id            # schema, summary & row diff
+  goose mcp -w Goosefile.toml                                 # MCP 2025-03-26 stdio server
+  goose ui                                                    # local Web Console on 127.0.0.1
+  goose serve --http 127.0.0.1:8080                           # HTTP coordinator & Web Console"#
 )]
 pub struct Cli {
     /// Minimum log level on stderr: error, warn, info, debug, or trace (env: GOOSE_LOG_LEVEL)
@@ -144,7 +145,7 @@ pub enum Command {
     /// Generate shell completion scripts for bash, zsh, fish, or powershell
     Completions(crate::completions::CompletionsArgs),
     /// Run SQL or open a local or remote SQL REPL
-    #[command(after_help = CONFIG_ORDER)]
+    #[command(after_help = SQL_AFTER_HELP)]
     Sql(Box<SqlArgs>),
     /// Measure a single local query with a timeline and CPU samples
     Perf(crate::profile::Args),
@@ -193,6 +194,15 @@ pub struct ConfigFiles {
 }
 
 pub(crate) const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
+
+pub(crate) const SQL_AFTER_HELP: &str = "Examples:
+  goose sql                                                   # interactive TUI REPL
+  goose sql data.parquet                                      # preview or explore a data file
+  goose sql \"FROM sample.tpch.region ORDER BY r_name\"         # run one query and exit
+  cat events.jsonl | goose sql \"FROM _ WHERE status >= 500\"   # query auto-sniffed stdin
+  goose sql -f report.sql --param region=EUROPE --format markdown
+
+Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]

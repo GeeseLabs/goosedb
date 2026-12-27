@@ -109,7 +109,7 @@ Every transform returns a new `Relation` without mutating the receiver or execut
 | `.show(max_rows=20, *, file=None)` / `.format_table(max_rows=20)` / `._repr_html_()` | `None` / `str` | Renders bounded previews directly from execution. |
 | `.fetchall()` / `.fetchone()` / `.fetchmany(n=1)` / `.to_pylist()` / `.to_pydict()` | Python objects | Materializes rows or columns into Python structures. |
 | `.__arrow_c_stream__(requested_schema=None)` / `.to_arrow()` / `.to_polars()` / `.to_pandas(**kwargs)` | PyCapsule / DataFrame | Zero-copy Arrow C Stream export (`pyarrow.table(rel)`, `polars.from_arrow(rel)`, `db.register("t", rel)`) and DataFrame conversions. |
-| `.write_parquet(path, *, overwrite=True, compression=None)` / `.write_csv(...)` / `.write_goose(...)` | `None` | Writes the relation directly via GooseDB `COPY (...) TO ...` (pass `overwrite=False` to fail if the target exists). |
+| `.write_parquet(path, *, overwrite=True, compression=None)` / `.write_csv(path, *, overwrite=True, delimiter=None, header=None, quote=None)` / `.write_jsonl(path, *, overwrite=True)` / `.write_goose(path, *, overwrite=True, compression=None)` | `None` | Writes the relation directly via GooseDB `COPY (...) TO ...` (pass `overwrite=False` to fail if the target exists). |
 
 ## `Cursor` (DB-API Style)
 

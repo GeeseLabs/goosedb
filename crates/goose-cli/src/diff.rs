@@ -45,6 +45,11 @@ pub enum DiffFormat {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = r#"Examples:
+  goose diff v1.parquet v2.parquet
+  goose diff before.csv after.csv --key id --limit 50
+  goose diff prod.orders staging.orders -w Goosefile.toml --key order_id --format json
+  goose diff before.csv after.csv --key id --show-sql"#)]
 pub struct DiffArgs {
     /// Left file path, remote URI, or workspace relation
     pub left: String,

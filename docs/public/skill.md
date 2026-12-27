@@ -88,20 +88,23 @@ curl -sS https://play.goosedb.org/api/v1/query \
 
 ## 3. Agent-Native Workflows
 
-### Machine-readable CLI queries
+### Machine-readable CLI queries, zero-SQL verbs & MCP (`2025-03-26`)
 
-Always pass `--format jsonl` or `--format json` when parsing CLI output in scripts or tool calls. GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
+Always pass `--format agent`, `--format jsonl`, or `--format json` when parsing CLI output in scripts or tool calls. GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
 
 ```sh
-# Query local Parquet, Iceberg, CSV, or JSONL directly
-goose sql --format jsonl "SELECT * FROM './events/*.parquet' LIMIT 20"
+# Query local Parquet, Iceberg, CSV, or JSONL (composable FROM pipelines or standard SQL)
+goose sql --format agent "FROM './events/*.parquet' WHERE status >= 500 LIMIT 20"
 goose sql --format jsonl "SELECT COUNT(*) AS n FROM read_iceberg('./warehouse/orders')"
 
-# Stream CSV over stdin
-printf 'id,amount\n1,125\n2,340\n' | goose sql --format jsonl "SELECT SUM(amount) AS total FROM read_csv('-')"
+# Auto-sniff piped CSV/TSV/JSONL/Parquet on stdin as `_` (or `stdin`), inspect, convert, and diff
+printf 'id,amount\n1,125\n2,340\n' | goose --format jsonl "FROM _ WHERE amount > 200"
+goose inspect ./events/ --format json --sample 3
+goose convert ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd --overwrite
+goose diff ./before.parquet ./after.parquet --key id --format json
 
-# Export query results to Parquet
-goose sql "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT PARQUET)"
+# Start the built-in stdio MCP 2025-03-26 server (read-only by default; 8 bounded tools)
+goose mcp --workspace ./Goosefile.toml --max-scan-bytes 64MiB
 ```
 
 ### Detached remote jobs (long-running cluster queries)
@@ -134,13 +137,15 @@ rows = pygoose.sql("SELECT r_name FROM sample.tpch.region ORDER BY 1").to_pylist
 # arrow_tbl = pygoose.sql("...").to_arrow()
 # polars_df = pygoose.sql("...").to_polars()
 
-# Bounded, read-only session with parameterized SQL
+# Bounded, read-only session with parameterized SQL or lazy Relation chains
 with pygoose.connect(memory_limit_bytes=512 * 1024 * 1024, read_only=True) as db:
-    res = db.sql(
-        "SELECT * FROM sample.market.trades WHERE side = $side LIMIT $n",
-        params={"side": "buy", "n": 5},
+    res = (
+        db.table("sample.market.trades")
+        .filter("side = $side", params={"side": "buy"})
+        .limit(5)
+        .to_pylist()
     )
-    print(res.to_pylist())
+    print(res)
 ```
 
 ### Workspaces (`Goosefile.toml`) & Open Tables
