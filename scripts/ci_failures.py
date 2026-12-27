@@ -84,10 +84,10 @@ AREA = re.compile("|".join(f"(?P<{area}>{pattern})" for area, pattern in AREA_RU
 JOB_AREA = re.compile(
     r"(?P<clients>\b(?:Go SDK|TypeScript SDK|Web Console|Python (?:wheel|install gate)|pygoose)\b)|"
     r"(?P<cli>\bStatic musl CLI\b)|"
-    r"(?P<optimizer>\b(?:optimizer_shapes|sql_metamorphic_fuzzer|optimizer (?:soak|search))\b)|"
+    r"(?P<optimizer>\b(?:optimizer_shapes|sql_metamorphic_fuzzer|constraint_prop_differential|optimizer (?:soak|search))\b)|"
     r"(?P<sql>\b(?:seeded_sql|sql_logic|primitives_differential_oracle|universal_func_registry)\b)|"
-    r"(?P<io>\b(?:fuzz_smoke|parquet_layout_pushdown|dst_iceberg)\b)|"
-    r"(?P<exec>\b(?:goose-dst|simulation|layout_property|layout properties|full_pool_spill_invariants|f4_exec)\b)",
+    r"(?P<io>\b(?:fuzz_smoke|parquet_layout_pushdown|dst_iceberg|goose_db_corrupt_adversarial)\b)|"
+    r"(?P<exec>\b(?:goose-dst|simulation|layout_property|layout properties|full_pool_spill_invariants|f4_exec|distributed_parity_tests)\b)",
     re.IGNORECASE,
 )
 
