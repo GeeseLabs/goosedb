@@ -209,10 +209,11 @@ impl CustomMorsel for TextMorsel {
                         None => *output,
                     };
                     // Duplicate output positions may have independent whole-object consumers.
-                    if self
-                        .projection
-                        .as_ref()
-                        .is_some_and(|p| p.iter().filter(|&&i| i == phys).count() > 1)
+                    if keys.is_empty()
+                        || self
+                            .projection
+                            .as_ref()
+                            .is_some_and(|p| p.iter().filter(|&&i| i == phys).count() > 1)
                     {
                         return None;
                     }
@@ -227,6 +228,15 @@ impl CustomMorsel for TextMorsel {
                 })
                 .collect();
         }
+    }
+
+    fn with_variant_paths(
+        &self,
+        fields: &[(usize, Arc<[Vec<String>]>)],
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        let mut cloned = self.clone();
+        cloned.project_variant_paths(fields);
+        Some(Arc::new(cloned))
     }
 
     fn supports_sibling_variant_leaves(&self) -> bool {

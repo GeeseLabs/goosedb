@@ -106,6 +106,9 @@ pub fn resolve_iceberg_write_layout_location(
             if write_mode == SinkWriteMode::Append || options.iceberg_base_spec.is_some() =>
         {
             let current = meta.current_schema()?;
+            if format == IcebergDataFormat::Goose {
+                reject_nested_fields(&current.fields)?;
+            }
             validate_inherited_schema(current, schema, options)?;
             current.clone()
         }
@@ -441,7 +444,6 @@ pub(super) fn validate_inherited_schema(
     incoming: &Schema,
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
-    reject_nested_fields(&current.fields)?;
     let (existing, _) = iceberg_schema_to_ir(current)?;
     if existing.len() != incoming.len() {
         return Err(exn::Exn::new(IoError::data_corruption(format!(

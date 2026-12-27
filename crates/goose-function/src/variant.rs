@@ -650,7 +650,11 @@ pub(crate) fn eval_subscript(
             builder.end_array().map_err(FunctionError::from_ir)?;
             out.try_append_builder(&mut builder)
                 .map_err(FunctionError::from_vector)?;
-        } else if let Some(value) = usize::try_from(lo - 1).ok().and_then(|i| array.get(i)) {
+        } else if let Some(value) = usize::try_from(lo - 1)
+            .ok()
+            .and_then(|i| array.get(i))
+            .and_then(normalize_extracted)
+        {
             out.try_reserve_row(value.encoded_size_upper_bound(), 1)
                 .map_err(FunctionError::from_vector)?;
             builder.clear();
@@ -664,6 +668,11 @@ pub(crate) fn eval_subscript(
     Ok(Vector::Flat(
         out.try_finish().map_err(FunctionError::from_vector)?,
     ))
+}
+
+#[inline]
+fn normalize_extracted(value: VariantRef<'_>) -> Option<VariantRef<'_>> {
+    (!value.is_json_null()).then_some(value)
 }
 
 enum LookupKey<'a> {
@@ -686,7 +695,7 @@ fn eval_path_segments<'a>(
             PathSegment::Index(i) => cur.get_index(*i)?,
         };
     }
-    Some(cur)
+    normalize_extracted(cur)
 }
 
 /// Validates full JSON text per active row while materializing only the projected
@@ -814,6 +823,10 @@ fn eval_utf8_json_path(
             continue;
         };
         if tail.is_empty() {
+            if leaf_json.trim() == "null" {
+                out.append_null();
+                continue;
+            }
             if goose_vector::eval_memory::is_active() {
                 out.try_reserve_row(leaf_json.len(), json_entries(leaf_json))
                     .map_err(FunctionError::from_vector)?;
@@ -1009,8 +1022,8 @@ pub(crate) fn eval_json_extract_scalar(
 
 fn eval_lookup<'a>(v: VariantRef<'a>, key: LookupKey<'_>) -> Option<VariantRef<'a>> {
     match key {
-        LookupKey::ExactField(k) => v.get_field(k),
-        LookupKey::Index(idx) => v.get_index(idx),
+        LookupKey::ExactField(k) => v.get_field(k).and_then(normalize_extracted),
+        LookupKey::Index(idx) => v.get_index(idx).and_then(normalize_extracted),
         LookupKey::ParsedPath(path) => eval_path(v, path),
     }
 }
@@ -1226,11 +1239,13 @@ pub fn eval_variant_field_path(
     let src = variant_input(src, active)?;
     let src = src.as_ref();
     let lookup = |row| {
-        src.variant_at(row).and_then(|root| {
-            fields
-                .iter()
-                .try_fold(root, |v, key| v.get_field(key.as_ref()))
-        })
+        src.variant_at(row)
+            .and_then(|root| {
+                fields
+                    .iter()
+                    .try_fold(root, |v, key| v.get_field(key.as_ref()))
+            })
+            .and_then(normalize_extracted)
     };
     if src.broadcast_value().is_some() {
         return constant_lookup(lookup(0), text, len);
@@ -1313,8 +1328,8 @@ fn lookup_dynamic<'a>(
             }
         }
         DataType::Int32 | DataType::Int64 => Ok(match key.get_scalar(row) {
-            ScalarValue::Int32(i) => vref.get_index(i64::from(i)),
-            ScalarValue::Int64(i) => vref.get_index(i),
+            ScalarValue::Int32(i) => vref.get_index(i64::from(i)).and_then(normalize_extracted),
+            ScalarValue::Int64(i) => vref.get_index(i).and_then(normalize_extracted),
             _ => None,
         }),
         other => exn::bail!(FunctionError::type_mismatch(format!(

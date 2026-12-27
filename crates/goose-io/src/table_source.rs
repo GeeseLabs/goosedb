@@ -388,6 +388,15 @@ impl CustomMorsel for ParquetMorsel {
         self.set_variant_paths(fields, outputs, Some);
     }
 
+    fn with_variant_paths(
+        &self,
+        fields: &[(usize, Arc<[Vec<String>]>)],
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        let mut cloned = self.clone();
+        cloned.project_variant_paths(fields);
+        Some(Arc::new(cloned))
+    }
+
     fn io_state(&self) -> goose_vector::MorselIoState {
         if self.object_store.is_none()
             || self.num_rows == 0

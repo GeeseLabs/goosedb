@@ -147,6 +147,14 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
     /// Other columns and unlisted roots must be read in full.
     fn project_variant_paths(&mut self, _fields: &[(usize, Arc<[Vec<String>]>)]) {}
 
+    /// Clone-and-apply [`Self::project_variant_paths`] when the split is shared (`Arc` count > 1).
+    fn with_variant_paths(
+        &self,
+        _fields: &[(usize, Arc<[Vec<String>]>)],
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        None
+    }
+
     /// Accepts distinct leaf requests for one source column using the layout in
     /// `VariantLeaf::projected_schema`.
     fn supports_sibling_variant_leaves(&self) -> bool {

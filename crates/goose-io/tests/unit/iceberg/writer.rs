@@ -1255,12 +1255,33 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
         .unwrap();
     let incompatible = stage_batch(root.path(), "nested.parquet", &[1, 2], &batch);
     for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
-        let error = resolve(mode, &bound).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
-        assert!(
-            error.message.contains("nested Iceberg column 'payload'"),
-            "{error}"
+        // Bound Parquet writes inherit the table's nested IcebergSchema (typed Parquet sink),
+        // while `.goose` format continues to reject nested schemas fail-closed.
+        let (inherited, format) = resolve(mode, &bound).unwrap();
+        assert_eq!(
+            format,
+            goose_io::iceberg::metadata::IcebergDataFormat::Parquet
         );
+        assert_eq!(inherited.fields.len(), 2);
+        assert!(inherited.fields[1].primitive_type().is_none());
+        let goose_err = resolve_iceberg_write_layout_location(
+            location,
+            &schema,
+            mode,
+            &credentials,
+            Some(goose_io::iceberg::metadata::IcebergDataFormat::Goose),
+            &bound,
+        )
+        .unwrap_err();
+        assert_eq!(goose_err.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(
+            goose_err
+                .message
+                .contains("nested Iceberg column 'payload'"),
+            "{goose_err}"
+        );
+        // A flat Variant-as-string Parquet file staged with only top-level field IDs must still
+        // be rejected when committing against the nested schema.
         let error = IcebergTableWriter::commit_parquet_files_location_with_options(
             location,
             &schema,
@@ -1271,9 +1292,11 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
             &credentials,
         )
         .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
         assert!(
-            error.message.contains("nested Iceberg column 'payload'"),
+            matches!(
+                error.code,
+                goose_ir::ErrorCode::Internal | goose_ir::ErrorCode::DataCorruption
+            ),
             "{error}"
         );
         assert!(incompatible.staged_path.exists());

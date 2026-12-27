@@ -38,6 +38,12 @@ use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::iceberg_type_to_ir;
+use crate::iceberg::metadata::reject_nested_fields;
+use crate::iceberg::nested_parquet::ExpectedIcebergLeaf;
+use crate::iceberg::nested_parquet::collect_all_field_ids;
+use crate::iceberg::nested_parquet::collect_expected_leaves;
+use crate::iceberg::nested_parquet::has_nested_fields;
 use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
@@ -76,7 +82,7 @@ pub fn validate_precomputed_footer_stats(
             "Precomputed Iceberg footer stats do not match the temporal column types"
         ));
     }
-    let valid_ids: HashSet<i32> = ice_schema.fields.iter().map(|f| f.id).collect();
+    let valid_ids = collect_all_field_ids(ice_schema)?;
     for &id in stats
         .column_sizes
         .keys()
@@ -115,19 +121,20 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
     schema: &Schema,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<ParquetFooterStats, IoError> {
-    let indices = staged_column_indices(meta, schema, ice_schema)?;
+    let leaves = staged_leaf_columns(meta, schema, ice_schema)?;
+    let num_leaves = leaves.len();
 
-    let mut mins: Vec<Option<ScalarValue>> = vec![None; schema.len()];
-    let mut maxs: Vec<Option<ScalarValue>> = vec![None; schema.len()];
-    let mut nans = vec![Some(0i64); schema.len()];
-    let mut nulls: Vec<i64> = vec![0; schema.len()];
+    let mut mins: Vec<Option<ScalarValue>> = vec![None; num_leaves];
+    let mut maxs: Vec<Option<ScalarValue>> = vec![None; num_leaves];
+    let mut nans = vec![Some(0i64); num_leaves];
+    let mut nulls: Vec<i64> = vec![0; num_leaves];
     // A file-level bound or null count is only valid when every RowGroup reports it.
     // Merging the RowGroups that do would narrow the bounds and prune matching rows.
-    let mut min_incomplete = vec![false; schema.len()];
-    let mut max_incomplete = vec![false; schema.len()];
-    let mut nulls_incomplete = vec![false; schema.len()];
-    let mut col_sizes: Vec<i64> = vec![0; schema.len()];
-    let mut val_counts: Vec<i64> = vec![0; schema.len()];
+    let mut min_incomplete = vec![false; num_leaves];
+    let mut max_incomplete = vec![false; num_leaves];
+    let mut nulls_incomplete = vec![false; num_leaves];
+    let mut col_sizes: Vec<i64> = vec![0; num_leaves];
+    let mut val_counts: Vec<i64> = vec![0; num_leaves];
     let mut split_offsets = Vec::with_capacity(meta.num_row_groups());
     let mut total_rows = 0i64;
 
@@ -140,48 +147,55 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
                 split_offsets.push(off);
             }
         }
-        for (col_idx, &file_idx) in indices.iter().enumerate() {
-            let col_meta = rg.column(file_idx);
-            col_sizes[col_idx] += col_meta.compressed_size();
-            val_counts[col_idx] += col_meta.num_values();
+        for (leaf_idx, (leaf, file_idx)) in leaves.iter().enumerate() {
+            let col_meta = rg.column(*file_idx);
+            col_sizes[leaf_idx] += col_meta.compressed_size();
+            val_counts[leaf_idx] += col_meta.num_values();
             let column = extract_rg_col_stats_with_order(
                 rg,
-                file_idx,
-                &schema.fields[col_idx].data_type,
-                Some(meta.file_metadata().column_order(file_idx)),
+                *file_idx,
+                &leaf.ir_type,
+                Some(meta.file_metadata().column_order(*file_idx)),
             );
             // A missing bound in just one group leaves its time values unverified.
-            validate_time_bounds(&ice_schema.fields[col_idx], rg.num_rows(), column.as_ref())?;
+            if !leaf.repeated {
+                validate_time_bounds(&leaf.field, rg.num_rows(), column.as_ref())?;
+            }
             let nan_count = column.as_ref().and_then(|cs| cs.nan_count);
-            nans[col_idx] =
-                nans[col_idx].and_then(|n| n.checked_add(i64::try_from(nan_count?).ok()?));
+            nans[leaf_idx] =
+                nans[leaf_idx].and_then(|n| n.checked_add(i64::try_from(nan_count?).ok()?));
             let (min, max, null_count) =
                 column.map_or((None, None, None), |cs| (cs.min, cs.max, cs.null_count));
             let null_count = null_count.and_then(|nc| i64::try_from(nc).ok());
             match null_count {
-                Some(nc) => nulls[col_idx] = nulls[col_idx].saturating_add(nc),
-                None => nulls_incomplete[col_idx] = true,
+                Some(nc) => nulls[leaf_idx] = nulls[leaf_idx].saturating_add(nc),
+                None => nulls_incomplete[leaf_idx] = true,
+            }
+            if leaf.repeated {
+                min_incomplete[leaf_idx] = true;
+                max_incomplete[leaf_idx] = true;
+                continue;
             }
             // A RowGroup known to hold only nulls has no bound to report.
             let all_null = null_count.is_some_and(|nc| nc >= col_meta.num_values());
             match min.filter(|v| !is_nan_scalar(v)) {
                 Some(mn) => {
-                    mins[col_idx] = Some(match mins[col_idx].take() {
+                    mins[leaf_idx] = Some(match mins[leaf_idx].take() {
                         Some(prev) if prev <= mn => prev,
                         _ => mn,
                     });
                 }
-                None if !all_null => min_incomplete[col_idx] = true,
+                None if !all_null => min_incomplete[leaf_idx] = true,
                 None => {}
             }
             match max.filter(|v| !is_nan_scalar(v)) {
                 Some(mx) => {
-                    maxs[col_idx] = Some(match maxs[col_idx].take() {
+                    maxs[leaf_idx] = Some(match maxs[leaf_idx].take() {
                         Some(prev) if prev >= mx => prev,
                         _ => mx,
                     });
                 }
-                None if !all_null => max_incomplete[col_idx] = true,
+                None if !all_null => max_incomplete[leaf_idx] = true,
                 None => {}
             }
         }
@@ -194,25 +208,29 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
     let mut null_map = HashMap::new();
     let mut nan_value_counts = HashMap::new();
 
-    for (col_idx, ice_field) in ice_schema.fields.iter().enumerate() {
-        let fid = ice_field.id;
-        if col_idx < schema.len() {
-            column_sizes.insert(fid, col_sizes[col_idx]);
-            value_counts.insert(fid, val_counts[col_idx]);
-            if schema.field(col_idx).data_type.is_float()
-                && let Some(n) = nans[col_idx]
-            {
-                nan_value_counts.insert(fid, n);
-            }
-            if !nulls_incomplete[col_idx] {
-                null_map.insert(fid, nulls[col_idx]);
-            }
-            let min = mins[col_idx].as_ref().filter(|_| !min_incomplete[col_idx]);
-            if let Some(mn) = min.and_then(|v| ice_field.encode_bound(v, false)) {
+    for (leaf_idx, (leaf, _)) in leaves.iter().enumerate() {
+        let fid = leaf.id;
+        column_sizes.insert(fid, col_sizes[leaf_idx]);
+        value_counts.insert(fid, val_counts[leaf_idx]);
+        if leaf.ir_type.is_float()
+            && let Some(n) = nans[leaf_idx]
+        {
+            nan_value_counts.insert(fid, n);
+        }
+        if !nulls_incomplete[leaf_idx] {
+            null_map.insert(fid, nulls[leaf_idx]);
+        }
+        if !leaf.repeated {
+            let min = mins[leaf_idx]
+                .as_ref()
+                .filter(|_| !min_incomplete[leaf_idx]);
+            if let Some(mn) = min.and_then(|v| leaf.field.encode_bound(v, false)) {
                 lower.insert(fid, mn);
             }
-            let max = maxs[col_idx].as_ref().filter(|_| !max_incomplete[col_idx]);
-            if let Some(mx) = max.and_then(|v| ice_field.encode_bound(v, true)) {
+            let max = maxs[leaf_idx]
+                .as_ref()
+                .filter(|_| !max_incomplete[leaf_idx]);
+            if let Some(mx) = max.and_then(|v| leaf.field.encode_bound(v, true)) {
                 upper.insert(fid, mx);
             }
         }
@@ -278,6 +296,7 @@ pub fn goose_file_stats(
     schema: &Schema,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<ParquetFooterStats, IoError> {
+    reject_nested_fields(&ice_schema.fields)?;
     let record_count = i64::try_from(record_count)
         .map_err(|_| IoError::overflow("Goose data file row count exceeds i64"))?;
     if columns.len() != file_schema.len() {
@@ -437,20 +456,45 @@ fn validate_temporal_annotation(
     Ok(())
 }
 
-/// Maps each field of `ice_schema` to its leaf column position in a staged Parquet file.
+/// Maps each primitive leaf of `ice_schema` (including leaves inside nested `struct`, `list`,
+/// and `map` columns) to its leaf column position in a staged Parquet file.
 ///
 /// Columns match by Parquet field ID when the file carries IDs, and otherwise by position and
-/// name. Row lineage columns are skipped. Every column must have the type the commit expects.
-fn staged_column_indices(
+/// name (for flat schemas). Row lineage columns are skipped. Every leaf must have the exact
+/// physical and logical type the commit expects.
+fn staged_leaf_columns(
     meta: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     ice_schema: &IcebergSchema,
-) -> exn::Result<Vec<usize>, IoError> {
+) -> exn::Result<Vec<(ExpectedIcebergLeaf, usize)>, IoError> {
+    if schema.len() != ice_schema.fields.len() {
+        exn::bail!(IoError::data_corruption(format!(
+            "Iceberg staged schema width ({}) does not match commit schema ({})",
+            schema.len(),
+            ice_schema.fields.len()
+        )));
+    }
+    for (ir_field, ice_field) in schema.fields.iter().zip(&ice_schema.fields) {
+        let expected_ir = iceberg_type_to_ir(&ice_field.field_type)?;
+        if ir_field.data_type != expected_ir {
+            exn::bail!(IoError::internal(format!(
+                "Incorrect staged Iceberg type for '{}'",
+                ice_field.name
+            )));
+        }
+    }
+    let nested = has_nested_fields(&ice_schema.fields);
+    let expected_leaves = collect_expected_leaves(ice_schema)?;
     let pq_cols = meta.file_metadata().schema_descr().columns();
     let has_ids = pq_cols
         .iter()
         .any(|c| c.self_type().get_basic_info().has_id());
-    let mut user_indices = vec![None; ice_schema.fields.len()];
+    if nested && !has_ids {
+        exn::bail!(IoError::data_corruption(
+            "Staged Parquet file with nested Iceberg columns must carry Parquet field IDs"
+        ));
+    }
+    let mut leaf_positions = vec![None; expected_leaves.len()];
     let mut seen_ids = HashSet::new();
     for (pos, col) in pq_cols.iter().enumerate() {
         let info = col.self_type().get_basic_info();
@@ -469,49 +513,52 @@ fn staged_column_indices(
                 }
                 continue;
             }
-            ice_schema.fields.iter().position(|f| f.id == info.id())
+            expected_leaves.iter().position(|leaf| leaf.id == info.id())
         } else {
-            ice_schema
-                .fields
+            expected_leaves
                 .get(pos)
-                .filter(|f| f.name == col.name() && i32::try_from(pos + 1).ok() == Some(f.id))
+                .filter(|leaf| {
+                    leaf.field.name == col.name() && i32::try_from(pos + 1).ok() == Some(leaf.id)
+                })
                 .map(|_| pos)
         }
         .ok_or_else(|| {
             IoError::internal(format!("Unexpected staged Iceberg column '{}'", col.name()))
         })?;
-        let field = &ice_schema.fields[index];
-        validate_temporal_annotation(col, field.temporal_type())?;
-        let matches_storage = match field.stored_type() {
+        let leaf = &expected_leaves[index];
+        validate_temporal_annotation(col, leaf.field.temporal_type())?;
+        let matches_storage = match leaf.field.stored_type() {
             Some(stored) => stored.is_staged_as(col),
             None => col.logical_type_ref() != Some(&LogicalType::Uuid),
         };
         if !matches_storage {
             exn::bail!(IoError::data_corruption(format!(
                 "Incorrect Parquet storage for staged Iceberg column '{}' of type {}",
-                field.name, field.field_type
+                leaf.field.name, leaf.field.field_type
             )));
         }
         let actual_dt = map_parquet_type(col)?;
-        let expected_dt = &schema.fields[index].data_type;
-        let compatible = actual_dt == *expected_dt
-            || (actual_dt == DataType::Utf8 && *expected_dt == DataType::Variant);
+        let compatible = actual_dt == leaf.ir_type
+            || (actual_dt == DataType::Utf8 && leaf.ir_type == DataType::Variant);
         if !compatible {
             return Err(exn::Exn::new(IoError::internal(format!(
                 "Incorrect staged Iceberg type for '{}'",
                 col.name()
             ))));
         }
-        user_indices[index] = Some(pos);
+        leaf_positions[index] = Some(pos);
     }
-    user_indices
+    expected_leaves
         .into_iter()
-        .collect::<Option<_>>()
-        .ok_or_else(|| {
-            exn::Exn::new(IoError::data_corruption(
-                "Staged Parquet file is missing Iceberg columns",
-            ))
+        .zip(leaf_positions)
+        .map(|(leaf, pos)| {
+            pos.map(|p| (leaf, p)).ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(
+                    "Staged Parquet file is missing Iceberg columns",
+                ))
+            })
         })
+        .collect()
 }
 
 pub(super) fn is_nan_scalar(value: &ScalarValue) -> bool {

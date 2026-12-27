@@ -20,6 +20,7 @@ pub(crate) mod dml;
 pub mod manifest;
 pub mod metadata;
 pub(crate) mod metadata_tables;
+pub(crate) mod nested_parquet;
 pub mod ownership;
 pub(crate) mod partition;
 pub(crate) mod reader;

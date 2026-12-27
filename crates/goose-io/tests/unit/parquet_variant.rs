@@ -529,3 +529,348 @@ fn scalar_query_on_nested_parquet_uses_page_index_pruning() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn iceberg_and_parquet_leaf_projection_skip_untouched_siblings_with_filters_and_shared_morsels() {
+    use std::collections::HashMap;
+
+    use arrow_array::Int32Array;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_array::StructArray;
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Fields as ArrowFields;
+    use arrow_schema::Schema as ArrowSchema;
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::ManifestListEntry;
+    use goose_io::iceberg::manifest::write_manifest_file;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_io::iceberg::metadata::path_to_file_uri;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let fid = |f: ArrowField, id: i32| {
+        f.with_metadata(std::collections::HashMap::from([(
+            "PARQUET:field_id".to_owned(),
+            id.to_string(),
+        )]))
+    };
+    let s_fields = ArrowFields::from(vec![
+        Arc::new(fid(ArrowField::new("b", ArrowDataType::Int32, true), 3)),
+        Arc::new(fid(ArrowField::new("a", ArrowDataType::Utf8, true), 4)),
+        Arc::new(fid(
+            ArrowField::new("unused_blob", ArrowDataType::Utf8, true),
+            5,
+        )),
+    ]);
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        fid(ArrowField::new("id", ArrowDataType::Int64, false), 1),
+        fid(
+            ArrowField::new("s", ArrowDataType::Struct(s_fields.clone()), true),
+            2,
+        ),
+    ]));
+    let s_arr = StructArray::try_new(
+        s_fields,
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(0)])),
+            Arc::new(StringArray::from(vec![Some("x"), Some("y"), Some("")])),
+            Arc::new(StringArray::from(vec![
+                Some("BIG_UNUSED_PAYLOAD_1"),
+                Some("BIG_UNUSED_PAYLOAD_2"),
+                Some("BIG_UNUSED_PAYLOAD_3"),
+            ])),
+        ],
+        Some(NullBuffer::from(vec![true, true, false])),
+    )
+    .unwrap();
+    let rb = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3])), Arc::new(s_arr)],
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let meta_dir = dir.path().join("metadata");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let pq_path = data_dir.join("part-0.parquet");
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&pq_path).unwrap(), arrow_schema, None).unwrap();
+    writer.write(&rb).unwrap();
+    writer.close().unwrap();
+
+    // Corrupt `unused_blob`'s Parquet column chunk bytes in-place so any code path that tries
+    // to decode the untouched sibling column fails immediately with a decode error.
+    {
+        let mut raw = std::fs::read(&pq_path).unwrap();
+        let reader =
+            SerializedFileReader::new(goose_io::PreadFile::open(&pq_path).unwrap()).unwrap();
+        let rg = reader.metadata().row_group(0);
+        let col = rg
+            .columns()
+            .iter()
+            .find(|c| c.column_path().parts().last().map(String::as_str) == Some("unused_blob"))
+            .unwrap();
+        let (off, len) = col.byte_range();
+        for b in &mut raw[off as usize..(off + len) as usize] {
+            *b ^= 0xFF;
+        }
+        std::fs::write(&pq_path, &raw).unwrap();
+    }
+
+    // 1. ParquetMorsel: `WHERE s IS NOT NULL` + `WHERE s['b'] IS NOT NULL` + shared `Arc`
+    //    (`with_variant_paths`).
+    let pq_source = goose_io::ParquetTableSource::open("pq", vec![pq_path.clone()]).unwrap();
+    let is_not_null = goose_ir::Expr::IsNotNull(Box::new(goose_ir::col("s")));
+    let field_a_eq_x = goose_ir::Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::VariantGetFieldStr,
+        args: vec![goose_ir::col("s"), goose_ir::lit("a")],
+        data_type: DataType::Utf8,
+    }
+    .eq(goose_ir::lit("x"));
+    // Negative control: reading the full unprojected `s` struct MUST fail because `unused_blob`
+    // bytes are corrupted.
+    {
+        let (full_splits, _) = pq_source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1]), &[], 8))
+            .unwrap();
+        assert!(
+            pq_source.read_morsel(&full_splits[0], 8).is_err(),
+            "corrupted `unused_blob` column must trigger a decode error when unprojected"
+        );
+    }
+
+    for (filter, expect_a) in [(&is_not_null, false), (&field_a_eq_x, true)] {
+        let (mut splits, _) = pq_source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                std::slice::from_ref(filter),
+                8,
+            ))
+            .unwrap();
+        let goose_io::IoMorsel::Custom(split) = &mut splits[0] else {
+            panic!("expected custom parquet morsel");
+        };
+        let _keep_shared = Arc::clone(split);
+        assert!(Arc::get_mut(split).is_none(), "split must be shared");
+        let updated = split
+            .with_variant_paths(&[(0, Arc::from([vec!["b".to_owned()]]))])
+            .expect("with_variant_paths must clone shared ParquetMorsel");
+        *split = updated;
+        let batches = pq_source.read_morsel(&splits[0], 8).unwrap();
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                let c = b.compact();
+                (0..c.num_rows).map(move |r| c.get_row(r))
+            })
+            .collect();
+        let mut non_null_rows = 0usize;
+        for row in rows {
+            match &row[0] {
+                goose_ir::ScalarValue::Null(_) => {}
+                goose_ir::ScalarValue::Variant(v) => {
+                    non_null_rows += 1;
+                    assert!(
+                        v.as_ref().get_field("unused_blob").is_none(),
+                        "untouched sibling `unused_blob` must NOT be decoded on ParquetMorsel"
+                    );
+                    assert_eq!(
+                        v.as_ref().get_field("a").is_some(),
+                        expect_a,
+                        "sibling `a` should only be decoded when referenced by filter"
+                    );
+                }
+                other => panic!("unexpected value: {other:?}"),
+            }
+        }
+        assert!(non_null_rows > 0);
+    }
+
+    // 2. IcebergAdaptedMorsel: same checks (`WHERE s['a'] = 'x'` & `WHERE s IS NOT NULL` + shared
+    //    `Arc`).
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        identifier_field_ids: Vec::new(),
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "s".into(),
+                required: false,
+                field_type: serde_json::json!({
+                    "type": "struct",
+                    "fields": [
+                        {"id": 3, "name": "b", "required": false, "type": "int"},
+                        {"id": 4, "name": "a", "required": false, "type": "string"},
+                        {"id": 5, "name": "unused_blob", "required": false, "type": "string"}
+                    ]
+                }),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let table_uri = path_to_file_uri(dir.path()).unwrap();
+    let data_uri = path_to_file_uri(&pq_path).unwrap();
+    let manifest_path = meta_dir.join("m1.avro");
+    let manifest_uri = path_to_file_uri(&manifest_path).unwrap();
+    let entry = DataFileEntry {
+        content: 0,
+        file_path: data_uri,
+        file_format: "PARQUET".into(),
+        partition: HashMap::new(),
+        record_count: 3,
+        file_size_in_bytes: std::fs::metadata(&pq_path).unwrap().len() as i64,
+        column_sizes: HashMap::new(),
+        value_counts: HashMap::new(),
+        null_value_counts: HashMap::new(),
+        nan_value_counts: HashMap::new(),
+        lower_bounds: HashMap::new(),
+        upper_bounds: HashMap::new(),
+        split_offsets: Vec::new(),
+        equality_ids: Vec::new(),
+        referenced_data_file: None,
+        content_offset: None,
+        content_size_in_bytes: None,
+    };
+    write_manifest_file(
+        &manifest_path,
+        &ice_schema,
+        None,
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: entry,
+        }],
+    )
+    .unwrap();
+    let ml_path = meta_dir.join("snap-1.avro");
+    let ml_uri = path_to_file_uri(&ml_path).unwrap();
+    write_manifest_list_with_meta(
+        &ml_path,
+        &[ManifestListEntry {
+            manifest_path: manifest_uri,
+            manifest_length: std::fs::metadata(&manifest_path).unwrap().len() as i64,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: Some(3),
+            existing_rows_count: Some(0),
+            deleted_rows_count: 0,
+            partitions: Some(Vec::new()),
+            first_row_id: None,
+        }],
+        2,
+        1,
+        None,
+        1,
+    )
+    .unwrap();
+    let meta_json = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000001009",
+        "location": table_uri,
+        "last-sequence-number": 1,
+        "last-updated-ms": 1,
+        "last-column-id": 5,
+        "current-schema-id": 0,
+        "schemas": [ice_schema],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {},
+        "current-snapshot-id": 1,
+        "snapshots": [{
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "timestamp-ms": 1,
+            "manifest-list": ml_uri,
+            "summary": {"operation": "append"},
+            "schema-id": 0
+        }]
+    });
+    std::fs::write(
+        meta_dir.join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&meta_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(meta_dir.join("version-hint.text"), "1").unwrap();
+
+    let ice_source = goose_io::IcebergTableSource::open("ice", dir.path(), None).unwrap();
+    for (filter, expect_a) in [(&is_not_null, false), (&field_a_eq_x, true)] {
+        let (mut splits, _) = ice_source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                std::slice::from_ref(filter),
+                8,
+            ))
+            .unwrap();
+        let goose_io::IoMorsel::Custom(split) = &mut splits[0] else {
+            panic!("expected IcebergAdaptedMorsel");
+        };
+        let _keep_shared = Arc::clone(split);
+        assert!(Arc::get_mut(split).is_none());
+        let updated = split
+            .with_variant_paths(&[(0, Arc::from([vec!["b".to_owned()]]))])
+            .expect("with_variant_paths must clone shared IcebergAdaptedMorsel");
+        *split = updated;
+        let batches = ice_source.read_morsel(&splits[0], 8).unwrap();
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                let c = b.compact();
+                (0..c.num_rows).map(move |r| c.get_row(r))
+            })
+            .collect();
+        let mut non_null_rows = 0usize;
+        for row in rows {
+            match &row[0] {
+                goose_ir::ScalarValue::Null(_) => {}
+                goose_ir::ScalarValue::Variant(v) => {
+                    non_null_rows += 1;
+                    assert!(
+                        v.as_ref().get_field("unused_blob").is_none(),
+                        "untouched sibling `unused_blob` must NOT be decoded on IcebergAdaptedMorsel"
+                    );
+                    assert_eq!(
+                        v.as_ref().get_field("a").is_some(),
+                        expect_a,
+                        "sibling `a` should only be decoded when referenced by filter"
+                    );
+                }
+                other => panic!("unexpected value: {other:?}"),
+            }
+        }
+        assert!(non_null_rows > 0);
+    }
+}
