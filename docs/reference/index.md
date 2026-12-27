@@ -74,7 +74,7 @@ goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
 
 | Page | Covers |
 | --- | --- |
-| [HTTP API, Metrics & Console](./api/protocols-and-console.md) | `/api/v1/query`, `/api/v1/jobs` (control, streaming `/results`, `/profile`), `/api/v1/workspace`, `/api/v1/uploads`, `/api/v1/cluster`, Prometheus `/metrics`, and the 4-workspace embedded Web Console (`SQL ⌘1`, `Jobs ⌘2`, `Cluster ⌘3`, `Profile ⌘4`). |
+| [HTTP API, Metrics & Console](./api/protocols-and-console.md) | `/api/v1/query`, `/api/v1/jobs` (control, streaming `/results`, `/profile`), `/api/v1/uploads`, `/api/v1/cluster`, Prometheus `/metrics`, and the 4-workspace embedded Web Console (`SQL ⌘1`, `Jobs ⌘2`, `Cluster ⌘3`, `Profile ⌘4`). |
 | [Profile Format (`goose-profile-v1`)](./profile-format.md) | Canonical `.gprof.jsonl` NDJSON schema (`header`, `tick`, `mem`, `lanes`, `summary`), 4-stage deterministic byte-budget compaction (`16 MiB` default / `64 MiB` cap), SQL redaction, and CLI/HTTP export. |
 
 ```sh

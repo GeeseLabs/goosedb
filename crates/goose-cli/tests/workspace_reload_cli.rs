@@ -254,7 +254,8 @@ threads = 4
     assert_eq!(err_json["reloaded"], false);
     assert!(err_json["error"]["message"].is_string());
 
-    // 4. Security downgrade in goose.toml blocks PUT /api/v1/workspace before writing disk.
+    // 4. Security downgrade in goose.toml blocks POST /api/v1/cluster/reload, and
+    //    `/api/v1/workspace` is 404.
     let cfg_no_auth = "[server]\nhttp = \"127.0.0.1:0\"\n";
     std::fs::write(&cfg_path, cfg_no_auth).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -263,30 +264,23 @@ threads = 4
         .unwrap();
     rt.block_on(async {
         let client = reqwest::Client::new();
-        let doc: Value = client
+        let ws_resp = client
             .get(format!("{base}/api/v1/workspace"))
             .bearer_auth("secret-admin-token")
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        let etag = doc["etag"].as_str().unwrap();
-        let resp = client
-            .put(format!("{base}/api/v1/workspace"))
+        assert_eq!(ws_resp.status(), 404);
+        let reload_resp = client
+            .post(format!("{base}/api/v1/cluster/reload"))
             .bearer_auth("secret-admin-token")
-            .json(&json!({
-                "content": "[catalogs.should_not_save]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
-                "expected_etag": etag,
-            }))
+            .json(&json!({}))
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 400);
+        assert_eq!(reload_resp.status(), 400);
         let disk = std::fs::read_to_string(&ws_path).unwrap();
         assert!(disk.contains("catalogs.reloaded"));
-        assert!(!disk.contains("should_not_save"));
     });
 }
 
@@ -368,7 +362,7 @@ fn serve_watch_auto_reloads_valid_changes_and_survives_invalid_toml_and_symlink_
 }
 
 #[test]
-fn ui_supports_reload_sighup_watch_and_workspace_api() {
+fn ui_supports_reload_sighup_and_watch() {
     let dir = tempfile::tempdir().unwrap();
     let ws_path = dir.path().join("Goosefile.toml");
     std::fs::write(
@@ -412,30 +406,15 @@ fn ui_supports_reload_sighup_watch_and_workspace_api() {
         assert_eq!(reload_resp.status(), 200);
         let summary: Value = reload_resp.json().await.unwrap();
         assert_eq!(summary["reloaded"], true);
-        assert_eq!(summary["mounts"], 1);
+        assert_eq!(summary["mounts"], 2);
 
-        // 2. GET + PUT /api/v1/workspace online save-and-reload.
-        let doc: Value = client
+        // 2. GET /api/v1/workspace is removed (404).
+        let ws_resp = client
             .get(format!("{base}/api/v1/workspace"))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(doc["editable"], true);
-        let etag = doc["etag"].as_str().unwrap();
-        let save_resp = client
-            .put(format!("{base}/api/v1/workspace"))
-            .json(&json!({
-                "content": "[catalogs.ui_two]\ntype = \"sample\"\ndataset = \"market\"\n",
-                "expected_etag": etag,
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(save_resp.status(), 200);
-        assert!(wait_for_catalog(&client, &base, None, "ui_two", Duration::from_secs(5)).await);
+        assert_eq!(ws_resp.status(), 404);
 
         // 3. --watch picks up external disk edit.
         std::fs::write(
@@ -572,18 +551,14 @@ fn flock_up_supports_reload_workspace_cli_sighup_and_watch() {
             .await
         );
 
-        // Verify GET /api/v1/workspace works with admin token on managed flock.
-        let ws_doc: Value = client
+        // Verify GET /api/v1/workspace is removed (404) on managed flock.
+        let ws_resp = client
             .get(format!("{endpoint}/api/v1/workspace"))
             .bearer_auth(&admin_token)
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(ws_doc["editable"], true);
-        assert_eq!(ws_doc["path_basename"], "Goosefile.toml");
+        assert_eq!(ws_resp.status(), 404);
 
         // 2. --watch auto-reloads disk change on flock.
         std::fs::write(
@@ -683,10 +658,8 @@ secret_access_key.literal = "fixture"
     let http = RemoteWorkspaceSource::new(
         &format!("http://{addr}/fixture/Goosefile.toml"),
         Default::default(),
-        false,
     )
     .unwrap();
-    assert!(!http.is_writable());
     assert_eq!(
         http.load_if_changed(Some("v1")).unwrap(),
         WorkspaceLoad::Unchanged

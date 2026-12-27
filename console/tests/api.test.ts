@@ -74,16 +74,10 @@ test("successful JSON responses and empty bodies pass through", async (t) => {
   assert.equal(await api.cancelJob("job_5"), null);
 });
 
-test("list cursors and notebook tags pass through unchanged", async (t) => {
+test("list cursors pass through unchanged", async (t) => {
   const calls = respond(t, 200, "{}");
   await api.jobs(2, undefined, "job_01-A");
   assert.equal(calls[0].url, "/api/v1/jobs?limit=2&cursor=job_01-A");
-  const tag = '"blake3:1234"';
-  await api.saveNotebook("a.goose.sql", "SELECT 1", undefined, tag);
-  await api.deleteNotebook("a.goose.sql", undefined, tag);
-  for (const call of calls.slice(1)) {
-    assert.equal(new Headers(call.init?.headers).get("If-Match"), tag);
-  }
 });
 
 test("polling replaces stale readiness, preserves freshness on failure and recovers", async (t) => {
@@ -154,7 +148,7 @@ test("worker inspection and drain target the observed registration", async (t) =
   assert.throws(() => api.drainWorker({ worker_id: "legacy", generation: 2 ** 53 }));
 });
 
-test("table inspection, workspace validation and SQL-backed column statistics use v1 jobs", async (t) => {
+test("table inspection and SQL-backed column statistics use v1 jobs", async (t) => {
   clearResultQueryCache();
   t.after(() => clearResultQueryCache());
   const calls: { url: string; init?: RequestInit }[] = [];
@@ -196,7 +190,6 @@ test("table inspection, workspace validation and SQL-backed column statistics us
   });
 
   await api.tableMaintenance("sales orders");
-  await api.validateWorkspace("");
   const schema = [{ name: "id", data_type: "BIGINT", nullable: true }];
   const filters = [{ column_index: 0, op: "is_null" as const }];
   const s1 = await api.jobColumnStats("job_1", schema);
@@ -205,24 +198,23 @@ test("table inspection, workspace validation and SQL-backed column statistics us
   const s1Cached = await api.jobColumnStats("job_1", schema);
 
   assert.equal(calls[0].url, "/api/v1/tables/sales%20orders");
-  assert.equal(calls[1].url, "/api/v1/workspaces/validate");
-  assert.equal(calls[2].url, "/api/v1/jobs");
-  assert.deepEqual(JSON.parse(String(calls[2].init?.body)), {
+  assert.equal(calls[1].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
     sql: "SUMMARIZE _result",
     inputs: { _result: "job_1" },
     wait_ms: 5000,
     ephemeral: true,
   });
-  assert.equal(calls[3].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
-  assert.equal(calls[4].url, "/api/v1/jobs");
-  assert.deepEqual(JSON.parse(String(calls[4].init?.body)), {
+  assert.equal(calls[2].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
+  assert.equal(calls[3].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[3].init?.body)), {
     sql: 'FROM _result WHERE "id" IS NULL SUMMARIZE',
     inputs: { _result: "job_1" },
     wait_ms: 5000,
     ephemeral: true,
   });
-  assert.equal(calls[5].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
-  assert.equal(calls.length, 6);
+  assert.equal(calls[4].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
+  assert.equal(calls.length, 5);
   assert.equal(s1.total_rows, 10);
   assert.equal(s1.columns[0].avg, 5.5);
   assert.equal(s2.total_rows, 10);
@@ -363,41 +355,4 @@ test("submitJob sends per-job resource limits under nested limits object", async
   assert.equal("timeout_ms" in sent, false);
   assert.equal("memory_limit" in sent, false);
   assert.equal("max_scan_bytes" in sent, false);
-});
-
-test("server workspace GET and PUT (dry-run and formal save) use /api/v1/workspace with expected_etag", async (t) => {
-  const calls = respond(
-    t,
-    200,
-    JSON.stringify({
-      editable: true,
-      path_basename: "Goosefile.toml",
-      content: "[defaults]\n",
-      etag: "abc123",
-      has_auth_section: false,
-      read_only: false,
-      valid: true,
-      saved: false,
-      dry_run: true,
-      changes: [],
-      diff: "",
-      reloaded: false,
-      mounts: 0,
-      static_tokens: 0,
-      cluster_tokens: 0,
-    }),
-  );
-  const doc = await api.getWorkspace();
-  assert.equal(doc.etag, "abc123");
-  await api.putWorkspace("[defaults]\n", "abc123", { dryRun: true });
-  await api.putWorkspace("[defaults]\n", "abc123");
-  assert.equal(calls[0].url, "/api/v1/workspace");
-  assert.equal(calls[1].url, "/api/v1/workspace?dry_run=true");
-  assert.equal(calls[1].init?.method, "PUT");
-  assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
-    content: "[defaults]\n",
-    expected_etag: "abc123",
-  });
-  assert.equal(calls[2].url, "/api/v1/workspace");
-  assert.equal(calls[2].init?.method, "PUT");
 });

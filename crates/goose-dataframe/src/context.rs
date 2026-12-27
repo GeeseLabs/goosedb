@@ -195,6 +195,7 @@ type CatalogFilter = dyn Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Se
 
 pub struct SessionContext {
     write_origin: goose_ir::WriteOriginWire,
+    iceberg_idempotency_key: Option<String>,
     catalog_filter: Option<Arc<CatalogFilter>>,
     catalog_suggestions: bool,
     caller: Option<goose_io::auth::CallerIdentity>,
@@ -318,6 +319,7 @@ impl SessionContext {
             sandbox: SessionSandbox::default(),
             runtime: Arc::new(RuntimeContext::default()),
             write_origin: Default::default(),
+            iceberg_idempotency_key: None,
             restricted_runtime: false,
             workspace_baseline: None,
             spill_dir: None,
@@ -471,6 +473,7 @@ impl SessionContext {
             sandbox: self.sandbox,
             runtime: self.runtime.clone(),
             write_origin: self.write_origin.clone(),
+            iceberg_idempotency_key: self.iceberg_idempotency_key.clone(),
             restricted_runtime: self.restricted_runtime,
             workspace_baseline: self.workspace_baseline.clone(),
             spill_dir: self.spill_dir.clone(),

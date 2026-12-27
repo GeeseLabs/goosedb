@@ -44,12 +44,8 @@ enum Route {
     Submit,
     Jobs,
     Upload,
-    Validate,
     Discovery,
-    NotebookRead,
-    NotebookWrite,
     Admin,
-    EditWorkspace,
     Worker,
 }
 
@@ -70,22 +66,8 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/api/v1/jobs/{}/results", Route::Jobs),
     ("POST", uploads::PATH, Route::Upload),
     ("DELETE", "/api/v1/uploads/{}", Route::Upload),
-    ("POST", "/api/v1/workspaces/validate", Route::Validate),
-    ("GET", "/api/v1/workspace", Route::Admin),
-    ("PUT", "/api/v1/workspace", Route::EditWorkspace),
     ("GET", "/api/v1/tables", Route::Discovery),
     ("GET", "/api/v1/tables/{}", Route::Discovery),
-    ("GET", "/api/v1/local-files", Route::Discovery),
-    ("GET", "/api/v1/notebooks", Route::NotebookRead),
-    ("GET", "/api/v1/notebooks/", Route::NotebookRead),
-    ("GET", "/api/v1/notebooks/{}", Route::NotebookRead),
-    (
-        "POST",
-        "/api/v1/notebooks/check-versions",
-        Route::NotebookRead,
-    ),
-    ("PUT", "/api/v1/notebooks/{}", Route::NotebookWrite),
-    ("DELETE", "/api/v1/notebooks/{}", Route::NotebookWrite),
     ("GET", "/api/v1/cluster", Route::Admin),
     ("POST", "/api/v1/cluster/reload", Route::Admin),
     ("GET", "/api/v1/workers/{}", Route::Admin),
@@ -132,19 +114,10 @@ impl Route {
             ]),
             Self::Metrics => Some(&["metrics:read", "cluster:admin"]),
             Self::Query | Self::Submit => Some(&["query:read", "query:maintain", "query:write"]),
-            Self::Validate if read_only => Some(&["query:read", "workspace:override"]),
-            Self::Validate => Some(&[
-                "query:read",
-                "query:maintain",
-                "query:write",
-                "workspace:override",
-            ]),
             Self::Discovery => Some(&["query:read"]),
-            Self::NotebookRead => Some(&["notebook:read"]),
-            Self::Upload | Self::NotebookWrite | Self::EditWorkspace if read_only => Some(&[]),
+            Self::Upload if read_only => Some(&[]),
             Self::Upload => Some(&["query:write"]),
-            Self::NotebookWrite => Some(&["notebook:write"]),
-            Self::Admin | Self::EditWorkspace => Some(&["cluster:admin"]),
+            Self::Admin => Some(&["cluster:admin"]),
         }
     }
 }
@@ -318,7 +291,7 @@ pub(super) async fn route_with_cors(
             );
             return HttpOut::empty(403);
         }
-        return route_authorized_request(req, local, peer, control, upload).await;
+        return route_authorized_request(req, peer, control, upload).await;
     }
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
     if !control.auth_state().requires_auth()
@@ -378,7 +351,7 @@ pub(super) async fn route_with_cors(
         }
         HttpOut::empty(if origin.is_some() { 204 } else { 403 })
     } else {
-        route_authorized_request(req, local, peer, control, upload).await
+        route_authorized_request(req, peer, control, upload).await
     };
     if let Some(origin) = origin {
         response
@@ -394,7 +367,7 @@ pub(super) async fn route_with_cors(
             )
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match, Idempotency-Key",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, X-Content-SHA256, If-Match, Idempotency-Key",
             )
     } else {
         response
@@ -403,7 +376,6 @@ pub(super) async fn route_with_cors(
 
 async fn route_authorized_request(
     req: ParsedHttpRequest,
-    local: SocketAddr,
     peer: Option<SocketAddr>,
     control: &ControlPlane,
     upload: Option<(&mut TcpStream, Vec<u8>)>,
@@ -466,17 +438,13 @@ async fn route_authorized_request(
         req.path.as_str(),
         "/api/v1/jobs"
             | query::PATH
-            | "/api/v1/workspaces/validate"
-            | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
     ) || (req.path == "/api/v1/cluster/reload" && !req.body.is_empty())
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
             && internal
             && (req.path.ends_with("/drain") || req.path.ends_with("/undrain")));
-    if ((req.method == "POST" && json_post)
-        || (req.method == "PATCH" && worker_id.is_some())
-        || (req.method == "PUT" && req.path == "/api/v1/workspace"))
+    if ((req.method == "POST" && json_post) || (req.method == "PATCH" && worker_id.is_some()))
         && !req.is_json_content_type()
     {
         return req.api_error_with_status(
@@ -513,20 +481,8 @@ async fn route_authorized_request(
     }
     let admin = principal.scopes.contains("cluster:admin");
     let Some(route) = route else {
-        // Preserve errors for unsupported methods and malformed names without dispatching.
-        if req.path == "/api/v1/workspace" {
-            return req
-                .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"))
-                .with_header("Allow", "GET, PUT");
-        }
-        if req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/notebooks/") {
-            if req
-                .path
-                .strip_prefix("/api/v1/notebooks/")
-                .is_some_and(|name| name.contains('/'))
-            {
-                return req.api_error(&ControlError::invalid_request("Invalid notebook name"));
-            }
+        // Preserve errors for unsupported methods without dispatching.
+        if req.path == "/api/v1/jobs" {
             return req
                 .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"));
         }
@@ -641,11 +597,6 @@ async fn route_authorized_request(
     } else {
         match (req.method.as_str(), req.path.as_str()) {
             _ if route == Route::Upload => uploads::route(&req, request_control(), upload).await,
-            _ if matches!(route, Route::NotebookRead | Route::NotebookWrite) => {
-                let scoped = request_control();
-                crate::notebooks::route(&req, local, &scoped).await
-            }
-            _ if route == Route::Validate => jobs::validate_workspace(&req, &request_control()),
             _ if route == Route::Query => {
                 query::run(&req, &request_control(), tenant.clone(), started_ns).await
             }
@@ -663,8 +614,6 @@ async fn route_authorized_request(
                 )
                 .await
             }
-            ("GET", "/api/v1/workspace") => admin::get_workspace(control).await,
-            ("PUT", "/api/v1/workspace") => admin::put_workspace(&req, control).await,
             ("POST", "/api/v1/cluster/reload") => admin::cluster_reload(&req, control).await,
             ("GET", "/api/v1/cluster") => admin::cluster_status(control),
             ("POST", "/api/v1/internal/worker/register") => {

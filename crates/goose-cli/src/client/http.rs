@@ -126,10 +126,11 @@ impl Remote {
 
     pub(crate) async fn upload(
         &self,
-        file: std::fs::File,
+        mut file: std::fs::File,
         format: &str,
         coordinator: Option<&str>,
-    ) -> exn::Result<(String, String), CliError> {
+    ) -> exn::Result<(String, String, String), CliError> {
+        let expected_sha256 = hash_seekable_file(&mut file)?;
         // Uploads can legitimately outlive the control client's response deadline.
         let http = goose_io::build_http_client(|| {
             Client::builder()
@@ -137,9 +138,12 @@ impl Remote {
                 .connect_timeout(std::time::Duration::from_secs(15))
         })
         .map_err(|e| request_error(&self.base, e))?;
-        let req = http
+        let mut req = http
             .post(format!("{}/api/v1/uploads?format={format}", self.base))
             .body(tokio::fs::File::from_std(file));
+        if let Some(ref digest) = expected_sha256 {
+            req = req.header("X-Content-SHA256", digest);
+        }
         let record = self.send(req, coordinator, None, false).await?;
         let id = record["upload_id"]
             .as_str()
@@ -149,7 +153,18 @@ impl Remote {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CliError::transport("Missing upload coordinator"))?;
-        Ok((id.into(), owner.into()))
+        let server_sha256 = record["sha256"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| CliError::transport("Missing or invalid upload sha256 digest"))?;
+        if let Some(ref expected) = expected_sha256
+            && !server_sha256.eq_ignore_ascii_case(expected)
+        {
+            exn::bail!(CliError::transport(format!(
+                "Upload SHA-256 verification failed: expected {expected}, got {server_sha256}"
+            )));
+        }
+        Ok((id.into(), owner.into(), server_sha256.to_ascii_lowercase()))
     }
 
     async fn send(
@@ -242,6 +257,30 @@ impl Remote {
         }
         Ok(Some(record))
     }
+}
+
+fn hash_seekable_file(file: &mut std::fs::File) -> exn::Result<Option<String>, CliError> {
+    use std::io::Read as _;
+    use std::io::Seek as _;
+    use std::io::SeekFrom;
+
+    if file.stream_position().is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+        return Ok(None);
+    }
+    let mut hasher = goose_control::StreamingSha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| CliError::invalid_arg(format!("Cannot hash upload input: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| CliError::invalid_arg(format!("Cannot rewind upload input: {e}")))?;
+    Ok(Some(hasher.finalize_hex()))
 }
 
 pub(super) fn request_error(base: &str, error: reqwest::Error) -> CliError {

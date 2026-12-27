@@ -1,4 +1,4 @@
-import { jobHistory } from "../lib/jobHistory";
+import { formatJobOrigin, jobHistory } from "../lib/jobHistory";
 import { Download, Layers, Square } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
@@ -142,7 +142,7 @@ export function JobsPage({
                 type="search"
                 className="nb-input"
                 aria-label="Search loaded jobs"
-                placeholder="Search SQL or job ID"
+                placeholder="Search SQL, job ID, origin, or model"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -179,6 +179,7 @@ export function JobsPage({
               <thead>
                 <tr>
                   <th>Query</th>
+                  <th>Origin</th>
                   <th>Status</th>
                   <th>Submitted</th>
                   <th className="num">Duration</th>
@@ -189,7 +190,7 @@ export function JobsPage({
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center" style={{ color: "var(--ink-3)" }}>
+                    <td colSpan={7} className="py-8 text-center" style={{ color: "var(--ink-3)" }}>
                       {jobs.length
                         ? "No loaded jobs match these filters."
                         : "No jobs yet. Run a query in SQL to see it here."}
@@ -198,6 +199,7 @@ export function JobsPage({
                 ) : (
                   filtered.map((j) => {
                     const active = ["QUEUED", "RUNNING"].includes(j.state.toUpperCase());
+                    const origin = formatJobOrigin(j);
                     return (
                       <tr
                         key={j.job_id}
@@ -217,6 +219,26 @@ export function JobsPage({
                             <span className="mono block truncate">{j.sql}</span>
                             <span className="ops-note block truncate">{j.job_id}</span>
                           </button>
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-0.5">
+                            <span
+                              className={`pill ${origin.tone}`}
+                              data-write-origin={origin.label}
+                              title={j.idempotency_key ? `idempotency_key: ${j.idempotency_key}` : undefined}
+                            >
+                              {origin.label}
+                            </span>
+                            {origin.modelHint && (
+                              <span
+                                className="mono max-w-[160px] truncate text-[10.5px]"
+                                style={{ color: "var(--ink-3)" }}
+                                title={j.idempotency_key ?? origin.modelHint}
+                              >
+                                {origin.modelHint}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td>
                           <span className={`pill ${statePillTone(j.state)}`}>{j.state}</span>
@@ -271,12 +293,22 @@ export function JobsPage({
         </div>
 
         {/* Job Inspector */}
-        {activeJob && (
+        {activeJob && (() => {
+          const activeOrigin = formatJobOrigin(activeJob);
+          return (
           <div className="nb-card">
             <div className="nb-card-head flex-wrap">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="mono break-all text-[13px] font-bold">Job #{activeJob.job_id}</span>
                 <span className={`pill ${statePillTone(activeJob.state)}`}>{activeJob.state}</span>
+                <span className={`pill ${activeOrigin.tone}`} data-write-origin={activeOrigin.label}>
+                  {activeOrigin.label}
+                </span>
+                {activeOrigin.modelHint && (
+                  <span className="pill info" title={activeJob.idempotency_key ?? undefined}>
+                    model:{activeOrigin.modelHint}
+                  </span>
+                )}
                 {activeJob.routing_mode && <span className="pill accent">{activeJob.routing_mode}</span>}
                 {activeJob.stage_execution_mode && (
                   <span className="pill info">stage:{String(activeJob.stage_execution_mode)}</span>
@@ -349,6 +381,19 @@ export function JobsPage({
 
                   <HighlightedSql sql={activeJob.sql} />
                   <div className="ops-facts">
+                    <span>
+                      Origin <b>{activeOrigin.label}</b>
+                    </span>
+                    {activeOrigin.modelHint && (
+                      <span>
+                        Model <b className="mono">{activeOrigin.modelHint}</b>
+                      </span>
+                    )}
+                    {activeJob.idempotency_key && (
+                      <span>
+                        Idempotency key <b className="mono">{activeJob.idempotency_key}</b>
+                      </span>
+                    )}
                     {activeJob.submitted_at_ms != null && (
                       <span>
                         Submitted <b>{new Date(activeJob.submitted_at_ms).toLocaleString()}</b>
@@ -553,7 +598,8 @@ export function JobsPage({
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
     </section>
   );

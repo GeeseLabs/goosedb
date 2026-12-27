@@ -73,9 +73,7 @@ When a caller selects **`result_mode: "stream_arrow"`**, the coordinator opens a
 | `/api/v1/jobs/{id}/results` | Fetch paged materialized results (`GET`), or attach to a live `stream` / `stream_arrow` cursor (filtering, sorting, and `SUMMARIZE` run as standard SQL/ScopeQL jobs via `inputs`). |
 | `/api/v1/jobs/{id}/profile` | Export a `goose-profile-v1` `.gprof.jsonl` execution profile (`?redacted=true&max_bytes=`). |
 | `/api/v1/tables`, `/api/v1/tables/{name}` | List visible tables and inspect maintenance metadata. |
-| `/api/v1/workspace` | Inspect redacted server `Goosefile.toml` (`GET`) or validate/atomically save-and-reload (`PUT`, with optimistic digest lock & `?dry_run=true`). |
-| `/api/v1/workspaces/validate` | Validate a remote workspace specification. |
-| `/api/v1/notebooks` | Manage server-stored notebooks and check source versions. |
+| `/api/v1/cluster/reload` | Atomically reload declarative server `Goosefile.toml` workspace and credentials from disk or remote storage. |
 | `/api/v1/workers/{id}` | Inspect slot events or trigger graceful drain/undrain. |
 | `/api/v1/cluster` | Inspect membership, sandbox posture, cache stats, and cluster metrics. |
 | `/api/v1/cluster/reload` | Atomically hot-reload server `Goosefile`, secrets, tokens, and cluster keys (`POST`). |
@@ -92,7 +90,7 @@ Coordinators that do not share a `--state-uri` operate active-active. Operators 
 
 ### Generation-Pinned Hot Reload & Zero-Downtime Rotation
 
-`POST /api/v1/cluster/reload`, Unix `SIGHUP`, `--watch` (500 ms content-hash/mtime polling with zero OS watcher dependency), and `PUT /api/v1/workspace` all converge on one **transactional reload pipeline**:
+`POST /api/v1/cluster/reload`, Unix `SIGHUP`, and `--watch` (500 ms content-hash/mtime polling with zero OS watcher dependency) all converge on one **transactional reload pipeline**:
 
 1. Stage the new `Goosefile`, secrets, static token table, and cluster keys completely in memory and run full validation + auth non-downgrade checks.
 2. Publish a new generation atomically under one write lock, reporting any startup-only fields (`read_only`, `threads`, `drain_timeout`, `idle_exit`, listen address) in `ReloadSummary.restart_required_fields` rather than silently swallowing them.

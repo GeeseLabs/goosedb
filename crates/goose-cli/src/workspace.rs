@@ -97,7 +97,7 @@ pub(crate) struct ServerWorkspace {
 }
 
 impl ServerWorkspace {
-    pub async fn open(location: Option<&str>, read_only: bool) -> exn::Result<Self, CliError> {
+    pub async fn open(location: Option<&str>) -> exn::Result<Self, CliError> {
         let Some(uri) = location else {
             return Ok(Self::default());
         };
@@ -111,10 +111,8 @@ impl ServerWorkspace {
             });
         }
         let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost)?;
-        let source = Arc::new(
-            RemoteWorkspaceSource::new(uri, credentials, read_only)
-                .map_err(CliError::from_control)?,
-        );
+        let source =
+            Arc::new(RemoteWorkspaceSource::new(uri, credentials).map_err(CliError::from_control)?);
         let WorkspaceLoad::Loaded(doc) = source
             .load_if_changed_async(None)
             .await
@@ -137,14 +135,14 @@ impl ServerWorkspace {
         source.local_path().is_none().then_some(text)
     }
 
-    pub fn attach(self, control: ControlPlane, selected: Option<&str>) -> ControlPlane {
+    pub fn attach(self, control: ControlPlane) -> ControlPlane {
         let Some(source) = self.source else {
             return control;
         };
         if let Some(doc) = self.document {
             control.set_workspace_document(doc);
         }
-        control.with_workspace_source(source, profile(selected))
+        control.with_workspace_source(source)
     }
 }
 

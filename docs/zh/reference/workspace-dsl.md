@@ -1,6 +1,6 @@
 # Goosefile 工作区
 
-本地 SQL 会自动发现当前目录中唯一的 TOML 格式 Goosefile：`Goosefile.toml` 或无扩展名的 `Goosefile`。用 `-w FILE` 指定 `.toml` 文件或无扩展名 `Goosefile`，用 `--no-workspace` 禁用自动发现。远程连接和服务端需要显式配置。HTTP 接口（`/api/v1/jobs`、`/api/v1/workspace`）与嵌入式 FFI/SDK 同时接受内存中的 JSON 工作区对象（`{...}`）。
+本地 SQL 会自动发现当前目录中唯一的 TOML 格式 Goosefile：`Goosefile.toml` 或无扩展名的 `Goosefile`。用 `-w FILE` 指定 `.toml` 文件或无扩展名 `Goosefile`，用 `--no-workspace` 禁用自动发现。远程连接和服务端需要显式配置。HTTP 接口（`/api/v1/query`、`/api/v1/jobs`）与嵌入式 FFI/SDK 同时接受每请求无状态的内存 JSON 工作区对象（`{...}`）。
 
 版本号可省略。显式指定时只接受整数 1。以 .goose 结尾的 URI 推断为列存工作集文件（单个本地文件，默认只读，不提供多进程并发写事务），本地目录推断为 directory。其他类型请写明 type。目录和数据库默认只读。
 

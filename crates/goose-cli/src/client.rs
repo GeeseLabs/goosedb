@@ -313,8 +313,8 @@ impl Remote {
             next.defaults.catalog = Some(target.clone());
             self.call(
                 Method::POST,
-                "/api/v1/workspaces/validate",
-                Some(&json!(&next)),
+                "/api/v1/query",
+                Some(&json!({"sql": "SELECT 1", "dry_run": true, "workspace": &next})),
             )
             .await?;
             self.workspace = next;
@@ -382,9 +382,22 @@ impl Remote {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         on_progress: &mut dyn FnMut(&goose_dataframe::ExecutionProgressSnapshot, u64, bool),
     ) -> exn::Result<Value, CliError> {
+        let mut terminal = false;
+        self.wait_with_progress_tracked(reference, wait_ms, cancel, on_progress, &mut terminal)
+            .await
+    }
+
+    async fn wait_with_progress_tracked(
+        &self,
+        reference: &JobRef,
+        wait_ms: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_progress: &mut dyn FnMut(&goose_dataframe::ExecutionProgressSnapshot, u64, bool),
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<Value, CliError> {
         loop {
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                self.cancel_interrupted_job(reference).await;
+                *confirmed_terminal = self.cancel_interrupted_job(reference).await;
                 exn::bail!(CliError::interrupted());
             }
             let j = self
@@ -397,10 +410,12 @@ impl Remote {
                 .await?;
             match j["state"].as_str() {
                 Some("SUCCEEDED") => {
+                    *confirmed_terminal = true;
                     on_progress(&Self::scan_progress(&j["progress"]), 0, true);
                     return Ok(j);
                 }
                 Some(state @ ("FAILED" | "CANCELLED")) => {
+                    *confirmed_terminal = true;
                     let fallback = if state == "CANCELLED" {
                         goose_ir::ErrorCode::Cancelled
                     } else {
@@ -435,18 +450,34 @@ impl Remote {
     }
 
     pub async fn wait(&self, reference: &JobRef, color: bool) -> exn::Result<Value, CliError> {
+        let mut terminal = false;
+        self.wait_tracked(reference, color, &mut terminal).await
+    }
+
+    pub(super) async fn wait_tracked(
+        &self,
+        reference: &JobRef,
+        color: bool,
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<Value, CliError> {
         let mut progress = repl::ProgressLine::new(color);
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
         let record = self
-            .wait_with_progress(reference, wait_ms, None, &mut |snap, workers, done| {
-                if progress.enabled() {
-                    if done {
-                        progress.finish(snap);
-                    } else {
-                        progress.update_remote(snap, workers);
+            .wait_with_progress_tracked(
+                reference,
+                wait_ms,
+                None,
+                &mut |snap, workers, done| {
+                    if progress.enabled() {
+                        if done {
+                            progress.finish(snap);
+                        } else {
+                            progress.update_remote(snap, workers);
+                        }
                     }
-                }
-            })
+                },
+                confirmed_terminal,
+            )
             .await?;
         Ok(record)
     }
@@ -514,8 +545,8 @@ impl Remote {
                 let validated = self
                     .call(
                         Method::POST,
-                        "/api/v1/workspaces/validate",
-                        Some(&json!(current)),
+                        "/api/v1/query",
+                        Some(&json!({"sql": "SELECT 1", "dry_run": true, "workspace": current})),
                     )
                     .await?;
                 let mode = validated["default_stage_execution_mode"]
@@ -527,8 +558,8 @@ impl Remote {
             if let Some(spec) = proposed {
                 self.call(
                     Method::POST,
-                    "/api/v1/workspaces/validate",
-                    Some(&json!(&spec)),
+                    "/api/v1/query",
+                    Some(&json!({"sql": "SELECT 1", "dry_run": true, "workspace": &spec})),
                 )
                 .await?;
                 if spec.defaults.catalog != self.workspace.defaults.catalog
@@ -557,7 +588,18 @@ impl Remote {
         inputs: &BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
-        self.submit_detached(sql, inputs, coordinator_id)
+        self.submit_with_inputs_and_idempotency(sql, inputs, coordinator_id, None)
+            .await
+    }
+
+    pub(crate) async fn submit_with_inputs_and_idempotency(
+        &self,
+        sql: &str,
+        inputs: &BTreeMap<String, String>,
+        coordinator_id: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> exn::Result<JobRef, CliError> {
+        self.submit_detached_with_idempotency(sql, inputs, coordinator_id, idempotency_key)
             .await
             .map(|(mut reference, state)| {
                 if let Some(state) = state {
@@ -604,11 +646,23 @@ impl Remote {
     }
 
     /// Submits without waiting and also returns the durable state ID when the server reports one.
+    #[expect(dead_code, reason = "used by unit tests and convenience callers")]
     pub(crate) async fn submit_detached(
         &self,
         sql: &str,
         inputs: &BTreeMap<String, String>,
         coordinator_id: Option<&str>,
+    ) -> exn::Result<(JobRef, Option<String>), CliError> {
+        self.submit_detached_with_idempotency(sql, inputs, coordinator_id, None)
+            .await
+    }
+
+    pub(crate) async fn submit_detached_with_idempotency(
+        &self,
+        sql: &str,
+        inputs: &BTreeMap<String, String>,
+        coordinator_id: Option<&str>,
+        idempotency_key: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
         let (effective_sql, needs_workspace_default) = self.prepare_sql_for_active_catalog(sql);
         let mut body = json!({"sql": effective_sql, "wait_ms": 0});
@@ -621,6 +675,9 @@ impl Remote {
         }
         if !inputs.is_empty() {
             body["inputs"] = json!(inputs);
+        }
+        if let Some(key) = idempotency_key {
+            body["idempotency_key"] = json!(key);
         }
         self.submit_body(body, coordinator_id).await
     }
@@ -676,6 +733,20 @@ impl Remote {
         Ok((reference, state))
     }
 
+    /// Returns true only when the server definitively rejected job submission before creating a job
+    /// (as opposed to a transport, timeout, or 5xx error where server state is unknown).
+    pub(crate) fn is_definite_pre_creation_rejection(err: &CliError) -> bool {
+        matches!(
+            err.code,
+            goose_ir::ErrorCode::InvalidRequest
+                | goose_ir::ErrorCode::InvalidSql
+                | goose_ir::ErrorCode::AccessDenied
+                | goose_ir::ErrorCode::TableNotFound
+                | goose_ir::ErrorCode::Conflict
+                | goose_ir::ErrorCode::QuotaExceeded
+        )
+    }
+
     pub(crate) async fn query_timed_with_inputs(
         &self,
         sql: &str,
@@ -685,12 +756,51 @@ impl Remote {
         out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
-        let submitted = self.submit_with_inputs(sql, inputs, coordinator_id);
+        let mut confirmed_terminal = false;
+        self.query_timed_with_inputs_tracked(
+            sql,
+            inputs,
+            coordinator_id,
+            None,
+            settings,
+            out,
+            interrupt,
+            &mut confirmed_terminal,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal tracked remote query entry point"
+    )]
+    pub(crate) async fn query_timed_with_inputs_tracked(
+        &self,
+        sql: &str,
+        inputs: &BTreeMap<String, String>,
+        coordinator_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+        interrupt: Option<&mut repl::Interrupt>,
+        confirmed_terminal: &mut bool,
+    ) -> exn::Result<Option<f64>, CliError> {
+        *confirmed_terminal = false;
+        let submitted =
+            self.submit_with_inputs_and_idempotency(sql, inputs, coordinator_id, idempotency_key);
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
-            let reference = submitted.await?;
+            let reference = match submitted.await {
+                Ok(reference) => reference,
+                Err(err) => {
+                    if Self::is_definite_pre_creation_rejection(&err) {
+                        *confirmed_terminal = true;
+                    }
+                    return Err(err);
+                }
+            };
             return self
-                .render_waited_job(&reference, Some(sql), settings, out)
+                .render_waited_job_tracked(&reference, Some(sql), settings, out, confirmed_terminal)
                 .await;
         };
         let reference = tokio::select! {
@@ -702,27 +812,41 @@ impl Remote {
                 if let Ok(Ok(reference)) = tokio::time::timeout(
                     std::time::Duration::from_secs(2), &mut submitted
                 ).await {
-                    self.cancel_interrupted_job(&reference).await;
+                    *confirmed_terminal = self.cancel_interrupted_job(&reference).await;
                 }
                 exn::bail!(CliError::interrupted());
             }
-            response = &mut submitted => response?,
+            response = &mut submitted => match response {
+                Ok(reference) => reference,
+                Err(err) => {
+                    if Self::is_definite_pre_creation_rejection(&err) {
+                        *confirmed_terminal = true;
+                    }
+                    return Err(err);
+                }
+            },
         };
 
         tokio::select! {
             biased;
             received = interrupt.recv() => {
                 received?;
-                self.cancel_interrupted_job(&reference).await;
+                *confirmed_terminal = self.cancel_interrupted_job(&reference).await;
                 exn::bail!(CliError::interrupted());
             }
-            result = self.render_waited_job(&reference, Some(sql), settings, out) => result,
+            result = self.render_waited_job_tracked(
+                &reference,
+                Some(sql),
+                settings,
+                out,
+                confirmed_terminal,
+            ) => result,
         }
     }
 
-    async fn cancel_interrupted_job(&self, reference: &JobRef) {
+    async fn cancel_interrupted_job(&self, reference: &JobRef) -> bool {
         let path = format!("/api/v1/jobs/{}", reference.id);
-        let _ = tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.call_on(
                 Method::DELETE,
@@ -731,7 +855,14 @@ impl Remote {
                 reference.coordinator.as_deref(),
             ),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(record)) => matches!(
+                record["state"].as_str(),
+                Some("SUCCEEDED" | "FAILED" | "CANCELLED")
+            ),
+            _ => false,
+        }
     }
 
     pub(crate) async fn execute_structured(

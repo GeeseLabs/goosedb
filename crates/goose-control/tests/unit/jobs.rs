@@ -21,7 +21,6 @@ use std::time::Duration;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::jobs::*;
-use parking_lot::Mutex;
 use serde_json::Value;
 use serde_json::json;
 
@@ -825,115 +824,6 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
         .reserve_for_test(&control, &JobRequest::sql("select 3"), |_| Ok(()))
         .unwrap();
     assert!(admitted.is_some());
-}
-
-#[test]
-fn source_versions_resolve_without_holding_the_shared_job_lock() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
-
-    use goose_io::TableSource;
-
-    // Blocks the first statistics probe after the scan has read data, which is the source
-    // version collection that follows execution.
-    struct GatedSource {
-        table: goose_io::MemoryTableSource,
-        armed: AtomicBool,
-        entered: Mutex<Option<mpsc::Sender<()>>>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-    impl TableSource for GatedSource {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn name(&self) -> &str {
-            self.table.name()
-        }
-        fn schema(&self) -> &goose_ir::Schema {
-            self.table.schema()
-        }
-        fn estimated_size_bytes(&self) -> Option<u64> {
-            self.table.estimated_size_bytes()
-        }
-        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
-            if self.armed.load(Ordering::Acquire)
-                && let Some(entered) = self.entered.lock().take()
-            {
-                let _ = entered.send(());
-                let _ = self.release.lock().recv_timeout(Duration::from_secs(30));
-            }
-            self.table.estimated_row_count()
-        }
-        fn plan_morsels(
-            &self,
-            req: goose_vector::ScanPlanRequest<'_>,
-        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
-        {
-            self.table.plan_morsels(req)
-        }
-        fn read_morsel(
-            &self,
-            morsel: &goose_io::IoMorsel,
-            batch_rows: usize,
-        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
-            self.armed.store(true, Ordering::Release);
-            self.table.read_morsel(morsel, batch_rows)
-        }
-    }
-
-    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
-        "n",
-        goose_ir::DataType::Int64,
-        false,
-    )]);
-    let column = goose_vector::Vector::from_scalars(
-        &goose_ir::DataType::Int64,
-        &[goose_ir::ScalarValue::Int64(7)],
-    )
-    .unwrap();
-    let batch = goose_vector::RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let control = ControlPlane::new(Default::default());
-    control.catalog.register_custom_table(
-        "gated",
-        Arc::new(GatedSource {
-            table: goose_io::MemoryTableSource::new("gated", schema, vec![batch]),
-            armed: AtomicBool::new(false),
-            entered: Mutex::new(Some(entered_tx)),
-            release: Mutex::new(release_rx),
-        }),
-    );
-    let gated = std::thread::spawn({
-        let control = control.clone();
-        move || control.jobs.execute(&control, "SELECT n FROM gated", None)
-    });
-    entered_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("source version collection reached the gate");
-    // Submission, status and cancellation all take the shared job lock.
-    let (probe_tx, probe_rx) = mpsc::channel();
-    std::thread::spawn({
-        let control = control.clone();
-        move || {
-            let other = control
-                .jobs
-                .execute(&control, "SELECT 1", None)
-                .map(|q| q.query_id);
-            let count = control.jobs.active_job_count();
-            let _ = probe_tx.send((other.is_ok(), count));
-        }
-    });
-    let probe = probe_rx.recv_timeout(Duration::from_secs(30));
-    release_tx.send(()).unwrap();
-    assert_eq!(
-        probe.expect("job state stays available while source versions resolve"),
-        (true, 1)
-    );
-    let response = gated.join().unwrap().unwrap();
-    let record = control.jobs.store.get(&response.query_id).unwrap();
-    assert_eq!(record.state, JobState::Succeeded);
-    assert!(record.source_versions.iter().any(|v| v.table == "gated"));
 }
 
 #[test]

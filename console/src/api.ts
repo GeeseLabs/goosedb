@@ -16,22 +16,14 @@ import type {
   JobColumnStatsResponse,
   JobRecord,
   JobsListResponse,
-  LocalFilesResponse,
-  NotebookFileResponse,
-  NotebookListResponse,
-  PutWorkspaceResponse,
   ResultChunkResponse,
   ResultFilterSpec,
   ResultViewQuery,
-  SourceVersionDriftDto,
-  SourceVersionDto,
   StageExecutionMode,
   SqlLocation,
   TableMaintenanceReport,
   WorkerEntry,
   WorkerSlotsResponse,
-  WorkspaceDocumentResponse,
-  WorkspaceValidationResponse,
 } from "./types";
 
 const BEARER_KEY = "goose_console_bearer";
@@ -303,27 +295,8 @@ export const api = {
       signal,
     });
   },
-  getWorkspace(signal?: AbortSignal): Promise<WorkspaceDocumentResponse> {
-    return requestJson("/api/v1/workspace", { signal });
-  },
-  putWorkspace(
-    content: string,
-    expectedEtag: string,
-    options?: { dryRun?: boolean; signal?: AbortSignal },
-  ): Promise<PutWorkspaceResponse> {
-    const query = options?.dryRun ? "?dry_run=true" : "";
-    return requestJson(`/api/v1/workspace${query}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, expected_etag: expectedEtag }),
-      signal: options?.signal,
-    });
-  },
   tables(signal?: AbortSignal): Promise<CatalogView> {
     return requestJson("/api/v1/tables", { signal });
-  },
-  localFiles(signal?: AbortSignal): Promise<LocalFilesResponse> {
-    return requestJson("/api/v1/local-files", { signal });
   },
   tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
     return requestJson(`/api/v1/tables/${encodeURIComponent(name)}`, { signal });
@@ -374,51 +347,6 @@ export const api = {
     const text = await res.text();
     if (!res.ok) throw errorFromResponse(res.status, text);
     return text;
-  },
-  validateWorkspace(dsl: string, signal?: AbortSignal): Promise<WorkspaceValidationResponse> {
-    return requestJson("/api/v1/workspaces/validate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(dsl),
-      signal,
-    });
-  },
-  listNotebooks(signal?: AbortSignal): Promise<NotebookListResponse> {
-    return requestJson("/api/v1/notebooks", { signal });
-  },
-  getNotebook(name: string, signal?: AbortSignal): Promise<NotebookFileResponse> {
-    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, { signal });
-  },
-  saveNotebook(
-    name: string,
-    content: string,
-    signal?: AbortSignal,
-    ifMatch?: string,
-  ): Promise<{ name: string; etag: string; updated_at_ms: number; size_bytes: number }> {
-    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", ...(ifMatch != null && { "If-Match": ifMatch }) },
-      body: JSON.stringify({ content }),
-      signal,
-    });
-  },
-  deleteNotebook(name: string, signal?: AbortSignal, ifMatch?: string): Promise<{ deleted: boolean; name: string }> {
-    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
-      method: "DELETE",
-      headers: ifMatch != null ? { "If-Match": ifMatch } : undefined,
-      signal,
-    });
-  },
-  checkNotebookVersions(
-    body: { workspace?: string; versions: SourceVersionDto[] },
-    signal?: AbortSignal,
-  ): Promise<{ changed: SourceVersionDriftDto[] }> {
-    return requestJson("/api/v1/notebooks/check-versions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
   },
   jobResultRows(
     jobId: string,
@@ -561,11 +489,10 @@ async function poll<T>(request: Promise<T>) {
 }
 
 export async function pollConsole(signal: AbortSignal) {
-  const [health, ready, tables, files, jobs, cluster] = await Promise.all([
+  const [health, ready, tables, jobs, cluster] = await Promise.all([
     poll(api.healthz(signal)),
     poll(api.readyz(signal)),
     poll(api.tables(signal)),
-    poll(api.localFiles(signal)),
     poll(api.jobs(200, signal)),
     poll(api.cluster(signal)),
   ]);
@@ -579,6 +506,6 @@ export async function pollConsole(signal: AbortSignal) {
   } else if (health.data?.status === "ok" && ready.data?.status === "ok") {
     status = "Ready";
   }
-  const hasPayload = [health, ready, tables, files, jobs, cluster].some((result) => result.ok);
-  return { status, hasPayload, tables, files, jobs, cluster };
+  const hasPayload = [health, ready, tables, jobs, cluster].some((result) => result.ok);
+  return { status, hasPayload, tables, jobs, cluster };
 }

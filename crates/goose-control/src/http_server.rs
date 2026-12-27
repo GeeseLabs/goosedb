@@ -39,9 +39,6 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use asyncband::shutdown::ShutdownWatch;
-pub use discovery::LocalDataFile;
-pub use discovery::LocalFilesResponse;
-pub use discovery::scan_local_data_files;
 use router::request_timeout_ms;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -376,21 +373,13 @@ async fn handle_http_connection(
                 }
                 let ka = req.keep_alive;
                 let chunked = req.http_11;
-                let abandon = crate::notebooks::abandons_on_disconnect(&req);
-                let route = box_future(router::route_request_with_peer(
+                let response = box_future(router::route_request_with_peer(
                     req,
                     local,
                     Some(peer),
                     &control,
-                ));
-                let response = if abandon {
-                    match route_unless_disconnected(&stream, route).await {
-                        Some(response) => response,
-                        None => return Ok(()),
-                    }
-                } else {
-                    route.await
-                };
+                ))
+                .await;
                 (response, ka, chunked)
             }
             Ok(Ok(None)) => return Ok(()),
@@ -451,26 +440,6 @@ async fn handle_http_connection(
             return Ok(());
         }
     }
-}
-
-/// Drives `route` until it completes or the peer closes its side of the connection. A dropped
-/// route releases its request-scoped work; the caller then closes the connection.
-async fn route_unless_disconnected(
-    stream: &TcpStream,
-    route: impl std::future::Future<Output = HttpOut>,
-) -> Option<HttpOut> {
-    let mut route = std::pin::pin!(route);
-    let mut probe = [0u8; 1];
-    tokio::select! {
-        response = &mut route => return Some(response),
-        // Pipelined bytes are the next request, not a disconnect.
-        peeked = stream.peek(&mut probe) => {
-            if !matches!(peeked, Ok(n) if n > 0) {
-                return None;
-            }
-        }
-    }
-    Some(route.await)
 }
 
 #[cfg(feature = "test-utils")]

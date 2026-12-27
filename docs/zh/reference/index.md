@@ -75,7 +75,7 @@ goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
 
 | 页面 | 涵盖内容 |
 | --- | --- |
-| [HTTP API、Prometheus 指标与控制台 (EN)](/reference/api/protocols-and-console) | `/api/v1/query`、`/api/v1/jobs`（控制面、流式 `/results`、`/profile`）、`/api/v1/workspace`、`/api/v1/uploads`、`/metrics` 与四工作区 Web Console（`SQL ⌘1`、`Jobs ⌘2`、`Cluster ⌘3`、`Profile ⌘4`）。 |
+| [HTTP API、Prometheus 指标与控制台 (EN)](/reference/api/protocols-and-console) | `/api/v1/query`、`/api/v1/jobs`（控制面、流式 `/results`、`/profile`）、`/api/v1/uploads`、`/api/v1/cluster`、`/metrics` 与四工作区 Web Console（`SQL ⌘1`、`Jobs ⌘2`、`Cluster ⌘3`、`Profile ⌘4`）。 |
 | [Profile 格式（`goose-profile-v1`）](./profile-format.md) | 标准 `.gprof.jsonl` NDJSON 剖析格式、4 阶段确定性体积压缩（默认 `16 MiB` / 上限 `64 MiB`）、SQL 脱敏与 CLI/HTTP 导出。 |
 
 ```sh

@@ -289,9 +289,7 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 
 Use `goose serve --workspace s3://bucket/config/Goosefile.toml --watch` to load a shared workspace. The same options work with `goose ui` and `goose flock up`. For private objects, set `GOOSE_WORKSPACE_AUTH_FILE` to a local Goosefile with a scoped credential for the object.
 
-GooseDB polls remote objects every five seconds and local files every 500 ms. A matching ETag skips parsing and reload. Remote documents require a strong ETag and cannot include files, read host credentials or register local paths.
-
-Administrators can edit a writable workspace through `/api/v1/workspace`. Send the ETag returned by GET as `expected_etag`. If another writer wins, PUT returns HTTP 409. Fetch the latest version and reapply your edits. Backends without conditional writes are read-only.
+GooseDB polls remote objects every five seconds and local files every 500 ms. A matching ETag skips parsing and reload. Remote documents require a strong ETag and cannot include files, read host credentials or register local paths. Trigger an explicit reload at any time via `POST /api/v1/cluster/reload` or `SIGHUP`.
 
 | Flag | Alias / Env Var | TOML Key | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -305,7 +303,7 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--insecure-no-auth` | `GOOSE_INSECURE_NO_AUTH` | — | `false` | Allow unauthenticated non-loopback listening (logs a startup warning). |
 | `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` | Permit local filesystem reads outside declared mounts. |
 | `--grant <MODE:URI>` | `GOOSE_GRANTS` | `[server].grants` | `[]` | Repeatable storage prefix confinement grant (`<r\|m\|rw>:<path-or-uri>`, e.g. `rw:s3://bucket/prefix/*`). |
-| `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Restrict SQL and API access to read-only queries and disable client workspace/notebook writes. |
+| `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Restrict SQL and API access to read-only queries and disable client workspace overrides. |
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
 | `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`/`direct_tcp`, or `object-store`/`object_store`. |
 | `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
@@ -321,11 +319,11 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--result-cache-bytes <SIZE>` | `GOOSE_RESULT_CACHE_BYTES` | `[server].result_cache_bytes` | `64MiB`, at most `1/16` of the memory limit | Coordinator memory for repeated query results. `0` disables the cache. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
-| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
+| `--idle-exit <DURATION>` | `--idle-exit-secs` / `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[server].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[server].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. The estimate discounts row groups that joins with small build sides prune, and semi joins that stop early. |
 
-Low-level tuning flags (`--shuffle-*`, `--max-cell-input-*`, `--scale-out-threshold`, `--max-local-scan`, `--result-cache-bytes`, `--cache-*`, `--drain-timeout`, `--idle-exit`, etc.) are progressively disclosed: omitted from short `-h` help, shown under **Advanced Tuning** in `--help`, and configurable via `goose.toml` or `GOOSE_*` env vars.
+Low-level tuning flags (`--shuffle-*`, `--max-input-*`, `--scale-out-threshold`, `--max-local-scan`, `--result-cache-bytes`, `--cache-*`, `--drain-timeout`, `--idle-exit`, etc.) are progressively disclosed: omitted from short `-h` help, shown under **Advanced Tuning** in `--help`, and configurable via `goose.toml` or `GOOSE_*` env vars.
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
 
@@ -425,7 +423,7 @@ Unknown TOML sections and keys fail validation immediately with migration hints 
 | `[client]` | `catalog`, `workspace`, `connect`, `format`, `ascii`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `timing`, `ai_cmd`, `max_rows`, `null_value`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `show_types`, `max_col_width`, `float_digits` |
 | `[connection.<name>]` | `endpoint`, `token_file` (resolved relative to the declaring TOML file) |
 | `[execution]` | `threads`, `memory_limit`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `timeout`, `max_scan`, `stage_execution_mode` (`"auto"` \| `"interactive"` \| `"batch"`) |
-| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `grants`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_compression`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit`, `scale_out_threshold`, `max_local_scan` |
+| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `grants`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_compression`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_input_rows`, `max_input`, `result_cache_bytes`, `drain_timeout`, `idle_exit`, `scale_out_threshold`, `max_local_scan` |
 | `[auth]` | `token_file`, `cluster_token_file`, `cluster_token_files`, `tokens` (`scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim`, plus inline catalog access policies (`default_deny` and `[auth.catalogs.<name>]` with `public`, `allow_roles`, `maintain_roles`, `write_roles`) |
 
 ## Output Formats & Exit Codes

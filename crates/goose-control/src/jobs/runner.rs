@@ -275,6 +275,7 @@ impl JobManager {
         let scopes = &control.principal.scopes;
 
         let mut checks = Vec::with_capacity(statements.len());
+        let mut mutating_count = 0usize;
         for &(offset, statement) in &statements {
             if let Err(error) = goose_sql::validate_sql_syntax(statement)
                 && !goose_sql::mutates_temp_tables(statement)
@@ -282,6 +283,7 @@ impl JobManager {
                 let primary = error.span.map(|s| bound.original_span(s.offset(offset)));
                 return Err(invalid_job_syntax(statement, &req.sql, primary).into());
             }
+            control.validate_stateless_sql(statement)?;
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();
             let is_maintain = !read_only
                 && matches!(
@@ -322,7 +324,15 @@ impl JobManager {
             } else if !scopes.contains("query:write") {
                 return Err(ControlError::access_denied("Requires query:write").into());
             }
+            if !read_only {
+                mutating_count += 1;
+            }
             checks.push(read_only);
+        }
+        if mutating_count > 1 {
+            exn::bail!(ControlError::invalid_sql(
+                "Multi-statement scripts may contain at most one mutating DML/DDL statement per non-transactional job; submit independent idempotent jobs or orchestrate with GooseFlow",
+            ));
         }
         if control.catalog.read_session().is_read_only() && checks.contains(&false) {
             exn::bail!(ControlError::access_denied("Workspace is read-only"));
@@ -408,6 +418,12 @@ impl JobManager {
         {
             let session = &mut control.catalog.write_state().session;
             session.set_write_origin(req.write_origin.clone());
+            session.set_iceberg_idempotency_key(
+                req.idempotency_key
+                    .as_deref()
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned),
+            );
             if let Some(mode) = req.stage_execution_mode {
                 session.set_stage_execution_mode(mode);
             }
@@ -761,20 +777,6 @@ impl JobManager {
             id,
             keep: false,
         };
-        // Source versions may stat remote objects and hash local files. Resolve them before
-        // taking the state lock shared by every tenant's submit, cancel, wait and status call.
-        let source_versions = match &result {
-            Ok((q, _, _)) if q.committed || !flag.load(Ordering::Acquire) => {
-                let input_aliases: std::collections::BTreeSet<String> =
-                    req.inputs.keys().cloned().collect();
-                crate::notebooks::collect_source_versions(
-                    control,
-                    q.referenced_tables.as_deref().unwrap_or_default(),
-                    &input_aliases,
-                )
-            }
-            _ => Vec::new(),
-        };
         // Cleanup and failure publication must outlive the query deadline.
         drop(deadline_scope);
         let _publishing = publish_lock.lock();
@@ -847,7 +849,6 @@ impl JobManager {
                 r.profile = q.profile.clone();
                 r.explain_text = q.explain_text.clone();
                 r.result_uri = uri;
-                r.source_versions = source_versions;
                 r.finish_succeeded();
                 Ok(q)
             }

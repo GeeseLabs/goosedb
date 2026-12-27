@@ -100,6 +100,7 @@ pub use self::types::default_max_queued_jobs;
 pub(crate) use self::types::is_stream_result_mode;
 pub(crate) use self::types::normalize_result_mode;
 pub(crate) use self::types::parse_remote_workspace;
+pub use self::uploads::StreamingSha256;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::now_epoch_ms;
@@ -704,9 +705,18 @@ impl JobManager {
     }
 
     pub async fn wait(&self, id: &str, timeout: Duration) -> Option<JobRecord> {
+        self.wait_optional(id, Some(timeout)).await
+    }
+
+    pub async fn wait_optional(&self, id: &str, timeout: Option<Duration>) -> Option<JobRecord> {
         let done = self.active.lock().get(id).map(|a| a.done.clone());
         if let Some(done) = done {
-            let _ = tokio::time::timeout(timeout, done.wait()).await;
+            match timeout {
+                Some(limit) => {
+                    let _ = tokio::time::timeout(limit, done.wait()).await;
+                }
+                None => done.wait().await,
+            }
         }
         self.store.get(id).map(|job| self.live_record(job))
     }

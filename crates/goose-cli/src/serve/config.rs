@@ -59,9 +59,8 @@ pub struct ResolvedServeConfig {
     pub job_store_tier: goose_control::JobStoreTier,
     pub(super) default_timeout_ms: Option<u64>,
     pub(super) default_max_scan_bytes: Option<u64>,
-    pub(super) max_cell_input_rows: Option<usize>,
-    pub(super) max_cell_input_bytes: Option<usize>,
-    pub(super) notebooks_dir: Option<PathBuf>,
+    pub(super) max_input_rows: Option<usize>,
+    pub(super) max_input_bytes: Option<usize>,
     pub(super) drain_timeout: Duration,
     pub idle_exit: Option<Duration>,
     pub bearer: Option<String>,
@@ -276,32 +275,27 @@ pub fn resolve_serve_config(
         file.execution.max_scan,
     )?
     .map(ByteSize::as_u64);
-    let max_cell_input_rows = resolve_usize(
-        args.max_cell_input_rows,
-        "GOOSE_MAX_CELL_INPUT_ROWS",
-        file.server.max_cell_input_rows,
+    let max_input_rows = resolve_usize(
+        args.max_input_rows,
+        "GOOSE_MAX_INPUT_ROWS",
+        file.server.max_input_rows,
     )?;
-    if max_cell_input_rows == Some(0) {
+    if max_input_rows == Some(0) {
         exn::bail!(CliError::invalid_arg(
-            "max-cell-input-rows must be greater than zero"
+            "max-input-rows must be greater than zero"
         ));
     }
-    let max_cell_input_bytes = resolve_size(
-        args.max_cell_input_bytes,
-        "GOOSE_MAX_CELL_INPUT_BYTES",
-        file.server.max_cell_input,
+    let max_input_bytes = resolve_size(
+        args.max_input_bytes,
+        "GOOSE_MAX_INPUT_BYTES",
+        file.server.max_input,
     )?
     .map(|b| usize::try_from(b.as_u64()).unwrap_or(usize::MAX));
-    if max_cell_input_bytes == Some(0) {
+    if max_input_bytes == Some(0) {
         exn::bail!(CliError::invalid_arg(
-            "max-cell-input-bytes must be greater than zero"
+            "max-input-bytes must be greater than zero"
         ));
     }
-    let notebooks_dir = args
-        .notebooks_dir
-        .clone()
-        .or_else(|| config::non_empty_env("GOOSE_NOTEBOOKS_DIR").map(PathBuf::from))
-        .or_else(|| file.server.notebooks_dir.clone());
 
     let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
@@ -350,9 +344,8 @@ pub fn resolve_serve_config(
         job_store_tier,
         default_timeout_ms,
         default_max_scan_bytes,
-        max_cell_input_rows,
-        max_cell_input_bytes,
-        notebooks_dir,
+        max_input_rows,
+        max_input_bytes,
         drain_timeout,
         idle_exit,
         cluster_tokens: cluster_tokens(args, &file.auth)?,
@@ -399,9 +392,8 @@ pub(super) struct StartupServeSnapshot {
     job_store_tier: goose_control::JobStoreTier,
     default_timeout_ms: Option<u64>,
     default_max_scan_bytes: Option<u64>,
-    effective_max_cell_input_rows: usize,
-    effective_max_cell_input_bytes: usize,
-    notebooks_dir: Option<PathBuf>,
+    effective_max_input_rows: usize,
+    effective_max_input_bytes: usize,
     drain_timeout: Duration,
     idle_exit: Option<Duration>,
     threads: Option<usize>,
@@ -437,13 +429,12 @@ impl StartupServeSnapshot {
             job_store_tier: resolved.job_store_tier,
             default_timeout_ms: resolved.default_timeout_ms,
             default_max_scan_bytes: resolved.default_max_scan_bytes,
-            effective_max_cell_input_rows: resolved
-                .max_cell_input_rows
+            effective_max_input_rows: resolved
+                .max_input_rows
                 .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
-            effective_max_cell_input_bytes: resolved
-                .max_cell_input_bytes
+            effective_max_input_bytes: resolved
+                .max_input_bytes
                 .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
-            notebooks_dir: resolved.notebooks_dir.clone(),
             drain_timeout: resolved.drain_timeout,
             idle_exit: resolved.idle_exit,
             threads: resolved.common_threads,
@@ -486,9 +477,8 @@ impl StartupServeSnapshot {
         check!(job_store_tier, "server.job_store_tier");
         check!(default_timeout_ms, "execution.timeout");
         check!(default_max_scan_bytes, "execution.max_scan");
-        check!(effective_max_cell_input_rows, "limits.max_cell_input_rows");
-        check!(effective_max_cell_input_bytes, "limits.max_cell_input");
-        check!(notebooks_dir, "server.notebooks_dir");
+        check!(effective_max_input_rows, "server.max_input_rows");
+        check!(effective_max_input_bytes, "server.max_input");
         check!(drain_timeout, "server.drain_timeout");
         check!(idle_exit, "server.idle_exit");
         check!(threads, "execution.threads");

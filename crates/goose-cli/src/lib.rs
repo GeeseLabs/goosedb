@@ -28,6 +28,7 @@ mod flock;
 mod inspect;
 mod job;
 mod job_ref;
+mod local_scan;
 mod mcp;
 mod output;
 mod platform;

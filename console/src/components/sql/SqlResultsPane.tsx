@@ -1,8 +1,8 @@
-import { ChevronDown, Cpu, Download, FileSpreadsheet, Play } from "lucide-react";
+import { ChevronDown, Cpu, Download, Play } from "lucide-react";
 import mascotStandby from "../../assets/mascot-builder-standby.webp";
 import { fmtBytes, fmtMs, fmtNum, SQL_SNIPPETS, statePillTone, type SqlSnippet } from "../../lib/format";
-import { buildLocalFileSelectSql, summarizeExecutionTelemetry } from "../../lib/localFiles";
-import type { JobRecord, LocalFilesResponse, ResultViewQuery, SandboxPosture } from "../../types";
+import { summarizeExecutionTelemetry } from "../../lib/telemetry";
+import type { JobRecord, ResultViewQuery, SandboxPosture } from "../../types";
 import { ColumnStatsPanel } from "../ColumnStatsPanel";
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../ProfileDag";
 import { ResultGrid } from "../ResultGrid";
@@ -31,9 +31,7 @@ interface SqlResultsPaneProps {
   onJumpToLine: (line: number) => void;
   onRunAllStatements: () => void;
   onApplyQuickTemplate: (snippet: SqlSnippet, runImmediately: boolean) => void;
-  localFiles?: LocalFilesResponse | null;
   sandbox?: SandboxPosture | null;
-  onLoadAndRunSql?: (sql: string) => void;
   modKey: string;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
@@ -63,9 +61,7 @@ export function SqlResultsPane({
   onJumpToLine,
   onRunAllStatements,
   onApplyQuickTemplate,
-  localFiles,
   sandbox,
-  onLoadAndRunSql,
   modKey,
   onToast,
 }: SqlResultsPaneProps) {
@@ -85,7 +81,6 @@ export function SqlResultsPane({
   );
 
   const quickTemplates = SQL_SNIPPETS.filter((s) => QUICK_START_IDS.includes(s.id));
-  const quickLocalFiles = (localFiles?.files ?? []).slice(0, 4);
   const telemetry = summarizeExecutionTelemetry(inspectJob, sandbox);
 
   const dockTabsLeft = (
@@ -482,24 +477,6 @@ export function SqlResultsPane({
                   Press <span className="pill">{modKey} + Enter</span> to run the active statement or selection, or{" "}
                   <span className="pill">Shift + {modKey} + Enter</span> to run all statements.
                 </div>
-                {quickLocalFiles.length > 0 && onLoadAndRunSql && (
-                  <div className="mt-1 flex max-w-[640px] flex-wrap items-center justify-center gap-2">
-                    {quickLocalFiles.map((file) => (
-                      <button
-                        key={file.path}
-                        className="soft-btn soft-btn-outlined !h-7 !px-2.5 !text-[11.5px]"
-                        title={`Query ${file.rel_path} (${fmtBytes(file.size_bytes)})`}
-                        onClick={() => onLoadAndRunSql(buildLocalFileSelectSql(file.path))}
-                      >
-                        <FileSpreadsheet size={11} />
-                        <span className="mono max-w-[180px] truncate">{file.name}</span>
-                        <span className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
-                          {file.kind.toUpperCase()}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   {quickTemplates.map((tpl) => (
                     <button

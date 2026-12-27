@@ -75,8 +75,6 @@ pub struct ControlPlaneConfig {
     /// meets or exceeds this threshold emit a structured warning and increment
     /// `goose_slow_queries_total`.
     pub slow_query_threshold_ms: Option<u64>,
-    /// Optional local directory exposed to the workbench file browser (`GET /api/v1/local-files`).
-    pub local_files_root: Option<PathBuf>,
     /// Bounded memory result cache for deterministic read-only queries.
     pub result_cache: ResultCacheConfig,
     /// Port of the PostgreSQL protocol listener, which binds the HTTP listener's address.
@@ -135,7 +133,6 @@ impl Default for ControlPlaneConfig {
             spill_dir: None,
             remote_spill_uri: None,
             slow_query_threshold_ms: None,
-            local_files_root: None,
             result_cache: ResultCacheConfig::default(),
             pg_port: None,
         }

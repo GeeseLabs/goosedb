@@ -47,7 +47,6 @@ mod local_admission;
 pub mod metrics;
 #[cfg(not(feature = "test-utils"))]
 mod metrics;
-pub mod notebooks;
 pub mod pgwire;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -74,7 +73,7 @@ pub mod worker_bootstrap;
 #[cfg(not(feature = "test-utils"))]
 mod worker_bootstrap;
 pub mod worker_channel;
-pub mod workspace_api;
+pub mod workspace_source;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,9 +158,6 @@ pub use http_protocol::http_post_json;
 pub use http_protocol::http_request;
 pub(crate) use http_protocol::http_request_with_timeout;
 pub use http_server::HttpControlServer;
-pub use http_server::LocalDataFile;
-pub use http_server::LocalFilesResponse;
-pub use http_server::scan_local_data_files;
 pub use jobs::AuthState;
 pub use jobs::BearerToken;
 pub use jobs::ClusterTokens;
@@ -176,8 +172,7 @@ pub use jobs::JobState;
 pub use jobs::JobStore;
 pub use jobs::JobStoreTier;
 pub use jobs::MemoryJobStore;
-pub use notebooks::SourceVersionDriftDto;
-pub use notebooks::SourceVersionDto;
+pub use jobs::StreamingSha256;
 pub use pgwire::PgWireServer;
 pub use pool::PoolConfig;
 pub use pool::PoolGuard;
@@ -190,19 +185,12 @@ pub use worker_bootstrap::discover_worker_bootstrap;
 pub use worker_bootstrap::format_host_port;
 pub use worker_bootstrap::is_usable_advertise_ip;
 pub use worker_bootstrap::parse_coordinator_urls;
-pub use workspace_api::LocalWorkspaceSource;
-pub use workspace_api::PutWorkspaceRequest;
-pub use workspace_api::PutWorkspaceResponse;
-pub use workspace_api::REDACTED_SECRET_PLACEHOLDER;
-pub use workspace_api::RemoteWorkspaceSource;
-pub use workspace_api::WorkspaceCandidateCheck;
-pub use workspace_api::WorkspaceChangeDto;
-pub use workspace_api::WorkspaceDocumentResponse;
-pub use workspace_api::WorkspaceLoad;
-pub use workspace_api::WorkspaceSource;
-pub use workspace_api::WorkspaceSourceDocument;
-pub use workspace_api::WorkspaceValidator;
-pub use workspace_api::workspace_sha256_hex;
+pub use workspace_source::LocalWorkspaceSource;
+pub use workspace_source::RemoteWorkspaceSource;
+pub use workspace_source::WorkspaceLoad;
+pub use workspace_source::WorkspaceSource;
+pub use workspace_source::WorkspaceSourceDocument;
+pub use workspace_source::workspace_sha256_hex;
 
 #[derive(Clone)]
 pub(crate) enum ReloadHandler {
@@ -223,8 +211,6 @@ pub struct ControlPlane {
     pub catalog: ControlCatalog,
     pub(crate) request_generation: Option<ServerGeneration>,
     pub(crate) reloader: Option<ReloadHandler>,
-    pub(crate) workspace_profile: Option<String>,
-    pub(crate) workspace_validator: Option<Arc<WorkspaceValidator>>,
     pub(crate) reload_lock: Arc<parking_lot::Mutex<Option<WorkspaceSourceDocument>>>,
     pub(crate) operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     pub(crate) table_authorizer: Option<Arc<dyn TableAuthorizer>>,
@@ -245,7 +231,6 @@ pub struct ControlPlane {
     pub spill_dir: Option<PathBuf>,
     pub remote_spill_uri: Option<String>,
     pub slow_query_threshold_ms: Option<u64>,
-    pub local_files_root: Option<PathBuf>,
     pub(crate) pg_port: Option<u16>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
     pub(crate) shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,

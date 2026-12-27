@@ -6,9 +6,6 @@ export function getConsoleCapabilities(sandbox?: SandboxPosture | null) {
   return {
     canMutate,
     canDrainWorkers: canMutate,
-    canEditNotebooks: canMutate && sandbox?.notebooks_enabled !== false,
-    canOverrideWorkspace: canMutate,
-    canEditServerWorkspace: canMutate,
     jobStoreTierLabel: sandbox?.job_store_tier ?? "unknown",
   };
 }

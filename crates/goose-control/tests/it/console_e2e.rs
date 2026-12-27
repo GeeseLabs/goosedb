@@ -236,6 +236,11 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
     for retired in [
         "/api/v1/query",
         "/api/v1/functions",
+        "/api/v1/notebooks",
+        "/api/v1/workspace",
+        "/api/v1/workspaces/validate",
+        "/api/v1/local-files",
+        "workspace-drawer",
         "/column-stats",
         "/api/v1/explain",
         "/api/v1/pgo",
@@ -288,7 +293,9 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "cmdk-modal",
         "cmdk-input",
         "cmdk-list",
-        "workspace-drawer",
+        "btn-import-sql",
+        "btn-export-sql",
+        "data-write-origin",
         "auth-dialog",
         "auth-form",
         "auth-token",
@@ -307,7 +314,6 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "data-job-prev",
         "data-job-next",
         "goose.connect(\"",
-        "Open workspace",
         "OPTIMIZE TABLE",
         "managed_memory_bytes",
         "managed_memory_limit_bytes",
@@ -383,9 +389,8 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
                     "scratch_enabled": false,
                     "job_store_tier": "memory",
                     "object_cache_enabled": false,
-                    "max_cell_input_rows": 1_000_000,
-                    "max_cell_input_bytes": 134_217_728,
-                    "notebooks_enabled": false,
+                    "max_input_rows": 1_000_000,
+                    "max_input_bytes": 134_217_728,
                 })
             );
         }
@@ -462,9 +467,8 @@ async fn console_reports_the_coordinators_scoped_sandbox_settings() {
             "scratch_enabled": true,
             "job_store_tier": "memory",
             "object_cache_enabled": true,
-            "max_cell_input_rows": 1_000_000,
-            "max_cell_input_bytes": 134_217_728,
-            "notebooks_enabled": false,
+            "max_input_rows": 1_000_000,
+            "max_input_bytes": 134_217_728,
         })
     );
     http_server.stop().await;
@@ -591,35 +595,35 @@ token.literal="fixture""#,
 }
 
 #[tokio::test]
-async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
+async fn dry_run_query_validates_stateless_workspace_overlay_and_validate_route_is_404() {
     let control = ControlPlane::new(ControlPlaneConfig::default());
     let http_server = crate::common::TestHttpServer::start(control).await;
-    let url = format!("{}/api/v1/workspaces/validate", http_server.url());
+    let validate_url = format!("{}/api/v1/workspaces/validate", http_server.url());
+    let query_url = format!("{}/api/v1/query", http_server.url());
 
-    let dsl = r#"[catalogs.lake]
-type="directory"
-uri="s3://demo-bucket/warehouse"
-[catalogs.tpch]
+    let gone = http_post_json(&validate_url, &json!({})).await.unwrap();
+    assert_eq!(gone.status, 404);
+
+    let dsl = r#"[catalogs.tpch]
 type="sample"
 dataset="tpch""#;
-    let ok = http_post_json(&url, &json!(dsl)).await.unwrap();
+    let ok = http_post_json(
+        &query_url,
+        &json!({ "sql": "SELECT 1", "dry_run": true, "workspace": dsl }),
+    )
+    .await
+    .unwrap();
     assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
     let body: Value = serde_json::from_slice(&ok.body).unwrap();
-    assert_eq!(body["declarations"], 2);
-    assert_eq!(
-        body["plan"]["mounts"][0]["uri"],
-        "s3://demo-bucket/warehouse"
-    );
-    assert_eq!(body["plan"]["mounts"][1]["name"], "tpch");
-    assert!(
-        body["formatted"]
-            .as_str()
-            .unwrap()
-            .contains("[catalogs.lake]")
-    );
-    let bad = http_post_json(&url, &json!("mount = broken"))
-        .await
-        .unwrap();
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["default_stage_execution_mode"], "auto");
+
+    let bad = http_post_json(
+        &query_url,
+        &json!({ "sql": "SELECT 1", "dry_run": true, "workspace": "mount = broken" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(bad.status, 400);
 
     http_server.stop().await;

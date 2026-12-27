@@ -29,8 +29,6 @@ use crate::ControlPlane;
 #[derive(Serialize)]
 struct LocalEngineStatus {
     threads: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_files_root: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,9 +51,8 @@ struct SandboxPosture {
     scratch_enabled: bool,
     pub job_store_tier: String,
     object_cache_enabled: bool,
-    max_cell_input_rows: usize,
-    max_cell_input_bytes: usize,
-    notebooks_enabled: bool,
+    max_input_rows: usize,
+    max_input_bytes: usize,
 }
 
 impl SandboxPosture {
@@ -81,9 +78,8 @@ impl SandboxPosture {
             scratch_enabled: control.spill_dir.is_some(),
             job_store_tier: job.job_store_tier.as_str().into(),
             object_cache_enabled: goose_io::caching::process_cache().is_some(),
-            max_cell_input_rows: job.max_input_rows,
-            max_cell_input_bytes: job.max_input_bytes,
-            notebooks_enabled: job.notebooks_dir.is_some(),
+            max_input_rows: job.max_input_rows,
+            max_input_bytes: job.max_input_bytes,
         }
     }
 }
@@ -128,58 +124,6 @@ struct HeartbeatRequest {
     shuffle_reservoir: Option<crate::cluster::WorkerShuffleReservoirStats>,
 }
 
-pub(super) async fn get_workspace(control: &ControlPlane) -> HttpOut {
-    let ctrl = control.clone();
-    match spawn_checked("Read workspace task failed", move || {
-        crate::workspace_api::get_workspace(&ctrl)
-    })
-    .await
-    {
-        Ok(doc) => {
-            let out = HttpOut::json(200, &doc);
-            if doc.etag.is_empty() {
-                out
-            } else {
-                out.with_header("ETag", format!("\"{}\"", doc.etag))
-            }
-        }
-        Err(error) => HttpOut::error(&error),
-    }
-}
-
-pub(super) async fn put_workspace(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
-    let dry_run = match req.query.get("dry_run").map(String::as_str) {
-        None => false,
-        Some("true" | "1") => true,
-        Some("false" | "0") => false,
-        Some(_) => {
-            return HttpOut::error(&ControlError::invalid_request(
-                "Invalid dry_run query parameter; expected true or false",
-            ));
-        }
-    };
-    let parsed: crate::workspace_api::PutWorkspaceRequest = match parse_json(&req.body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let ctrl = control.clone();
-    match spawn_checked("Save workspace task failed", move || {
-        crate::workspace_api::put_workspace(&ctrl, parsed, dry_run)
-    })
-    .await
-    {
-        Ok(res) => {
-            let out = HttpOut::json(200, &res);
-            if res.etag.is_empty() {
-                out
-            } else {
-                out.with_header("ETag", format!("\"{}\"", res.etag))
-            }
-        }
-        Err(error) => HttpOut::error(&error),
-    }
-}
-
 pub(super) async fn cluster_reload(req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     if !req.body.is_empty()
         && serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
@@ -203,13 +147,7 @@ pub(super) fn cluster_status(control: &ControlPlane) -> HttpOut {
             cluster: control.cluster.snapshot(&control.mode),
             cache: control.cache_stats(),
             sandbox: SandboxPosture::from_control(control),
-            local_engine: LocalEngineStatus {
-                threads,
-                local_files_root: control
-                    .local_files_root
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
-            },
+            local_engine: LocalEngineStatus { threads },
         },
     )
 }

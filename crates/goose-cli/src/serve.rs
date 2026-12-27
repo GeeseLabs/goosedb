@@ -37,7 +37,6 @@ pub use self::config::parse_shuffle_compression_env;
 pub use self::config::resolve_serve_config;
 pub(crate) use self::reload::ReloadWatchSpec;
 use self::reload::attach_reloader;
-use self::reload::default_notebooks_dir;
 pub(crate) use self::reload::reload_workspace_blocking;
 use self::reload::serve_workspace;
 use self::reload::spawn_auto_compact;
@@ -161,9 +160,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     };
     let workspace_path =
         workspace::location(args.workspace.clone(), server_file.server.workspace, false)?;
-    let binding =
-        crate::workspace::ServerWorkspace::open(workspace_path.as_deref(), resolved.read_only)
-            .await?;
+    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref()).await?;
     let (spec, memory) = serve_workspace(
         binding.snapshot(),
         &args,
@@ -203,16 +200,12 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         goose_io::DiskSpillRuntime::reclaim_orphans(dir)
             .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;
     }
-    let control = binding.attach(ControlPlane::new(config), args.profile.as_deref());
+    let control = binding.attach(ControlPlane::new(config));
 
     let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved);
     let watch_enabled = args.watch;
     let extra_paths = watch_extra_paths(&args.files);
 
-    let notebooks_dir = resolved
-        .notebooks_dir
-        .clone()
-        .or_else(|| default_notebooks_dir(workspace_path.as_deref()));
     let mut jobs = goose_control::JobOptions {
         authenticator,
         insecure_no_auth: insecure,
@@ -221,12 +214,11 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         default_max_scan_bytes: resolved.default_max_scan_bytes,
         max_upload_bytes: args.max_upload_bytes.map(|size| size.0),
         max_input_rows: resolved
-            .max_cell_input_rows
+            .max_input_rows
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
         max_input_bytes: resolved
-            .max_cell_input_bytes
+            .max_input_bytes
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
-        notebooks_dir,
         history_dir: args.history_dir.clone(),
         scratch_dir: resolved.scratch_dir.clone(),
         state_uri: resolved.state_uri.clone(),

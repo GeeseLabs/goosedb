@@ -2,7 +2,6 @@ import { Copy, RefreshCw, Terminal } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { api, type CoordinatorStatus } from "../api";
 import { CacheSummaryCard } from "../components/cluster/CacheSummaryCard";
-import { WorkspaceConfigCard } from "../components/cluster/WorkspaceConfigCard";
 import {
   computeCacheHitPct,
   PerWorkerTimeSeriesChart,
@@ -194,11 +193,6 @@ export function ClusterPage({
                         Queued queries <b>{fmtNum(metrics.queued_queries)}</b>
                       </span>
                     )}
-                    {cluster.local_engine?.local_files_root && (
-                      <span>
-                        Mount <b>{cluster.local_engine.local_files_root}</b>
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
@@ -366,6 +360,11 @@ export function ClusterPage({
                   <span className="pill">Timeout {fmtMs(sb.default_timeout_ms)}</span>
                 )}
                 {sb && (
+                  <span className="pill">
+                    Max Input {fmtNum(sb.max_input_rows)} rows / {fmtBytes(sb.max_input_bytes)}
+                  </span>
+                )}
+                {sb && (
                   <span className="pill">{sb.local_path_confinement ? "Paths Confined" : "Local Paths Open"}</span>
                 )}
               </div>
@@ -404,19 +403,25 @@ export function ClusterPage({
                   Reload from Disk
                 </button>
               </div>
+              {reloadRestartFields.length > 0 && (
+                <div
+                  className="mt-2 rounded px-3 py-2 text-[11.5px]"
+                  style={{ background: "var(--warn-soft)", color: "var(--warn-text)" }}
+                >
+                  Restart required for startup-only settings: {reloadRestartFields.join(", ")}
+                </div>
+              )}
+              {reloadWarnings.length > 0 && (
+                <div
+                  className="mt-2 rounded px-3 py-2 text-[11.5px]"
+                  style={{ background: "var(--warn-soft)", color: "var(--warn-text)" }}
+                >
+                  {reloadWarnings.join(" · ")}
+                </div>
+              )}
             </details>
           </>
         )}
-
-        <WorkspaceConfigCard
-          authEpoch={authEpoch}
-          canReload={canReload}
-          externalRestartFields={reloadRestartFields}
-          externalWarnings={reloadWarnings}
-          onReloadCluster={handleClusterReload}
-          onClusterChanged={onReload}
-          onToast={onToast}
-        />
 
         {/* Merged Object Cache Card */}
         <CacheSummaryCard cache={cluster?.cache ?? null} />

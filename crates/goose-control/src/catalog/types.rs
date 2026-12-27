@@ -375,6 +375,17 @@ impl TableRecord {
         self.revision.clone()
     }
 
+    #[cfg(feature = "test-utils")]
+    pub fn registration_fingerprint_for_test(&self) -> String {
+        match &self.registration {
+            Registration::Parquet { files, .. } => format!("parquet:{files:?}"),
+            Registration::Iceberg { metadata, .. } => {
+                format!("iceberg:{:?}:{metadata:?}", self.snapshot_id)
+            }
+            _ => format!("{}:{}:{:?}", self.kind.as_str(), self.revision, self.paths),
+        }
+    }
+
     pub fn pinned_snapshot_id(&self) -> Option<i64> {
         match &self.registration {
             Registration::Iceberg { pinned, .. } => *pinned,

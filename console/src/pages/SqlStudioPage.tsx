@@ -1,7 +1,5 @@
-import { FolderOpen, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
-import { NotebookCellsView } from "../components/NotebookCells";
 import { QueryError } from "../components/QueryError";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
 import { TableSummaryPanel } from "../components/TableSummaryPanel";
@@ -21,8 +19,6 @@ import {
   type SucceededStatementResult,
   type TabExecutionState,
 } from "../components/sql/types";
-import { useSqlNotebook } from "../components/sql/useSqlNotebook";
-import { WorkspaceDrawer } from "../components/sql/WorkspaceDrawer";
 import { makeEditorIssue } from "../lib/editorIssue";
 import { downloadBlob, fmtMs, quoteIdent, type SqlSnippet } from "../lib/format";
 import { getConsoleCapabilities } from "../lib/posture";
@@ -40,12 +36,10 @@ import type {
   CatalogView,
   FieldDto,
   JobRecord,
-  LocalFilesResponse,
   ResultViewQuery,
   SandboxPosture,
   SqlLocation,
   StageExecutionMode,
-  WorkspacePlan,
 } from "../types";
 
 export type { SqlDockTab, SqlWorksheetTab };
@@ -54,7 +48,7 @@ interface SqlStudioPageProps {
   tabs: SqlWorksheetTab[];
   activeTabId: string;
   onSelectTab: (id: string) => void;
-  onAddTab: () => void;
+  onAddTab: (initialSql?: string, title?: string) => void;
   onRenameTab: (id: string, nextTitle: string) => void;
   onDuplicateTab: (id: string) => void;
   onCloseTab: (id: string) => void;
@@ -63,13 +57,7 @@ interface SqlStudioPageProps {
   importedJob: JobRecord | null;
   importedDockTab: SqlDockTab | null;
   onClearImportedJob: () => void;
-  workspace: string;
-  onWorkspaceChange: (next: string) => void;
-  workspaceOpen: boolean;
-  onWorkspaceOpenChange: (open: boolean) => void;
   catalog: CatalogView | null;
-  localFiles?: LocalFilesResponse | null;
-  onRefreshLocalFiles?: () => void;
   jobs: JobRecord[];
   sandbox: SandboxPosture | null;
   authEpoch: number;
@@ -91,13 +79,7 @@ export function SqlStudioPage({
   importedJob,
   importedDockTab,
   onClearImportedJob,
-  workspace: workspaceText,
-  onWorkspaceChange,
-  workspaceOpen,
-  onWorkspaceOpenChange,
   catalog,
-  localFiles,
-  onRefreshLocalFiles,
   jobs,
   sandbox,
   authEpoch,
@@ -105,15 +87,14 @@ export function SqlStudioPage({
   onNavigateJobs,
   onJobFinished,
 }: SqlStudioPageProps) {
-  const { canMutate, canOverrideWorkspace, canEditNotebooks } = getConsoleCapabilities(sandbox);
-  const workspace = canOverrideWorkspace ? workspaceText : "";
+  const { canMutate } = getConsoleCapabilities(sandbox);
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const sql = activeTab?.sql ?? "";
 
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const [selection, setSelection] = useState<{ from: number; to: number }>({ from: 0, to: 0 });
 
-  // Collapsible left sidebar (Catalog / Notebooks / Saved / History)
+  // Collapsible left sidebar (Catalog / Saved / History)
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [explorerTab, setExplorerTab] = useState<ExplorerTab>("catalog");
   const [explorerFilter, setExplorerFilter] = useState("");
@@ -127,16 +108,6 @@ export function SqlStudioPage({
   const [exportOpen, setExportOpen] = useState(false);
   const [activeResultView, setActiveResultView] = useState<ResultViewQuery | null>(null);
   const [savedQueries, setSavedQueries] = useState<SavedQueryItem[]>(readSavedQueries);
-
-  // Workspace drawer state
-  const [wsStatus, setWsStatus] = useState<{ text: string; tone: "ok" | "err" | "" }>({
-    text: "Ephemeral tab workspace",
-    tone: "",
-  });
-  const [workspacePlan, setWsPlan] = useState<WorkspacePlan | null>(null);
-  const wsPlan = canOverrideWorkspace ? workspacePlan : null;
-  const [wsFormatted, setWsFormatted] = useState<string | null>(null);
-  const [wsPlanOpen, setWsPlanOpen] = useState(false);
 
   // Splitters & Table Inspector state
   const [manualEditorPx, setManualEditorPx] = useState<number | null>(null);
@@ -166,26 +137,6 @@ export function SqlStudioPage({
   const [elapsedMs, setElapsedMs] = useState(0);
   const running = runningTabId !== null;
   const runGateRef = useRef(new RunGate());
-
-  const notebook = useSqlNotebook({
-    activeTabId,
-    activeTabTitle: activeTab.title,
-    sql,
-    workspace,
-    stageMode: currentTabState.stageMode,
-    currentTabState,
-    catalog,
-    wsPlan,
-    sandbox,
-    authEpoch,
-    canOverrideWorkspace,
-    canEditNotebooks,
-    onSqlChange,
-    onWorkspaceChange,
-    onRenameTab,
-    onJobFinished,
-    onToast,
-  });
 
   const closeWorkbenchMenus = useCallback(() => {
     for (const menu of document.querySelectorAll<HTMLDetailsElement>(".workbench-menu[open]")) {
@@ -402,25 +353,6 @@ export function SqlStudioPage({
         }
       }
     }
-    if (wsPlan?.mounts.length) {
-      for (const mount of wsPlan.mounts) {
-        const list = map.get("workspace") ?? [];
-        const fq = `workspace.${mount.name}`;
-        if (!list.some((x) => x.fq === fq)) {
-          list.push({
-            name: mount.name,
-            fq,
-            namespace: "workspace",
-            kind: mount.kind,
-            location: mount.uri,
-            paths: mount.tables?.map((t) => `${mount.name}.${t}`) ?? [],
-            partitionBy: [],
-            fields: [],
-          });
-          map.set("workspace", list);
-        }
-      }
-    }
     const q = explorerFilter.trim().toLowerCase();
     return Array.from(map.entries())
       .map(([ns, items]) => ({
@@ -435,7 +367,7 @@ export function SqlStudioPage({
         ),
       }))
       .filter((g) => g.items.length > 0);
-  }, [catalog, wsPlan, explorerFilter]);
+  }, [catalog, explorerFilter]);
 
   const activeInspectedTable = useMemo<TableSummaryTarget | null>(() => {
     if (!inspectedTable) return null;
@@ -576,7 +508,6 @@ export function SqlStudioPage({
         lastSucceeded: runSequence.length > 1 ? null : p.lastSucceeded,
       }));
 
-      const wsTrim = workspace.trim();
       let lastOk: SucceededStatementResult | null = null;
 
       try {
@@ -600,7 +531,6 @@ export function SqlStudioPage({
             let job = await api.submitJob(
               {
                 sql: querySql,
-                workspace: wsTrim ? wsTrim : undefined,
                 wait_ms: 0,
                 params: paramsPayload,
                 stage_execution_mode:
@@ -703,7 +633,6 @@ export function SqlStudioPage({
       activeTabId,
       sql,
       selection,
-      workspace,
       currentTabState.params,
       currentTabState.limits,
       currentTabState.stageMode,
@@ -726,29 +655,6 @@ export function SqlStudioPage({
       onJobFinished();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Cancel failed", "err");
-    }
-  }
-
-  async function handleInspectWorkspace(showPlan: boolean) {
-    const trimmed = workspace.trim();
-    if (!trimmed) {
-      setWsStatus({ text: "Workspace is empty", tone: "" });
-      setWsPlan(null);
-      setWsFormatted(null);
-      setWsPlanOpen(false);
-      return;
-    }
-    try {
-      const res = await api.validateWorkspace(trimmed);
-      setWsStatus({ text: `OK · ${res.declarations} declarations`, tone: "ok" });
-      setWsPlan(res.plan ?? null);
-      setWsFormatted(res.formatted ?? null);
-      setWsPlanOpen(showPlan && Boolean(res.plan));
-    } catch (err) {
-      setWsStatus({ text: err instanceof Error ? err.message : "Check failed", tone: "err" });
-      setWsPlan(null);
-      setWsFormatted(null);
-      setWsPlanOpen(false);
     }
   }
 
@@ -785,7 +691,7 @@ export function SqlStudioPage({
   function handleSaveCurrentQuery() {
     const body = sql.trim();
     if (!body) {
-      onToast("Nothing to save in active worksheet.", "warn");
+      onToast("Nothing to save in active scratchpad.", "warn");
       return;
     }
     const title = activeTab?.title || `Query ${savedQueries.length + 1}`;
@@ -800,6 +706,29 @@ export function SqlStudioPage({
       setSavedQueries((prev) => [{ id: `sq-${now}`, title, sql: body, updatedAtMs: now }, ...prev]);
       onToast(`Saved "${title}" to Saved Queries`);
     }
+  }
+
+  function handleExportSqlFile() {
+    const safeTitle = (activeTab?.title || "query")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "query";
+    const filename = safeTitle.endsWith(".sql") ? safeTitle : `${safeTitle}.sql`;
+    downloadBlob(new Blob([sql], { type: "application/sql;charset=utf-8" }), filename);
+    onToast(`Exported ${filename}`);
+  }
+
+  function handleImportSqlFile(file: File) {
+    file
+      .text()
+      .then((text) => {
+        const title = file.name.replace(/\.(sql|txt)$/i, "") || file.name;
+        onAddTab(text, title);
+        onToast(`Imported ${file.name}`);
+      })
+      .catch((err) => {
+        onToast(err instanceof Error ? err.message : "Failed to import SQL file", "err");
+      });
   }
 
   function handleExportSavedQueries() {
@@ -863,8 +792,7 @@ export function SqlStudioPage({
   );
   const sqlLineCount = Math.max(1, sql.split("\n").length);
   const issueLines = currentTabState.issue?.document === sql ? 2 : 0;
-  const workspaceHeight = canOverrideWorkspace ? (wsPlanOpen ? 260 : 164) : 38;
-  const extraChromePx = (workspaceOpen ? workspaceHeight : 0) + (detectedParams.length > 0 ? 38 : 0);
+  const extraChromePx = detectedParams.length > 0 ? 38 : 0;
   const autoEditorBodyPx = hasVisibleResult
     ? Math.min(240, Math.max(66, (sqlLineCount + issueLines) * 22 + 30))
     : Math.min(300, Math.max(150, Math.max(6, sqlLineCount + issueLines) * 22 + 24));
@@ -877,7 +805,7 @@ export function SqlStudioPage({
       className="flex h-full w-full gap-2 overflow-hidden p-2"
       style={{ background: "var(--bg)" }}
     >
-      {/* Collapsible Left Sidebar: Catalog / Notebooks / Saved / History */}
+      {/* Collapsible Left Sidebar: Catalog / Saved / History */}
       {explorerOpen && (
         <CatalogSidebar
           tab={explorerTab}
@@ -885,8 +813,6 @@ export function SqlStudioPage({
           filter={explorerFilter}
           onFilterChange={setExplorerFilter}
           catalogGroups={catalogGroups}
-          localFiles={localFiles}
-          onRefreshLocalFiles={onRefreshLocalFiles}
           collapsedNs={collapsedNs}
           onToggleNs={(ns) => setCollapsedNs((prev) => ({ ...prev, [ns]: !prev[ns] }))}
           expandedTables={expandedTables}
@@ -899,15 +825,6 @@ export function SqlStudioPage({
           }}
           onLoadSql={(nextSql) => onSqlChange(nextSql)}
           onRunSql={(nextSql) => void executeQuery("run", nextSql)}
-          canOverrideWorkspace={canOverrideWorkspace}
-          onOpenWorkspace={() => onWorkspaceOpenChange(true)}
-          notebooksEnabled={notebook.notebooksEnabled}
-          canEditNotebooks={canEditNotebooks}
-          serverNotebooks={notebook.serverNotebooks}
-          onOpenServerNotebook={(name) => void notebook.handleOpenServerNotebook(name)}
-          onDeleteServerNotebook={(name) => void notebook.handleDeleteServerNotebook(name)}
-          onNewNotebook={notebook.openNotebookMode}
-          onRefreshNotebooks={() => void notebook.refreshServerNotebooks()}
           savedQueries={filteredSavedQueries}
           onSaveCurrentQuery={handleSaveCurrentQuery}
           onExportSavedQueries={handleExportSavedQueries}
@@ -923,23 +840,17 @@ export function SqlStudioPage({
         />
       )}
 
-      {/* Main Split SQL Workbench */}
+      {/* Main Split SQL Scratchpad */}
       <div ref={splitContainerRef} className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div
-          className="nb-card nb-card-overflow shrink-0"
-          style={notebook.notebookMode ? undefined : { height: editorCardHeightPx }}
-        >
+        <div className="nb-card nb-card-overflow shrink-0" style={{ height: editorCardHeightPx }}>
           <SqlToolbar
             tabs={tabs}
             activeTabId={activeTabId}
             onSelectTab={onSelectTab}
-            onAddTab={onAddTab}
+            onAddTab={() => onAddTab()}
             onRenameTab={onRenameTab}
             onDuplicateTab={onDuplicateTab}
-            onCloseTab={(id) => {
-              if (tabs.length > 1) notebook.closeNotebook(id);
-              onCloseTab(id);
-            }}
+            onCloseTab={onCloseTab}
             explorerOpen={explorerOpen}
             onToggleExplorer={() => setExplorerOpen((v) => !v)}
             templatesOpen={templatesOpen}
@@ -957,56 +868,22 @@ export function SqlStudioPage({
             activeLimitsCount={activeLimitsCount}
             onLimitsChange={(next) => updateTabState(activeTabId, (p) => ({ ...p, limits: next }))}
             sandbox={sandbox}
-            canOverrideWorkspace={canOverrideWorkspace}
-            workspaceActive={Boolean(workspace.trim())}
-            workspaceOpen={workspaceOpen}
-            onToggleWorkspace={() => {
-              onWorkspaceOpenChange(!workspaceOpen);
-              closeWorkbenchMenus();
-            }}
             stageMode={currentTabState.stageMode}
             onStageModeChange={(mode: StageExecutionMode) =>
               updateTabState(activeTabId, (p) => ({ ...p, stageMode: mode }))
             }
             onSaveCurrentQuery={handleSaveCurrentQuery}
+            onExportSqlFile={handleExportSqlFile}
+            onImportSqlFile={handleImportSqlFile}
             hasProfile={Boolean(activeJob?.profile)}
             onInspectProfile={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }))}
             onExplain={() => void executeQuery("explain")}
             onRunAsync={() => void executeQuery("async")}
             onRun={() => void executeQuery("run")}
-            onRunAllNotebook={() => void notebook.runAllNotebookCells()}
             onCancel={() => void handleCancel()}
-            notebookMode={notebook.notebookMode}
             running={running}
             modKey={modKey}
             onCloseMenus={closeWorkbenchMenus}
-          />
-
-          <WorkspaceDrawer
-            open={workspaceOpen}
-            onOpenChange={onWorkspaceOpenChange}
-            canOverrideWorkspace={canOverrideWorkspace}
-            workspace={workspace}
-            onWorkspaceChange={onWorkspaceChange}
-            wsStatus={wsStatus}
-            wsPlan={wsPlan}
-            wsFormatted={wsFormatted}
-            wsPlanOpen={wsPlanOpen}
-            onInspectWorkspace={(showPlan) => void handleInspectWorkspace(showPlan)}
-            onFormatApply={() => {
-              if (wsFormatted) {
-                onWorkspaceChange(wsFormatted);
-                setWsFormatted(null);
-              }
-            }}
-            onClearWorkspace={() => {
-              onWorkspaceChange("");
-              setWsPlan(null);
-              setWsFormatted(null);
-              setWsPlanOpen(false);
-              setWsStatus({ text: "Cleared", tone: "" });
-            }}
-            onHidePlan={() => setWsPlanOpen(false)}
           />
 
           {/* Auto-Detected $param Parameter Bar */}
@@ -1069,134 +946,57 @@ export function SqlStudioPage({
             </div>
           )}
 
-          {!notebook.notebookMode && (
-            <>
-              <div className="min-h-0 flex-1 overflow-hidden rounded-b-[5px]">
-                <SqlEditor
-                  ref={editorRef}
-                  value={sql}
-                  issue={currentTabState.issue?.document === sql ? currentTabState.issue : null}
-                  onChange={onSqlChange}
-                  onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
-                  onSelectionChange={setSelection}
-                  catalog={catalog}
-                />
-              </div>
-              <QueryError state={currentTabState} sql={sql} sandbox={sandbox} />
-            </>
-          )}
-        </div>
-
-        {notebook.notebookMode ? (
-          <div className="mt-2 min-h-0 flex-1 overflow-y-auto pr-0.5">
-            <NotebookCellsView
-              cells={notebook.allNotebookCells}
-              cellStates={notebook.cellStates}
-              analyses={notebook.notebookAnalyses}
-              focusCellId={notebook.focusCellId}
+          <div className="min-h-0 flex-1 overflow-hidden rounded-b-[5px]">
+            <SqlEditor
+              ref={editorRef}
+              value={sql}
+              issue={currentTabState.issue?.document === sql ? currentTabState.issue : null}
+              onChange={onSqlChange}
+              onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
+              onSelectionChange={setSelection}
               catalog={catalog}
-              sandbox={sandbox}
-              modKey={modKey}
-              notebookName={notebook.notebookName}
-              notebookTitle={notebook.notebookTitle}
-              serverNotebooks={notebook.serverNotebooks}
-              notebooksEnabled={notebook.notebooksEnabled}
-              versionDrifts={notebook.activeVersionDrifts}
-              onChangeNotebookTitle={notebook.setNotebookTitle}
-              onChangeNotebookName={notebook.setNotebookName}
-              onSaveNotebook={() => void notebook.handleSaveNotebook()}
-              onExportNotebookFile={notebook.handleExportNotebookFile}
-              onImportNotebookFile={notebook.handleImportNotebookFile}
-              onOpenServerNotebook={(name) => void notebook.handleOpenServerNotebook(name)}
-              onDeleteServerNotebook={(name) => void notebook.handleDeleteServerNotebook(name)}
-              onRefreshServerNotebooks={() => void notebook.refreshServerNotebooks()}
-              onDismissVersionDrifts={notebook.dismissVersionDrifts}
-              onChangeCellSql={notebook.handleChangeNotebookCellSql}
-              onChangeCellName={notebook.handleChangeNotebookCellName}
-              onRunCell={(id) => void notebook.runNotebookCell(id, false)}
-              onRunCellWithUpstream={(id) => void notebook.runNotebookCell(id, true)}
-              onCancelCell={notebook.handleCancelNotebookCell}
-              onRunAllCells={() => void notebook.runAllNotebookCells()}
-              onRunStaleCells={() => void notebook.runStaleNotebookCells()}
-              onAddCell={notebook.handleAddCell}
-              onMoveCell={notebook.handleMoveNotebookCell}
-              onDeleteCell={notebook.handleDeleteNotebookCell}
-              onExportCsv={(jobId, view, schema) => void handleExportJob(jobId, "csv", view, schema)}
-              onToast={onToast}
             />
           </div>
-        ) : (
-          <>
-            <div
-              className={`split-handle ${draggingSplit ? "dragging" : ""}`}
-              onMouseDown={() => setDraggingSplit(true)}
-              onDoubleClick={() => setManualEditorPx(null)}
-              title="Drag to resize editor and output (double-click to auto-fit)"
-            />
+          <QueryError state={currentTabState} sql={sql} sandbox={sandbox} />
+        </div>
 
-            <SqlResultsPane
-              dockTab={currentTabState.dockTab}
-              onDockTabChange={(dockTab) => updateTabState(activeTabId, (p) => ({ ...p, dockTab }))}
-              activeJob={activeJob}
-              displayJob={displayJob}
-              running={running}
-              elapsedMs={elapsedMs}
-              runError={currentTabState.runError}
-              inlineIssueVisible={inlineIssueVisible}
-              failedStatement={currentTabState.failedStatement}
-              lastSucceeded={currentTabState.lastSucceeded}
-              activeTabTitle={activeTab?.title}
-              ranAtMs={currentTabState.ranAtMs}
-              resultStale={resultStale}
-              activeResultView={activeResultView}
-              onResultViewChange={setActiveResultView}
-              exportOpen={exportOpen}
-              onToggleExport={() => setExportOpen((v) => !v)}
-              onCloseExport={() => setExportOpen(false)}
-              onExport={(fmt) => void handleExport(fmt)}
-              onJumpToLine={(line) => editorRef.current?.jumpToLine(line)}
-              onRunAllStatements={() => void executeQuery("run", undefined, true)}
-              onApplyQuickTemplate={(tpl, runNow) => applySnippet(tpl, runNow)}
-              localFiles={localFiles}
-              sandbox={sandbox}
-              onLoadAndRunSql={(nextSql) => {
-                onSqlChange(nextSql);
-                void executeQuery("run", nextSql);
-              }}
-              modKey={modKey}
-              onToast={onToast}
-            />
+        <div
+          className={`split-handle ${draggingSplit ? "dragging" : ""}`}
+          onMouseDown={() => setDraggingSplit(true)}
+          onDoubleClick={() => setManualEditorPx(null)}
+          title="Drag to resize editor and output (double-click to auto-fit)"
+        />
 
-            {sandbox?.notebooks_enabled !== false && (
-              <div className="add-cell-strip flex items-center gap-2">
-                <button
-                  id="btn-add-cell"
-                  className="add-cell-btn"
-                  disabled={!canEditNotebooks}
-                  title={canEditNotebooks ? "Convert tab into a multi-cell notebook" : "Disabled in read-only mode"}
-                  onClick={() => notebook.handleAddCell("sql")}
-                >
-                  <Plus size={12} />
-                  Add cell
-                </button>
-                <button
-                  id="btn-open-notebook"
-                  className="add-cell-btn"
-                  onClick={notebook.openNotebookMode}
-                >
-                  <FolderOpen size={12} />
-                  Notebook
-                  {notebook.notebooksEnabled && notebook.serverNotebooks.length > 0
-                    ? ` (${notebook.serverNotebooks.length})`
-                    : ""}
-                </button>
-              </div>
-            )}
-          </>
-        )}
+        <SqlResultsPane
+          dockTab={currentTabState.dockTab}
+          onDockTabChange={(dockTab) => updateTabState(activeTabId, (p) => ({ ...p, dockTab }))}
+          activeJob={activeJob}
+          displayJob={displayJob}
+          running={running}
+          elapsedMs={elapsedMs}
+          runError={currentTabState.runError}
+          inlineIssueVisible={inlineIssueVisible}
+          failedStatement={currentTabState.failedStatement}
+          lastSucceeded={currentTabState.lastSucceeded}
+          activeTabTitle={activeTab?.title}
+          ranAtMs={currentTabState.ranAtMs}
+          resultStale={resultStale}
+          activeResultView={activeResultView}
+          onResultViewChange={setActiveResultView}
+          exportOpen={exportOpen}
+          onToggleExport={() => setExportOpen((v) => !v)}
+          onCloseExport={() => setExportOpen(false)}
+          onExport={(fmt) => void handleExport(fmt)}
+          onJumpToLine={(line) => editorRef.current?.jumpToLine(line)}
+          onRunAllStatements={() => void executeQuery("run", undefined, true)}
+          onApplyQuickTemplate={(tpl, runNow) => applySnippet(tpl, runNow)}
+          sandbox={sandbox}
+          modKey={modKey}
+          onToast={onToast}
+        />
       </div>
 
-      {/* Right Slide-Over Table Inspector (reusing TableSummaryPanel) */}
+      {/* Right Slide-Over Table Inspector */}
       {activeInspectedTable && (
         <>
           <div
@@ -1207,7 +1007,7 @@ export function SqlStudioPage({
           />
           <TableSummaryPanel
             target={activeInspectedTable}
-            workspace={workspace}
+            workspace=""
             authEpoch={authEpoch}
             widthPx={summaryPanelWidth}
             maxScanBytes={effectiveMaxScanBytes}

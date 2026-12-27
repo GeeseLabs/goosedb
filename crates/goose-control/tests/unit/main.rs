@@ -12,14 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../it/common"]
 mod common {
-    #[expect(
-        dead_code,
-        reason = "shared mock S3 harness used by notebook unit tests"
-    )]
-    pub mod mock_s3;
-
     pub fn workspace(dsl: &str) -> goose_io::workspace::WorkspaceSpec {
         goose_io::workspace::WorkspaceSpec::parse(dsl).unwrap()
     }
@@ -38,12 +31,12 @@ mod http_server_deadlines;
 mod http_server_discovery;
 mod http_server_jobs;
 mod http_server_query;
+mod job_inputs;
 mod jobs;
 mod jobs_live;
 mod jobs_results;
 mod local_admission;
 mod metrics;
-mod notebooks;
 mod planning;
 mod pool;
 mod routing;

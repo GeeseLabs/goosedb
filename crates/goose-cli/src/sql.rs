@@ -43,6 +43,7 @@ use self::copy_upload::parse_inputs;
 use self::copy_upload::release;
 use self::copy_upload::stage;
 use self::copy_upload::stage_typed_csv_as_parquet;
+use self::copy_upload::upload_commit_idempotency_key;
 pub use self::local::LocalSql;
 use self::workbench::run_interactive_repl;
 use self::workbench::run_interactive_repl_with_startup;
@@ -198,14 +199,33 @@ pub(crate) async fn run_sql_with_upload(
                 )
             })?
         };
+        let mut release_on_err = true;
         let result = async {
-            stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
-            remote
-                .submit_detached(&submit_sql, &parsed_inputs, coordinator_id.as_deref())
+            let upload_digests =
+                stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
+            let idempotency_key =
+                upload_commit_idempotency_key(&submit_sql, &parsed_inputs, &upload_digests, 0);
+            match remote
+                .submit_detached_with_idempotency(
+                    &submit_sql,
+                    &parsed_inputs,
+                    coordinator_id.as_deref(),
+                    idempotency_key.as_deref(),
+                )
                 .await
+            {
+                Ok(submitted) => {
+                    release_on_err = false;
+                    Ok(submitted)
+                }
+                Err(err) => {
+                    release_on_err = client::Remote::is_definite_pre_creation_rejection(&err);
+                    Err(err)
+                }
+            }
         }
         .await;
-        if result.is_err() {
+        if result.is_err() && release_on_err {
             release(&remote, &parsed_inputs, coordinator_id.as_deref()).await;
         }
         let (reference, state_id) =
@@ -278,7 +298,7 @@ pub(crate) async fn run_sql_with_upload(
                 .is_empty()
         };
         if stdin_empty && (!stdout_is_tty || !stdin_is_tty) {
-            let scan = goose_control::scan_local_data_files(dir);
+            let scan = crate::local_scan::scan_local_data_files(dir);
             if !scan.files.is_empty() || stdin_is_tty {
                 return crate::cli::render_dir_inventory(&scan, &mode);
             }
@@ -323,6 +343,7 @@ pub(crate) async fn run_sql_with_upload(
             let mut interrupt = repl::Interrupt::new()?;
             let mut upload_format = format;
             let mut _typed_stage: Vec<tempfile::NamedTempFile> = Vec::new();
+            let mut safe_to_release = true;
             let result = async {
                 if let Some(quoted_target) = copy_append_target
                     && let Some(fmt @ ("csv" | "tsv")) = format
@@ -346,34 +367,58 @@ pub(crate) async fn run_sql_with_upload(
                         upload_format = Some("parquet");
                     }
                 }
-                tokio::select! {
+                let upload_digests = tokio::select! {
                     biased;
                     received = interrupt.recv() => {
                         received?;
                         exn::bail!(CliError::interrupted());
                     }
                     result = stage(&remote, &mut parsed_inputs, &mut coordinator_id, upload_format) => result?,
-                }
+                };
+                // Once uploads are staged and job execution begins, only delete staged uploads
+                // after every submitted job reaches a confirmed terminal state (or definite 4xx
+                // pre-creation rejection). Unknown transport/timeout errors leave the staged
+                // upload intact until TTL expiry so in-flight or retried jobs can read it.
+                safe_to_release = false;
                 let mut out = io::BufWriter::new(io::stdout());
-                for range in statements {
-                    let elapsed = remote
-                        .query_timed_with_inputs(
-                            &sql[range.clone()],
+                for (stmt_index, range) in statements.into_iter().enumerate() {
+                    let stmt_sql = &sql[range.clone()];
+                    let idempotency_key = upload_commit_idempotency_key(
+                        stmt_sql,
+                        &parsed_inputs,
+                        &upload_digests,
+                        stmt_index,
+                    );
+                    let mut confirmed_terminal = false;
+                    let elapsed = match remote
+                        .query_timed_with_inputs_tracked(
+                            stmt_sql,
                             &parsed_inputs,
                             coordinator_id.as_deref(),
+                            idempotency_key.as_deref(),
                             &mode,
                             &mut out,
                             Some(&mut interrupt),
+                            &mut confirmed_terminal,
                         )
                         .await
-                        .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
+                    {
+                        Ok(elapsed) => elapsed,
+                        Err(e) => {
+                            safe_to_release = confirmed_terminal;
+                            return Err(CliError::at_source(e, sql, range.clone(), &source_name));
+                        }
+                    };
                     out.flush().map_err(CliError::from_output)?;
                     mode.report_time(elapsed)?;
                 }
+                safe_to_release = true;
                 Ok(())
             }
             .await;
-            release(&remote, &parsed_inputs, coordinator_id.as_deref()).await;
+            if safe_to_release {
+                release(&remote, &parsed_inputs, coordinator_id.as_deref()).await;
+            }
             return result;
         }
         if let Some(sql) = script.as_deref()

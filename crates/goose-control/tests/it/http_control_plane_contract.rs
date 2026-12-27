@@ -1059,6 +1059,7 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
     assert!(endpoints.contains_key("describe"));
     assert!(!endpoints.contains_key("sample"));
     assert!(!endpoints.contains_key("functions"));
+    assert!(!endpoints.contains_key("local_files"));
 
     // 2. Submit a job so we have a valid job_id for result route checks.
     let (status, job) = post_json(
@@ -1083,7 +1084,7 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
     let page: Value = serde_json::from_slice(&get_results.body).unwrap();
     assert_eq!(page["rows"], json!([[1, "ok"]]));
 
-    // 4. All 4 retired specialized routes return HTTP 404 with unified `not_found` envelope.
+    // 4. All retired specialized & workbench routes return HTTP 404 with unified `not_found`.
     for (method, path, body) in [
         (
             "GET",
@@ -1101,6 +1102,32 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
             format!("/api/v1/jobs/{job_id}/column-stats"),
             Some(b"{}".as_slice()),
         ),
+        ("GET", "/api/v1/local-files".to_owned(), None),
+        ("GET", "/api/v1/workspace".to_owned(), None),
+        (
+            "PUT",
+            "/api/v1/workspace".to_owned(),
+            Some(b"{}".as_slice()),
+        ),
+        (
+            "POST",
+            "/api/v1/workspaces/validate".to_owned(),
+            Some(b"{}".as_slice()),
+        ),
+        ("GET", "/api/v1/notebooks".to_owned(), None),
+        ("GET", "/api/v1/notebooks/".to_owned(), None),
+        ("GET", "/api/v1/notebooks/a.goose.sql".to_owned(), None),
+        (
+            "PUT",
+            "/api/v1/notebooks/a.goose.sql".to_owned(),
+            Some(br#"{"content":"SELECT 1"}"#.as_slice()),
+        ),
+        ("DELETE", "/api/v1/notebooks/a.goose.sql".to_owned(), None),
+        (
+            "POST",
+            "/api/v1/notebooks/check-versions".to_owned(),
+            Some(b"{}".as_slice()),
+        ),
     ] {
         let headers = if body.is_some() {
             &[("Content-Type", "application/json")][..]
@@ -1113,6 +1140,525 @@ async fn retired_specialized_routes_return_404_while_get_results_remains_intact(
         assert_eq!(resp.status, 404, "{method} {path}");
         let err: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(err["error"]["code"], "not_found", "{method} {path}: {err}");
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn uploads_compute_sha256_verify_header_and_discard_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            std::sync::Arc::new(goose_control::MemoryJobStore::new(16)),
+            goose_control::JobOptions {
+                scratch_dir: Some(scratch.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+    let payload = b"id,name\n1,alpha\n2,beta\n";
+    let expected_sha = {
+        let mut h = goose_control::StreamingSha256::new();
+        h.update(payload);
+        h.finalize_hex()
+    };
+
+    // 1. Upload without X-Content-SHA256 still returns computed 64-hex sha256.
+    let created = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=csv"),
+        Some(payload),
+        &[("Content-Type", "text/csv")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.status, 201);
+    let body: Value = serde_json::from_slice(&created.body).unwrap();
+    assert_eq!(body["sha256"], expected_sha);
+    let upl_id = body["upload_id"].as_str().unwrap().to_owned();
+    let del = http_request(
+        "DELETE",
+        &format!("{base}/api/v1/uploads/{upl_id}"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(del.status, 204);
+
+    // 2. Exact match with lowercase and uppercase X-Content-SHA256 succeeds and returns lowercase.
+    for hdr in [expected_sha.clone(), expected_sha.to_ascii_uppercase()] {
+        let resp = http_request(
+            "POST",
+            &format!("{base}/api/v1/uploads?format=csv"),
+            Some(payload),
+            &[("Content-Type", "text/csv"), ("X-Content-SHA256", &hdr)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.status,
+            201,
+            "{hdr}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["sha256"], expected_sha);
+        let id = parsed["upload_id"].as_str().unwrap();
+        assert_eq!(
+            http_request("DELETE", &format!("{base}/api/v1/uploads/{id}"), None, &[])
+                .await
+                .unwrap()
+                .status,
+            204
+        );
+    }
+
+    // 3. Malformed X-Content-SHA256 -> 400 invalid_request.
+    for bad in ["", "not-hex", "deadbeef", &"z".repeat(64)] {
+        let resp = http_request(
+            "POST",
+            &format!("{base}/api/v1/uploads?format=csv"),
+            Some(payload),
+            &[("Content-Type", "text/csv"), ("X-Content-SHA256", bad)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 400, "bad={bad:?}");
+        let err: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_request");
+    }
+
+    // 4. Valid 64-hex mismatch -> 422 Unprocessable Entity and staged file discarded before
+    //    publish.
+    let wrong_sha = "0".repeat(64);
+    assert_ne!(wrong_sha, expected_sha);
+    let mismatch = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=csv"),
+        Some(payload),
+        &[
+            ("Content-Type", "text/csv"),
+            ("X-Content-SHA256", &wrong_sha),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mismatch.status,
+        422,
+        "{}",
+        String::from_utf8_lossy(&mismatch.body)
+    );
+    let err: Value = serde_json::from_slice(&mismatch.body).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_request");
+    let uploads_dir = scratch.join("uploads");
+    if uploads_dir.exists() {
+        let mut entries = std::fs::read_dir(&uploads_dir).unwrap();
+        assert!(
+            entries.all(|e| e.unwrap().file_name() == ".owner.lock"),
+            "mismatched upload leaked files into {}",
+            uploads_dir.display()
+        );
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_sync_waits_for_completion_by_default_and_honors_explicit_wait_ms() {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    use goose_io::TableSource;
+    use parking_lot::Mutex;
+
+    struct GatedSource {
+        inner: goose_io::MemoryTableSource,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TableSource for GatedSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &goose_ir::Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            self.inner.estimated_row_count()
+        }
+        fn plan_morsels(
+            &self,
+            req: goose_vector::ScanPlanRequest<'_>,
+        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
+        {
+            self.inner.plan_morsels(req)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &goose_io::IoMorsel,
+            batch_rows: usize,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
+            if let Some(tx) = self.entered.lock().take() {
+                let _ = tx.send(());
+                let _ = self.release.lock().recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.read_morsel(morsel, batch_rows)
+        }
+    }
+
+    let make_source = || {
+        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+            "v",
+            goose_ir::DataType::Int64,
+            false,
+        )]);
+        let col = goose_vector::Vector::from_scalars(
+            &goose_ir::DataType::Int64,
+            &[goose_ir::ScalarValue::Int64(99)],
+        )
+        .unwrap();
+        let batch = goose_vector::RowVector::new(Arc::new(schema.clone()), vec![col]).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let src = Arc::new(GatedSource {
+            inner: goose_io::MemoryTableSource::new("gated", schema, vec![batch]),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        (src, entered_rx, release_tx)
+    };
+
+    // 1. Explicit `wait_ms: 0` on `/api/v1/query` returns 202 Accepted while running.
+    let control_async = ControlPlane::new(Default::default());
+    let (src1, entered1, release1) = make_source();
+    control_async.catalog.register_custom_table("gated", src1);
+    let srv1 = TestHttpServer::start(control_async).await;
+    let url1 = format!("{}/api/v1/query", srv1.url());
+    let (status, accepted) = post_json(
+        &url1,
+        &json!({ "sql": "SELECT v FROM gated", "wait_ms": 0 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    assert!(accepted["job_id"].is_string(), "{accepted}");
+    assert!(accepted["next"]["url"].is_string(), "{accepted}");
+    let _ = entered1.recv_timeout(Duration::from_secs(5));
+    let _ = release1.send(());
+    srv1.stop().await;
+
+    // 2. Omitted `wait_ms` waits synchronously until execution finishes and returns 200 OK.
+    let control_sync = ControlPlane::new(Default::default());
+    let (src2, entered2, release2) = make_source();
+    control_sync.catalog.register_custom_table("gated", src2);
+    let srv2 = TestHttpServer::start(control_sync).await;
+    let url2 = format!("{}/api/v1/query", srv2.url());
+    let req_task = tokio::spawn(async move {
+        post_json(&url2, &json!({ "sql": "SELECT v FROM gated" }), &[]).await
+    });
+    entered2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("query entered scan");
+    assert!(
+        !req_task.is_finished(),
+        "sync /api/v1/query without wait_ms must wait for completion"
+    );
+    release2.send(()).unwrap();
+    let (status, completed) = req_task.await.unwrap();
+    assert_eq!(status, 200, "{completed}");
+    assert_eq!(completed["state"], "SUCCEEDED");
+    assert_eq!(completed["rows"], json!([[99]]));
+    srv2.stop().await;
+}
+
+#[tokio::test]
+async fn single_dml_script_guard_rejects_multi_mutation_and_allows_single_dml_or_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        allowed_local_roots: vec![dir.path().to_owned()],
+        ..Default::default()
+    });
+    let ws = format!(
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
+        dir.path().display()
+    );
+    control
+        .reload_workspace(None, Some(&crate::common::workspace(&ws)))
+        .unwrap();
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+
+    // 1. Multi-mutation scripts are rejected on both /api/v1/jobs and /api/v1/query (incl.
+    //    dry_run).
+    for sql in [
+        "CREATE TABLE m1 (id BIGINT); INSERT INTO m1 VALUES (1)",
+        "CREATE TABLE m2 (id BIGINT); DROP TABLE m2",
+        "INSERT INTO m1 VALUES (1); DELETE FROM m1 WHERE id = 1",
+    ] {
+        for (path, extra) in [
+            ("/api/v1/jobs", json!({ "wait_ms": 5000 })),
+            ("/api/v1/query", json!({})),
+            ("/api/v1/query", json!({ "dry_run": true })),
+        ] {
+            let mut body = extra;
+            body["sql"] = json!(sql);
+            let (status, err) = post_json(&format!("{base}{path}"), &body, &[]).await;
+            assert_eq!(status, 400, "{path} {sql}: {err}");
+            assert_eq!(err["error"]["code"], "invalid_sql", "{err}");
+            let msg = err["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("mutating DML/DDL statement") && msg.contains("GooseFlow"),
+                "expected clear guidance in error: {msg}"
+            );
+        }
+    }
+
+    // 2. Stateless serve rejection for CREATE TEMP TABLE stays intact.
+    let (status, temp_err) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "CREATE TEMP TABLE tmp_only (id INT)", "wait_ms": 5000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 400, "{temp_err}");
+    assert!(
+        temp_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Stateless serve"),
+        "{temp_err}"
+    );
+
+    // 3. Multi-SELECT read-only scripts and read-only + single-DML scripts succeed!
+    let (status, multi_sel) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELECT 1 AS a; SELECT 2 AS b" }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{multi_sel}");
+    assert_eq!(multi_sel["rows"], json!([[2]]));
+
+    let (status, show_create) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SHOW TABLES; CREATE TABLE single_dml (id BIGINT)" }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{show_create}");
+
+    let (status, insert_select) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "INSERT INTO single_dml VALUES (10), (20); SELECT COUNT(*) FROM single_dml" }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{insert_select}");
+    assert_eq!(insert_select["rows"], json!([[2]]));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_idempotency_key_propagates_to_iceberg_summary_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = format!(
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
+        dir.path().display()
+    );
+    let make_control = || {
+        let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+            allow_local_paths: true,
+            allowed_local_roots: vec![dir.path().to_owned()],
+            ..Default::default()
+        });
+        control
+            .reload_workspace(None, Some(&crate::common::workspace(&ws)))
+            .unwrap();
+        control
+    };
+
+    // Coordinator #1: create Iceberg table in shared warehouse & run idempotent INSERT.
+    let srv1 = TestHttpServer::start(make_control()).await;
+    let (status, created) = post_json(
+        &format!("{}/api/v1/jobs", srv1.url()),
+        &json!({ "sql": "CREATE TABLE events (id BIGINT) USING ICEBERG", "wait_ms": 10_000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["state"], "SUCCEEDED", "{created}");
+
+    let insert_sql = "INSERT INTO events VALUES (10), (20)";
+    let (status, ins1) = post_json(
+        &format!("{}/api/v1/jobs", srv1.url()),
+        &json!({
+            "sql": insert_sql,
+            "idempotency_key": "gf:events:batch-1",
+            "wait_ms": 10_000
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{ins1}");
+    assert_eq!(ins1["state"], "SUCCEEDED", "{ins1}");
+    srv1.stop().await;
+
+    // Coordinator #2 (fresh process/store): retry the exact same idempotency_key -> no double
+    // write!
+    let srv2 = TestHttpServer::start(make_control()).await;
+    let (status, ins1_retry) = post_json(
+        &format!("{}/api/v1/jobs", srv2.url()),
+        &json!({
+            "sql": insert_sql,
+            "idempotency_key": "gf:events:batch-1",
+            "wait_ms": 10_000
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{ins1_retry}");
+    assert_eq!(ins1_retry["state"], "SUCCEEDED", "{ins1_retry}");
+
+    let (status, after_retry) = post_json(
+        &format!("{}/api/v1/query", srv2.url()),
+        &json!({ "sql": "SELECT COUNT(*), SUM(id) FROM events" }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{after_retry}");
+    assert_eq!(after_retry["rows"], json!([[2, 30]]));
+
+    // Verify Iceberg table snapshot summary recorded `goose.idempotency_key`.
+    let table_info = http_request(
+        "GET",
+        &format!("{}/api/v1/tables/events", srv2.url()),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(table_info.status, 200);
+    let table_json: Value = serde_json::from_slice(&table_info.body).unwrap();
+    let snaps = table_json["snapshots"].as_array().unwrap();
+    assert!(
+        snaps
+            .iter()
+            .any(|s| s["summary"]["goose.idempotency_key"] == "gf:events:batch-1"),
+        "expected goose.idempotency_key in Iceberg snapshot summary: {snaps:?}"
+    );
+
+    // Distinct idempotency_key appends a new commit normally.
+    let (status, ins2) = post_json(
+        &format!("{}/api/v1/jobs", srv2.url()),
+        &json!({
+            "sql": insert_sql,
+            "idempotency_key": "gf:events:batch-2",
+            "wait_ms": 10_000
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{ins2}");
+    assert_eq!(ins2["state"], "SUCCEEDED", "{ins2}");
+
+    let (status, after_second) = post_json(
+        &format!("{}/api/v1/query", srv2.url()),
+        &json!({ "sql": "SELECT COUNT(*), SUM(id) FROM events" }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{after_second}");
+    assert_eq!(after_second["rows"], json!([[4, 60]]));
+    srv2.stop().await;
+}
+
+#[tokio::test]
+async fn job_record_persists_and_exposes_write_origin_attribution() {
+    use std::sync::Arc;
+
+    let mut tokens = goose_io::auth::StaticTokens::default();
+    tokens
+        .add("op-token", goose_io::auth::Principal::operator())
+        .unwrap();
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(goose_control::MemoryJobStore::new(16)),
+            goose_control::JobOptions {
+                authenticator: Some(goose_control::jobs::Authenticator::Static(tokens)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+    let auth = [("Authorization", "Bearer op-token")];
+
+    let cases = [
+        (
+            json!({ "sql": "SELECT 1", "wait_ms": 5000 }),
+            json!("adhoc"),
+        ),
+        (
+            json!({
+                "sql": "SELECT 2",
+                "write_origin": { "managed": "gooseflow" },
+                "idempotency_key": "gf:orders:2026-12-27",
+                "wait_ms": 5000
+            }),
+            json!({ "managed": "gooseflow" }),
+        ),
+        (
+            json!({
+                "sql": "SELECT 3",
+                "write_origin": "override",
+                "wait_ms": 5000
+            }),
+            json!("override"),
+        ),
+    ];
+
+    let mut ids_and_expected = Vec::new();
+    for (req_body, expected_origin) in cases {
+        let (status, created) = post_json(&format!("{base}/api/v1/jobs"), &req_body, &auth).await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(created["write_origin"], expected_origin, "{created}");
+        let job_id = created["job_id"].as_str().unwrap().to_owned();
+
+        let get_resp = http_request("GET", &format!("{base}/api/v1/jobs/{job_id}"), None, &auth)
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status, 200);
+        let fetched: Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(fetched["write_origin"], expected_origin, "{fetched}");
+        ids_and_expected.push((job_id, expected_origin));
+    }
+
+    let list_resp = http_request("GET", &format!("{base}/api/v1/jobs?limit=20"), None, &auth)
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status, 200);
+    let listed: Value = serde_json::from_slice(&list_resp.body).unwrap();
+    let jobs = listed["jobs"].as_array().unwrap();
+    for (job_id, expected_origin) in ids_and_expected {
+        let found = jobs
+            .iter()
+            .find(|j| j["job_id"] == job_id)
+            .expect("job present in list");
+        assert_eq!(found["write_origin"], expected_origin, "{found}");
     }
 
     server.stop().await;

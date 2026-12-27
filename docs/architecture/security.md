@@ -44,7 +44,7 @@ Because developers routinely run `goose ui` or local coordinators on `127.0.0.1`
 2. **Strict `Origin` / CSWSH rejection:** browser requests undergo `Origin`/CORS verification, and **all `/api/v1/internal/worker/*` routes (including `GET /api/v1/internal/worker/channel`) reject any request carrying an `Origin` header**, shutting down cross-site WebSocket hijacking completely.
 3. **`goose ui` isolation:** local workbench sessions (`goose ui`) disable all `/api/v1/internal/worker/*` routes and remote worker registration entirely.
 4. **Defensive response headers & content-type checks:** every HTTP response sets `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`; unexpected `Content-Type` headers are rejected with `HTTP 415`.
-5. **No plaintext secret echoes:** `GET /api/v1/workspace` redacts all inline credentials before returning `Goosefile.toml` over HTTP, and `PUT /api/v1/workspace` rejects downgraded auth configs or redacted placeholder writes with `400 Bad Request`.
+5. **Declarative server workspaces only:** Server `Goosefile.toml` files are never echoed or overwritten over HTTP; administrators deploy declarative workspace updates to disk or remote object storage and trigger atomic reloads via `POST /api/v1/cluster/reload`, `SIGHUP`, or `--watch` (which rejects auth downgrades before publishing).
 
 ## Layer 4: Confinement of `RemoteUntrusted` Workspaces
 

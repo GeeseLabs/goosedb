@@ -1,6 +1,6 @@
 # Goosefile workspaces
 
-Local SQL discovers a single TOML Goosefile in the working directory: `Goosefile.toml` or an extensionless `Goosefile`. Select a file with `-w FILE` (`.toml` or extensionless `Goosefile`) or disable discovery with `--no-workspace`. Remote SQL and the coordinator require explicit configuration. In-memory wire and FFI APIs (HTTP `/api/v1/jobs`, `/api/v1/workspace`, and embedded SDKs) also accept JSON workspace objects (`{...}`).
+Local SQL discovers a single TOML Goosefile in the working directory: `Goosefile.toml` or an extensionless `Goosefile`. Select a file with `-w FILE` (`.toml` or extensionless `Goosefile`) or disable discovery with `--no-workspace`. Remote SQL and the coordinator require explicit configuration. In-memory wire and FFI APIs (HTTP `/api/v1/query`, `/api/v1/jobs`, and embedded SDKs) also accept per-request stateless JSON workspace objects (`{...}`).
 
 The optional version is the integer 1. A URI ending in .goose identifies a columnar working-set file: a single local file that opens read-only by default and does not provide concurrent multi-process write transactions. A local directory uses the directory catalog. Specify the type for other catalogs, including Iceberg warehouses. Storage catalogs default to read-only.
 

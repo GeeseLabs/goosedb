@@ -404,7 +404,7 @@ async fn serve_job_history_never_limits_admission() {
 }
 
 #[tokio::test]
-async fn serve_workspace_switch_moves_catalog_editor_and_watcher_together() {
+async fn serve_workspace_switch_moves_catalog_and_watcher_together() {
     let home = CliFixture::new();
     let config = home.0.join("goose.toml");
     let select = |path: &Path| {
@@ -421,56 +421,42 @@ async fn serve_workspace_switch_moves_catalog_editor_and_watcher_together() {
     select(&a);
     let args = ["--config", config.to_str().unwrap(), "--watch"];
     let (_server, endpoint) = start_server(command(&home.0), &args);
-    let url = format!("{endpoint}/api/v1/workspace");
     let reload = format!("{endpoint}/api/v1/cluster/reload");
-    let get = async || api("GET", &url, Value::Null, 200).await;
-    let put = async |doc: &Value, status| {
-        let body = json!({"content":spec("saved"),"expected_etag":doc["etag"]});
-        api("PUT", &url, body, status).await
-    };
     let jobs = format!("{endpoint}/api/v1/jobs");
     let catalogs = async || {
         let job = api("POST", &jobs, json!({"sql":"SHOW CATALOGS"}), 200).await;
         result_rows(&jobs, &job).await
     };
     let has = |rows: &Value, name: &str| rows.as_array().unwrap().iter().any(|r| r[0] == name);
-    let original = get().await;
+    assert!(has(&catalogs().await, "original"));
+    api(
+        "GET",
+        &format!("{endpoint}/api/v1/workspace"),
+        Value::Null,
+        404,
+    )
+    .await;
+
     select(&b);
     api("POST", &reload, json!({}), 200).await;
-    let second = get().await;
-    assert_eq!(second["path_basename"], "ws_b.toml");
-    assert_eq!(second["content"], spec("second"));
     assert!(has(&catalogs().await, "second"));
-    put(&original, 409).await;
-    let reply = put(&second, 200).await;
-    let saved = get().await;
-    assert_eq!(saved["etag"], reply["etag"]);
-    assert_eq!(std::fs::read_to_string(&a).unwrap(), spec("original"));
-    assert_eq!(std::fs::read_to_string(&b).unwrap(), spec("saved"));
-    assert!(has(&catalogs().await, "saved"));
 
     select(&bad);
     api("POST", &reload, json!({}), 400).await;
-    assert_eq!(get().await, saved);
-    assert!(has(&catalogs().await, "saved"));
-    std::fs::write(&b, spec("original")).unwrap();
+    assert!(has(&catalogs().await, "second"));
+
+    std::fs::write(&b, spec("watched_b")).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let rows = catalogs().await;
-            if has(&rows, "original") {
+            if has(&rows, "watched_b") {
                 break;
             }
-            assert!(has(&rows, "saved"));
+            assert!(has(&rows, "second"));
         }
     })
     .await
     .unwrap();
-    let watched = get().await;
-    assert_eq!(watched["content"], original["content"]);
-    put(&original, 409).await;
-    put(&saved, 409).await;
-    put(&watched, 200).await;
-    assert!(has(&catalogs().await, "saved"));
 }
 
 #[tokio::test]
