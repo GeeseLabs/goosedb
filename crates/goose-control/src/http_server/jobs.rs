@@ -331,18 +331,13 @@ pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane
             }
             let overlay = control.session_overlay();
             let session = overlay.catalog.read_session();
-            let mut mode = session.config().stage_execution_mode.as_str();
+            let mode = session.config().stage_execution_mode.as_str();
             let declarations = {
                 if let Err(error) = session
                     .validate_workspace(&spec, &goose_io::workspace::TrustPosture::RemoteUntrusted)
                 {
                     return HttpOut::error(&ControlError::from_dataframe(error));
                 }
-                mode = spec
-                    .defaults
-                    .stage_execution_mode
-                    .as_deref()
-                    .unwrap_or(mode);
                 spec.catalogs.len() + spec.auth.len() + spec.tables.len() + spec.views.len()
             };
             let mut body = serde_json::json!({

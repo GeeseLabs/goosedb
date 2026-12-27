@@ -710,9 +710,9 @@ class DatabaseTest(unittest.TestCase):
                     with self.assertRaises(goose.GooseError):
                         result.fetchall()
                     self.assertEqual(a.progress()["phase"], "cancelled")
-                    child.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
+                    child.apply_workspace("[defaults]\nread_only = true")
                     with self.assertRaisesRegex(goose.GooseError, "stage_execution_mode"):
-                        child.apply_workspace('[defaults]\nstage_execution_mode = "stream"')
+                        child.apply_workspace('[defaults]\nstage_execution_mode = "batch"')
                     child.apply_workspace("[defaults]\ncatalog='sample.tpch'")
                     self.assertEqual(child.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
                     self.assertGreater(child.progress()["rows_scanned"], 0)
@@ -788,7 +788,7 @@ class DatabaseTest(unittest.TestCase):
     def test_workspace_file_duplicates_are_not_interactive_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Goosefile"
-            for statement in ("[defaults]\ncatalog='sample.tpch'", '[defaults]\nstage_execution_mode = "batch"'):
+            for statement in ("[defaults]\ncatalog='sample.tpch'", "[defaults]\nread_only = true"):
                 repeated = f"{statement}\n{statement}"
                 path.write_text(repeated, encoding="utf-8")
                 with goose.connect() as local, goose.connect("http://localhost") as remote:

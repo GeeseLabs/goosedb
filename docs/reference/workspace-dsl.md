@@ -1,6 +1,6 @@
 # Goosefile workspaces
 
-Local SQL discovers a single Goosefile in the working directory. Use Goosefile.toml, Goosefile.yaml, Goosefile.yml, Goosefile.json or an extensionless Goosefile. Select a file with `-w FILE` or disable discovery with `--no-workspace`. Remote SQL and the coordinator require explicit configuration.
+Local SQL discovers a single TOML Goosefile in the working directory: `Goosefile.toml` or an extensionless `Goosefile`. Select a file with `-w FILE` (`.toml` or extensionless `Goosefile`) or disable discovery with `--no-workspace`. Remote SQL and the coordinator require explicit configuration. In-memory wire and FFI APIs (HTTP `/api/v1/jobs`, `/api/v1/workspace`, and embedded SDKs) also accept JSON workspace objects (`{...}`).
 
 The optional version is the integer 1. A URI ending in .goose identifies a columnar working-set file: a single local file that opens read-only by default and does not provide concurrent multi-process write transactions. A local directory uses the directory catalog. Specify the type for other catalogs, including Iceberg warehouses. Storage catalogs default to read-only.
 
@@ -12,6 +12,7 @@ region = "us-east-1"
 
 [defaults]
 catalog = "lake"
+read_only = false
 
 [catalogs.raw]
 uri = "./events"
@@ -30,10 +31,15 @@ uri = "./events.csv"
 format = "csv"
 
 [views.recent]
-sql = "SELECT * FROM events LIMIT 10"
+sql = '''
+SELECT *
+FROM events
+LIMIT 10
+'''
 
-[profiles.batch.defaults]
-stage_execution_mode = "batch"
+[profiles.prod.limits]
+timeout = "2m"
+max_scan = "10 GiB"
 
 [profiles.prod.catalogs.lake]
 type = "iceberg"
@@ -42,12 +48,14 @@ auth = "s3_lake"
 read_only = false
 ```
 
+`[defaults]` declares only `catalog` and `read_only`; `[limits]` declares only `timeout` and `max_scan`. Engine execution settings (`stage_execution_mode`, `max_recursion_depth`, `max_inflight_reads`, and notebook cell input limits) belong in server/CLI configuration, per-job requests, or SQL `SET` statements rather than `Goosefile.toml`.
+
 Put `include = ["base.toml"]` at the top of the file. Includes load in order, followed by this file and then the selected profile. Each relative path uses the directory of the file declaring it. Duplicate resource names are errors. Views require a single read-only query. Use explicit values in a pivot so validation can determine columns without running a discovery query.
 
 ```sh
 goose workspace init
 goose workspace check
-goose workspace plan --profile batch --format json
+goose workspace plan --profile prod --format json
 goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
@@ -94,9 +102,9 @@ In the local REPL, enter the following commands.
 
 ```text
 ATTACH './events' AS raw;
+USE raw;
 CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
-SET stage_execution_mode = 'batch';
 .workspace save snapshot.toml
 ```
 
-Omitting the destination saves to `Goosefile.toml`. Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET stage_execution_mode = 'batch'"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.
+Omitting the destination saves to `Goosefile.toml` (rendering multi-line `views.*.sql` as TOML multiline literal strings `'''...'''` when possible). Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile prod -c "USE raw"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.

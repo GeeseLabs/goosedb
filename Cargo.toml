@@ -166,10 +166,6 @@ rustix = { version = "1", features = ["thread"] }
 s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2", version = "0.1.0" }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
-serde-saphyr = { version = "3.1", default-features = false, features = [
-  "deserialize",
-  "serialize",
-] }
 serde_json = "1.0"
 snap = "1"
 stacksafe = { version = "1", default-features = false }

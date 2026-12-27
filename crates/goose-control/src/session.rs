@@ -312,7 +312,7 @@ impl ControlPlane {
 
     pub(crate) fn query_read_limits(
         &self,
-        overlay: Option<&goose_io::workspace::WorkspaceSpec>,
+        _overlay: Option<&goose_io::workspace::WorkspaceSpec>,
         submission: Option<std::num::NonZeroU32>,
     ) -> exn::Result<goose_vector::ReadLimits, ControlError> {
         let host = self.operator_runtime();
@@ -324,9 +324,6 @@ impl ControlPlane {
                 .read_limits()
                 .map_err(ControlError::from_io)?,
         );
-        if let Some(workspace) = overlay {
-            limits.intersect(workspace.read_limits().map_err(ControlError::from_io)?);
-        }
         limits.max_inflight = limits.max_inflight.into_iter().chain(submission).min();
         Ok(limits)
     }

@@ -773,26 +773,11 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
 }
 
 #[test]
-fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() {
-    use goose_io::workspace::WorkspaceSpec;
-    let spec = |cap| {
-        serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-        "limits":{"max_inflight_reads":cap},
-        "catalogs":{"events":{"type":"directory","uri":"s3://events/prefix","limits":{"max_inflight_reads":cap}}}
-    })).unwrap()
-    };
+fn job_caps_respect_the_submission_read_limits_during_preflight() {
     let control = ControlPlane::new(Default::default());
-    control.reload_workspace(None, Some(&spec(64))).unwrap();
     let pinned = control.session_overlay();
-    control.reload_workspace(None, Some(&spec(16))).unwrap();
-    for (session, overlay, submission, expected) in [
-        (&pinned, 120, 100, 64),
-        (&pinned, 32, 48, 32),
-        (&pinned, 48, 24, 24),
-        (&control, 32, 48, 16),
-    ] {
+    for (session, submission) in [(&pinned, 64), (&pinned, 24), (&control, 16)] {
         let mut req = JobRequest::sql("SELECT 1");
-        req.workspace = Some(spec(overlay));
         req.limits.max_inflight_reads = std::num::NonZeroU32::new(submission);
         let (_, reservation) = control
             .jobs
@@ -800,11 +785,7 @@ fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() 
                 let _scope = session.enter_inspection_limits_for_test(None);
                 let budget = goose_vector::ScanByteBudget::current();
                 let limits = budget.read_limits().unwrap();
-                assert_eq!(limits.max_inflight.unwrap().get(), expected);
-                assert_eq!(
-                    limits.stores["s3://events"].get(),
-                    if submission == 24 { 48 } else { expected }
-                );
+                assert_eq!(limits.max_inflight.unwrap().get(), submission);
                 Ok(())
             })
             .unwrap();
@@ -1127,8 +1108,6 @@ fn workspace_limits_only_tighten_host_and_submission() {
             },
         )
         .unwrap();
-    let host = serde_json::from_value(json!({"limits":{"max_inflight_reads":4}})).unwrap();
-    control.reload_workspace(None, Some(&host)).unwrap();
     for (workspace, submission, expected) in [(9, 8, 4), (2, 7, 2), (6, 3, 3)] {
         let job_limits = |value: u64| {
             json!({
@@ -1140,8 +1119,7 @@ fn workspace_limits_only_tighten_host_and_submission() {
         let ws_limits = |value: u64| {
             json!({
                 "timeout": format!("{}ms", value * 5000),
-                "max_scan": value * 50,
-                "max_inflight_reads": value
+                "max_scan": value * 50
             })
         };
         let mut req: JobRequest = serde_json::from_value(json!({
@@ -1158,7 +1136,7 @@ fn workspace_limits_only_tighten_host_and_submission() {
                 assert_eq!(budget.remaining(), Some(expected * 50));
                 assert_eq!(
                     u64::from(budget.read_limits().unwrap().max_inflight.unwrap().get()),
-                    expected
+                    submission
                 );
                 let remaining = goose_vector::QueryDeadline::current()
                     .remaining_ms()

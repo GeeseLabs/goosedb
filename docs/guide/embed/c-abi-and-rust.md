@@ -57,8 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **`Database` isolation**: Each `Database::open` handle isolates its own object cache and runtime extensions (closing warm on `Drop`) while sharing the process async I/O pool.
-- **`Session` concurrency**: Multiple `Session` handles share the parent `Database` object cache and multi-tenant fair scheduler (`WfqClock`) while keeping workspace mounts, settings, and `TEMP` tables isolated.
+- **`Database` isolation**: Each `Database::open` handle isolates its own object cache and runtime extensions (closing warm on `Drop`) while sharing the process async I/O pool. Configure a baseline `Goosefile` at open time with `DatabaseOptions::new().with_workspace(dsl)`.
+- **`Session` concurrency**: Multiple `Session` handles share the parent `Database` object cache and multi-tenant fair scheduler (`WfqClock`) while keeping workspace mounts (updated via `session.set_workspace(dsl)`), settings, and `TEMP` tables isolated.
 - **Lifecycle & cancellation**: Dropping a `QueryStream` early cancels remaining execution; another thread can call `session.cancel()` or read `session.progress()` lock-free at any time.
 
 ## 2. C11 ABI (`libgoose_dataframe` & `goose.h`)
@@ -87,7 +87,7 @@ Pass an empty or uninitialized output slot to `goose_session_query_arrow_stream`
 
 ### Workspace input
 
-Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline TOML, YAML or JSON. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
+Both `DatabaseOptions::with_workspace` / `GooseDbOptions.workspace_dsl` and `Session::set_workspace` / `goose_session_apply_workspace` accept inline TOML or a JSON workspace object (`{...}`). For a file, pass a UTF-8 JSON object containing the original TOML source and the absolute directory containing the file, for example `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
 
 ### Minimal C11 Example
 

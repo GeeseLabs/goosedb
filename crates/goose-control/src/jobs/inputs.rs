@@ -55,21 +55,8 @@ impl JobManager {
                 req.inputs.len()
             )));
         }
-        // Per-request workspace settings are untrusted: they may only tighten below the server cap.
-        let max_rows = req
-            .workspace
-            .as_ref()
-            .and_then(|w| w.limits.max_cell_input_rows)
-            .map_or(self.options.max_input_rows, |req_cap| {
-                req_cap.min(self.options.max_input_rows)
-            });
-        let max_bytes = req
-            .workspace
-            .as_ref()
-            .and_then(|w| w.limits.max_cell_input_bytes)
-            .map_or(self.options.max_input_bytes, |req_cap| {
-                req_cap.min(self.options.max_input_bytes)
-            });
+        let max_rows = self.options.max_input_rows;
+        let max_bytes = self.options.max_input_bytes;
 
         let mut seen_lower = std::collections::HashSet::with_capacity(req.inputs.len());
         let catalog_view = control.catalog_view();
@@ -221,7 +208,7 @@ impl JobManager {
             }
             if rows > max_rows || total_rows > max_rows {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job {upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_rows = ...`) or `goose serve --max-cell-input-rows`."
+                    "Upstream cell '{alias}' (job {upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-cell-input-rows`."
                 )));
             }
             let data = self.results.open(&upstream).map_err(|err| match err {
@@ -249,7 +236,7 @@ impl JobManager {
             }
             if bytes > max_bytes || total_bytes > max_bytes {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job {upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
+                    "Upstream cell '{alias}' (job {upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server config or `goose serve --max-cell-input-bytes`."
                 )));
             }
             bound_sources.push((

@@ -354,10 +354,10 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
     let mut mount_ctx = SessionContext::new();
     let mount_ws = goose_io::workspace::parse_str(
         &format!(
-            "version: 1\ncatalogs:\n  lake:\n    type: directory\n    uri: '{}'\n    read_only: false\ndefaults:\n  catalog: lake\n",
+            "version = 1\n[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
             mount_root.display()
         ),
-        goose_io::workspace::WorkspaceFormat::Yaml,
+        goose_io::workspace::WorkspaceFormat::Toml,
     )
     .unwrap();
     mount_ctx

@@ -532,10 +532,10 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
     dir_ctx.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
     let mount_ws = goose_io::workspace::parse_str(
         &format!(
-            "version: 1\ncatalogs:\n  finance:\n    type: directory\n    uri: '{}'\n    read_only: false\n",
+            "version = 1\n[catalogs.finance]\ntype = \"directory\"\nuri = '{}'\nread_only = false\n",
             mount_root.display()
         ),
-        goose_io::workspace::WorkspaceFormat::Yaml,
+        goose_io::workspace::WorkspaceFormat::Toml,
     )
     .unwrap();
     dir_ctx

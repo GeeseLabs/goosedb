@@ -21,7 +21,7 @@ use goose_io::workspace::WorkspaceSpec;
 fn dot_commands_match_without_regard_to_case() {
     let posture = WorkspacePosture::TrustedHost;
     let current = parse_text(
-        "[defaults]\nstage_execution_mode = \"batch\"",
+        "[defaults]\ncatalog = \"demo\"\nread_only = true\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\n",
         posture.clone(),
     )
     .unwrap();
@@ -44,18 +44,15 @@ fn dot_commands_match_without_regard_to_case() {
         );
         handled.map(|handled| (handled, String::from_utf8(out).unwrap(), applied))
     };
-    for command in [".SETTINGS", ".Settings stage_execution_mode", ".settings;"] {
+    for command in [".SETTINGS", ".Settings catalog", ".settings;"] {
         let (handled, out, applied) = run(command).unwrap();
         assert!(handled && !applied, "{command}");
-        assert!(
-            out.starts_with("stage_execution_mode = "),
-            "{command}: {out}"
-        );
+        assert!(out.contains("catalog = \"demo\""), "{command}: {out}");
     }
     for command in [".WORKSPACE", ".Workspace SHOW", ".workspace show;"] {
         let (handled, out, applied) = run(command).unwrap();
         assert!(handled && !applied, "{command}");
-        assert!(out.contains("stage_execution_mode"), "{command}: {out}");
+        assert!(out.contains("catalog = \"demo\""), "{command}: {out}");
     }
     let (handled, out, applied) = run(".workspace RESET").unwrap();
     assert!(handled && applied && out.is_empty());

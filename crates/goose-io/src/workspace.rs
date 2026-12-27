@@ -120,18 +120,6 @@ impl Default for WorkspaceSpec {
 pub struct WorkspaceDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
-    #[cfg_attr(feature = "workspace-schema", schemars(skip))]
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "codec::reject_timezone"
-    )]
-    pub timezone: Option<String>,
-    #[cfg_attr(
-        feature = "workspace-schema",
-        schemars(extend("enum"=["auto","interactive","batch",null]))
-    )]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage_execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
 }
@@ -158,22 +146,6 @@ pub struct WorkspaceLimits {
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_scan_bytes: Option<u64>,
-    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_inflight_reads: Option<u32>,
-    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_cell_input_rows: Option<usize>,
-    #[serde(rename = "max_cell_input", deserialize_with = "codec::byte_size_usize")]
-    #[cfg_attr(
-        feature = "workspace-schema",
-        schemars(schema_with = "tooling::byte_size_schema")
-    )]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_cell_input_bytes: Option<usize>,
-    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_recursion_depth: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -526,8 +498,6 @@ impl WorkspaceSpec {
         {
             workspace.defaults.catalog = Some(db.clone());
         }
-        workspace.defaults.timezone = self.defaults.timezone.clone();
-        workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();
         workspace.defaults.read_only = self.defaults.read_only;
         RemoteRoute {
             endpoint: endpoint.to_owned(),
@@ -658,44 +628,5 @@ impl WorkspaceSpec {
         } else {
             Self::parse(text)
         }
-    }
-
-    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, crate::IoError> {
-        let mut reads = goose_vector::ReadLimits {
-            max_inflight: self
-                .limits
-                .max_inflight_reads
-                .and_then(std::num::NonZeroU32::new),
-            ..Default::default()
-        };
-        for catalog in self.catalogs.values() {
-            if let CatalogSpec::Iceberg {
-                uri,
-                limits: Some(limits),
-                ..
-            }
-            | CatalogSpec::Directory {
-                uri,
-                limits: Some(limits),
-                ..
-            }
-            | CatalogSpec::IcebergRest {
-                uri,
-                limits: Some(limits),
-                ..
-            } = catalog
-                && let Some(limit) = limits
-                    .max_inflight_reads
-                    .and_then(std::num::NonZeroU32::new)
-            {
-                let scope = crate::opendal_store::read_limit_scope(uri)?;
-                reads
-                    .stores
-                    .entry(scope)
-                    .and_modify(|n| *n = (*n).min(limit))
-                    .or_insert(limit);
-            }
-        }
-        Ok(reads)
     }
 }

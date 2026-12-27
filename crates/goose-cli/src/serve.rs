@@ -205,12 +205,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     let control = binding.attach(ControlPlane::new(config), args.profile.as_deref());
 
-    let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved, &spec);
+    let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved);
     let watch_enabled = args.watch;
     let extra_paths = watch_extra_paths(&args.files);
 
-    let ws_max_rows = spec.limits.max_cell_input_rows;
-    let ws_max_bytes = spec.limits.max_cell_input_bytes;
     let notebooks_dir = resolved
         .notebooks_dir
         .clone()
@@ -224,11 +222,9 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         max_upload_bytes: args.max_upload_bytes.map(|size| size.0),
         max_input_rows: resolved
             .max_cell_input_rows
-            .or(ws_max_rows)
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
         max_input_bytes: resolved
             .max_cell_input_bytes
-            .or(ws_max_bytes)
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
         notebooks_dir,
         history_dir: args.history_dir.clone(),

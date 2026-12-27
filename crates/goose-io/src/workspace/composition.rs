@@ -282,10 +282,6 @@ fn validate_section_patches(
 impl WorkspaceDefaults {
     fn overlay(&mut self, other: Self) {
         self.catalog = other.catalog.or(self.catalog.take());
-        self.timezone = other.timezone.or(self.timezone.take());
-        self.stage_execution_mode = other
-            .stage_execution_mode
-            .or(self.stage_execution_mode.take());
         self.read_only = other.read_only.or(self.read_only);
     }
 }
@@ -293,10 +289,6 @@ impl WorkspaceLimits {
     fn overlay(&mut self, other: Self) {
         self.timeout_ms = other.timeout_ms.or(self.timeout_ms);
         self.max_scan_bytes = other.max_scan_bytes.or(self.max_scan_bytes);
-        self.max_cell_input_rows = other.max_cell_input_rows.or(self.max_cell_input_rows);
-        self.max_cell_input_bytes = other.max_cell_input_bytes.or(self.max_cell_input_bytes);
-        self.max_inflight_reads = other.max_inflight_reads.or(self.max_inflight_reads);
-        self.max_recursion_depth = other.max_recursion_depth.or(self.max_recursion_depth);
     }
 }
 
@@ -643,13 +635,7 @@ fn load(
 
 pub fn discover_in_dir(dir: impl AsRef<Path>) -> exn::Result<Option<PathBuf>, IoError> {
     let mut found = None;
-    for file in [
-        "Goosefile.toml",
-        "Goosefile.yaml",
-        "Goosefile.yml",
-        "Goosefile.json",
-        "Goosefile",
-    ] {
+    for file in ["Goosefile.toml", "Goosefile"] {
         let path = dir.as_ref().join(file);
         match GlobalContext::current().host_file_regular_status(&path) {
             Ok(true) => {

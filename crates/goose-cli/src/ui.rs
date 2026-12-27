@@ -271,14 +271,8 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     } else {
         WorkspaceSpec::default()
     };
-    let startup_cell_rows = workspace_spec
-        .limits
-        .max_cell_input_rows
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS);
-    let startup_cell_bytes = workspace_spec
-        .limits
-        .max_cell_input_bytes
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
+    let startup_cell_rows = goose_control::DEFAULT_MAX_INPUT_ROWS;
+    let startup_cell_bytes = goose_control::DEFAULT_MAX_INPUT_BYTES;
     #[cfg(unix)]
     let hup = serve::reload::register_hangup()?;
     let notebooks_dir = serve::reload::default_notebooks_dir(workspace_arg.as_deref());
@@ -341,8 +335,6 @@ pub(crate) async fn run(args: UiArgs) -> exn::Result<(), CliError> {
             label: "Workbench",
             profile: profile_arg,
             warehouse: mount.warehouse_location.clone(),
-            startup_cell_rows,
-            startup_cell_bytes,
         },
         move || {
             let file = config::layers::Settings::load(&validator_args.files, false)?.file;

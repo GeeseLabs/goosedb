@@ -193,3 +193,50 @@ fn non_exhaustive_public_types_and_schema_constructors_work_externally() -> Resu
     assert!(!ErrorCode::CommitUnknown.is_retryable());
     Ok(())
 }
+
+#[test]
+fn converged_workspace_methods_accept_toml_and_json_and_reject_yaml_or_engine_limits() -> Result<()>
+{
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new().with_workspace("[defaults]\ncatalog = \"sample.tpch\"\n"),
+    )?;
+    let session = db.session(SessionOptions::default())?;
+    let count = session
+        .query("SELECT COUNT(*) FROM region", &[])?
+        .next_batch()?
+        .unwrap();
+    assert_eq!(count.get_row(0), [ScalarValue::Int64(5)]);
+
+    // In-memory JSON object payload works via Session::set_workspace.
+    session.set_workspace(
+        r#"{"defaults":{"catalog":"sample.tpch","read_only":true},"limits":{"timeout":"10s"}}"#,
+    )?;
+    assert_eq!(session.current_catalog().as_deref(), Some("sample"));
+    assert_eq!(session.current_namespace().as_deref(), Some("tpch"));
+
+    // YAML and removed engine fields are rejected without disturbing active workspace state.
+    for invalid in [
+        "version: 1\ndefaults:\n  catalog: sample.tpch\n",
+        "[defaults]\nstage_execution_mode = \"batch\"\n",
+        "[defaults]\ntimezone = \"UTC\"\n",
+        "[limits]\nmax_inflight_reads = 4\n",
+        "[limits]\nmax_recursion_depth = 100\n",
+        "[limits]\nmax_cell_input_rows = 100\n",
+        "[limits]\nmax_cell_input = \"16 MiB\"\n",
+    ] {
+        assert!(
+            session.set_workspace(invalid).is_err(),
+            "expected error for: {invalid}"
+        );
+    }
+    assert_eq!(
+        session
+            .query("SELECT COUNT(*) FROM region", &[])?
+            .next_batch()?
+            .unwrap()
+            .get_row(0),
+        [ScalarValue::Int64(5)]
+    );
+    Ok(())
+}

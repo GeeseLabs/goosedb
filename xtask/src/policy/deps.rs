@@ -220,7 +220,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "roaring",
             "schemars",
             "serde",
-            "serde-saphyr",
             "serde_json",
             "snap",
             "tempfile",

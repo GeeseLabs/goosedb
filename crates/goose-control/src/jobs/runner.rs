@@ -331,31 +331,10 @@ impl JobManager {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
-        let mut workspace_recursion_ceiling = control
-            .catalog
-            .read_session()
-            .runtime_context()
-            .workspace_limits()
-            .max_recursion_depth
-            .filter(|&v| v > 0);
         if let Some(spec) = &req.workspace {
             let limits = goose_dataframe::context::workspace_limits(spec);
             req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
             req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, limits.max_scan_bytes);
-            req.limits.max_inflight_reads = req
-                .limits
-                .max_inflight_reads
-                .into_iter()
-                .chain(
-                    limits
-                        .max_inflight_reads
-                        .and_then(std::num::NonZeroU32::new),
-                )
-                .min();
-            workspace_recursion_ceiling = workspace_recursion_ceiling
-                .into_iter()
-                .chain(limits.max_recursion_depth.filter(|&v| v > 0))
-                .min();
         }
         let quota = &control.principal.quota;
         req.read_only |= req.sandbox.read_only;
@@ -382,7 +361,6 @@ impl JobManager {
                     .default_max_recursion_depth
                     .filter(|&v| v > 0),
             )
-            .chain(workspace_recursion_ceiling)
             .chain(req.sandbox.max_recursion_depth.filter(|&v| v > 0))
             .min();
         let restricted = req.read_only

@@ -85,30 +85,6 @@ pub(crate) fn format_restart_warning(fields: &[String]) -> Option<String> {
     ))
 }
 
-pub(crate) fn check_cell_input_restart_fields(
-    spec: &WorkspaceSpec,
-    startup_rows: usize,
-    startup_bytes: usize,
-    restart_required_fields: &mut Vec<String>,
-) {
-    if spec
-        .limits
-        .max_cell_input_rows
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS)
-        != startup_rows
-    {
-        restart_required_fields.push("limits.max_cell_input_rows".into());
-    }
-    if spec
-        .limits
-        .max_cell_input_bytes
-        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES)
-        != startup_bytes
-    {
-        restart_required_fields.push("limits.max_cell_input".into());
-    }
-}
-
 pub(crate) fn parse_workspace_candidate(
     candidate_text: &str,
     path_opt: Option<&Path>,
@@ -135,8 +111,6 @@ pub(crate) struct SimpleReloaderConfig {
     pub(crate) label: &'static str,
     pub(crate) profile: Option<String>,
     pub(crate) warehouse: Option<String>,
-    pub(crate) startup_cell_rows: usize,
-    pub(crate) startup_cell_bytes: usize,
 }
 
 /// Installs workspace validator and live reloader callbacks for `ui` and managed `flock` servers.
@@ -157,22 +131,14 @@ where
         label,
         profile,
         warehouse,
-        startup_cell_rows,
-        startup_cell_bytes,
     } = config;
     let reload_target = control.clone();
     let validator_profile = profile;
     let control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
-        let mut restart_required_fields = extra_restart_fields()
+        let restart_required_fields = extra_restart_fields()
             .map_err(|e| ControlError::invalid_request(goose_io::redact_uri_in_text(&e.message)))?;
         let spec =
             parse_workspace_candidate(candidate_text, path_opt, validator_profile.as_deref())?;
-        check_cell_input_restart_fields(
-            &spec,
-            startup_cell_rows,
-            startup_cell_bytes,
-            &mut restart_required_fields,
-        );
         let warnings = format_restart_warning(&restart_required_fields)
             .into_iter()
             .collect();
@@ -185,7 +151,7 @@ where
     }));
 
     control.with_workspace_reloader(Arc::new(move |remote| {
-        let (spec, mut restart_required_fields) = load_spec(remote).map_err(|error| {
+        let (spec, restart_required_fields) = load_spec(remote).map_err(|error| {
             let detail = goose_io::redact_uri_in_text(&error.message);
             log::warn!(
                 "{label} configuration reload rejected ({}): {detail}",
@@ -193,12 +159,6 @@ where
             );
             ControlError::invalid_request(format!("Cannot reload {label} configuration: {detail}"))
         })?;
-        check_cell_input_restart_fields(
-            &spec,
-            startup_cell_rows,
-            startup_cell_bytes,
-            &mut restart_required_fields,
-        );
         reload_target
             .reload_workspace_with_summary(warehouse.as_deref(), Some(&spec))
             .map(|mut summary| {
@@ -570,7 +530,7 @@ pub(super) fn attach_reloader(
                     None,
                 )
             };
-            let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved, &spec);
+            let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved);
             let restart_required_fields = validator_startup.diff(&next_snapshot);
             let warnings = format_restart_warning(&restart_required_fields)
                 .into_iter()
@@ -609,7 +569,7 @@ pub(super) fn attach_reloader(
                 &args,
                 reloaded.file.execution.memory_limit,
             ))?;
-            let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved, &spec);
+            let next_snapshot = StartupServeSnapshot::from_resolved(&reloaded.resolved);
             let restart_required_fields = startup_snapshot.diff(&next_snapshot);
             Ok((
                 spec,

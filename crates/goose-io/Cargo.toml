@@ -86,7 +86,6 @@ reqwest = { workspace = true }
 roaring = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true }
-serde-saphyr = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 snap = { workspace = true }
 tempfile = { workspace = true }

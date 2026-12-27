@@ -142,17 +142,17 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             let (status, response) = if first.contains("/workspaces/validate ") {
-                if body["defaults"]["stage_execution_mode"] == "auto" {
+                if body["defaults"]["catalog"] == "rejected" {
                     (
                         "400 Bad Request",
-                        json!({"error":"stage_execution_mode rejected by coordinator"}),
+                        json!({"error":"catalog rejected by coordinator"}),
                     )
                 } else {
                     ("200 OK", json!({"declarations":0}))
                 }
             } else {
                 assert!(first.starts_with("POST /api/v1/jobs "));
-                submissions.push(body["workspace"]["defaults"]["stage_execution_mode"].clone());
+                submissions.push(body["workspace"]["defaults"]["catalog"].clone());
                 (
                     "200 OK",
                     json!({"job_id":format!("job_{}", submissions.len())}),
@@ -167,8 +167,22 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
         }
         submissions
     });
-    let mut base = WorkspaceSpec::default();
-    base.defaults.stage_execution_mode = Some("interactive".into());
+    let base = WorkspaceSpec::parse(
+        r#"
+[defaults]
+catalog = "first"
+[catalogs.first]
+type = "sample"
+dataset = "tpch"
+[catalogs.second]
+type = "sample"
+dataset = "market"
+[catalogs.rejected]
+type = "sample"
+dataset = "telemetry"
+"#,
+    )
+    .unwrap();
     let mut remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None)
         .unwrap()
         .with_workspace(base)
@@ -178,41 +192,31 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
     remote.submit("select 1").await.unwrap();
     assert!(
         remote
-            .query_timed(
-                "set stage_execution_mode = \"auto\"",
-                &settings,
-                &mut out,
-                None
-            )
+            .query_timed("use rejected", &settings, &mut out, None)
             .await
             .is_err()
     );
     remote
-        .query_timed(".settings stage_execution_mode", &settings, &mut out, None)
+        .query_timed(".settings catalog", &settings, &mut out, None)
         .await
         .unwrap();
     assert_eq!(
         String::from_utf8(out.clone()).unwrap(),
-        "stage_execution_mode = \"interactive\" (Goosefile)\n"
+        "catalog = \"first\" (Goosefile)\n"
     );
     remote
-        .query_timed(
-            "set stage_execution_mode = \"batch\"",
-            &settings,
-            &mut out,
-            None,
-        )
+        .query_timed("use second", &settings, &mut out, None)
         .await
         .unwrap();
     remote.submit("select 2").await.unwrap();
     remote
-        .query_timed("unset stage_execution_mode", &settings, &mut out, None)
+        .query_timed(".workspace reset", &settings, &mut out, None)
         .await
         .unwrap();
     remote.submit("select 3").await.unwrap();
     assert_eq!(
         server.await.unwrap(),
-        vec![json!("interactive"), json!("batch"), json!("interactive")]
+        vec![json!("first"), json!("second"), json!("first")]
     );
 }
 

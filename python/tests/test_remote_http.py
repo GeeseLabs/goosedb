@@ -250,7 +250,7 @@ class RemoteHttpTest(unittest.TestCase):
             type = "bearer"
             token.literal = "private-token"
             [defaults]
-            stage_execution_mode = "batch"
+            read_only = true
             catalog = "prod"
         """
         with goose.connect(workspace=workspace, compute={coordinator.url: coordinator.url}) as db:
@@ -266,7 +266,7 @@ class RemoteHttpTest(unittest.TestCase):
         method, path, headers, body = coordinator.requests[0]
         self.assertEqual((method, path), ("POST", "/api/v1/jobs"))
         self.assertNotIn("Authorization", headers)
-        self.assertEqual(body["workspace"], {"version": 1, "defaults": {"catalog": "prod", "stage_execution_mode": "batch"}, "limits": {}})
+        self.assertEqual(body["workspace"], {"version": 1, "defaults": {"catalog": "prod", "read_only": True}, "limits": {}})
         self.assertEqual(body["params"], {"n": 7})
 
     def test_resume_checks_both_ids_before_fetching_rows(self):

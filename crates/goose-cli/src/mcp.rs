@@ -176,7 +176,7 @@ pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
         let db = Database::open(
             ":memory:",
             DatabaseOptions::new()
-                .with_workspace(spec)
+                .with_workspace_spec(spec)
                 .with_trust_posture(posture),
         )
         .map_err(CliError::from_dataframe)?;

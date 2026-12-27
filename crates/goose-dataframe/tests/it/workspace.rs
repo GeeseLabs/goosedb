@@ -35,7 +35,7 @@ use goose_sql::SchemaProvider;
 use goose_vector::ScanByteBudget;
 
 fn spec(src: &str) -> WorkspaceSpec {
-    parse_str(&format!("version: 1\n{src}"), WorkspaceFormat::Yaml).unwrap()
+    parse_str(&format!("version = 1\n{src}\n"), WorkspaceFormat::Toml).unwrap()
 }
 
 fn first(ctx: &mut SessionContext, sql: &str) -> ScalarValue {
@@ -66,20 +66,46 @@ fn external_files_views_and_metadata() {
     .unwrap();
     let workspace = spec(
         r#"
-catalogs:
-  files: {type: directory, uri: .}
-  demo: {type: sample, dataset: tpch, sf: 0.01, seed: 2}
-defaults: {catalog: demo, stage_execution_mode: batch}
-tables:
-  pq: {uri: data.parquet, format: parquet}
-  parts: {uri: 'part*.csv', format: {type: csv, delimiter: '|', header: true}}
-  listed: {uri: [part1.csv,part2.csv], format: {type: csv, delimiter: '|'}}
-  docs: {uri: test.json}
-  tabbed: {uri: ., format: tsv}
-views:
-  aggregate_v: {sql: 'select sum(id) as n from detail_v'}
-  detail_v: {sql: 'select id from parts union all select id from docs'}
-  region_v: {sql: 'select * from region'}
+[defaults]
+catalog = "demo"
+
+[catalogs.files]
+type = "directory"
+uri = "."
+
+[catalogs.demo]
+type = "sample"
+dataset = "tpch"
+sf = 0.01
+seed = 2
+
+[tables.pq]
+uri = "data.parquet"
+format = "parquet"
+
+[tables.parts]
+uri = "part*.csv"
+format = { type = "csv", delimiter = "|", header = true }
+
+[tables.listed]
+uri = ["part1.csv", "part2.csv"]
+format = { type = "csv", delimiter = "|" }
+
+[tables.docs]
+uri = "test.json"
+
+[tables.tabbed]
+uri = "."
+format = "tsv"
+
+[views.aggregate_v]
+sql = "select sum(id) as n from detail_v"
+
+[views.detail_v]
+sql = "select id from parts union all select id from docs"
+
+[views.region_v]
+sql = "select * from region"
 "#,
     );
     let db = Database::from_context(ctx);
@@ -145,15 +171,15 @@ views:
 #[test]
 fn view_validation_is_atomic_and_read_only() {
     let mut ctx = SessionContext::new();
-    let valid = spec("views: {v: {sql: 'with c as (select 3 as id) select * from c'}}");
+    let valid = spec("[views.v]\nsql = 'with c as (select 3 as id) select * from c'");
     ctx.apply_workspace(&valid, TrustedHost).unwrap();
     for body in [
-        "views: {a: {sql: 'select * from b'}, b: {sql: 'select * from a'}}",
-        "views: {v: {sql: 'select (select count(*) from v)'}}",
-        "views: {v: {sql: 'select 1; drop table t'}}",
-        "views: {v: {sql: 'insert into t values (1)'}}",
-        "views: {v: {sql: 'create table t as select 1'}}",
-        "views: {v: {sql: 'select * from missing'}}",
+        "[views.a]\nsql = 'select * from b'\n[views.b]\nsql = 'select * from a'",
+        "[views.v]\nsql = 'select (select count(*) from v)'",
+        "[views.v]\nsql = 'select 1; drop table t'",
+        "[views.v]\nsql = 'insert into t values (1)'",
+        "[views.v]\nsql = 'create table t as select 1'",
+        "[views.v]\nsql = 'select * from missing'",
     ] {
         assert!(
             ctx.apply_workspace(&spec(body), TrustedHost).is_err(),
@@ -191,12 +217,12 @@ fn posture_checked_before_credentials_or_readers() {
         },
     ] {
         for item in [
-            "auth: {a: {type: bearer, token: {env: TOKEN}}}",
-            "auth: {a: {type: bearer, token: {file: missing}}}",
-            "auth: {a: {type: aws_chain}}",
-            "catalogs: {c: {type: directory, uri: ../outside}}",
-            "tables: {t: {uri: 'file:///outside'}}",
-            "views: {v: {sql: \"select * from read_csv('/outside.csv')\"}}",
+            "[auth.a]\ntype = 'bearer'\ntoken = { env = 'TOKEN' }",
+            "[auth.a]\ntype = 'bearer'\ntoken = { file = 'missing' }",
+            "[auth.a]\ntype = 'aws_chain'",
+            "[catalogs.c]\ntype = 'directory'\nuri = '../outside'",
+            "[tables.t]\nuri = 'file:///outside'",
+            "[views.v]\nsql = \"select * from read_csv('/outside.csv')\"",
         ] {
             let mut ctx = SessionContext::new();
             let err = ctx
@@ -213,13 +239,13 @@ fn native_catalog_type_rejected_and_directory_goose_works() {
     let path = dir.path().join("report.goose");
     let mut ctx = SessionContext::new();
     let rejected = format!(
-        "version: 1\ncatalogs: {{report: {{type: goose, uri: '{}', read_only: false}}}}",
+        "version = 1\n[catalogs.report]\ntype = 'goose'\nuri = '{}'\nread_only = false\n",
         path.display()
     );
-    assert!(parse_str(&rejected, WorkspaceFormat::Yaml).is_err());
+    assert!(parse_str(&rejected, WorkspaceFormat::Toml).is_err());
 
     let writer = spec(&format!(
-        "catalogs: {{report: {{type: directory, uri: '{}', read_only: false}}}}\ndefaults: {{catalog: report}}",
+        "[defaults]\ncatalog = 'report'\n[catalogs.report]\ntype = 'directory'\nuri = '{}'\nread_only = false",
         dir.path().display()
     ));
     ctx.apply_workspace(&writer, TrustedHost).unwrap();
@@ -228,7 +254,7 @@ fn native_catalog_type_rejected_and_directory_goose_works() {
     )
     .unwrap();
     let reader = spec(
-        "catalogs: {report: {type: directory, uri: '.'}}\nviews: {totals: {sql: 'select sum(id) as n from report.events'}}",
+        "[catalogs.report]\ntype = 'directory'\nuri = '.'\n[views.totals]\nsql = 'select sum(id) as n from report.events'",
     );
     ctx.apply_workspace(
         &reader,
@@ -250,7 +276,7 @@ fn native_catalog_type_rejected_and_directory_goose_works() {
     // Auto-discovered UntrustedProject workspaces with read_only = false downgrade mounts to
     // read-only rather than rejecting the whole workspace.
     let writable_project = spec(
-        "catalogs: {report: {type: directory, uri: '.', read_only: false}}\ndefaults: {catalog: report, read_only: false}",
+        "[defaults]\ncatalog = 'report'\nread_only = false\n[catalogs.report]\ntype = 'directory'\nuri = '.'\nread_only = false",
     );
     ctx.apply_workspace(
         &writable_project,
@@ -279,7 +305,7 @@ fn scan_ceiling_applies_to_view_execution() {
         goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap();
     ctx.register_table("events", source);
     ctx.apply_workspace(
-        &spec("limits: {max_scan: 8}\nviews: {v: {sql: 'select * from events'}}"),
+        &spec("[limits]\nmax_scan = 8\n[views.v]\nsql = 'select * from events'"),
         TrustedHost,
     )
     .unwrap();
@@ -315,7 +341,7 @@ fn project_rejects_symlinks_outside_the_root() {
     std::os::unix::fs::symlink(dir.path(), root.join("escape")).unwrap();
     let mut ctx = SessionContext::new();
     for uri in ["escape/private.csv", "escape/*.csv"] {
-        let workspace = spec(&format!("tables: {{events: {{uri: '{uri}'}}}}"));
+        let workspace = spec(&format!("[tables.events]\nuri = '{uri}'"));
         let err = ctx
             .apply_workspace(&workspace, UntrustedProject { root: root.clone() })
             .unwrap_err();
@@ -338,7 +364,7 @@ fn cached_views_follow_reordered_columns_and_reject_incompatible_schemas() {
     let mut ctx = SessionContext::new();
     register_row(&mut ctx, "t", "SELECT 1 AS a, 2 AS b");
     ctx.apply_workspace(
-        &spec("views: {v: {sql: 'SELECT a FROM t'}, report: {sql: 'SELECT a FROM v'}}"),
+        &spec("[views.v]\nsql = 'SELECT a FROM t'\n[views.report]\nsql = 'SELECT a FROM v'"),
         TrustedHost,
     )
     .unwrap();
@@ -372,7 +398,7 @@ fn events_workspace(dir: &Path) -> WorkspaceSpec {
     let path = dir.join("events.csv");
     fs::write(&path, "id\n42\n").unwrap();
     spec(&format!(
-        "defaults: {{stage_execution_mode: batch}}\ntables: {{events: {{uri: '{}'}}}}\nviews: {{report: {{sql: 'SELECT id FROM events'}}}}",
+        "[defaults]\nread_only = false\n[tables.events]\nuri = '{}'\n[views.report]\nsql = 'SELECT id FROM events'",
         path.display()
     ))
 }
@@ -434,16 +460,19 @@ fn failed_second_external_registration_rolls_back_the_whole_workspace() {
     register_row(&mut ctx, "local_data", "SELECT 9 AS x");
     let original = events_workspace(dir.path());
     ctx.apply_workspace(&original, TrustedHost).unwrap();
-    let runtime = ctx.runtime_context();
     let catalog = ctx.catalog().clone();
     let report_schema = ctx.view_schema("report").unwrap().clone();
     fs::write(dir.path().join("broken.parquet"), b"bad").unwrap();
     let replacement = spec(&format!(
         r#"
-defaults: {{stage_execution_mode: interactive}}
-tables:
-  first_table: {{uri: '{0}/events.csv'}}
-  second_table: {{uri: '{0}/broken.parquet'}}
+[defaults]
+read_only = true
+
+[tables.first_table]
+uri = '{0}/events.csv'
+
+[tables.second_table]
+uri = '{0}/broken.parquet'
 "#,
         dir.path().display()
     ));
@@ -455,11 +484,7 @@ tables:
         assert!(Arc::ptr_eq(&ctx.catalog()[&name], &source));
     }
     assert_eq!(ctx.view_schema("report"), Some(&report_schema));
-    assert_eq!(ctx.runtime_context().settings(), runtime.settings());
-    assert_eq!(
-        ctx.config().stage_execution_mode,
-        goose_ir::StageExecutionMode::Batch
-    );
+    assert!(!ctx.is_read_only());
     assert_eq!(
         ctx.workspace_digest(),
         Some(original.canonical_digest().as_str())
@@ -475,7 +500,7 @@ fn view_order_uses_sql_identifier_resolution() {
     let mut ctx = SessionContext::new();
     for (name, reference) in [("Base", "Base"), ("Base", r#""Base""#), ("base", "BASE")] {
         let workspace = spec(&format!(
-            "views: {{{name}: {{sql: 'SELECT 1 AS id'}}, report: {{sql: 'SELECT id FROM {reference}'}}}}"
+            "[views.{name}]\nsql = 'SELECT 1 AS id'\n[views.report]\nsql = 'SELECT id FROM {reference}'"
         ));
         ctx.apply_workspace(&workspace, TrustedHost).unwrap();
         assert_eq!(
@@ -483,8 +508,9 @@ fn view_order_uses_sql_identifier_resolution() {
             ScalarValue::Int64(1)
         );
     }
-    let quoted =
-        spec(r#"views: {base: {sql: 'SELECT 1 AS id'}, report: {sql: 'SELECT id FROM "Base"'}}"#);
+    let quoted = spec(
+        "[views.base]\nsql = 'SELECT 1 AS id'\n[views.report]\nsql = 'SELECT id FROM \"Base\"'",
+    );
     assert_eq!(
         ctx.apply_workspace(&quoted, TrustedHost).unwrap_err().code,
         ErrorCode::TableNotFound
@@ -493,7 +519,7 @@ fn view_order_uses_sql_identifier_resolution() {
     // Exact registered names win over folded names, even in a potential self-reference.
     register_row(&mut ctx, "Base", "SELECT 2 AS id");
     ctx.apply_workspace(
-        &spec("views: {base: {sql: 'SELECT id FROM Base'}}"),
+        &spec("[views.base]\nsql = 'SELECT id FROM Base'"),
         TrustedHost,
     )
     .unwrap();
@@ -506,11 +532,8 @@ fn view_order_uses_sql_identifier_resolution() {
 #[test]
 fn view_only_workspace_lists_the_visible_memory_schema() {
     let mut ctx = SessionContext::new();
-    ctx.apply_workspace(
-        &spec("views: {answer: {sql: 'SELECT 42 AS n'}}"),
-        TrustedHost,
-    )
-    .unwrap();
+    ctx.apply_workspace(&spec("[views.answer]\nsql = 'SELECT 42 AS n'"), TrustedHost)
+        .unwrap();
     let schemata = "SELECT count(*) FROM information_schema.schemata WHERE catalog_name='memory' AND schema_name='default'";
     let tables = "SELECT count(*) FROM information_schema.tables WHERE table_catalog='memory' AND table_schema='default' AND table_name='answer'";
     for sql in [schemata, tables] {
@@ -531,7 +554,7 @@ fn text_compression_requires_automatic_detection() {
     for format in ["csv", "tsv", "jsonl"] {
         for mode in ["none", "gzip", "zstd"] {
             let workspace = spec(&format!(
-                "tables: {{events: {{uri: '{}', format: {{type: {format}, compression: {mode}}}}}}}",
+                "[tables.events]\nuri = '{}'\nformat = {{ type = '{format}', compression = '{mode}' }}",
                 path.display()
             ));
             let err = ctx.apply_workspace(&workspace, TrustedHost).unwrap_err();
@@ -539,9 +562,9 @@ fn text_compression_requires_automatic_detection() {
             assert!(err.message.contains("compression"), "{err}");
         }
     }
-    for option in ["", ", compression: auto"] {
+    for option in ["", ", compression = 'auto'"] {
         let workspace = spec(&format!(
-            "tables: {{events: {{uri: '{}', format: {{type: csv{option}}}}}}}",
+            "[tables.events]\nuri = '{}'\nformat = {{ type = 'csv'{option} }}",
             path.display()
         ));
         ctx.apply_workspace(&workspace, TrustedHost).unwrap();
@@ -558,10 +581,12 @@ fn workspace_views_share_each_statement_clock_across_utc_midnight() {
     ctx.apply_workspace(
         &spec(
             r#"
-views:
-  stamp: {sql: 'SELECT CURRENT_TIMESTAMP AS ts, CURRENT_DATE AS d, NOW() AS n'}
-  anonymous: {sql: 'SELECT NOW()'}
-  nested: {sql: 'SELECT ts, d, n, CURRENT_TIMESTAMP AS nested_ts FROM stamp'}
+[views.stamp]
+sql = 'SELECT CURRENT_TIMESTAMP AS ts, CURRENT_DATE AS d, NOW() AS n'
+[views.anonymous]
+sql = 'SELECT NOW()'
+[views.nested]
+sql = 'SELECT ts, d, n, CURRENT_TIMESTAMP AS nested_ts FROM stamp'
 "#,
         ),
         TrustedHost,
@@ -610,7 +635,7 @@ fn removing_directory_only_cleans_up_its_own_writes() {
     .unwrap();
     let mut workspace = events_workspace(dir.path());
     workspace.catalogs = spec(&format!(
-        "catalogs: {{files: {{type: directory, uri: '{}', read_only: false}}}}",
+        "[catalogs.files]\ntype = 'directory'\nuri = '{}'\nread_only = false",
         dir.path().display()
     ))
     .catalogs;
@@ -637,9 +662,10 @@ fn removing_directory_only_cleans_up_its_own_writes() {
 fn sample_procedure_cannot_bypass_workspace_view_dependencies() {
     let workspace = spec(
         r#"
-views:
-  lineitem: {sql: 'SELECT * FROM sample.tpch.lineitem WHERE FALSE'}
-  report: {sql: "CALL sample_query('tpch', 1)"}
+[views.lineitem]
+sql = 'SELECT * FROM sample.tpch.lineitem WHERE FALSE'
+[views.report]
+sql = "CALL sample_query('tpch', 1)"
 "#,
     );
     let mut ctx = SessionContext::new();
@@ -660,9 +686,13 @@ views:
 fn mounted_exact_spelling_precedes_folded_view() {
     let workspace = spec(
         r#"
-catalogs: {demo: {type: sample, dataset: tpch}}
-defaults: {catalog: demo}
-views: {region: {sql: 'SELECT count(*) AS n FROM REGION'}}
+[defaults]
+catalog = "demo"
+[catalogs.demo]
+type = "sample"
+dataset = "tpch"
+[views.region]
+sql = "SELECT count(*) AS n FROM REGION"
 "#,
     );
     let mut ctx = SessionContext::new();
@@ -678,7 +708,7 @@ views: {region: {sql: 'SELECT count(*) AS n FROM REGION'}}
 fn registered_table_shadows_view_until_unregistered() {
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(
-        &spec("views: {v: {sql: 'SELECT 1 AS id'}, report: {sql: 'SELECT id FROM v'}}"),
+        &spec("[views.v]\nsql = 'SELECT 1 AS id'\n[views.report]\nsql = 'SELECT id FROM v'"),
         TrustedHost,
     )
     .unwrap();
@@ -729,7 +759,8 @@ fn view_errors_identify_the_declaration_and_use_view_relative_locations() {
         ("SELECT 1,\n  FROM", true),
         ("SELECT 1,\n  \"未知\" FROM good", false),
     ] {
-        let mut workspace = spec("views: {good: {sql: 'SELECT 1 AS id'}, 报表: {sql: 'SELECT 1'}}");
+        let mut workspace =
+            spec("[views.good]\nsql = 'SELECT 1 AS id'\n[views.\"报表\"]\nsql = 'SELECT 1'");
         workspace.views.get_mut("报表").unwrap().sql = sql.into();
         let check = ctx.validate_workspace(&workspace, &TrustedHost);
         if parse {
@@ -757,7 +788,7 @@ fn session_value(session: &goose_dataframe::Session, sql: &str) -> ScalarValue {
 
 fn directory_workspace(path: &Path) -> WorkspaceSpec {
     spec(&format!(
-        "catalogs: {{files: {{type: directory, uri: '{}', read_only: false}}}}",
+        "[catalogs.files]\ntype = 'directory'\nuri = '{}'\nread_only = false",
         path.display()
     ))
 }
@@ -774,7 +805,7 @@ fn shared_refresh_keeps_replaced_external_tables_out_of_sessions() {
     for view in [true, false] {
         let session = db.session(Default::default()).unwrap();
         let replacement = if view {
-            spec("views: {events: {sql: 'SELECT 7 AS id'}}")
+            spec("[views.events]\nsql = 'SELECT 7 AS id'")
         } else {
             WorkspaceSpec::default()
         };
@@ -865,12 +896,9 @@ fn sample_overwrites_preflight_all_workspace_destinations() {
     let sentinel = fs::read(&path).unwrap();
     for external in [true, false] {
         let workspace = if external {
-            spec(&format!(
-                "tables: {{region: {{uri: '{}'}}}}",
-                path.display()
-            ))
+            spec(&format!("[tables.region]\nuri = '{}'", path.display()))
         } else {
-            spec("views: {region: {sql: 'SELECT 23 AS id'}}")
+            spec("[views.region]\nsql = 'SELECT 23 AS id'")
         };
         ctx.apply_workspace(&workspace, TrustedHost).unwrap();
         let original = ctx.catalog().get("region").cloned();
@@ -967,10 +995,7 @@ fn cancelled_query_does_not_cancel_workspace_metadata() {
     drop(stream);
     session
         .apply_workspace(
-            &spec(&format!(
-                "tables: {{events: {{uri: '{}'}}}}",
-                path.display()
-            )),
+            &spec(&format!("[tables.events]\nuri = '{}'", path.display())),
             TrustedHost,
         )
         .unwrap();
@@ -985,7 +1010,7 @@ fn workspace_view_dependencies_and_binding_fit_a_worker_stack() {
     std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
         let mut ctx = SessionContext::new();
         let workspace = spec(&format!(
-            "views:\n  report: {{sql: 'SELECT * FROM {}source_v{}'}}\n  source_v: {{sql: 'SELECT 5 AS id'}}",
+            "[views.report]\nsql = 'SELECT * FROM {}source_v{}'\n[views.source_v]\nsql = 'SELECT 5 AS id'",
             "(SELECT * FROM ".repeat(100), ") x".repeat(100)
         ));
         ctx.validate_workspace(&workspace, &TrustedHost).unwrap();
@@ -998,12 +1023,12 @@ fn workspace_view_dependencies_and_binding_fit_a_worker_stack() {
 fn default_catalog_validation_uses_only_visible_mounts() {
     let mut host = SessionContext::new();
     host.apply_workspace(
-        &spec("catalogs: {demo: {type: sample, dataset: tpch}}"),
+        &spec("[catalogs.demo]\ntype = 'sample'\ndataset = 'tpch'"),
         TrustedHost,
     )
     .unwrap();
     let mut session = host.with_restricted_runtime(true);
-    let select = spec("defaults: {catalog: demo.main}");
+    let select = spec("[defaults]\ncatalog = 'demo.main'");
     assert!(select.validate(RemoteUntrusted).is_err());
     session
         .validate_workspace(&select, &RemoteUntrusted)
@@ -1012,7 +1037,7 @@ fn default_catalog_validation_uses_only_visible_mounts() {
     let project = UntrustedProject { root: ".".into() };
     assert!(session.validate_workspace(&select, &project).is_err());
     assert!(session.apply_workspace(&select, project).is_err());
-    spec("defaults: {catalog: sample.tpch}")
+    spec("[defaults]\ncatalog = 'sample.tpch'")
         .validate(RemoteUntrusted)
         .unwrap();
 }
@@ -1038,7 +1063,7 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
             goose_io::open_any_location("events", path.to_str().unwrap(), Default::default())
                 .unwrap();
         ctx.register_table("events", source);
-        ctx.apply_workspace(&spec("limits: {max_scan: 4000}"), TrustedHost)
+        ctx.apply_workspace(&spec("[limits]\nmax_scan = 4000"), TrustedHost)
             .unwrap();
         let ambient = ScanByteBudget::tracked(Some(7000));
         let _scope = match caller {
@@ -1067,7 +1092,7 @@ fn changing_default_catalog_redirects_reads_and_writes_after_shared_refresh() {
         let b = tempfile::tempdir().unwrap();
         let workspace = |selected| {
             spec(&format!(
-                "defaults: {{catalog: {selected}}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
+                "[defaults]\ncatalog = '{selected}'\n[catalogs.a]\ntype = 'directory'\nuri = '{}'\nread_only = false\n[catalogs.b]\ntype = 'directory'\nuri = '{}'\nread_only = false",
                 a.path().display(),
                 b.path().display()
             ))
@@ -1129,7 +1154,7 @@ fn removed_default_directory_can_be_replaced_by_a_view() {
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE events USING PARQUET AS SELECT 1 AS id")
         .unwrap();
-    let view = spec("views: {events: {sql: 'SELECT 3 AS id'}}");
+    let view = spec("[views.events]\nsql = 'SELECT 3 AS id'");
     workspace.views.clone_from(&view.views);
     for error in [
         ctx.validate_workspace(&workspace, &TrustedHost)
@@ -1156,10 +1181,7 @@ fn folded_view_dependencies_keep_their_identity_with_or_without_statement_time()
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(
         &spec(
-            "views:
-  base: {sql: 'SELECT 1 AS id'}
-  report: {sql: 'SELECT * FROM Base'}
-  timed: {sql: 'SELECT *, NOW() AS ts FROM Base'}",
+            "[views.base]\nsql = 'SELECT 1 AS id'\n[views.report]\nsql = 'SELECT * FROM Base'\n[views.timed]\nsql = 'SELECT *, NOW() AS ts FROM Base'",
         ),
         TrustedHost,
     )
@@ -1204,7 +1226,7 @@ fn sample_overwrite_cannot_replace_external_storage_under_another_name() {
     for uri in [&path, &root, &root.join("*.parquet")] {
         ctx.apply_workspace(
             &spec(&format!(
-                "tables: {{saved: {{uri: '{}', format: parquet}}}}",
+                "[tables.saved]\nuri = '{}'\nformat = 'parquet'",
                 uri.display()
             )),
             TrustedHost,
@@ -1256,7 +1278,7 @@ fn directory_aliases_refresh_the_same_storage_after_writes() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&spec(&format!(
-        "catalogs:\n  a: {{type: directory, uri: '{0}', read_only: false}}\n  b: {{type: directory, uri: '{0}/.', read_only: false}}",
+        "[catalogs.a]\ntype = 'directory'\nuri = '{0}'\nread_only = false\n[catalogs.b]\ntype = 'directory'\nuri = '{0}/.'\nread_only = false",
         dir.path().display()
     )), TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE b.events USING PARQUET AS SELECT 1 AS id")
@@ -1290,10 +1312,7 @@ fn workspace_binding_sees_other_sessions_new_tables_without_an_intervening_query
         )
         .unwrap();
     let err = conflict
-        .apply_workspace(
-            &spec("views: {events: {sql: 'SELECT 3 AS id'}}"),
-            TrustedHost,
-        )
+        .apply_workspace(&spec("[views.events]\nsql = 'SELECT 3 AS id'"), TrustedHost)
         .unwrap_err();
     assert!(
         err.message
@@ -1302,7 +1321,7 @@ fn workspace_binding_sees_other_sessions_new_tables_without_an_intervening_query
     );
     reader
         .apply_workspace(
-            &spec("views: {report: {sql: 'SELECT id FROM events'}}"),
+            &spec("[views.report]\nsql = 'SELECT id FROM events'"),
             TrustedHost,
         )
         .unwrap();
@@ -1323,7 +1342,7 @@ fn csv_scan_context(path: &Path, host: ScanByteBudget) -> SessionContext {
         goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap(),
     );
     ctx.apply_workspace(
-        &spec("limits: {max_scan: 4000}\nviews: {v: {sql: 'SELECT * FROM events'}}"),
+        &spec("[limits]\nmax_scan = 4000\n[views.v]\nsql = 'SELECT * FROM events'"),
         TrustedHost,
     )
     .unwrap();
@@ -1393,7 +1412,7 @@ fn private_default_writers_share_commits_without_publishing_their_defaults() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let mut workspace = spec(&format!(
-        "defaults: {{catalog: a}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
+        "[defaults]\ncatalog = 'a'\n[catalogs.a]\ntype = 'directory'\nuri = '{}'\nread_only = false\n[catalogs.b]\ntype = 'directory'\nuri = '{}'\nread_only = false",
         a.path().display(),
         b.path().display()
     ));
@@ -1489,10 +1508,7 @@ fn outgoing_external_reader_cannot_hide_a_shared_conflict() {
         )
         .unwrap();
     let error = reader
-        .apply_workspace(
-            &spec("views: {events: {sql: 'SELECT 3 AS id'}}"),
-            TrustedHost,
-        )
+        .apply_workspace(&spec("[views.events]\nsql = 'SELECT 3 AS id'"), TrustedHost)
         .unwrap_err();
     assert!(
         error
@@ -1568,7 +1584,7 @@ fn prepared_workspace_plans_reject_reordered_columns() {
             fs::write(&path, csv).unwrap();
             ctx.apply_workspace(
                 &spec(&format!(
-                    "tables: {{t: {{uri: '{}'}}}}\nviews: {{v: {{sql: 'SELECT a FROM t'}}}}",
+                    "[tables.t]\nuri = '{}'\n[views.v]\nsql = 'SELECT a FROM t'",
                     path.display()
                 )),
                 TrustedHost,
@@ -1701,7 +1717,7 @@ fn external_scan_bytes_are_enforced_locally_and_on_tcp_workers() {
                     ..Default::default()
                 });
                 ctx.apply_workspace(&spec(&format!(
-                    "limits: {{max_scan: {limit}}}\ntables: {{events: {{uri: '{}/events.{format}', format: {format}}}}}\nviews: {{v: {{sql: 'SELECT * FROM events'}}}}",
+                    "[limits]\nmax_scan = {limit}\n[tables.events]\nuri = '{}/events.{format}'\nformat = '{format}'\n[views.v]\nsql = 'SELECT * FROM events'",
                     root.display()
                 )), TrustedHost).unwrap();
                 if limit == 4 || remote_limit.is_some() {
@@ -2069,7 +2085,7 @@ fn compressed_csv_enforces_callback_only_credit_locally_and_on_workers() {
                     .unwrap(),
                 );
                 ctx.apply_workspace(
-                    &spec("views: {v: {sql: 'SELECT * FROM events'}}"),
+                    &spec("[views.v]\nsql = 'SELECT * FROM events'"),
                     TrustedHost,
                 )
                 .unwrap();
@@ -2099,7 +2115,7 @@ fn header_only_csv_files_are_charged_once_locally_and_on_workers() {
                     ..Default::default()
                 });
                 ctx.apply_workspace(&spec(&format!(
-                    "limits: {{max_scan: {limit}}}\ntables: {{events: {{uri: ['{0}/small.csv', '{0}/header.csv'], format: csv}}}}",
+                    "[limits]\nmax_scan = {limit}\n[tables.events]\nuri = ['{0}/small.csv', '{0}/header.csv']\nformat = 'csv'",
                     dir.path().display()
                 )), TrustedHost).unwrap();
                 let sql = "SELECT sum(id) FROM events";
@@ -2132,7 +2148,7 @@ fn two_workers_scan_csv_at_the_exact_byte_ceiling() {
         });
         ctx.apply_workspace(
             &spec(&format!(
-                "limits: {{max_scan: 3000003}}\ntables: {{events: {{uri: '{}', format: csv}}}}",
+                "[limits]\nmax_scan = 3000003\n[tables.events]\nuri = '{}'\nformat = 'csv'",
                 path.display()
             )),
             TrustedHost,
@@ -2353,7 +2369,7 @@ fn workspace_validation_sees_pending_prepared_tables() {
         ),
         false,
     );
-    let workspace = spec("views: {events: {sql: 'SELECT 7 AS id'}}");
+    let workspace = spec("[views.events]\nsql = 'SELECT 7 AS id'");
     let error = ctx
         .validate_workspace(&workspace, &TrustedHost)
         .unwrap_err();
@@ -2411,7 +2427,7 @@ fn stdin_replay_charges_the_executing_workspace_budget() {
     let mut ctx = SessionContext::with_config(config);
     ctx.set_stdin_available(true);
     ctx.apply_workspace(
-        &spec(r#"views: {v: {sql: "SELECT * FROM read_csv('-')"}}"#),
+        &spec("[views.v]\nsql = \"SELECT * FROM read_csv('-')\""),
         TrustedHost,
     )
     .unwrap();

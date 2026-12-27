@@ -54,16 +54,9 @@ catalog = "lake"
 uri = "./data"
 read_only = true
 "#;
-    let format = output_format(path)?;
-    let starter = match format {
-        WorkspaceFormat::Toml => STARTER.to_owned(),
-        _ => {
-            let spec = WorkspaceSpec::parse(STARTER).map_err(CliError::from_io)?;
-            workspace::to_string(&spec, format).map_err(CliError::from_io)?
-        }
-    };
+    let _format = output_format(path)?;
     goose_ir::GlobalContext::current()
-        .create_host_file(path, starter.as_bytes())
+        .create_host_file(path, STARTER.as_bytes())
         .map_err(|error| {
             CliError::invalid_arg(format!(
                 "Cannot create workspace {}: {error}",
@@ -225,7 +218,14 @@ pub(crate) fn parse_local_file(
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
-        return parse_text_with_profile(&read_local_script(path)?, profile, posture);
+        let format = WorkspaceFormat::from_path(path).map_err(CliError::from_io)?;
+        let spec = workspace::parse_str(&read_local_script(path)?, format)
+            .map_err(CliError::from_io)?
+            .resolve_profile(profile)
+            .map_err(CliError::from_io)?;
+        spec.validate_resources(posture)
+            .map_err(CliError::from_io)?;
+        return Ok(spec);
     }
     let untrusted = matches!(posture, WorkspacePosture::UntrustedProject { .. });
     let loaded = workspace::load_from_path(path, profile, posture).map_err(CliError::from_io)?;
@@ -475,17 +475,14 @@ pub fn edit(
         if (key.is_empty() || key == "stage_execution_mode")
             && posture == WorkspacePosture::TrustedHost
         {
-            if current.defaults.stage_execution_mode.is_none() {
-                writeln!(out, "stage_execution_mode = auto (engine default)")
-                    .map_err(crate::repl::output_error)?;
-            }
+            writeln!(out, "stage_execution_mode = auto (engine default)")
+                .map_err(crate::repl::output_error)?;
         } else if !key.is_empty() && key != "stage_execution_mode" && defaults.get(key).is_none() {
             writeln!(out, "{key} (no workspace value)").map_err(crate::repl::output_error)?;
         }
     } else if is_declaration(text) {
         let mut next = current.clone();
-        let mut overrides = layers.overrides.clone();
-        let (verb, rest) = session_input(text)
+        let (verb, _) = session_input(text)
             .split_once(char::is_whitespace)
             .ok_or_else(|| CliError::invalid_arg("Missing session setting"))?;
         if verb.eq_ignore_ascii_case("use") {
@@ -518,36 +515,11 @@ pub fn edit(
                 return Ok(false);
             }
         } else {
-            let (key, value) = if verb.eq_ignore_ascii_case("unset") {
-                (rest.trim(), None)
-            } else {
-                let (k, v) = rest
-                    .split_once('=')
-                    .ok_or_else(|| CliError::invalid_arg("Expected SET name = value"))?;
-                (
-                    k.trim(),
-                    Some(v.trim().trim_matches(['"', '\'']).to_owned()),
-                )
-            };
-            let (slot, base) = match key {
-                "timezone" => (&mut next.defaults.timezone, &layers.baseline.timezone),
-                "stage_execution_mode" => (
-                    &mut next.defaults.stage_execution_mode,
-                    &layers.baseline.stage_execution_mode,
-                ),
-                _ => return Ok(false),
-            };
-            if value.is_some() {
-                overrides.insert(key.into());
-            } else {
-                overrides.remove(key);
-            }
-            *slot = value.or_else(|| base.clone());
+            return Ok(false);
         }
         next.validate_resources(posture)
             .map_err(CliError::from_io)?;
         apply(next)?;
-        layers.overrides = overrides;
     } else if let Some(args) = command_args(".workspace") {
         let args = args.trim();
         let (verb, path) = args

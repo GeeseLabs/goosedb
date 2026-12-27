@@ -62,8 +62,6 @@ pub struct RuntimeContext {
     secrets: SecretRegistry,
     database: Option<String>,
     namespace: Option<String>,
-    settings: BTreeMap<String, String>,
-    stage_mode: Option<goose_ir::StageExecutionMode>,
     bound: Option<Arc<workspace::BoundWorkspace>>,
 }
 
@@ -74,18 +72,13 @@ impl std::fmt::Debug for RuntimeContext {
             .field("namespace", &self.namespace)
             .field("mounts", &self.mounts)
             .field("secrets", &self.secrets)
-            .field("setting_count", &self.settings.len())
             .finish()
     }
 }
 
 impl RuntimeContext {
     pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, goose_io::IoError> {
-        let mut reads = self.bound_read_limits();
-        if let Some(spec) = self.workspace() {
-            reads.intersect(spec.read_limits()?);
-        }
-        Ok(reads)
+        Ok(self.bound_read_limits())
     }
 
     pub fn mounts(&self) -> &MountRegistry {
@@ -102,14 +95,6 @@ impl RuntimeContext {
 
     pub fn namespace(&self) -> Option<&str> {
         self.namespace.as_deref()
-    }
-
-    pub fn settings(&self) -> &BTreeMap<String, String> {
-        &self.settings
-    }
-
-    pub fn setting(&self, key: &str) -> Option<&str> {
-        self.settings.get(key).map(String::as_str)
     }
 
     pub(in crate::context) fn name_parts<'a>(
@@ -693,7 +678,6 @@ impl SessionContext {
         // The same shared revision can expose different names under a new default.
         self.inherited_revision = None;
         self.remove_workspace_tables();
-        self.config.stage_execution_mode = runtime.stage_mode.unwrap_or(self.base_stage_mode);
         let removed: Vec<_> = self
             .mounted_sinks()
             .filter(|name| !self.retains_mount(name, &runtime))
