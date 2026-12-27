@@ -19,6 +19,7 @@
 //! A failure names its seed, which replays the same history. Seeds that once found a defect stay
 //! in the scripted cases below.
 
+mod linearizability;
 #[expect(
     dead_code,
     reason = "The simulation answers catalog requests itself and scripts its own faults"

@@ -366,8 +366,24 @@ impl CompactBackend {
         metadata: &IcebergTableMetadata,
         snapshot: &IcebergSnapshot,
     ) -> exn::Result<LoadedSnapshotEntries, IoError> {
-        let table_location = &metadata.location;
         let schema = metadata.current_schema()?;
+        self.load_snapshot_entries_with_schema(metadata, snapshot, schema, &metadata.schemas)
+    }
+
+    /// Loads live manifest entries for `snapshot`, normalizing partition tuples to `schema`
+    /// (with `historical_schemas` used only for decoding historical/dropped partition columns).
+    ///
+    /// Historical operations such as time-travel `CLONE AT (VERSION => ...)` must pass the
+    /// snapshot's resolved schema rather than `metadata.current_schema()` so partition values are
+    /// never over-promoted past the target snapshot's schema.
+    pub(crate) fn load_snapshot_entries_with_schema(
+        &self,
+        metadata: &IcebergTableMetadata,
+        snapshot: &IcebergSnapshot,
+        schema: &IcebergSchema,
+        historical_schemas: &[IcebergSchema],
+    ) -> exn::Result<LoadedSnapshotEntries, IoError> {
+        let table_location = &metadata.location;
         let store = self.store_ref();
         let ml_key = self.resolve_key(table_location, &snapshot.manifest_list)?;
         let mlist = read_manifest_list_at(store, &ml_key)?;
@@ -382,7 +398,7 @@ impl CompactBackend {
             .zip(map_manifest_files_with_schemas(
                 store,
                 keys,
-                &metadata.schemas,
+                historical_schemas,
                 Ok,
             )?)
             .enumerate()
@@ -390,7 +406,7 @@ impl CompactBackend {
             resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
             // Group old and new files by the same typed tuple, including delete files.
             let spec = partition_spec(metadata, manifest.partition_spec_id)?;
-            let lookup_schema = partition_lookup_schema(schema, &metadata.schemas, spec);
+            let lookup_schema = partition_lookup_schema(schema, historical_schemas, spec);
             let targets: Vec<_> = spec
                 .fields
                 .iter()
