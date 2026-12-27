@@ -66,7 +66,7 @@ fn inspect_files_directories_and_native_tables() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT 1 AS id UNION ALL SELECT 2 AS id) TO './data/ids.parquet' (FORMAT PARQUET)",
+            "COPY (SELECT 1 AS id UNION ALL SELECT 2 AS id) TO './data/ids.parquet' WITH (FORMAT PARQUET)",
         ],
     );
     run(
@@ -74,7 +74,7 @@ fn inspect_files_directories_and_native_tables() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT 42 AS id UNION ALL SELECT 7 AS id) TO './store.goose' (FORMAT GOOSE)",
+            "COPY (SELECT 42 AS id UNION ALL SELECT 7 AS id) TO './store.goose' WITH (FORMAT GOOSE)",
         ],
     );
     for file in ["sales.csv", "items.ndjson", "team's.json", "ids.parquet"] {

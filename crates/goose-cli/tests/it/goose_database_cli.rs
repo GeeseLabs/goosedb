@@ -187,7 +187,7 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
         })
         .unwrap();
     let scan = query(&format!(
-        "SELECT * FROM iceberg_scan('{}')",
+        "SELECT * FROM read_iceberg('{}')",
         events_dir.display()
     ));
     assert!(!scan.status.success());
@@ -405,7 +405,7 @@ fn regular_file_shorthand_explains_how_to_query_it() {
     run(&[
         "-c",
         &format!(
-            "COPY (SELECT 99 AS id) TO '{}' (FORMAT GOOSE)",
+            "COPY (SELECT 99 AS id) TO '{}' WITH (FORMAT GOOSE)",
             goose_file.display()
         ),
     ]);

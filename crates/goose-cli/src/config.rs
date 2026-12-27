@@ -480,12 +480,18 @@ pub struct StaticEntry {
     pub token: Option<String>,
     pub sha256: Option<String>,
     pub subject: String,
+    /// Tenant of the principal; single-tenant configurations may omit it.
+    #[serde(default = "default_static_tenant")]
     pub tenant: String,
     pub scopes: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
     pub quota: goose_io::auth::PrincipalQuota,
+}
+
+fn default_static_tenant() -> String {
+    goose_ir::tenant::DEFAULT_TENANT_ID.to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

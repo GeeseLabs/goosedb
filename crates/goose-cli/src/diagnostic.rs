@@ -143,6 +143,13 @@ pub(crate) fn classify_agent_error(
     message: &str,
     has_location: bool,
 ) -> (&'static str, Option<&'static str>) {
+    if matches!(
+        code,
+        ErrorCode::InvalidSql | ErrorCode::AccessDenied | ErrorCode::AuthRequired
+    ) && let Some(hint) = read_only_hint(message)
+    {
+        return (code.as_str(), Some(hint));
+    }
     match code {
         ErrorCode::InvalidSql => {
             if message.starts_with("SQL parse error")
@@ -162,10 +169,7 @@ pub(crate) fn classify_agent_error(
                     ),
                 )
             } else {
-                (
-                    code.as_str(),
-                    Some("Verify the SQL statement, arguments, and referenced identifiers."),
-                )
+                (code.as_str(), Some(GENERIC_INVALID_SQL_HINT))
             }
         }
         ErrorCode::InvalidRequest => (
@@ -287,4 +291,49 @@ pub fn format_agent_error(err: &crate::error::CliError) -> String {
         }
     })
     .to_string()
+}
+
+/// Fallback hint for invalid SQL or arguments; too generic to repeat in human output.
+const GENERIC_INVALID_SQL_HINT: &str =
+    "Verify the SQL statement, arguments, and referenced identifiers.";
+
+const READ_ONLY_HINT: &str = "The target is read-only, so credentials will not help. Remove `read_only = true` from the catalog or table in Goosefile.toml, select a writable --profile, or drop --read-only / GOOSE_READ_ONLY.";
+
+const SESSION_READ_ONLY_HINT: &str = "This session is read-only. An automatically discovered Goosefile opens read-only until you pass -w <Goosefile> after review; --read-only, GOOSE_READ_ONLY and read-only profiles also disable writes.";
+
+const SERVER_READ_ONLY_HINT: &str = "The coordinator was started with --read-only (or GOOSE_READ_ONLY), so credentials will not help. Submit writes to a writable coordinator.";
+
+/// Hint for an error caused by a read-only mount, catalog, session or server rather than by
+/// missing credentials.
+fn read_only_hint(message: &str) -> Option<&'static str> {
+    if message.contains("Server is running in read-only mode") {
+        Some(SERVER_READ_ONLY_HINT)
+    } else if message.starts_with("Read-only SQL session") {
+        Some(SESSION_READ_ONLY_HINT)
+    } else if message.contains("Cannot modify a read-only")
+        || message.contains("read-only mode")
+        || message.contains("read-only catalog")
+        || message.contains("read-only mount")
+    {
+        Some(READ_ONLY_HINT)
+    } else {
+        None
+    }
+}
+
+/// Formats a CLI error for people: `error [<code>]: <message>` plus an optional `  hint: ...`
+/// line, using the same classification as the JSON envelope.
+pub fn format_human_error(err: &crate::error::CliError) -> String {
+    let (line, _, raw_message) = err.agent_location();
+    let first_line = raw_message.lines().next().unwrap_or(raw_message).trim();
+    let (code, hint) = classify_agent_error(err.code, first_line, line.is_some());
+    let hint = hint
+        .filter(|hint| *hint != GENERIC_INVALID_SQL_HINT)
+        .filter(|_| !err.message.to_ascii_lowercase().contains("hint:"));
+    let mut text = format!("error [{code}]: {}", err.message.trim_end());
+    if let Some(hint) = hint {
+        text.push_str("\n  hint: ");
+        text.push_str(hint);
+    }
+    text
 }

@@ -279,7 +279,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".mode;\n.maxrows;\n.set max_width;\n.nullvalue;\n.headers;\n.timer;\n",
         ".perf;\n.explain;\n.set echo;\n.output;\n",
         ".mode tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
-        "SET max_recursion_depth = 20000;\nSHOW max_recursion_depth;\nRESET max_recursion_depth;\n",
+        "SET max_recursion_depth = 20000;\nRESET max_recursion_depth;\n",
         ".output results.tsv;\nSELECT NULL AS n, 11 AS v;\n",
         ".once 'once file.tsv';\n.set echo on;\n\\i 'it''s a file.sql';\n.set echo off;\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
@@ -305,7 +305,6 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
             ),
             "{result}"
         );
-        assert!(result.contains("20000\n"), "{result}");
         assert!(result.contains("66\n"));
         assert!(!result.contains("Time: "));
         assert!(

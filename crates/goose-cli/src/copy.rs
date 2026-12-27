@@ -213,7 +213,9 @@ pub fn compile_copy_sql(
             args.overwrite,
         )?;
         let escaped_dst = dst.replace('\'', "''");
-        Some(format!("COPY ({select_sql}) TO '{escaped_dst}' ({opts})"))
+        Some(format!(
+            "COPY ({select_sql}) TO '{escaped_dst}' WITH ({opts})"
+        ))
     } else {
         // Still validate compression / delimiter compatibility for stdout mode.
         let _ = build_copy_options(
@@ -355,7 +357,31 @@ fn table_dml_prefix(quoted_target: &str, append: bool, overwrite: bool) -> Strin
     }
 }
 
+/// Whether a copy source reads as a SQL query (`SELECT`, `FROM` or `WITH`, optionally inside
+/// parentheses) rather than a table, file or URI.
+fn looks_like_query_source(source: &str) -> bool {
+    let body = source.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let keyword_len = body
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(body.len());
+    let (keyword, rest) = body.split_at(keyword_len);
+    ["select", "from", "with"]
+        .iter()
+        .any(|kw| keyword.eq_ignore_ascii_case(kw))
+        && rest.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '*')
+}
+
+fn reject_query_source(source: &str) -> exn::Result<(), CliError> {
+    if !looks_like_query_source(source) || Path::new(source).exists() {
+        return Ok(());
+    }
+    exn::bail!(CliError::invalid_arg(
+        "goose copy takes a table, file, URI or `-` as SRC, not a SQL query.\n  hint: filter a table with `goose copy <table> <dst> --where \"...\" --limit N`, or run `goose \"COPY (SELECT ...) TO '<dst>' WITH (FORMAT PARQUET)\"`"
+    ));
+}
+
 pub(crate) async fn run(args: CopyArgs) -> exn::Result<(), CliError> {
+    reject_query_source(&args.source)?;
     let delimiter = args.delimiter.as_deref().map(parse_delimiter).transpose()?;
     let settings = config::layers::Settings::load(&args.remote.files, false)?.file;
     let has_remote_connect = args.remote.connect.is_some()
@@ -878,7 +904,10 @@ fn execute_local_db_copy(
         )?;
         let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
         let escaped = temp_path.replace('\'', "''");
-        let copy_sql = format!("COPY ({}) TO '{escaped}' ({copy_opts})", plan.select_sql);
+        let copy_sql = format!(
+            "COPY ({}) TO '{escaped}' WITH ({copy_opts})",
+            plan.select_sql
+        );
         let mut stream = db.query(&copy_sql, &[]).map_err(CliError::from_dataframe)?;
         while stream
             .next_batch()

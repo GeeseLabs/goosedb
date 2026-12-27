@@ -328,7 +328,11 @@ dataset="tpch""#,
         .map(|row| serde_json::from_str(row).unwrap())
         .collect();
     assert!(rows.iter().any(|row| row == &json!({"id":42})), "{output}");
-    assert!(rows.iter().any(|row| row["name"] == "example"), "{output}");
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "example" || row["catalog_name"] == "example"),
+        "{output}"
+    );
     assert!(!output.contains("sample-value"));
     let global = http_post_json(
         &format!("{endpoint}/api/v1/jobs"),
@@ -805,11 +809,11 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     );
     let jobs = format!("{endpoint}/api/v1/jobs");
     for sql in [
-        "COPY (SELECT 1 AS n) TO 'memory://out.parquet' (FORMAT PARQUET)",
+        "COPY (SELECT 1 AS n) TO 'memory://out.parquet' WITH (FORMAT PARQUET)",
         "CALL load_sample('tpch', sf = 0.01, table = 'region', location = './dbgen.goose')",
         "CALL load_sample('telemetry', sf = 0.01, table = 'users', location = './sample.goose')",
         "OPTIMIZE TABLE './relative_iceberg'",
-        "COPY (SELECT 1 AS id) TO './new-rel.goose' (FORMAT GOOSE)",
+        "COPY (SELECT 1 AS id) TO './new-rel.goose' WITH (FORMAT GOOSE)",
         "CREATE TABLE new_rel (id BIGINT) LOCATION './schema-rel.goose'",
     ] {
         let response = http_post_json(&jobs, &json!({"sql":sql, "wait_ms":0}))
@@ -839,10 +843,10 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
             .unwrap();
         serde_json::from_str::<Value>(&checked_output(out)).unwrap()
     };
-    let source = format!("SELECT id FROM read_json('{}')", input.display());
+    let source = format!("SELECT id FROM read_jsonl('{}')", input.display());
     let shared = coordinator.join("shared.goose");
     let copied = query(&format!(
-        "COPY ({source}) TO '{}' (FORMAT GOOSE)",
+        "COPY ({source}) TO '{}' WITH (FORMAT GOOSE)",
         shared.display()
     ));
     assert_eq!(copied["routing_mode"], "DistributedCluster", "{copied}");
@@ -962,7 +966,7 @@ quota = { max_memory = "640MiB" }
     .await
     .expect("worker did not join");
     let sql = format!(
-        "SELECT id FROM read_json('{}') ORDER BY id",
+        "SELECT id FROM read_jsonl('{}') ORDER BY id",
         input.display()
     );
     const MIB: u64 = 1024 * 1024;

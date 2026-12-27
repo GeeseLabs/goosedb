@@ -92,7 +92,14 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
 
 /// Additional value-taking options specific to `goose sql` (not rotated before subcommands because
 /// `goose -c "..."` / `goose -f file.sql` always target `sql`).
-const SQL_ONLY_VALUE_OPTIONS: &[&str] = &["-f", "--file", "-c", "--command"];
+const SQL_ONLY_VALUE_OPTIONS: &[&str] = &[
+    "-f",
+    "--file",
+    "-c",
+    "--command",
+    "--write-origin",
+    "--idempotency-key",
+];
 
 fn is_inline_pre_subcommand_option(arg: &str) -> bool {
     (arg.starts_with("-w") && arg.len() > 2)
@@ -506,6 +513,7 @@ pub(crate) fn render_dir_inventory(
         routing_mode: goose_control::RoutingMode::LocalScaleUp,
         total_rows,
         bytes_scanned: 0,
+        io_bytes: None,
         pruned_files: 0,
         file_counts_incomplete: false,
         pruned_row_groups: 0,

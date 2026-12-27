@@ -107,7 +107,7 @@ impl StdinDataFormat {
         match self {
             Self::Csv => "read_csv",
             Self::Tsv => "read_tsv",
-            Self::Jsonl => "read_json",
+            Self::Jsonl => "read_jsonl",
             Self::Parquet => "read_parquet",
             Self::Goose => "read_goose",
         }

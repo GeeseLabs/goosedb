@@ -331,7 +331,10 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     let path = dir.join("rows.csv");
     let copy = control
         .execute_sql(
-            &format!("COPY (SELECT 1 AS n) TO '{}' (FORMAT CSV)", path.display()),
+            &format!(
+                "COPY (SELECT 1 AS n) TO '{}' WITH (FORMAT CSV)",
+                path.display()
+            ),
             None,
         )
         .unwrap();

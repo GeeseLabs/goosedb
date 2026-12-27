@@ -90,7 +90,7 @@ fn shorthand_from_bare_file_preview_and_bare_dir_inventory() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT i AS id FROM generate_series(1, 55) s(i)) TO './data/many.parquet' (FORMAT PARQUET)",
+            "COPY (SELECT i AS id FROM generate_series(1, 55) s(i)) TO './data/many.parquet' WITH (FORMAT PARQUET)",
         ],
     );
     run_ok(
@@ -98,7 +98,7 @@ fn shorthand_from_bare_file_preview_and_bare_dir_inventory() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT 77 AS id) TO './data/one.goose' (FORMAT GOOSE)",
+            "COPY (SELECT 77 AS id) TO './data/one.goose' WITH (FORMAT GOOSE)",
         ],
     );
 
@@ -239,7 +239,7 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT 1 AS id, 'p1' AS tag UNION ALL SELECT 2, 'p2') TO './sample.parquet' (FORMAT PARQUET)",
+            "COPY (SELECT 1 AS id, 'p1' AS tag UNION ALL SELECT 2, 'p2') TO './sample.parquet' WITH (FORMAT PARQUET)",
         ],
     );
     run_ok(
@@ -247,17 +247,7 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
         &[
             "sql",
             "-c",
-            "COPY (SELECT 10 AS id UNION ALL SELECT 20 AS id) TO './sample.goose' (FORMAT GOOSE)",
-        ],
-    );
-    run_ok(
-        root,
-        &[
-            "sql",
-            "--threads",
-            "1",
-            "-c",
-            "COPY (SELECT id, kind FROM (VALUES (1, 'gz'), (2, 'gz')) t(id, kind)) TO './sample.jsonl.gz' (FORMAT JSONL)",
+            "COPY (SELECT 10 AS id UNION ALL SELECT 20 AS id) TO './sample.goose' WITH (FORMAT GOOSE)",
         ],
     );
     run_ok(
@@ -267,7 +257,17 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
             "--threads",
             "1",
             "-c",
-            "COPY (SELECT id, kind FROM (VALUES (1, 'zst'), (2, 'zst')) t(id, kind)) TO './sample.csv.zst' (FORMAT CSV)",
+            "COPY (SELECT id, kind FROM (VALUES (1, 'gz'), (2, 'gz')) t(id, kind)) TO './sample.jsonl.gz' WITH (FORMAT JSONL)",
+        ],
+    );
+    run_ok(
+        root,
+        &[
+            "sql",
+            "--threads",
+            "1",
+            "-c",
+            "COPY (SELECT id, kind FROM (VALUES (1, 'zst'), (2, 'zst')) t(id, kind)) TO './sample.csv.zst' WITH (FORMAT CSV)",
         ],
     );
     let parquet_bytes = fs::read(root.join("sample.parquet")).unwrap();

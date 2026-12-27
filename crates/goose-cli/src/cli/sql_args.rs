@@ -106,7 +106,7 @@ impl CopyFormat {
         match self {
             Self::Csv => "read_csv",
             Self::Tsv => "read_tsv",
-            Self::Json | Self::Jsonl => "read_json",
+            Self::Json | Self::Jsonl => "read_jsonl",
             Self::Parquet => "read_parquet",
             Self::Goose => "read_goose",
         }
@@ -257,8 +257,47 @@ pub(crate) fn resolve_agent_mode(
     Ok((false, "default".to_owned()))
 }
 
+/// Whether an enabled agent mode was requested explicitly (`--agent` or `GOOSE_AGENT_MODE`)
+/// rather than inferred from a coding-agent environment variable.
+pub(crate) fn agent_mode_is_explicit(enabled: bool, source: &str) -> bool {
+    enabled && !source.starts_with("environment (")
+}
+
+/// Decides whether errors use the single-line JSON envelope.
+///
+/// `--log-format json`, a JSON output format and an explicit agent mode select JSON. A
+/// configured human format (`--format`, `GOOSE_FORMAT` or `[client].format`) overrides agent
+/// mode inferred from the environment.
+pub(crate) fn decide_json_errors(
+    agent_mode: bool,
+    explicit_agent: bool,
+    configured_format: Option<OutputFormat>,
+    log_json: bool,
+) -> bool {
+    if log_json || explicit_agent || matches!(configured_format, Some(OutputFormat::Json)) {
+        return true;
+    }
+    configured_format.is_none() && agent_mode
+}
+
+/// Resolves the configured output format without defaults: `--format`, then `GOOSE_FORMAT`,
+/// then `[client].format` in goose.toml. Unreadable configuration counts as unset.
+fn configured_output_format(opts: &SqlOptions) -> Option<OutputFormat> {
+    opts.format
+        .or_else(|| {
+            crate::config::non_empty_env("GOOSE_FORMAT").and_then(|f| OutputFormat::parse(&f).ok())
+        })
+        .or_else(|| {
+            crate::config::layers::Settings::load(&opts.remote.files, false)
+                .ok()?
+                .file
+                .client
+                .format
+        })
+}
+
 /// Best-effort check for whether top-level error reporting should emit structured JSON.
-pub(crate) fn effective_agent_mode(command: &Command) -> bool {
+pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
     use std::io::IsTerminal;
 
     match command {
@@ -266,13 +305,19 @@ pub(crate) fn effective_agent_mode(command: &Command) -> bool {
             let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
             let interactive =
                 !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
-                .map(|(enabled, _)| enabled)
-                .unwrap_or(args.options.agent)
+            let (agent_mode, source) =
+                resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
+                    .unwrap_or((args.options.agent, "command line".to_owned()));
+            decide_json_errors(
+                agent_mode,
+                agent_mode_is_explicit(agent_mode, &source),
+                configured_output_format(&args.options),
+                log_json,
+            )
         }
-        Command::Inspect(args) => args.agent,
-        Command::Diff(args) => args.agent,
-        _ => false,
+        Command::Inspect(args) => log_json || args.agent,
+        Command::Diff(args) => log_json || args.agent,
+        _ => log_json,
     }
 }
 
@@ -344,6 +389,44 @@ pub struct CopyArgs {
     pub force: bool,
 }
 
+/// Writer identity sent with remote job submissions (`--write-origin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOriginArg {
+    Adhoc,
+    Override,
+    Managed(String),
+}
+
+impl WriteOriginArg {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "adhoc" => return Ok(Self::Adhoc),
+            "override" => return Ok(Self::Override),
+            _ => {}
+        }
+        match trimmed.split_once(':') {
+            Some((kind, owner))
+                if kind.eq_ignore_ascii_case("managed") && !owner.trim().is_empty() =>
+            {
+                Ok(Self::Managed(owner.trim().to_owned()))
+            }
+            _ => Err(format!(
+                "invalid write origin '{raw}' (expected adhoc, override, or managed:<owner>)"
+            )),
+        }
+    }
+
+    /// JSON form accepted by the coordinator job API.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Adhoc => serde_json::json!("adhoc"),
+            Self::Override => serde_json::json!("override"),
+            Self::Managed(owner) => serde_json::json!({ "managed": owner }),
+        }
+    }
+}
+
 #[derive(Args, Default)]
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
@@ -370,6 +453,19 @@ pub struct SqlArgs {
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
     #[arg(long, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
+    /// Writer identity for remote Iceberg mutations and maintenance: adhoc (default), override,
+    /// or managed:<owner>. Requires --connect.
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        value_parser = WriteOriginArg::parse,
+        help_heading = "Connection"
+    )]
+    pub write_origin: Option<WriteOriginArg>,
+    /// Idempotency key for one remote statement; a retry with the same key returns the original
+    /// job instead of running the statement again. Requires --connect.
+    #[arg(long, value_name = "KEY", help_heading = "Connection")]
+    pub idempotency_key: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
     #[arg(skip)]

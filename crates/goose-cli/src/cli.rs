@@ -50,7 +50,10 @@ pub use self::sql_args::InputFormatArg;
 pub use self::sql_args::SqlArgs;
 pub use self::sql_args::SqlOptions;
 pub use self::sql_args::UiArgs;
-pub(crate) use self::sql_args::effective_agent_mode;
+pub use self::sql_args::WriteOriginArg;
+pub(crate) use self::sql_args::agent_mode_is_explicit;
+pub(crate) use self::sql_args::decide_json_errors;
+pub(crate) use self::sql_args::json_error_mode;
 pub(crate) use self::sql_args::resolve_agent_mode;
 use crate::config::ByteSize;
 use crate::error::CliError;
@@ -105,11 +108,15 @@ impl LogFormatArg {
     version = goose_control::BUILD_VERSION,
     about = "GooseDB by GeeseLabs — analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
-    after_help = r#"Examples:
+    override_usage = "goose [OPTIONS] <COMMAND>\n       goose [OPTIONS] \"<SQL>\"    # same as `goose sql \"<SQL>\"`\n       goose [OPTIONS] <FILE>     # same as `goose sql <FILE>`",
+    after_help = r#"`goose "<SQL>"` and `goose <FILE>` run `goose sql` directly; see `goose sql --help` for
+query options such as --format, --perf and -C/--connect.
+
+Examples:
   goose                                                       # interactive TUI REPL
   goose data.parquet                                          # preview file (TUI explorer on TTY)
-  cat events.jsonl | goose "FROM _ WHERE latency_ms > 20"     # auto-sniff piped stdin as `_`
-  goose "FROM sample.tpch.orders GROUP BY o_orderstatus AGGREGATE count() AS n"
+  cat events.jsonl | goose "SELECT * FROM _ WHERE latency_ms > 20"  # piped stdin as `_`
+  goose "SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1"
   goose --perf --perf-out profile.html "CALL sample_query('tpch', 6)"
   goose inspect data.parquet --sample 5                       # schema, stats & top values
   goose copy raw.csv clean.parquet --compression zstd         # file/table/stdio copy & conversion
@@ -144,7 +151,7 @@ pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = SQL_AFTER_HELP)]
     Sql(Box<SqlArgs>),
-    /// Open a zero-install local Web workbench on 127.0.0.1
+    /// Open a zero-install local Web Console on 127.0.0.1
     #[command(after_help = CONFIG_ORDER)]
     Ui(Box<UiArgs>),
     /// Serve SQL over HTTP with an embedded console
@@ -190,10 +197,12 @@ pub(crate) const CONFIG_ORDER: &str = "Configuration (later settings override ea
 pub(crate) const SQL_AFTER_HELP: &str = "Examples:
   goose sql                                                   # interactive TUI REPL
   goose sql data.parquet                                      # preview or explore a data file
-  goose sql \"FROM sample.tpch.region ORDER BY r_name\"         # run one query and exit
-  cat events.jsonl | goose sql \"FROM _ WHERE status >= 500\"   # query auto-sniffed stdin
+  goose sql \"SELECT r_name FROM sample.tpch.region ORDER BY r_name\"   # run one query and exit
+  goose sql \"SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1\"
+  cat events.jsonl | goose sql \"SELECT * FROM _ WHERE status >= 500\"  # query piped stdin
   goose sql -f report.sql --param region=EUROPE --format markdown
   goose sql --perf --perf-out report.html \"CALL sample_query('tpch', 6)\"
+  goose -C prod --token-file maint.tok --write-origin managed:gooseflow \"OPTIMIZE TABLE lake.core.daily_kpi\"
 
 Configuration (later settings override earlier ones): defaults, ~/.config/goose/goose.toml, --config FILE, GOOSE_* variables and CLI flags. --no-config or GOOSE_NO_CONFIG=1 skips user goose.toml.";
 

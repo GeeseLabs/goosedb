@@ -58,6 +58,8 @@ pub struct ClientSettings {
     pub no_header: bool,
     pub agent_mode: bool,
     pub agent_table: bool,
+    /// Report errors as single-line JSON envelopes rather than human text.
+    pub json_errors: bool,
     pub max_rows: Option<usize>,
     pub null_value: Option<String>,
     pub ai_cmd: Option<String>,
@@ -311,16 +313,25 @@ impl ClientSettings {
 
         let (agent_mode, agent_mode_source) =
             crate::cli::resolve_agent_mode(opts.agent, opts.no_agent, interactive)?;
+        let explicit_agent = crate::cli::agent_mode_is_explicit(agent_mode, &agent_mode_source);
         let env_format = non_empty_env("GOOSE_FORMAT");
+        let env_format = env_format.as_deref().map(OutputFormat::parse).transpose()?;
+        let configured_format = opts.format.or(env_format).or(file.client.format);
+        // Precedence: --agent / --format, GOOSE_FORMAT, [client].format, then agent mode inferred
+        // from the environment.
         let (format, agent_table) = if let Some(format) = opts.format {
             (format, false)
-        } else if let Some(f) = env_format.as_deref() {
-            (OutputFormat::parse(f)?, false)
-        } else if agent_mode && !opts.expanded {
+        } else if let Some(f) = env_format {
+            (f, false)
+        } else if agent_mode && !opts.expanded && (explicit_agent || file.client.format.is_none()) {
             (OutputFormat::Markdown, true)
         } else {
             (file.client.format.unwrap_or(OutputFormat::Table), false)
         };
+        let log_json = non_empty_env("GOOSE_LOG_FORMAT")
+            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"));
+        let json_errors =
+            crate::cli::decide_json_errors(agent_mode, explicit_agent, configured_format, log_json);
         let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
         let max_rows = opts.max_rows.or(file.client.max_rows);
         let null_value = file.client.null_value.clone();
@@ -617,6 +628,7 @@ impl ClientSettings {
             no_header: opts.no_header,
             agent_mode,
             agent_table,
+            json_errors,
             max_rows,
             null_value,
             ai_cmd,

@@ -420,7 +420,7 @@ fn agent_mode_separates_stderr_cost_summary_and_reports_scanned_and_spilled_byte
         .args([
             "-c",
             &format!(
-                "COPY (SELECT i AS id, repeat('v', 64) AS payload FROM generate_series(1, 500) t(i)) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT i AS id, repeat('v', 64) AS payload FROM generate_series(1, 500) t(i)) TO '{}' WITH (FORMAT PARQUET)",
                 parquet.display()
             ),
         ])

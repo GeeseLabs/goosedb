@@ -25,6 +25,7 @@ mod jsonl_streaming_cli;
 mod mcp;
 mod pg_port_cli;
 mod repl_cli;
+mod walkthrough_ux_cli;
 mod workbench;
 mod worker_lifecycle;
 mod worker_ops_cli;

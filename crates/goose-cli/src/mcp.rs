@@ -639,9 +639,33 @@ impl Server {
                 let rows = data["rows"]
                     .as_array()
                     .ok_or_else(|| CliError::internal("Invalid catalog response"))?;
-                let catalogs: Vec<_> = rows.iter().map(|row| {
-                    json!({"name":row[0],"kind":row[1],"read_only":row[3],"is_default":row[4]})
-                }).collect();
+                let names: Vec<&str> = data["columns"]
+                    .as_array()
+                    .map(|cols| cols.iter().filter_map(|c| c["name"].as_str()).collect())
+                    .unwrap_or_default();
+                let column = |keys: &[&str], fallback: Option<usize>| {
+                    names
+                        .iter()
+                        .position(|name| keys.contains(name))
+                        .or(fallback.filter(|_| names.is_empty()))
+                };
+                let name_at = column(&["name", "catalog_name"], Some(0));
+                let kind_at = column(&["kind", "catalog_type"], Some(1));
+                let read_only_at = column(&["read_only"], Some(3));
+                let default_at = column(&["is_default"], Some(4));
+                let cell =
+                    |row: &Value, at: Option<usize>| at.map_or(Value::Null, |i| row[i].clone());
+                let catalogs: Vec<_> = rows
+                    .iter()
+                    .map(|row| {
+                        json!({
+                            "name": cell(row, name_at),
+                            "kind": cell(row, kind_at),
+                            "read_only": cell(row, read_only_at),
+                            "is_default": cell(row, default_at),
+                        })
+                    })
+                    .collect();
                 let mut summary = json!({"catalogs":catalogs,"truncated":data["truncated"]});
                 if matches!(tool, Tool::WorkspaceStatus {}) {
                     summary["source"] = json!(self.source);

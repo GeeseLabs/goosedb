@@ -191,10 +191,18 @@ impl DisplayState {
             .planned_scan_bytes
             .is_some_and(|n| n > 0 && p.completed_scan_bytes >= n);
         let position = if finished {
-            format!(
-                "✓ {time}  scanned {}",
-                crate::output::bytes(p.bytes_scanned)
-            )
+            if p.completed_scan_bytes > 0 && p.completed_scan_bytes != p.bytes_scanned {
+                format!(
+                    "✓ {time}  io {} (decoded {})",
+                    crate::output::bytes(p.completed_scan_bytes),
+                    crate::output::bytes(p.bytes_scanned)
+                )
+            } else {
+                format!(
+                    "✓ {time}  scanned {}",
+                    crate::output::bytes(p.bytes_scanned)
+                )
+            }
         } else if finishing {
             format!("{time}  finishing")
         } else if let Some(percent) = scan_percent(p) {

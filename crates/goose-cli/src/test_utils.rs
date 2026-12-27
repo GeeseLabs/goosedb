@@ -29,6 +29,7 @@ pub mod cli {
     pub use crate::cli::ShuffleModeArg;
     pub use crate::cli::TableJsonFormat as WorkerOutputFormat;
     pub use crate::cli::WorkerCommand;
+    pub use crate::cli::WriteOriginArg;
     pub use crate::cli::parse_cli_from;
 }
 pub mod execution_log {
@@ -88,6 +89,7 @@ pub mod config {
 }
 pub mod diagnostic {
     pub use crate::diagnostic::format_agent_error;
+    pub use crate::diagnostic::format_human_error;
 }
 pub mod entry {
     #[cfg(target_os = "linux")]
@@ -99,6 +101,9 @@ pub mod entry {
 }
 pub mod error {
     pub use crate::error::CliError;
+}
+pub mod job {
+    pub use crate::job::render_job_table;
 }
 pub mod job_ref {
     pub use crate::job_ref::JobSpec;

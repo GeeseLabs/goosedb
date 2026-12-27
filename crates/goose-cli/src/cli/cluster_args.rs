@@ -165,7 +165,12 @@ pub(crate) fn parse_job_reference(raw: &str) -> Result<String, String> {
 pub enum JobCommand {
     /// List recent jobs visible to the caller
     #[command(alias = "list")]
-    Ls,
+    Ls {
+        /// Output format: table or json (defaults to GOOSE_FORMAT, then [client].format in
+        /// goose.toml, then table on a terminal and json when piped)
+        #[arg(long, value_enum)]
+        format: Option<TableJsonFormat>,
+    },
     /// Print job metadata as JSON
     #[command(alias = "status")]
     Show {
@@ -266,7 +271,8 @@ pub struct ServeArgs {
     pub allow_local_paths: bool,
     /// Grant explicit read (`r:`) or read-write (`rw:`) access to a local path or remote URI
     /// prefix (repeatable, e.g. `--grant "rw:s3://bucket/prefix/*"`; env: GOOSE_GRANTS).
-    /// Maintain (`m:`) grants are parsed and remain write-denied until MAINTAIN privilege wiring.
+    /// Maintain (`m:`) grants allow reads plus physical maintenance (`OPTIMIZE`, compaction,
+    /// snapshot expiration) but deny data writes.
     #[arg(
         help_heading = "Workspace & Data",
         long = "grant",
@@ -640,7 +646,8 @@ pub struct WorkerArgs {
     pub allow_local_paths: bool,
     /// Grant explicit read (`r:`) or read-write (`rw:`) access to a local path or remote URI
     /// prefix (repeatable, e.g. `--grant "r:s3://bucket/prefix/*"`; env: GOOSE_GRANTS).
-    /// Maintain (`m:`) grants are parsed and remain write-denied until MAINTAIN privilege wiring.
+    /// Maintain (`m:`) grants allow reads plus physical maintenance (`OPTIMIZE`, compaction,
+    /// snapshot expiration) but deny data writes.
     #[arg(help_heading = "Network & Auth", long = "grant", value_name = "GRANT")]
     pub grants: Vec<String>,
     /// Worker control-plane transport: direct (inbound TCP) or tunnel (outbound WebSocket, no

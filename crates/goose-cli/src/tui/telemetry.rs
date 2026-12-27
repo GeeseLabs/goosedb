@@ -415,8 +415,13 @@ impl ProfileView {
         } else {
             output.pruned_files.to_string()
         };
+        let io_part = output
+            .io_bytes
+            .filter(|&n| n > 0)
+            .map(|n| format!("  io={}", crate::output::bytes(n)))
+            .unwrap_or_default();
         self.summary = format!(
-            "routing={:?}  wall={:.2} ms  rows={}  scanned={}  pruned_rgs={}  pruned_files={pruned_files}",
+            "routing={:?}  wall={:.2} ms  rows={}  decoded={}{io_part}  pruned_rgs={}  pruned_files={pruned_files}",
             output.routing_mode,
             output.wall_ms,
             output.total_rows,

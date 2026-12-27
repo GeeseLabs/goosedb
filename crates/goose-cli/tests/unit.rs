@@ -23,6 +23,7 @@ mod unit {
     mod flock;
     mod flock_profile;
     mod grant_cli;
+    mod job;
     mod job_ref;
     mod mcp;
     mod output;
