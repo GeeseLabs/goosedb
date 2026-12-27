@@ -18,13 +18,13 @@ use goose_cli::test_utils as api;
 use goose_io::CacheSettings;
 use goose_ir::GlobalContext;
 
-use self::api::config::CacheSection;
+use self::api::config::ExecutionSection;
 
 /// Parses `flags` and resolves them for a one-shot command and for a node.
 fn resolve(
     host: &[(&str, &str)],
     flags: &[&str],
-    file: &CacheSection,
+    file: &ExecutionSection,
     scratch: Option<&Path>,
 ) -> [CacheSettings; 2] {
     let mut context = GlobalContext::isolated().host_file("/proc/self/mountinfo", "");
@@ -46,7 +46,7 @@ fn resolve(
 #[test]
 fn zero_disk_budget_disables_every_cache_directory() {
     let scratch = tempfile::tempdir().unwrap();
-    let file = CacheSection {
+    let file = ExecutionSection {
         cache_dir: Some("/file/cache".into()),
         ..Default::default()
     };
@@ -75,7 +75,7 @@ fn explicit_directory_wins_over_scratch_and_detection() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR"));
     let expected_scratch = CacheSettings::implicit_cache_dir(scratch);
     assert_eq!(expected_scratch, Some(scratch.join("cache")));
-    let file = CacheSection::default();
+    let file = ExecutionSection::default();
     let flags = ["--cache-dir", "/x"];
     for cache in resolve(&[], &flags, &file, Some(scratch)) {
         assert_eq!(cache.cache_dir.as_deref(), Some(Path::new("/x")));

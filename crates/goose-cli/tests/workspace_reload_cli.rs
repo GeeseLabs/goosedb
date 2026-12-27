@@ -169,12 +169,12 @@ threads = 4
     )
     .unwrap();
 
-    // 1. Run `goose workspace reload --url ... --token ... --format json`.
+    // 1. Run `goose workspace reload --connect ... --token ... --format json`.
     let out_json = Command::new(goose_bin())
         .args([
             "workspace",
             "reload",
-            "--url",
+            "--connect",
             &base,
             "--token",
             "secret-admin-token",
@@ -223,7 +223,7 @@ threads = 4
         .args([
             "workspace",
             "reload",
-            "--url",
+            "-C",
             &base,
             "--token",
             "secret-admin-token",
@@ -241,7 +241,7 @@ threads = 4
         .args([
             "workspace",
             "reload",
-            "--url",
+            "--connect",
             &base,
             "--token",
             "wrong-token",
@@ -527,7 +527,7 @@ fn flock_up_supports_reload_workspace_cli_sighup_and_watch() {
         name: flock_name.to_owned(),
     };
 
-    // 1. `goose workspace reload --url flock://reloadtest --format json` succeeds!
+    // 1. `goose workspace reload --connect flock://reloadtest --format json` succeeds!
     std::fs::write(
         &ws_path,
         "[catalogs.flock_two]\ntype = \"sample\"\ndataset = \"market\"\n",
@@ -538,7 +538,7 @@ fn flock_up_supports_reload_workspace_cli_sighup_and_watch() {
         .args([
             "workspace",
             "reload",
-            "--url",
+            "--connect",
             &format!("flock://{flock_name}"),
             "--format",
             "json",

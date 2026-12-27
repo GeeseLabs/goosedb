@@ -21,7 +21,7 @@ curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
 
 - Start with `GET /api/v1` or `GET /` with `Accept: application/json`. Check `service`, `version`, `dialect`, `read_only`, `dry_run`, `endpoints` and `limits`.
 - Browse `GET /api/v1/tables` through the compact `schemas` index. Use `GET /api/v1/tables/{name}` with `sample.telemetry.events` or `telemetry.events`. Encode nested namespace separators as `%1F`. Inspect `table`, maintenance fields, top-level `columns`, `estimated_rows` and `estimated_bytes`. Optional `VARIANT` `observed_paths` cover at most 64 paths per column from up to 64 rows.
-- Preview up to 50 rows with `GET /api/v1/tables/{name}/sample?limit=5`. Search signatures with `GET /api/v1/functions?search=count&offset=0&limit=20`. Advance by the number returned while `has_more` is true.
+- Preview rows or search SQL functions via `POST /api/v1/query` (e.g., `SELECT * FROM sample.tpch.region LIMIT 5`, `SHOW FUNCTIONS`).
 - Send `sql` and optional scalar `params` to `POST /api/v1/query`. Set `dry_run: true` to check permissions and inspect the schema, plan summary and estimates without executing SQL or creating a job. A non-empty `workspace` requires override permission. Use `limits` for resource caps and `X-Goose-Timeout-Ms` to shorten the deadline.
 - `max_rows` defaults to 1,000. With `dry_run: false` (default), a 200 response returns rows inline with a 1 MiB page budget, allowing an oversized first row or diagnostics; follow `next` if truncated. With `dry_run: true`, a 200 response returns metadata only (`dry_run`, `schema`, `read_only`, `estimated_scan_bytes`, `estimated_rows`, `plan_summary`) without executing SQL. If the query outlasts `wait_ms` (default 5,000), follow the 202 `next` link after the suggested delay.
 - Keep authorization and replay each `next` method, URL, headers and body. JSON pages from `GET /api/v1/jobs/{id}/results` include `has_more` and `next_offset`. Filtered or sorted POST pages use the same fields and a POST continuation. Stop when the link disappears.
@@ -90,17 +90,17 @@ curl -sS https://play.goosedb.org/api/v1/query \
 
 ### Machine-readable CLI queries, zero-SQL verbs & MCP (`2025-03-26`)
 
-Always pass `--format agent`, `--format jsonl`, or `--format json` when parsing CLI output in scripts or tool calls. GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
+Pass `--agent`, `--format jsonl`, or `--format json` when parsing CLI output in scripts or tool calls (`--agent` defaults to compact typed Markdown and emits a `[goose] elapsed=...` cost summary on `stderr`, and composes cleanly with `--agent --format jsonl`). GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
 
 ```sh
 # Query local Parquet, Iceberg, CSV, or JSONL (composable FROM pipelines or standard SQL)
-goose sql --format agent "FROM './events/*.parquet' WHERE status >= 500 LIMIT 20"
+goose sql --agent "FROM './events/*.parquet' WHERE status >= 500 LIMIT 20"
 goose sql --format jsonl "SELECT COUNT(*) AS n FROM read_iceberg('./warehouse/orders')"
 
-# Auto-sniff piped CSV/TSV/JSONL/Parquet on stdin as `_` (or `stdin`), inspect, convert, and diff
+# Auto-sniff piped CSV/TSV/JSONL/Parquet on stdin as `_` (or `stdin`), inspect, copy/convert, and diff
 printf 'id,amount\n1,125\n2,340\n' | goose --format jsonl "FROM _ WHERE amount > 200"
 goose inspect ./events/ --format json --sample 3
-goose convert ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd --overwrite
+goose copy ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd --overwrite
 goose diff ./before.parquet ./after.parquet --key id --format json
 
 # Start the built-in stdio MCP 2025-03-26 server (read-only by default; 8 bounded tools)
@@ -117,10 +117,11 @@ export GOOSE_CONNECT="http://127.0.0.1:8080"
 # Submit detached job -> {"job_id": "...", "coordinator_id": "..."}
 goose sql --detach --format json "SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1"
 
-# Poll, preview, fetch, or cancel
+# Poll, paginate, export, or cancel
 goose job show <JOB_ID>
-goose job preview <JOB_ID> --limit 20 --offset 0
+goose job result <JOB_ID> --limit 20 --offset 0
 goose job result <JOB_ID> --format jsonl
+goose job result <JOB_ID> -o result.parquet
 goose job cancel <JOB_ID>
 
 # Query retained remote results directly without downloading them
@@ -178,7 +179,7 @@ read_only = false
 
 ```sh
 goose workspace check
-goose workspace plan
+goose workspace check --show
 ```
 
 ### Managed Writes, Idempotency & Persisted Views
@@ -192,8 +193,8 @@ goose workspace plan
 
 ```sh
 goose sql "EXPLAIN ANALYZE SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1"
-goose perf --out ./prof "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
-goose perf export ./prof --out report.html --no-sql
+goose --perf "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
+goose --perf-out report.html "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
 ```
 
 ## 4. Guardrails & Common Pitfalls

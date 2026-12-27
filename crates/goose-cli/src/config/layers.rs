@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Four-layer `goose.toml` resolution: defaults < user `goose.toml` < `--config` < env/CLI.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -28,18 +30,14 @@ use crate::error::CliError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layer {
-    System,
     User,
-    Project,
     Explicit,
 }
 
 impl Layer {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::System => "system",
             Self::User => "user",
-            Self::Project => "project",
             Self::Explicit => "explicit",
         }
     }
@@ -67,7 +65,6 @@ impl Settings {
             )?
             .unwrap_or(false);
         if !disabled {
-            paths.push((Layer::System, PathBuf::from("/etc/goose/config.toml")));
             let user = non_empty_env("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
@@ -77,10 +74,7 @@ impl Settings {
                         .map(|p| p.join(".config"))
                 });
             if let Some(user) = user {
-                paths.push((Layer::User, user.join("goose/config.toml")));
-            }
-            if !server {
-                paths.push((Layer::Project, PathBuf::from("goose.toml")));
+                paths.push((Layer::User, user.join("goose/goose.toml")));
             }
         }
         let explicit = flags
@@ -114,36 +108,7 @@ impl Settings {
                     path.display()
                 ))),
             };
-            let (mut table, parsed) = super::diagnostic::parse(&text, &path)?;
-            if layer == Layer::Project {
-                if table.contains_key("auth")
-                    || table.contains_key("access")
-                    || table.contains_key("pool")
-                    || table.contains_key("server")
-                    || parsed.connection.values().any(|c| c.token_file.is_some())
-                    || parsed.client.catalog.is_some()
-                    || parsed.client.workspace.is_some()
-                    || parsed.client.scratch_dir.is_some()
-                    || parsed.cache.cache_dir.is_some()
-                    || parsed.repl.history_file.is_some()
-                {
-                    exn::bail!(CliError::invalid_arg(
-                        "Implicit project config permits client settings, anonymous connections, execution settings and cache limits. Use --config to trust other settings."
-                    ));
-                }
-                for name in parsed.connection.keys() {
-                    if merged
-                        .get("connection")
-                        .and_then(|v| v.get(name))
-                        .and_then(|v| v.get("token_file"))
-                        .is_some()
-                    {
-                        exn::bail!(CliError::invalid_arg(format!(
-                            "Project config cannot redefine authenticated connection '{name}'"
-                        )));
-                    }
-                }
-            }
+            let (mut table, _parsed) = super::diagnostic::parse(&text, &path)?;
             let base = path.parent().unwrap_or(Path::new("."));
             for (section, fields) in &mut table {
                 let fields = fields.as_table_mut().ok_or_else(|| {
@@ -162,8 +127,7 @@ impl Settings {
                             name.as_str(),
                             "token_file" | "cluster_token_file" | "hmac_secret_file"
                         ))
-                        || (section == "access" && name == "policies_dir")
-                        || (section == "repl" && name == "history_file")
+                        || (section == "client" && name == "history_file")
                     {
                         qualify(value, base)?;
                     } else if section == "auth" && name == "cluster_token_files" {
@@ -186,7 +150,7 @@ impl Settings {
                     {
                         *value = Value::String(base.join(workspace).to_string_lossy().into_owned());
                     }
-                    if section == "access"
+                    if section == "auth"
                         && name == "catalogs"
                         && let Some(incoming) = value.as_table()
                     {
@@ -225,7 +189,7 @@ impl Settings {
             && sources.get(&("auth".into(), "token".into())) != Some(&Layer::Explicit)
         {
             exn::bail!(CliError::invalid_arg(format!(
-                "{}: auth.token requires an explicit server configuration; use token_file in implicit TOML files",
+                "{}: auth.token requires an explicit server configuration; use token_file in user goose.toml",
                 auth_locations["token"]
             )));
         }

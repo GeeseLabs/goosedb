@@ -94,7 +94,7 @@ pub fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<
 #[derive(Debug, clap::Args)]
 #[command(after_help = r#"Examples:
   goose mcp -w Goosefile.toml --profile dev --max-scan-bytes 64MiB
-  goose mcp --url http://127.0.0.1:8080 --token-file ./client.token"#)]
+  goose mcp --connect http://127.0.0.1:8080 --token-file ./client.token"#)]
 pub struct Options {
     /// Local Goosefile (otherwise discover in the current directory)
     #[arg(short = 'w', long)]
@@ -102,20 +102,22 @@ pub struct Options {
     /// Goosefile profile (env: GOOSE_PROFILE)
     #[arg(long)]
     profile: Option<String>,
-    /// HTTP(S) coordinator instead of local execution
-    #[arg(long, visible_alias = "connect", conflicts_with_all = ["workspace", "profile"])]
-    url: Option<String>,
+    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>]
+    #[arg(short = 'C', long, value_name = "TARGET", conflicts_with_all = ["workspace", "profile"])]
+    connect: Option<String>,
     /// Coordinator bearer token (env: GOOSE_TOKEN)
     #[arg(
         long,
-        requires = "url",
+        requires = "connect",
         conflicts_with = "token_file",
         allow_hyphen_values = true
     )]
     token: Option<String>,
     /// File containing a bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(long, requires = "url")]
+    #[arg(long, requires = "connect")]
     token_file: Option<PathBuf>,
+    #[command(flatten)]
+    files: crate::cli::ConfigFiles,
     /// Reject SQL writes (default)
     #[arg(long, conflicts_with = "allow_writes")]
     read_only: bool,
@@ -156,13 +158,19 @@ pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
     if scan == Some(0) {
         exn::bail!(CliError::invalid_arg("Scan limit must be positive"));
     }
-    let (backend, source, profile) = if let Some(url) = opts.url {
+    let (backend, source, profile) = if let Some(target_spec) = opts.connect {
         let token = config::resolve_bearer_credential(
             opts.token.as_deref(),
             opts.token_file.as_deref(),
             || Ok(None),
         )?;
-        let remote = Remote::from_endpoint_and_token(&url, token)?;
+        let resolved = config::client::resolve_remote_target(&target_spec, token, &opts.files)?
+            .ok_or_else(|| {
+                CliError::invalid_arg(format!(
+                    "Unknown connection '{target_spec}' (expected http(s)://URL, flock://<name>, or [connection.<name>])"
+                ))
+            })?;
+        let remote = Remote::from_target(&resolved)?;
         (Backend::Remote(Box::new(remote)), "remote", None)
     } else {
         let explicit =

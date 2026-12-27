@@ -91,6 +91,7 @@ async fn local_sql_reopens_warm_object_caches_with_clean_stdio() {
             .env_remove("GOOSE_WORKSPACE")
             .env_remove("GOOSE_CACHE_DIR")
             .env_remove("GOOSE_SCRATCH_DIR");
+        crate::common::clear_agent_env(&mut cmd);
         if enabled {
             cmd.arg("--cache-dir").arg(&cache).args([
                 "--cache-disk",

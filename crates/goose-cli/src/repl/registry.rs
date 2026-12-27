@@ -150,10 +150,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd(
         CommandId::Catalogs,
         ".catalogs",
-        &["\\l"],
+        &[".databases", "\\l"],
         CommandCategory::Catalog,
         ".catalogs",
-        "List active catalogs",
+        "List active catalogs (aliases `.databases`, \\l)",
         ArgCompleter::None,
     ),
     cmd(
@@ -440,8 +440,13 @@ const fn setting(
 pub const SETTINGS: &[SettingSpec] = &[
     setting(
         "format",
-        "Output format (box, table, markdown, csv, tsv, json, jsonl, ...)",
+        "Output format (table, markdown, csv, tsv, json, jsonl)",
         &[],
+    ),
+    setting(
+        "ascii",
+        "Use plain ASCII borders instead of Unicode box borders for table output",
+        ON_OFF,
     ),
     setting(
         "expanded",

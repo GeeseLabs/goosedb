@@ -83,6 +83,7 @@ pub struct ReplSettings {
     pub(crate) timer: bool,
     pub editor: EditorSettings,
     pub echo: bool,
+    pub ai_cmd: Option<String>,
 }
 
 impl ReplSettings {
@@ -104,6 +105,7 @@ impl ReplSettings {
             timer: false,
             editor: Default::default(),
             echo: false,
+            ai_cmd: None,
         }
     }
 }
@@ -218,7 +220,13 @@ pub(crate) fn run_with_ai_context(
             && let Some(prompt) = crate::tui::ai::parse_ai_prompt(line.trim())
         {
             pending.clear();
-            handle_repl_ai_prompt(prompt, &mut ai_context, &mut out).map(|()| false)
+            handle_repl_ai_prompt(
+                prompt,
+                session.settings.ai_cmd.as_deref(),
+                &mut ai_context,
+                &mut out,
+            )
+            .map(|()| false)
         } else {
             pending.push_str(&line);
             let mut statements = Vec::new();
@@ -277,20 +285,32 @@ pub(crate) fn run_with_ai_context(
 
 fn handle_repl_ai_prompt(
     prompt: &str,
+    ai_cmd: Option<&str>,
     ai_context: &mut impl FnMut() -> (String, CatalogSnapshot),
     out: &mut dyn Write,
 ) -> exn::Result<(), CliError> {
+    let resolved = ai_cmd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(crate::tui::ai::configured_ai_cmd);
     if prompt.is_empty() {
-        return write_message(out, &format!("{}\n", crate::tui::ai::usage_or_setup_hint()));
+        return write_message(
+            out,
+            &format!(
+                "{}\n",
+                crate::tui::ai::usage_or_setup_hint_for(resolved.as_deref())
+            ),
+        );
     }
-    if crate::tui::ai::configured_ai_cmd().is_none() {
+    let Some(cmd) = resolved else {
         return write_message(out, &format!("{}\n", crate::tui::ai::setup_hint()));
-    }
+    };
     let (catalog, snapshot) = ai_context();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let active_child = crate::tui::ai::ActiveAiChild::default();
     let sql =
-        crate::tui::ai::run_configured_ai_cmd(prompt, &catalog, &snapshot, &cancel, &active_child)?;
+        crate::tui::ai::run_ai_command(&cmd, prompt, &catalog, &snapshot, &cancel, &active_child)?;
     write_message(out, &format!("-- Suggested SQL (not executed):\n{sql}\n"))
 }
 

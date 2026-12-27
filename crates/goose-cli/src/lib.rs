@@ -18,7 +18,7 @@ mod cli;
 mod client;
 mod completions;
 mod config;
-mod convert;
+mod copy;
 mod diagnostic;
 mod diff;
 mod drilldown;

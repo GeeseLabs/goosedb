@@ -180,7 +180,7 @@ fn shorthand_from_bare_file_preview_and_bare_dir_inventory() {
     }
 
     // Subcommand `--help` screens include runnable Examples sections.
-    for sub in ["sql", "inspect", "convert", "diff", "completions", "mcp"] {
+    for sub in ["sql", "inspect", "copy", "diff", "completions", "mcp"] {
         let help_out = run_ok(root, &[sub, "--help"]);
         let help_txt = String::from_utf8_lossy(&help_out.stdout);
         assert!(
@@ -658,14 +658,7 @@ SELECT 7, CAST(NULL AS BIGINT), 0, 0.0, 'x'
     .unwrap();
     let hc_out = run_ok(
         root,
-        &[
-            "inspect",
-            "high_card.csv",
-            "--format",
-            "agent",
-            "--sample",
-            "1",
-        ],
+        &["inspect", "high_card.csv", "--agent", "--sample", "1"],
     );
     let hc: Value = serde_json::from_slice(&hc_out.stdout).unwrap();
     assert_eq!(hc["relations"][0]["schema"][0]["distinct_count"], 120);
@@ -708,7 +701,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "raw.csv",
             "out.parquet",
             "--where",
@@ -721,7 +714,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
     // Refuses overwrite without --overwrite, succeeds with --overwrite.
     let no_ow = goose(root)
-        .args(["convert", "raw.csv", "out.parquet"])
+        .args(["copy", "raw.csv", "out.parquet"])
         .output()
         .unwrap();
     assert!(!no_ow.status.success());
@@ -733,7 +726,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "raw.csv",
             "out.parquet",
             "--where",
@@ -743,13 +736,28 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
 
     // Parquet -> Goose -> JSONL -> TSV -> JSON -> CSV chain (all real single files!).
-    run_ok(root, &["convert", "out.parquet", "out.goose"]);
-    run_ok(root, &["convert", "out.goose", "out.jsonl"]);
-    run_ok(root, &["convert", "out.jsonl", "out.tsv"]);
+    run_ok(root, &["copy", "out.parquet", "out.goose"]);
+    run_ok(root, &["copy", "out.goose", "out.jsonl"]);
+    run_ok(root, &["copy", "out.jsonl", "out.tsv"]);
     assert!(root.join("out.tsv").is_file());
-    run_ok(root, &["convert", "out.tsv", "out.json"]);
+    run_ok(root, &["copy", "out.tsv", "out.json"]);
     assert!(root.join("out.json").is_file());
-    run_ok(root, &["convert", "out.json", "roundtrip.csv"]);
+    run_ok(root, &["copy", "out.json", "roundtrip.csv"]);
+
+    // Compressed `.csv.gz` and `.jsonl.zst` outputs work via unified `goose copy`.
+    run_ok(root, &["copy", "out.parquet", "out.csv.gz"]);
+    assert!(root.join("out.csv.gz").is_file());
+    run_ok(root, &["copy", "out.csv.gz", "out.jsonl.zst"]);
+    assert!(root.join("out.jsonl.zst").is_file());
+    let zst_check = run_ok(
+        root,
+        &[
+            "SELECT COUNT(*) AS n FROM 'out.jsonl.zst'",
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&zst_check.stdout), vec![json!({"n": 3})]);
 
     let tsv_raw = fs::read_to_string(root.join("out.tsv")).unwrap();
     assert!(tsv_raw.lines().next().unwrap().contains('\t'), "{tsv_raw}");
@@ -768,7 +776,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let pipe_jsonl = pipe_bytes(
         root,
         &[
-            "convert",
+            "copy",
             "-",
             "-",
             "--to-format",
@@ -790,23 +798,23 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
 
     let pipe_json = pipe_bytes(
         root,
-        &["convert", "-", "-", "--to-format", "json"],
+        &["copy", "-", "-", "--to-format", "json"],
         b"id\n1\n2\n",
     );
     assert!(pipe_json.status.success());
     let arr: Value = serde_json::from_slice(&pipe_json.stdout).unwrap();
     assert_eq!(arr, json!([{"id": 1}, {"id": 2}]));
 
-    let stdout_pq = run_ok(root, &["convert", "raw.csv", "-", "--to-format", "parquet"]);
+    let stdout_pq = run_ok(root, &["copy", "raw.csv", "-", "--to-format", "parquet"]);
     assert!(stdout_pq.stdout.starts_with(b"PAR1"));
 
-    let stdout_goose = run_ok(root, &["convert", "raw.csv", "-", "--to-format", "goose"]);
+    let stdout_goose = run_ok(root, &["copy", "raw.csv", "-", "--to-format", "goose"]);
     assert!(stdout_goose.stdout.starts_with(b"GOOSEDB1"));
 
     // Missing --to-format for stdout fails cleanly.
     assert!(
         !goose(root)
-            .args(["convert", "raw.csv", "-"])
+            .args(["copy", "raw.csv", "-"])
             .output()
             .unwrap()
             .status
@@ -819,7 +827,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "semi.csv",
             "semi_out.csv",
             "--delimiter",
@@ -833,7 +841,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "semi.csv",
             "semi_to_tsv.tsv",
             "--delimiter",
@@ -848,7 +856,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let show_semi_tsv = run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "semi.csv",
             "semi_to_tsv.tsv",
             "--delimiter",
@@ -867,7 +875,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let show_tsv = run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "raw.csv",
             "shown.tsv",
             "--where",
@@ -885,7 +893,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let show_pq = run_ok(
         root,
         &[
-            "convert",
+            "copy",
             "raw.csv",
             "shown.parquet",
             "--where",
@@ -897,6 +905,245 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let pq_sql = String::from_utf8(show_pq.stdout).unwrap();
     run_ok(root, &["sql", "-c", &pq_sql]);
     assert!(root.join("shown.parquet").is_file());
+
+    // Local table <-> file and table <-> table copy via unified `goose copy`.
+    let wh = root.join("wh");
+    fs::create_dir(&wh).unwrap();
+    let wh_str = wh.to_str().unwrap();
+    run_ok(
+        root,
+        &[
+            "copy",
+            "raw.csv",
+            "orders",
+            "--catalog",
+            wh_str,
+            "--where",
+            "amount >= 10",
+            "--limit",
+            "2",
+        ],
+    );
+    run_ok(root, &["copy", "orders", "orders_dup", "--catalog", wh_str]);
+    run_ok(
+        root,
+        &[
+            "copy",
+            "orders_dup",
+            "from_tbl.parquet",
+            "--catalog",
+            wh_str,
+        ],
+    );
+    let tbl_rows = run_ok(
+        root,
+        &[
+            "SELECT COUNT(*) AS n FROM 'from_tbl.parquet'",
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&tbl_rows.stdout), vec![json!({"n": 2})]);
+
+    // `--append` with `--where` and `--limit` preserves filters instead of appending all rows.
+    run_ok(
+        root,
+        &[
+            "copy",
+            "raw.csv",
+            "orders",
+            "--catalog",
+            wh_str,
+            "--append",
+            "--where",
+            "amount >= 25",
+            "--limit",
+            "1",
+        ],
+    );
+    let appended_rows = run_ok(
+        root,
+        &[
+            "sql",
+            "--catalog",
+            wh_str,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM orders",
+        ],
+    );
+    assert_eq!(parse_jsonl(&appended_rows.stdout), vec![json!({"n": 3})]);
+
+    // Stdin (`-`) to local table with `--delimiter` and `--no-header` preserves CSV options.
+    let stdin_tbl = pipe_bytes(
+        root,
+        &[
+            "copy",
+            "-",
+            "semi_tbl",
+            "--from-format",
+            "csv",
+            "--delimiter",
+            ";",
+            "--no-header",
+            "--catalog",
+            wh_str,
+        ],
+        b"10;alpha\n20;beta\n",
+    );
+    assert!(
+        stdin_tbl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_tbl.stderr)
+    );
+    let semi_tbl_rows = run_ok(
+        root,
+        &[
+            "sql",
+            "--catalog",
+            wh_str,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM semi_tbl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&semi_tbl_rows.stdout), vec![json!({"n": 2})]);
+
+    // Dotted nonexistent file with `--from-format` reports missing file cleanly.
+    let missing_dot = goose(root)
+        .args([
+            "copy",
+            "missing.dat",
+            "orders",
+            "--from-format",
+            "csv",
+            "--catalog",
+            wh_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_dot.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_dot.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&missing_dot.stderr)
+    );
+
+    // Ambient `GOOSE_CONNECT` does not hijack local file-to-file copy.
+    let ambient = goose(root)
+        .env("GOOSE_CONNECT", "http://127.0.0.1:1")
+        .args(["copy", "raw.csv", "ambient_local.parquet"])
+        .output()
+        .unwrap();
+    assert!(
+        ambient.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ambient.stderr)
+    );
+    assert!(root.join("ambient_local.parquet").is_file());
+
+    // Remote table -> local file and local file -> remote table with `--where` / `--limit`.
+    let (_server, endpoint) = crate::common::start_server(goose(root), &[wh_str]);
+
+    // `[execution].stage_execution_mode` propagates on remote jobs via `POST /api/v1/jobs`.
+    let stage_cfg = root.join("stage_mode.toml");
+    fs::write(
+        &stage_cfg,
+        "[execution]\nstage_execution_mode = \"batch\"\n",
+    )
+    .unwrap();
+    let detached_out = run_ok(
+        root,
+        &[
+            "sql",
+            "--config",
+            stage_cfg.to_str().unwrap(),
+            "-C",
+            &endpoint,
+            "--detach",
+            "--format",
+            "json",
+            "-c",
+            "SELECT 1 AS ok",
+        ],
+    );
+    let detached_doc: Value = serde_json::from_slice(&detached_out.stdout).unwrap();
+    let detached_id = detached_doc["job_id"].as_str().unwrap();
+    let waited = run_ok(root, &["job", "-C", &endpoint, "wait", detached_id]);
+    let waited_doc: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(waited_doc["stage_execution_mode"], "batch");
+    run_ok(
+        root,
+        &[
+            "copy",
+            "sample.tpch.region",
+            "remote_regions.parquet",
+            "-C",
+            &endpoint,
+            "--limit",
+            "3",
+        ],
+    );
+    let remote_rows = run_ok(
+        root,
+        &[
+            "SELECT COUNT(*) AS n FROM 'remote_regions.parquet'",
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&remote_rows.stdout), vec![json!({"n": 3})]);
+
+    run_ok(
+        root,
+        &[
+            "copy",
+            "raw.csv",
+            "remote_filtered",
+            "-C",
+            &endpoint,
+            "--where",
+            "amount >= 25",
+            "--overwrite",
+        ],
+    );
+    let remote_tbl = run_ok(
+        root,
+        &[
+            "sql",
+            "-C",
+            &endpoint,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM remote_filtered",
+        ],
+    );
+    assert_eq!(parse_jsonl(&remote_tbl.stdout), vec![json!({"n": 2})]);
+
+    // Negative boundary checks: `--append` on file dest, `.tsv.gz` compressed dest, and
+    // `--delimiter` on remote upload must fail cleanly.
+    for bad in [
+        &["copy", "raw.csv", "bad.parquet", "--append"][..],
+        &["copy", "raw.csv", "bad.tsv.gz"][..],
+        &[
+            "copy",
+            "raw.csv",
+            "remote_filtered",
+            "-C",
+            &endpoint,
+            "--delimiter",
+            ";",
+            "--overwrite",
+        ][..],
+    ] {
+        assert!(
+            !goose(root).args(bad).output().unwrap().status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -1014,7 +1261,7 @@ fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
     fs::write(root.join("long_a.csv"), long_a).unwrap();
     fs::write(root.join("long_b.csv"), long_b).unwrap();
     let agent_diff = goose(root)
-        .args(["diff", "long_a.csv", "long_b.csv", "--format", "agent"])
+        .args(["diff", "long_a.csv", "long_b.csv", "--agent"])
         .output()
         .unwrap();
     assert_eq!(agent_diff.status.code(), Some(1));
@@ -1066,7 +1313,7 @@ fn completions_cli_all_shells_and_broken_pipe() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         let out = run_ok(root, &["completions", shell]);
         let script = String::from_utf8(out.stdout).unwrap();
-        assert!(script.contains("goose") && script.contains("convert") && script.contains("diff"));
+        assert!(script.contains("goose") && script.contains("copy") && script.contains("diff"));
     }
 
     #[cfg(unix)]

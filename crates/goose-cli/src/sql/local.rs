@@ -72,9 +72,17 @@ impl LocalSql {
         db: &Arc<Database>,
         posture: WorkspacePosture,
     ) -> exn::Result<Arc<Self>, CliError> {
-        let session = db
-            .session(Default::default())
-            .map_err(CliError::from_dataframe)?;
+        Self::new_with_posture_and_timeout(db, posture, None)
+    }
+
+    pub(crate) fn new_with_posture_and_timeout(
+        db: &Arc<Database>,
+        posture: WorkspacePosture,
+        timeout: Option<Duration>,
+    ) -> exn::Result<Arc<Self>, CliError> {
+        let mut opts = goose_dataframe::SessionOptions::default();
+        opts.timeout = timeout;
+        let session = db.session(opts).map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
             posture,
             layers: Mutex::new(workspace::SessionSettings {

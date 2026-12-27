@@ -12,20 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::IsTerminal;
-
 use crate::cli;
 use crate::cli::Command;
-use crate::cli::ConfigCommand;
 use crate::completions;
-use crate::config;
-use crate::convert;
+use crate::copy;
 use crate::diff;
 use crate::execution_log;
 use crate::flock;
 use crate::inspect;
 use crate::job;
-use crate::profile;
 use crate::serve;
 use crate::sql;
 use crate::ui;
@@ -165,13 +160,6 @@ pub fn main() {
             }
         }
     }
-    if let Command::Perf(args) = &cli.command {
-        if let Err(error) = profile::run(args) {
-            eprintln!("error: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     #[cfg(unix)]
     if is_daemon || matches!(cli.command, Command::Ui(_)) {
         raise_file_limit();
@@ -189,11 +177,10 @@ pub fn main() {
     let is_diff = matches!(cli.command, Command::Diff(_));
     let exit_code = rt.block_on(async {
         let res: exn::Result<i32, crate::error::CliError> = match cli.command {
-            Command::Workspace(_) | Command::Perf(_) | Command::Completions(_) => {
+            Command::Workspace(_) | Command::Completions(_) => {
                 unreachable!("handled before runtime startup")
             }
             Command::Inspect(args) => inspect::run(args).await.map(|()| 0),
-            Command::Convert(args) => convert::run(args).await.map(|()| 0),
             Command::Diff(args) => diff::run(args).await.map(|outcome| match outcome {
                 diff::DiffOutcome::Identical => 0,
                 diff::DiffOutcome::Different => 1,
@@ -202,18 +189,10 @@ pub fn main() {
             Command::Job(args) => job::run(args).await.map(|()| 0),
             Command::Flock(cmd) => flock::handle_command(cmd).await.map(|()| 0),
             Command::Sql(args) => sql::run(*args).await.map(|()| 0),
-            Command::Copy(args) => sql::copy(*args).await.map(|()| 0),
+            Command::Copy(args) => copy::run(*args).await.map(|()| 0),
             Command::Ui(args) => ui::run(*args).await.map(|()| 0),
             Command::Serve(args) => serve::run(*args).await.map(|()| 0),
-            Command::Worker(args) => worker::run(args).await.map(|()| 0),
-            Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(
-                &opts,
-                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-                true,
-            )
-            .and_then(|settings| settings.show(std::io::stdout().lock()))
-            .map(|()| 0),
-            Command::Config(ConfigCommand::Export(args)) => config::export::run(*args).map(|()| 0),
+            Command::Worker(args) => worker::run(*args).await.map(|()| 0),
         };
         let error_code = if is_diff { 2 } else { 1 };
         match res {

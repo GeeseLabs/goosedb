@@ -528,7 +528,7 @@ fn scope_pipeline_completion_tracks_columns_and_highlights_keywords() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let local = LocalSql::new(&db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut app = WorkbenchApp::new(
         "local:memory/default".to_owned(),

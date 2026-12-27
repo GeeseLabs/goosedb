@@ -63,9 +63,9 @@ goose "FROM './orders.parquet'
        AGGREGATE count() AS orders, count_distinct(o_custkey) AS customers, sum(o_totalprice) AS revenue
        ORDER BY revenue DESC"
 
-# Zero-SQL verbs: profile, convert, and diff datasets
+# Zero-SQL verbs: profile, convert/copy, and diff datasets
 goose inspect ./orders.parquet                              # schema, cardinality, top values & percentiles
-goose convert ./orders.parquet ./orders_sample.jsonl --where "o_orderstatus = 'F'" --limit 100 --overwrite
+goose copy ./orders.parquet ./orders_sample.jsonl --where "o_orderstatus = 'F'" --limit 100 --overwrite
 goose diff ./orders.parquet ./orders.parquet --key o_orderkey
 
 # Apache Iceberg v3 tables with row-level DML and zero-copy CLONE
@@ -76,7 +76,7 @@ goose "CREATE TABLE orders_ice USING ICEBERG LOCATION './ice' AS SELECT * FROM '
 
 # Interactive TUI REPL, compact Agent Mode, MCP server, and embedded Web Console
 goose sql                                                   # TUI REPL (Ctrl+O explorer, `? <question>` AI hook)
-goose sql --format agent "SELECT * FROM sample.market.trades LIMIT 5"
+goose sql --agent "SELECT * FROM sample.market.trades LIMIT 5"
 goose mcp --max-scan-bytes 64MiB                            # stdio MCP 2025-03-26 server for AI clients
 goose serve --http 127.0.0.1:8080                           # HTTP API + embedded Web Console
 ```
@@ -99,7 +99,7 @@ pygoose.sql("""
 """).show()
 
 rel = (
-    pygoose.read_parquet("./orders.parquet")
+    pygoose.read("./orders.parquet")
     .filter("o_orderstatus = $status", params={"status": "F"})
     .group_by("o_orderpriority")
     .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
@@ -137,7 +137,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 - **Open formats & Iceberg v2/v3 DML.** Read and write Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), JSONL, and CSV/TSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), with row-level `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `OPTIMIZE`, zero-copy `CLONE`, branch/tag time travel, and catalog-free `iceberg-s3` tables.
 - **Stateless, topology-aware execution.** One lightweight zero-external-database coordinator schedules queries across a static worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
-- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose perf` exports self-contained HTML operator timelines and sampled CPU stacks.
+- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose --perf` / `--perf-out` exports self-contained JSON, HTML, and SVG operator profiles.
 
 See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
 
@@ -203,15 +203,15 @@ INSERT INTO lake.sales.clicks VALUES (1, 'click'), (2, 'view');
 SELECT * FROM lake.sales.clicks;
 ```
 
-Create a starter with `goose workspace init`. Check it with `goose workspace check` and inspect it with `goose workspace plan`. [Goosefile](docs/reference/workspace-dsl.md)
+Create a starter with `goose workspace init`. Check it with `goose workspace check` and inspect the resolved configuration with `goose workspace check --show`. [Goosefile](docs/reference/workspace-dsl.md)
 
 ## Profiling & Diagnostics
 
-Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, or capture an offline self-contained HTML profile with operator timelines, wait attribution, and sampled CPU stacks (`goose perf` uses Linux `perf` when available and gracefully degrades to an operator-only report when `perf` is unavailable):
+Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, print terminal operator summaries with `--perf`, or export a self-contained JSON/HTML/SVG profile artifact with `--perf-out`:
 
 ```sh
-goose perf --out ./prof "CALL sample_query('tpch', 9)"
-goose perf export ./prof --out report.html --no-sql
+goose --perf "CALL sample_query('tpch', 9)"
+goose --perf-out report.html "CALL sample_query('tpch', 9)"
 ```
 
 ## Build From Source & Ecosystem

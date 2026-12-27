@@ -41,7 +41,6 @@ use crate::output::truncate_agent_value;
 pub enum DiffFormat {
     Table,
     Json,
-    Agent,
 }
 
 #[derive(Debug, Args)]
@@ -61,9 +60,12 @@ pub struct DiffArgs {
     /// Maximum differing rows to display per section
     #[arg(long, default_value_t = 20, value_name = "N")]
     pub limit: usize,
-    /// Output format: table, json, or agent
-    #[arg(long, value_enum, default_value_t = DiffFormat::Table)]
-    pub format: DiffFormat,
+    /// Output format: table or json
+    #[arg(long, value_enum)]
+    pub format: Option<DiffFormat>,
+    /// Enable agent mode: bounded JSON output and structured JSON errors
+    #[arg(long)]
+    pub agent: bool,
     /// Print the equivalent GooseDB SQL queries and exit without running them
     #[arg(long)]
     pub show_sql: bool,
@@ -794,7 +796,12 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         delta: right_summary.row_count as i64 - left_summary.row_count as i64,
     };
 
-    let agent_bounds = matches!(args.format, DiffFormat::Agent);
+    let agent_bounds = args.agent;
+    let format = args.format.unwrap_or(if args.agent {
+        DiffFormat::Json
+    } else {
+        DiffFormat::Table
+    });
     let bound = |v: Option<Value>| {
         if agent_bounds {
             v.map(|val| truncate_agent_value(val).0)
@@ -882,8 +889,8 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
     };
 
     let mut out = io::stdout().lock();
-    match args.format {
-        DiffFormat::Json | DiffFormat::Agent => {
+    match format {
+        DiffFormat::Json => {
             serde_json::to_writer(&mut out, &report)
                 .map_err(|e| CliError::from_output(e.into()))?;
             writeln!(out)

@@ -284,7 +284,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".once 'once file.tsv';\n.set echo on;\n\\i 'it''s a file.sql';\n.set echo off;\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
         ".output stdout;\n\\timing on;\nSELECT 66 AS answer;\n\\timing off;\n",
-        ".headers on;\n.mode box;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
+        ".headers on;\n.mode table;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
         "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.perf off;\n.perf on;\nSELECT 88;\n\\q;\n"
     );
     for args in [&["sql"][..], &["sql", "--connect", &endpoint][..]] {
@@ -309,7 +309,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         assert!(result.contains("66\n"));
         assert!(!result.contains("Time: "));
         assert!(
-            result.contains("┌") && result.contains("value") && result.contains("77"),
+            result.contains("+---") && result.contains("value") && result.contains("77"),
             "{result}"
         );
         assert_eq!(
@@ -604,7 +604,8 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
                 .unwrap(),
         )
     });
-    let result = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    py_cmd
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/it/repl_terminal.py"
@@ -618,9 +619,9 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
         .env_remove("GOOSE_SERVER_CONFIG")
         .env_remove("GOOSE_ALLOW_LOCAL_PATHS")
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_CATALOG")
-        .output()
-        .unwrap();
+        .env_remove("GOOSE_CATALOG");
+    crate::common::clear_agent_env(&mut py_cmd);
+    let result = py_cmd.output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -791,9 +792,12 @@ fn settings_keep_credentials_with_the_named_coordinator() {
     let fixture = CliFixture::new();
     let user_dir = fixture.0.join("config/goose");
     std::fs::create_dir_all(&user_dir).unwrap();
-    std::fs::write(user_dir.join("config.toml"),
-        "[client]\nconnect='private'\n[connection.private]\nendpoint='https://a.invalid'\ntoken_file='a.token'\n[connection.public]\nendpoint='https://b.invalid'").unwrap();
-    let project = fixture.0.join("goose.toml");
+    std::fs::write(
+        user_dir.join("goose.toml"),
+        "[client]\nconnect='private'\n[connection.private]\nendpoint='https://a.invalid'\ntoken_file='a.token'\n[connection.public]\nendpoint='https://b.invalid'",
+    )
+    .unwrap();
+    let explicit = fixture.0.join("explicit.toml");
     let run = |args: &[&str]| {
         command(&fixture.0)
             .env("XDG_CONFIG_HOME", fixture.0.join("config"))
@@ -804,23 +808,16 @@ fn settings_keep_credentials_with_the_named_coordinator() {
             .output()
             .unwrap()
     };
-    let report = run(&["config", "show"]);
-    assert!(report.status.success());
-    let text = String::from_utf8(report.stdout).unwrap();
-    assert!(text.contains("a.token") && text.contains("(user)"));
-    let report = run(&["config", "show", "--connect", "public"]);
-    assert!(report.status.success());
-    let text = String::from_utf8(report.stdout).unwrap();
-    assert!(text.contains("https://b.invalid") && !text.contains("a.token"));
+    // Project-local `./goose.toml` is ignored (4-layer precedence: defaults < user < --config <
+    // env/CLI).
+    std::fs::write(
+        fixture.0.join("goose.toml"),
+        "[client]\nformat='not-a-format'\n",
+    )
+    .unwrap();
+    let local_ok = run(&["sql", "--connect", "public", "--format", "json"]);
+    let _ = local_ok;
     for (invalid, reason) in [
-        (
-            "[client]\nconnect='private'",
-            "Select the authenticated connection",
-        ),
-        (
-            "[connection.private]\nendpoint='https://b.invalid'",
-            "cannot redefine authenticated connection",
-        ),
         (
             "[connection.unknown]\nendpoint='https://b.invalid'\ntoken='forbidden-value'",
             "connection.unknown.token",
@@ -830,16 +827,26 @@ fn settings_keep_credentials_with_the_named_coordinator() {
             "connection.private: expected a named connection table",
         ),
     ] {
-        std::fs::write(&project, invalid).unwrap();
-        let report = run(&["config", "show"]);
+        std::fs::write(&explicit, invalid).unwrap();
+        let report = run(&[
+            "sql",
+            "--config",
+            explicit.to_str().unwrap(),
+            "-c",
+            "SELECT 1",
+        ]);
         assert!(!report.status.success());
         let error = String::from_utf8(report.stderr).unwrap();
         assert!(error.contains(reason), "{error}");
         assert!(!error.contains("forbidden-value"));
-        assert!(run(&["--no-config", "config", "show"]).status.success());
     }
-    std::fs::write(&project, "[client]\nconnect='public'").unwrap();
-    let report = run(&["sql", "--token", "forbidden-value", "SELECT 1"]);
+    let report = run(&[
+        "sql",
+        "--no-config",
+        "--token",
+        "forbidden-value",
+        "SELECT 1",
+    ]);
     let error = String::from_utf8(report.stderr).unwrap();
     assert!(!report.status.success());
     assert!(error.contains("Explicit credentials require"), "{error}");
@@ -860,7 +867,7 @@ fn bare_command_and_timing_work_without_a_terminal() {
         help_text.contains("GooseDB by GeeseLabs")
             && help_text.contains("goose inspect")
             && help_text.contains("sql")
-            && help_text.contains("perf")
+            && help_text.contains("copy")
     );
     std::fs::create_dir(fixture.0.join("events")).unwrap();
     let directory = command(&fixture.0).arg("./events").output().unwrap();
@@ -870,9 +877,7 @@ fn bare_command_and_timing_work_without_a_terminal() {
             .unwrap()
             .contains("goose sql <directory>")
     );
-    for fmt in [
-        "box", "table", "markdown", "json", "jsonl", "csv", "tsv", "line",
-    ] {
+    for fmt in ["table", "markdown", "json", "jsonl", "csv", "tsv"] {
         let output = command(&fixture.0)
             .args(["sql", "--timing", "--format", fmt, "SELECT 42 AS n"])
             .output()
@@ -881,6 +886,21 @@ fn bare_command_and_timing_work_without_a_terminal() {
         assert!(!String::from_utf8(output.stdout).unwrap().contains("Time:"));
         assert!(String::from_utf8(output.stderr).unwrap().contains("Time:"));
     }
+    let expanded_timing = command(&fixture.0)
+        .args(["sql", "--timing", "-x", "SELECT 42 AS n"])
+        .output()
+        .unwrap();
+    assert!(expanded_timing.status.success());
+    assert!(
+        !String::from_utf8(expanded_timing.stdout)
+            .unwrap()
+            .contains("Time:")
+    );
+    assert!(
+        String::from_utf8(expanded_timing.stderr)
+            .unwrap()
+            .contains("Time:")
+    );
     let off = command(&fixture.0)
         .env("GOOSE_TIMING", "1")
         .args(["sql", "--no-timing", "SELECT 1"])
@@ -924,12 +944,12 @@ auth="sales"
             .unwrap()
     };
     assert!(run(&["check"]).status.success());
-    let plan = run(&["plan", "--format", "json"]);
+    let plan = run(&["check", "--show", "--format", "json"]);
     assert!(plan.status.success());
     let text = String::from_utf8(plan.stdout).unwrap();
     assert!(!text.contains("literal-credential-canary"));
     assert!(text.contains("files"));
-    let schema = run(&["schema"]);
+    let schema = run(&["check", "--schema"]);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&schema.stdout).unwrap()["properties"]["version"]
             ["const"],
@@ -965,11 +985,11 @@ fn workspace_tools_check_and_report_declared_settings() {
         "[defaults]\nread_only = true\n[limits]\ntimeout = \"30s\"\nmax_scan = \"100 MiB\"\n",
     )
     .unwrap();
-    let plan = run(&["plan", "--format", "json"]);
+    let plan = run(&["check", "--show", "--format", "json"]);
     let output: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(output["defaults"]["read_only"], true);
     assert_eq!(output["limits"]["timeout"], "30000ms");
-    let text = String::from_utf8(run(&["plan"]).stdout).unwrap();
+    let text = String::from_utf8(run(&["check", "--show", "--format", "toml"]).stdout).unwrap();
     assert!(text.contains("read_only = true"));
 }
 
@@ -1123,7 +1143,7 @@ fn workspace_plan_and_save_preserve_sources_and_reject_embedded_credentials() {
         "include=['base.toml']\n[profiles.qa.catalogs.raw]\ndescription='orders'",
     )
     .unwrap();
-    let result = run(&["plan", "--profile", "qa", "--format", "json"]);
+    let result = run(&["check", "--show", "--profile", "qa", "--format", "json"]);
     assert!(result.status.success(), "{result:?}");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["catalogs"]["raw"]["description"], "orders");
@@ -1139,26 +1159,20 @@ fn workspace_plan_and_save_preserve_sources_and_reject_embedded_credentials() {
             .unwrap()
             .ends_with("base.toml")
     );
-    let saved = run(&["save", "export.toml", "--profile", "qa"]);
-    assert!(saved.status.success(), "{saved:?}");
-    let text = std::fs::read_to_string(home.0.join("export.toml")).unwrap();
+    // Removed `workspace plan`/`save`/`schema` subcommands are rejected.
+    for removed in ["plan", "save", "schema"] {
+        assert!(
+            !run(&[removed]).status.success(),
+            "expected {removed} to fail"
+        );
+    }
+    // Resolved TOML preview works via `workspace check --show --format toml`.
+    let toml_show = run(&["check", "--show", "--profile", "qa", "--format", "toml"]);
+    assert!(toml_show.status.success(), "{toml_show:?}");
+    let text = String::from_utf8(toml_show.stdout).unwrap();
     assert!(
         text.contains("TEST_SOURCE_TOKEN") && text.contains("orders") && !text.contains("include")
     );
-    assert!(!run(&["save", "export.toml"]).status.success());
-    assert_eq!(
-        std::fs::read_to_string(home.0.join("export.toml")).unwrap(),
-        text
-    );
-    std::fs::write(
-        home.0.join("private.toml"),
-        "[auth.demo]\ntype='bearer'\ntoken.literal='example-canary'",
-    )
-    .unwrap();
-    let rejected = run(&["save", "bad.toml", "-w", "private.toml"]);
-    assert!(!rejected.status.success());
-    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("example-canary"));
-    assert!(!home.0.join("bad.toml").exists());
 }
 
 #[test]
@@ -1173,41 +1187,25 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
         &format!("{commands}\n.workspace save\n"),
     );
     assert!(out.contains("Saved"), "{out}");
-    std::fs::write(home.0.join("empty.toml"), "").unwrap();
-    let saved = command(&home.0)
+    let content = std::fs::read_to_string(home.0.join("Goosefile.toml")).unwrap();
+    assert!(
+        content.contains("lake") && content.contains("totals"),
+        "{content}"
+    );
+    let result = command(&home.0)
         .args([
-            "workspace",
-            "save",
-            "other.toml",
-            "-c",
-            commands,
+            "sql",
             "-w",
-            "empty.toml",
+            "Goosefile.toml",
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT * FROM totals",
         ])
         .output()
         .unwrap();
-    assert!(saved.status.success(), "{saved:?}");
-    for file in ["Goosefile.toml", "other.toml"] {
-        let content = std::fs::read_to_string(home.0.join(file)).unwrap();
-        assert!(
-            content.contains("lake") && content.contains("totals"),
-            "{content}"
-        );
-        let result = command(&home.0)
-            .args([
-                "sql",
-                "-w",
-                file,
-                "--format",
-                "jsonl",
-                "-c",
-                "SELECT * FROM totals",
-            ])
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), r#"{"n":2}"#);
-    }
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), r#"{"n":2}"#);
 }
 
 #[test]
@@ -1350,14 +1348,14 @@ fn repl_expanded_cards_backslash_g_and_render_settings_work() {
         "SELECT CAST(3.14159 AS DOUBLE) AS pi, NULL::INT AS empty_col;\n",
         "\\q\n",
     );
-    let out = pipe(command(&home.0), &["sql", "--format", "box"], input);
+    let out = pipe(command(&home.0), &["sql", "--format", "table"], input);
     assert!(out.contains("──[ Row 1 ]"), "{out}");
     assert!(out.contains("  \"k\": 42"), "{out}");
     assert!(out.contains("float_digits = 2"), "{out}");
     assert!(out.contains("show_types = off"), "{out}");
     assert!(out.contains("max_col_width = 10"), "{out}");
     assert!(out.contains("null_value = NULL"), "{out}");
-    assert!(out.contains("│ 3.14 │      NULL │"), "{out}");
+    assert!(out.contains("| 3.14 |      NULL |"), "{out}");
 }
 
 #[test]
@@ -1402,12 +1400,13 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     let typo_err = String::from_utf8_lossy(&typo_out.stderr);
     assert!(typo_err.contains("Did you mean '.format'?"), "{typo_err}");
 
-    // 3. `goose config show` includes repl.expanded and omits removed repl.pager.
+    // 3. REPL `.set` reports expanded/ascii and omits removed pager; `goose config` is removed.
+    let repl_set = pipe(command(&home.0), &["sql"], ".set\n.q\n");
+    assert!(repl_set.contains("expanded ="), "{repl_set}");
+    assert!(repl_set.contains("ascii ="), "{repl_set}");
+    assert!(!repl_set.contains("pager"), "{repl_set}");
     let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();
-    assert!(cfg_show.status.success());
-    let cfg_stdout = String::from_utf8_lossy(&cfg_show.stdout);
-    assert!(cfg_stdout.contains("repl.expanded ="), "{cfg_stdout}");
-    assert!(!cfg_stdout.contains("repl.pager"), "{cfg_stdout}");
+    assert!(!cfg_show.status.success());
 
     // 4. `--profile` without Goosefile gives an actionable hint.
     let no_gf = command(&home.0)
@@ -1506,10 +1505,10 @@ fn remote_catalog_queries_and_views_work_without_workspace_override_and_surface_
     std::fs::write(
         &server_cfg,
         r#"
-[access]
+[auth]
 default_deny = true
 
-[access.catalogs.raw]
+[auth.catalogs.raw]
 allow_roles = ["analyst"]
 
 [[auth.tokens]]

@@ -566,7 +566,7 @@ fn remote_pages_and_limits() {
     let mut cmd = goose(&home);
     cmd.env("GOOSE_DEFAULT_MAX_SCAN", "1B");
     fs::write(home.0.join("client.token"), "fixture-canary").unwrap();
-    let args = ["--url", &url, "--token-file", "client.token"];
+    let args = ["--connect", &url, "--token-file", "client.token"];
     let replies = exchange(cmd, &args, vec![query(sql), query("SELECT 1")]);
     payload(&replies[0], true);
     assert_eq!(payload(&replies[1], false)["rows"], json!([[1]]));

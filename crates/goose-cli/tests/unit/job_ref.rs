@@ -266,15 +266,10 @@ fn job_commands_accept_references_and_tags() {
     for args in [
         &["goose", "job", "wait", "@last"][..],
         &["goose", "job", "result", "sg:job_1", "--format", "jsonl"],
-        &["goose", "job", "preview", "@daily"],
         &[
-            "goose",
-            "job",
-            "sql",
-            "@daily",
-            "SELECT count(*) FROM prior",
+            "goose", "job", "result", "@daily", "--limit", "10", "--offset", "5",
         ],
-        &["goose", "job", "fetch", "job_1", "--cache-disk", "1GiB"],
+        &["goose", "job", "result", "job_1", "-o", "out.goose"],
         &["goose", "sql", "--detach", "--tag", "daily", "SELECT 1"],
     ] {
         let cli = parse_cli_from(args.iter().copied()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
@@ -282,8 +277,9 @@ fn job_commands_accept_references_and_tags() {
     }
     for args in [
         &["goose", "job", "wait", "SG:job_1"][..],
-        &["goose", "job", "sql", "SELECT 1"],
-        &["goose", "job", "--tag", "daily", "preview"],
+        &["goose", "job", "preview", "@daily"],
+        &["goose", "job", "fetch", "job_1"],
+        &["goose", "job", "sql", "@daily", "SELECT 1"],
         &["goose", "sql", "--tag", "daily", "SELECT 1"],
     ] {
         assert!(parse_cli_from(args.iter().copied()).is_err(), "{args:?}");

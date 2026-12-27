@@ -54,9 +54,12 @@ const MAX_EXACT_NUMERIC_SAMPLES: usize = 100_000;
 pub struct Inspect {
     /// Local path, remote URI, workspace relation, or `-` for stdin
     target: String,
-    /// Output format (json/jsonl/agent emit structured JSON; tabular formats emit text summary)
+    /// Output format (json/jsonl emit structured JSON; tabular formats emit text summary)
     #[arg(long, value_enum)]
     format: Option<OutputFormat>,
+    /// Enable agent mode: bounded JSON output and structured JSON errors
+    #[arg(long)]
+    pub agent: bool,
     /// Explicit input format when inspecting stdin (`-`)
     #[arg(long = "input-format", value_enum, value_name = "FMT")]
     input_format: Option<InputFormatArg>,
@@ -681,8 +684,12 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 format_show_sql(&source, args.sample)
             ));
         }
-        let format = args.format.unwrap_or(OutputFormat::Table);
-        let agent_bounds = matches!(format, OutputFormat::Agent);
+        let format = args.format.unwrap_or(if args.agent {
+            OutputFormat::Json
+        } else {
+            OutputFormat::Table
+        });
+        let agent_bounds = args.agent;
         let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
@@ -703,7 +710,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         };
         let mut out = io::stdout().lock();
         return match format {
-            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Agent => {
+            OutputFormat::Json | OutputFormat::Jsonl => {
                 serde_json::to_writer(&mut out, &report)
                     .map_err(|e| CliError::from_output(e.into()))?;
                 writeln!(out)
@@ -727,8 +734,12 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
     }
     let mut remaining = args.sample as usize;
     let max_scan_rows = args.max_scan_rows;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let agent_bounds = matches!(format, OutputFormat::Agent);
+    let format = args.format.unwrap_or(if args.agent {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Table
+    });
+    let agent_bounds = args.agent;
     let target = Path::new(&args.target);
     let mut relations = Vec::new();
     if !is_remote
@@ -839,7 +850,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
     };
     let mut out = io::stdout().lock();
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Agent => {
+        OutputFormat::Json | OutputFormat::Jsonl => {
             serde_json::to_writer(&mut out, &report)
                 .map_err(|e| CliError::from_output(e.into()))?;
             writeln!(out)

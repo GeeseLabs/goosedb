@@ -97,32 +97,27 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## 服务端目录访问策略与作业归属
 
-目录可见性与角色权限统一配置在服务端配置（`server.toml` 的 `[access]` 及可选 `policies_dir`，例如 `policies.d/*.toml`），不再写在 `Goosefile.toml` 中。
+目录可见性与角色权限直接内联配置在服务端配置（`server.toml` 的 `[auth]` 与 `[auth.catalogs.<name>]`）中，不再写在 `Goosefile.toml` 中。
 
 ```toml
 # server.toml
-[access]
-default_deny = true            # 启用 [access] 后的默认值
-policies_dir = "./policies.d"  # 可选；按字典序加载 *.toml，跨文件重复定义同一目录会被拒绝
+[auth]
+default_deny = true            # 配置 [auth.catalogs] 后的默认值
 
-[access.catalogs.finance]
+[auth.catalogs.finance]
 allow_roles = ["analyst", "auditor"]
+maintain_roles = ["compactor"]
 write_roles = ["accountant", "manager"]
 
-[access.catalogs.sample]
+[auth.catalogs.marketing]
+allow_roles = ["marketer", "analyst"]
+write_roles = ["marketing-etl"]
+
+[auth.catalogs.sample]
 public = true
 ```
 
-`policies.d/*.toml` 中的每个分片文件可按团队或业务域独立声明 `[access.catalogs.<name>]`，并随 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载：
-
-```toml
-# policies.d/marketing.toml
-[access.catalogs.marketing]
-allow_roles = ["marketer", "analyst"]
-write_roles = ["marketing-etl"]
-```
-
-未配置 `[access]` 时，本地/开发服务端默认开放。启用 `[access]` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`write_roles` 授予写入与读取，省略 `write_roles` 时沿用 `allow_roles`，显式设置 `write_roles = []` 时不向任何角色授予写入权限）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
+修改 `[auth.catalogs.*]` 后可通过 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载。未配置 `[auth.catalogs]` 与 `default_deny` 时，本地/开发服务端默认开放。启用目录规则或 `default_deny = true` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`maintain_roles` 授予 `OPTIMIZE` 维护与查看权限；`write_roles` 授予写入、维护与读取，省略 `write_roles` 时沿用 `allow_roles`，显式设置 `write_roles = []` 时不向任何角色授予写入权限）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
 
 服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录（如 Iceberg REST `passthrough`）会收到已验证的调用方身份，以支持更细粒度的表级/行级治理。
 

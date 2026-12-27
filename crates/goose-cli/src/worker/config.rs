@@ -135,7 +135,7 @@ pub fn resolve_worker_config(
 ) -> exn::Result<ResolvedWorkerConfig, CliError> {
     let scratch_dir = resolve_scratch_dir(
         args.scratch_dir.as_deref(),
-        file.server.scratch_dir.as_deref(),
+        file.execution.scratch_dir.as_deref(),
     );
     let remote_spill_uri = args
         .remote_spill_uri
@@ -149,7 +149,7 @@ pub fn resolve_worker_config(
             "--remote-spill-uri must be a remote object-store URI (for example s3://bucket/_goose_spill); use --scratch-dir for local node spill"
         ));
     }
-    let cache = resolve_node_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
+    let cache = resolve_node_cache_settings(&args.cache, &file.execution, scratch_dir.as_deref())?;
     let threads = resolve_threads(args.threads, file.execution.threads)?;
     // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
     // transport concurrency by default while WorkerNode's shared root pool enforces 80% of

@@ -235,6 +235,7 @@ struct ConnectionWorkbenchDriver {
     last_snapshot: repl::CatalogSnapshot,
     active_local: Option<Arc<LocalSql>>,
     active_ai_child: ActiveAiChild,
+    ai_cmd: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<ManualResetEvent>,
     done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
@@ -244,7 +245,7 @@ struct ConnectionWorkbenchDriver {
 }
 
 impl ConnectionWorkbenchDriver {
-    fn new(connection: Connection) -> Self {
+    fn new(connection: Connection, ai_cmd: Option<String>) -> Self {
         let last_label = connection.label();
         let last_catalogs = connection_catalog_names(&connection);
         let last_snapshot = connection.catalog();
@@ -255,6 +256,7 @@ impl ConnectionWorkbenchDriver {
             last_snapshot,
             active_local: None,
             active_ai_child: ActiveAiChild::default(),
+            ai_cmd,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(ManualResetEvent::new()),
             done_rx: None,
@@ -291,6 +293,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(ManualResetEvent::new());
         let active_ai_child = self.active_ai_child.clone();
+        let ai_cmd = self.ai_cmd.clone();
         self.cancel_flag = cancel.clone();
         self.cancel_notify = cancel_notify.clone();
         self.active_local = match &conn {
@@ -363,6 +366,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     catalog,
                     snapshot,
                 } => match run_configured_ai_cmd(
+                    ai_cmd.as_deref(),
                     &prompt,
                     &catalog,
                     &snapshot,
@@ -462,7 +466,7 @@ pub(super) fn run_interactive_repl_with_startup(
         .env_var("TERM")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {
-        let mut driver = ConnectionWorkbenchDriver::new(connection);
+        let mut driver = ConnectionWorkbenchDriver::new(connection, settings.ai_cmd.clone());
         match startup {
             TuiStartupMode::Prompt => crate::tui::run(&mut driver, connection_label, settings),
             mode => crate::tui::run_with_startup(&mut driver, connection_label, settings, mode),

@@ -56,8 +56,10 @@ pub(crate) fn watch_extra_paths(files: &ConfigFiles) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(cfg) = &files.config {
         paths.push(cfg.clone());
-    } else if !files.no_config && Path::new("goose.toml").is_file() {
-        paths.push(PathBuf::from("goose.toml"));
+    } else if let Some(cfg) = config::non_empty_env("GOOSE_SERVER_CONFIG")
+        .or_else(|| config::non_empty_env("GOOSE_CONFIG"))
+    {
+        paths.push(PathBuf::from(cfg));
     }
     paths
 }
@@ -485,7 +487,7 @@ fn load_serve_reload_config(
         authenticator: server.authenticator,
         cluster_auth: cluster_tokens(args, &file.auth)?,
     };
-    let access = config::load_access_policy(&file.access)?;
+    let access = config::load_access_policy(&file.auth)?;
     Ok(ServeReloadConfig {
         file,
         resolved,

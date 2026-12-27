@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 
 use reqwest::Method;
@@ -23,6 +23,7 @@ use reqwest::Method;
 use crate::cli::ConnectionArgs;
 use crate::cli::JobArgs;
 use crate::cli::JobCommand;
+use crate::cli::OutputFormat;
 use crate::cli::SqlOptions;
 use crate::client::JobRef;
 use crate::client::Remote;
@@ -39,19 +40,18 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         verbose,
         operation,
     } = args;
-    let (reference, format) = match &operation {
-        JobCommand::Ls => (None, None),
+    let (reference, format, expanded, ascii) = match &operation {
+        JobCommand::Ls => (None, None, false, false),
         JobCommand::Show { reference }
         | JobCommand::Wait { reference }
-        | JobCommand::Cancel { reference }
-        | JobCommand::Fetch { reference, .. } => (Some(reference.as_str()), None),
-        JobCommand::Result { reference, format }
-        | JobCommand::Preview {
-            reference, format, ..
-        }
-        | JobCommand::Sql {
-            reference, format, ..
-        } => (Some(reference.as_str()), *format),
+        | JobCommand::Cancel { reference } => (Some(reference.as_str()), None, false, false),
+        JobCommand::Result {
+            reference,
+            format,
+            expanded,
+            ascii,
+            ..
+        } => (Some(reference.as_str()), *format, *expanded, *ascii),
     };
     let job = match reference {
         Some(reference) => {
@@ -63,19 +63,17 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
     };
     let coordinator = coordinator_id.or_else(|| job.as_ref()?.affinity().map(str::to_owned));
     let id = job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
-    let mut opts = SqlOptions {
+    let opts = SqlOptions {
         remote,
         format,
+        expanded,
+        ascii,
         ..Default::default()
     };
-    let mut operation = operation;
-    if let JobCommand::Fetch { cache, .. } = &mut operation {
-        opts.cache = std::mem::take(cache);
-    }
     let client = ClientSettings::resolve(&opts, false, false)?;
     let target = client.target()?.ok_or_else(|| {
         CliError::invalid_arg(
-            "Job commands require a coordinator. Select --connect or configure [client] connect.",
+            "Job commands require a coordinator. Select --connect (-C) or configure [client].connect.",
         )
     })?;
     let remote = Remote::from_target(&target)?;
@@ -83,9 +81,12 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         id: id.clone(),
         coordinator: coordinator.clone(),
     };
-    let render_settings = || {
-        let mut settings = ReplSettings::new(client.format, false, false, false);
-        settings.render.terminal = io::stdout().is_terminal();
+    let render_settings = |fmt: OutputFormat, is_tty: bool| {
+        let mut settings = ReplSettings::new(fmt, false, false, false);
+        settings.render.terminal = is_tty;
+        settings.render.ascii = client.ascii;
+        settings.render.expanded = client.expanded;
+        settings.render.null_value = client.null_value.clone();
         settings.timer = client.timing;
         settings
     };
@@ -112,62 +113,149 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
                 )
                 .await?
         }
-        JobCommand::Result { .. } => {
-            let settings = render_settings();
+        JobCommand::Result {
+            limit,
+            offset,
+            output: Some(dest),
+            format: explicit_format,
+            ..
+        } => {
+            let page = page_bounds(offset, limit);
+            return save_job_result(&remote, &reference, page, &dest, explicit_format, &client)
+                .await;
+        }
+        JobCommand::Result {
+            limit,
+            offset,
+            output: None,
+            ..
+        } => {
+            let settings = render_settings(client.format, io::stdout().is_terminal());
             let mut out = io::BufWriter::new(io::stdout());
-            let elapsed = remote
-                .render_waited_job(&reference, None, &settings, &mut out)
-                .await?;
+            let elapsed = if let Some((off, lim)) = page_bounds(offset, limit) {
+                remote
+                    .render_preview(&reference, off, lim, &settings, &mut out)
+                    .await?
+            } else {
+                remote
+                    .render_waited_job(&reference, None, &settings, &mut out)
+                    .await?
+            };
             out.flush().map_err(CliError::from_output)?;
             return settings.report_time(elapsed);
-        }
-        JobCommand::Preview { limit, offset, .. } => {
-            let settings = render_settings();
-            let mut out = io::BufWriter::new(io::stdout());
-            let elapsed = remote
-                .render_preview(&reference, offset, limit, &settings, &mut out)
-                .await?;
-            out.flush().map_err(CliError::from_output)?;
-            return settings.report_time(elapsed);
-        }
-        JobCommand::Sql { sql, alias, .. } => {
-            if !crate::drilldown::identifier(&alias) {
-                exn::bail!(CliError::invalid_arg(
-                    "Expected an SQL identifier for --alias"
-                ));
-            }
-            let inputs = BTreeMap::from([(alias.to_ascii_lowercase(), id.clone())]);
-            let settings = render_settings();
-            let mut out = io::BufWriter::new(io::stdout());
-            let elapsed = remote
-                .query_timed_with_inputs(
-                    &sql,
-                    &inputs,
-                    coordinator.as_deref(),
-                    &settings,
-                    &mut out,
-                    None,
-                )
-                .await?;
-            out.flush().map_err(CliError::from_output)?;
-            return settings.report_time(elapsed);
-        }
-        JobCommand::Fetch { .. } => {
-            let job = job.unwrap_or_default();
-            let cache = ResultCache::new(&client.cache);
-            let (path, cached) = fetch_into_cache(&remote, &job, coordinator, &cache).await?;
-            serde_json::json!({
-                "job_id": job.job_id,
-                "ref": job.reference(),
-                "path": path,
-                "cached": cached,
-            })
         }
     };
     if !verbose {
         compact_job_json(&mut record);
     }
     crate::output::stdout_line(format_args!("{record}"))
+}
+
+fn page_bounds(offset: Option<usize>, limit: Option<usize>) -> Option<(usize, usize)> {
+    if offset.is_none() && limit.is_none() {
+        return None;
+    }
+    Some((offset.unwrap_or(0), limit.unwrap_or(10)))
+}
+
+fn format_from_output_path(path: &Path) -> Option<OutputFormat> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("csv") => Some(OutputFormat::Csv),
+        Some("tsv") => Some(OutputFormat::Tsv),
+        Some("json") => Some(OutputFormat::Json),
+        Some("jsonl" | "ndjson") => Some(OutputFormat::Jsonl),
+        Some("md" | "markdown") => Some(OutputFormat::Markdown),
+        _ => None,
+    }
+}
+
+async fn save_job_result(
+    remote: &Remote,
+    reference: &JobRef,
+    page: Option<(usize, usize)>,
+    dest: &Path,
+    explicit_format: Option<OutputFormat>,
+    client: &ClientSettings,
+) -> exn::Result<(), CliError> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError::invalid_arg(format!(
+                "Cannot create parent directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if explicit_format.is_none() && matches!(ext.as_deref(), Some("goose" | "parquet" | "pq")) {
+        let waited = remote.wait(reference, client.editor.color).await?;
+        let (output, ..) = remote.decode_job_output(reference, page, waited).await?;
+        let rows = output.total_rows;
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("goose-job-save-")
+            .tempdir()
+            .map_err(crate::repl::output_error)?;
+        crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
+        let staged = tmp_dir.path().join(format!("{}.goose", output.query_id));
+        if ext.as_deref() == Some("goose") {
+            std::fs::copy(&staged, dest).map_err(CliError::from_output)?;
+        } else {
+            let db = goose_dataframe::Database::open(
+                ":memory:",
+                goose_dataframe::DatabaseOptions::default(),
+            )
+            .map_err(CliError::from_dataframe)?;
+            let src = staged.to_string_lossy().replace('\'', "''");
+            let dst = dest.to_string_lossy().replace('\'', "''");
+            let sql = format!(
+                "COPY (FROM read_goose('{src}')) TO '{dst}' (FORMAT PARQUET, OVERWRITE true)"
+            );
+            let mut stream = db.query(&sql, &[]).map_err(CliError::from_dataframe)?;
+            while stream
+                .next_batch()
+                .map_err(CliError::from_dataframe)?
+                .is_some()
+            {}
+        }
+        return crate::output::stderr_line(format_args!("Wrote {rows} rows to {}", dest.display()));
+    }
+
+    let fmt = explicit_format
+        .or_else(|| format_from_output_path(dest))
+        .unwrap_or(client.format);
+    let mut settings = ReplSettings::new(fmt, false, false, false);
+    settings.render.terminal = false;
+    settings.render.ascii = client.ascii;
+    settings.render.expanded = client.expanded;
+    settings.render.null_value = client.null_value.clone();
+    settings.timer = client.timing;
+
+    let file = std::fs::File::create(dest).map_err(|e| {
+        CliError::invalid_arg(format!(
+            "Cannot create output file '{}': {e}",
+            dest.display()
+        ))
+    })?;
+    let mut out = io::BufWriter::with_capacity(64 * 1024, file);
+    let elapsed = if let Some((off, lim)) = page {
+        remote
+            .render_preview(reference, off, lim, &settings, &mut out)
+            .await?
+    } else {
+        remote
+            .render_waited_job(reference, None, &settings, &mut out)
+            .await?
+    };
+    out.flush().map_err(CliError::from_output)?;
+    crate::output::stderr_line(format_args!("Wrote result to {}", dest.display()))?;
+    settings.report_time(elapsed)
 }
 
 /// Routes a reference to the connection that accepted it unless the caller chose another.
@@ -235,7 +323,7 @@ pub(crate) async fn local_result_file(
     }
     let Some(compute) = job.compute.clone() else {
         exn::bail!(CliError::invalid_arg(format!(
-            "Job result '{}' is not in the local cache. Run goose job fetch with its connection first.",
+            "Job result '{}' is not in the local cache. Run goose job result -o <path> or pass its connection first.",
             job.job_id
         )));
     };
@@ -247,7 +335,7 @@ pub(crate) async fn local_result_file(
         connect: Some(compute),
         ..Default::default()
     };
-    let target = crate::config::client::resolve_coordinator_target(&remote_args, true)?
+    let target = crate::config::client::resolve_coordinator_target(&remote_args)?
         .ok_or_else(|| CliError::invalid_arg("The job connection has no coordinator endpoint"))?;
     let remote = Remote::from_target(&target)?;
     let coordinator = job.affinity().map(str::to_owned);

@@ -115,7 +115,7 @@ fn bare_metal_meminfo_fallback_resolves_80pct_and_clamps_with_cgroup() {
 
 #[test]
 fn job_commands_require_url_safe_ids() {
-    for op in ["show", "wait", "cancel", "result", "preview"] {
+    for op in ["show", "wait", "cancel", "result"] {
         assert!(Cli::try_parse_from(["goose", "job", op, "job_01-A"]).is_ok());
         assert!(Cli::try_parse_from(["goose", "job", op, "../x"]).is_err());
     }
@@ -154,18 +154,15 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
         vec![
             "mcp",
             "inspect",
-            "convert",
             "diff",
             "copy",
             "completions",
             "sql",
-            "perf",
             "ui",
             "serve",
             "worker",
             "job",
             "flock",
-            "config",
             "workspace"
         ]
     );
@@ -173,9 +170,10 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
 
 #[test]
 fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
-    for (subcommand, advanced) in [
+    for (subcommand, short_hidden, advanced) in [
         (
             "sql",
+            vec!["--cache-dir", "--cache-disk", "--cache-memory"],
             vec![
                 "--cache-dir",
                 "scratch",
@@ -187,6 +185,14 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
         ),
         (
             "serve",
+            vec![
+                "--scale-out-threshold",
+                "--shuffle-mode",
+                "--shuffle-uri",
+                "--default-timeout",
+                "--drain-timeout",
+                "--idle-exit",
+            ],
             vec![
                 "--auto-compact",
                 "--scale-out-threshold",
@@ -205,6 +211,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
         ),
         (
             "worker",
+            vec!["--transport", "--drain-timeout", "--idle-exit"],
             vec![
                 "--transport",
                 "tunnel",
@@ -215,6 +222,15 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
             ],
         ),
     ] {
+        let short_help = api::cli::parse_cli_from(["goose", subcommand, "-h"])
+            .unwrap_err()
+            .to_string();
+        for flag in &short_hidden {
+            assert!(
+                !short_help.contains(flag),
+                "{subcommand} -h should hide {flag}:\n{short_help}"
+            );
+        }
         let help = api::cli::parse_cli_from(["goose", subcommand, "--help"])
             .unwrap_err()
             .to_string();
@@ -228,6 +244,22 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
         }
         api::cli::parse_cli_from(["goose", subcommand].into_iter().chain(advanced)).unwrap();
     }
+    // `goose ui -h` stays lean while still accepting hidden tuning flags in `--help`.
+    let ui_short = api::cli::parse_cli_from(["goose", "ui", "-h"])
+        .unwrap_err()
+        .to_string();
+    for flag in [
+        "--threads",
+        "--memory-limit",
+        "--scratch-dir",
+        "--cache-dir",
+    ] {
+        assert!(
+            !ui_short.contains(flag),
+            "ui -h should hide {flag}:\n{ui_short}"
+        );
+    }
+    assert!(api::cli::parse_cli_from(["goose", "serve", "--open"]).is_ok());
 }
 
 #[test]
@@ -306,35 +338,31 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     let copy = api::output::QueryOutput::from(copy);
     let mut out = Vec::new();
     let mut err = Vec::new();
-    for (format, diagnostic) in [
-        (OutputFormat::Box, false),
-        (OutputFormat::Table, false),
-        (OutputFormat::Markdown, false),
-        (OutputFormat::Jsonl, false),
-        (OutputFormat::Csv, true),
-        (OutputFormat::Tsv, true),
-        (OutputFormat::Json, true),
-        (OutputFormat::Line, true),
+    for (format, expanded, diagnostic) in [
+        (OutputFormat::Table, false, false),
+        (OutputFormat::Markdown, false, false),
+        (OutputFormat::Jsonl, false, false),
+        (OutputFormat::Csv, false, true),
+        (OutputFormat::Tsv, false, true),
+        (OutputFormat::Json, false, true),
+        (OutputFormat::Table, true, true),
     ] {
         for profile in [false, true] {
             out.clear();
             err.clear();
-            api::output::render_sql_output(
-                &copy,
-                &api::output::RenderOptions::new(format),
-                false,
-                profile,
-                &mut out,
-                &mut err,
-            )
-            .unwrap();
+            let mut opts = api::output::RenderOptions::new(format);
+            if expanded {
+                opts.expanded = api::config::ExpandedMode::On;
+            }
+            api::output::render_sql_output(&copy, &opts, false, profile, &mut out, &mut err)
+                .unwrap();
             assert!(!out.is_empty() && !String::from_utf8_lossy(&out).contains("ETL Sink Commit"));
             assert_eq!(
                 String::from_utf8_lossy(&err)
                     .matches("ETL Sink Commit")
                     .count(),
                 usize::from(diagnostic || profile),
-                "{format:?} profile={profile}"
+                "{format:?} expanded={expanded} profile={profile}"
             );
             if format == OutputFormat::Json {
                 assert!(
@@ -426,6 +454,27 @@ fn rejects_removed_subcommands_and_legacy_flags() {
         &["goose", "login", "http://127.0.0.1:8080"],
         &["goose", "catalog", "ls"],
         &["goose", "submit", "-c", "SELECT 1"],
+        &["goose", "convert", "a.csv", "b.parquet"],
+        &["goose", "perf", "--out", "./cap", "SELECT 1"],
+        &["goose", "config", "show"],
+        &["goose", "job", "preview", "@last"],
+        &["goose", "job", "fetch", "@last"],
+        &["goose", "job", "sql", "@last", "SELECT 1"],
+        &["goose", "workspace", "plan"],
+        &["goose", "workspace", "save"],
+        &["goose", "workspace", "schema"],
+        &["goose", "mcp", "--url", "http://127.0.0.1:8080"],
+        &[
+            "goose",
+            "workspace",
+            "reload",
+            "--url",
+            "http://127.0.0.1:8080",
+        ],
+        &["goose", "sql", "--format", "box", "SELECT 1"],
+        &["goose", "sql", "--format", "expanded", "SELECT 1"],
+        &["goose", "sql", "--format", "line", "SELECT 1"],
+        &["goose", "sql", "--format", "agent", "SELECT 1"],
         // Removed legacy flags
         &["goose", "serve", "--scale-out-mb", "64"],
         &["goose", "serve", "--scale-out-threshold-bytes", "65536"],
@@ -617,8 +666,9 @@ fn server_toml_denies_unknown_fields_and_respects_cli_env_toml_precedence() {
         r#"
 [server]
 http = "0.0.0.0:9080"
-default_max_scan = "2GiB"
 idle_exit = 90
+scale_out_threshold = "32MiB"
+max_local_scan = "48MiB"
 
 [auth]
 token = "toml-secret"
@@ -626,24 +676,18 @@ token = "toml-secret"
 [execution]
 threads = 4
 memory_limit = "384MiB"
-
-[cache]
+max_scan = "2GiB"
 cache_disk = "4GiB"
 cache_memory = 134217728
-
-
-[pool]
-scale_out_threshold = "32MiB"
-max_local_scan = "48MiB"
 "#,
     )
     .unwrap();
 
     let file = ServerConfigFile::load_from_path(&good_toml).unwrap();
     assert_eq!(file.execution.memory_limit, Some(ByteSize(384 << 20)));
-    assert_eq!(file.cache.cache_memory, Some(ByteSize(128 << 20)));
-    assert_eq!(file.pool.scale_out_threshold, Some(ByteSize(32 << 20)));
-    assert_eq!(file.pool.max_local_scan, Some(ByteSize(48 << 20)));
+    assert_eq!(file.execution.cache_memory, Some(ByteSize(128 << 20)));
+    assert_eq!(file.server.scale_out_threshold, Some(ByteSize(32 << 20)));
+    assert_eq!(file.server.max_local_scan, Some(ByteSize(48 << 20)));
 
     // Verify strict precedence: CLI > Env > TOML > Default.
     let host = goose_ir::GlobalContext::isolated()
@@ -682,7 +726,7 @@ max_local_scan = "48MiB"
     assert_eq!(resolved_serve.bearer.as_deref(), Some("toml-secret"));
     assert_eq!(resolved_serve.common_threads, Some(4));
     let cache =
-        api::platform::resolve_cache_settings(&serve_args.cache, &file.cache, None).unwrap();
+        api::platform::resolve_cache_settings(&serve_args.cache, &file.execution, None).unwrap();
     assert_eq!(cache.cache_memory_bytes, 128 << 20);
     assert_eq!(cache.cache_l1_bytes, 16 << 20);
 
@@ -768,8 +812,10 @@ max_local_scan = "48MiB"
     std::fs::write(
         &dur_toml,
         r#"
+[execution]
+timeout = "5m"
+
 [server]
-default_timeout = "5m"
 drain_timeout = "1000ms"
 idle_exit = "24h"
 max_cell_input = "64MiB"
@@ -783,10 +829,7 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
     .unwrap();
     let dur_file = ServerConfigFile::load_from_path(&dur_toml).unwrap();
     assert_eq!(
-        dur_file
-            .server
-            .default_timeout
-            .and_then(|d| d.checked_millis()),
+        dur_file.execution.timeout.and_then(|d| d.checked_millis()),
         Some(300_000)
     );
     assert_eq!(
@@ -820,18 +863,25 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
     assert!(api::serve::resolve_serve_config(&serve_args, &file).is_err());
     drop(_subsec_ctx);
 
-    // Removed [pool] autoscaler keys are rejected by deny_unknown_fields.
-    for key in [
-        "provisioner = \"manual\"",
-        "min_workers = 1",
-        "max_workers = 4",
-        "idle_ttl = \"60s\"",
+    // Removed legacy sections (`[repl]`, `[output]`, `[cache]`, `[pool]`, `[access]`) and
+    // removed autoscaler keys are rejected.
+    for snippet in [
+        "[repl]\nhistory_size = 100\n",
+        "[output]\ntiming = true\n",
+        "[cache]\ncache_disk = \"1GiB\"\n",
+        "[pool]\nscale_out_threshold = \"32MiB\"\n",
+        "[access]\ndefault_deny = true\n",
+        "[server]\nworkers = 4\n",
+        "[server]\nprovisioner = \"manual\"\n",
+        "[server]\nmin_workers = 1\n",
+        "[server]\nmax_workers = 4\n",
+        "[server]\nidle_ttl = \"60s\"\n",
     ] {
-        let bad_pool = dir.join("bad_pool.toml");
-        std::fs::write(&bad_pool, format!("[pool]\n{key}\n")).unwrap();
+        let bad_cfg = dir.join("bad_cfg.toml");
+        std::fs::write(&bad_cfg, snippet).unwrap();
         assert!(
-            ServerConfigFile::load_from_path(&bad_pool).is_err(),
-            "removed [pool] key should fail: {key}"
+            ServerConfigFile::load_from_path(&bad_cfg).is_err(),
+            "removed section/key should fail: {snippet}"
         );
     }
 
@@ -937,22 +987,22 @@ fn retired_server_worker_and_cache_options_are_rejected() {
     for (scope, section, key) in [
         ("serve", "server", "pg"),
         ("serve", "server", "reverse_worker_bind"),
-        ("serve", "cache", "result_cache"),
+        ("serve", "execution", "result_cache"),
         ("serve", "server", "auto_compact_interval_secs"),
-        ("serve", "cache", "cache_l1"),
-        ("serve", "cache", "cache_block"),
+        ("serve", "execution", "cache_l1"),
+        ("serve", "execution", "cache_block"),
         ("serve", "server", "max_inline_result"),
-        ("serve", "pool", "cold_scale_out_threshold"),
-        ("serve", "pool", "target_bytes_per_worker"),
-        ("serve", "pool", "slots_per_worker"),
-        ("serve", "pool", "provision_timeout_secs"),
-        ("serve", "pool", "provision_grace_secs"),
-        ("serve", "pool", "local_fallback_on_timeout"),
-        ("serve", "pool", "oom_retry_enabled"),
+        ("serve", "server", "cold_scale_out_threshold"),
+        ("serve", "server", "target_bytes_per_worker"),
+        ("serve", "server", "slots_per_worker"),
+        ("serve", "server", "provision_timeout_secs"),
+        ("serve", "server", "provision_grace_secs"),
+        ("serve", "server", "local_fallback_on_timeout"),
+        ("serve", "server", "oom_retry_enabled"),
         ("worker", "execution", "shuffle_inbox_limit"),
     ] {
         let flag = format!("--{}", key.replace('_', "-"));
-        let commands: &[&str] = if section == "cache" {
+        let commands: &[&str] = if key.starts_with("cache_") || key == "result_cache" {
             &["serve", "worker", "sql"]
         } else {
             std::slice::from_ref(&scope)
@@ -1125,7 +1175,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
             .job_store_tier,
         Scratch
     );
-    let file = "[server]\nstate_uri='s3://bucket/file'\nscratch_dir='tmp'\njob_store_tier='auto'";
+    let file = "[server]\nstate_uri='s3://bucket/file'\njob_store_tier='auto'\n[execution]\nscratch_dir='tmp'";
     assert_eq!(resolve(&[], file).unwrap().job_store_tier, ObjectStore);
     let env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_STATE_URI", "s3://bucket/env")

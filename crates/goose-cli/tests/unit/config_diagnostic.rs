@@ -21,26 +21,41 @@ fn locations_use_key_paths_and_hide_values() {
     let path = Path::new("settings.toml");
     for (text, want) in [
         ("client=[]", "settings.toml:1: client: expected a table"),
-        ("output=[]", "settings.toml:1: output: expected a table"),
         (
             "[connection]\nlocal=[]",
             "settings.toml:2: connection.local: expected a named connection table",
         ),
         (
-            "[output]\ntiming='sensitive value'",
-            "settings.toml:2: output.timing: invalid field or value",
+            "[client]\ntiming='sensitive value'",
+            "settings.toml:2: client.timing: invalid field or value",
         ),
         (
-            "[repl]\nedit_mod='sensitive value'",
-            "settings.toml:2: repl.edit_mod: unknown field; did you mean 'edit_mode'?",
+            "[client]\nedit_mod='sensitive value'",
+            "settings.toml:2: client.edit_mod: unknown field; did you mean 'edit_mode'?",
         ),
         (
-            "[[access.tokens]]\ntoken='sensitive value'",
-            "define client tokens under [[auth.tokens]], not [access]",
+            "[repl]\nhistory_size=100",
+            "unknown section '[repl]'; consolidated into [client]",
         ),
         (
-            "[auth.catalogs.raw]\npublic=true",
-            "define catalog permissions under [access.catalogs], not [auth]",
+            "[output]\ntiming=true",
+            "unknown section '[output]'; consolidated into [client]",
+        ),
+        (
+            "[cache]\ncache_disk='1GiB'",
+            "unknown section '[cache]'; consolidated into [execution]",
+        ),
+        (
+            "[pool]\nscale_out_threshold='32MiB'",
+            "unknown section '[pool]'; consolidated into [server]",
+        ),
+        (
+            "[access]\ndefault_deny=true",
+            "unknown section '[access]'; define catalog permissions inline under [auth] / [auth.catalogs]",
+        ),
+        (
+            "[auth]\npolicies_dir='/etc/goose/policies.d'",
+            "unknown field 'policies_dir'; define catalog policies inline under [auth.catalogs]",
         ),
         (
             "[[auth.tokens]]\ntoken='sensitive value'\ntenant='acme'",
@@ -55,10 +70,10 @@ fn locations_use_key_paths_and_hide_values() {
             "use 'token_file' (or the GOOSE_TOKEN environment variable)",
         ),
         (
-            "[repl]\nexpanded=true",
+            "[client]\nexpanded=true",
             "expected \"auto\", \"on\", or \"off\"",
         ),
-        ("[repl]\npager='always'", "unknown field 'pager'"),
+        ("[client]\npager='always'", "unknown field 'pager'"),
     ] {
         let err = parse(text, path).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");

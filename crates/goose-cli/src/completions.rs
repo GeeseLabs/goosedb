@@ -28,9 +28,8 @@ use crate::error::CliError;
 const DATA_FILE_EXTENSIONS: &[&str] =
     &["parquet", "csv", "tsv", "json", "jsonl", "ndjson", "goose"];
 
-const FILE_COMPLETING_COMMANDS: &[&str] = &[
-    "goose", "sql", "inspect", "convert", "diff", "copy", "ui", "serve",
-];
+const FILE_COMPLETING_COMMANDS: &[&str] =
+    &["goose", "sql", "inspect", "diff", "copy", "ui", "serve"];
 
 /// Supported shells for `goose completions <shell>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

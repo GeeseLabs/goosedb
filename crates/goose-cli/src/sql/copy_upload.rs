@@ -12,61 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `goose copy` orchestration, `--input` parsing, and local/remote upload staging.
+//! `--input` parsing and local/remote upload staging for `goose sql` and `goose copy`.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::AtomicBool;
 
-use super::run_sql;
-use crate::cli::SqlArgs;
 use crate::client;
 use crate::error::CliError;
 use crate::repl;
 
 pub(super) type Inputs = BTreeMap<String, String>;
-
-pub(crate) async fn copy(args: crate::cli::CopyArgs) -> exn::Result<(), CliError> {
-    if args.source != "-" && !std::path::Path::new(&args.source).is_file() {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a local input file or - for stdin"
-        ));
-    }
-    let target = &args.target;
-    if target.split('.').count() > 3 || !target.split('.').all(crate::drilldown::identifier) {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a table name with up to three identifier parts"
-        ));
-    }
-    let quoted_target = target
-        .split('.')
-        .map(|part| format!(r#""{part}""#))
-        .collect::<Vec<_>>()
-        .join(".");
-    let prefix = if args.append {
-        format!("INSERT INTO {quoted_target} BY NAME")
-    } else {
-        let replace = if args.overwrite { " OR REPLACE" } else { "" };
-        format!("CREATE{replace} TABLE {quoted_target} AS")
-    };
-    let format = input_format(&args.source, args.format.as_deref())?;
-    let sql = SqlArgs {
-        command: Some(format!("{prefix} SELECT * FROM __goose_upload")),
-        inputs: vec![format!("__goose_upload={}", args.source)],
-        options: crate::cli::SqlOptions {
-            remote: args.remote,
-            workspace: args.workspace,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    run_sql(
-        sql,
-        Some(&format),
-        args.append.then_some(quoted_target.as_str()),
-    )
-    .await
-}
 
 pub(super) async fn describe_remote_column_types(
     remote: &mut client::Remote,
@@ -160,20 +116,39 @@ pub(super) fn stage_typed_csv_as_parquet(
     Ok((parquet_tmp, stdin_tmp))
 }
 
-pub(super) fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
+pub(crate) fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
     let ext = explicit
-        .or_else(|| std::path::Path::new(path).extension()?.to_str())
+        .or_else(|| {
+            let lower = path.to_ascii_lowercase();
+            let clean = lower
+                .strip_suffix(".gz")
+                .or_else(|| lower.strip_suffix(".zst"))
+                .unwrap_or(&lower);
+            std::path::Path::new(clean).extension()?.to_str()?;
+            let raw_clean = if lower.ends_with(".gz") {
+                &path[..path.len() - 3]
+            } else if lower.ends_with(".zst") {
+                &path[..path.len() - 4]
+            } else {
+                path
+            };
+            std::path::Path::new(raw_clean).extension()?.to_str()
+        })
         .unwrap_or(if path == "-" { "csv" } else { "" })
         .to_ascii_lowercase();
     if !matches!(
         ext.as_str(),
-        "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "goose"
+        "parquet" | "pq" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "goose"
     ) {
         exn::bail!(CliError::invalid_arg(
-            "Unsupported input format. Specify --format parquet, csv, tsv, json, jsonl, ndjson or goose"
+            "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose"
         ));
     }
-    Ok(ext)
+    Ok(if ext == "pq" {
+        "parquet".to_owned()
+    } else {
+        ext
+    })
 }
 
 pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {

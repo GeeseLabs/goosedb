@@ -25,9 +25,10 @@ goose "FROM sample.tpch.orders SELECT o_orderstatus, COUNT(*) GROUP BY 1" --form
 goose inspect ./exports/orders.parquet --format json --sample 3
 cat events.jsonl | goose inspect - --format json
 
-# Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` (with --show-sql dry-run)
-goose convert ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd
-goose convert ./clean.parquet - --to-format jsonl --limit 100
+# Copy or convert between CSV, TSV, JSON/JSONL, Parquet, `.goose`, stdio, and local/remote tables
+goose copy ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd
+goose copy ./clean.parquet - --to-format jsonl --limit 100
+goose copy ./clean.parquet lake.orders -w ./Goosefile.toml --overwrite
 
 # Compare two files, URIs, or workspace relations (exit 0 identical, 1 diff, 2 error)
 goose diff ./before.parquet ./after.parquet --key id
@@ -39,42 +40,39 @@ goose completions zsh > ~/.zfunc/_goose
 goose ui -w ./Goosefile.toml --watch
 
 # Trigger atomic config reload on a running coordinator
-goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
+goose workspace reload -C http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
 
-# Capture a query profile and export a redacted, size-bounded .gprof.jsonl
-goose perf --out ./capture "CALL sample_query('tpch', 9)"
-goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl
+# Print terminal operator profile summary or export JSON / HTML / SVG / .gprof.jsonl artifact
+goose --perf "CALL sample_query('tpch', 9)"
+goose --perf-out report.html "CALL sample_query('tpch', 9)"
 ```
 
 ## Subcommands Overview
 
 | Subcommand | Purpose |
 | --- | --- |
-| `goose inspect` | Inspect a local path, remote URI, stdin (`-`), or workspace table/view/catalog relation (supports `--show-sql`). |
-| `goose convert` | Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` files, remote URIs, or stdio (supports `--show-sql`). |
-| `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset rows across two datasets (supports `--show-sql`). |
+| `goose inspect` | Inspect a local path, remote URI, stdin (`-`), or workspace table/view/catalog relation (supports `--show-sql` and `--agent`). |
+| `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset rows across two datasets (supports `--show-sql` and `--agent`). |
+| `goose copy` | Copy or convert between CSV, TSV, JSON/JSONL, Parquet, `.goose` (with `.gz`/`.zst`), stdio (`-`), and local or remote tables (supports `--where`, `--limit`, `--show-sql`, `-C`/`--connect`). |
 | `goose completions` | Generate static shell completion scripts for `bash`, `zsh`, `fish`, or `powershell`. |
 | `goose mcp` | Serve bounded SQL and catalog tools over standard input and output. |
-| `goose copy` | Copy a local file or `stdin` (`-`) into a local or remote table. |
-| `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`), bare-file/dir preview, stdin auto-sniffing, and non-interactive query runner. |
-| `goose ui` | Opens the local Web Console on `127.0.0.1` (supports `--watch` hot reload). |
-| `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console (supports `--watch`). |
+| `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`), bare-file/dir preview, stdin auto-sniffing, profiling (`--perf` / `--perf-out`), and non-interactive query runner. |
+| `goose ui` | Lean preset over `serve --open` on loopback `127.0.0.1` (supports `--watch` hot reload). |
+| `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console (`--open`, `--watch`). |
 | `goose worker` | Starts a stateless distributed execution worker (`--join`) or manages registered workers (`list`, `drain`, `undrain`). |
-| `goose perf` | Captures `goose-profile-v1` (`.gprof.jsonl`), offline HTML/SVG execution, CPU, and memory timelines, or re-exports/compacts saved captures via `goose perf export`. |
-| `goose config` | Displays effective client settings (`goose config show`) or exports redacted TOML/JSON configuration (`goose config export`). |
-| `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
-| `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--connect flock://<NAME>`. |
-| `goose workspace` | Manages a declarative `Goosefile` (`init`, `check`, `plan`, `diff`, `schema`, `save`, `reload`). |
+| `goose job` | Lists (`ls`), inspects (`show`), waits on (`wait`), reads/paginates/exports (`result`), or cancels (`cancel`) remote coordinator jobs. |
+| `goose flock` | Manages shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) that clients join via `-C` / `--connect flock://<NAME>`. |
+| `goose workspace` | Manages a declarative `Goosefile` (`init`, `check` with `--show`/`--schema`, `diff`, `reload`). |
 
 ## Global Flags
 
-Configuration and authentication flags apply across `goose sql`, `goose config show`, and `goose job`:
+Configuration and authentication flags apply uniformly across `goose sql`, `goose copy`, `goose job`, `goose mcp`, `goose workspace reload`, and `goose worker list|drain|undrain`:
 
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
-| `--config <FILE>` | `GOOSE_CONFIG` (`GOOSE_SERVER_CONFIG` on `serve`/`worker`) | Implicit layers | Explicit TOML configuration file path. |
-| `--no-config` | `GOOSE_NO_CONFIG=1` | `false` | Skip implicit `/etc/goose/config.toml`, XDG user config, and `./goose.toml` files. |
-| `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Remote coordinator target: `http(s)://URL`, `flock://<NAME>`, or a named `[connection.<NAME>]` (conflicts with `--catalog`). |
+| `--config <FILE>` | `GOOSE_CONFIG` (`GOOSE_SERVER_CONFIG` on `serve`/`worker`) | Implicit user `goose.toml` | Explicit TOML configuration file path. |
+| `--no-config` | `GOOSE_NO_CONFIG=1` | `false` | Skip implicit `~/.config/goose/goose.toml` (explicit `--config`, `GOOSE_*` env vars, and CLI flags still apply). |
+| `-C`, `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Remote coordinator target: `http(s)://URL`, `flock://<NAME>`, or a named `[connection.<NAME>]` (conflicts with `--catalog`). |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer token for coordinator authentication (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | File containing the Bearer token (conflicts with `--token`; keep mode `0600` on Unix). |
 | `--log-level <LEVEL>` | `GOOSE_LOG_LEVEL` | Silent by default (`warn,goose_execution=info` on `serve`/`worker`) | Minimum stderr diagnostic log level when set: `error`, `warn`, `info`, `debug`, or `trace` (overrides `RUST_LOG`). |
@@ -89,7 +87,7 @@ Configure a Model Context Protocol (MCP) client to launch `goose mcp` over stand
 
 ```sh
 goose mcp --workspace Goosefile.toml --profile dev --max-scan-bytes 64MiB
-goose mcp --url http://127.0.0.1:8080 --token-file ./client.token
+goose mcp -C http://127.0.0.1:8080 --token-file ./client.token
 ```
 
 Example `mcpServers` entry for Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), or other MCP hosts:
@@ -105,7 +103,7 @@ Example `mcpServers` entry for Claude Desktop (`claude_desktop_config.json`), Cu
 }
 ```
 
-Without an endpoint, GooseDB discovers the local workspace and keeps one embedded session open. Remote connections accept `--url` / `--connect` and `--token` / `--token-file`. Read-only mode is the default; pass `--allow-writes` only for trusted clients that need DDL or DML in `query`.
+Without an endpoint, GooseDB discovers the local workspace and keeps one embedded session open. Remote connections accept `-C` / `--connect` (URL, `flock://<name>`, or `[connection.<name>]`) and `--token` / `--token-file`. Read-only mode is the default; pass `--allow-writes` only for trusted clients that need DDL or DML in `query`.
 
 | MCP Tool | Arguments | Purpose |
 | --- | --- | --- |
@@ -127,40 +125,45 @@ goose inspect sales.parquet --sample 3
 goose inspect ./exports --format json --sample 0
 cat events.jsonl | goose inspect - --format json
 goose inspect sales.tsv --show-sql
-goose inspect lake.orders -w Goosefile.toml --format agent
+goose inspect lake.orders -w Goosefile.toml --agent
 goose inspect s3://bucket/events.parquet -w Goosefile.toml --format json
 ```
 
 Inspect a local Parquet, CSV, TSV, JSON, JSONL, NDJSON or `.goose` file (including `.gz`/`.zst` compressed text), a directory, `stdin` (`-`, optionally with `--input-format`), a remote URI, or a workspace table/view/catalog relation. Pass `--show-sql` to print the equivalent `SUMMARIZE` and `FROM ... LIMIT` SQL statements and exit without running them. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. Each `.goose` file contains one table. Inspection scans rows in batches up to `--max-scan-rows` to measure counts, null fractions, cardinality, top values, percentiles, and diagnostics. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
 
-`--format` reuses the standard SQL output formats: `json`, `jsonl`, and `agent` emit structured JSON containing `version`, `target`, `row_count`, and `relations` (with agent payload bounds for `agent`), while tabular formats (default `table`) print a concise text summary. Each relation contains `name`, `schema`, `row_count`, `stats_truncated`, `rows`, and `truncated`. Column descriptors include standard SQL type names (`BIGINT`, `INTEGER`, `VARCHAR`, `DOUBLE`, etc.), nullability, `null_count`, `null_fraction`, observed `min`/`max`, `distinct_count`, `top_values` (top 5 when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` flags (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
+`--format` reuses the 6 orthogonal SQL output formats: `json` and `jsonl` emit structured JSON containing `version`, `target`, `row_count`, and `relations`, while tabular formats (default `table`) print a concise text summary. Passing `--agent` defaults to bounded JSON output (capping long cell/min/max strings and total payload bytes) and emits structured JSON errors on `stderr`. Each relation contains `name`, `schema`, `row_count`, `stats_truncated`, `rows`, and `truncated`. Column descriptors include standard SQL type names (`BIGINT`, `INTEGER`, `VARCHAR`, `DOUBLE`, etc.), nullability, `null_count`, `null_fraction`, observed `min`/`max`, `distinct_count`, `top_values` (top 5 when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` flags (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
 
-### `goose convert`
+### `goose copy`
 
 ```sh
-goose convert sales.csv sales.parquet --compression zstd --overwrite
-goose convert events.jsonl report.tsv --where "status = 'ok'" --limit 500
-cat raw.csv | goose convert - - --to-format jsonl
-goose convert sales.csv sales.parquet --show-sql
+goose copy sales.csv sales.parquet --compression zstd --overwrite
+goose copy events.jsonl report.tsv --where "status = 'ok'" --limit 500
+goose copy events.parquet archive.csv.gz --overwrite
+cat raw.csv | goose copy - - --to-format jsonl
+goose copy sales.csv sales.parquet --show-sql
+goose copy ./sales.csv lake.analytics.sales -w Goosefile.toml --overwrite
+cat ./batch.csv | goose copy - lake.analytics.events --from-format csv --append -C http://127.0.0.1:8080
 ```
 
-Converts between `csv`, `tsv`, `json`, `jsonl`/`ndjson`, `parquet`, and `goose` across local files, remote URIs (with `-w Goosefile.toml`), workspace relations, and stdio (`-`). File destinations compile to `COPY (...) TO ...` (mapping `.tsv` to `FORMAT CSV, DELIMITER '\t'`). Stdout (`-`) requires `--to-format` and refuses to emit raw binary Parquet/Goose bytes directly to a terminal unless `--force` is set.
+Unified copy and format conversion across local files, remote URIs (with `-w Goosefile.toml`), workspace or catalog tables, and stdio (`-`). Supports `csv`, `tsv`, `json`, `jsonl`/`ndjson`, `parquet`, and `goose` (plus `.gz`/`.zst` compressed `.csv`/`.jsonl`). File-to-file conversions compile to `COPY (...) TO ...` (mapping `.tsv` to `FORMAT CSV, DELIMITER '\t'`). Table destinations run `CREATE [OR REPLACE] TABLE ... AS` or `INSERT INTO ...` (`--append`), either locally or on a remote coordinator (`-C` / `--connect`). Stdout (`-`) requires `--to-format` and refuses to emit raw binary Parquet/Goose bytes directly to a terminal unless `--force` is set.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `<SOURCE>` | Required | Local file, remote URI, workspace relation, or `-` for stdin. |
-| `<DESTINATION>` | Required | Local file, remote URI, or `-` for stdout. |
+| `<SOURCE>` | Required | Local file, remote URI, table/workspace relation, or `-` for stdin. |
+| `<DESTINATION>` | Required | Local file, remote URI, table name (1–3 identifier parts), or `-` for stdout. |
 | `--from-format <FMT>` | Extension / stdin auto-detect | Explicit source format: `csv`, `tsv`, `json`, `jsonl` (`ndjson`), `parquet`, or `goose`. |
 | `--to-format <FMT>` | Destination extension | Explicit destination format (required when `<DESTINATION>` is `-`). |
-| `--overwrite` | `false` | Overwrite an existing local destination file. |
+| `--overwrite` | `false` | Overwrite an existing destination file or replace a target table (`CREATE OR REPLACE TABLE`; conflicts with `--append`). |
+| `--append` | `false` | Append rows into an existing target table (`INSERT INTO`). |
 | `--compression <CODEC>` | Format default | Compression codec for `parquet` or `goose` output (for example `zstd`, `snappy`, `lz4`, `uncompressed`). |
 | `--delimiter <CHAR>` | `,` (or `\t` for TSV) | Single ASCII character delimiter for CSV input/output. |
 | `--no-header` | `false` | Treat delimited input as headerless and omit headers on CSV/TSV output. |
 | `--where <EXPR>` | none | Optional SQL `WHERE` predicate applied before writing. |
-| `--limit <N>` | unlimited | Maximum number of rows to convert. |
+| `--limit <N>` | unlimited | Maximum number of rows to copy. |
 | `--show-sql` | `false` | Print runnable GooseDB SQL and exit 0 without executing. |
 | `--force` | `false` | Allow writing raw binary (`parquet`/`goose`) output directly to a terminal. |
-| `-w, --workspace <FILE>`, `--profile <NAME>` | Auto-discovered | `Goosefile` and optional profile overlay for workspace relations or remote credentials. |
+| `-w, --workspace <FILE>`, `--profile <NAME>`, `--catalog <CAT>` | Auto-discovered locally | Workspace, profile overlay, or local catalog for table sources/destinations. |
+| `-C, --connect`, `--token`, `--token-file`, `--config`, `--no-config` | Global connection flags | Connect to a remote coordinator or Flock for remote table copy. |
 
 ### `goose diff`
 
@@ -178,7 +181,8 @@ Compares two local files, remote URIs, or workspace relations by compiling to pu
 | `<LEFT>` `<RIGHT>` | Required | Two files, remote URIs, or workspace relations to compare. |
 | `--key <COL,...>` | none (multiset `EXCEPT ALL`) | Comma-separated key column(s) for keyed `ADDED`/`REMOVED`/`MODIFIED` diff. |
 | `--limit <N>` | `20` | Maximum differing rows displayed per section. |
-| `--format <FMT>` | `table` | Output format: `table`, `json`, or `agent`. |
+| `--format <FMT>` | `table` (`json` with `--agent`) | Output format: `table` or `json`. |
+| `--agent` | `false` | Enable agent mode: bounded JSON output (truncating oversized strings/payloads) and structured JSON errors. |
 | `--show-sql` | `false` | Print runnable GooseDB SQL queries and exit 0 without executing. |
 | `-w, --workspace <FILE>`, `--profile <NAME>` | Auto-discovered | `Goosefile` and optional profile overlay. |
 
@@ -193,51 +197,32 @@ goose completions powershell | Out-String | Invoke-Expression
 
 Generates static shell completion scripts for `bash`, `zsh`, `fish`, and `powershell` covering all subcommands, flags, enum values, and analytical data file paths (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, `.goose`).
 
-### `goose copy`
+### Agent mode & structured previews
 
 ```sh
-goose copy ./sales.csv sales
-goose copy ./events.parquet lake.analytics.events -w Goosefile.toml --overwrite
-cat ./batch.csv | goose copy - lake.analytics.events --format csv --append --connect http://127.0.0.1:8080
+goose sql --agent -c "SELECT id FROM orders ORDER BY id"
+goose sql --agent --format jsonl -c "SELECT id FROM orders ORDER BY id"
 ```
 
-Imports a local file (`parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, or `goose`) or `stdin` (`-`, defaulting to `csv`) into a local or remote table (`<TARGET>`, up to three dot-separated identifier parts such as `catalog.schema.table`). Internally creates the table (`CREATE [OR REPLACE] TABLE ... AS`) or appends rows (`INSERT INTO ...`).
-
-| Flag | Short / Env Var | Default | Description |
-| --- | --- | --- | --- |
-| `<SOURCE>` | — | Required | Local input file path or `-` for `stdin`. |
-| `<TARGET>` | — | Required | Target table name (1–3 identifier parts). |
-| `--workspace <FILE>` | `-w` / `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI. |
-| `--format <FMT>` | — | Extension (`csv` for `-`) | Explicit input format: `parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, or `goose`. |
-| `--overwrite` | — | `false` | Replace the target table (`CREATE OR REPLACE TABLE`; conflicts with `--append`). |
-| `--append` | — | `false` | Append rows into an existing target table (`INSERT INTO`). |
-| `--connect`, `--token`, `--token-file`, `--config`, `--no-config` | Global connection flags | — | Connect to a remote coordinator or Flock to load into a remote table. |
-
-### Query previews
-
-```sh
-goose sql --format agent -c "SELECT id FROM orders ORDER BY id"
-```
-
-The agent format emits one compact JSON object per query. Version 1 uses positional row arrays in schema order, preserving duplicate column names. `row_count` counts the full result, `returned_rows` counts the preview and `truncated` indicates omitted rows. Batch previews contain at most 100 rows. Interactive previews use the REPL row limit when set. `summary` includes query ID, elapsed milliseconds, routing mode, scan bytes and pruning counters. Use `--format jsonl` or `--scratch-dir` when you need untruncated full results.
+`--agent` is a behavioral switch (auto-enabled when coding-agent env vars such as `AI_AGENT`, `CLAUDECODE`, `CODEX_CI`, `CURSOR_AGENT`, or `ANTIGRAVITY_AGENT` are set; disable with `--no-agent`). When `--format` is omitted, `--agent` renders compact typed-header Markdown (`| col:TYPE |`) bounded to 50 rows (override with `--max-rows 0`) with explicit truncation footers and emits a `[goose] elapsed=... rows=... scanned_rows=... scanned_bytes=...` summary on `stderr`, plus structured JSON errors on failure. It composes cleanly with any explicit `--format` (for example `--agent --format jsonl` or `--agent --format json`).
 
 ### Reuse results and bind script parameters
 
 ```sh
-goose sql --scratch-dir ./drafts --format agent --input sales=sales.csv \
+goose sql --scratch-dir ./drafts --format json --input sales=sales.csv \
   --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= $floor'
-# Copy summary.scratch_id from the first response into RESULT_ID.
+# Copy scratch_id from the first response into RESULT_ID.
 goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
   -c 'SELECT sum(amount) AS total FROM prior'
-goose sql --param low=10 --param high=50 --format agent \
+goose sql --param low=10 --param high=50 --format json \
   -c 'SELECT $low AS lower_bound; SELECT $high AS upper_bound'
 ```
 
-An explicit SQL `--scratch-dir` retains each foreground tabular result in a new `<query_id>.goose` file with one table named `result`. The client saves the full result before printing the preview. Agent output includes `summary.scratch_id`. Other formats print the filename on stderr. Environment and configuration defaults alone never enable retention. Use a private directory under an existing parent and remove drafts when finished. The exporter rejects recognized credential markers. Keep secrets out of parameters and result data.
+An explicit SQL `--scratch-dir` retains each foreground tabular result in a new `<query_id>.goose` file with one table named `result`. The client saves the full result before printing the preview. `--format json` includes `scratch_id`; other non-agent formats print `scratch: <query_id>.goose` on `stderr`. Environment and configuration defaults alone never enable retention. Use a private directory under an existing parent and remove drafts when finished. The exporter rejects recognized credential markers. Keep secrets out of parameters and result data.
 
 Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory. Paths cannot traverse parents or symlinks. With a coordinator, inputs refer to retained remote jobs and local files are never uploaded.
 
-Bind `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
+Bind `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format json` for one JSON envelope per statement, each with its own `wall_ms` and optional `scratch_id`.
 
 ### `goose sql`
 
@@ -260,11 +245,15 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID, remote job ID or job reference as a relation (repeatable). |
 | `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
-| `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, `line`, or `expanded` (`vertical`). |
-| `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular output (`table`, `box`, `markdown`, `csv`, `tsv`, `line`). |
+| `--format <FMT>` | — | `GOOSE_FORMAT` | `table` | `table`, `markdown` (`md`), `csv`, `tsv`, `json`, or `jsonl` (`ndjson`). |
+| `--expanded` | `-x` | — | `false` | Render vertical key-value record cards (orthogonal to `--format`). |
+| `--ascii` | — | — | `false` | Render plain ASCII borders in `table` mode even on a TTY. |
+| `--agent` / `--no-agent` | — | `GOOSE_AGENT_MODE` | Auto-detected | Enable or suppress agent mode (compact Markdown default when `--format` is omitted, `[goose] elapsed=...` stderr summary, structured JSON errors; composes with `--format jsonl`). |
+| `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular output (`table`, `markdown`, `csv`, `tsv`, or `-x`). |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
-| `--perf` | — | — | `false` | Print operator execution performance profile to `stderr` (embedded under `profile` in `--format json`). Use `goose perf` for offline HTML/SVG captures. |
+| `--perf` | — | — | `false` | Print operator execution performance profile to `stderr` (embedded under `profile` in `--format json`). |
+| `--perf-out <PATH>` | — | — | none | Export execution profile artifact to `.json`, `.gprof.jsonl`, `.html`, or `.svg` (implies profile collection). |
 | `--threads <N>` | — | `GOOSE_THREADS` | Host CPUs | Morsel execution thread count (`>= 1`). |
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | `80%` of host/cgroup RAM `M` | Per-query execution memory pool cap. |
 | `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | The explicit SQL flag also retains result files. Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
@@ -323,8 +312,9 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--remote-spill-uri <REMOTE_URI>` | `GOOSE_REMOTE_SPILL_URI` | `[server].remote_spill_uri` | none | Remote object-store URI for operator spill overflow when local scratch is full or unavailable (local paths are rejected). |
 | `--state-uri <REMOTE_URI>` | `GOOSE_STATE_URI` | `[server].state_uri` | none | Remote object-store URI for coordinator state leases and durable job metadata (`strategy: type: Recreate` required in Kubernetes). |
 | `--job-store-tier <TIER>` | `GOOSE_JOB_STORE_TIER` | `[server].job_store_tier` | `auto` | Job history and retained result storage tier: `auto`, `memory`, `scratch`, or `object-store`. |
-| `--default-timeout <DURATION>` | `--default-timeout-secs` / `GOOSE_DEFAULT_TIMEOUT` | `[server].default_timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
-| `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
+| `--open` | — | — | `false` | Open the embedded Web Console in the default browser after binding (`goose ui` enables this on loopback). |
+| `--default-timeout <DURATION>` | `--default-timeout-secs` / `GOOSE_DEFAULT_TIMEOUT` | `[execution].timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
+| `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[execution].max_scan` | none | Default per-job scan byte budget. |
 | `--max-concurrent-jobs <N>` | `GOOSE_MAX_CONCURRENT_JOBS` | `[server].max_concurrent_jobs` | Auto-scaled from CPUs & cgroup/host RAM | Maximum concurrently executing jobs on the coordinator before additional submissions queue. |
 | `--max-queued-jobs <N>` | `GOOSE_MAX_QUEUED_JOBS` | `[server].max_queued_jobs` | `max(4, max_concurrent_jobs * 4)` | Maximum queued jobs waiting for an execution slot before returning HTTP `429` (`QuotaExceeded`). |
 | `--slow-query-ms <MS>` | `GOOSE_SLOW_QUERY_MS` | `[server].slow_query_ms` | off | Slow query warning log and `goose_slow_queries_total` metric threshold in milliseconds. |
@@ -332,8 +322,10 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
-| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
-| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. The estimate discounts row groups that joins with small build sides prune, and semi joins that stop early. |
+| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[server].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
+| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[server].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. The estimate discounts row groups that joins with small build sides prune, and semi joins that stop early. |
+
+Low-level tuning flags (`--shuffle-*`, `--max-cell-input-*`, `--scale-out-threshold`, `--max-local-scan`, `--result-cache-bytes`, `--cache-*`, `--drain-timeout`, `--idle-exit`, etc.) are progressively disclosed: omitted from short `-h` help, shown under **Advanced Tuning** in `--help`, and configurable via `goose.toml` or `GOOSE_*` env vars.
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
 
@@ -374,50 +366,24 @@ goose worker undrain worker-1 --connect http://127.0.0.1:8080
 | `goose worker drain <ID>` | `--connect`, `--token*`, `--wait`, `--timeout <DURATION>` (default `60s`), `--format <table\|json>` | Marks `<ID>` as `Draining` so no new fragments are scheduled on it. With `--wait`, polls until active stages drain to zero or `--timeout` expires. |
 | `goose worker undrain <ID>` | `--connect`, `--token*`, `--format <table\|json>` | Idempotently restores a draining worker back to `Healthy` schedulable state. |
 
-### `goose perf`
-
-```sh
-goose perf "<SQL>" --out ./capture-dir [--svg] [--memory] [--no-sql]
-goose perf -f query.sql --out ./capture-dir --connect https://goose.example.com
-goose perf export ./capture-dir --out report.html [--no-sql]
-```
-
-| Flag / Subcommand | Description |
-| --- | --- |
-| `<SQL>` / `-f, --file <FILE>` | Single SQL statement or query file to execute and profile. |
-| `--out <PATH>` | Output capture directory (or `.html` / `.svg` file for `goose perf export`). |
-| `--svg` | Write a static vector timeline and sampled CPU flamegraph alongside the capture (local only). |
-| `--memory` / `--memory-interval-ms <MS>` | Sample process RSS and allocator statistics every `MS` ms (default `15`, clamped `5..=1000`; local only). |
-| `--no-sql` | Redact SQL query text and operator expression labels from the exported report. |
-| `--connect <TARGET>` | Collect operator metrics and per-worker shuffle stats from a remote coordinator (`http(s)://URL`, `flock://<name>`, or `[connection.<name>]`). |
-| `-w, --workspace <PATH_OR_URI>`, `--threads`, `--memory-limit <SIZE>`, `--scratch-dir` | Local workspace and execution resource overrides for the profiled run. |
-| `export <CAPTURE> --out <FILE>` | Render a previously saved capture directory to an offline `.html` or `.svg` file. |
-
-### `goose config`, `goose job` & `goose workspace`
+### `goose job`, `goose flock` & `goose workspace`
 
 | Command | Flags & Arguments | Behavior |
 | --- | --- | --- |
-| `goose config show` | Global config/connection flags + `goose sql` option overrides | Prints effective client settings and their resolved sources without reading token contents. |
-| `goose config export` | `--format <toml\|json>`, `-o/--output <FILE>`, `--server`, `--grant <GRANT>`, `--config`, `--no-config` | Exports effective client (or `--server`) configuration as redacted TOML or JSON without inline secrets. |
-| `goose job ls` | `--connect`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
-| `goose job show <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters (pass `-v`/`--verbose` for full plans and profiles). |
+| `goose job ls` (`list`) | `-C`/`--connect`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
+| `goose job show <REF>` (`status`) | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters (pass `-v`/`--verbose` for full plans and profiles). |
 | `goose job wait <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Long-polls until the job finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
 | `goose job cancel <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
-| `goose job result <REF>` | `<REF>`, `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
-| `goose job preview <REF>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
-| `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
-| `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
+| `goose job result <REF>` | `<REF>`, `--format <FMT>`, `-x`/`--expanded`, `--ascii`, `--limit <N>`, `--offset <N>`, `-o`/`--output <PATH>`, `--coordinator-id`, auth flags | Streams, paginates (`--limit`/`--offset`), or exports (`-o <PATH>` to `.goose`, `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.md`) results for a `SUCCEEDED` job. |
 | `goose flock profiles` | `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--format <table\|json>` | Lists recommended physical Flock node sizes and checks local host capacity without starting compute. |
 | `goose flock up <NAME>` | `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--pg-port <PORT>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
-| `goose workspace check [FILE]` | `-w/--workspace FILE`, `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Use `--online` to check read access and resolve `job:` tables through the SQL result cache. Use `--config FILE` or `--no-config` to match the client settings used for fetching. |
-| `goose workspace plan [FILE]` | `-w/--workspace FILE`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Prints the resolved workspace and field origins with literal credentials masked. |
 | `goose workspace init [FILE]` | Default `Goosefile.toml` | Creates a starter without overwriting existing files. |
-| `goose workspace save [FILE]` | `-w SOURCE`, `--profile NAME`, `-c DECLARATIONS` | Export to a new file (default `Goosefile.toml`). |
+| `goose workspace check [FILE]` | `-w/--workspace FILE`, `--online`, `--show`, `--schema`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json\|toml` | Validates offline by default. `--online` checks read access and resolves `job:` tables; `--show` prints the resolved redacted workspace (`text`, `json`, or `toml`); `--schema` prints the JSON Schema. |
 | `goose workspace diff OLD NEW` | `--profile NAME` | Lists changed resources. |
-| `goose workspace schema` | — | Prints JSON Schema. |
+| `goose workspace reload` | `-C`/`--connect`, `--token*`, `--format <text\|json>`, `--agent` | Triggers atomic `POST /api/v1/cluster/reload` on a running coordinator. |
 
 ### Job references and the local result cache
 
@@ -435,49 +401,41 @@ Every `goose job` command that targets one job accepts a reference instead of a 
 Non-interactive local SQL (`-c`, `-f` or positional SQL) reads a retained result through the `job('<ref>')` table function, a `--input ALIAS=<ref>` binding or a Goosefile table with `uri = "job:<ref>"`. The client stores each result once as a read-only `.goose` file under `<cache_dir>/jobs/<state_id>/<job_id>.goose` (falling back to the coordinator ID on servers that do not report a state ID) and evicts least recently used files beyond `--cache-disk`. A cached result stays readable after the coordinator stops or its results expire.
 
 ```sh
-goose sql --connect flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose sql -C flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
-goose job sql @daily "SELECT count(*) FROM prior"
+goose -C flock://analytics --input prior=@daily "SELECT count(*) FROM prior"
 goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
 ## `goose.toml` Configuration & Precedence
 
-Settings resolve from lowest to highest precedence:
+Settings resolve across 4 clean layers from lowest to highest precedence:
 
-1. `/etc/goose/config.toml` (`sql` and `serve`)
-2. `$XDG_CONFIG_HOME/goose/config.toml` (default `~/.config/goose/config.toml`; relative `XDG_CONFIG_HOME` values are ignored)
-3. `./goose.toml` (`goose sql` only; implicit project files cannot redefine or auto-select authenticated connections)
-4. Explicit `--config <FILE>`, `GOOSE_SERVER_CONFIG` (`serve`/`worker`), or `GOOSE_CONFIG`
-5. `GOOSE_*` environment variables
-6. Explicit CLI flags
+1. Built-in defaults
+2. User config: `$XDG_CONFIG_HOME/goose/goose.toml` (default `~/.config/goose/goose.toml`; relative `XDG_CONFIG_HOME` values are ignored)
+3. Explicit `--config <FILE>`, `GOOSE_SERVER_CONFIG` (`serve`/`worker`), or `GOOSE_CONFIG`
+4. `GOOSE_*` environment variables and explicit CLI flags
 
-Unknown TOML keys fail validation immediately. Byte-size strings accept integer values with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`. Defaults scale automatically from detected memory capacity `M` (Linux cgroup memory limit when running in a container, otherwise host RAM): the operator memory pool defaults to **`80%` of `M`** (`80%` for `goose sql`, and `80%` shared across concurrent slots — `20%` per slot at the default 4 slots — for `goose serve` and `goose worker`), the shuffle inbox cap defaults to `15%` of `M` (up to `2GiB`), `--cache-memory` defaults to `M / 16` clamped to `256MiB`–`2GiB` (`M / 4` when `M` ≤ `1GiB`), and `--cache-disk` defaults to `M / 8` (at most `8GiB`), falling back to `256MiB` and `1GiB` only when memory cannot be detected.
+Unknown TOML sections and keys fail validation immediately with migration hints for consolidated sections. Byte-size strings accept integer values with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`. Defaults scale automatically from detected memory capacity `M` (Linux cgroup memory limit when running in a container, otherwise host RAM): the operator memory pool defaults to **`80%` of `M`** (`80%` for `goose sql`, and `80%` shared across concurrent slots — `20%` per slot at the default 4 slots — for `goose serve` and `goose worker`), the shuffle inbox cap defaults to `15%` of `M` (up to `2GiB`), `--cache-memory` defaults to `M / 16` clamped to `256MiB`–`2GiB` (`M / 4` when `M` ≤ `1GiB`), and `--cache-disk` defaults to `M / 8` (at most `8GiB`), falling back to `256MiB` and `1GiB` only when memory cannot be detected.
+
+`goose.toml` uses 5 orthogonal sections:
 
 | TOML Section | Supported Keys |
 | --- | --- |
-| `[client]` | `catalog`, `workspace`, `scratch_dir`, `connect`, `format` |
+| `[client]` | `catalog`, `workspace`, `connect`, `format`, `ascii`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `timing`, `ai_cmd`, `max_rows`, `null_value`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `show_types`, `max_col_width`, `float_digits` |
 | `[connection.<name>]` | `endpoint`, `token_file` (resolved relative to the declaring TOML file) |
-| `[execution]` | `threads`, `memory_limit` |
-| `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
-| `[output]` | `timing` |
-| `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
-| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
-| `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `maintain_roles`, `write_roles`) |
-| `[pool]` | `scale_out_threshold`, `max_local_scan` |
+| `[execution]` | `threads`, `memory_limit`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `timeout`, `max_scan`, `stage_execution_mode` (`"auto"` \| `"interactive"` \| `"batch"`) |
+| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `grants`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_compression`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit`, `scale_out_threshold`, `max_local_scan` |
+| `[auth]` | `token_file`, `cluster_token_file`, `cluster_token_files`, `tokens` (`scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim`, plus inline catalog access policies (`default_deny` and `[auth.catalogs.<name>]` with `public`, `allow_roles`, `maintain_roles`, `write_roles`) |
 
 ## Output Formats & Exit Codes
 
 | Output Mode | Behavior |
 | --- | --- |
-| `box` | Default TTY mode: Unicode grid with column type subheaders, right-aligned numbers, and terminal-width clipping. |
-| `table` | Default non-TTY mode: unclipped ASCII `+---+` grid. |
-| `markdown` | GitHub-flavored Markdown pipe table with right-aligned numeric columns. |
-| `line` | Vertical `column = value` record blocks. |
-| `expanded` (`vertical`) | Expanded single-record vertical card layout (equivalent to REPL `.expanded on` / `\G`). |
-| `csv` / `tsv` | RFC 4180 CSV or escaped TSV (`NULL` renders as `""` unless overridden in the REPL). |
-| `json` | Envelope object containing `query_id`, `routing_mode`, `wall_ms`, `total_rows`, `columns`, `rows`, `sink_summary`, `encode_report`, and `profile`. |
+| `table` | Default: Unicode box grid with column type subheaders on a TTY (unless `--ascii`), unclipped ASCII `+---+` grid when piped or with `--ascii`. Combine with `-x` / `--expanded` for single-row vertical cards. |
+| `markdown` (`md`) | GitHub-flavored Markdown pipe table with right-aligned numeric columns. |
+| `csv` / `tsv` | RFC 4180 CSV or escaped TSV (`NULL` renders as `""` unless overridden via `[client].null_value` or REPL `.nullvalue`). |
+| `json` | Envelope object containing `query_id`, `routing_mode`, `wall_ms`, `total_rows`, `columns`, `rows`, `sink_summary`, `encode_report`, optional `scratch_id`, and optional `profile`. |
 | `jsonl` (`ndjson`) | One JSON object per row (`Variant` inlined as JSON, `NULL` as `null`). |
 
 | Exit Code | Meaning |
@@ -495,7 +453,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | --- | --- | --- | --- |
 | **General** | `.help [command]` | `help`, `?`, `\?` | Show grouped command reference and sample SQL recipes. |
 | **Catalog** | `.tables [pattern]` | `\dt` | List tables matching `*`, `%`, `?` wildcards or a substring. |
-| **Catalog** | `.catalogs` | `\l` | Execute `SHOW CATALOGS`. |
+| **Catalog** | `.catalogs` | `.databases`, `\l` | Execute `SHOW CATALOGS`. |
 | **Catalog** | `.use <catalog[.ns]>` | — | Switch active catalog or namespace (`USE`). |
 | **Catalog** | `.schema [table]` | `\d` | List all tables or run `DESCRIBE <table>`. |
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>`. |
@@ -511,7 +469,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Display** | `.echo [on\|off]` | — | Echo SQL statements before executing them (`.set echo`, default `off`). |
 | **Execution** | `.perf [on\|off\|export [--no-sql] <file>]` | — | Toggle operator performance profile printing or export the next capture to `<file>`. |
 | **Execution** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
-| **Preferences** | `.set [key [value]]` | — | Show or change REPL preferences (`format`, `expanded`, `max_rows`, `max_width`, `max_col_width`, `null_value`, `headers`, `show_types`, `float_digits`, `timing`, `echo`, `color`, `edit_mode`, `completion`, `history_hints`, `history_file`, `history_size`). |
+| **Preferences** | `.set [key [value]]` | — | Show or change REPL preferences (`format`, `ascii`, `expanded`, `max_rows`, `max_width`, `max_col_width`, `null_value`, `headers`, `show_types`, `float_digits`, `timing`, `echo`, `color`, `edit_mode`, `completion`, `history_hints`, `history_file`, `history_size`). |
 | **Session** | `.connect [target\|local] [--token <tok> \| --token-file <path>]` | — | Switch live between `local` execution, a named `[connection.<name>]`, `flock://<name>`, or a remote HTTP(S) coordinator. |
 | **Session** | `.output [path\|stdout]` | — | Redirect all subsequent query results to `path` or restore `stdout`. |
 | **Session** | `.once <path>` | — | Write only the next query's output to `path`. |

@@ -79,10 +79,7 @@ fn inspect_files_directories_and_native_tables() {
     );
     for file in ["sales.csv", "items.ndjson", "team's.json", "ids.parquet"] {
         let target = format!("data/{file}");
-        let data = report(
-            root,
-            &["inspect", &target, "--sample", "1", "--format", "agent"],
-        );
+        let data = report(root, &["inspect", &target, "--sample", "1", "--agent"]);
         assert_eq!(data["row_count"], 2, "{data}");
         let entry = &data["relations"][0];
         assert_eq!(entry["rows"].as_array().unwrap().len(), 1);
@@ -143,17 +140,29 @@ fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     let home = CliFixture::new();
     let root = &home.0;
     let sql = "SELECT i AS n FROM generate_series(1, 105) s(i) ORDER BY i";
-    let output = run(root, &["sql", "--format", "agent", "-c", sql]);
+    let output = run(root, &["sql", "--agent", "-c", sql]);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(text.lines().count(), 1);
-    let object: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(object["version"], 1);
-    assert_eq!(object["schema"][0]["name"], "n");
-    assert_eq!(object["row_count"], 105);
-    assert_eq!(object["returned_rows"], 100);
-    assert_eq!(object["truncated"], true);
-    assert_eq!(object["rows"][99], json!([100]));
-    assert!(object["summary"]["wall_ms"].is_number());
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "| n:BIGINT |");
+    assert_eq!(lines[1], "| --- |");
+    assert_eq!(lines[51], "| 50 |");
+    assert!(
+        lines[52].starts_with("[truncated: shown=50 total=105 more_rows=55;"),
+        "{text}"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("[goose] elapsed=")
+    );
+    assert!(
+        !goose(root)
+            .args(["sql", "--format", "agent", "-c", "SELECT 77"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     assert!(
         !goose(root)
             .args(["sql", "--evidence-out", "proof", "-c", "SELECT 77"])
@@ -164,10 +173,16 @@ fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     );
     let empty = report(
         root,
-        &["--format", "agent", "-c", "SELECT 1 AS n WHERE false"],
+        &[
+            "--agent",
+            "--format",
+            "json",
+            "-c",
+            "SELECT 1 AS n WHERE false",
+        ],
     );
     assert_eq!(empty["rows"], json!([]));
-    assert_eq!(empty["truncated"], false);
+    assert_eq!(empty["total_rows"], 0);
 }
 
 #[test]
@@ -180,7 +195,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
         &[
             "sql",
             "--format",
-            "agent",
+            "json",
             "--scratch-dir",
             "drafts",
             "--input",
@@ -192,7 +207,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
         ],
     );
     assert_eq!(first["rows"], json!([[2], [3]]));
-    let id = first["summary"]["scratch_id"].as_str().unwrap();
+    let id = first["scratch_id"].as_str().unwrap();
     let file = format!("drafts/{id}.goose");
     assert!(root.join(&file).is_file());
     let second = report(
@@ -200,7 +215,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
         &[
             "sql",
             "--format",
-            "agent",
+            "json",
             "--scratch-dir",
             "drafts",
             "--input",
@@ -212,15 +227,12 @@ fn scratch_results_are_reusable_by_id_and_file() {
         ],
     );
     assert_eq!(second["rows"], json!([[5]]));
-    assert_ne!(
-        first["summary"]["scratch_id"],
-        second["summary"]["scratch_id"]
-    );
+    assert_ne!(first["scratch_id"], second["scratch_id"]);
     let third = report(
         root,
         &[
             "--format",
-            "agent",
+            "json",
             "--input",
             &format!("prev={file}"),
             "-c",
@@ -228,7 +240,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
         ],
     );
     assert_eq!(third["rows"], json!([[2]]));
-    assert!(third["summary"].get("scratch_id").is_none());
+    assert!(third.get("scratch_id").is_none());
     let implicit = goose(root)
         .env("GOOSE_SCRATCH_DIR", "implicit")
         .args(["-c", "SELECT 42 AS id"])
@@ -259,7 +271,7 @@ fn named_values_are_literal_and_reusable_across_script_statements() {
             &[
                 "sql",
                 "--format",
-                "agent",
+                "json",
                 "--param",
                 "n=7",
                 "--param",
@@ -280,7 +292,7 @@ fn named_values_are_literal_and_reusable_across_script_statements() {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["rows"], json!([[8, label]]));
         assert_eq!(rows[1]["rows"], json!([[14, "$n", true, null]]));
-        assert!(rows.iter().all(|r| r["summary"]["wall_ms"].is_number()));
+        assert!(rows.iter().all(|r| r["wall_ms"].is_number()));
     }
     for arg in ["bad", "n=3", "n=[1]", "password=sample"] {
         let out = goose(root)
@@ -326,7 +338,7 @@ fn draft_paths_are_checked_and_filtered_results_are_printed_without_saving() {
             &[
                 "sql",
                 "--format",
-                "agent",
+                "json",
                 "--scratch-dir",
                 "drafts",
                 "--input",
@@ -342,7 +354,7 @@ fn draft_paths_are_checked_and_filtered_results_are_printed_without_saving() {
                 .unwrap()
                 .contains("example-canary")
         );
-        assert!(doc["summary"].get("scratch_id").is_none());
+        assert!(doc.get("scratch_id").is_none());
         let warning = String::from_utf8(out.stderr).unwrap();
         assert!(warning.contains("warning: scratch result skipped"));
         assert!(!warning.contains("example-canary"));
@@ -411,12 +423,12 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
             "--connect",
             &endpoint,
             "--format",
-            "agent",
+            "json",
             "-c",
             "SELECT 5 AS n",
         ],
     );
-    let id = first["summary"]["query_id"].as_str().unwrap();
+    let id = first["query_id"].as_str().unwrap();
     let out = run(
         root,
         &[
@@ -426,7 +438,7 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
             "--input",
             &format!("prior={id}"),
             "--format",
-            "agent",
+            "json",
             "--param",
             "x=2",
             "-c",
@@ -456,8 +468,9 @@ fn remote_agent_evidence_omits_connection_configuration() {
             &endpoint,
             "--token",
             "fixture-only",
+            "--agent",
             "--format",
-            "agent",
+            "json",
             "-c",
             "SELECT 42 AS answer",
         ],
@@ -480,14 +493,7 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
     // mode.
     let inspected = report(
         root,
-        &[
-            "inspect",
-            "my 'data'.csv",
-            "--format",
-            "agent",
-            "--sample",
-            "5",
-        ],
+        &["inspect", "my 'data'.csv", "--agent", "--sample", "5"],
     );
     let rel = &inspected["relations"][0];
     assert_eq!(rel["row_count"], 1);
@@ -510,8 +516,7 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
         &[
             "inspect",
             "many",
-            "--format",
-            "agent",
+            "--agent",
             "--max-scan-rows",
             "10",
             "--sample",
@@ -523,20 +528,12 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
     assert_eq!(capped_rel["stats_truncated"], true);
     assert_eq!(capped_rel["truncated"], true);
 
-    // SQL --format agent truncates long values while --format jsonl preserves full untruncated
-    // rows.
-    let sql_out = report(
+    // SQL --agent truncates long values while --format jsonl preserves full untruncated rows.
+    let sql_out = run(
         root,
-        &[
-            "sql",
-            "--format",
-            "agent",
-            "-c",
-            "SELECT repeat('a', 2048) AS blob",
-        ],
+        &["sql", "--agent", "-c", "SELECT repeat('a', 2048) AS blob"],
     );
-    assert_eq!(sql_out["truncated"], true);
-    let blob_preview = sql_out["rows"][0][0].as_str().unwrap();
+    let blob_preview = String::from_utf8(sql_out.stdout).unwrap();
     assert!(
         blob_preview.contains("...[truncated, 2048 chars]"),
         "{blob_preview}"

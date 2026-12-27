@@ -251,6 +251,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .with_job_store(store, jobs)
         .map_err(CliError::from_control)?;
 
+    let open_browser = args.open;
     let control = attach_reloader(
         control,
         Arc::new(args),
@@ -341,7 +342,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             let noun = if count == 1 { "rule" } else { "rules" };
             format!("{mode} ({count} catalog {noun})")
         }
-        None => "open (no [access] policy)".to_owned(),
+        None => "open (no [auth.catalogs] policy)".to_owned(),
     };
     // A parent can request shutdown as soon as it observes the listening address.
     let shutdown_signal = ShutdownSignal::install();
@@ -360,6 +361,12 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         control.mode,
         crate::output::memory_limit(resolved.memory_limit_bytes),
     ))?;
+
+    let mut browser_child = if open_browser {
+        crate::ui::try_open_browser(&format!("http://{bound_http}/"))
+    } else {
+        None
+    };
 
     let (shutdown, guard) = async_shutdown::new();
     let watch_http = guard.watch();
@@ -432,6 +439,9 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     self::reload::reconcile_shutdown_blocking().await?;
     close_cache().await?;
+    if let Some(mut child) = browser_child.take() {
+        let _ = child.try_wait();
+    }
     http_result
         .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?
         .map_err(CliError::from_control)?;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Human-readable table, box, markdown, line, and expanded result renderers.
+//! Human-readable table (Unicode box on TTY, ASCII otherwise), markdown, and expanded renderers.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -252,42 +252,45 @@ fn terminal_width(options: &RenderOptions) -> usize {
     tty_columns(options.terminal, false, 120)
 }
 
+struct GridStyle<'a> {
+    is_box: bool,
+    markdown: bool,
+    border_style: &'a str,
+    float_digits: Option<usize>,
+}
+
 fn write_grid_row<'a>(
     out: &mut dyn Write,
     layout: &[LayoutColumn],
-    format: OutputFormat,
-    border_style: &str,
-    float_digits: Option<usize>,
+    style: &GridStyle<'_>,
     scratch: &mut String,
     mut value: impl FnMut(Option<usize>) -> (Cell<'a>, bool, &'static str),
 ) -> io::Result<()> {
-    let border = if format == OutputFormat::Box {
-        "│"
-    } else {
-        "|"
-    };
-    let border_reset = if border_style.is_empty() {
+    let border = if style.is_box { "│" } else { "|" };
+    let border_reset = if style.border_style.is_empty() {
         ""
     } else {
         "\x1b[0m"
     };
     for column in layout {
-        let (text, right, style) = value(column.source);
-        let markdown = format == OutputFormat::Markdown;
-        let escaped = display_text(cell_text_human(text, scratch, "", float_digits), markdown);
-        let (shown, ellipsis, pad) = clipped(&escaped, column.width, markdown);
-        write!(out, "{border_style}{border}{border_reset} ")?;
+        let (text, right, cell_style) = value(column.source);
+        let escaped = display_text(
+            cell_text_human(text, scratch, "", style.float_digits),
+            style.markdown,
+        );
+        let (shown, ellipsis, pad) = clipped(&escaped, column.width, style.markdown);
+        write!(out, "{}{border}{border_reset} ", style.border_style)?;
         if right {
             write!(out, "{:pad$}", "")?;
         }
-        let reset = if style.is_empty() { "" } else { "\x1b[0m" };
-        write!(out, "{style}{shown}{ellipsis}{reset}")?;
+        let reset = if cell_style.is_empty() { "" } else { "\x1b[0m" };
+        write!(out, "{cell_style}{shown}{ellipsis}{reset}")?;
         if !right {
             write!(out, "{:pad$}", "")?;
         }
         out.write_all(b" ")?;
     }
-    writeln!(out, "{border_style}{border}{border_reset}")
+    writeln!(out, "{}{border}{border_reset}", style.border_style)
 }
 
 fn grid_rule(
@@ -531,7 +534,7 @@ pub fn render_human(
     wall_ms: Option<f64>,
 ) -> io::Result<()> {
     let format = options.format;
-    let is_box = format == OutputFormat::Box;
+    let is_box = format == OutputFormat::Table && options.terminal && !options.ascii;
     let markdown = format == OutputFormat::Markdown;
     let limit = terminal_width(options);
     let color = options.terminal && options.color && !markdown && crate::repl::color_enabled();
@@ -542,35 +545,8 @@ pub fn render_human(
     let border_style = if is_box && color { dim } else { "" };
     let null = options.human_null();
     let mut scratch = String::new();
-    if format == OutputFormat::Expanded
-        || (matches!(format, OutputFormat::Box | OutputFormat::Table)
-            && options.expanded == crate::config::ExpandedMode::On)
-    {
+    if options.expanded == crate::config::ExpandedMode::On {
         return render_expanded(out, columns, result, options, wall_ms, false);
-    }
-    if format == OutputFormat::Line {
-        for (index, row) in result.display().enumerate() {
-            if index != 0 {
-                writeln!(out)?;
-            }
-            let Some(row) = row else {
-                writeln!(out, "·")?;
-                continue;
-            };
-            for (i, column) in columns.iter().enumerate() {
-                let label = display_text(&column.name, false);
-                let value = display_text(
-                    cell_text_human(row.cell(i), &mut scratch, null, options.float_digits),
-                    false,
-                );
-                if options.headers {
-                    writeln!(out, "{label} = {value}")?;
-                } else {
-                    writeln!(out, "{value}")?;
-                }
-            }
-        }
-        return Ok(());
     }
 
     let minimum = if markdown && options.headers { 4 } else { 1 };
@@ -610,9 +586,7 @@ pub fn render_human(
         .iter()
         .filter(|column| column.source.is_some())
         .count();
-    if matches!(format, OutputFormat::Box | OutputFormat::Table)
-        && options.expanded == crate::config::ExpandedMode::Auto
-    {
+    if format == OutputFormat::Table && options.expanded == crate::config::ExpandedMode::Auto {
         let headers_clipped = options.headers
             && layout.iter().any(|c| {
                 c.source
@@ -632,39 +606,29 @@ pub fn render_human(
     } else if !markdown {
         grid_rule(out, &layout, ascii, "")?;
     }
+    let grid_style = GridStyle {
+        is_box,
+        markdown,
+        border_style,
+        float_digits: options.float_digits,
+    };
     if options.headers {
-        write_grid_row(
-            out,
-            &layout,
-            format,
-            border_style,
-            options.float_digits,
-            &mut scratch,
-            |source| {
-                (
-                    Cell::Text(source.map_or("…", |index| &columns[index].name)),
-                    false,
-                    if is_box { bold } else { "" },
-                )
-            },
-        )?;
+        write_grid_row(out, &layout, &grid_style, &mut scratch, |source| {
+            (
+                Cell::Text(source.map_or("…", |index| &columns[index].name)),
+                false,
+                if is_box { bold } else { "" },
+            )
+        })?;
         if is_box {
             if options.show_types {
-                write_grid_row(
-                    out,
-                    &layout,
-                    format,
-                    border_style,
-                    options.float_digits,
-                    &mut scratch,
-                    |source| {
-                        (
-                            Cell::Text(source.map_or("", |index| &columns[index].label)),
-                            false,
-                            dim,
-                        )
-                    },
-                )?;
+                write_grid_row(out, &layout, &grid_style, &mut scratch, |source| {
+                    (
+                        Cell::Text(source.map_or("", |index| &columns[index].label)),
+                        false,
+                        dim,
+                    )
+                })?;
             }
             grid_rule(out, &layout, ("├", "┼", "┤", "─"), border_style)?;
         } else if markdown {
@@ -685,28 +649,20 @@ pub fn render_human(
         }
     }
     for row in result.display() {
-        write_grid_row(
-            out,
-            &layout,
-            format,
-            border_style,
-            options.float_digits,
-            &mut scratch,
-            |source| {
-                let Some(row) = &row else {
-                    return (Cell::Text("·"), false, dim);
-                };
-                let Some(index) = source else {
-                    return (Cell::Text("…"), false, dim);
-                };
-                let right = columns[index].numeric;
-                match row.cell(index) {
-                    Cell::Null => (Cell::Text(null), right, dim),
-                    value @ Cell::Value(ScalarValue::Boolean(_)) => (value, right, cyan),
-                    value => (value, right, ""),
-                }
-            },
-        )?;
+        write_grid_row(out, &layout, &grid_style, &mut scratch, |source| {
+            let Some(row) = &row else {
+                return (Cell::Text("·"), false, dim);
+            };
+            let Some(index) = source else {
+                return (Cell::Text("…"), false, dim);
+            };
+            let right = columns[index].numeric;
+            match row.cell(index) {
+                Cell::Null => (Cell::Text(null), right, dim),
+                value @ Cell::Value(ScalarValue::Boolean(_)) => (value, right, cyan),
+                value => (value, right, ""),
+            }
+        })?;
     }
     let total = result.total;
     let shown = result.shown();

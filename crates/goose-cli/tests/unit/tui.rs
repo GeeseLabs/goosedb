@@ -60,7 +60,7 @@ fn sample_app() -> (WorkbenchApp, Arc<LocalSql>) {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let local = LocalSql::new(&db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let app = WorkbenchApp::new(
         "local:memory/default".to_owned(),
@@ -321,7 +321,7 @@ fn catalog_drawer_filters_and_previews_into_repl_stream() {
             vec!["order_id".to_owned(), "amount".to_owned()],
         )],
     );
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut app = WorkbenchApp::new(
         "local:memory/default".to_owned(),
@@ -451,7 +451,7 @@ fn terminal_theme_auto_detection_parses_osc11_and_colorfgbg() {
 
     let db = Database::open(":memory:", Default::default()).unwrap();
     let local = LocalSql::new(&db).unwrap();
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let mut light_app = WorkbenchApp::with_theme(
         "local:memory/default".to_owned(),
@@ -1144,8 +1144,8 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     assert!(csv_out.contains("1,hello"), "{csv_out}");
     assert!(!csv_out.contains("Time:"), "{csv_out}");
 
-    // 4. `.mode box` alias + `.expanded on` renders expanded record cards.
-    app.editor.set_text(".mode box");
+    // 4. `.mode table` alias + `.expanded on` renders expanded record cards.
+    app.editor.set_text(".mode table");
     app.handle_key(key(KeyCode::Enter), 130);
     app.editor.set_text(".expanded on");
     app.handle_key(key(KeyCode::Enter), 140);
@@ -1220,7 +1220,7 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     std::fs::write(
         &script_file,
         format!(
-            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.headers on\n.format box\nSELECT * FROM missing_in_script;\nSELECT 33 AS final_val;\n",
+            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.headers on\n.format table\nSELECT * FROM missing_in_script;\nSELECT 33 AS final_val;\n",
             out_file.display()
         ),
     )
@@ -1576,7 +1576,7 @@ fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings
         output.contains("stage_execution_mode = auto (engine default)"),
         "{output}"
     );
-    assert!(output.contains("format = box"), "{output}");
+    assert!(output.contains("format = table"), "{output}");
     assert!(output.contains("timing = off"), "{output}");
 
     // `.settings format` resolves locally without hitting the backend.
@@ -1589,7 +1589,7 @@ fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings
         .map(|l| l.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(single.contains("format = box"), "{single}");
+    assert!(single.contains("format = table"), "{single}");
 }
 
 #[test]
@@ -1695,7 +1695,7 @@ fn tui_startup_explore_dir_focuses_local_files_and_ignores_empty_dirs() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let local = LocalSql::new(&db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
 
     // Directory with loose data files opens Catalog focused on local file -> Enter previews.

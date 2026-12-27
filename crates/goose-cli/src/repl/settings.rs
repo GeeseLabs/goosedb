@@ -21,12 +21,12 @@ use super::ReplSettings;
 use super::ident::expand_path;
 use super::ident::unquote;
 use super::registry::SETTINGS;
-use crate::cli::ConfigExportFormat;
 use crate::cli::OutputFormat;
 use crate::config::CompletionStyle;
 use crate::config::EditMode;
 use crate::config::ExpandedMode;
 use crate::config::ServerConfigFile;
+use crate::config::export::ConfigExportFormat;
 use crate::config::export::render_redacted_config;
 use crate::config::export::write_exported_file;
 use crate::error::CliError;
@@ -44,6 +44,7 @@ pub(crate) fn format_setting(settings: &ReplSettings, key: &str) -> Option<Strin
                 r.format.name().to_owned()
             }
         }
+        "ascii" => on_off(r.ascii),
         "expanded" => r.expanded.name().to_owned(),
         "max_rows" => {
             if r.max_rows == 0 {
@@ -114,6 +115,9 @@ pub(crate) fn apply_setting(
         "format" => {
             settings.render.format = OutputFormat::parse(value)?;
             settings.render.agent_table = false;
+        }
+        "ascii" => {
+            settings.render.ascii = parse_bool(value)?;
         }
         "expanded" => {
             settings.render.expanded = ExpandedMode::parse(value)?;
@@ -235,17 +239,21 @@ fn render_repl_config(
     format: ConfigExportFormat,
 ) -> exn::Result<String, CliError> {
     let mut cfg = ServerConfigFile::default();
-    cfg.repl.format = Some(settings.render.format);
-    cfg.repl.history_hints = Some(settings.editor.hints);
-    cfg.repl.edit_mode = Some(settings.editor.edit_mode);
-    cfg.repl.completion = Some(settings.editor.completion);
-    cfg.repl.history_size = Some(settings.editor.history_size);
-    cfg.repl.color = Some(settings.editor.color);
-    cfg.repl.expanded = Some(settings.render.expanded);
-    cfg.repl.show_types = Some(settings.render.show_types);
-    cfg.repl.max_col_width = settings.render.max_col_width;
-    cfg.repl.float_digits = settings.render.float_digits;
-    cfg.output.timing = Some(settings.timer);
+    cfg.client.format = Some(settings.render.format);
+    if settings.render.ascii {
+        cfg.client.ascii = Some(true);
+    }
+    cfg.client.history_hints = Some(settings.editor.hints);
+    cfg.client.edit_mode = Some(settings.editor.edit_mode);
+    cfg.client.completion = Some(settings.editor.completion);
+    cfg.client.history_size = Some(settings.editor.history_size);
+    cfg.client.color = Some(settings.editor.color);
+    cfg.client.expanded = Some(settings.render.expanded);
+    cfg.client.show_types = Some(settings.render.show_types);
+    cfg.client.max_col_width = settings.render.max_col_width;
+    cfg.client.float_digits = settings.render.float_digits;
+    cfg.client.null_value = settings.render.null_value.clone();
+    cfg.client.timing = Some(settings.timer);
     render_redacted_config(&cfg, format)
 }
 

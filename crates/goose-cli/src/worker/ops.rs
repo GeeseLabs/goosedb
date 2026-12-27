@@ -70,9 +70,9 @@ fn resolve_worker_remote(
     remote: &WorkerRemoteArgs,
 ) -> exn::Result<Remote, CliError> {
     let conn_args = remote.to_connection_args(files);
-    let target = resolve_coordinator_target(&conn_args, false)?.ok_or_else(|| {
+    let target = resolve_coordinator_target(&conn_args)?.ok_or_else(|| {
         CliError::invalid_arg(
-            "Worker management commands require a coordinator. Pass --connect <URL> or configure [client].connect.",
+            "Worker management commands require a coordinator. Pass --connect (-C) <URL> or configure [client].connect.",
         )
     })?;
     Remote::from_target(&target)
