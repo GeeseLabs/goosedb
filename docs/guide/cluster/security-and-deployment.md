@@ -40,7 +40,7 @@ Loopback `--http` (`127.0.0.1`, `::1`, `localhost`) runs unauthenticated with `H
 
 1. **Client AuthN mode** via CLI/env or `--config` TOML (`[auth]`):
    - **Single static token**: `--token` or `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting all six scopes.
-   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, `tenant`, `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts any subset of the six scopes below. `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
+   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, optional `tenant` (defaults to `"default"` when omitted), `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts any subset of the six scopes below. `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
    - **HMAC (`HS256`) / OIDC + JWKS (`RS256`, `ES256`)**: Configure `[auth].hmac_secret*` (`>= 32` B) with `hmac_issuer`/`hmac_audience` (`GOOSE_HMAC_*`), or `oidc_jwks_uri`, `oidc_issuer`, and `oidc_audience` (`GOOSE_OIDC_*`). Rejects `alg: none`, `crit`, and `b64`, and caches JWKS keys (`300 s` TTL, `5 s` refresh cooldown, `256 KiB` / `128`-key cap). Validates `iss`, `aud`, `exp`/`nbf` (`60 s` skew), `sub`, `tenant_claim` (`GOOSE_TENANT_CLAIM`, default `"tenant"`, failing closed if missing), `roles`/`scope`/`scp`, and optional quota claims.
 2. **`--dev-token`**: Prints one ephemeral 256-bit Bearer token to `stderr` only.
 3. **`--insecure-no-auth`** (`GOOSE_INSECURE_NO_AUTH=true`): Allows unauthenticated non-loopback traffic with a `WARN` banner.
@@ -66,7 +66,7 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 
 | Scope | Permitted Operations |
 | --- | --- |
-| `query:read` | Read SQL (`SELECT`, `FROM` pipelines, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
+| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN`, `CALL sample_query`, `system.*` and `information_schema.*` metadata views, and `iceberg_*` inspection functions) and the caller's own jobs |
 | `query:maintain` | Run statement-level `OPTIMIZE` compaction and table maintenance (including on `goose.managed_by` tables when paired with role `managed-writer:<owner>`) without granting general DML/DDL writes |
 | `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `CLONE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
 | `workspace:override` | Supply a non-empty workspace when submitting a job or `dry_run` query |

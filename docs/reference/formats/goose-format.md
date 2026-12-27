@@ -32,17 +32,17 @@ For open multi-engine lakehouse tables with partition evolution and concurrent e
 Export a query with `COPY` and read it with `read_goose`. The `.goose` suffix selects the format automatically. Both operations reject the `TABLE` option.
 
 ```sql
-COPY (SELECT 42 AS id) TO './orders.goose' (FORMAT GOOSE);
+COPY (SELECT 42 AS id) TO './orders.goose' WITH (FORMAT GOOSE);
 SELECT * FROM read_goose('./orders.goose');
 ```
 
 To replace the entire file, opt in explicitly.
 
 ```sql
-COPY (SELECT 43 AS id) TO './orders.goose' (FORMAT GOOSE, OVERWRITE true);
+COPY (SELECT 43 AS id) TO './orders.goose' WITH (FORMAT GOOSE, OVERWRITE true);
 ```
 
-### Write Options (`WITH (...)` / `COPY ... (...)`)
+### Write Options (`WITH (...)`)
 
 Use per-column `ENCODING` and `COMPRESSION` in `CREATE TABLE` or specify column overrides in the write options. Goose targets reject `PARTITION_BY`.
 
@@ -80,4 +80,4 @@ Scans narrow I/O across three levels before materializing vectors, and verify ev
 
 ## Immutability & Compaction
 
-Single-table `.goose` files are immutable once written; to replace data use `CREATE OR REPLACE TABLE ... USING GOOSE` or `COPY ... TO 'file.goose' (FORMAT GOOSE, OVERWRITE true)`. For mutable lakehouse tables with incremental compaction, use Iceberg (`USING ICEBERG`) and `OPTIMIZE TABLE`.
+Single-table `.goose` files are immutable once written; to replace data use `CREATE OR REPLACE TABLE ... USING goose` or `COPY ... TO 'file.goose' WITH (FORMAT GOOSE, OVERWRITE true)`. For mutable lakehouse tables with incremental compaction, use Iceberg (`USING iceberg`) and `OPTIMIZE TABLE`.

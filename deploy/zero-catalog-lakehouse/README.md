@@ -3,8 +3,8 @@
 PostgreSQL logical replication feeds Postberg. Postberg owns the raw Iceberg
 tables (with background online GC and `goose.*` physical health watermarks). A
 single GooseFlow daemon submits snapshot-pinned jobs to GooseDB and publishes
-both Flow Tables and the downstream persistent view from one `models.sql` file
-mixing native ScopeQL and standard SQL. Each warehouse holds its own catalog
+both Flow Tables and the downstream persistent view from one standard SQL
+`models.sql` file. Each warehouse holds its own catalog
 pointers. There is no separate catalog service.
 
 ## Run locally
@@ -52,9 +52,9 @@ A single `gooseflow` container drives `gooseflow/models.sql` with
 `--tenant gooseflow`, `--metrics-addr 0.0.0.0:9108` (`/healthz`, `/readyz`,
 `/metrics`), and `GOOSE_CONNECT=http://goose:8080` (pinning `--tenant gooseflow`
 so the non-admin `gooseflow` principal stays inside its scoped tenant).
-`clean_orders` uses native ScopeQL (`FROM raw.public.orders WHERE status = 'paid'`),
-`regional_revenue` joins it to `raw.public.customers` in SQL, and
-`regional_revenue_view` is published as a persistent ScopeQL Iceberg view after
+`clean_orders` filters paid orders (`SELECT * FROM raw.public.orders WHERE status = 'paid'`),
+`regional_revenue` joins it to `raw.public.customers` and aggregates revenue by region and tier, and
+`regional_revenue_view` is published as a persistent SQL Iceberg view after
 each Flow Table wave commits. Postberg keeps its scratch directory on an
 independent volume and runs online snapshot and orphan-file GC automatically.
 Pause and recompute state live in table metadata.
@@ -105,8 +105,8 @@ python3 scripts/verify.py --dry-run
 ```
 
 Dry run parses both Compose configurations, enforces single-daemon `gooseflow`
-with `--metrics-addr` and `/readyz` health check, validates ScopeQL + SQL
-declarations in `gooseflow/models.sql`, and checks TOML bindings.
+with `--metrics-addr` and `/readyz` health check, validates the standard SQL Flow
+Table and View declarations in `gooseflow/models.sql`, and checks TOML bindings.
 The live run creates two random project names with ephemeral loopback
 ports, uses fresh volumes and removes only those projects and volumes on exit.
 

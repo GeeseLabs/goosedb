@@ -11,7 +11,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 
 | Subcommand | Purpose |
 | --- | --- |
-| `goose sql` | Run SQL or composable pipelines, preview bare files/directories, auto-sniff piped `stdin`, profile with `--perf` / `--perf-out`, or open the TUI REPL |
+| `goose sql` | Run SQL, preview bare files/directories, auto-sniff piped `stdin`, profile with `--perf` / `--perf-out`, or open the TUI REPL |
 | `goose inspect` | Profile schema, row counts, distinct counts, top values, numeric percentiles, and data diagnostics |
 | `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset row deltas (`0` identical, `1` diff, `2` error) |
 | `goose copy` | Copy or convert between CSV, TSV, JSON/JSONL, Parquet, `.goose`, `stdin`/`stdout` (`-`), and local or remote tables (`--where`, `--limit`, `--show-sql`, `-C`/`--connect`) |
@@ -24,13 +24,13 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose job` | List (`ls`), inspect (`show`), wait (`wait`), read/paginate/export (`result --limit/--offset/-o`), or cancel jobs |
 | `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `-C` / `--connect flock://<name>` |
 
-When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, piped `stdin` auto-sniffing (`_` / `stdin`), and composable `FROM`-first pipelines:
+When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, and piped `stdin` auto-sniffing (`_` / `stdin`):
 
 ```sh
 goose ./orders.parquet                                                    # TTY opens explorer; pipe prints preview
-goose ./orders.parquet "FROM _ WHERE o_totalprice > 250000 LIMIT 5"
-printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
-goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY orders DESC"
+goose ./orders.parquet "SELECT * FROM _ WHERE o_totalprice > 250000 LIMIT 5"
+printf 'id,amount\n1,125\n2,340\n' | goose "SELECT id, amount FROM _ WHERE amount > 200" --format jsonl
+goose "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY o_orderstatus ORDER BY orders DESC"
 goose copy ./orders.parquet ./orders.csv --where "o_orderstatus = 'F'" --limit 100 --overwrite
 goose diff ./before.parquet ./after.parquet --key o_orderkey
 goose -C http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"

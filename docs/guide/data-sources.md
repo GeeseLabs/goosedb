@@ -12,7 +12,7 @@ GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3 read, v2–v3 w
 
 ## 1. Local Files, Globs & `COPY ... TO`
 
-Wrap file paths or glob patterns (`*`, `?`, `**`) in single quotes, or pass options to `read_parquet`, `read_csv`, `read_tsv`, and `read_json`:
+Wrap file paths or glob patterns (`*`, `?`, `**`) in single quotes, or pass options to `read_parquet`, `read_csv`, `read_tsv`, `read_jsonl`, and `read_avro`:
 
 ```sql
 -- Scan partitioned Parquet directories and inspect schemas
@@ -27,21 +27,21 @@ GROUP BY filename;
 -- Parse compressed CSV, TSV, and newline-delimited JSON
 SELECT * FROM read_csv('./raw/*.csv.gz', header = true, nullstr = 'N/A');
 SELECT CAST(payload['service'] AS VARCHAR) AS svc, COUNT(*) AS events
-FROM read_json('./logs/*.jsonl')
+FROM read_jsonl('./logs/*.jsonl')
 GROUP BY 1;
 ```
 
-Export query results to Parquet (default), partitioned directories, CSV, or JSON Lines with `COPY ... TO`:
+Export query results to Parquet (default), partitioned directories, CSV, or JSON Lines with `COPY ... TO ... WITH (...)`:
 
 ```sql
 COPY (SELECT * FROM sample.tpch.orders)
-TO './exports/orders.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
+TO './exports/orders.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
 
 COPY (SELECT * FROM sample.tpch.orders)
-TO './exports/orders_by_status/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), OVERWRITE true);
+TO './exports/orders_by_status/' WITH (FORMAT PARQUET, PARTITION_BY (o_orderstatus), OVERWRITE true);
 
 COPY (SELECT * FROM sample.market.instruments)
-TO './exports/instruments.jsonl' (FORMAT JSONL);
+TO './exports/instruments.jsonl' WITH (FORMAT JSONL);
 ```
 
 ## 2. Cloud object storage
@@ -100,14 +100,15 @@ Scan or create an Iceberg table directory on local disk or object storage withou
 ```sql
 -- Read the latest snapshot or pin a historical snapshot ID
 SELECT * FROM read_iceberg('s3://company-lake/warehouse/sales/orders') LIMIT 10;
-SELECT * FROM iceberg_scan('s3://company-lake/warehouse/sales/orders', snapshot_id = 48291042);
+SELECT * FROM read_iceberg('s3://company-lake/warehouse/sales/orders', snapshot_id => 48291042);
 
 -- Create a new partitioned Iceberg v3 table at a path
-CREATE ICEBERG TABLE orders_v3 (
+CREATE TABLE orders_v3 (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) COMPRESSION 'zstd(3)'
 )
+USING iceberg
 PARTITION BY (order_date)
 LOCATION 's3://company-lake/warehouse/sales/orders_v3'
 WITH (FORMAT_VERSION = 3);
@@ -115,7 +116,7 @@ WITH (FORMAT_VERSION = 3);
 
 ### Way 2: Mount an Iceberg Warehouse or REST Catalog
 
-Mount a storage-backed `iceberg` warehouse or an `iceberg_rest` catalog in your `Goosefile` to query tables by three-part name (`catalog.namespace.table`) and run `VERSION AS OF` time travel:
+Mount a storage-backed `iceberg` warehouse or an `iceberg_rest` catalog in your `Goosefile` to query tables by three-part name (`catalog.namespace.table`) and run `AT (...)` time travel:
 
 
 ```toml
@@ -145,7 +146,7 @@ catalog = "rest_lake.sales"
 
 ```sql
 SHOW TABLES FROM rest_lake.sales;
-SELECT * FROM orders VERSION AS OF 48291042 LIMIT 10;
+SELECT * FROM orders AT (VERSION => 48291042) LIMIT 10;
 
 CREATE TABLE storage_lake.sales.daily_revenue AS
 SELECT o_orderdate, SUM(o_totalprice) AS revenue
@@ -153,7 +154,7 @@ FROM sample.tpch.orders
 GROUP BY 1;
 
 INSERT INTO rest_lake.sales.orders SELECT * FROM './new_orders.parquet';
-OPTIMIZE TABLE rest_lake.sales.orders (ALL);
+OPTIMIZE TABLE rest_lake.sales.orders WITH (ALL);
 ```
 
 Both kinds of mount accept writes and maintenance when `read_only = false`. See [Iceberg REST catalog tables](../reference/sql/dml-and-ddl.md#iceberg-rest-catalog-tables) for how REST commits handle credentials and conflicts.
@@ -197,7 +198,7 @@ Attach an existing Iceberg table directory (or a pinned `*.metadata.json` file) 
 
 ```sql
 REGISTER TABLE storage_lake.sales.events
-USING ICEBERG LOCATION 's3://company-lake/warehouse/events';
+USING iceberg LOCATION 's3://company-lake/warehouse/events';
 
 SHOW TABLES FROM storage_lake.sales;
 SELECT COUNT(*) FROM storage_lake.sales.events;
@@ -205,8 +206,8 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 
 ## Working Sets & Table Maintenance
 
-- **Row-level Iceberg DML, zero-copy `CLONE` & time travel**: Writable Iceberg v2/v3 tables support `INSERT INTO [BY NAME]`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables, with automatic rebase across disjoint concurrent commits), zero-copy `CREATE [OR REPLACE] TABLE dst CLONE src [AT (...)]`, and snapshot/timestamp/branch/tag time travel (`AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)`).
-- **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE '128MiB')` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
-- **Single-table `.goose` snapshots (experimental)**: Use `.goose` files (`FILE_VERSION = 1`, immutable single-table columnar format, excluded from `v1.0` stability guarantees) for portable local snapshots via `COPY ... TO './table.goose' (FORMAT GOOSE)` and `read_goose('./table.goose')`. For durable multi-engine tables, use Parquet or Apache Iceberg.
+- **Row-level Iceberg DML, zero-copy `CLONE` & time travel**: Writable Iceberg v2/v3 tables support `INSERT INTO [BY NAME]`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables, with automatic rebase across disjoint concurrent commits), zero-copy `CREATE [OR REPLACE] TABLE dst CLONE src [AT (...)]`, snapshot/timestamp/branch/tag time travel (`AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)`), and metadata/diff inspection (`iceberg_{snapshots,history,files,manifests,partitions,diff}`).
+- **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' WITH (ALL, TARGET_FILE_SIZE '128MiB')` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
+- **Single-table `.goose` snapshots (experimental)**: Use `.goose` files (`FILE_VERSION = 1`, immutable single-table columnar format, excluded from `v1.0` stability guarantees) for portable local snapshots via `COPY ... TO './table.goose' WITH (FORMAT GOOSE)` and `read_goose('./table.goose')`. For durable multi-engine tables, use Parquet or Apache Iceberg.
 
 See [Open Formats](../reference/formats/open-formats.md), [Goosefile (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.

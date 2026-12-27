@@ -61,12 +61,12 @@ FROM read_csv('./raw/*.csv.gz', delimiter = ',', header = true, nullstr = 'N/A',
 
 -- JSON Lines：嵌套结构自动提升为 Variant 类型
 SELECT CAST(payload['service'] AS VARCHAR) AS svc, COUNT(*) AS cnt
-FROM read_json('./logs/events.jsonl')
+FROM read_jsonl('./logs/events.jsonl')
 GROUP BY ALL;
 
 -- 写出分区 Parquet（支持 fast_query、balanced、compact_archive 编码配置档）
 COPY (SELECT * FROM sample.tpch.orders)
-TO './exports/orders/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'balanced', OVERWRITE true);
+TO './exports/orders/' WITH (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'balanced', OVERWRITE true);
 ```
 
 ### 将文件目录挂载为 `Catalog`
@@ -96,7 +96,7 @@ GooseDB 原生读取 Apache Iceberg v1–v3 表（涵盖分区清单裁剪、v2 
 
 ```sql
 -- 在指定路径创建 Iceberg v3 表，先写入普通订单
-CREATE TABLE orders USING ICEBERG LOCATION './warehouse/orders' AS
+CREATE TABLE orders USING iceberg LOCATION './warehouse/orders' AS
 SELECT * FROM sample.tpch.orders WHERE o_orderpriority <> '1-URGENT';
 
 -- 在同一会话中追加紧急订单，生成新快照
@@ -105,7 +105,7 @@ SELECT * FROM sample.tpch.orders WHERE o_orderpriority = '1-URGENT';
 
 -- 读取最新快照或指定历史快照
 SELECT COUNT(*) FROM read_iceberg('./warehouse/orders');
-SELECT * FROM iceberg_scan('s3://company-analytics/warehouse/orders', snapshot_id = 48291042);
+SELECT * FROM read_iceberg('s3://company-analytics/warehouse/orders', snapshot_id => 48291042);
 ```
 
 ### 2. 仓库目录挂载（`[catalogs.<name>]` `type = "iceberg"`）与 `REGISTER TABLE`
@@ -126,20 +126,21 @@ catalog = "lake.sales"
 
 ```sql
 -- 注册仓库下已有的 Iceberg 表目录（也可指向具体 *.metadata.json 固定版本）
-REGISTER TABLE lake.sales.events USING ICEBERG LOCATION 's3://company-analytics/warehouse/events';
+REGISTER TABLE lake.sales.events USING iceberg LOCATION 's3://company-analytics/warehouse/events';
 
 -- 在挂载的 Iceberg Catalog 上创建分区表并写入数据
-CREATE ICEBERG TABLE lake.sales.orders (
+CREATE TABLE lake.sales.orders (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
-) PARTITION BY (order_date)
+) USING iceberg
+PARTITION BY (order_date)
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 
 INSERT INTO lake.sales.orders VALUES (1001, DATE '2026-03-01', 299.50);
 
 -- 对已挂载的 Catalog 表按快照 ID 查询历史版本
-SELECT * FROM lake.sales.orders VERSION AS OF 48291042;
+SELECT * FROM lake.sales.orders AT (VERSION => 48291042);
 ```
 
 ### 3. Iceberg REST Catalog（`[catalogs.<name>]` `type = "iceberg_rest"`）
@@ -164,11 +165,11 @@ read_only = false
 ```
 
 ```sql
-SHOW SCHEMAS IN prod_lake;
+SHOW SCHEMAS FROM prod_lake;
 SELECT region, SUM(amount) FROM prod_lake.mart.revenue GROUP BY 1;
 
 INSERT INTO prod_lake.mart.revenue SELECT * FROM './new_revenue.parquet';
-OPTIMIZE TABLE prod_lake.mart.revenue (ALL);
+OPTIMIZE TABLE prod_lake.mart.revenue WITH (ALL);
 ```
 
 设置 `read_only = false` 后，REST Catalog 中的表支持 `CREATE [OR REPLACE] TABLE`、`INSERT INTO`、`INSERT OVERWRITE`、`ALTER TABLE`、`DROP TABLE`、`CREATE SCHEMA`、`DROP SCHEMA` 与 `OPTIMIZE`。写入优先使用 Catalog 下发的临时凭证，未下发时使用工作区凭证。`INSERT INTO` 与 `OPTIMIZE` 遇到并发提交时会基于最新快照自动重试，总计最多提交五次；覆盖写入遇到冲突会直接失败。
@@ -211,7 +212,7 @@ S3 Tables 自行决定每张表的存储位置，因此 `CREATE TABLE` 不能指
 对于路径直管的 Iceberg 表，以及可写 `iceberg` 与 `iceberg_rest` 挂载中的命名表，可以使用 `OPTIMIZE TABLE` 合并碎片数据文件、重写 Manifest 清单、过期旧快照并清理孤儿文件：
 
 ```sql
-OPTIMIZE TABLE './warehouse/orders' (
+OPTIMIZE TABLE './warehouse/orders' WITH (
   ALL,
   TARGET_FILE_SIZE '128MiB',
   SORT_BY (o_orderdate, o_orderkey),

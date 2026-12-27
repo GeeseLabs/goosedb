@@ -1,6 +1,6 @@
 CREATE FLOW TABLE curated.default.clean_orders
   FRESHNESS = '5 seconds'
-AS FROM raw.public.orders WHERE status = 'paid';
+AS SELECT * FROM raw.public.orders WHERE status = 'paid';
 
 CREATE FLOW TABLE curated.default.regional_revenue
   FRESHNESS = '5 seconds'
@@ -10,5 +10,5 @@ JOIN raw.public.customers AS c ON o.customer_id = c.customer_id
 GROUP BY c.region, c.tier;
 
 CREATE VIEW curated.default.regional_revenue_view AS
-FROM curated.default.regional_revenue
-SELECT region, tier, paid_orders, revenue_cents;
+SELECT region, tier, paid_orders, revenue_cents
+FROM curated.default.regional_revenue;

@@ -45,7 +45,7 @@ GooseDB 将运维侧挂载的受信任基线与客户端按请求提交的不可
 
 1. **生产客户端认证**（通过 CLI 参数、环境变量或 `--config` TOML 的 `[auth]` 段配置）：
    - **单静态令牌**：`--token` 或 `--token-file`（`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`[auth].token_file`），授予全部六个权限作用域。
-   - **多租户作用域令牌（`[[auth.tokens]]`）**：声明 `subject`、`tenant`、明文 `token` 或 64 位十六进制 `sha256` 摘要（禁止空值或重复摘要），可选 `roles`、`scopes`（空数组 `scopes = []` 表示零权限；省略 `scopes` 时按 `roles` 映射，两者均省略时授予全部作用域）及 `quota`。
+   - **多租户作用域令牌（`[[auth.tokens]]`）**：声明 `subject`、可选 `tenant`（省略时默认为 `"default"`）、明文 `token` 或 64 位十六进制 `sha256` 摘要（禁止空值或重复摘要），可选 `roles`、`scopes`（空数组 `scopes = []` 表示零权限；省略 `scopes` 时按 `roles` 映射，两者均省略时授予全部作用域）及 `quota`。
    - **HMAC（`HS256`）或 OIDC + JWKS（`RS256`、`ES256`）**：配置 `[auth].hmac_secret*`（至少 `32` 字节）加签发方/受众（`GOOSE_HMAC_*`），或配置 `oidc_jwks_uri`、`oidc_issuer`、`oidc_audience`（`GOOSE_OIDC_*`，拒绝 `alg: none` / `crit` / `b64`，公钥缓存 `300 s` TTL、`5 s` 刷新冷却、上限 `256 KiB` / `128` 把密钥）。校验项涵盖 `iss`、`aud`、`exp`/`nbf`（允许 `60 s` 时钟偏移）、`sub`、`tenant_claim`（`GOOSE_TENANT_CLAIM`，默认 `"tenant"`，自定义声明缺失时直接拒绝）、`roles`/`scope`/`scp` 与配额声明。
 2. **临时开发令牌（`--dev-token`）**：启动时向 `stderr` 打印一次性 256 位随机 Bearer 令牌。
 3. **显式免认证（`--insecure-no-auth`）**：或设置 `GOOSE_INSECURE_NO_AUTH=true`，允许非回环免认证访问并在日志输出 `WARN` 告警横幅。
@@ -78,7 +78,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
-| `query:read` | 只读 SQL（`SELECT`、`FROM` 管道、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、`EXPLAIN`、`CALL sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
+| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、`EXPLAIN`、`CALL sample_query`、`system.*` 与 `information_schema.*` 元数据视图及 `iceberg_*` 元数据函数）以及查询/取消调用方自己的作业 |
 | `query:maintain` | 执行语句级 `OPTIMIZE` 压缩与表维护（配合 `managed-writer:<owner>` 角色可用于 `goose.managed_by` 受管表），不授予通用 DML/DDL 写权限 |
 | `query:write` | 创建和删除上传文件，以及引擎支持的写与维护 SQL（`CREATE`、`CLONE`、`ALTER`、`DROP`、`INSERT`、`UPDATE`、`DELETE`、`MERGE`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL` 样本装载） |
 | `workspace:override` | 提交作业或 `dry_run` 查询时提供非空的 `workspace` 叠加层 |
@@ -113,7 +113,7 @@ write_roles = ["marketing-etl"]
 public = true
 ```
 
-修改 `[auth.catalogs.*]` 后可通过 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载。未配置 `[auth.catalogs]` 与 `default_deny` 时，本地/开发服务端默认开放。启用目录规则或 `default_deny = true` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`maintain_roles` 授予 `OPTIMIZE` 维护与查看权限；`write_roles` 授予写入、维护与读取，省略 `write_roles` 时沿用 `allow_roles`，显式设置 `write_roles = []` 时不向任何角色授予写入权限）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
+修改 `[auth.catalogs.*]` 后可通过 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载。未配置 `[auth.catalogs]` 与 `default_deny` 时，本地/开发服务端默认开放。启用目录规则或 `default_deny = true` 后，目录在 `system.*`、`SHOW CATALOGS`、`SHOW TABLES`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`maintain_roles` 授予 `OPTIMIZE` 维护与查看权限；`write_roles` 授予写入、维护与读取，省略 `write_roles` 时沿用 `allow_roles`，显式设置 `write_roles = []` 时不向任何角色授予写入权限）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
 
 服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录（如 Iceberg REST `passthrough`）会收到已验证的调用方身份，以支持更细粒度的表级/行级治理。
 

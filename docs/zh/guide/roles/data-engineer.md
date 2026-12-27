@@ -25,7 +25,7 @@ FROM landing.raw_events
 WHERE event_date = DATE '2026-12-24';
 ```
 
-需要回刷分区时使用 `INSERT OVERWRITE` 或 `COPY ... TO ... (OVERWRITE TRUE)`。若仓库中已有仅含 `v*.metadata.json` 的存量 Iceberg 目录，先执行一次 `REGISTER TABLE` 纳入目录指针管理再进行写入。
+需要回刷分区时使用 `INSERT OVERWRITE` 或 `COPY ... TO ... WITH (OVERWRITE TRUE)`。若仓库中已有仅含 `v*.metadata.json` 的存量 Iceberg 目录，先执行一次 `REGISTER TABLE` 纳入目录指针管理再进行写入。
 
 使用 `COPY ... TO` 导出 Parquet 时，GooseDB 默认将每个 `Variant` 列写成一个带有 `LogicalType::Json` 标注的扁平 `BYTE_ARRAY` 列。数组和对象在该列中保留为 JSON 值。
 
@@ -33,14 +33,14 @@ WHERE event_date = DATE '2026-12-24';
 
 Iceberg 每次写入语句都会生成独立快照与清单文件，因此**高频写入务必在客户端攒批**（例如每批 1,000+ 行仅需 ~0.13s，切勿逐行 `INSERT`）。
 
-高频微批追加会产生大量小 Parquet 与删除文件，拖慢 BI 查询。定期在写入 Flock 上执行 `OPTIMIZE TABLE` 合并小数据文件以加速读取；若同时需要重写清单、过期旧快照并清理孤儿文件，可执行 `OPTIMIZE TABLE ... (ALL)`（或显式开启 `EXPIRE_SNAPSHOTS`）：
+高频微批追加会产生大量小 Parquet 与删除文件，拖慢 BI 查询。定期在写入 Flock 上执行 `OPTIMIZE TABLE` 合并小数据文件以加速读取；若同时需要重写清单、过期旧快照并清理孤儿文件，可执行 `OPTIMIZE TABLE ... WITH (ALL)`（或显式开启 `EXPIRE_SNAPSHOTS`）：
 
 ```sql
 -- 合并小数据文件并应用删除向量以加速读取
 OPTIMIZE TABLE lake.silver.events;
 
 -- 完整维护：合并数据文件与清单、过期旧快照并清理孤儿文件
-OPTIMIZE TABLE lake.silver.events (ALL);
+OPTIMIZE TABLE lake.silver.events WITH (ALL);
 ```
 
 请为下游只读分析 Flock 留出足够的快照保留窗口，防止正在扫描旧快照的 BI 查询被提前过期（详见 [跨 Flock 共享数据](../share-across-flocks.md)）。

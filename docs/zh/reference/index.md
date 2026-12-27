@@ -15,7 +15,7 @@ GooseDB 的权威技术规格手册，按 **6 大分类** 组织并附带可直�
 | `SELECT`、`QUALIFY`、`ASOF JOIN`、`PIVOT`、时间旅行 | [查询语法 (EN)](/reference/sql/queries) | `FROM orders SELECT * EXCLUDE (raw) QUALIFY row_number() OVER (...) = 1;` |
 | 标量、`Variant`、聚合与窗口内置函数 | [SQL 函数索引 (EN)](/reference/sql/functions) | `SELECT DATE_BIN(INTERVAL '5 minutes', ts), APPROX_COUNT_DISTINCT(uid) FROM events;` |
 | 溢出检查、类型转换、`TRY_*`、`Decimal128`、`Variant` | [数据类型 (EN)](/reference/sql/data-types) · [类型规则 (EN)](/reference/sql/type-rules) | `SELECT TRY_CAST('42' AS BIGINT), PARSE_JSON('{"k":1}')['k']::INT;` |
-| `CREATE TABLE`、`INSERT`、`COPY TO`、`OPTIMIZE` | [DDL / DML 与维护 (EN)](/reference/sql/dml-and-ddl) | `COPY (SELECT * FROM sales) TO './out.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
+| `CREATE TABLE`、`INSERT`、`COPY TO`、`OPTIMIZE`、`system.*` | [DDL / DML 与维护 (EN)](/reference/sql/dml-and-ddl) | `COPY (SELECT * FROM sales) TO './out.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
 | `goose` 12 个子命令、参数、REPL 点命令、`goose.toml` | [CLI 参考 (EN)](/reference/cli) | `goose sql -f report.sql --format markdown` · `goose workspace reload` |
 | 声明式 Catalog、`[auth.*]` 凭据、`[profiles.*]` | [Workspace DSL（Goosefile）](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --posture remote --format json` |
 | HTTP `/api/v1/query`、`/api/v1/jobs`、`/metrics`、Web Console | [HTTP API 与控制台 (EN)](/reference/api/protocols-and-console) | `curl -sS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
@@ -38,11 +38,11 @@ GooseDB 的权威技术规格手册，按 **6 大分类** 组织并附带可直�
 
 | 页面 | 涵盖内容 |
 | --- | --- |
-| [查询语法 (EN)](/reference/sql/queries) | `FROM` 前置、`* EXCLUDE/REPLACE/RENAME/ILIKE`、`COLUMNS('regex')`、`ASOF JOIN`、Iceberg `VERSION AS OF`、`GROUP BY ALL`、`QUALIFY`、`PIVOT` / `UNPIVOT`、CTE。 |
+| [查询语法 (EN)](/reference/sql/queries) | `SELECT` 与 `FROM` 前置、`* EXCLUDE/REPLACE/RENAME/ILIKE`、`COLUMNS('regex')`、`ASOF JOIN`、Iceberg `AT (...)`、`GROUP BY ALL`、`QUALIFY`、`PIVOT` / `UNPIVOT`、CTE 与实验性可组合管道（`ScopeQL`）。 |
 | [数据类型与表达式 (EN)](/reference/sql/data-types) | 完整类型矩阵、字面量、溢出检查、`TRY_*` 容错函数、位运算与 `Variant` 索引。 |
 | [SQL 类型推导规则 (EN)](/reference/sql/type-rules) | 隐式拓宽、变参公共类型、`DIV` 与 `/` 规则、函数重载决议与 `NOT IN` 语义。 |
-| [SQL 函数索引 (EN)](/reference/sql/functions) | 数值、字符串/二进制/正则、时间/时序、条件/哈希/编码、数组/Map/`Variant`、聚合、窗口与表值函数。 |
-| [DDL、DML 与表维护 (EN)](/reference/sql/dml-and-ddl) | `CREATE [ICEBERG] TABLE`、`TEMP` 表、`INSERT [OVERWRITE]`、`COPY TO`、`REGISTER TABLE`、`OPTIMIZE TABLE` 与元数据自省。 |
+| [SQL 函数索引 (EN)](/reference/sql/functions) | 数值、字符串/二进制/正则、时间/时序、条件/哈希/编码、数组/Map/`Variant`、聚合、窗口、`read_<format>` 与 `iceberg_*` 表函数。 |
+| [DDL、DML 与表维护 (EN)](/reference/sql/dml-and-ddl) | `CREATE TABLE ... USING <format>`、`CLONE`、`TEMP` 表、`INSERT [OVERWRITE]`、`COPY ... WITH (...)`、`REGISTER TABLE`、`OPTIMIZE TABLE`、`system.*` 视图与 `SHOW`/`SET`。 |
 
 ```sql
 -- 典型分析查询：时间截断 + GROUP BY ALL + QUALIFY 组内 Top 3
@@ -112,6 +112,6 @@ with pygoose.connect() as db:
 ```sql
 -- 读取指定 Iceberg 快照并导出为 ZSTD 压缩 Parquet
 COPY (
-  SELECT * FROM read_iceberg('./warehouse/sales/orders', snapshot_id = 48291042)
-) TO './orders_snapshot.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
+  SELECT * FROM read_iceberg('./warehouse/sales/orders', snapshot_id => 48291042)
+) TO './orders_snapshot.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
 ```

@@ -58,7 +58,7 @@ LIMIT 50;
 
 -- Iceberg 时间旅行：直接对比历史快照与当前数据
 SELECT region, SUM(amount) AS revenue
-FROM analytics.sales.orders VERSION AS OF 48291042
+FROM analytics.sales.orders AT (VERSION => 48291042)
 GROUP BY ALL
 ORDER BY revenue DESC;
 
@@ -87,7 +87,7 @@ goose "COPY (
   FROM analytics.sales.orders
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
-) TO './daily_kpis.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
+) TO './daily_kpis.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
 ```
 
 如果团队习惯使用 `psql`、DBeaver、DataGrip 或其他支持 PostgreSQL 协议的 BI 工具，直接连启用了 `--pg-port 5432` 的 Coordinator：

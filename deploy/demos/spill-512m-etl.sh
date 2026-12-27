@@ -62,7 +62,7 @@ COPY (
     CAST((i % 50000) AS DOUBLE) * 0.37 AS amount,
     'ord_' || CAST(i AS VARCHAR) || '_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' AS note
   FROM generate_series(1, ${ORDERS_ROWS}) AS t(i)
-) TO '${WORK_DIR}/orders.parquet' (FORMAT PARQUET);
+) TO '${WORK_DIR}/orders.parquet' WITH (FORMAT PARQUET);
 "
 
 "$GOOSE" sql --no-workspace --timing -c "
@@ -72,7 +72,7 @@ COPY (
     'customer_' || CAST(i AS VARCHAR) || '_segment_' || CAST(i % 64 AS VARCHAR) || '_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' AS customer_name,
     'tier_' || CAST(i % 5 AS VARCHAR) AS tier
   FROM generate_series(0, $((CUSTOMERS_ROWS - 1))) AS t(i)
-) TO '${WORK_DIR}/customers.parquet' (FORMAT PARQUET);
+) TO '${WORK_DIR}/customers.parquet' WITH (FORMAT PARQUET);
 "
 
 echo
@@ -92,7 +92,7 @@ COPY (
     ON o.customer_id = c.customer_id
   GROUP BY c.customer_id, c.customer_name, c.tier, o.region
   ORDER BY total_amount DESC, c.customer_id ASC
-) TO '${WORK_DIR}/result.parquet' (FORMAT PARQUET);
+) TO '${WORK_DIR}/result.parquet' WITH (FORMAT PARQUET);
 "
 
 TIME_OUT="$WORK_DIR/time.txt"

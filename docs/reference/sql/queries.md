@@ -2,7 +2,7 @@
 
 GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](./functions.md).
 
-**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [Composable Pipelines](#composable-pipelines) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
+**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [Composable Pipelines (ScopeQL)](#composable-pipelines-scopeql) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
 
 ## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
@@ -32,7 +32,11 @@ SELECT id, COLUMNS('^cpu_') REPLACE (cpu_user / 100.0 AS cpu_user) FROM metrics;
 - `COLUMNS` must be a whole `SELECT` item. It cannot be aliased or nested in an expression such as `SUM(COLUMNS('x'))`.
 - A pattern that is invalid or matches no column is an error.
 
-## Composable Pipelines
+## Composable Pipelines (ScopeQL)
+
+> [!WARNING]
+> **Experimental in `v1.0` (Excluded from Tier-1 SemVer Freeze)**
+> Composable pipeline (`ScopeQL`) clauses (`FROM ... AGGREGATE ... WINDOW ...` and positional `$0` pipeline references) are **Experimental** in `v1.0` and excluded from the Tier-1 `1.x` strict SemVer freeze. Prefer standard analytical SQL (`SELECT ... FROM ... WHERE ... GROUP BY ... QUALIFY ...`) for production queries requiring `1.x` backward-compatibility guarantees. See [v1.0 Stability & Interface Contracts](../stability.md).
 
 Queries starting with `FROM`, `VALUES`, or a parenthesized query can chain clauses in evaluation order without a pipe delimiter. Each clause consumes the relation produced by the previous clause, and clauses may be repeated or composed in any order:
 
@@ -89,20 +93,20 @@ LEFT ASOF JOIN quotes q
 
 ## Iceberg time travel
 
-Place the time travel clause after the Iceberg table name and before any table alias. Every `AS OF` form accepts an optional leading `FOR`, and `AT (...)` accepts either `=>` or `=`.
+Place the `AT (...)` time-travel clause immediately after the Iceberg table name and before any table alias (`=` is also accepted in place of `=>`):
 
-| Clause | `AT (...)` form | Snapshot selected |
-| --- | --- | --- |
-| `[FOR] SYSTEM_VERSION AS OF <snapshot_id>` / `[FOR] VERSION AS OF <snapshot_id>` | `AT (VERSION => <snapshot_id>)` | The snapshot with the given non-negative integer ID. |
-| `[FOR] SYSTEM_TIME AS OF <expr>` / `[FOR] TIMESTAMP AS OF <expr>` | `AT (TIMESTAMP => <expr>)` | The latest snapshot at or before the specified time. |
-| `[FOR] BRANCH AS OF '<branch>'` | `AT (BRANCH => '<branch>')` | The head snapshot of the named Iceberg branch reference. |
-| `[FOR] TAG AS OF '<tag>'` | `AT (TAG => '<tag>')` | The pinned snapshot of the named Iceberg tag reference. |
+| Selector | Snapshot selected |
+| --- | --- |
+| `AT (VERSION => <snapshot_id>)` | The snapshot with the given non-negative integer ID. |
+| `AT (TIMESTAMP => <expr>)` | The latest snapshot committed at or before the specified time. |
+| `AT (BRANCH => '<branch>')` | The head snapshot of the named Iceberg branch reference. |
+| `AT (TAG => '<tag>')` | The pinned snapshot of the named Iceberg tag reference. |
 
-Use a constant timestamp, date or ISO 8601 string for the time expression. Snapshot times have millisecond precision.
+Use a constant timestamp, date, or ISO 8601 string for `TIMESTAMP`. Snapshot times have millisecond precision. For direct path scans without a mounted catalog, pass `snapshot_id`, `branch`, or `tag` to [`read_iceberg(...)`](./functions.md#table-functions).
 
 ```sql
-SELECT * FROM lake.sales.orders FOR SYSTEM_VERSION AS OF 48291042;
-SELECT * FROM lake.sales.orders FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01 12:30:00';
+SELECT * FROM lake.sales.orders AT (VERSION => 48291042);
+SELECT * FROM lake.sales.orders AT (TIMESTAMP => TIMESTAMP '2026-01-01 12:30:00');
 SELECT * FROM lake.sales.orders AT (BRANCH => 'audit');
 SELECT * FROM lake.sales.orders AT (TAG => 'release-2026-12');
 ```
@@ -143,7 +147,7 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 ## CTEs, Set Operations & Subqueries
 
 - **CTEs & inline tables**: `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations.
-- **Recursive CTEs**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` repeats `step` over the rows added by the previous iteration until it adds none. `UNION` drops rows already produced, so traversals of cyclic graphs terminate. `step` may read `name` once, outside aggregates, `DISTINCT`, window functions, subquery expressions and the nullable side of an outer join. Column types widen to fit both terms. A query fails after 10,000 iterations by default (`ExecutionConfig::max_recursion_iterations`). Set a session limit with `SET max_recursion_depth = 20000`. Zero disables the iteration limit. Use `SHOW max_recursion_depth` to inspect it and `RESET max_recursion_depth` to restore the default. In a wire protocol transaction, `SET LOCAL` lasts until commit or rollback. In the embedded engine it applies to the session. Distributed queries run the whole recursion on one worker.
+- **Recursive CTEs**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` repeats `step` over the rows added by the previous iteration until it adds none. `UNION` drops rows already produced, so traversals of cyclic graphs terminate. `step` may read `name` once, outside aggregates, `DISTINCT`, window functions, subquery expressions and the nullable side of an outer join. Column types widen to fit both terms. A query fails after 10,000 iterations by default (`ExecutionConfig::max_recursion_iterations`). Set a session limit with `SET max_recursion_depth = 20000`. Zero disables the iteration limit. Use `SHOW SETTINGS` (or `SELECT * FROM system.settings WHERE name = 'max_recursion_depth'`) to inspect it and `RESET max_recursion_depth` to restore the default. In a wire protocol transaction, `SET LOCAL` lasts until commit or rollback. In the embedded engine it applies to the session. Distributed queries run the whole recursion on one worker.
 
 ```sql
 WITH RECURSIVE reports(id, depth) AS (

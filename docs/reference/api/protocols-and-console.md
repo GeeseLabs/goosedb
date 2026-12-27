@@ -15,7 +15,8 @@ Use a running coordinator. If it requires authentication, add `-H "Authorization
 ```sh
 base=${GOOSE_CONNECT:-http://127.0.0.1:8080}
 curl -sS "$base/api/v1"
-curl -sS "$base/api/v1/tables"
+curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT catalog_name, schema_name, table_name, format FROM system.tables ORDER BY 1, 2, 3","ephemeral":true}'
 curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
   -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1 LIMIT $n","params":{"n":3}}'
 ```
@@ -24,16 +25,17 @@ curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
 
 `GET /api/v1` returns the same manifest as `GET /` with `Accept: application/json`. The root serves the console unless the client prefers JSON to HTML. The manifest identifies the `service` and `version`. It reports the SQL `dialect`, server `read_only` policy, `dry_run` support, and available `endpoints`. Check `limits` for the default timeout, scan budget and page size.
 
-The following routes require `query:read`. Use names from the index and URL-encode the name as one path segment.
+Catalog, schema, table, view, column, property, setting, and function introspection runs as read-only SQL over the built-in [`system.*` views](../sql/dml-and-ddl.md#catalog-introspection-system-views-session-settings) (and ANSI `information_schema.*`) via `POST /api/v1/query` with `"ephemeral": true` (`query:read` scope; hidden from default `GET /api/v1/jobs` listings and isolated from user result caches):
 
-| GET route | Response |
+| Introspection need | SQL query over `POST /api/v1/query` (`"ephemeral": true`) |
 | --- | --- |
-| `/api/v1/tables` | `schemas` maps catalog → schema → qualified table names. The response also includes `tables` and `catalogs`. |
-| `/api/v1/tables/{name}` | Use `sample.telemetry.events` or `telemetry.events` in the current or implicit catalog. Encode unit separators in nested namespaces as `%1F`. The response includes `table`, top-level maintenance fields, `columns`, `estimated_rows` and `estimated_bytes`. |
+| Catalogs & schemas | `SELECT catalog_name, catalog_type, read_only FROM system.catalogs` · `SELECT catalog_name, schema_name FROM system.schemas` |
+| Tables, views & formats | `SELECT catalog_name, schema_name, table_name, table_type, format, read_only FROM system.tables` · `SELECT * FROM system.views` |
+| Columns & table properties | `SELECT column_name, data_type, is_nullable FROM system.columns WHERE catalog_name = $cat AND schema_name = $ns AND table_name = $tbl ORDER BY ordinal_position` · `SHOW PROPERTIES FROM lake.sales.orders` |
+| Functions & session settings | `SELECT function_name, function_kind, signatures FROM system.functions` · `SELECT * FROM system.settings` |
+| Iceberg snapshots, files & compaction health | `SELECT snapshot_id, committed_at, operation, summary FROM iceberg_snapshots('lake.sales.orders')` · `SELECT * FROM iceberg_files('lake.sales.orders')` |
 
-To preview sample rows or profile columns of a table, run standard SQL or ScopeQL through `POST /api/v1/query` or `POST /api/v1/jobs` (for example `SELECT * FROM sample.telemetry.events LIMIT 5` or `SUMMARIZE sample.telemetry.events`).
-
-A `VARIANT` column may include `observed_paths`, a path-to-type map inferred from at most 64 rows within a one-second sampling budget. Each column reports at most 64 paths up to six levels deep. Missing paths can still occur in other rows.
+To preview sample rows or profile columns of a table, run SQL through `POST /api/v1/query` or `POST /api/v1/jobs` (for example `SELECT * FROM sample.telemetry.events LIMIT 5` or `SUMMARIZE sample.telemetry.events`).
 
 ### Submit or preview SQL
 
@@ -89,8 +91,6 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel caller's own job |
 | `POST /api/v1/uploads?format=...` | Data | `query:write` | Stage a client file upload with streaming SHA-256 verification (`X-Content-SHA256` optional, returns `201 Created` with `upload_id`, `coordinator_id`, `sha256`, `bytes`, `expires_at_ms`) |
 | `DELETE /api/v1/uploads/{id}` | Data | `query:write` | Release a staged upload handle after the consuming job reaches a terminal state |
-| `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing (`"default"` root schema, optional `?workspace=` query parameter; GET bodies are rejected) |
-| `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
 | `POST /api/v1/cluster/reload` | Admin | `cluster:admin` | Reload declarative server `Goosefile.toml` workspace and credentials from disk or remote object storage. Send an empty body or JSON `{}` |
 | `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and cluster metrics (`metrics`) |
 | `GET /api/v1/workers/{id}?after={seq}` | Introspection | `cluster:admin` | Slot occupancy, WFQ drivers and events after an optional sequence number |
@@ -143,7 +143,7 @@ Treat worker `instance_id`, job `progress.distributed_execution_id` and `progres
   - The object store records every job before execution, including jobs without a key. On first lookup after takeover, unfinished jobs and bindings with missing records return `FAILED` with `error_code: "transport"` and `recovered_interrupted: true`. Check target snapshots and other write destinations before using a fresh key to rerun the SQL. Reconcile uncertain commit outcomes before any retry.
   - Responses set `X-Goose-Coordinator-Id` and include `owner_subject`, `tenant_id`, `write_origin` (`"adhoc"`, `{"managed":"<owner>"}`, or `"override"`), output `schema`, live `progress` counters (`phase`, stages, splits, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and terminal `result` metadata (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `expires_at_ms`).
 - **Persisted views & catalog freshness**:
-  - Persisted Iceberg views (`CREATE [OR REPLACE] VIEW`, `DROP VIEW`) execute as `SECURITY INVOKER` with live query type binding. Neither `SHOW VIEWS` (`catalog`, `namespace`, `view_name`) nor `GET /api/v1/tables` exposes raw view SQL definitions.
+  - Persisted Iceberg views (`CREATE [OR REPLACE] VIEW`, `DROP VIEW`) execute as `SECURITY INVOKER` with live query type binding. Neither `SHOW VIEWS` (`view_name`, `schema_name`), `system.views`, nor `information_schema.views` exposes raw view SQL definitions.
   - Every read and write statement validates mounted Iceberg catalog pointers once per statement per table (without listing `metadata/`), discovering externally created tables and views lazily and failing closed when both a table and a view share the same name.
 
 ### Deadlines and cancellation
@@ -170,7 +170,7 @@ For single-statement read-only streaming, submit `"result_mode": "stream"` (or `
 | `text/csv` / `text/tab-separated-values` | RFC 4180 CSV or escaped TSV |
 | `application/json` | `{ chunk_index, chunk_count, row_count, rows: [[...], ...] }` using the same lossless decimal/hex encoding |
 
-For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/results?offset=0&limit=100`. While `has_more` is true, `next_offset` identifies the first unread row and `next` gives the request. The final page has `has_more: false`, a null `next_offset` and no link. To filter, sort, or compute column statistics over a retained materialized result, submit standard SQL or ScopeQL to `POST /api/v1/jobs` (or `POST /api/v1/query`) binding the upstream job via `"inputs": {"_result": "<job_id>"}` (for example `FROM _result WHERE ... ORDER BY ... NULLS LAST` or `SUMMARIZE _result`).
+For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/results?offset=0&limit=100`. While `has_more` is true, `next_offset` identifies the first unread row and `next` gives the request. The final page has `has_more: false`, a null `next_offset` and no link. To filter, sort, or compute column statistics over a retained materialized result, submit SQL to `POST /api/v1/jobs` (or `POST /api/v1/query`) binding the upstream job via `"inputs": {"_result": "<job_id>"}` (for example `SELECT * FROM _result WHERE ... ORDER BY ... NULLS LAST` or `SUMMARIZE _result`).
 
 ### Authorization and reload
 
@@ -198,7 +198,7 @@ Unix `SIGHUP` invokes the same reload. For dual-key rotation, supply one key per
 
 | Workspace | Capabilities |
 | --- | --- |
-| **SQL (`⌘1`)** *(default)* |<ul><li>Collapsible left sidebar with the read-only searchable Catalog/Mount schema tree (schema, samples, maintenance stats), browser `localStorage` Saved snippets, and recent run History.</li><li>Stateless multi-tab CodeMirror SQL/ScopeQL scratchpad persisted in browser `localStorage` with `Cmd/Ctrl+Enter` execution, live catalog autocomplete, browser-side `.sql` file import/export, and read-only guardrails.</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers (plus offline profile HTML export).</li></ul> |
+| **SQL (`⌘1`)** *(default)* |<ul><li>Collapsible left sidebar with the read-only searchable Catalog/Mount schema tree (backed by `system.*` and `iceberg_*` queries with `ephemeral: true`), browser `localStorage` Saved snippets, and recent run History.</li><li>Stateless multi-tab CodeMirror SQL scratchpad persisted in browser `localStorage` with `Cmd/Ctrl+Enter` execution, live catalog autocomplete, browser-side `.sql` file import/export, and read-only guardrails.</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers (plus offline profile HTML export).</li></ul> |
 | **Jobs (`⌘2`)** | State-filtered cursor-paginated job history (`QUEUED` through `CANCELLED`), `write_origin` attribution badges (`adhoc`, `gooseflow` + parsed `gf:<table>:...` model hint, `override`), live progress counters, cancellation, paged result viewer, and profile links (scoped to caller `owner_subject` unless `cluster:admin`). |
 | **Cluster (`⌘3`)** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, and live declarative reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), cluster metrics, and L1/L2 object cache hit ratios. |
 | **Profile (`⌘4`)** | Unified `goose-profile-v1` playback workspace supporting live jobs (**Open in Profile Player** from Jobs), local `.gprof.jsonl` / `profile.json` drag-and-drop (`Local in browser`), Flow Replay, Thread CPU Heatmap, Operator DAG, Timeline swimlanes, Plans, and side-by-side Diff with explicit `Redacted` / `Compacted` badges. |
