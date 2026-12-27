@@ -176,7 +176,7 @@ fn charge_expr<'a, 'b>(
 
 // Charge each occurrence of a replacement before cloning any of them. Missing
 // bindings leave both budgets intact so an affine inverse can still be tried.
-pub(crate) fn substitute_columns<'a>(
+pub(super) fn substitute_columns<'a>(
     predicate: &Expr,
     replacement: impl Fn(&Expr) -> Option<&'a Expr>,
     budget: &mut usize,
@@ -667,7 +667,7 @@ pub(super) fn split_ordered(
     (push, keep)
 }
 
-pub(crate) fn rejected_constants<'a>(
+pub(super) fn rejected_constants<'a>(
     conjuncts: &'a [Expr],
     schema: &'a Schema,
 ) -> impl Fn(usize, &ScalarValue) -> bool + 'a {

@@ -24,7 +24,14 @@ use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::test_utils::narrow_join_project::*;
+use goose_optimizer::rules::ProjectionPruning;
+use goose_optimizer::test_utils::projection_pruning::PostLayoutPruning;
+
+/// Whether the settled-layout pass moves an expression, beyond removing unused columns.
+fn narrows(plan: LogicalPlan) -> bool {
+    let (pruned, _) = ProjectionPruning.optimize(plan.clone()).unwrap();
+    PostLayoutPruning.optimize(plan).unwrap().0 != pruned
+}
 
 fn dec_field(name: &str, p: u8, s: i8) -> Field {
     Field::new(name, DataType::Decimal(p, s), false).with_id(next_column_id())
@@ -90,7 +97,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
         }),
         schema: out_schema.clone(),
     };
-    let (opt, changed) = NarrowJoinProject.optimize(plan).unwrap();
+    let (opt, changed) = PostLayoutPruning.optimize(plan).unwrap();
     assert!(changed);
     let LogicalPlan::Project { input, .. } = &opt else {
         panic!("expected outer Project");
@@ -128,8 +135,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
             Field::new("q", DataType::Float64, true).with_id(next_column_id()),
         ]),
     };
-    let (_, changed) = NarrowJoinProject.optimize(fallible_plan).unwrap();
-    assert!(!changed);
+    assert!(!narrows(fallible_plan));
 
     // 3. Outer join must NOT push.
     let outer_plan = LogicalPlan::Project {
@@ -149,8 +155,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
         }),
         schema: out_schema.clone(),
     };
-    let (_, changed) = NarrowJoinProject.optimize(outer_plan).unwrap();
-    assert!(!changed);
+    assert!(!narrows(outer_plan));
 
     // 4. Joined left subtree narrows against unfiltered right scan, but NOT when right is filtered.
     let inner_join = LogicalPlan::Join {
@@ -187,7 +192,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
         }),
         schema: out_schema.clone(),
     };
-    assert!(!NarrowJoinProject.optimize(filtered_plan).unwrap().1);
+    assert!(!narrows(filtered_plan));
 
     let unfiltered_plan = LogicalPlan::Project {
         exprs: vec![col_ref(&lk), amount],
@@ -200,7 +205,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
         }),
         schema: out_schema,
     };
-    let (opt_left, changed) = NarrowJoinProject.optimize(unfiltered_plan).unwrap();
+    let (opt_left, changed) = PostLayoutPruning.optimize(unfiltered_plan).unwrap();
     assert!(changed);
     let LogicalPlan::Project { input, .. } = &opt_left else {
         panic!("expected outer Project");
@@ -302,14 +307,12 @@ fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and
         input: Box::new(outer_join.clone()),
         predicate: pred.clone(),
     };
-    let (opt1, changed1) = NarrowJoinProject.optimize(plan).unwrap();
+    let (opt1, changed1) = PostLayoutPruning.optimize(plan).unwrap();
     assert!(changed1);
     assert_eq!(opt1.schema(), join_schema);
-    let (opt2, changed2) = NarrowJoinProject.optimize(opt1.clone()).unwrap();
-    assert!(
-        !changed2,
-        "rule must be idempotent: {}",
-        opt2.display_tree()
+    assert_eq!(
+        PostLayoutPruning.optimize(opt1.clone()).unwrap(),
+        (opt1, false)
     );
 
     // 2) Full post-layout cascade prunes `ca_state` from both joins and evaluates the flag on `ca`.
@@ -369,7 +372,7 @@ fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and
         }),
         predicate: pred.clone(),
     };
-    assert!(!NarrowJoinProject.optimize(left_join_plan).unwrap().1);
+    assert!(!narrows(left_join_plan));
 
     // 4) Fallible right-side arm (e.g. CAST(ca_zip AS INT)) must NOT be pushed.
     let fallible_arm = Expr::BinaryExpr {
@@ -385,7 +388,7 @@ fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and
         input: Box::new(outer_join.clone()),
         predicate: fallible_arm.or(price_gt),
     };
-    assert!(!NarrowJoinProject.optimize(fallible_plan).unwrap().1);
+    assert!(!narrows(fallible_plan));
 
     // 5) Renamed pass-through Project between Filter and Join must NOT be unwrapped blindly.
     let renamed_field = Field::new("renamed_zip", DataType::Utf8, true).with_id(next_column_id());
@@ -397,7 +400,7 @@ fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and
         }),
         predicate: pred,
     };
-    assert!(!NarrowJoinProject.optimize(renamed_plan).unwrap().1);
+    assert!(!narrows(renamed_plan));
 }
 
 #[test]
@@ -447,7 +450,7 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
         input: Box::new(dup_join),
         predicate: dup_pred,
     };
-    assert!(!NarrowJoinProject.optimize(dup_plan).unwrap().1);
+    assert!(!narrows(dup_plan));
 
     // 2) Expensive disjunct on `left` must NOT be pushed when `right` is a filtered scan (selective
     //    partner), whereas the same disjunct DOES push onto `left` when `right` is an unfiltered
@@ -509,27 +512,21 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
     };
 
     assert!(
-        !NarrowJoinProject
-            .optimize(make_plan(right_filtered))
-            .unwrap()
-            .1,
+        !narrows(make_plan(right_filtered)),
         "must not push expensive left disjunct when right side is filtered"
     );
     assert!(
-        NarrowJoinProject
-            .optimize(make_plan(right_unfiltered))
-            .unwrap()
-            .1,
+        narrows(make_plan(right_unfiltered)),
         "should still push expensive left disjunct when right side is an unfiltered scan"
     );
 }
 
 #[test]
-fn narrow_join_project_triggers_join_reorder_reorientation_in_one_pass() {
+fn narrowing_triggers_join_reorder_reorientation_in_one_pass() {
     use goose_ir::ScalarFunc;
     use goose_optimizer::Optimizer;
 
-    // Shrunk reproducer (sql_metamorphic_fuzzer seed=4429): NarrowJoinProject pushes `LIKE(s,
+    // Shrunk reproducer (sql_metamorphic_fuzzer seed=4429): narrowing pushes `LIKE(s,
     // '%0')` below the left join input, shrinking its projected width so JoinReorder prefers it as
     // the build side. A single `Optimizer::new().optimize(...)` pass must converge to a strict
     // fixpoint (`opt2 == opt1`).
@@ -596,7 +593,7 @@ fn narrow_join_project_triggers_join_reorder_reorientation_in_one_pass() {
     assert_eq!(
         opt1,
         opt2,
-        "optimizer must reach strict 1-pass fixpoint after NarrowJoinProject:\nOPT1:\n{}\nOPT2:\n{}",
+        "optimizer must reach strict 1-pass fixpoint after narrowing a join:\nOPT1:\n{}\nOPT2:\n{}",
         opt1.display_tree(),
         opt2.display_tree()
     );

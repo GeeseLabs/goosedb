@@ -263,7 +263,6 @@ fn build_random_subset_optimizer(seed: u64, needs_decorrelation: bool) -> (Strin
         Box::new(rules::JoinReductions),
         Box::new(rules::EquivalencePropagation),
         Box::new(rules::PredicatePushdown),
-        Box::new(rules::SharedCteFilters),
         Box::new(rules::WindowTopNPushdown),
         Box::new(rules::ProjectionPruning),
         Box::new(rules::ExistentialSelfJoin),

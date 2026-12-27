@@ -142,3 +142,169 @@ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
       └─ Join (Left): on=[id = k]
          ├─ TableScan: dim projection=[id]
          └─ TableScan: fact projection=[k, qty]
+
+
+== positive_push_common_filter_into_shared_non_materialized_cte
+WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, SUM(qty) AS total]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│        └─ Filter: (k IN (1, 2))
+│           └─ TableScan: fact projection=[k, qty], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ Project: [k, total, total AS b_total]
+         └─ Join (Inner): on=[k = k]
+            ├─ Filter: (k IN (1, 2))
+            │  └─ CteRef 1
+            └─ Filter: (k IN (1, 2))
+               └─ CteRef 1
+
+
+== positive_push_common_filter_into_infallible_materialized_cte
+WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT a.k, a.cnt, b.cnt AS b_cnt
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, COUNT(*) AS cnt]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
+│        └─ Filter: (k IN (1, 2))
+│           └─ TableScan: fact projection=[k], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ Project: [k, cnt, cnt AS b_cnt]
+         └─ Join (Inner): on=[k = k]
+            ├─ Filter: (k IN (1, 2))
+            │  └─ CteRef 1
+            └─ Filter: (k IN (1, 2))
+               └─ CteRef 1
+
+
+== positive_push_disjunction_of_consumer_filters_into_cte
+WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s WHERE k = 2
+ORDER BY k
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, COUNT(*) AS cnt]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
+│        └─ Filter: (k IN (1, 2))
+│           └─ TableScan: fact projection=[k], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Filter: (k = 1)
+         │  └─ CteRef 1
+         └─ Filter: (k = 2)
+            └─ CteRef 1
+
+
+== positive_push_disjoint_range_filters_into_shared_cte
+WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE id <= 2
+UNION ALL
+SELECT id, val FROM s WHERE id >= 4
+ORDER BY id
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Filter: ((id >= 4) OR (id <= 2))
+│     └─ TableScan: metrics projection=[id, val], filters=[((id >= 4) OR (id <= 2)), (id IS NOT NULL)]
+└─ Body:
+   └─ Sort: [id ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Filter: (id <= 2)
+         │  └─ CteRef 1
+         └─ Filter: (id >= 4)
+            └─ CteRef 1
+
+
+== negative_unfiltered_consumer_blocks_shared_cte_filter
+WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s
+ORDER BY k NULLS LAST, cnt NULLS LAST
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, COUNT(*) AS cnt]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
+│        └─ TableScan: fact projection=[k]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST, cnt ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Filter: (k = 1)
+         │  └─ CteRef 1
+         └─ CteRef 1
+
+
+== negative_fallible_materialized_producer_acts_as_error_fence
+WITH s AS MATERIALIZED (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, SUM(qty) AS total]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│        └─ TableScan: fact projection=[k, qty]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ Project: [k, total, total AS b_total]
+         └─ Join (Inner): on=[k = k]
+            ├─ Filter: (k IN (1, 2))
+            │  └─ CteRef 1
+            └─ Filter: (k IN (1, 2))
+               └─ CteRef 1
+
+
+== negative_fallible_consumer_filter_blocks_shared_cte_pushdown
+WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE 100 % val > 0
+UNION ALL
+SELECT id, val FROM s WHERE 100 % val > 1
+ORDER BY id
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: metrics projection=[id, val]
+└─ Body:
+   └─ Sort: [id ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Filter: ((100 % val) > 0)
+         │  └─ CteRef 1
+         └─ Filter: ((100 % val) > 1)
+            └─ CteRef 1

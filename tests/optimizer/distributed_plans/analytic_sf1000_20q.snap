@@ -1,6 +1,5 @@
 ---
 source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
-assertion_line: 1215
 ---
 === A01_star_8_tables ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_address)), Inner(k=1,b=R,Join+Scan(dim_channel)), Inner(k=1,b=R,Join+Scan(dim_promo)), Inner(k=1,b=R,Join+Scan(dim_store)), Inner(k=1,b=R,Join+Scan(dim_customer)), Inner(k=1,b=R,Join+Scan(dim_item)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[S]
@@ -33,10 +32,10 @@ assertion_line: 1215
   w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
   w=64 ex=6(H:3,B:3,S:0,RR:0) joins=[Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date), Inner(k=1,b=R,Scan(fact_web)+B:dim_date)] aggs=[F,P]
 === A07_grouped_full_outer_presence ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Full(k=2,b=R,Agg(S)+Agg(S)), LSemi(k=1,b=R,Scan(fact_store)+Scan(dim_date)), LSemi(k=1,b=R,Scan(fact_catalog)+Scan(dim_date))] aggs=[S,S,S]
-  w=4  ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
-  w=16 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
-  w=64 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), LSemi(k=1,b=R,Scan(fact_store)+B:dim_date), LSemi(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Full(k=2,b=R,Agg(S)+Agg(S)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Scan(fact_catalog)+Scan(dim_date))] aggs=[S,S,S]
+  w=4  ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+  w=16 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
+  w=64 ex=5(H:2,B:2,S:1,RR:0) joins=[Full(k=2,b=R,Agg(F)+Agg(F)), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Scan(fact_catalog)+B:dim_date)] aggs=[F,P,F,P,F,P]
 === A08_shared_cte_same_key ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Cte+Cte)] aggs=[S] cte=(defs:1,refs:[Any,Any])
   w=4  ex=2(H:1,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,Cte(H(1))+Cte(H(1)))] aggs=[F,P] cte=(defs:1,refs:[H(1),H(1)])

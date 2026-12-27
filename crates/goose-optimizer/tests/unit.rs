@@ -36,7 +36,7 @@ mod unit {
     mod lib_fixed_point;
     mod limit_pushdown;
     mod membership;
-    mod narrow_join_project;
+    mod narrow_join;
     mod offset;
     mod outer;
     mod predicate_pushdown;

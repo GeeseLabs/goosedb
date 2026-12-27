@@ -186,7 +186,7 @@ pub(crate) fn is_cross_side_in_join(
 // Each set-operation edge creates a new predicate, including edges between
 // binary UNION nodes. Reserve the whole fan-out before copying into the first arm.
 #[stacksafe::stacksafe]
-fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), ()> {
+pub(super) fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), ()> {
     match plan {
         LogicalPlan::Union { inputs, .. } => {
             *remaining = remaining.checked_sub(inputs.len()).ok_or(())?;

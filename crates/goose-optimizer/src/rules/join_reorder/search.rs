@@ -917,7 +917,7 @@ fn join_inputs(
             None => join,
         })
     } else {
-        // Match `PredicatePushdown` and `NarrowJoinProject`: keep two-sided `OR`
+        // Match `PredicatePushdown` and `ProjectionPruning`: keep two-sided `OR`
         // disjunctions in a `Filter` above `Inner` joins so disjunction narrowing can
         // rewrite them, and place non-`OR` residuals directly in `Join.condition` so
         // `JoinReorder` and `PredicatePushdown` never ping-pong and blocked outer-join

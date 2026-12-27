@@ -323,25 +323,24 @@ pub mod cte {
     use goose_ir::LogicalPlan;
 
     pub use crate::rules::inline_cte::InlineCte;
-    pub use crate::rules::shared_cte_filters::SharedCteFilters;
+    pub use crate::support::bindings::TEST_REPLAY_FIELDS;
     pub fn statistics_tables(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
         plan.reachable_table_names()
     }
-    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_COLLECT_NODES;
-    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_DEDUP_COMPARISONS;
-    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_REBOUND_COLUMNS;
-    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_SITE_INTERVALS;
-    pub use crate::rules::shared_cte_filters::test_counters::TEST_REPLAY_FIELDS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_DEDUP_COMPARISONS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_REBOUND_COLUMNS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_SITE_INTERVALS;
 
     pub const MAX_CTE_PREDICATE_NODES: usize =
-        crate::rules::shared_cte_filters::MAX_CTE_PREDICATE_NODES;
+        crate::rules::predicate_pushdown::MAX_CTE_PREDICATE_NODES;
 
     pub fn contains_cte(plan: &LogicalPlan) -> bool {
         crate::rules::inline_cte::contains_cte(plan)
     }
 
     pub fn expr_node_count(e: &Expr) -> usize {
-        crate::rules::shared_cte_filters::expr_node_count(e)
+        crate::rules::predicate_pushdown::expr_node_count(e)
     }
 
     pub fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
@@ -595,10 +594,6 @@ pub mod membership {
     pub use crate::support::membership::place;
 }
 
-pub mod narrow_join_project {
-    pub use crate::rules::narrow_join_project::NarrowJoinProject;
-}
-
 pub mod outer {
     pub use crate::support::outer::inner_below_left;
     pub use crate::support::outer::projected_join;
@@ -713,6 +708,7 @@ pub mod projection_pruning {
     use goose_ir::LogicalPlan;
 
     pub use crate::rules::ProjectionPruning;
+    pub use crate::rules::projection_pruning::PostLayoutPruning;
     pub use crate::rules::projection_pruning::test_counters::TEST_CTE_USE_VISITS;
     pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_FIELD_COMPARISONS;
     pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_VISITS;

@@ -525,17 +525,14 @@ fn semi_unprojected_join_side<'a>(
     } else {
         (eq.left, eq.right)
     };
-    // Avoid pulling a small selective `fact` out of a multi-table join component before
-    // `JoinReorder` can consider joining it early with `dim`.
-    if matches!(dim, LogicalPlan::Join { .. }) {
-        ctx.ensure_cte_cards();
-        let cte_plan = |id| ctx.cte_defs.get(&id).copied();
-        let fact_est =
-            estimate_cardinality_with_ctes(fact, ctx.stats, &ctx.cards, cte_plan).est_rows;
-        let dim_est = estimate_cardinality_with_ctes(dim, ctx.stats, &ctx.cards, cte_plan).est_rows;
-        if fact_est < dim_est {
-            return None;
-        }
+    // A `fact` smaller than `dim` filters it rather than fanning it out. Keep the inner join,
+    // which `JoinReorder` can still place early, instead of fixing its position here.
+    ctx.ensure_cte_cards();
+    let cte_plan = |id| ctx.cte_defs.get(&id).copied();
+    let rows =
+        |side| estimate_cardinality_with_ctes(side, ctx.stats, &ctx.cards, cte_plan).est_rows;
+    if rows(fact) < rows(dim) {
+        return None;
     }
 
     let (new_left, new_right, semi_on) = if fact_is_left {

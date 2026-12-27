@@ -29,9 +29,9 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::SchemaSlotIndex;
 
-use super::shared_cte_filters::Replay;
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::Replay;
 
 /// Top-down column pruning: tracks required column keys (`ColumnId` when bound) from root to
 /// leaves, pruning unused `Project` outputs and populating `TableScan.projection`.
@@ -57,6 +57,41 @@ impl OptimizerRule for ProjectionPruning {
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         prune_output(plan, Some(root_id), memo)
+    }
+}
+
+/// [`ProjectionPruning`] for a plan whose join order is settled. It also evaluates
+/// single-side expressions below a join when that narrows the join payload.
+pub struct PostLayoutPruning;
+
+impl OptimizerRule for PostLayoutPruning {
+    fn name(&self) -> &'static str {
+        ProjectionPruning.name()
+    }
+
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::PostLayoutPruning)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        let has_join = memo.features_of(root_id).intersects(PlanFeatures::HAS_JOIN);
+        let (plan, pruned, id) = prune_output(plan, Some(root_id), memo)?;
+        if !has_join {
+            return Ok((plan, pruned, id));
+        }
+        let narrowed = super::narrow_join::narrow_joins(plan)?;
+        if !narrowed.transformed {
+            return Ok((narrowed.data, pruned, id));
+        }
+        // Columns read only by the moved expressions are now unused above the join.
+        let (plan, _, id) = prune_output(narrowed.data, None, memo)?;
+        Ok((plan, true, id))
     }
 }
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Positional column binding and expression identity for optimizer rewrites.
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -385,11 +386,67 @@ pub(crate) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr
 #[cfg(feature = "test-utils")]
 std::thread_local! {
     pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_REPLAY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn count_slot_fields(_n: usize) {
     #[cfg(feature = "test-utils")]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + _n);
+}
+
+/// Equal layouts replay directly. All other consumers share the same first-match
+/// producer index when checking that a retained key stays at its position.
+pub(crate) struct Replay<'a> {
+    producer: &'a Schema,
+    index: OnceCell<SchemaSlotIndex<'a>>,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(producer: &'a Schema) -> Self {
+        Self {
+            producer,
+            index: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn producer(&self) -> &'a Schema {
+        self.producer
+    }
+
+    pub(crate) fn index(&self) -> &SchemaSlotIndex<'a> {
+        self.index.get_or_init(|| {
+            count_slot_fields(self.producer.len());
+            #[cfg(feature = "test-utils")]
+            TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + self.producer.len());
+            SchemaSlotIndex::new(self.producer)
+        })
+    }
+
+    pub(crate) fn matches<'b>(&'b self, consumer: &'b Schema) -> impl Fn(usize) -> bool + 'b {
+        let producer = self.producer;
+        let index = (producer != consumer).then(|| self.index());
+        move |i| {
+            i < producer.len()
+                && index.is_none_or(|index| {
+                    #[cfg(feature = "test-utils")]
+                    TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + 1);
+                    if producer.len() != consumer.len() {
+                        return false;
+                    }
+                    let p = producer.field(i);
+                    let c = consumer.field(i);
+                    if p.data_type != c.data_type {
+                        return false;
+                    }
+                    let id = c.column_id();
+                    id.is_bound()
+                        && (index.first_by_id(id) == Some(i)
+                            || (index.first_by_id(id).is_none()
+                                && p.name == c.name
+                                && p.nullable == c.nullable))
+                })
+        }
+    }
 }
 
 pub fn slot(e: &Expr, schema: &Schema) -> Option<usize> {

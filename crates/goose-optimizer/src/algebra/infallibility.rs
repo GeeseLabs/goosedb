@@ -823,6 +823,7 @@ pub(crate) fn derive_node_props_with_output_schema(
 /// Two-pass O(N) analysis precomputing which CTE definitions in each `WithCtes`
 /// node are reachable from the preserved side of a fallible outer/semi/anti/ASOF join,
 /// plus precomputed per-node infallibility keyed by stable heap address.
+#[derive(Default)]
 pub struct CteBlockAnalysis {
     blocked_by_with: HashMap<usize, HashSet<u64>>,
     node_safe: HashMap<usize, bool>,
@@ -1001,13 +1002,7 @@ impl CteBlockAnalysis {
     pub fn analyze_with_memo(root: &LogicalPlan, root_id: PlanId, memo: &mut PlanMemo) -> Self {
         let features = memo.features_of(root_id);
         if !features.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)) {
-            return Self {
-                blocked_by_with: HashMap::new(),
-                node_safe: HashMap::new(),
-                cross_eq_cache: HashMap::new(),
-                bounds: BoundsCache::default(),
-                schema_lens: HashMap::new(),
-            };
+            return Self::default();
         }
         let empty_env = CteEnv::empty();
         let mut walker = CteAnalysisWalker {
@@ -1022,10 +1017,7 @@ impl CteBlockAnalysis {
         }
         Self {
             blocked_by_with: walker.blocked_by_with,
-            node_safe: HashMap::new(),
-            cross_eq_cache: HashMap::new(),
-            bounds: BoundsCache::default(),
-            schema_lens: HashMap::new(),
+            ..Self::default()
         }
     }
 

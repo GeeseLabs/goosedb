@@ -1529,11 +1529,8 @@ fn right_deep_left_semi_chain_stays_linear() {
     let (nc2, _) = goose_optimizer::test_utils::predicate_pushdown::PredicatePushdown
         .optimize(nc1)
         .unwrap();
-    let (nc3, _) = goose_optimizer::test_utils::cte::SharedCteFilters
-        .optimize(nc2)
-        .unwrap();
     let _ = goose_optimizer::test_utils::cte::InlineCte
-        .optimize(nc3)
+        .optimize(nc2)
         .unwrap();
 
     // 250-outer-CTE WithCtes where EACH outer definition wraps a nested WithCtes

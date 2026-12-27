@@ -67,7 +67,6 @@ pub(crate) const SUBTREE_EQUIV_INV: u8 = 7;
 pub(crate) const SUBTREE_EXISTENTIAL_TRUE: u8 = 8;
 pub(crate) const SUBTREE_EXISTENTIAL_FALSE: u8 = 9;
 pub(crate) const SUBTREE_PRUNE_ALL: u8 = 11;
-pub(crate) const SUBTREE_SHARED_CTE_FILTERS: u8 = 13;
 pub(crate) const SUBTREE_FUSE_AGGREGATES: u8 = 14;
 
 pub(crate) const FACT_INFALLIBLE: u8 = 1;
@@ -89,9 +88,9 @@ pub enum BuiltinRuleId {
     JoinReductions,
     EquivalencePropagation,
     PredicatePushdown,
-    SharedCteFilters,
     WindowTopNPushdown,
     ProjectionPruning,
+    PostLayoutPruning,
     ExistentialSelfJoin,
     LimitPushdown,
     RedundantElimination,
@@ -99,7 +98,6 @@ pub enum BuiltinRuleId {
     IntersectInputs,
     PreReorderCommonSubplans,
     CommonSubplans,
-    NarrowJoinProject,
     EagerDistinctPushdown,
     JoinReorder,
     ReorderWindows,
@@ -117,7 +115,6 @@ impl BuiltinRuleId {
             Self::JoinReductions => 7,
             Self::EquivalencePropagation => 8,
             Self::PredicatePushdown => 9,
-            Self::SharedCteFilters => 10,
             Self::WindowTopNPushdown => 11,
             Self::ProjectionPruning => 12,
             Self::ExistentialSelfJoin => 13,
@@ -127,7 +124,7 @@ impl BuiltinRuleId {
             Self::IntersectInputs => 17,
             Self::PreReorderCommonSubplans => 18,
             Self::CommonSubplans => 19,
-            Self::NarrowJoinProject => 21,
+            Self::PostLayoutPruning => 21,
             Self::EagerDistinctPushdown => 22,
             Self::JoinReorder => 23,
             Self::ReorderWindows => 25,
@@ -145,7 +142,7 @@ impl BuiltinRuleId {
             return true;
         }
         match self {
-            Self::InlineCte | Self::SharedCteFilters => features.intersects(PlanFeatures::HAS_CTE),
+            Self::InlineCte => features.intersects(PlanFeatures::HAS_CTE),
             Self::WindowTopNPushdown | Self::ReorderWindows => {
                 features.intersects(PlanFeatures::HAS_WINDOW)
             }
@@ -159,7 +156,6 @@ impl BuiltinRuleId {
             Self::JoinReductions
             | Self::ExistentialSelfJoin
             | Self::IntersectInputs
-            | Self::NarrowJoinProject
             | Self::JoinReorder => features.intersects(PlanFeatures::HAS_JOIN),
             Self::PredicatePushdown => features
                 .intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION)),
@@ -173,6 +169,7 @@ impl BuiltinRuleId {
             | Self::Canonicalize
             | Self::EquivalencePropagation
             | Self::ProjectionPruning
+            | Self::PostLayoutPruning
             | Self::RedundantElimination
             | Self::PreReorderCommonSubplans
             | Self::CommonSubplans => true,
@@ -334,18 +331,16 @@ const PRE_REORDER_STRUCTURAL_RULES: &[&dyn OptimizerRule] = &[
     &PRE_REORDER_COMMON_SUBPLANS,
 ];
 
-const PRE_REORDER_NARROW_RULES: &[&dyn OptimizerRule] =
-    &[&ProjectionPruning, &RedundantElimination];
+const NARROW_RULES: &[&dyn OptimizerRule] = &[&ProjectionPruning, &RedundantElimination];
 
 const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[&rules::join_reductions::JoinReductions];
 
 const POST_LAYOUT_CTE_RULES: &[&dyn OptimizerRule] = &[&POST_LAYOUT_COMMON_SUBPLANS];
 
-const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] =
-    &[&ProjectionPruning, &RedundantElimination];
-
-const POST_LAYOUT_NARROW_JOIN_PROJECT: &[&dyn OptimizerRule] =
-    &[&rules::narrow_join_project::NarrowJoinProject];
+const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
+    &rules::projection_pruning::PostLayoutPruning,
+    &RedundantElimination,
+];
 
 const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
@@ -390,7 +385,6 @@ impl Optimizer {
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),
                 Box::new(PredicatePushdown),
-                Box::new(rules::shared_cte_filters::SharedCteFilters),
                 Box::new(rules::WindowTopNPushdown),
                 Box::new(rules::ReorderWindows),
                 Box::new(ProjectionPruning),
@@ -439,7 +433,7 @@ impl Optimizer {
             for rule in PRE_REORDER_STRUCTURAL_RULES {
                 push(rule.name());
             }
-            for rule in PRE_REORDER_NARROW_RULES {
+            for rule in NARROW_RULES {
                 push(rule.name());
             }
             push(JoinReorder::NAME);
@@ -447,9 +441,6 @@ impl Optimizer {
                 push(rule.name());
             }
             for rule in POST_LAYOUT_NARROW_RULES {
-                push(rule.name());
-            }
-            for rule in POST_LAYOUT_NARROW_JOIN_PROJECT {
                 push(rule.name());
             }
             for rule in POST_LAYOUT_EAGER_DISTINCT {
@@ -1034,7 +1025,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
             let (next, _, _, halted) = self.apply_rules(
                 plan,
                 &mut current_id,
-                PRE_REORDER_NARROW_RULES,
+                NARROW_RULES,
                 OptimizerStage::PreReorder,
                 next_iter,
             )?;
@@ -1180,7 +1171,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                         let (next, _, _, halted) = self.apply_rules(
                             plan,
                             &mut current_id,
-                            POST_LAYOUT_NARROW_RULES,
+                            NARROW_RULES,
                             OptimizerStage::PostReorder,
                             next_iter,
                         )?;
@@ -1213,7 +1204,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 if halted {
                     return Ok((plan, true));
                 }
-                let (next, _, _, halted) = self.apply_rules(
+                let (next, narrow_changed, _, halted) = self.apply_rules(
                     plan,
                     &mut current_id,
                     POST_LAYOUT_NARROW_RULES,
@@ -1223,30 +1214,6 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                 plan = next;
                 if halted {
                     return Ok((plan, true));
-                }
-                let (next, narrow_changed, _, halted) = self.apply_rules(
-                    plan,
-                    &mut current_id,
-                    POST_LAYOUT_NARROW_JOIN_PROJECT,
-                    OptimizerStage::PostLayout,
-                    layout_iter,
-                )?;
-                plan = next;
-                if halted {
-                    return Ok((plan, true));
-                }
-                if narrow_changed {
-                    let (next, _, _, halted) = self.apply_rules(
-                        plan,
-                        &mut current_id,
-                        POST_LAYOUT_NARROW_RULES,
-                        OptimizerStage::PostLayout,
-                        layout_iter,
-                    )?;
-                    plan = next;
-                    if halted {
-                        return Ok((plan, true));
-                    }
                 }
                 let (next, eager_changed, _, halted) = self.apply_rules(
                     plan,
@@ -1270,7 +1237,7 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
                     let (next, _, _, halted) = self.apply_rules(
                         plan,
                         &mut current_id,
-                        POST_LAYOUT_NARROW_RULES,
+                        NARROW_RULES,
                         OptimizerStage::PostLayout,
                         next_iter,
                     )?;

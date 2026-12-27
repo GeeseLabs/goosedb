@@ -329,7 +329,7 @@ fn normalize_numbered_prefix(tree: String, prefix: &str) -> String {
 }
 
 fn normalize_snapshot_plan(tree: String) -> String {
-    // `NarrowJoinProject` names pushed columns `__narrow_<ColumnId>` and `__narrow_or_<ColumnId>`,
+    // `ProjectionPruning` names pushed columns `__narrow_<ColumnId>` and `__narrow_or_<ColumnId>`,
     // which depend on process-global ColumnId allocation across parallel tests.
     let tree = normalize_numbered_prefix(tree, "__narrow_or_");
     normalize_numbered_prefix(tree, "__narrow_")
@@ -1309,53 +1309,6 @@ ORDER BY id NULLS LAST",
 }
 
 #[test]
-fn rule_narrow_join_project() {
-    let ctx = rule_fixture_ctx_with_stats();
-    run_rule_suite(
-        &ctx,
-        "NarrowJoinProject",
-        "narrow_join_project",
-        &[
-            RuleCase {
-                name: "positive_narrows_wide_build_side_decimal_payload",
-                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
-FROM rep_fact r
-JOIN uniq_keys u ON r.k = u.id
-ORDER BY r.k, combined_a",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_pre_evaluates_single_side_filter_disjunction",
-                sql: "SELECT r.k, u.id
-FROM rep_fact r
-JOIN uniq_keys u ON r.k = u.id
-WHERE (r.flag = 1 AND r.amt1 > 200)
-   OR (r.flag = 0 AND r.amt2 > 100)
-   OR (u.a1 > 100 AND u.a2 > 25)
-ORDER BY r.k, u.id",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "negative_left_join_not_narrowed",
-                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
-FROM rep_fact r
-LEFT JOIN uniq_keys u ON r.k = u.id
-ORDER BY r.k NULLS LAST, combined_a NULLS LAST",
-                expect_fired: false,
-            },
-            RuleCase {
-                name: "negative_cross_side_expression_not_narrowed",
-                sql: "SELECT r.k, r.amt1 + u.a1 AS cross_sum
-FROM rep_fact r
-JOIN uniq_keys u ON r.k = u.id
-ORDER BY r.k, cross_sum",
-                expect_fired: false,
-            },
-        ],
-    );
-}
-
-#[test]
 fn rule_constant_folding() {
     let ctx = rule_fixture_ctx();
     run_rule_suite(
@@ -1724,6 +1677,41 @@ JOIN null_only b ON a.id = b.id
 ORDER BY a.id",
                 expect_fired: false,
             },
+            RuleCase {
+                name: "positive_narrows_wide_build_side_decimal_payload",
+                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k, combined_a",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_pre_evaluates_single_side_filter_disjunction",
+                sql: "SELECT r.k, u.id
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+WHERE (r.flag = 1 AND r.amt1 > 200)
+   OR (r.flag = 0 AND r.amt2 > 100)
+   OR (u.a1 > 100 AND u.a2 > 25)
+ORDER BY r.k, u.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_left_join_not_narrowed",
+                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
+FROM rep_fact r
+LEFT JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k NULLS LAST, combined_a NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_cross_side_expression_not_narrowed",
+                sql: "SELECT r.k, r.amt1 + u.a1 AS cross_sum
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k, cross_sum",
+                expect_fired: true,
+            },
         ],
     );
 }
@@ -1852,98 +1840,6 @@ ORDER BY a.k",
 }
 
 #[test]
-fn rule_shared_cte_filters() {
-    let ctx = rule_fixture_ctx();
-    run_rule_suite(
-        &ctx,
-        "SharedCteFilters",
-        "shared_cte_filters",
-        &[
-            RuleCase {
-                name: "positive_push_common_filter_into_shared_non_materialized_cte",
-                sql: "WITH s AS (
-  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
-)
-SELECT a.k, a.total, b.total AS b_total
-FROM s a
-JOIN s b ON a.k = b.k
-WHERE a.k IN (1, 2) AND b.k IN (1, 2)
-ORDER BY a.k",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_push_common_filter_into_infallible_materialized_cte",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
-)
-SELECT a.k, a.cnt, b.cnt AS b_cnt
-FROM s a
-JOIN s b ON a.k = b.k
-WHERE a.k IN (1, 2) AND b.k IN (1, 2)
-ORDER BY a.k",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_push_disjunction_of_consumer_filters_into_cte",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
-)
-SELECT k, cnt FROM s WHERE k = 1
-UNION ALL
-SELECT k, cnt FROM s WHERE k = 2
-ORDER BY k",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_push_disjoint_range_filters_into_shared_cte",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT id, val FROM metrics
-)
-SELECT id, val FROM s WHERE id <= 2
-UNION ALL
-SELECT id, val FROM s WHERE id >= 4
-ORDER BY id",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "negative_unfiltered_consumer_blocks_shared_cte_filter",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
-)
-SELECT k, cnt FROM s WHERE k = 1
-UNION ALL
-SELECT k, cnt FROM s
-ORDER BY k NULLS LAST, cnt NULLS LAST",
-                expect_fired: false,
-            },
-            RuleCase {
-                name: "negative_fallible_materialized_producer_acts_as_error_fence",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
-)
-SELECT a.k, a.total, b.total AS b_total
-FROM s a
-JOIN s b ON a.k = b.k
-WHERE a.k IN (1, 2) AND b.k IN (1, 2)
-ORDER BY a.k",
-                expect_fired: false,
-            },
-            RuleCase {
-                name: "negative_fallible_consumer_filter_blocks_shared_cte_pushdown",
-                sql: "WITH s AS MATERIALIZED (
-  SELECT id, val FROM metrics
-)
-SELECT id, val FROM s WHERE 100 % val > 0
-UNION ALL
-SELECT id, val FROM s WHERE 100 % val > 1
-ORDER BY id",
-                expect_fired: false,
-            },
-        ],
-    );
-}
-
-#[test]
 fn rule_predicate_pushdown() {
     let ctx = rule_fixture_ctx();
     run_rule_suite(
@@ -2034,6 +1930,86 @@ FROM dim d
 LEFT JOIN fact f ON d.id = f.k
 WHERE f.qty IS NULL OR f.qty > 10
 ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "positive_push_common_filter_into_shared_non_materialized_cte",
+                sql: "WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_common_filter_into_infallible_materialized_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT a.k, a.cnt, b.cnt AS b_cnt
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_disjunction_of_consumer_filters_into_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s WHERE k = 2
+ORDER BY k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_disjoint_range_filters_into_shared_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE id <= 2
+UNION ALL
+SELECT id, val FROM s WHERE id >= 4
+ORDER BY id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_unfiltered_consumer_blocks_shared_cte_filter",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s
+ORDER BY k NULLS LAST, cnt NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_fallible_materialized_producer_acts_as_error_fence",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_fallible_consumer_filter_blocks_shared_cte_pushdown",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE 100 % val > 0
+UNION ALL
+SELECT id, val FROM s WHERE 100 % val > 1
+ORDER BY id",
                 expect_fired: false,
             },
         ],
@@ -2391,7 +2367,6 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("JoinReductions", "join_reductions"),
     ("EquivalencePropagation", "equivalence_propagation"),
     ("PredicatePushdown", "predicate_pushdown"),
-    ("SharedCteFilters", "shared_cte_filters"),
     ("WindowTopNPushdown", "window_topn_pushdown"),
     ("ReorderWindows", "reorder_windows"),
     ("ProjectionPruning", "projection_pruning"),
@@ -2402,7 +2377,6 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("IntersectInputs", "intersect_inputs"),
     ("CommonSubplans", "common_subplans"),
     ("JoinReorder", "join_reorder"),
-    ("NarrowJoinProject", "narrow_join_project"),
     ("EagerDistinctPushdown", "eager_distinct_pushdown"),
 ];
 

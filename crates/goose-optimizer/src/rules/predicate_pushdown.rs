@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cte;
 mod factor;
 mod implied;
 mod push;
@@ -56,7 +57,8 @@ use crate::support::offset;
 
 /// Pushes predicates down through `Project`, `Aggregate` (group keys only),
 /// `Join` (respecting outer-join semantics and extracting equijoin keys), and into
-/// `TableScan.filters`.
+/// `TableScan.filters`. A shared CTE definition receives the disjunction of its consumers'
+/// predicates.
 pub struct PredicatePushdown;
 
 impl OptimizerRule for PredicatePushdown {
@@ -235,11 +237,10 @@ pub(super) fn push_in_scope(
         let outcome = (|| -> Result<WithCtesOutcome, IrError> {
             // Re-evaluating an outer definition under a shadowed ID could
             // substitute a different producer into its bounds proof.
-            let mut definitions = if ctes.iter().any(|def| definitions.contains_key(&def.id)) {
-                HashMap::new()
-            } else {
-                definitions.clone()
-            };
+            let shadowed = ctes.iter().any(|def| definitions.contains_key(&def.id));
+            let empty = HashMap::new();
+            let enclosing = if shadowed { &empty } else { definitions };
+            let mut definitions = enclosing.clone();
             let mut changed = false;
             let mut safe = true;
             let mut struct_safe_all = true;
@@ -249,6 +250,7 @@ pub(super) fn push_in_scope(
                 Vec::with_capacity(num_ctes);
             let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
             let mut all_cids = true;
+            let mut states = Vec::with_capacity(num_ctes);
             for (i, def) in ctes.iter_mut().enumerate() {
                 let prev = ctx.scope.remove(&def.id);
                 undo.push((def.id, prev));
@@ -299,7 +301,11 @@ pub(super) fn push_in_scope(
                     ctx.memo
                         .extend_scope(cur_scope_id, def.id, def_new_id, def_scope_id);
                 env_defs.push((def.id, def_new_id, def_scope_id, &def.plan));
-                new_cids.push(def_new_id);
+                states.push(cte::Definition {
+                    id: def_new_id,
+                    scope: def_scope_id,
+                    allow_inverse: cte_inv,
+                });
                 definitions.insert(def.id, &def.plan);
                 let mut props = out.props.expect("producer facts");
                 props.infallible |= out.safe;
@@ -332,6 +338,16 @@ pub(super) fn push_in_scope(
                 },
             )?;
             **body = body_out.plan.data;
+            drop(body_env);
+            let restricted = cte::restrict_definitions(
+                ctes,
+                &mut states,
+                (body, body_out.out_id),
+                enclosing,
+                ctx,
+                env,
+            )?;
+            new_cids.extend(states.iter().map(|s| s.id));
             if let Some(bid) = body_out.out_id {
                 new_cids.push(bid);
             } else {
@@ -344,7 +360,7 @@ pub(super) fn push_in_scope(
                 p
             });
             Ok((
-                changed || body_out.plan.transformed,
+                changed || body_out.plan.transformed || restricted,
                 total_safe,
                 total_struct_safe,
                 body_props,
@@ -988,6 +1004,10 @@ fn push_node(
     }
 }
 
+#[cfg(feature = "test-utils")]
+pub(crate) use cte::MAX_CTE_PREDICATE_NODES;
+#[cfg(feature = "test-utils")]
+pub(crate) use cte::expr_node_count;
 pub(crate) use factor::factor_common_conjuncts;
 pub(crate) use factor::factor_predicate;
 use implied::legacy_join_side;
@@ -997,6 +1017,7 @@ pub(crate) use push::is_cross_side_in_join;
 use push::push_filter_through;
 pub(crate) use safety::MAX_PROJECTED_PREDICATE_BYTES;
 pub(crate) use safety::MAX_SUBSTITUTED_PREDICATE_NODES;
+#[cfg(feature = "test-utils")]
 pub(crate) use safety::existing_filter_nodes;
 pub(crate) use safety::expr_is_total_for_filter;
 use safety::legacy_key_sets;
@@ -1005,11 +1026,9 @@ pub(crate) use safety::normalize_predicate;
 pub(crate) use safety::partition_filter;
 pub(crate) use safety::predicate_bytes;
 pub(crate) use safety::project_siblings_infallible;
-pub(crate) use safety::rejected_constants;
 #[cfg(feature = "test-utils")]
 pub(crate) use safety::respects_value_equality;
 pub(crate) use safety::schema_has_unique_legacy_keys;
-pub(crate) use safety::substitute_columns;
 #[cfg(feature = "test-utils")]
 pub(crate) use safety::unnest_arg_is_safe_array;
 
@@ -1057,6 +1076,10 @@ use types::PartitionKeys;
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_counters {
     std::thread_local! {
+        pub static TEST_CTE_COLLECT_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub static TEST_CTE_DEDUP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub static TEST_CTE_REBOUND_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub static TEST_CTE_SITE_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_JOIN_OUTPUT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_SUBSTITUTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_UNION_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
