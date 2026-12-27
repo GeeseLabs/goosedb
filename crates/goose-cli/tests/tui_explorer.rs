@@ -41,7 +41,7 @@ fn new_app() -> (WorkbenchApp, Arc<LocalSql>) {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let local = LocalSql::new(&db).unwrap();
     let snapshot = local.catalog_snapshot();
-    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     settings.editor.history_file = None;
     let app = WorkbenchApp::new(
         "local:memory/default".to_owned(),

@@ -67,7 +67,7 @@ impl ResolvedUiConfig {
             fields.push("execution.memory_limit".into());
         }
         if next.scratch_dir != self.scratch_dir {
-            fields.push("server.scratch_dir".into());
+            fields.push("execution.scratch_dir".into());
         }
         fields
     }
@@ -82,7 +82,7 @@ pub fn resolve_ui_config(
         resolve_memory_limit_bytes(args.memory_limit, file.execution.memory_limit, 1)?;
     let scratch_dir = resolve_scratch_dir(
         args.scratch_dir.as_deref(),
-        file.server.scratch_dir.as_deref(),
+        file.execution.scratch_dir.as_deref(),
     );
     let read_only = config::resolve_bool_env(
         args.read_only,
@@ -207,7 +207,7 @@ fn has_desktop_session() -> bool {
     }
 }
 
-fn try_open_browser(url: &str) -> Option<Child> {
+pub(crate) fn try_open_browser(url: &str) -> Option<Child> {
     if !has_desktop_session() {
         return None;
     }

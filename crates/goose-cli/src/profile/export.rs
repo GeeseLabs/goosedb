@@ -118,12 +118,41 @@ pub(crate) fn is_ndjson_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
 }
 
-pub(crate) fn validate_html_path(path: &Path) -> Result<(), &'static str> {
-    if path.extension().and_then(|e| e.to_str()) == Some("html") || is_ndjson_path(path) {
+pub(crate) fn is_json_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+pub(crate) fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+pub(crate) fn validate_profile_export_path(path: &Path) -> Result<(), &'static str> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+        || is_json_path(path)
+        || is_ndjson_path(path)
+        || is_svg_path(path)
+    {
         Ok(())
     } else {
-        Err("live operator reports require a .html or .gprof.jsonl destination")
+        Err("profile export requires a .json, .gprof.jsonl, .html, or .svg destination")
     }
+}
+
+pub(crate) fn validate_html_path(path: &Path) -> Result<(), &'static str> {
+    validate_profile_export_path(path)
+}
+
+fn write_json_report(path: &Path, report: &Report) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    serde_json::to_writer_pretty(&mut file, report).map_err(io::Error::other)?;
+    writeln!(file)
 }
 
 pub(crate) fn operator_report(
@@ -143,6 +172,9 @@ pub(crate) fn operator_report(
         sql: (!no_sql).then(|| sql.to_owned()),
         ..Report::default()
     };
+    if is_json_path(path) {
+        return write_json_report(path, &report);
+    }
     if is_ndjson_path(path) {
         let routing_mode = match result.routing_mode {
             goose_control::RoutingMode::LocalScaleUp => "local",
@@ -151,7 +183,7 @@ pub(crate) fn operator_report(
         let doc = report_to_profile_v1(&report, no_sql, Some(routing_mode), Some(sql))?;
         return write_ndjson(path, &doc, profile_v1::DEFAULT_MAX_BYTES);
     }
-    write_report(path, report, false)
+    write_report(path, report, is_svg_path(path))
 }
 
 pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
@@ -165,18 +197,29 @@ pub(crate) fn from_capture_with_budget(
     max_bytes: usize,
 ) -> io::Result<()> {
     let want_ndjson = is_ndjson_path(path);
-    let svg = match path.extension().and_then(|e| e.to_str()) {
-        Some("html") => false,
+    let want_json = is_json_path(path);
+    let svg = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "jsonl" | "json") => false,
         Some("svg") => true,
-        Some("jsonl") => false,
         _ => {
             return Err(io::Error::other(
-                "choose a .html report, .gprof.jsonl profile, or .svg preview destination",
+                "choose a .json, .gprof.jsonl, .html, or .svg destination",
             ));
         }
     };
     if dir.is_file() {
         return from_ndjson_file(dir, path, no_sql, want_ndjson, svg, max_bytes);
+    }
+    if dir.join("cpu.json").is_file()
+        && !dir.join("sample-window.json").is_file()
+        && dir.join("profile.json").is_file()
+    {
+        let _ = crate::profile::samples::clip(dir);
     }
     // Local captures can predate the kind field. Keep their validation path intact.
     if !dir.join("trace.json").exists() {
@@ -193,7 +236,7 @@ pub(crate) fn from_capture_with_budget(
         {
             if svg {
                 return Err(io::Error::other(
-                    "distributed captures support .html and .gprof.jsonl export",
+                    "distributed captures support .json, .html, and .gprof.jsonl export",
                 ));
             }
             if let Some(root) = &mut remote.operators {
@@ -207,6 +250,9 @@ pub(crate) fn from_capture_with_budget(
                 profile: remote.operators,
                 ..Default::default()
             };
+            if want_json {
+                return write_json_report(path, &report);
+            }
             if want_ndjson {
                 let raw_sql = capture_sql(dir, false)?;
                 let doc =
@@ -283,6 +329,9 @@ pub(crate) fn from_capture_with_budget(
         dropped_intervals,
         window_us,
     };
+    if want_json {
+        return write_json_report(path, &report);
+    }
     if want_ndjson {
         let raw_sql = capture_sql(dir, false)?;
         let doc = report_to_profile_v1(&report, no_sql, Some("local"), raw_sql.as_deref())?;

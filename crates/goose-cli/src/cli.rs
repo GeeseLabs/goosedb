@@ -27,9 +27,6 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
-pub use self::cluster_args::ConfigCommand;
-pub use self::cluster_args::ConfigExportArgs;
-pub use self::cluster_args::ConfigExportFormat;
 pub use self::cluster_args::FlockCommand;
 pub use self::cluster_args::JobArgs;
 pub use self::cluster_args::JobCommand;
@@ -47,6 +44,7 @@ pub use self::shorthand::parse_cli_from;
 pub(crate) use self::shorthand::preview_row_limit;
 pub(crate) use self::shorthand::render_dir_inventory;
 pub use self::sql_args::CopyArgs;
+pub use self::sql_args::CopyFormat;
 pub use self::sql_args::ExploreTarget;
 pub use self::sql_args::InputFormatArg;
 pub use self::sql_args::SqlArgs;
@@ -112,8 +110,9 @@ impl LogFormatArg {
   goose data.parquet                                          # preview file (TUI explorer on TTY)
   cat events.jsonl | goose "FROM _ WHERE latency_ms > 20"     # auto-sniff piped stdin as `_`
   goose "FROM sample.tpch.orders GROUP BY o_orderstatus AGGREGATE count() AS n"
+  goose --perf --perf-out profile.html "CALL sample_query('tpch', 6)"
   goose inspect data.parquet --sample 5                       # schema, stats & top values
-  goose convert raw.csv clean.parquet --compression zstd      # zero-SQL format conversion
+  goose copy raw.csv clean.parquet --compression zstd         # file/table/stdio copy & conversion
   goose diff before.parquet after.parquet --key id            # schema, summary & row diff
   goose mcp -w Goosefile.toml                                 # MCP 2025-03-26 stdio server
   goose ui                                                    # local Web Console on 127.0.0.1
@@ -136,37 +135,30 @@ pub enum Command {
     Mcp(crate::mcp::Options),
     /// Inspect a local file, directory, stdin (`-`), or workspace relation
     Inspect(crate::inspect::Inspect),
-    /// Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` files or stdio
-    Convert(crate::convert::ConvertArgs),
     /// Compare schemas, summaries, and rows across two files, URIs, or relations
     Diff(crate::diff::DiffArgs),
-    /// Copy a local file or stdin into a local or remote table
+    /// Copy or convert between files, remote URIs, tables, and stdio (`-`)
     Copy(Box<CopyArgs>),
     /// Generate shell completion scripts for bash, zsh, fish, or powershell
     Completions(crate::completions::CompletionsArgs),
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = SQL_AFTER_HELP)]
     Sql(Box<SqlArgs>),
-    /// Measure a single local query with a timeline and CPU samples
-    Perf(crate::profile::Args),
     /// Open a zero-install local Web workbench on 127.0.0.1
     #[command(after_help = CONFIG_ORDER)]
     Ui(Box<UiArgs>),
     /// Serve SQL over HTTP with an embedded console
     #[command(after_help = CONFIG_ORDER)]
     Serve(Box<ServeArgs>),
-    /// Join a coordinator as an elastic worker
+    /// Join a coordinator as an elastic worker or manage registered workers
     #[command(after_help = CONFIG_ORDER)]
-    Worker(WorkerArgs),
+    Worker(Box<WorkerArgs>),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
     /// Manage shared local Flocks (start, inspect, stop)
     #[command(subcommand)]
     Flock(FlockCommand),
-    /// Inspect the effective client configuration
-    #[command(subcommand)]
-    Config(ConfigCommand),
-    /// Create, check, inspect, or save a Goosefile
+    /// Create, check, diff, or reload a Goosefile workspace
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
 }
@@ -180,7 +172,7 @@ pub enum TableJsonFormat {
 
 #[derive(Debug, Default, Args)]
 pub struct ConfigFiles {
-    /// Read this TOML file after the system, user and project files.
+    /// Read this TOML file after user goose.toml.
     #[arg(
         long,
         global = true,
@@ -188,12 +180,12 @@ pub struct ConfigFiles {
         help_heading = "Configuration"
     )]
     pub config: Option<PathBuf>,
-    /// Skip implicit config files. Explicit files, GOOSE_* variables and flags still apply.
+    /// Skip implicit user goose.toml. Explicit --config, GOOSE_* variables and flags still apply.
     #[arg(long, global = true, help_heading = "Configuration")]
     pub no_config: bool,
 }
 
-pub(crate) const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
+pub(crate) const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, ~/.config/goose/goose.toml, --config FILE, GOOSE_* variables and CLI flags. --no-config or GOOSE_NO_CONFIG=1 skips user goose.toml.";
 
 pub(crate) const SQL_AFTER_HELP: &str = "Examples:
   goose sql                                                   # interactive TUI REPL
@@ -201,24 +193,21 @@ pub(crate) const SQL_AFTER_HELP: &str = "Examples:
   goose sql \"FROM sample.tpch.region ORDER BY r_name\"         # run one query and exit
   cat events.jsonl | goose sql \"FROM _ WHERE status >= 500\"   # query auto-sniffed stdin
   goose sql -f report.sql --param region=EUROPE --format markdown
+  goose sql --perf --perf-out report.html \"CALL sample_query('tpch', 6)\"
 
-Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
+Configuration (later settings override earlier ones): defaults, ~/.config/goose/goose.toml, --config FILE, GOOSE_* variables and CLI flags. --no-config or GOOSE_NO_CONFIG=1 skips user goose.toml.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
-    Box,
     Table,
+    #[value(alias = "md")]
     Markdown,
-    Agent,
+    Csv,
+    Tsv,
     Json,
     #[value(alias = "ndjson")]
     Jsonl,
-    Csv,
-    Tsv,
-    Line,
-    #[value(alias = "vertical")]
-    Expanded,
 }
 
 impl<'de> Deserialize<'de> for OutputFormat {
@@ -230,10 +219,7 @@ impl<'de> Deserialize<'de> for OutputFormat {
 
 impl OutputFormat {
     pub(crate) const fn names() -> &'static [&'static str] {
-        &[
-            "box", "table", "markdown", "csv", "tsv", "json", "agent", "jsonl", "ndjson", "line",
-            "expanded", "vertical",
-        ]
+        &["table", "markdown", "csv", "tsv", "json", "jsonl"]
     }
 
     pub(crate) fn name(self) -> String {
@@ -313,14 +299,29 @@ pub struct ObjectCacheArgs {
     /// storage (NVMe). Defaults to `<scratch-dir>/cache`. Without a scratch directory, `serve`
     /// and `worker` default to `auto` and other commands use no disk cache (env:
     /// GOOSE_CACHE_DIR)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DIR")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DIR",
+        hide_short_help = true
+    )]
     pub cache_dir: Option<PathBuf>,
     /// Disk cache capacity (e.g. 1GiB, 10GiB). 0 disables the object cache even with a cache
     /// or scratch directory (env: GOOSE_CACHE_DISK)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub cache_disk: Option<ByteSize>,
     /// In-memory cache capacity (e.g. 256MiB, 2GiB; env: GOOSE_CACHE_MEMORY)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub cache_memory: Option<ByteSize>,
 }
 
@@ -331,6 +332,7 @@ pub struct ConnectionArgs {
     /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
     /// GOOSE_CONNECT)
     #[arg(
+        short = 'C',
         long,
         global = true,
         value_name = "TARGET",

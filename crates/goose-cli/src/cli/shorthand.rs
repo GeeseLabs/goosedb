@@ -29,13 +29,10 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "ui",
     "serve",
     "worker",
-    "perf",
-    "config",
     "job",
     "flock",
     "workspace",
     "inspect",
-    "convert",
     "diff",
     "completions",
     "mcp",
@@ -47,6 +44,9 @@ const BOOLEAN_OPTIONS: &[&str] = &[
     "--no-agent",
     "--no-header",
     "--no-headers",
+    "--expanded",
+    "-x",
+    "--ascii",
     "--timing",
     "--no-timing",
     "--no-workspace",
@@ -66,8 +66,8 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
     "--workspace",
     "--format",
     "--catalog",
+    "-C",
     "--connect",
-    "--url",
     "--token",
     "--token-file",
     "--config",
@@ -77,6 +77,7 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
     "--coordinator-id",
     "--max-rows",
     "--profile",
+    "--perf-out",
     "--node-size",
     "--threads",
     "--memory-limit",
@@ -95,6 +96,7 @@ const SQL_ONLY_VALUE_OPTIONS: &[&str] = &["-f", "--file", "-c", "--command"];
 
 fn is_inline_pre_subcommand_option(arg: &str) -> bool {
     (arg.starts_with("-w") && arg.len() > 2)
+        || (arg.starts_with("-C") && arg.len() > 2)
         || arg
             .split_once('=')
             .is_some_and(|(key, _)| PRE_SUBCOMMAND_VALUE_OPTIONS.contains(&key))
@@ -149,8 +151,7 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "ui" | "perf" | "inspect" | "convert" | "diff" | "completions"
-            | "copy" | "mcp" => 1,
+            "sql" | "serve" | "ui" | "inspect" | "diff" | "completions" | "copy" | "mcp" => 1,
             "worker"
                 if raw
                     .get(index + 1)
@@ -167,37 +168,18 @@ where
                     .is_some_and(|v| {
                         matches!(
                             v,
-                            "ls" | "show"
-                                | "wait"
-                                | "cancel"
-                                | "result"
-                                | "preview"
-                                | "sql"
-                                | "fetch"
+                            "ls" | "list" | "show" | "status" | "wait" | "cancel" | "result"
                         )
                     }) =>
             {
                 2
             }
             "job" => 1,
-            "config"
-                if raw
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .is_some_and(|v| matches!(v, "show" | "export")) =>
-            {
-                2
-            }
             "workspace"
                 if raw
                     .get(index + 1)
                     .and_then(|v| v.to_str())
-                    .is_some_and(|v| {
-                        matches!(
-                            v,
-                            "init" | "check" | "save" | "plan" | "diff" | "schema" | "reload"
-                        )
-                    }) =>
+                    .is_some_and(|v| matches!(v, "init" | "check" | "diff" | "reload")) =>
             {
                 2
             }

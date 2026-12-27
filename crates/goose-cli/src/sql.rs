@@ -35,9 +35,9 @@ use self::connection::Connection;
 pub(crate) use self::connection::connection_words;
 #[cfg(feature = "test-utils")]
 pub use self::connection::open_connection_cancellable;
-pub(crate) use self::copy_upload::copy;
 use self::copy_upload::describe_remote_column_types;
 use self::copy_upload::input_file;
+pub(crate) use self::copy_upload::input_format as copy_upload_input_format;
 use self::copy_upload::input_format;
 use self::copy_upload::parse_inputs;
 use self::copy_upload::release;
@@ -58,14 +58,18 @@ use crate::stdin_sniff;
 use crate::workspace;
 
 pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
-    run_sql(args, None, None).await
+    run_sql_with_upload(args, None, None).await
 }
 
-async fn run_sql(
+pub(crate) async fn run_sql_with_upload(
     args: SqlArgs,
     format: Option<&str>,
     copy_append_target: Option<&str>,
 ) -> exn::Result<(), CliError> {
+    if let Some(ref perf_out) = args.perf_out {
+        crate::profile::export::validate_profile_export_path(perf_out)
+            .map_err(CliError::invalid_arg)?;
+    }
     let stdin_inputs = args.inputs.iter().filter(|s| s.ends_with("=-")).count();
     if stdin_inputs > 1
         || (stdin_inputs == 1
@@ -232,14 +236,15 @@ async fn run_sql(
         return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
     let mut mode = repl::ReplSettings::new(settings.format, args.explain, args.perf, interactive);
+    mode.render.ascii = settings.ascii;
     mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
     mode.render.agent_table = settings.agent_table;
+    mode.render.null_value = settings.null_value.clone();
+    mode.render.profile_export = args.perf_out.clone();
     if let Some(max_rows) = settings.max_rows {
         mode.render.max_rows = max_rows;
-    } else if settings.agent_table
-        || (settings.agent_mode && settings.format != crate::cli::OutputFormat::Agent)
-    {
+    } else if settings.agent_table || settings.agent_mode {
         mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
     if let Some(dir) = &args.options.common.scratch_dir {
@@ -247,6 +252,7 @@ async fn run_sql(
             Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
     }
     mode.timer = settings.timing;
+    mode.ai_cmd = settings.ai_cmd.clone();
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
     mode.render.expanded = settings.expanded;
@@ -557,7 +563,7 @@ async fn run_sql(
                     && !settings.agent_mode
                     && stdout_is_tty
                 {
-                    mode.render.format = crate::cli::OutputFormat::Box;
+                    mode.render.format = crate::cli::OutputFormat::Table;
                 }
                 if !mode.render.agent_mode {
                     stdin_hint = Some(format!(
@@ -569,6 +575,12 @@ async fn run_sql(
                 _staged_stdin = Some(staged);
             }
         }
+    }
+
+    if let Some(stage_mode) = settings.stage_execution_mode
+        && spec.defaults.stage_execution_mode.is_none()
+    {
+        spec.defaults.stage_execution_mode = Some(stage_mode.as_str().to_owned());
     }
 
     run_local_sql(LocalSqlConfig {
@@ -584,6 +596,8 @@ async fn run_sql(
         threads: settings.threads,
         memory_limit: settings.memory_limit,
         cache: settings.cache,
+        timeout: settings.timeout,
+        max_scan_bytes: settings.max_scan_bytes,
         mode,
         tui_startup,
     })
@@ -676,6 +690,8 @@ struct LocalSqlConfig {
     threads: usize,
     memory_limit: Option<usize>,
     cache: goose_io::CacheSettings,
+    timeout: Option<std::time::Duration>,
+    max_scan_bytes: Option<u64>,
     mode: repl::ReplSettings,
     tui_startup: crate::tui::TuiStartupMode,
 }
@@ -705,25 +721,31 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         db_opts.memory_limit_bytes = memory_limit_bytes;
         let db = Database::open(cfg.warehouse.as_deref().unwrap_or(":memory:"), db_opts)
             .map_err(CliError::from_dataframe)?;
-        let local = LocalSql::new_with_posture(&db, cfg.posture)?;
+        let local = LocalSql::new_with_posture_and_timeout(&db, cfg.posture, cfg.timeout)?;
+        let _scan_budget = goose_vector::ScanByteBudget::new(cfg.max_scan_bytes).enter();
         local
             .session
             .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
         if let Some(script) = cfg.script {
             let stdout = io::stdout();
-            let options = crate::output::RenderOptions {
+            let mut options = crate::output::RenderOptions {
                 terminal: stdout.is_terminal(),
                 ..cfg.mode.render.clone()
             };
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
             let statements = split_sql_statement_ranges(&script);
-            let capture = crate::profile::capture_path();
-            if capture.is_some() && statements.len() != 1 {
+            let env_capture = crate::profile::capture_path();
+            if env_capture.is_some() && statements.len() != 1 {
                 exn::bail!(CliError::invalid_arg(
                     "profiling requires one SQL statement"
                 ));
             }
+            let inline_perf_out = if env_capture.is_none() && statements.len() == 1 {
+                options.profile_export.take()
+            } else {
+                None
+            };
             for range in statements {
                 let sql = &script[range.clone()];
                 if local.edit_workspace(sql, &mut out)? {
@@ -733,10 +755,14 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     .remote(sql)
                     .map_err(|e| CliError::at_source(e, &script, range.clone(), &cfg.source_name))?
                 {
+                    let mut remote_mode = cfg.mode.clone();
+                    if let Some(ref dest) = inline_perf_out {
+                        remote_mode.render.profile_export = Some(dest.clone());
+                    }
                     let elapsed = tokio::runtime::Handle::current()
                         .block_on(remote.query_timed(
                             &remote_sql,
-                            &cfg.mode,
+                            &remote_mode,
                             &mut out,
                             Some(&mut interrupt),
                         ))
@@ -746,11 +772,26 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     cfg.mode.report_time(elapsed)?;
                     continue;
                 }
-                if capture.is_some() {
-                    crate::profile::start().map_err(CliError::internal)?;
-                }
+                let inline_capture_dir = if inline_perf_out.is_some() {
+                    Some(
+                        tempfile::Builder::new()
+                            .prefix("goose-perf-")
+                            .tempdir()
+                            .map_err(repl::output_error)?,
+                    )
+                } else {
+                    None
+                };
+                let active_capture = env_capture
+                    .as_deref()
+                    .or_else(|| inline_capture_dir.as_ref().map(|d| d.path()));
+                let started_capture = if active_capture.is_some() {
+                    crate::profile::start().is_ok()
+                } else {
+                    false
+                };
                 let result = local.execute_interruptible(sql, &cfg.mode, &mut interrupt);
-                if let Some(path) = &capture {
+                if let Some(path) = active_capture.filter(|_| started_capture) {
                     crate::profile::finish(
                         path,
                         result
@@ -763,11 +804,38 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 }
                 let result =
                     result.map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
-                if let Some(path) = capture
+                if let Some(path) = env_capture
                     .as_ref()
                     .filter(|_| global.env_var("GOOSE_PROFILE_SAVE_SQL").as_deref() == Some("1"))
                 {
                     std::fs::write(path.join("query.sql"), sql).map_err(repl::output_error)?;
+                }
+                if let Some(dest) = inline_perf_out.as_deref() {
+                    if let Some(cap_dir) = inline_capture_dir.as_ref().filter(|_| started_capture) {
+                        std::fs::write(cap_dir.path().join("query.sql"), sql)
+                            .map_err(repl::output_error)?;
+                        let capture_meta = serde_json::json!({
+                            "capture_id": crate::profile::capture_id(),
+                            "profile": &result.profile,
+                        });
+                        serde_json::to_writer(
+                            std::fs::File::create(cap_dir.path().join("result.json"))
+                                .map_err(repl::output_error)?,
+                            &capture_meta,
+                        )
+                        .map_err(|e| CliError::internal(e.to_string()))?;
+                        crate::profile::export::from_capture(cap_dir.path(), dest, options.no_sql)
+                            .map_err(repl::output_error)?;
+                    } else {
+                        crate::profile::export::operator_report(dest, &result, sql, options.no_sql)
+                            .map_err(repl::output_error)?;
+                    }
+                    if !options.agent_mode {
+                        crate::output::stderr_line(format_args!(
+                            "Exported profile report: {}",
+                            dest.display()
+                        ))?;
+                    }
                 }
                 options
                     .render_and_export(

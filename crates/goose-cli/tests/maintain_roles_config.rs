@@ -19,13 +19,13 @@ use goose_io::auth::Principal;
 #[test]
 fn catalog_access_policy_parses_maintain_roles_independently_of_writers() {
     let text = r#"
-[access.catalogs.lake]
+[auth.catalogs.lake]
 allow_roles = ["analyst"]
 maintain_roles = ["compactor"]
 write_roles = ["engineer"]
 "#;
     let file: api::config::ServerConfigFile = toml::from_str(text).unwrap();
-    let policy = api::config::load_access_policy(&file.access)
+    let policy = api::config::load_access_policy(&file.auth)
         .unwrap()
         .unwrap();
 
@@ -54,12 +54,12 @@ write_roles = ["engineer"]
 
     // Omitting maintain_roles while explicitly setting write_roles = [] grants no maintain access.
     let ro_text = r#"
-[access.catalogs.archive]
+[auth.catalogs.archive]
 allow_roles = ["analyst"]
 write_roles = []
 "#;
     let ro_file: api::config::ServerConfigFile = toml::from_str(ro_text).unwrap();
-    let ro_policy = api::config::load_access_policy(&ro_file.access)
+    let ro_policy = api::config::load_access_policy(&ro_file.auth)
         .unwrap()
         .unwrap();
     assert!(ro_policy.allows("archive", &analyst, TableAccess::Select));

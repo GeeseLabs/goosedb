@@ -70,7 +70,8 @@ impl InlineTable {
         } else {
             options.max_rows.min(DEFAULT_INLINE_ROWS)
         };
-        let use_formatted = options.format != crate::cli::OutputFormat::Box
+        let use_formatted = options.format != crate::cli::OutputFormat::Table
+            || options.ascii
             || options.expanded == crate::config::ExpandedMode::On;
         let formatted_text = if use_formatted {
             let mut fmt_opts = options.clone();

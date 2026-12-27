@@ -69,20 +69,28 @@ impl WorkbenchApp {
     }
 
     fn handle_ai_prompt(&mut self, submitted: &str, prompt: &str, now_ns: u64) {
+        let configured = self
+            .session
+            .settings
+            .ai_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if prompt.is_empty() {
             self.transcript.push_completed(
                 submitted.to_owned(),
-                TurnBody::Message(ai::usage_or_setup_hint()),
+                TurnBody::Message(ai::usage_or_setup_hint_for(configured)),
             );
             self.status = StatusKind::Ready;
             self.status_detail = "Ready".to_owned();
             return;
         }
-        if ai::configured_ai_cmd().is_none() {
+        if configured.is_none() && ai::configured_ai_cmd().is_none() {
             self.transcript
                 .push_completed(submitted.to_owned(), TurnBody::Message(ai::setup_hint()));
             self.status = StatusKind::Ready;
-            self.status_detail = "Set GOOSE_AI_CMD to enable ? prompts".to_owned();
+            self.status_detail =
+                "Set GOOSE_AI_CMD or [client].ai_cmd to enable ? prompts".to_owned();
             return;
         }
         self.transcript.push_running(submitted.to_owned());

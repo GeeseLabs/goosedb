@@ -1190,14 +1190,14 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     assert!(compact_wait.get("logical_plan").is_none());
     assert!(compact_wait.get("profile").is_none());
 
-    // JSON preview includes pagination metadata (offset, limit, total_job_rows, has_more).
+    // JSON result pagination includes offset, limit, total_job_rows, has_more.
     let preview_json: Value = serde_json::from_str(&checked_output(run(&[
         "job",
         "--connect",
         "flock://analytics-pool",
         "--coordinator-id",
         &coordinator_id,
-        "preview",
+        "result",
         &job_id,
         "--offset",
         "2",
@@ -1540,14 +1540,16 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     );
     assert_eq!(
         run(&[
-            "job",
+            "sql",
             "--config",
             config,
-            "sql",
-            "@last",
-            "SELECT n + 1 AS m FROM prior",
+            "--connect",
+            "sg",
+            "--input",
+            "prior=@last",
             "--format",
-            "jsonl"
+            "jsonl",
+            "SELECT n + 1 AS m FROM prior",
         ])
         .trim(),
         r#"{"m":43}"#
@@ -1585,18 +1587,40 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("connection 'sg'"));
 
-    let fetched: Value =
-        serde_json::from_str(&run(&["job", "--config", config, "fetch", "@answer"])).unwrap();
-    assert_eq!(fetched["cached"], false);
-    let path = std::path::PathBuf::from(fetched["path"].as_str().unwrap());
-    assert!(path.starts_with(home.0.join(".cache/goose/jobs")));
+    // `job result -o <path>` downloads the result to a local file (`.goose` and `.csv`).
+    let saved_goose = home.0.join("answer.goose");
+    let saved_csv = home.0.join("answer.csv");
+    run(&[
+        "job",
+        "--config",
+        config,
+        "result",
+        "@answer",
+        "-o",
+        saved_goose.to_str().unwrap(),
+    ]);
+    assert!(saved_goose.is_file());
+    run(&[
+        "job",
+        "--config",
+        config,
+        "result",
+        reference,
+        "-o",
+        saved_csv.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read_to_string(&saved_csv).unwrap(), "n\n42\n");
+
+    let local = |args: &[&str]| {
+        let mut full = vec!["sql", "--config", config, "--format", "jsonl"];
+        full.extend_from_slice(args);
+        run(&full).trim().to_owned()
+    };
+    // First local `job('@answer')` call caches into `~/.cache/goose/jobs/<scope>/<id>.goose`.
     assert_eq!(
-        path.file_name().unwrap().to_str().unwrap(),
-        format!("{id}.goose")
+        local(&["--no-workspace", "-c", "SELECT n FROM job('@answer')"]),
+        r#"{"n":42}"#
     );
-    let again: Value =
-        serde_json::from_str(&run(&["job", "--config", config, "fetch", reference])).unwrap();
-    assert_eq!(again["cached"], true);
 
     // Cached results stay queryable locally after the coordinator is gone.
     drop(server);
@@ -1618,13 +1642,16 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         serde_json::from_str::<Value>(&check).unwrap()["valid"],
         true
     );
-    let local = |args: &[&str]| {
-        let mut full = vec!["sql", "--config", config, "--format", "jsonl"];
-        full.extend_from_slice(args);
-        run(&full).trim().to_owned()
-    };
     assert_eq!(
         local(&["--no-workspace", "-c", "SELECT n FROM job('@answer')"]),
+        r#"{"n":42}"#
+    );
+    assert_eq!(
+        local(&[
+            "--no-workspace",
+            "-c",
+            &format!("SELECT n FROM '{}'", saved_goose.display()),
+        ]),
         r#"{"n":42}"#
     );
     assert_eq!(
@@ -1660,14 +1687,12 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
 }
 
 #[tokio::test]
-async fn server_access_policies_dir_enforces_deny_by_default_and_hot_reloads() {
+async fn server_inline_auth_catalog_policies_enforce_deny_by_default_and_hot_reload() {
     let home = CliFixture::new();
     let finance_dir = home.0.join("finance");
     let marketing_dir = home.0.join("marketing");
-    let policies_dir = home.0.join("policies.d");
     std::fs::create_dir_all(&finance_dir).unwrap();
     std::fs::create_dir_all(&marketing_dir).unwrap();
-    std::fs::create_dir_all(&policies_dir).unwrap();
     std::fs::write(finance_dir.join("ledger.jsonl"), "{\"amount\":42}\n").unwrap();
     std::fs::write(marketing_dir.join("clicks.jsonl"), "{\"clicks\":7}\n").unwrap();
 
@@ -1681,20 +1706,19 @@ async fn server_access_policies_dir_enforces_deny_by_default_and_hot_reloads() {
         ),
     )
     .unwrap();
-    std::fs::write(
-        policies_dir.join("01-finance.toml"),
-        "[access.catalogs.finance]\nallow_roles = [\"analyst\"]\n",
-    )
-    .unwrap();
     let server_toml = home.0.join("server.toml");
-    std::fs::write(
-        &server_toml,
-        r#"
+    let render_server_toml = |extra_catalogs: &str| {
+        format!(
+            r#"
 [server]
 workspace = "./Goosefile.toml"
 
-[access]
-policies_dir = "./policies.d"
+[auth]
+default_deny = true
+
+[auth.catalogs.finance]
+allow_roles = ["analyst"]
+{extra_catalogs}
 
 [[auth.tokens]]
 subject = "analyst-user"
@@ -1709,9 +1733,10 @@ tenant = "default"
 token = "admin-secret-token"
 roles = []
 scopes = ["cluster:admin", "query:read"]
-"#,
-    )
-    .unwrap();
+"#
+        )
+    };
+    std::fs::write(&server_toml, render_server_toml("")).unwrap();
 
     let (_server, endpoint) = start_server(
         command(&home.0),
@@ -1740,10 +1765,10 @@ scopes = ["cluster:admin", "query:read"]
     assert!(body["catalogs"].get("marketing").is_none(), "{body}");
     assert!(body["catalogs"].get("sample").is_none(), "{body}");
 
-    // 2. Add a second policy fragment and hot-reload via POST /api/v1/cluster/reload.
+    // 2. Add a second inline catalog policy under `[auth.catalogs]` and hot-reload.
     std::fs::write(
-        policies_dir.join("02-marketing.toml"),
-        "[access.catalogs.marketing]\nallow_roles = [\"analyst\"]\n",
+        &server_toml,
+        render_server_toml("\n[auth.catalogs.marketing]\nallow_roles = [\"analyst\"]\n"),
     )
     .unwrap();
     let reload = http_request(
@@ -1778,55 +1803,31 @@ scopes = ["cluster:admin", "query:read"]
     assert!(body["catalogs"]["marketing"].is_array(), "{body}");
     assert!(body["catalogs"].get("sample").is_none(), "{body}");
 
-    // 3. Bare `[catalogs.<name>]` without `[access.catalogs.<name>]` is rejected on reload.
-    std::fs::write(
-        policies_dir.join("03-bare-invalid.toml"),
-        "[catalogs.marketing]\nallow_roles = [\"other\"]\n",
-    )
-    .unwrap();
-    let bare_reload = http_request(
-        "POST",
-        &reload_url,
-        Some(b"{}"),
-        &[
-            ("Authorization", "Bearer admin-secret-token"),
-            ("Content-Type", "application/json"),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        bare_reload.status,
-        400,
-        "{:?}",
-        String::from_utf8_lossy(&bare_reload.body)
-    );
-    std::fs::remove_file(policies_dir.join("03-bare-invalid.toml")).unwrap();
-
-    // 4. Duplicate catalog rule across policy files fails reload atomically without disrupting live
-    //    traffic.
-    std::fs::write(
-        policies_dir.join("03-duplicate.toml"),
-        "[access.catalogs.finance]\nallow_roles = [\"other\"]\n",
-    )
-    .unwrap();
-    let bad_reload = http_request(
-        "POST",
-        &reload_url,
-        Some(b"{}"),
-        &[
-            ("Authorization", "Bearer admin-secret-token"),
-            ("Content-Type", "application/json"),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        bad_reload.status,
-        400,
-        "{:?}",
-        String::from_utf8_lossy(&bad_reload.body)
-    );
+    // 3. Removed `[access]` section or `auth.policies_dir` fails reload atomically without
+    //    disrupting live traffic.
+    for bad_cfg in [
+        render_server_toml("\n[access.catalogs.marketing]\nallow_roles = [\"other\"]\n"),
+        render_server_toml("\n[auth]\npolicies_dir = \"./policies.d\"\n"),
+    ] {
+        std::fs::write(&server_toml, bad_cfg).unwrap();
+        let bad_reload = http_request(
+            "POST",
+            &reload_url,
+            Some(b"{}"),
+            &[
+                ("Authorization", "Bearer admin-secret-token"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bad_reload.status,
+            400,
+            "{:?}",
+            String::from_utf8_lossy(&bad_reload.body)
+        );
+    }
 
     let resp = http_request(
         "GET",
@@ -1841,7 +1842,7 @@ scopes = ["cluster:admin", "query:read"]
     assert!(body["catalogs"]["finance"].is_array(), "{body}");
     assert!(body["catalogs"]["marketing"].is_array(), "{body}");
 
-    // 4. Implicit project config rejects `[access]` section.
+    // 4. Implicit `./goose.toml` in CWD is not loaded (4-layer precedence).
     let project_dir = home.0.join("untrusted-repo");
     std::fs::create_dir_all(&project_dir).unwrap();
     std::fs::write(
@@ -1849,16 +1850,15 @@ scopes = ["cluster:admin", "query:read"]
         "[access.catalogs.finance]\nallow_roles = [\"analyst\"]\n",
     )
     .unwrap();
-    let bad_project = command(&home.0)
+    let ignored_project = command(&home.0)
         .current_dir(&project_dir)
         .env_remove("GOOSE_NO_CONFIG")
         .env_remove("GOOSE_CONFIG")
         .args(["sql", "-c", "SELECT 1"])
         .output()
         .unwrap();
-    assert!(!bad_project.status.success());
     assert!(
-        String::from_utf8_lossy(&bad_project.stderr).contains("Implicit project config"),
-        "{bad_project:?}"
+        ignored_project.status.success(),
+        "CWD ./goose.toml must not be implicitly loaded: {ignored_project:?}"
     );
 }

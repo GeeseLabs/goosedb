@@ -136,7 +136,7 @@ impl Remote {
         Ok(response)
     }
 
-    pub(super) async fn decode_job_output(
+    pub(crate) async fn decode_job_output(
         &self,
         reference: &JobRef,
         page: Option<(usize, usize)>,

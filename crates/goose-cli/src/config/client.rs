@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "test-utils")]
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use super::ByteSize;
 use super::CoordinatorTarget;
+use super::DurationSecs;
+use super::StageExecutionModeArg;
 use super::layers::Layer;
 use super::layers::Settings;
 use super::non_empty_env;
@@ -49,14 +54,20 @@ pub struct ClientSettings {
     pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
+    pub ascii: bool,
     pub no_header: bool,
     pub agent_mode: bool,
     pub agent_table: bool,
     pub max_rows: Option<usize>,
+    pub null_value: Option<String>,
+    pub ai_cmd: Option<String>,
     pub threads: usize,
     pub memory_limit: Option<usize>,
     pub scratch: Option<PathBuf>,
     pub cache: goose_io::CacheSettings,
+    pub timeout: Option<Duration>,
+    pub max_scan_bytes: Option<u64>,
+    pub stage_execution_mode: Option<StageExecutionModeArg>,
     pub connection_label: String,
     /// Named connection or Flock target selected for remote execution, if any.
     pub connection: Option<String>,
@@ -68,6 +79,7 @@ pub struct ClientSettings {
     pub timing: bool,
     endpoint: Option<String>,
     credential: Option<Credential>,
+    #[cfg(feature = "test-utils")]
     rows: Vec<(&'static str, String, String)>,
 }
 
@@ -144,7 +156,6 @@ fn resolve_connection_state(
     settings: &Settings,
     remote: &crate::cli::ConnectionArgs,
     has_local_catalog: bool,
-    quiet: bool,
 ) -> exn::Result<ResolvedConnection, CliError> {
     let file = &settings.file;
     let configured = |section, key| settings.source(section, key).map_or("default", Layer::name);
@@ -170,11 +181,6 @@ fn resolve_connection_state(
         if is_http_target(&target.value) {
             endpoint = Some(target.clone());
         } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
-            if target.source == "project" {
-                exn::bail!(CliError::invalid_arg(
-                    "Select a local Flock with --connect, GOOSE_CONNECT or a trusted default"
-                ));
-            }
             let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
                 exn::bail!(crate::flock::not_running(flock_name));
             };
@@ -182,11 +188,6 @@ fn resolve_connection_state(
             endpoint = Some(Value::new(flock_endpoint, "local flock"));
             selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
         } else if let Some(conn) = file.connection.get(&target.value) {
-            if target.source == "project" && conn.token_file.is_some() {
-                exn::bail!(CliError::invalid_arg(
-                    "Select the authenticated connection with --connect, GOOSE_CONNECT or a trusted default"
-                ));
-            }
             let origin = configured("connection", &target.value);
             named = Some(target.clone());
             endpoint = Some(Value::new(conn.endpoint.clone(), origin));
@@ -206,29 +207,12 @@ fn resolve_connection_state(
             )));
         }
     }
-    // A project can select an anonymous URL, but cannot supply the destination
-    // for an ambient or command-line credential. A different explicit URL also
-    // cannot pick up a token belonging to the environment's coordinator.
-    let project_target = connect_target
-        .as_ref()
-        .is_some_and(|v| v.source == "project")
-        || endpoint.as_ref().is_some_and(|v| v.source == "project");
-    if project_target {
+    let credential = if endpoint.is_none() {
         if remote.token.is_some() || remote.token_file.is_some() {
             exn::bail!(CliError::invalid_arg(
-                "Explicit credentials require an explicitly selected or trusted endpoint"
+                "Explicit credentials require --connect (-C) to select a coordinator"
             ));
         }
-        if let Some(destination) = endpoint.as_ref().filter(|_| !quiet) {
-            eprintln!(
-                "Queries will be sent to {} (from ./goose.toml)",
-                crate::client::coordinator_url(&destination.value)?
-                    .origin()
-                    .ascii_serialization()
-            );
-        }
-    }
-    let credential = if endpoint.is_none() || project_target {
         None
     } else {
         let explicit = remote
@@ -268,13 +252,12 @@ fn resolve_connection_state(
 }
 
 /// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
-/// same target/credential precedence and project-config trust rules as [`ClientSettings::resolve`].
+/// same target/credential precedence as [`ClientSettings::resolve`].
 pub(crate) fn resolve_coordinator_target(
     remote: &crate::cli::ConnectionArgs,
-    quiet: bool,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false, quiet)?.into_target()
+    resolve_connection_state(&settings, remote, false)?.into_target()
 }
 
 /// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
@@ -324,7 +307,6 @@ impl ClientSettings {
             &settings,
             &opts.remote,
             opts.catalog.is_some() || env_catalog.is_some(),
-            describe,
         )?;
 
         let (agent_mode, agent_mode_source) =
@@ -334,20 +316,15 @@ impl ClientSettings {
             (format, false)
         } else if let Some(f) = env_format.as_deref() {
             (OutputFormat::parse(f)?, false)
-        } else if agent_mode {
+        } else if agent_mode && !opts.expanded {
             (OutputFormat::Markdown, true)
-        } else if interactive {
-            (
-                file.repl
-                    .format
-                    .or(file.client.format)
-                    .unwrap_or(OutputFormat::Box),
-                false,
-            )
         } else {
             (file.client.format.unwrap_or(OutputFormat::Table), false)
         };
-        let max_rows = opts.max_rows;
+        let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
+        let max_rows = opts.max_rows.or(file.client.max_rows);
+        let null_value = file.client.null_value.clone();
+        let ai_cmd = non_empty_env("GOOSE_AI_CMD").or_else(|| file.client.ai_cmd.clone());
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
@@ -356,28 +333,32 @@ impl ClientSettings {
                 false,
                 "GOOSE_TIMING expects true, false, 1 or 0",
             )?
-            .unwrap_or_else(|| file.output.timing.unwrap_or(false))
+            .unwrap_or_else(|| file.client.timing.unwrap_or(false))
         };
         let editor = crate::repl::EditorSettings {
-            hints: file.repl.history_hints.unwrap_or(true),
-            edit_mode: file.repl.edit_mode.unwrap_or_default(),
-            completion: file.repl.completion.unwrap_or_default(),
+            hints: file.client.history_hints.unwrap_or(true),
+            edit_mode: file.client.edit_mode.unwrap_or_default(),
+            completion: file.client.completion.unwrap_or_default(),
             // Resolve against the starting directory so `.cd` cannot move the history file.
             history_file: non_empty_env("GOOSE_HISTORY")
                 .map(PathBuf::from)
-                .or_else(|| file.repl.history_file.clone())
+                .or_else(|| file.client.history_file.clone())
                 .and_then(|path| goose_ir::GlobalContext::current().absolute_path(path).ok())
                 .or_else(crate::repl::history_path),
             history_size: file
-                .repl
+                .client
                 .history_size
                 .unwrap_or(crate::repl::DEFAULT_HISTORY_SIZE),
-            color: file.repl.color.unwrap_or(true) && crate::repl::color_enabled(),
+            color: file.client.color.unwrap_or(true) && crate::repl::color_enabled(),
         };
-        let expanded = file.repl.expanded.unwrap_or_default();
-        let show_types = file.repl.show_types.unwrap_or(true);
-        let max_col_width = file.repl.max_col_width.filter(|&n| n > 0);
-        let float_digits = file.repl.float_digits.map(|n| n.min(15));
+        let expanded = if opts.expanded {
+            crate::config::ExpandedMode::On
+        } else {
+            file.client.expanded.unwrap_or_default()
+        };
+        let show_types = file.client.show_types.unwrap_or(true);
+        let max_col_width = file.client.max_col_width.filter(|&n| n > 0);
+        let float_digits = file.client.float_digits.map(|n| n.min(15));
         let threads = platform::resolve_threads(opts.common.threads, file.execution.threads)?;
         let memory_limit = platform::resolve_memory_limit_bytes(
             opts.common.memory_limit,
@@ -386,17 +367,34 @@ impl ClientSettings {
         )?;
         let scratch = platform::resolve_scratch_dir(
             opts.common.scratch_dir.as_deref(),
-            file.client.scratch_dir.as_deref(),
+            file.execution.scratch_dir.as_deref(),
         );
-        let cache = platform::resolve_cache_settings(&opts.cache, &file.cache, scratch.as_deref())?;
+        let cache =
+            platform::resolve_cache_settings(&opts.cache, &file.execution, scratch.as_deref())?;
+        let timeout = platform::resolve_default_timeout(None, file.execution.timeout)?
+            .map(DurationSecs::as_duration);
+        let max_scan_bytes =
+            platform::resolve_size(None, "GOOSE_DEFAULT_MAX_SCAN", file.execution.max_scan)?
+                .map(ByteSize::as_u64);
+        let stage_execution_mode = file.execution.stage_execution_mode;
         let workspace = crate::workspace::location(
             opts.workspace.clone(),
             file.client.workspace.clone(),
             endpoint.is_none() && !opts.no_workspace,
         )?;
-        let mut rows = Vec::new();
         let name = named.as_ref().map_or("none", |v| v.value.as_str());
         let name_source = named.as_ref().map_or("default", |v| v.source.as_str());
+        #[cfg(not(feature = "test-utils"))]
+        let _ = (
+            describe,
+            &connect_target,
+            &source,
+            &configured,
+            &agent_mode_source,
+        );
+        #[cfg(feature = "test-utils")]
+        let mut rows = Vec::new();
+        #[cfg(feature = "test-utils")]
         if describe {
             let mut add =
                 |key, value: String, origin: &str| rows.push((key, value, origin.to_owned()));
@@ -447,23 +445,13 @@ impl ClientSettings {
                     "workspace",
                 ),
             );
-            let format_section = if interactive && file.repl.format.is_some() {
-                "repl"
-            } else {
-                "client"
-            };
             add("agent_mode", agent_mode.to_string(), &agent_mode_source);
             let (format_name, format_origin) = if agent_table {
                 ("agent-markdown".to_owned(), "agent mode")
             } else {
                 (
                     format.name(),
-                    source(
-                        opts.format.is_some(),
-                        "GOOSE_FORMAT",
-                        format_section,
-                        "format",
-                    ),
+                    source(opts.format.is_some(), "GOOSE_FORMAT", "client", "format"),
                 )
             };
             add("format", format_name, format_origin);
@@ -481,8 +469,10 @@ impl ClientSettings {
                 } else {
                     effective_max_rows.to_string()
                 },
-                if max_rows.is_some() {
+                if opts.max_rows.is_some() {
                     "command line"
+                } else if file.client.max_rows.is_some() {
+                    configured("client", "max_rows")
                 } else if agent_table {
                     "agent mode"
                 } else {
@@ -490,56 +480,55 @@ impl ClientSettings {
                 },
             );
             add(
-                "output.timing",
+                "client.timing",
                 timing.to_string(),
                 source(
                     opts.timing || opts.no_timing,
                     "GOOSE_TIMING",
-                    "output",
+                    "client",
                     "timing",
                 ),
             );
             add(
-                "repl.format",
-                file.repl.format.unwrap_or(OutputFormat::Box).name(),
-                configured("repl", "format"),
+                "client.expanded",
+                expanded.name().to_owned(),
+                if opts.expanded {
+                    "command line"
+                } else {
+                    configured("client", "expanded")
+                },
             );
             add(
-                "repl.history_hints",
+                "client.history_hints",
                 editor.hints.to_string(),
-                configured("repl", "history_hints"),
+                configured("client", "history_hints"),
             );
             add(
-                "repl.edit_mode",
+                "client.edit_mode",
                 editor.edit_mode.name().to_owned(),
-                configured("repl", "edit_mode"),
+                configured("client", "edit_mode"),
             );
             add(
-                "repl.history_size",
+                "client.history_size",
                 editor.history_size.to_string(),
-                configured("repl", "history_size"),
+                configured("client", "history_size"),
             );
             add(
-                "repl.history_file",
+                "client.history_file",
                 editor
                     .history_file
                     .as_ref()
                     .map_or_else(|| "none".into(), |p| p.display().to_string()),
-                source(false, "GOOSE_HISTORY", "repl", "history_file"),
+                source(false, "GOOSE_HISTORY", "client", "history_file"),
             );
             add(
-                "repl.color",
+                "client.color",
                 editor.color.to_string(),
                 if crate::repl::color_enabled() {
-                    configured("repl", "color")
+                    configured("client", "color")
                 } else {
                     "environment"
                 },
-            );
-            add(
-                "repl.expanded",
-                expanded.name().to_owned(),
-                configured("repl", "expanded"),
             );
             add(
                 "threads",
@@ -569,7 +558,7 @@ impl ClientSettings {
                 source(
                     opts.common.scratch_dir.is_some(),
                     "GOOSE_SCRATCH_DIR",
-                    "client",
+                    "execution",
                     "scratch_dir",
                 ),
             );
@@ -582,7 +571,7 @@ impl ClientSettings {
                 source(
                     opts.cache.cache_dir.is_some(),
                     "GOOSE_CACHE_DIR",
-                    "cache",
+                    "execution",
                     "cache_dir",
                 ),
             );
@@ -592,7 +581,7 @@ impl ClientSettings {
                 source(
                     opts.cache.cache_disk.is_some(),
                     "GOOSE_CACHE_DISK",
-                    "cache",
+                    "execution",
                     "cache_disk",
                 ),
             );
@@ -602,7 +591,7 @@ impl ClientSettings {
                 source(
                     opts.cache.cache_memory.is_some(),
                     "GOOSE_CACHE_MEMORY",
-                    "cache",
+                    "execution",
                     "cache_memory",
                 ),
             );
@@ -624,14 +613,20 @@ impl ClientSettings {
             catalog,
             workspace,
             format,
+            ascii,
             no_header: opts.no_header,
             agent_mode,
             agent_table,
             max_rows,
+            null_value,
+            ai_cmd,
             threads,
             memory_limit,
             scratch,
             cache,
+            timeout,
+            max_scan_bytes,
+            stage_execution_mode,
             connection_label,
             connection: named.as_ref().map(|name| name.value.clone()),
             editor,
@@ -642,6 +637,7 @@ impl ClientSettings {
             timing,
             endpoint: endpoint.map(|v| v.value),
             credential: credential.map(|v| v.value),
+            #[cfg(feature = "test-utils")]
             rows,
         })
     }
@@ -661,6 +657,7 @@ impl ClientSettings {
         }))
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn show(&self, mut out: impl Write) -> exn::Result<(), CliError> {
         for (name, value, source) in &self.rows {
             writeln!(out, "{name} = {value:?}  ({source})").map_err(CliError::from_output)?;

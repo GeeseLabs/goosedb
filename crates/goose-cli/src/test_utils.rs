@@ -15,10 +15,9 @@
 pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
-    pub use crate::cli::ConfigCommand;
-    pub use crate::cli::ConfigExportArgs;
-    pub use crate::cli::ConfigExportFormat;
     pub use crate::cli::ConfigFiles;
+    pub use crate::cli::CopyArgs;
+    pub use crate::cli::CopyFormat;
     pub use crate::cli::ExploreTarget;
     pub use crate::cli::FlockCommand;
     pub use crate::cli::InputFormatArg;
@@ -47,10 +46,10 @@ pub mod completions {
     pub use crate::completions::ShellArg;
     pub use crate::completions::generate;
 }
-pub mod convert {
-    pub use crate::convert::ConvertArgs;
-    pub use crate::convert::ConvertFormat;
-    pub use crate::convert::compile_convert_sql;
+pub mod copy {
+    pub use crate::cli::CopyArgs;
+    pub use crate::cli::CopyFormat;
+    pub use crate::copy::compile_copy_sql;
 }
 pub mod diff {
     pub use crate::diff::ColumnDef;
@@ -62,9 +61,10 @@ pub mod diff {
 }
 pub mod config {
     pub use crate::config::ByteSize;
-    pub use crate::config::CacheSection;
+    pub use crate::config::ExecutionSection;
     pub use crate::config::ExpandedMode;
     pub use crate::config::ServerConfigFile;
+    pub use crate::config::StageExecutionModeArg;
     pub use crate::config::cluster_credentials;
     pub use crate::config::load_access_policy;
     pub use crate::config::resolve_bool_env;
@@ -77,7 +77,8 @@ pub mod config {
         pub use crate::config::diagnostic::parse;
     }
     pub mod export {
-        pub use crate::config::export::render_cli_export;
+        pub use crate::config::export::ConfigExportFormat;
+        pub use crate::config::export::render_redacted_config;
         pub use crate::repl::settings::dispatch_repl_config;
     }
     pub mod layers {

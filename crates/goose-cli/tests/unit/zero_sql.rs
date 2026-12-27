@@ -14,12 +14,12 @@
 
 use api::cli::Cli;
 use api::cli::Command;
+use api::cli::CopyFormat;
 use api::cli::InputFormatArg;
 use api::cli::parse_cli_from;
 use api::completions::ShellArg;
 use api::completions::generate;
-use api::convert::ConvertFormat;
-use api::convert::compile_convert_sql;
+use api::copy::compile_copy_sql;
 use api::diff::ColumnDef;
 use api::diff::SharedColumn;
 use api::diff::build_keyed_diff_sql;
@@ -203,7 +203,7 @@ fn completions_generate_all_shells_with_subcommands_enums_and_data_files() {
         assert!(!script.is_empty(), "{shell:?}");
         for expected in [
             "inspect",
-            "convert",
+            "copy",
             "diff",
             "completions",
             "sql",
@@ -249,12 +249,12 @@ fn completions_generate_all_shells_with_subcommands_enums_and_data_files() {
 }
 
 #[test]
-fn convert_sql_compilation_and_pre_subcommand_rotation() {
-    let Command::Convert(args) = parse_cli_from([
+fn copy_sql_compilation_and_pre_subcommand_rotation() {
+    let Command::Copy(args) = parse_cli_from([
         "goose",
         "--profile",
         "prod",
-        "convert",
+        "copy",
         "in.csv",
         "out.tsv",
         "--where",
@@ -267,14 +267,14 @@ fn convert_sql_compilation_and_pre_subcommand_rotation() {
     .unwrap()
     .command
     else {
-        panic!("expected Convert");
+        panic!("expected Copy");
     };
     assert_eq!(args.profile.as_deref(), Some("prod"));
-    let plan = compile_convert_sql(
+    let plan = compile_copy_sql(
         &args,
         "read_csv('in.csv', header = false)",
         Some("out.tsv"),
-        ConvertFormat::Tsv,
+        CopyFormat::Tsv,
     )
     .unwrap();
     assert_eq!(
@@ -288,10 +288,10 @@ fn convert_sql_compilation_and_pre_subcommand_rotation() {
         )
     );
 
-    // Compression is rejected on text output formats.
-    let Command::Convert(bad_comp) = parse_cli_from([
+    // Compression is rejected on text output formats without .gz/.zst extension.
+    let Command::Copy(bad_comp) = parse_cli_from([
         "goose",
-        "convert",
+        "copy",
         "in.csv",
         "out.csv",
         "--compression",
@@ -300,39 +300,33 @@ fn convert_sql_compilation_and_pre_subcommand_rotation() {
     .unwrap()
     .command
     else {
-        panic!("expected Convert");
+        panic!("expected Copy");
     };
     assert!(
-        compile_convert_sql(
+        compile_copy_sql(
             &bad_comp,
             "read_csv('in.csv')",
             Some("out.csv"),
-            ConvertFormat::Csv
+            CopyFormat::Csv
         )
         .is_err()
     );
 
     // Invalid delimiters are rejected cleanly.
     for delim in ["", ";;", "\n", "\""] {
-        let Command::Convert(bad_delim) = parse_cli_from([
-            "goose",
-            "convert",
-            "in.csv",
-            "out.csv",
-            "--delimiter",
-            delim,
-        ])
-        .unwrap()
-        .command
+        let Command::Copy(bad_delim) =
+            parse_cli_from(["goose", "copy", "in.csv", "out.csv", "--delimiter", delim])
+                .unwrap()
+                .command
         else {
-            panic!("expected Convert");
+            panic!("expected Copy");
         };
         assert!(
-            compile_convert_sql(
+            compile_copy_sql(
                 &bad_delim,
                 "read_csv('in.csv')",
                 Some("out.csv"),
-                ConvertFormat::Csv
+                CopyFormat::Csv
             )
             .is_err(),
             "delimiter {delim:?} should be rejected"

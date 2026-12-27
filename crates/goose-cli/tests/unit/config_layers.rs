@@ -25,14 +25,13 @@ use goose_ir::GlobalContext;
 #[test]
 fn service_and_client_load_independent_settings() {
     let context = GlobalContext::isolated()
-        .host_file("/etc/goose/config.toml", Vec::new())
         .home_dir("/home/test".into())
         .host_file(
-            "/home/test/.config/goose/config.toml",
-            b"[server]\ncatalog='deployment'".to_vec(),
+            "/home/test/.config/goose/goose.toml",
+            b"[client]\ntiming=true\n[server]\ncatalog='deployment'".to_vec(),
         )
-        .host_file("relative/goose/config.toml", b"invalid".to_vec())
-        .host_file("goose.toml", b"[output]\ntiming=true".to_vec())
+        .host_file("relative/goose/goose.toml", b"invalid".to_vec())
+        .host_file("goose.toml", b"[client]\nformat='json'".to_vec())
         .host_file("/common", b"[execution]\nthreads=2".to_vec())
         .host_file("/service", b"[execution]\nthreads=3".to_vec())
         .env("XDG_CONFIG_HOME", "relative")
@@ -43,11 +42,13 @@ fn service_and_client_load_independent_settings() {
     let flags = ConfigFiles::default();
     let client = Settings::load(&flags, false).unwrap();
     assert_eq!(client.file.client.catalog, None);
-    assert_eq!(client.file.output.timing, Some(true));
+    // Project-local `./goose.toml` is not implicitly loaded; user config is.
+    assert_eq!(client.file.client.format, None);
+    assert_eq!(client.file.client.timing, Some(true));
     assert_eq!(client.file.execution.threads, Some(2));
     let server = Settings::load(&flags, true).unwrap();
     assert_eq!(server.file.server.catalog.as_deref(), Some("deployment"));
-    assert_eq!(server.file.output.timing, None);
+    assert_eq!(server.file.client.timing, Some(true));
     assert_eq!(server.file.execution.threads, Some(3));
     let flags = ConfigFiles {
         config: Some("/common".into()),
@@ -85,10 +86,8 @@ fn relative_history_file_resolves_against_the_starting_directory() {
             .home_dir(home_dir.into())
             .working_dir(start_dir.into());
         for path in [
-            "/etc/goose/config.toml",
+            &format!("{home_dir}/.config/goose/goose.toml"),
             &format!("{home_dir}/.config/goose/config.toml"),
-            "goose.toml",
-            &format!("{start_dir}/goose.toml"),
         ] {
             host = host.host_file(path, Vec::new());
         }
@@ -96,7 +95,7 @@ fn relative_history_file_resolves_against_the_starting_directory() {
             host = host
                 .host_file(
                     etc_cfg,
-                    format!("[repl]\nhistory_file = '{config}'").into_bytes(),
+                    format!("[client]\nhistory_file = '{config}'").into_bytes(),
                 )
                 .env("GOOSE_CONFIG", etc_cfg);
         }
@@ -120,36 +119,33 @@ fn relative_history_file_resolves_against_the_starting_directory() {
 
 #[test]
 fn configuration_reports_each_winning_layer() {
+    // 4 clean layers: defaults < user goose.toml < --config < env/CLI.
     let files = [
-        ("/etc/goose/config.toml", 1),
-        ("/home/test/.config/goose/config.toml", 2),
-        ("goose.toml", 3),
+        ("/home/test/.config/goose/goose.toml", 2),
         ("/chosen/settings.toml", 4),
     ];
     for (last, args, env, expected) in [
-        (0, vec![], None, "1\"  (system)"),
-        (1, vec![], None, "2\"  (user)"),
-        (2, vec![], None, "3\"  (project)"),
+        (0, vec![], None, "2\"  (user)"),
         (
-            3,
+            1,
             vec!["--config", "/chosen/settings.toml"],
             None,
             "4\"  (explicit)",
         ),
         (
-            3,
+            1,
             vec!["--config", "/chosen/settings.toml"],
             Some("5"),
             "5\"  (environment)",
         ),
         (
-            3,
+            1,
             vec!["--config", "/chosen/settings.toml", "--threads", "6"],
             Some("5"),
             "6\"  (command line)",
         ),
         (
-            3,
+            1,
             vec!["--no-config", "--config", "/chosen/settings.toml"],
             None,
             "4\"  (explicit)",
@@ -197,9 +193,9 @@ fn catalog_writers_inherit_readers_only_when_omitted() {
         ("write_roles = ['writer']", false),
         ("write_roles = ['reader']", true),
     ] {
-        let text = format!("[access.catalogs.data]\nallow_roles = ['reader']\n{setting}");
+        let text = format!("[auth.catalogs.data]\nallow_roles = ['reader']\n{setting}");
         let file: api::config::ServerConfigFile = toml::from_str(&text).unwrap();
-        let policy = api::config::load_access_policy(&file.access)
+        let policy = api::config::load_access_policy(&file.auth)
             .unwrap()
             .unwrap();
         assert!(policy.allows("data", &reader, TableAccess::Select));

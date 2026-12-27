@@ -238,7 +238,7 @@ const AUTO_CACHE_DIR: &str = "auto";
 /// 3. A scratch directory provides `<scratch>/cache`.
 pub fn resolve_cache_settings(
     cli: &ObjectCacheArgs,
-    toml: &config::CacheSection,
+    toml: &config::ExecutionSection,
     scratch_dir: Option<&Path>,
 ) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
     let mut settings = goose_io::caching::CacheSettings::default();
@@ -271,7 +271,7 @@ pub fn resolve_cache_settings(
 /// they would compete for the volume with the node they run next to.
 pub fn resolve_node_cache_settings(
     cli: &ObjectCacheArgs,
-    toml: &config::CacheSection,
+    toml: &config::ExecutionSection,
     scratch_dir: Option<&Path>,
 ) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
     let mut settings = resolve_cache_settings(cli, toml, scratch_dir)?;

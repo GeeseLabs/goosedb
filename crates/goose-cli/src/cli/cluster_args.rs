@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Argument definitions for coordinator, worker, job, flock, and config commands.
+//! Argument definitions for coordinator, worker, job, and flock commands.
 
 use std::path::PathBuf;
 
@@ -22,7 +22,6 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::CONFIG_ORDER;
 use super::ConfigFiles;
 use super::ConnectionArgs;
 use super::ExecutionArgs;
@@ -30,7 +29,6 @@ use super::ObjectCacheArgs;
 use super::OutputFormat;
 use super::ShuffleCompressionArg;
 use super::ShuffleModeArg;
-use super::SqlOptions;
 use super::TableJsonFormat;
 use crate::config::ByteSize;
 use crate::config::DurationSecs;
@@ -135,42 +133,6 @@ pub enum FlockCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum ConfigExportFormat {
-    #[default]
-    Toml,
-    Json,
-}
-
-#[derive(Debug, Default, Args)]
-pub struct ConfigExportArgs {
-    #[command(flatten)]
-    pub files: ConfigFiles,
-    /// Export format (toml or json)
-    #[arg(long, value_enum, default_value_t = ConfigExportFormat::Toml)]
-    pub format: ConfigExportFormat,
-    /// Write exported configuration to a file instead of stdout
-    #[arg(short = 'o', long, value_name = "FILE")]
-    pub output: Option<PathBuf>,
-    /// Export server configuration layer (including [server], [access], [pool], and --grant)
-    #[arg(long)]
-    pub server: bool,
-    /// Explicit location grants to validate and include in [server].grants
-    /// (repeatable, format: `<r|rw|m>:<path-or-uri>`, e.g. `rw:s3://bucket/prefix/*`)
-    #[arg(long = "grant", value_name = "GRANT")]
-    pub grants: Vec<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ConfigCommand {
-    /// Show the effective SQL client settings and where they came from
-    #[command(after_help = CONFIG_ORDER)]
-    Show(Box<SqlOptions>),
-    /// Export effective configuration as redacted TOML or JSON (without inline secrets)
-    #[command(after_help = CONFIG_ORDER)]
-    Export(Box<ConfigExportArgs>),
-}
-
 #[derive(Args)]
 pub struct JobArgs {
     #[command(flatten)]
@@ -202,8 +164,10 @@ pub(crate) fn parse_job_reference(raw: &str) -> Result<String, String> {
 #[derive(Debug, Subcommand)]
 pub enum JobCommand {
     /// List recent jobs visible to the caller
+    #[command(alias = "list")]
     Ls,
     /// Print job metadata as JSON
+    #[command(alias = "status")]
     Show {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
@@ -221,56 +185,41 @@ pub enum JobCommand {
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
         reference: String,
     },
-    /// Wait for the result and write it in the selected format
+    /// Wait for a job result and print it, page with --limit/--offset, or save to -o <PATH>
     Result {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
         reference: String,
+        /// Output format (table, markdown, csv, tsv, json, jsonl)
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
-    },
-    /// Fetch a bounded page of a retained job result
-    Preview {
-        /// Job ID, <connection>:<job_id>, @last or @<tag>
-        #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: String,
-        /// Maximum rows to return (default 10)
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-        /// Starting row offset (default 0)
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        #[arg(long, value_enum)]
-        format: Option<OutputFormat>,
-    },
-    /// Query a retained result on its coordinator, read as the table `prior`
-    Sql {
-        /// Job ID, <connection>:<job_id>, @last or @<tag>
-        #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: String,
-        /// Read-only SQL over the retained result
-        #[arg(value_name = "SQL", allow_hyphen_values = true)]
-        sql: String,
-        /// Table name bound to the retained result
-        #[arg(long, default_value = "prior", value_name = "NAME")]
-        alias: String,
-        #[arg(long, value_enum)]
-        format: Option<OutputFormat>,
-    },
-    /// Download a retained result into the local cache and print its path as JSON
-    Fetch {
-        /// Job ID, <connection>:<job_id>, @last or @<tag>
-        #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: String,
-        #[command(flatten)]
-        cache: ObjectCacheArgs,
+        /// Maximum rows to return (enables bounded server-side result pagination)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Starting row offset for bounded server-side result pagination
+        #[arg(long, value_name = "N")]
+        offset: Option<usize>,
+        /// Save the result to a local file (.goose, .parquet, .csv, .tsv, .json, .jsonl, .md)
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Display each row as a vertical key/value card (expanded view)
+        #[arg(short = 'x', long)]
+        expanded: bool,
+        /// Render ASCII borders instead of Unicode box drawing for `--format table`
+        #[arg(long)]
+        ascii: bool,
     },
 }
 
 #[derive(Args)]
 pub struct ServeArgs {
     /// Store query history in a private local directory (default: history/ under --scratch-dir).
-    #[arg(help_heading = "Workspace & Data", long, value_name = "DIR")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DIR",
+        hide_short_help = true
+    )]
     pub history_dir: Option<PathBuf>,
     /// Generate a temporary client token and print it once to stderr.
     #[arg(help_heading = "Network & Auth", long, conflicts_with_all = ["insecure_no_auth", "token", "token_file"])]
@@ -281,6 +230,9 @@ pub struct ServeArgs {
     /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,
+    /// Open the embedded Web Console in a browser after startup.
+    #[arg(help_heading = "Network & Auth", long)]
+    pub open: bool,
     /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
     #[arg(
         help_heading = "Workspace & Data",
@@ -326,7 +278,12 @@ pub struct ServeArgs {
     #[arg(help_heading = "Network & Auth", long)]
     pub read_only: bool,
     /// Allow a specific CORS origin. Repeat the option or separate origins with commas.
-    #[arg(help_heading = "Network & Auth", long, value_delimiter = ',')]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_delimiter = ',',
+        hide_short_help = true
+    )]
     pub cors_allow_origin: Vec<String>,
     #[command(flatten)]
     pub files: ConfigFiles,
@@ -355,33 +312,64 @@ pub struct ServeArgs {
     /// Default job execution deadline (e.g. 30s, 5m, or integer seconds; env:
     /// GOOSE_DEFAULT_TIMEOUT)
     #[arg(
-        help_heading = "Execution & Output",
+        help_heading = "Advanced Tuning",
         long = "default-timeout",
         alias = "default-timeout-secs",
-        value_name = "DURATION"
+        value_name = "DURATION",
+        hide_short_help = true
     )]
     pub default_timeout: Option<DurationSecs>,
     /// Default estimated scan byte limit (e.g. 10GiB; env: GOOSE_DEFAULT_MAX_SCAN)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub default_max_scan: Option<ByteSize>,
     /// Max rows allowed when reusing an upstream notebook cell result (default: 1000000; env:
     /// GOOSE_MAX_CELL_INPUT_ROWS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "ROWS")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "ROWS",
+        hide_short_help = true
+    )]
     pub max_cell_input_rows: Option<usize>,
     /// Max logical bytes allowed when reusing an upstream notebook cell result (default: 128MiB;
     /// env: GOOSE_MAX_CELL_INPUT_BYTES)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub max_cell_input_bytes: Option<ByteSize>,
     /// Coordinator query result cache budget; 0 disables it (default: 64MiB, at most 1/16 of the
     /// memory limit; env: GOOSE_RESULT_CACHE_BYTES)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub result_cache_bytes: Option<ByteSize>,
     /// Maximum staged upload size (default 4 GiB with storage, otherwise the inline limit)
-    #[arg(long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub max_upload_bytes: Option<ByteSize>,
     /// Directory for saving/loading plain-text `.goose.sql` notebooks (defaults to `<Goosefile
     /// dir>/notebooks` when `-w` is used; env: GOOSE_NOTEBOOKS_DIR)
-    #[arg(help_heading = "Storage & Workspace", long, value_name = "DIR")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DIR",
+        hide_short_help = true
+    )]
     pub notebooks_dir: Option<PathBuf>,
     /// HTTP API + Embedded Console bind address (default: 127.0.0.1:8080; env: GOOSE_HTTP_ADDR)
     #[arg(
@@ -398,59 +386,120 @@ pub struct ServeArgs {
     pub pg_port: Option<u16>,
     /// Adaptive scale-out scan threshold when warm workers exist (e.g. 64MiB; env:
     /// GOOSE_SCALE_OUT_THRESHOLD)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub scale_out_threshold: Option<ByteSize>,
     /// Require workers above this estimated scan size (env: GOOSE_MAX_LOCAL_SCAN)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
     pub max_local_scan: Option<ByteSize>,
     /// Distributed shuffle transfer strategy: auto (direct TCP when all workers expose direct
     /// TCP, object_store automatically for multi-worker tunnel pools), direct_tcp, or
     /// object_store (default: auto; env: GOOSE_SHUFFLE_MODE)
-    #[arg(help_heading = "Execution & Output", long, value_enum)]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_enum,
+        hide_short_help = true
+    )]
     pub shuffle_mode: Option<ShuffleModeArg>,
     /// Inter-worker TCP shuffle wire compression policy: auto, always/on, or never/off
     /// (default: auto; env: GOOSE_SHUFFLE_COMPRESSION)
-    #[arg(help_heading = "Execution & Output", long, value_enum)]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_enum,
+        hide_short_help = true
+    )]
     pub shuffle_compression: Option<ShuffleCompressionArg>,
     /// Remote object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`; env:
     /// GOOSE_SHUFFLE_URI; defaults to `<warehouse>/_goose_shuffle` for remote warehouses; use
     /// --scratch-dir for local node spill and cache)
-    #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "URI",
+        hide_short_help = true
+    )]
     pub shuffle_uri: Option<String>,
     /// Remote object-store operator spill root URI (e.g. `s3://bucket/_goose_spill`; env:
     /// GOOSE_REMOTE_SPILL_URI; enables tiered or diskless remote spill)
-    #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "URI",
+        hide_short_help = true
+    )]
     pub remote_spill_uri: Option<String>,
     /// Log a structured slow-query warning and increment `goose_slow_queries_total` for queries
     /// whose wall time meets or exceeds this threshold in milliseconds (env: GOOSE_SLOW_QUERY_MS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "MS")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "MS",
+        hide_short_help = true
+    )]
     pub slow_query_ms: Option<u64>,
     /// Maximum concurrent queries executing on this coordinator (defaults to hardware-adaptive
     /// `min(cpus * 2, mem_bytes / 512 MiB).max(1)`; env: GOOSE_MAX_CONCURRENT_JOBS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "N")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "N",
+        hide_short_help = true
+    )]
     pub max_concurrent_jobs: Option<usize>,
     /// Maximum queued jobs waiting for an execution slot before returning HTTP 429 (defaults to
     /// `max(4, max_concurrent_jobs * 4)`; env: GOOSE_MAX_QUEUED_JOBS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "N")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "N",
+        hide_short_help = true
+    )]
     pub max_queued_jobs: Option<usize>,
     /// Remote coordinator state root (GOOSE_STATE_URI).
-    #[arg(long, value_name = "REMOTE_URI")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "REMOTE_URI",
+        hide_short_help = true
+    )]
     pub state_uri: Option<String>,
     /// Job and result storage (default auto, GOOSE_JOB_STORE_TIER).
-    #[arg(long, value_parser = ["auto", "memory", "scratch", "object-store"])]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_parser = ["auto", "memory", "scratch", "object-store"],
+        hide_short_help = true
+    )]
     pub job_store_tier: Option<String>,
     /// Maximum duration to drain in-flight queries on SIGTERM/shutdown (default: 25s; e.g. 30s,
     /// 5m, or integer seconds; env: GOOSE_DRAIN_TIMEOUT)
     #[arg(
-        help_heading = "Execution & Output",
+        help_heading = "Advanced Tuning",
         long = "drain-timeout",
         alias = "drain-timeout-secs",
-        value_name = "DURATION"
+        value_name = "DURATION",
+        hide_short_help = true
     )]
     pub drain_timeout: Option<DurationSecs>,
     /// Self-exit cleanly with code 0 after being idle (0 active queries and jobs) for this
     /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DURATION",
+        hide_short_help = true
+    )]
     pub idle_exit: Option<DurationSecs>,
     #[command(flatten)]
     pub common: ExecutionArgs,
@@ -481,7 +530,7 @@ pub enum WorkerTransportArg {
 pub struct WorkerRemoteArgs {
     /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
     /// GOOSE_CONNECT)
-    #[arg(long, value_name = "TARGET", help_heading = "Connection")]
+    #[arg(short = 'C', long, value_name = "TARGET", help_heading = "Connection")]
     pub connect: Option<String>,
     /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
     #[arg(
@@ -581,7 +630,12 @@ pub struct WorkerArgs {
     pub scratch_dir: Option<PathBuf>,
     /// Remote object-store operator spill root URI (e.g. `s3://bucket/_goose_spill`; env:
     /// GOOSE_REMOTE_SPILL_URI; enables tiered or diskless remote spill)
-    #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "URI",
+        hide_short_help = true
+    )]
     pub remote_spill_uri: Option<String>,
     #[command(flatten)]
     pub cache: ObjectCacheArgs,
@@ -599,26 +653,47 @@ pub struct WorkerArgs {
     pub grants: Vec<String>,
     /// Worker control-plane transport: direct (inbound TCP) or tunnel (outbound WebSocket, no
     /// inbound port required; env: GOOSE_WORKER_TRANSPORT)
-    #[arg(help_heading = "Network & Auth", long, value_enum)]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_enum,
+        hide_short_help = true
+    )]
     pub transport: Option<WorkerTransportArg>,
     /// Worker TCP listener (0.0.0.0:0 with cluster credentials, loopback for local unauthenticated
     /// use).
-    #[arg(help_heading = "Network & Auth", long, value_name = "HOST:PORT")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "HOST:PORT",
+        hide_short_help = true
+    )]
     pub direct_bind: Option<String>,
     /// Worker RPC address advertised to the cluster (defaults to the coordinator-facing address).
-    #[arg(help_heading = "Network & Auth", long, value_name = "HOST:PORT")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "HOST:PORT",
+        hide_short_help = true
+    )]
     pub advertise: Option<String>,
     /// Self-exit cleanly after being idle with 0 active stages for this duration (e.g. 30s, 5m, or
     /// integer seconds; env: GOOSE_IDLE_EXIT)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DURATION",
+        hide_short_help = true
+    )]
     pub idle_exit: Option<DurationSecs>,
     /// Maximum duration to drain in-flight stages on SIGTERM (default: 25s; e.g. 30s, 5m, or
     /// integer seconds; env: GOOSE_DRAIN_TIMEOUT)
     #[arg(
-        help_heading = "Execution & Output",
+        help_heading = "Advanced Tuning",
         long = "drain-timeout",
         alias = "drain-timeout-secs",
-        value_name = "DURATION"
+        value_name = "DURATION",
+        hide_short_help = true
     )]
     pub drain_timeout: Option<DurationSecs>,
     /// Unique worker identifier

@@ -338,13 +338,24 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         assert!(!sql.perf, "{args:?}");
     }
 
-    let Command::Sql(perf_sql) = parse_cli_from(["goose", "sql", "--perf", "SELECT 1"])
-        .unwrap()
-        .command
+    let Command::Sql(perf_sql) = parse_cli_from([
+        "goose",
+        "sql",
+        "--perf",
+        "--perf-out",
+        "./trace.json",
+        "SELECT 1",
+    ])
+    .unwrap()
+    .command
     else {
-        panic!("expected Sql command for --perf");
+        panic!("expected Sql command for --perf / --perf-out");
     };
     assert!(perf_sql.perf);
+    assert_eq!(
+        perf_sql.perf_out.as_deref(),
+        Some(std::path::Path::new("./trace.json"))
+    );
     assert!(
         parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"]).is_err()
     );
@@ -352,42 +363,112 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     assert!(parse_cli_from(["goose", "flock", "ls", "--json"]).is_err());
     assert!(parse_cli_from(["goose", "flock", "ls", "--format", "json"]).is_ok());
 
-    assert!(matches!(
-        parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"])
-            .unwrap()
-            .command,
-        Command::Perf(_)
-    ));
+    // Removed top-level subcommands `perf`, `config`, `convert` are rejected.
+    assert!(parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "config", "show"]).is_err());
+    assert!(parse_cli_from(["goose", "convert", "a.csv", "b.parquet"]).is_err());
 
-    // `goose job sql` takes positional `<REF> <SQL>` (no global `--tag`).
-    let Command::Job(job_sql) = parse_cli_from([
+    // `goose job result` absorbs preview (`--limit`/`--offset`) and fetch (`-o <path>`).
+    let Command::Job(job_res) = parse_cli_from([
         "goose",
         "job",
-        "sql",
+        "result",
         "@daily_orders",
-        "SELECT COUNT(*) FROM prior",
+        "--limit",
+        "25",
+        "--offset",
+        "5",
+        "-o",
+        "out.csv",
+        "-x",
+        "--ascii",
     ])
     .unwrap()
     .command
     else {
         panic!("expected Job command");
     };
-    let api::cli::JobCommand::Sql { reference, sql, .. } = job_sql.operation else {
-        panic!("expected JobCommand::Sql");
+    let api::cli::JobCommand::Result {
+        reference,
+        limit,
+        offset,
+        output,
+        expanded,
+        ascii,
+        ..
+    } = job_res.operation
+    else {
+        panic!("expected JobCommand::Result");
     };
     assert_eq!(reference, "@daily_orders");
-    assert_eq!(sql, "SELECT COUNT(*) FROM prior");
-    assert!(
-        parse_cli_from([
+    assert_eq!(limit, Some(25));
+    assert_eq!(offset, Some(5));
+    assert_eq!(output.as_deref(), Some(std::path::Path::new("out.csv")));
+    assert!(expanded);
+    assert!(ascii);
+    for removed in ["preview", "fetch", "sql"] {
+        assert!(
+            parse_cli_from(["goose", "job", removed, "@daily_orders"]).is_err(),
+            "removed job subcommand `{removed}` should be rejected"
+        );
+    }
+
+    // `-C`/`--connect` works uniformly while `--url` is rejected everywhere.
+    for argv in [
+        &["goose", "mcp", "-C", "http://127.0.0.1:8080"][..],
+        &[
             "goose",
-            "job",
-            "sql",
-            "--tag",
-            "daily_orders",
-            "SELECT COUNT(*) FROM prior",
-        ])
-        .is_err()
-    );
+            "workspace",
+            "reload",
+            "-C",
+            "http://127.0.0.1:8080",
+        ][..],
+        &["goose", "job", "ls", "-C", "http://127.0.0.1:8080"][..],
+        &["goose", "-C", "http://127.0.0.1:8080", "SELECT 1"][..],
+    ] {
+        assert!(parse_cli_from(argv.iter().copied()).is_ok(), "{argv:?}");
+    }
+    for argv in [
+        &["goose", "mcp", "--url", "http://127.0.0.1:8080"][..],
+        &[
+            "goose",
+            "workspace",
+            "reload",
+            "--url",
+            "http://127.0.0.1:8080",
+        ][..],
+        &["goose", "job", "ls", "--url", "http://127.0.0.1:8080"][..],
+    ] {
+        assert!(parse_cli_from(argv.iter().copied()).is_err(), "{argv:?}");
+    }
+
+    // Orthogonal 6-format model + `-x`/`--expanded` + `--ascii` + `--agent`.
+    for ok_fmt in [
+        "table", "markdown", "md", "csv", "tsv", "json", "jsonl", "ndjson",
+    ] {
+        assert!(
+            parse_cli_from(["goose", "sql", "--format", ok_fmt, "SELECT 1"]).is_ok(),
+            "format `{ok_fmt}` should parse"
+        );
+    }
+    for removed_fmt in ["box", "line", "expanded", "vertical", "agent"] {
+        assert!(
+            parse_cli_from(["goose", "sql", "--format", removed_fmt, "SELECT 1"]).is_err(),
+            "removed format `{removed_fmt}` should be rejected"
+        );
+    }
+    let Command::Sql(expanded_sql) = parse_cli_from([
+        "goose", "-x", "--ascii", "--agent", "--format", "jsonl", "SELECT 1",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Sql");
+    };
+    assert!(expanded_sql.options.expanded);
+    assert!(expanded_sql.options.ascii);
+    assert!(expanded_sql.options.agent);
+    assert_eq!(expanded_sql.options.format, Some(OutputFormat::Jsonl));
 }
 
 #[test]
@@ -441,51 +522,63 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
     assert_eq!(ui_args.workspace.as_deref(), Some("Goosefile.toml"));
     assert!(parse_cli_from(["goose", "ui", "--catalog", "./a", "./b"]).is_err());
 
-    // 4. `goose workspace check` and `plan` accept `-w`/`--workspace`.
-    assert!(matches!(
-        parse_cli_from(["goose", "workspace", "check", "-w", "Goosefile.toml"])
-            .unwrap()
-            .command,
-        Command::Workspace(_)
-    ));
+    // 4. `goose workspace check` absorbs `--show`, `--format`, and `--schema`; removed subcommands
+    //    fail.
     assert!(matches!(
         parse_cli_from([
             "goose",
             "workspace",
-            "plan",
-            "--workspace",
-            "Goosefile.toml"
+            "check",
+            "-w",
+            "Goosefile.toml",
+            "--show",
+            "--format",
+            "json",
         ])
         .unwrap()
         .command,
         Command::Workspace(_)
     ));
-
-    // 5. `goose perf` parses `-w <URI>` and `--memory-limit <ByteSize>`.
     assert!(matches!(
-        parse_cli_from([
-            "goose",
-            "perf",
-            "-w",
-            "s3://bucket/Goosefile.toml",
-            "--memory-limit",
-            "512MiB",
-            "--out",
-            "./cap",
-            "SELECT 1",
-        ])
-        .unwrap()
-        .command,
-        Command::Perf(_)
+        parse_cli_from(["goose", "workspace", "check", "--schema"])
+            .unwrap()
+            .command,
+        Command::Workspace(_)
     ));
+    for removed_ws in ["plan", "save", "schema"] {
+        assert!(
+            parse_cli_from(["goose", "workspace", removed_ws]).is_err(),
+            "removed workspace subcommand `{removed_ws}` should be rejected"
+        );
+    }
+
+    // 5. Top-level `--perf-out` parses `-w <URI>` and `--memory-limit <ByteSize>`.
+    let Command::Sql(perf_out_sql) = parse_cli_from([
+        "goose",
+        "-w",
+        "s3://bucket/Goosefile.toml",
+        "--memory-limit",
+        "512MiB",
+        "--perf-out",
+        "./trace.json",
+        "SELECT 1",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Sql");
+    };
+    assert_eq!(
+        perf_out_sql.perf_out.as_deref(),
+        Some(std::path::Path::new("./trace.json"))
+    );
     assert!(
         parse_cli_from([
             "goose",
-            "perf",
             "--memory-limit",
             "not-a-size",
-            "--out",
-            "./cap",
+            "--perf-out",
+            "./trace.json",
             "SELECT 1",
         ])
         .is_err()
@@ -565,55 +658,58 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
     };
     assert_eq!(rot_ui.workspace.as_deref(), Some("Goosefile.toml"));
 
-    let Command::Job(rot_job_res) =
-        parse_cli_from(["goose", "--format", "json", "job", "result", "@last"])
-            .unwrap()
-            .command
-    else {
-        panic!("expected rotated Job Result");
-    };
-    let api::cli::JobCommand::Result { reference, format } = rot_job_res.operation else {
-        panic!("expected JobCommand::Result");
-    };
-    assert_eq!(reference, "@last");
-    assert_eq!(format, Some(api::cli::OutputFormat::Json));
-
-    let Command::Job(rot_job_prev) =
-        parse_cli_from(["goose", "--format", "json", "job", "preview", "@last"])
-            .unwrap()
-            .command
-    else {
-        panic!("expected rotated Job Preview");
-    };
-    let api::cli::JobCommand::Preview {
-        reference, format, ..
-    } = rot_job_prev.operation
-    else {
-        panic!("expected JobCommand::Preview");
-    };
-    assert_eq!(reference, "@last");
-    assert_eq!(format, Some(api::cli::OutputFormat::Json));
-
-    let Command::Job(rot_job_fetch) = parse_cli_from([
-        "goose",
-        "--cache-dir",
-        "/tmp/goose-cache",
-        "job",
-        "fetch",
-        "@last",
+    let Command::Job(rot_job_res) = parse_cli_from([
+        "goose", "--format", "json", "job", "result", "@last", "--limit", "10", "--offset", "2",
     ])
     .unwrap()
     .command
     else {
-        panic!("expected rotated Job Fetch");
+        panic!("expected rotated Job Result");
     };
-    let api::cli::JobCommand::Fetch { reference, cache } = rot_job_fetch.operation else {
-        panic!("expected JobCommand::Fetch");
+    let api::cli::JobCommand::Result {
+        reference,
+        format,
+        limit,
+        offset,
+        ..
+    } = rot_job_res.operation
+    else {
+        panic!("expected JobCommand::Result");
+    };
+    assert_eq!(reference, "@last");
+    assert_eq!(format, Some(api::cli::OutputFormat::Json));
+    assert_eq!(limit, Some(10));
+    assert_eq!(offset, Some(2));
+
+    let Command::Job(rot_job_out) = parse_cli_from([
+        "goose",
+        "-C",
+        "http://127.0.0.1:8080",
+        "job",
+        "result",
+        "@last",
+        "-o",
+        "/tmp/out.goose",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected rotated Job Result with -o");
+    };
+    assert_eq!(
+        rot_job_out.remote.connect.as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    let api::cli::JobCommand::Result {
+        reference, output, ..
+    } = rot_job_out.operation
+    else {
+        panic!("expected JobCommand::Result");
     };
     assert_eq!(reference, "@last");
     assert_eq!(
-        cache.cache_dir.as_deref(),
-        Some(std::path::Path::new("/tmp/goose-cache"))
+        output.as_deref(),
+        Some(std::path::Path::new("/tmp/out.goose"))
     );
 }
 

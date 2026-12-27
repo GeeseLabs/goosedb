@@ -41,12 +41,17 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
     rows.push(|| vec![Some("漢👩‍💻\n\r\t".into()), Some("1".into()), None]);
     rows.push(|| vec![Some("山".into()), Some("12345".into()), Some("true".into())]);
 
-    for format in [
-        OutputFormat::Box,
-        OutputFormat::Table,
-        OutputFormat::Markdown,
+    // `table` renders Unicode box on TTY (unless `--ascii`) and ASCII grid otherwise.
+    for (format, terminal, ascii) in [
+        (OutputFormat::Table, true, false),
+        (OutputFormat::Table, false, false),
+        (OutputFormat::Table, true, true),
+        (OutputFormat::Markdown, false, false),
     ] {
         let grid = render(format, &columns, &rows, |opts| {
+            opts.terminal = terminal;
+            opts.ascii = ascii;
+            opts.color = false;
             opts.null_value = Some("·空".to_owned());
             opts.max_width = 80;
         });
@@ -60,6 +65,12 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
             .map(|line| line.width())
             .collect();
         assert!(widths.iter().all(|width| *width == widths[0]), "{grid}");
+        if format == OutputFormat::Table && terminal && !ascii {
+            assert!(grid.contains('┌'), "{grid}");
+        } else if format == OutputFormat::Table {
+            assert!(grid.contains('+'), "{grid}");
+            assert!(!grid.contains('┌'), "{grid}");
+        }
         if format == OutputFormat::Markdown {
             assert!(grid.contains(r"a\|b"), "{grid}");
             assert!(grid.contains("----:"), "{grid}");
@@ -67,7 +78,7 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
     }
     let enabled = goose_ir::GlobalContext::isolated().build();
     let _global = enabled.enter();
-    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let grid = render(OutputFormat::Table, &columns, &rows, |opts| {
         opts.terminal = true;
         opts.max_width = 80;
     });
@@ -83,7 +94,7 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
         .env("NO_COLOR", "1")
         .build();
     let _global = no_color.enter();
-    let plain = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let plain = render(OutputFormat::Table, &columns, &rows, |opts| {
         opts.terminal = true
     });
     assert!(!plain.contains('\x1b'));
@@ -101,12 +112,16 @@ fn unicode_clipping_preserves_display_width_and_emoji_sequences() {
     for value in ["❤️a", "❤️❤️❤️", "👩‍💻xy"] {
         rows.push(|| vec![Some(value.to_owned())]);
     }
-    for (format, width) in [
-        (OutputFormat::Box, 7),
-        (OutputFormat::Table, 6),
-        (OutputFormat::Markdown, 8),
+    for (format, terminal, width) in [
+        (OutputFormat::Table, true, 7),
+        (OutputFormat::Table, false, 6),
+        (OutputFormat::Markdown, false, 8),
     ] {
-        let grid = render(format, &columns, &rows, |opts| opts.max_width = width);
+        let grid = render(format, &columns, &rows, |opts| {
+            opts.terminal = terminal;
+            opts.color = false;
+            opts.max_width = width;
+        });
         for line in grid
             .lines()
             .filter(|line| line.starts_with(['┌', '│', '├', '└', '+', '|']))
@@ -137,7 +152,9 @@ fn human_output_elides_middle_rows_and_proportionally_shrinks_columns() {
             ]
         });
     }
-    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let grid = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.max_width = 70
     });
     assert!(
@@ -163,7 +180,9 @@ fn human_output_elides_middle_rows_and_proportionally_shrinks_columns() {
             .all(|line| line.width() <= 70)
     );
 
-    let narrow = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let narrow = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.max_width = 16
     });
     assert!(narrow.contains("5 columns (2 shown)"), "{narrow}");
@@ -186,26 +205,38 @@ fn grid_uses_a_placeholder_when_even_one_cell_cannot_fit() {
         opts.max_width = 5
     });
     assert_eq!(markdown, "…\n");
-    let table = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let table = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
         opts.max_width = 1
     });
     assert_eq!(table, "…\n");
 }
 
 #[test]
-fn line_format_honors_headers_and_the_row_limit() {
+fn expanded_mode_honors_headers_and_the_row_limit() {
     let columns = [OutputColumn::new("tag", "UTF8")];
     let mut rows = HumanRows::new(3);
     for value in [Some("first"), Some("second"), Some("skipped"), None] {
         rows.push(|| vec![value.map(str::to_owned)]);
     }
-    let labeled = render(OutputFormat::Line, &columns, &rows, |_| {});
-    assert_eq!(labeled, "tag = first\n\ntag = second\n\n·\n\ntag = NULL\n");
-    let plain = render(OutputFormat::Line, &columns, &rows, |opts| {
+    let labeled = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.expanded = api::config::ExpandedMode::On;
+        opts.max_width = 40;
+    });
+    assert!(labeled.contains("──[ Row 1 ]"), "{labeled}");
+    assert!(labeled.contains("tag (varchar) │ first"), "{labeled}");
+    assert!(labeled.contains("tag (varchar) │ second"), "{labeled}");
+    assert!(labeled.contains("1 row elided"), "{labeled}");
+    assert!(labeled.contains("tag (varchar) │ NULL"), "{labeled}");
+    let plain = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.expanded = api::config::ExpandedMode::On;
         opts.headers = false;
         opts.null_value = Some("empty".to_owned());
+        opts.max_width = 40;
     });
-    assert_eq!(plain, "first\n\nsecond\n\n·\n\nempty\n");
+    assert!(!plain.contains("tag (varchar)"), "{plain}");
+    assert!(plain.contains("first"), "{plain}");
+    assert!(plain.contains("empty"), "{plain}");
 }
 
 #[test]
@@ -230,7 +261,9 @@ fn water_filling_protects_short_column_headers_from_wide_outlier_values() {
             Some("129.50".to_owned()),
         ]
     });
-    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let grid = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.max_width = 76;
     });
     for header in ["id", "status", "payload", "region", "amount"] {
@@ -253,7 +286,9 @@ fn water_filling_protects_short_column_headers_from_wide_outlier_values() {
         .collect();
     let mut wide_rows = HumanRows::new(0);
     wide_rows.push(|| (0..16).map(|i| Some((i * 1000).to_string())).collect());
-    let wide_grid = render(OutputFormat::Box, &wide_cols, &wide_rows, |opts| {
+    let wide_grid = render(OutputFormat::Table, &wide_cols, &wide_rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.max_width = 100;
     });
     assert!(wide_grid.contains("16 columns (8 shown)"), "{wide_grid}");
@@ -283,7 +318,9 @@ fn show_types_and_max_col_width_and_expanded_cards_work() {
         ]
     });
 
-    let no_types = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let no_types = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.show_types = false;
         opts.max_col_width = Some(14);
         opts.max_width = 100;
@@ -292,7 +329,8 @@ fn show_types_and_max_col_width_and_expanded_cards_work() {
     assert!(!no_types.contains("variant"), "{no_types}");
     assert!(no_types.contains("…"), "{no_types}");
 
-    let expanded = render(OutputFormat::Expanded, &columns, &rows, |opts| {
+    let expanded = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.expanded = api::config::ExpandedMode::On;
         opts.max_width = 80;
     });
     assert!(expanded.contains("──[ Row 1 ]"), "{expanded}");
@@ -304,7 +342,9 @@ fn show_types_and_max_col_width_and_expanded_cards_work() {
         "{expanded}"
     );
 
-    let auto_expanded = render(OutputFormat::Box, &columns, &rows, |opts| {
+    let auto_expanded = render(OutputFormat::Table, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.color = false;
         opts.expanded = api::config::ExpandedMode::Auto;
         opts.max_width = 24;
     });

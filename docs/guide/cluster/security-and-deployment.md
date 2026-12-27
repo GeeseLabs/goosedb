@@ -84,33 +84,27 @@ Scopes are independent (`cluster:admin` does not grant `query:read` or `query:wr
 
 ## Server catalog access policies and job ownership
 
-Catalog visibility and role rules live in server configuration (`server.toml` under `[access]` and optional composable files in `policies_dir`, e.g. `policies.d/*.toml`) — never inside `Goosefile.toml`.
+Catalog visibility and role rules live inline in server configuration (`server.toml` under `[auth]` and `[auth.catalogs.<name>]`) — never inside `Goosefile.toml`.
 
 ```toml
 # server.toml
-[access]
-default_deny = true            # default when [access] is active
-policies_dir = "./policies.d"  # optional; sorted *.toml files, duplicate catalog rules rejected
+[auth]
+default_deny = true            # default when [auth.catalogs] is configured
 
-[access.catalogs.finance]
+[auth.catalogs.finance]
 allow_roles = ["analyst", "auditor"]
 maintain_roles = ["compactor"]
 write_roles = ["accountant", "manager"]
 
-[access.catalogs.sample]
+[auth.catalogs.marketing]
+allow_roles = ["marketer", "analyst"]
+write_roles = ["marketing-etl"]
+
+[auth.catalogs.sample]
 public = true
 ```
 
-Each file in `policies.d/*.toml` declares `[access.catalogs.<name>]` entries (for example per team or domain) and reloads atomically on `POST /api/v1/cluster/reload` or `SIGHUP`:
-
-```toml
-# policies.d/marketing.toml
-[access.catalogs.marketing]
-allow_roles = ["marketer", "analyst"]
-write_roles = ["marketing-etl"]
-```
-
-Omitting `[access]` leaves local development servers open by default. Configuring catalog rules, a policy directory or `default_deny = true` denies unlisted catalogs by default. The rules cover catalog and table listings, reads and writes.
+Changes to `[auth.catalogs.*]` reload atomically on `POST /api/v1/cluster/reload` or `SIGHUP`. Omitting `[auth.catalogs]` and `default_deny` leaves local development servers open by default. Configuring catalog rules or `default_deny = true` denies unlisted catalogs by default. The rules cover catalog and table listings, reads, maintenance, and writes.
 
 - `public = true` grants authenticated callers visibility and reads.
 - `allow_roles` grants visibility and reads to the listed roles.

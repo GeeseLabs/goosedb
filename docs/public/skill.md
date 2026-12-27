@@ -90,17 +90,17 @@ curl -sS https://play.goosedb.org/api/v1/query \
 
 ### Machine-readable CLI queries, zero-SQL verbs & MCP (`2025-03-26`)
 
-Always pass `--format agent`, `--format jsonl`, or `--format json` when parsing CLI output in scripts or tool calls. GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
+Pass `--agent`, `--format jsonl`, or `--format json` when parsing CLI output in scripts or tool calls (`--agent` defaults to compact typed Markdown and emits a `[goose] elapsed=...` cost summary on `stderr`, and composes cleanly with `--agent --format jsonl`). GooseDB writes query rows to `stdout` and timing/progress diagnostics to `stderr`, so structured `stdout` stays clean.
 
 ```sh
 # Query local Parquet, Iceberg, CSV, or JSONL (composable FROM pipelines or standard SQL)
-goose sql --format agent "FROM './events/*.parquet' WHERE status >= 500 LIMIT 20"
+goose sql --agent "FROM './events/*.parquet' WHERE status >= 500 LIMIT 20"
 goose sql --format jsonl "SELECT COUNT(*) AS n FROM read_iceberg('./warehouse/orders')"
 
-# Auto-sniff piped CSV/TSV/JSONL/Parquet on stdin as `_` (or `stdin`), inspect, convert, and diff
+# Auto-sniff piped CSV/TSV/JSONL/Parquet on stdin as `_` (or `stdin`), inspect, copy/convert, and diff
 printf 'id,amount\n1,125\n2,340\n' | goose --format jsonl "FROM _ WHERE amount > 200"
 goose inspect ./events/ --format json --sample 3
-goose convert ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd --overwrite
+goose copy ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd --overwrite
 goose diff ./before.parquet ./after.parquet --key id --format json
 
 # Start the built-in stdio MCP 2025-03-26 server (read-only by default; 8 bounded tools)
@@ -117,10 +117,11 @@ export GOOSE_CONNECT="http://127.0.0.1:8080"
 # Submit detached job -> {"job_id": "...", "coordinator_id": "..."}
 goose sql --detach --format json "SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1"
 
-# Poll, preview, fetch, or cancel
+# Poll, paginate, export, or cancel
 goose job show <JOB_ID>
-goose job preview <JOB_ID> --limit 20 --offset 0
+goose job result <JOB_ID> --limit 20 --offset 0
 goose job result <JOB_ID> --format jsonl
+goose job result <JOB_ID> -o result.parquet
 goose job cancel <JOB_ID>
 
 # Query retained remote results directly without downloading them
@@ -178,7 +179,7 @@ read_only = false
 
 ```sh
 goose workspace check
-goose workspace plan
+goose workspace check --show
 ```
 
 ### Managed Writes, Idempotency & Persisted Views
@@ -192,8 +193,8 @@ goose workspace plan
 
 ```sh
 goose sql "EXPLAIN ANALYZE SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1"
-goose perf --out ./prof "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
-goose perf export ./prof --out report.html --no-sql
+goose --perf "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
+goose --perf-out report.html "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
 ```
 
 ## 4. Guardrails & Common Pitfalls

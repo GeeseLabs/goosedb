@@ -120,10 +120,19 @@ pub(crate) fn is_ai_prompt(input: &str) -> bool {
     parse_ai_prompt(input).is_some()
 }
 
-/// Reads the configured `GOOSE_AI_CMD` through `GlobalContext`.
+/// Reads the configured `GOOSE_AI_CMD` through `GlobalContext`, falling back to `[client].ai_cmd`
+/// from `goose.toml`.
 pub(crate) fn configured_ai_cmd() -> Option<String> {
-    goose_ir::GlobalContext::current()
+    if let Some(cmd) = goose_ir::GlobalContext::current()
         .env_var(AI_CMD_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cmd);
+    }
+    crate::config::layers::Settings::load(&crate::cli::ConfigFiles::default(), false)
+        .ok()
+        .and_then(|s| s.file.client.ai_cmd)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -139,10 +148,10 @@ pub(crate) fn setup_hint() -> String {
 }
 
 /// Usage message for a bare `?` line.
-pub(crate) fn usage_or_setup_hint() -> String {
-    if configured_ai_cmd().is_some() {
+pub(crate) fn usage_or_setup_hint_for(ai_cmd: Option<&str>) -> String {
+    if ai_cmd.is_some() || configured_ai_cmd().is_some() {
         format!(
-            "Usage: ? <question>  (runs {AI_CMD_ENV} with schema-only JSON; populates editor, never auto-executes)"
+            "Usage: ? <question>  (runs {AI_CMD_ENV} or [client].ai_cmd with schema-only JSON; populates editor, never auto-executes)"
         )
     } else {
         setup_hint()
@@ -334,15 +343,22 @@ pub(crate) fn extract_generated_sql(raw: &str) -> exn::Result<String, CliError> 
     Ok(format!("{stmt};"))
 }
 
-/// Runs the configured `GOOSE_AI_CMD` hook on the caller's thread with cooperative cancellation.
+/// Runs the configured AI command (`ai_cmd` override, `GOOSE_AI_CMD`, or `[client].ai_cmd`)
+/// on the caller's thread with cooperative cancellation.
 pub(crate) fn run_configured_ai_cmd(
+    override_cmd: Option<&str>,
     prompt: &str,
     catalog: &str,
     snapshot: &CatalogSnapshot,
     cancel: &AtomicBool,
     active_child: &ActiveAiChild,
 ) -> exn::Result<String, CliError> {
-    let Some(ai_cmd) = configured_ai_cmd() else {
+    let resolved = override_cmd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(configured_ai_cmd);
+    let Some(ai_cmd) = resolved else {
         exn::bail!(CliError::invalid_arg(setup_hint()));
     };
     run_ai_command(&ai_cmd, prompt, catalog, snapshot, cancel, active_child)

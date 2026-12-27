@@ -63,7 +63,7 @@ fn inspect_json_accepts_closed_pipe() {
 
 #[test]
 fn tui_returns_first_sql_error() {
-    let settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     let mut app = WorkbenchApp::new(
         String::new(),
         String::new(),
@@ -119,7 +119,7 @@ fn interrupted_download_releases_decoder() {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", server.local_addr().unwrap());
         let mut remote = Remote::from_endpoint_and_token(&endpoint, None).unwrap();
-        let settings = ReplSettings::new(OutputFormat::Box, false, false, false);
+        let settings = ReplSettings::new(OutputFormat::Table, false, false, false);
         let serve = async {
             let job = r#"{"job_id":"job_1","state":"SUCCEEDED","sql":"select 1","params":{},"needed_workers":1,"submitted_at_ms":0,"wall_ms":1,"total_rows":1,"bytes_scanned":0,"pruned_row_groups":0,"pruned_files":0,"schema":[],"rbo_trace":[]}"#;
             respond(&server, "POST /api/v1/jobs", job).await;

@@ -152,22 +152,27 @@ fn agent_mode_auto_detects_coding_agent_env_vars_and_respects_overrides() {
         "region,revenue\neast,12.50\n"
     );
 
-    // config show reports agent_mode and its source.
+    // --agent composes cleanly with --format jsonl as well.
+    let jsonl_out = goose(&home.0)
+        .args(["--agent", "--format", "jsonl", "-c", sql])
+        .output()
+        .unwrap();
+    assert!(jsonl_out.status.success());
+    let jsonl_row: Value = serde_json::from_slice(&jsonl_out.stdout).unwrap();
+    assert_eq!(jsonl_row["region"], "east");
+    assert!(
+        String::from_utf8(jsonl_out.stderr)
+            .unwrap()
+            .contains("[goose] elapsed=")
+    );
+
+    // Top-level `goose config` subcommand is removed.
     let cfg = goose(&home.0)
         .env("AI_AGENT", "1")
         .args(["config", "show"])
         .output()
         .unwrap();
-    assert!(cfg.status.success());
-    let cfg_text = String::from_utf8(cfg.stdout).unwrap();
-    assert!(
-        cfg_text.contains("agent_mode = \"true\"  (environment (AI_AGENT))"),
-        "{cfg_text}"
-    );
-    assert!(
-        cfg_text.contains("format = \"agent-markdown\"  (agent mode)"),
-        "{cfg_text}"
-    );
+    assert!(!cfg.status.success());
 }
 
 #[test]
@@ -603,72 +608,53 @@ type = "aws_chain"
 }
 
 #[test]
-fn perf_falls_back_to_operator_only_profile_when_sampler_missing() {
+fn perf_out_exports_json_and_html_profile_artifacts() {
     let home = CliFixture::new();
-    let out_dir = home.0.join("capture");
-    let empty_path = home.0.join("empty_bin");
-    fs::create_dir(&empty_path).unwrap();
+    let json_out = home.0.join("trace.json");
+    let html_out = home.0.join("profile.html");
 
     let out = goose(&home.0)
-        .env("PATH", &empty_path)
         .args([
-            "perf",
-            "--out",
-            out_dir.to_str().unwrap(),
+            "--perf",
+            "--perf-out",
+            json_out.to_str().unwrap(),
             "SELECT sum(i) FROM generate_series(1, 100) t(i)",
         ])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "goose perf should gracefully fall back when perf/samply is absent:\n{}",
+        "goose --perf --perf-out trace.json failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("White-Box Profile"), "{stderr}");
+    assert!(json_out.is_file(), "expected {}", json_out.display());
+    let trace_doc: Value = serde_json::from_slice(&fs::read(&json_out).unwrap()).unwrap();
+    assert!(trace_doc.is_object(), "{trace_doc}");
+
+    // `--perf-out <file.html>` works standalone without requiring `--perf`.
+    let html_run = goose(&home.0)
+        .args([
+            "--perf-out",
+            html_out.to_str().unwrap(),
+            "SELECT sum(i) FROM generate_series(1, 100) t(i)",
+        ])
+        .output()
+        .unwrap();
     assert!(
-        stderr.contains("warning:") && stderr.contains("operator-only profile"),
-        "expected graceful fallback warning:\n{stderr}"
+        html_run.status.success(),
+        "goose --perf-out profile.html failed:\n{}",
+        String::from_utf8_lossy(&html_run.stderr)
     );
-    assert!(out_dir.join("trace.json").is_file());
-    assert!(out_dir.join("profile.json").is_file());
-    assert!(out_dir.join("profile.html").is_file());
-    assert!(!stderr.contains("samply load"), "{stderr}");
+    assert!(html_out.is_file(), "expected {}", html_out.display());
+    let html_text = fs::read_to_string(&html_out).unwrap();
+    assert!(html_text.contains("<html"), "{html_text}");
 
-    // When `perf` exists in PATH but fails (e.g. restricted container perf_event_paranoid),
-    // `goose perf` must also fall back cleanly to an operator-only profile.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let denied_dir = home.0.join("denied_capture");
-        let fake_bin = home.0.join("fake_perf_bin");
-        fs::create_dir(&fake_bin).unwrap();
-        let fake_perf = fake_bin.join("perf");
-        fs::write(&fake_perf, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&fake_perf, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let fallback = goose(&home.0)
-            .env("PATH", &fake_bin)
-            .args([
-                "perf",
-                "--out",
-                denied_dir.to_str().unwrap(),
-                "SELECT sum(i) FROM generate_series(1, 100) t(i)",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            fallback.status.success(),
-            "goose perf should fall back when perf exits non-zero:\n{}",
-            String::from_utf8_lossy(&fallback.stderr)
-        );
-        let fb_stderr = String::from_utf8(fallback.stderr).unwrap();
-        assert!(
-            fb_stderr.contains("warning:") && fb_stderr.contains("operator-only profile"),
-            "{fb_stderr}"
-        );
-        assert!(denied_dir.join("trace.json").is_file());
-        assert!(denied_dir.join("profile.html").is_file());
-        assert!(!denied_dir.join("cpu.data").is_file());
-    }
+    // Top-level `goose perf` subcommand is removed.
+    let removed = goose(&home.0)
+        .args(["perf", "--out", "cap", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!removed.status.success());
 }

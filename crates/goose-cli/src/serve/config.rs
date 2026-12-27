@@ -116,14 +116,14 @@ fn resolve_pool_config(
     if let Some(sz) = resolve_size(
         args.scale_out_threshold,
         "GOOSE_SCALE_OUT_THRESHOLD",
-        file.pool.scale_out_threshold,
+        file.server.scale_out_threshold,
     )? {
         pool.scale_out_threshold_bytes = sz.as_u64();
     }
     pool.max_local_scan_bytes = resolve_size(
         args.max_local_scan,
         "GOOSE_MAX_LOCAL_SCAN",
-        file.pool.max_local_scan,
+        file.server.max_local_scan,
     )?
     .map(|size| size.as_u64());
     pool.validate().map_err(CliError::from_control)?;
@@ -168,7 +168,7 @@ pub fn resolve_serve_config(
     .transpose()?;
     let scratch_dir = resolve_scratch_dir(
         args.common.scratch_dir.as_deref(),
-        file.server.scratch_dir.as_deref(),
+        file.execution.scratch_dir.as_deref(),
     );
 
     let state_uri = resolve_string(
@@ -263,18 +263,17 @@ pub fn resolve_serve_config(
         file.server.max_queued_jobs,
     )?;
 
-    let default_timeout_ms =
-        resolve_default_timeout(args.default_timeout, file.server.default_timeout)?
-            .map(|duration| {
-                duration
-                    .checked_millis()
-                    .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
-            })
-            .transpose()?;
+    let default_timeout_ms = resolve_default_timeout(args.default_timeout, file.execution.timeout)?
+        .map(|duration| {
+            duration
+                .checked_millis()
+                .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
+        })
+        .transpose()?;
     let default_max_scan_bytes = resolve_size(
         args.default_max_scan,
         "GOOSE_DEFAULT_MAX_SCAN",
-        file.server.default_max_scan,
+        file.execution.max_scan,
     )?
     .map(ByteSize::as_u64);
     let max_cell_input_rows = resolve_usize(
@@ -328,7 +327,7 @@ pub fn resolve_serve_config(
         .transpose()?,
         memory_limit_bytes,
     );
-    let cache = resolve_node_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
+    let cache = resolve_node_cache_settings(&args.cache, &file.execution, scratch_dir.as_deref())?;
 
     Ok(ResolvedServeConfig {
         allow_local_paths,
@@ -357,7 +356,7 @@ pub fn resolve_serve_config(
         drain_timeout,
         idle_exit,
         cluster_tokens: cluster_tokens(args, &file.auth)?,
-        access_policy: config::load_access_policy(&file.access)?,
+        access_policy: config::load_access_policy(&file.auth)?,
         bearer,
         common_threads,
         memory_limit_bytes,
@@ -474,7 +473,7 @@ impl StartupServeSnapshot {
         check!(grants, "server.grants");
         check!(cors_allow_origins, "server.cors_allow_origins");
         check!(warehouse, "server.catalog");
-        check!(scratch_dir, "server.scratch_dir");
+        check!(scratch_dir, "execution.scratch_dir");
         check!(auto_compact, "server.auto_compact");
         check!(shuffle_mode, "server.shuffle_mode");
         check!(shuffle_compression, "server.shuffle_compression");
@@ -485,8 +484,8 @@ impl StartupServeSnapshot {
         check!(max_queued_jobs, "server.max_queued_jobs");
         check!(state_uri, "server.state_uri");
         check!(job_store_tier, "server.job_store_tier");
-        check!(default_timeout_ms, "server.default_timeout");
-        check!(default_max_scan_bytes, "server.default_max_scan");
+        check!(default_timeout_ms, "execution.timeout");
+        check!(default_max_scan_bytes, "execution.max_scan");
         check!(effective_max_cell_input_rows, "limits.max_cell_input_rows");
         check!(effective_max_cell_input_bytes, "limits.max_cell_input");
         check!(notebooks_dir, "server.notebooks_dir");
@@ -495,11 +494,11 @@ impl StartupServeSnapshot {
         check!(threads, "execution.threads");
         check!(memory_limit_bytes, "execution.memory_limit");
         check!(result_cache, "server.result_cache_bytes");
-        check!(cache_dir, "cache.cache_dir");
-        check!(cache_disk_bytes, "cache.cache_disk");
-        check!(cache_memory_bytes, "cache.cache_memory");
-        check!(scale_out_threshold_bytes, "pool.scale_out_threshold");
-        check!(max_local_scan_bytes, "pool.max_local_scan");
+        check!(cache_dir, "execution.cache_dir");
+        check!(cache_disk_bytes, "execution.cache_disk");
+        check!(cache_memory_bytes, "execution.cache_memory");
+        check!(scale_out_threshold_bytes, "server.scale_out_threshold");
+        check!(max_local_scan_bytes, "server.max_local_scan");
         changed
     }
 }

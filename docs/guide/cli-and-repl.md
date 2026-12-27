@@ -11,21 +11,18 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 
 | Subcommand | Purpose |
 | --- | --- |
-| `goose sql` | Run SQL or composable pipelines, preview bare files/directories, auto-sniff piped `stdin`, or open the TUI REPL |
+| `goose sql` | Run SQL or composable pipelines, preview bare files/directories, auto-sniff piped `stdin`, profile with `--perf` / `--perf-out`, or open the TUI REPL |
 | `goose inspect` | Profile schema, row counts, distinct counts, top values, numeric percentiles, and data diagnostics |
-| `goose convert` | Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` across files, URIs, and stdio (`--show-sql` dry-run) |
 | `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset row deltas (`0` identical, `1` diff, `2` error) |
+| `goose copy` | Copy or convert between CSV, TSV, JSON/JSONL, Parquet, `.goose`, `stdin`/`stdout` (`-`), and local or remote tables (`--where`, `--limit`, `--show-sql`, `-C`/`--connect`) |
 | `goose completions` | Generate shell completions for `bash`, `zsh`, `fish`, or `powershell` |
 | `goose mcp` | Serve bounded MCP (`2025-03-26`) catalog, plan, and SQL tools over stdio for AI clients |
-| `goose copy` | Load a local file or `stdin` (`-`) into a local or remote table (`--overwrite` or `--append`) |
 | `goose ui` | Launch the loopback local Web Console on `127.0.0.1` (`--watch` hot-reloads `Goosefile`) |
-| `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, optional `--pg-port`, `/metrics`, and the Web Console |
+| `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, optional `--pg-port`, `/metrics`, and the Web Console (`--open` launches the browser) |
 | `goose worker` | Join a coordinator as a stateless worker (`--join`) or manage workers (`list`, `drain`, `undrain`) |
-| `goose perf` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML/JSONL report |
-| `goose workspace` | Manage a `Goosefile` with `init`, `check`, `plan`, `diff`, `schema`, `save`, and `reload` |
-| `goose job` | List (`ls`), inspect (`show`), wait (`wait`), preview (`preview`), query (`sql`), fetch (`result`/`fetch`), or cancel jobs |
-| `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `--connect flock://<name>` |
-| `goose config` | Show effective client settings (`show`) or export redacted TOML/JSON configuration (`export`) |
+| `goose workspace` | Manage a `Goosefile` with `init`, `check` (`--show`, `--schema`), `diff`, and `reload` |
+| `goose job` | List (`ls`), inspect (`show`), wait (`wait`), read/paginate/export (`result --limit/--offset/-o`), or cancel jobs |
+| `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `-C` / `--connect flock://<name>` |
 
 When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, piped `stdin` auto-sniffing (`_` / `stdin`), and composable `FROM`-first pipelines:
 
@@ -34,21 +31,22 @@ goose ./orders.parquet                                                    # TTY 
 goose ./orders.parquet "FROM _ WHERE o_totalprice > 250000 LIMIT 5"
 printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
 goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY orders DESC"
-goose convert ./orders.parquet ./orders.csv --where "o_orderstatus = 'F'" --limit 100 --overwrite
+goose copy ./orders.parquet ./orders.csv --where "o_orderstatus = 'F'" --limit 100 --overwrite
 goose diff ./before.parquet ./after.parquet --key o_orderkey
-goose --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
+goose -C http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
-Local `goose sql` auto-discovers `./Goosefile` or a single TOML, YAML or JSON variant unless `--no-workspace` is passed. Remote runs (`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
+Local `goose sql` auto-discovers `./Goosefile` or `./Goosefile.toml` unless `--no-workspace` is passed. Remote runs (`-C`/`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
 
 When syntax or type errors occur, `goose` prints the offending SQL line on `stderr` with 1-based column underlines while redacting statements that contain credentials.
 
-## Output Formats & Exit Codes
+## Output Formats, Display Modifiers & Exit Codes
 
-Select an output mode with `--format <MODE>` (default `box` on a TTY, `table` when piped):
+Select an orthogonal data format with `--format <MODE>` (default `table`):
 
-- **Human & docs**: `box` (Unicode grid with column types), `table` (ASCII grid), `markdown` (GitHub pipe table), `line` (`column = value` blocks).
-- **Machine & ETL**: `jsonl` (`ndjson`), `json` (envelope with `rows`, `columns`, `wall_ms`, and optional `profile`), `csv`, `tsv`.
+- **Human & docs**: `table` (Unicode box grid on TTY, ASCII grid when piped or with `--ascii`), `markdown` (alias `md`, GitHub pipe table).
+- **Machine & ETL**: `csv`, `tsv`, `json` (envelope with `rows`, `columns`, `wall_ms`, and optional `profile`), `jsonl` (alias `ndjson`).
+- **Display & behavioral modifiers**: `-x` / `--expanded` renders vertical key-value record cards, `--ascii` forces plain ASCII borders on TTYs, and `--agent` defaults omitted `--format` to compact typed Markdown with bounded rows, emits a `[goose] elapsed=...` cost summary on `stderr`, and composes cleanly with any explicit format (such as `--agent --format jsonl`).
 
 `goose` exits with `0` on success (including broken pipes such as `| head`), `1` on SQL/auth/transport errors, `2` on CLI flag parse errors, and `130` on `Ctrl-C`.
 
@@ -83,8 +81,8 @@ Validate and inspect a `Goosefile` in CI before deploying:
 ```sh
 goose workspace check
 goose workspace check ./Goosefile --posture remote --format json
-goose workspace plan --format json
-goose workspace schema
+goose workspace check --show --format json
+goose workspace check --schema
 ```
 
 Submit long-running statements to a coordinator without holding the terminal open using `--detach` and `goose job`:
@@ -93,15 +91,16 @@ Submit long-running statements to a coordinator without holding the terminal ope
 export GOOSE_CONNECT=http://127.0.0.1:8080 GOOSE_TOKEN=goose-dev-token
 id=$(goose sql --detach "CALL sample_query('tpch', 1)")
 goose job wait "$id"
-goose job result "$id" --format jsonl > result.jsonl
+goose job result "$id" --limit 20 --offset 0
+goose job result "$id" -o result.jsonl
 ```
 
-Through a named connection or Flock, `--detach` prints `<connection>:<job_id>`, so later commands need no connection flags. `@last` names the latest submission and `--tag` gives one a name. Query the retained result on the coordinator with `goose job sql`, or join it with local data through `job('<ref>')`, which reads a cached `.goose` copy:
+Through a named connection or Flock, `--detach` prints `<connection>:<job_id>`, so later commands need no connection flags. `@last` names the latest submission and `--tag` gives one a name. Query a retained result on the coordinator with `--input prior=@daily`, or join it with local data through `job('<ref>')`, which auto-caches a local `.goose` copy:
 
 ```sh
-goose sql --connect flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose sql -C flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
-goose job sql @daily "SELECT count(*) FROM prior"
+goose -C flock://analytics --input prior=@daily "SELECT count(*) FROM prior"
 goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
@@ -109,9 +108,9 @@ goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 
 Pass `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-dir` on any local command. When `--cache-dir <DIR>` (or `--scratch-dir`) is enabled, GooseDB isolates cache files inside `<DIR>/<scope>` — defaulting to `<DIR>/sql` for `goose sql`, `<DIR>/coordinator` for `goose serve`, and `<DIR>/workers/<blake3>` for `goose worker` — so co-located processes never contend on cache locks.
 
-Client defaults can also live in `~/.config/goose/config.toml` or `./goose.toml` (inspect effective values with `goose config show`).
+Client and server settings follow 4 clean precedence layers: built-in defaults → `~/.config/goose/goose.toml` → `--config <FILE>` → `GOOSE_*` env vars and CLI flags. Inside the REPL, inspect or export client settings with `.set` and `.config export`.
 
 - Full subcommand flag and TOML reference: [CLI Subcommands, Flags & TOML](../reference/cli.md)
 - Memory limits, object caching, and disk spill: [Memory Budgets, Cache & Spill](./caching-and-spill.md)
-- `EXPLAIN ANALYZE`, `goose perf`, and flow traces: [Profiling & Observability](./profiling.md)
+- `EXPLAIN ANALYZE`, `--perf` / `--perf-out`, and flow traces: [Profiling & Observability](./profiling.md)
 - Coordinator and worker JSON stderr logs: [Operations Runbook](./cluster/operations-runbook.md)

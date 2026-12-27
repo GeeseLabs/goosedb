@@ -83,6 +83,7 @@ pub struct RenderOptions {
     pub(crate) drafts: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub format: OutputFormat,
+    pub ascii: bool,
     pub agent_mode: bool,
     pub agent_table: bool,
     pub(crate) max_rows: usize,
@@ -94,7 +95,7 @@ pub struct RenderOptions {
     pub expanded: crate::config::ExpandedMode,
     pub float_digits: Option<usize>,
     pub terminal: bool,
-    pub(crate) color: bool,
+    pub color: bool,
     pub null_value: Option<String>,
     pub table_pattern: Option<String>,
 }
@@ -155,13 +156,13 @@ impl RenderOptions {
             )?;
         } else if let Some(dir) = drafts {
             crate::drilldown::save(dir, result)?;
-            if self.format != OutputFormat::Agent {
+            if !self.agent_mode {
                 writeln!(io::stderr().lock(), "scratch: {}.goose", result.query_id)?;
             }
         }
-        if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
+        if let Some(path) = self.profile_export.as_deref() {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
-            if self.format != OutputFormat::Agent {
+            if !self.agent_mode {
                 writeln!(
                     io::stderr().lock(),
                     "Exported profile report: {}",
@@ -178,6 +179,7 @@ impl RenderOptions {
             profile_export: None,
             no_sql: false,
             format,
+            ascii: false,
             agent_mode: false,
             agent_table: false,
             max_rows: 0,
@@ -385,11 +387,7 @@ pub fn render_sql_output(
     if let Some(ref explain_txt) = res.explain_text
         && !matches!(
             options.format,
-            OutputFormat::Csv
-                | OutputFormat::Tsv
-                | OutputFormat::Jsonl
-                | OutputFormat::Json
-                | OutputFormat::Agent
+            OutputFormat::Csv | OutputFormat::Tsv | OutputFormat::Jsonl | OutputFormat::Json
         )
     {
         writeln!(out, "{explain_txt}")?;
@@ -403,9 +401,7 @@ pub fn render_sql_output(
 
     // EXPLAIN carries its plan outside the data batches. Render it as one result cell.
     let plan;
-    let (schema, rows) = if let Some(text) = &res.explain_text
-        && options.format != OutputFormat::Agent
-    {
+    let (schema, rows) = if let Some(text) = &res.explain_text {
         let field = goose_ir::Field::new("explain", goose_ir::DataType::Utf8, false);
         let column = Vector::new_constant(ScalarValue::Utf8(text.clone()), 1);
         plan = RowVector::new(Schema::new(vec![field]).into(), vec![column])
@@ -428,11 +424,7 @@ pub fn render_sql_output(
         render_agent_markdown(out, schema, batches, options)?
     } else {
         match format {
-            OutputFormat::Box
-            | OutputFormat::Table
-            | OutputFormat::Markdown
-            | OutputFormat::Line
-            | OutputFormat::Expanded => {
+            OutputFormat::Table | OutputFormat::Markdown => {
                 let result = HumanRows::from_batches(batches, options.max_rows);
                 let columns: Vec<_> = schema
                     .fields
@@ -455,29 +447,6 @@ pub fn render_sql_output(
                 let count = batches.iter().map(RowVector::active_rows).sum();
                 (count, count)
             }
-            OutputFormat::Agent => {
-                let limit = if options.max_rows == 0 {
-                    100
-                } else {
-                    options.max_rows
-                };
-                let (_, raw_rows, count, mut truncated) =
-                    goose_control::batches_to_json_rows(&res.schema, batches, limit);
-                let (rows, payload_truncated) = bound_agent_rows(raw_rows, AGENT_MAX_PAYLOAD_BYTES);
-                truncated |= payload_truncated;
-                let returned = rows.len();
-                let mut envelope = res.metadata(count, returned, truncated);
-                envelope["rows"] = rows.into();
-                if options.drafts.is_some() && !res.schema.fields.is_empty() {
-                    envelope["summary"]["scratch_id"] = json!(res.query_id);
-                }
-                if let Some(text) = &res.explain_text {
-                    envelope["explain"] = json!(text);
-                }
-                serde_json::to_writer(&mut *out, &envelope)?;
-                writeln!(out)?;
-                (returned, count)
-            }
             OutputFormat::Json => {
                 let (cols, rows, total_rows, _) =
                     goose_control::batches_to_json_rows(schema, batches, usize::MAX);
@@ -498,6 +467,9 @@ pub fn render_sql_output(
                 });
                 if let Some(id) = crate::profile::capture_id() {
                     response["capture_id"] = id.into();
+                }
+                if options.drafts.is_some() {
+                    response["scratch_id"] = res.query_id.clone().into();
                 }
                 // Keep one complete JSON document per statement, including in scripts.
                 writeln!(out, "{response}")?;
@@ -529,13 +501,10 @@ pub fn render_sql_output(
 
     if let Some(sink) = res.sink_summary.as_ref().filter(|_| {
         show_profile
+            || options.expanded == crate::config::ExpandedMode::On
             || matches!(
                 format,
-                OutputFormat::Csv
-                    | OutputFormat::Tsv
-                    | OutputFormat::Json
-                    | OutputFormat::Line
-                    | OutputFormat::Expanded
+                OutputFormat::Csv | OutputFormat::Tsv | OutputFormat::Json
             )
     }) {
         let mut meta = vec![

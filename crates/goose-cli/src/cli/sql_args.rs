@@ -14,6 +14,7 @@
 
 //! Argument definitions for `sql`, `copy`, and `ui` commands plus agent-mode detection.
 
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -50,6 +51,89 @@ pub enum InputFormatArg {
     Goose,
 }
 
+/// Supported file/stream formats for `goose copy <src> <dst>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum CopyFormat {
+    Csv,
+    Tsv,
+    Json,
+    #[value(alias = "ndjson")]
+    Jsonl,
+    Parquet,
+    Goose,
+}
+
+impl CopyFormat {
+    pub fn from_location(location: &str) -> Option<Self> {
+        let without_fragment = location.split('#').next().unwrap_or(location);
+        let without_query = without_fragment
+            .split('?')
+            .next()
+            .unwrap_or(without_fragment);
+        let lower = without_query.to_ascii_lowercase();
+        let clean = lower
+            .strip_suffix(".gz")
+            .or_else(|| lower.strip_suffix(".zst"))
+            .unwrap_or(&lower);
+        match Path::new(clean).extension()?.to_str()? {
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
+            "json" => Some(Self::Json),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "parquet" | "pq" => Some(Self::Parquet),
+            "goose" => Some(Self::Goose),
+            _ => None,
+        }
+    }
+
+    pub fn is_binary(self) -> bool {
+        matches!(self, Self::Parquet | Self::Goose)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::Parquet => "parquet",
+            Self::Goose => "goose",
+        }
+    }
+
+    pub(crate) fn reader_fn(self) -> &'static str {
+        match self {
+            Self::Csv => "read_csv",
+            Self::Tsv => "read_tsv",
+            Self::Json | Self::Jsonl => "read_json",
+            Self::Parquet => "read_parquet",
+            Self::Goose => "read_goose",
+        }
+    }
+
+    pub(crate) fn to_input_format(self) -> InputFormatArg {
+        match self {
+            Self::Csv => InputFormatArg::Csv,
+            Self::Tsv => InputFormatArg::Tsv,
+            Self::Json => InputFormatArg::Json,
+            Self::Jsonl => InputFormatArg::Jsonl,
+            Self::Parquet => InputFormatArg::Parquet,
+            Self::Goose => InputFormatArg::Goose,
+        }
+    }
+
+    pub(crate) fn from_stdin_format(fmt: crate::stdin_sniff::StdinDataFormat) -> Self {
+        match fmt {
+            crate::stdin_sniff::StdinDataFormat::Csv => Self::Csv,
+            crate::stdin_sniff::StdinDataFormat::Tsv => Self::Tsv,
+            crate::stdin_sniff::StdinDataFormat::Jsonl => Self::Jsonl,
+            crate::stdin_sniff::StdinDataFormat::Parquet => Self::Parquet,
+            crate::stdin_sniff::StdinDataFormat::Goose => Self::Goose,
+        }
+    }
+}
+
 #[derive(Args, Default)]
 pub struct SqlOptions {
     #[command(flatten)]
@@ -82,18 +166,24 @@ pub struct SqlOptions {
     pub common: ExecutionArgs,
     #[command(flatten)]
     pub cache: ObjectCacheArgs,
-    /// Output format (defaults to box in an interactive terminal and table otherwise)
+    /// Output format: table (box on TTY, ASCII otherwise), markdown, csv, tsv, json, or jsonl
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub format: Option<OutputFormat>,
-    /// Omit column headers in tabular output (table, box, markdown, csv, tsv, line)
+    /// Display each row as a vertical key/value card (expanded view)
+    #[arg(help_heading = "Execution & Output", short = 'x', long)]
+    pub expanded: bool,
+    /// Render plain ASCII borders instead of Unicode box borders for `--format table`
+    #[arg(help_heading = "Execution & Output", long)]
+    pub ascii: bool,
+    /// Omit column headers in tabular/delimited output (table, markdown, csv, tsv)
     #[arg(
         help_heading = "Execution & Output",
         long,
         visible_alias = "no-headers"
     )]
     pub no_header: bool,
-    /// Enable agent mode: compact typed-header Markdown, truncation footer, structured JSON
-    /// errors, and stderr execution cost summary (env: GOOSE_AGENT_MODE)
+    /// Enable agent mode: defaults output to compact typed-header Markdown, emits structured JSON
+    /// errors and stderr cost summary, and composes with explicit --format (env: GOOSE_AGENT_MODE)
     #[arg(help_heading = "Execution & Output", long, conflicts_with = "no_agent")]
     pub agent: bool,
     /// Disable agent mode even when coding-agent environment variables are set
@@ -171,39 +261,94 @@ pub(crate) fn resolve_agent_mode(
 pub(crate) fn effective_agent_mode(command: &Command) -> bool {
     use std::io::IsTerminal;
 
-    let Command::Sql(args) = command else {
-        return false;
-    };
-    let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
-    let interactive =
-        !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
-        .map(|(enabled, _)| enabled)
-        .unwrap_or(args.options.agent)
+    match command {
+        Command::Sql(args) => {
+            let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
+            let interactive =
+                !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
+                .map(|(enabled, _)| enabled)
+                .unwrap_or(args.options.agent)
+        }
+        Command::Inspect(args) => args.agent,
+        Command::Diff(args) => args.agent,
+        _ => false,
+    }
 }
 
 #[derive(Args)]
+#[command(after_help = r#"Examples:
+  goose copy sales.csv sales.parquet --compression zstd --overwrite
+  goose copy events.jsonl report.tsv --where "status = 'ok'" --limit 500
+  cat raw.csv | goose copy - - --to-format jsonl
+  goose copy sales.csv lake.analytics.sales -w Goosefile.toml --overwrite
+  goose copy - lake.ns.events --connect http://127.0.0.1:8080 --append
+  goose copy lake.ns.events export.parquet --connect http://127.0.0.1:8080
+  goose copy sales.csv sales.parquet --show-sql"#)]
 pub struct CopyArgs {
+    /// Source file path, remote URI, table/relation, or `-` for stdin
+    #[arg(value_name = "SRC")]
     pub source: String,
+    /// Destination file path, remote URI, table name, or `-` for stdout
+    #[arg(value_name = "DST")]
     pub target: String,
     #[command(flatten)]
     pub remote: ConnectionArgs,
-    #[arg(short = 'w', long)]
+    /// Local warehouse directory or remote catalog URI for local table targets (env:
+    /// GOOSE_CATALOG)
+    #[arg(
+        help_heading = "Workspace & Data",
+        long,
+        conflicts_with = "connect",
+        value_name = "NAME_OR_PATH"
+    )]
+    pub catalog: Option<String>,
+    /// Choose a Goosefile for workspace relations, local tables, or remote URI auth
+    #[arg(short = 'w', long, value_name = "FILE")]
     pub workspace: Option<String>,
-    /// Input format (default: filename extension, CSV for stdin)
-    #[arg(long)]
-    pub format: Option<String>,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Explicit source format (defaults to file extension or stdin auto-detection)
+    #[arg(long = "from-format", value_enum, value_name = "FMT")]
+    pub from_format: Option<CopyFormat>,
+    /// Explicit destination format (defaults to destination extension; required for stdout `-`)
+    #[arg(long = "to-format", value_enum, value_name = "FMT")]
+    pub to_format: Option<CopyFormat>,
+    /// Overwrite an existing destination file or replace an existing table
     #[arg(long, conflicts_with = "append")]
     pub overwrite: bool,
+    /// Append rows by name into an existing destination table
     #[arg(long)]
     pub append: bool,
+    /// Compression codec for Parquet/Goose output (e.g. zstd, snappy, lz4, uncompressed)
+    #[arg(long, value_name = "CODEC")]
+    pub compression: Option<String>,
+    /// Single ASCII character field delimiter for CSV input/output (e.g. `;` or `|`)
+    #[arg(long, value_name = "CHAR")]
+    pub delimiter: Option<String>,
+    /// Treat delimited input as headerless and omit headers on CSV/TSV output
+    #[arg(long)]
+    pub no_header: bool,
+    /// Optional SQL WHERE predicate to filter rows before writing
+    #[arg(long = "where", value_name = "EXPR")]
+    pub filter: Option<String>,
+    /// Maximum number of rows to copy
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u64>,
+    /// Print the runnable GooseDB SQL and exit without executing
+    #[arg(long)]
+    pub show_sql: bool,
+    /// Allow writing raw binary formats (Parquet/Goose) directly to a terminal
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Default)]
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["explain", "perf", "timing"])]
+    #[arg(long, conflicts_with_all=["explain", "perf", "perf_out", "timing"])]
     pub detach: bool,
     /// Remember a detached job under this name for `@NAME`
     #[arg(long, requires = "detach", value_name = "NAME")]
@@ -244,9 +389,16 @@ pub struct SqlArgs {
     /// Print logical, optimized, and physical plans
     #[arg(help_heading = "Execution & Output", long)]
     pub explain: bool,
-    /// Print white-box operator execution performance profile
+    /// Print white-box operator execution performance profile to stderr
     #[arg(help_heading = "Execution & Output", long)]
     pub perf: bool,
+    /// Export execution profile artifact to a .json, .gprof.jsonl, .html, or .svg file
+    #[arg(
+        help_heading = "Execution & Output",
+        long = "perf-out",
+        value_name = "PATH"
+    )]
+    pub perf_out: Option<PathBuf>,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",
@@ -277,7 +429,7 @@ pub struct UiArgs {
     #[arg(short = 'w', long, value_name = "FILE")]
     pub workspace: Option<String>,
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", hide_short_help = true)]
     pub profile: Option<String>,
     /// Loopback TCP port on 127.0.0.1 (defaults to 8080, falling back to a free port)
     #[arg(long, value_name = "PORT")]
@@ -285,21 +437,37 @@ pub struct UiArgs {
     /// Do not automatically open the browser after startup
     #[arg(long)]
     pub no_open: bool,
-    /// Maximum memory budget for query execution (e.g. 2GiB, 512MiB)
-    #[arg(long, value_name = "SIZE")]
-    pub memory_limit: Option<ByteSize>,
-    /// Execution threads for the local engine
-    #[arg(long, value_name = "N")]
-    pub threads: Option<usize>,
-    /// Optional local scratch directory for disk spill
-    #[arg(long, value_name = "DIR")]
-    pub scratch_dir: Option<PathBuf>,
     /// Start the local workbench in read-only mode (env: GOOSE_READ_ONLY)
     #[arg(long)]
     pub read_only: bool,
     /// Watch the workspace file for changes and automatically reload
     #[arg(long)]
     pub watch: bool,
+    /// Maximum memory budget for query execution (configure in goose.toml [execution] or pass
+    /// here)
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "SIZE",
+        hide_short_help = true
+    )]
+    pub memory_limit: Option<ByteSize>,
+    /// Execution threads for the local engine (configure in goose.toml [execution] or pass here)
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "N",
+        hide_short_help = true
+    )]
+    pub threads: Option<usize>,
+    /// Optional local scratch directory for disk spill
+    #[arg(
+        help_heading = "Advanced Tuning",
+        long,
+        value_name = "DIR",
+        hide_short_help = true
+    )]
+    pub scratch_dir: Option<PathBuf>,
     #[command(flatten)]
     pub files: ConfigFiles,
 }

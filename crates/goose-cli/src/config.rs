@@ -254,28 +254,15 @@ pub struct CoordinatorTarget {
     pub token: Option<String>,
 }
 
-/// TOML settings shared by SQL clients and coordinators.
+/// TOML settings shared by SQL clients and coordinators (5 orthogonal sections).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfigFile {
     pub client: ClientSection,
-    pub repl: ReplSection,
-    pub output: OutputSection,
     pub connection: BTreeMap<String, NamedConnection>,
+    pub execution: ExecutionSection,
     pub server: ServerSection,
     pub auth: AuthSection,
-    pub access: AccessSection,
-    pub execution: ExecutionSection,
-    pub cache: CacheSection,
-    pub pool: PoolSection,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct AccessSection {
-    pub default_deny: Option<bool>,
-    pub policies_dir: Option<PathBuf>,
-    pub catalogs: BTreeMap<String, CatalogAccessSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -287,17 +274,23 @@ pub struct CatalogAccessSpec {
     pub write_roles: Option<Vec<String>>,
 }
 
-/// Composable policy fragment loaded from `access.policies_dir` (`policies.d/*.toml`).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct AccessPolicyFile {
-    access: AccessPolicyFragment,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum StageExecutionModeArg {
+    #[default]
+    Auto,
+    Interactive,
+    Batch,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct AccessPolicyFragment {
-    catalogs: BTreeMap<String, CatalogAccessSpec>,
+impl StageExecutionModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Interactive => "interactive",
+            Self::Batch => "batch",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -305,25 +298,23 @@ struct AccessPolicyFragment {
 pub struct ClientSection {
     pub catalog: Option<String>,
     pub workspace: Option<String>,
-    pub scratch_dir: Option<PathBuf>,
     pub connect: Option<String>,
     pub format: Option<crate::cli::OutputFormat>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReplSection {
+    pub ascii: Option<bool>,
+    pub expanded: Option<ExpandedMode>,
+    pub timing: Option<bool>,
+    pub ai_cmd: Option<String>,
+    pub max_rows: Option<usize>,
+    pub null_value: Option<String>,
+    pub show_types: Option<bool>,
+    pub max_col_width: Option<usize>,
+    pub float_digits: Option<usize>,
+    pub color: Option<bool>,
     pub history_hints: Option<bool>,
     pub edit_mode: Option<EditMode>,
     pub completion: Option<CompletionStyle>,
     pub history_file: Option<PathBuf>,
     pub history_size: Option<usize>,
-    pub format: Option<crate::cli::OutputFormat>,
-    pub color: Option<bool>,
-    pub expanded: Option<ExpandedMode>,
-    pub show_types: Option<bool>,
-    pub max_col_width: Option<usize>,
-    pub float_digits: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
@@ -412,12 +403,6 @@ impl EditMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutputSection {
-    pub timing: Option<bool>,
-}
-
 /// Each endpoint and its credential path are replaced together across layers.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -445,7 +430,7 @@ pub struct ServerSection {
     pub workspace: Option<String>,
     pub http: Option<String>,
     pub pg_port: Option<u16>,
-    pub scratch_dir: Option<PathBuf>,
+    pub workers: Option<usize>,
     pub auto_compact: Option<bool>,
     pub shuffle_mode: Option<ShuffleModeArg>,
     pub shuffle_compression: Option<ShuffleCompressionArg>,
@@ -457,14 +442,15 @@ pub struct ServerSection {
     pub state_uri: Option<String>,
     pub job_store_tier: Option<String>,
     pub worker_transport: Option<WorkerTransportArg>,
-    pub default_timeout: Option<DurationSecs>,
-    pub default_max_scan: Option<ByteSize>,
     pub max_cell_input_rows: Option<usize>,
+    #[serde(alias = "max_cell_input_bytes")]
     pub max_cell_input: Option<ByteSize>,
     pub result_cache_bytes: Option<ByteSize>,
     pub notebooks_dir: Option<PathBuf>,
     pub drain_timeout: Option<DurationSecs>,
     pub idle_exit: Option<DurationSecs>,
+    pub scale_out_threshold: Option<ByteSize>,
+    pub max_local_scan: Option<ByteSize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -486,6 +472,8 @@ pub struct AuthSection {
     #[serde(skip_serializing)]
     pub token: Option<String>,
     pub token_file: Option<PathBuf>,
+    pub default_deny: Option<bool>,
+    pub catalogs: BTreeMap<String, CatalogAccessSpec>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -507,30 +495,13 @@ pub struct StaticEntry {
 pub struct ExecutionSection {
     pub threads: Option<usize>,
     pub memory_limit: Option<ByteSize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct CacheSection {
+    pub scratch_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub cache_disk: Option<ByteSize>,
     pub cache_memory: Option<ByteSize>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct PoolSection {
-    pub scale_out_threshold: Option<ByteSize>,
-    pub max_local_scan: Option<ByteSize>,
-}
-
-impl std::fmt::Debug for PoolSection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PoolSection")
-            .field("scale_out_threshold", &(self.scale_out_threshold))
-            .field("max_local_scan", &(self.max_local_scan))
-            .finish_non_exhaustive()
-    }
+    pub timeout: Option<DurationSecs>,
+    pub max_scan: Option<ByteSize>,
+    pub stage_execution_mode: Option<StageExecutionModeArg>,
 }
 
 impl std::fmt::Debug for AuthSection {
@@ -546,7 +517,9 @@ impl std::fmt::Debug for AuthSection {
                     || self.hmac_secret.is_some()
                     || self.hmac_secret_file.is_some()
                     || self.oidc_issuer.is_some()
-                    || self.oidc_jwks_uri.is_some()),
+                    || self.oidc_jwks_uri.is_some()
+                    || !self.catalogs.is_empty()
+                    || self.default_deny.is_some()),
             )
             .finish_non_exhaustive()
     }
@@ -877,63 +850,21 @@ fn insert_catalog_rules(
     Ok(())
 }
 
-/// Loads server-owned catalog visibility and role policy from `[access]` and
-/// optional `access.policies_dir` (`*.toml`, sorted lexicographically).
-/// Returns `Ok(None)` when no server access policy is configured so local/dev
-/// servers stay open by default.
+/// Loads server-owned catalog visibility and role policy inline from `[auth]` / `[auth.catalogs]`.
+/// Returns `Ok(None)` when no server access policy is configured so local/dev servers stay open
+/// by default.
 pub fn load_access_policy(
-    access: &AccessSection,
+    auth: &AuthSection,
 ) -> exn::Result<Option<goose_control::CatalogAccessPolicy>, CliError> {
     let mut catalogs = BTreeMap::new();
     let mut origins = BTreeMap::new();
-    insert_catalog_rules(&mut catalogs, &mut origins, &access.catalogs, "server.toml")?;
+    insert_catalog_rules(&mut catalogs, &mut origins, &auth.catalogs, "goose.toml")?;
 
-    if let Some(dir) = access.policies_dir.as_deref() {
-        let entries = std::fs::read_dir(dir).map_err(|e| {
-            CliError::invalid_arg(format!(
-                "Cannot read access policies directory '{}': {e}",
-                dir.display()
-            ))
-        })?;
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                CliError::invalid_arg(format!(
-                    "Cannot read entry in access policies directory '{}': {e}",
-                    dir.display()
-                ))
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-                files.push(path);
-            }
-        }
-        files.sort();
-        for path in files {
-            let text = goose_ir::GlobalContext::current()
-                .read_host_to_string(&path)
-                .map_err(|e| {
-                    CliError::invalid_arg(format!(
-                        "Cannot read access policy file '{}': {e}",
-                        path.display()
-                    ))
-                })?;
-            let parsed: AccessPolicyFile = toml::from_str(&text).map_err(|e| {
-                CliError::invalid_arg(format!(
-                    "Invalid access policy file '{}': {e}",
-                    path.display()
-                ))
-            })?;
-            let label = path.display().to_string();
-            insert_catalog_rules(&mut catalogs, &mut origins, &parsed.access.catalogs, &label)?;
-        }
-    }
-
-    if access.policies_dir.is_none() && catalogs.is_empty() && access.default_deny != Some(true) {
+    if catalogs.is_empty() && auth.default_deny != Some(true) {
         return Ok(None);
     }
     Ok(Some(goose_control::CatalogAccessPolicy {
-        default_deny: access.default_deny.unwrap_or(true),
+        default_deny: auth.default_deny.unwrap_or(true),
         catalogs,
     }))
 }

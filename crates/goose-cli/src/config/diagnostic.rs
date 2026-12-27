@@ -62,16 +62,19 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
             .strip_prefix("unknown field `")
             .and_then(|s| s.split_once('`'))
         {
-            if unknown == "tokens"
-                && (key == "access" || key == "access.tokens" || key.starts_with("access.tokens."))
-            {
-                reason = "unknown field; define client tokens under [[auth.tokens]], not [access]"
-                    .to_owned();
-            } else if unknown == "catalogs"
-                && (key == "auth" || key == "auth.catalogs" || key.starts_with("auth.catalogs."))
-            {
+            if unknown == "repl" || unknown == "output" {
+                reason = format!("unknown section '[{unknown}]'; consolidated into [client]");
+            } else if unknown == "cache" {
+                reason = "unknown section '[cache]'; consolidated into [execution]".to_owned();
+            } else if unknown == "pool" {
+                reason = "unknown section '[pool]'; consolidated into [server]".to_owned();
+            } else if unknown == "access" {
                 reason =
-                    "unknown field; define catalog permissions under [access.catalogs], not [auth]"
+                    "unknown section '[access]'; define catalog permissions inline under [auth] / [auth.catalogs]"
+                        .to_owned();
+            } else if unknown == "policies_dir" && key.starts_with("auth") {
+                reason =
+                    "unknown field 'policies_dir'; define catalog policies inline under [auth.catalogs]"
                         .to_owned();
             } else if unknown == "token_env" && key.starts_with("connection.") {
                 reason =
@@ -109,7 +112,7 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
             } else {
                 reason = format!("missing required field '{missing}'");
             }
-        } else if key == "repl.expanded" {
+        } else if key == "client.expanded" {
             reason = "invalid value; expected \"auto\", \"on\", or \"off\"".to_owned();
         }
         diagnostic(text, path, offset, &key, &reason)
