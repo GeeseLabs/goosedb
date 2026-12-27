@@ -150,6 +150,29 @@ fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
         .unwrap();
     assert!(!changed);
 
+    // The same bound holds for a base-table `dim`, where only fanout justifies the rewrite.
+    let base_dim = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
+        input: Box::new(LogicalPlan::Join {
+            schema: item.schema().merge(&sales.schema()),
+            left: Box::new(item.clone()),
+            right: Box::new(sales.clone()),
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+            condition: Some(col("i_item_sk").eq(col("ss_item_sk"))),
+        }),
+        group_exprs: vec![col("i_item_id")],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: agg_schema,
+    });
+    for (stats, rewrites) in [(&small_fact, false), (&stats, true)] {
+        let (_, changed) = ExistentialSelfJoin
+            .optimize_with_stats(base_dim.clone(), Some(stats))
+            .unwrap();
+        assert_eq!(changed, rewrites);
+    }
+    assert!(ExistentialSelfJoin.optimize(base_dim).unwrap().1);
+
     // Non-empty aggregate expressions are duplicate-sensitive and must not rewrite.
     let with_agg = LogicalPlan::Aggregate {
         input: Box::new(LogicalPlan::Join {

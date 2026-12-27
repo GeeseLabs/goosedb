@@ -2053,9 +2053,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
         }],
         body: Box::new(union_body),
     };
-    let (ru_out, ru_changed) = goose_optimizer::test_utils::cte::SharedCteFilters
-        .optimize(ru_plan)
-        .unwrap();
+    let (ru_out, ru_changed) = PredicatePushdown.optimize(ru_plan).unwrap();
     assert!(ru_changed);
     assert!(
         ru_out.any_expr(&mut |e| e == &col_typed(None, "k", DataType::Int64).gte(lit(0i64)))

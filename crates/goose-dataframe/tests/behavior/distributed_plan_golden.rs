@@ -1116,7 +1116,7 @@ fn analytic_queries() -> Vec<(String, String)> {
              GROUP BY f.cust_id"
                 .to_owned(),
         ),
-        // A17: Cross-side inner-join OR disjunction (NarrowJoinProject + distributed)
+        // A17: Cross-side inner-join OR disjunction (join narrowing + distributed)
         (
             "A17_cross_side_or_disjunction".to_owned(),
             "SELECT a.zip, SUM(f.net_paid) AS rev

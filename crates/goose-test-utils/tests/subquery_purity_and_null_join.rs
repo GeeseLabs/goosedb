@@ -154,7 +154,7 @@ fn optimizer_purity_blocks_volatile_inline_mirror_cse_and_semi_collapse() {
     assert_eq!(res.schema.field(0).data_type, DataType::Int64);
     assert_eq!(res.rows, vec![vec![ScalarValue::Int64(1)]]);
 
-    // 7. NarrowJoinProject must never push volatile OR arms below an Inner Join.
+    // 7. Join narrowing must never push volatile OR arms below an Inner Join.
     let l_schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("x", DataType::Int64, false),

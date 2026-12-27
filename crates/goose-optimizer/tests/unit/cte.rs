@@ -27,6 +27,7 @@ use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::scalar_fn;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::bindings::TEST_SLOT_FIELDS;
 use goose_optimizer::test_utils::cte::*;
@@ -69,7 +70,7 @@ fn site_domains_bound_interval_work_and_keep_late_equalities() {
             }),
         };
         TEST_CTE_SITE_INTERVALS.with(|c| c.set(0));
-        let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+        let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed);
         let work = TEST_CTE_SITE_INTERVALS.with(std::cell::Cell::get);
         assert!((N..=10 * N).contains(&work), "{work} input intervals");
@@ -85,13 +86,27 @@ fn site_domains_bound_interval_work_and_keep_late_equalities() {
 
 #[test]
 fn fallible_producers_require_direct_key_and_slot_agreement() {
-    let producer = goose_optimizer::test_utils::project_named(
-        scan("t", &["k", "s"]),
-        vec![
-            (col("k"), "k"),
-            (goose_ir::cast(col("s"), DataType::Int8), "n"),
-        ],
-    );
+    // The sum can overflow, so the producer is fallible.
+    let producer = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
+        input: Box::new(scan("t", &["k", "s"])),
+        group_exprs: vec![col("k")],
+        grouping_sets: vec![],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: goose_ir::AggFunc::Sum,
+            args: vec![col("s")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        }],
+        default_groups: vec![],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("n", DataType::Int64, true),
+        ]),
+    });
     let original = producer.schema();
     let mut renamed = original.clone();
     renamed.fields[0].name = "q".into();
@@ -127,7 +142,7 @@ fn fallible_producers_require_direct_key_and_slot_agreement() {
             }),
         };
         TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
-        let (out, changed) = SharedCteFilters.optimize(plan.clone()).unwrap();
+        let (out, changed) = PredicatePushdown.optimize(plan.clone()).unwrap();
         assert_eq!(changed, eligible);
         if eligible {
             assert_eq!(TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get), 2);
@@ -136,6 +151,100 @@ fn fallible_producers_require_direct_key_and_slot_agreement() {
             assert_eq!(out, plan);
         }
     }
+}
+
+#[test]
+fn rejected_values_in_a_shared_producer_survive_consumer_filters() {
+    let shared = |producer: LogicalPlan| {
+        let schema = producer.schema();
+        let site = |k: i64| {
+            filter(
+                LogicalPlan::CteRef {
+                    id: 1,
+                    schema: schema.clone(),
+                },
+                goose_ir::col_ref(schema.field(0)).eq(lit(k)),
+            )
+        };
+        LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: false,
+                plan: producer,
+            }],
+            body: Box::new(LogicalPlan::Union {
+                inputs: vec![site(1), site(2)],
+                schema: schema.clone(),
+            }),
+        }
+    };
+    let produce = |value: Expr| {
+        shared(goose_optimizer::test_utils::project_named(
+            scan("t", &["k", "s"]),
+            vec![(col("k"), "k"), (value, "n")],
+        ))
+    };
+    // Dropping `k = 3` first would hide a value that these expressions reject.
+    for rejecting in [
+        goose_ir::cast(col("s"), DataType::Int8),
+        goose_ir::binary(lit(1i64), goose_ir::BinaryOp::IntDiv, col("s")),
+        goose_ir::binary(
+            lit(1i64),
+            goose_ir::BinaryOp::Add,
+            goose_ir::cast(col("s"), DataType::Int8),
+        ),
+    ] {
+        let plan = produce(rejecting);
+        assert_eq!(
+            PredicatePushdown.optimize(plan.clone()).unwrap(),
+            (plan, false)
+        );
+    }
+    for accepting in [
+        goose_ir::try_cast(col("s"), DataType::Int8),
+        goose_ir::binary(col("s"), goose_ir::BinaryOp::Mul, lit(2i64)),
+    ] {
+        assert!(PredicatePushdown.optimize(produce(accepting)).unwrap().1);
+    }
+}
+
+#[test]
+fn only_predicates_ahead_of_a_fallible_conjunct_restrict_a_producer() {
+    let producer = scan("t", &["k"]);
+    let schema = producer.schema();
+    let k = || goose_ir::col_ref(schema.field(0));
+    let plan = |predicate: Expr| LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            materialized: true,
+            plan: producer.clone(),
+        }],
+        body: Box::new(filter(
+            LogicalPlan::CteRef {
+                id: 1,
+                schema: schema.clone(),
+            },
+            predicate,
+        )),
+    };
+    let fallible = goose_ir::binary(lit(10i64), goose_ir::BinaryOp::IntDiv, k()).gt(lit(0i64));
+    // The division has to see `k = 0` unless an earlier conjunct already rejected it.
+    let after = plan(fallible.clone().and(k().gt(lit(0i64))));
+    assert_eq!(
+        PredicatePushdown.optimize(after.clone()).unwrap(),
+        (after, false)
+    );
+    let (out, changed) = PredicatePushdown
+        .optimize(plan(k().gt(lit(0i64)).and(fallible)))
+        .unwrap();
+    assert!(changed);
+    let LogicalPlan::WithCtes { ctes, .. } = &out else {
+        panic!()
+    };
+    let LogicalPlan::Filter { predicate, .. } = &ctes[0].plan else {
+        panic!()
+    };
+    assert_eq!(predicate, &k().gt(lit(0i64)));
 }
 
 #[test]
@@ -155,7 +264,7 @@ fn swapped_consumer_keys_block_restriction_at_the_first_disagreement() {
     };
     TEST_CTE_REBOUND_COLUMNS.set(0);
     assert_eq!(
-        SharedCteFilters.optimize(plan.clone()).unwrap(),
+        PredicatePushdown.optimize(plan.clone()).unwrap(),
         (plan, false)
     );
     assert_eq!(TEST_CTE_REBOUND_COLUMNS.get(), 1);
@@ -194,7 +303,7 @@ fn consumer_restrictions_follow_replay_positions() {
     // The first producer column already satisfies the renamed consumer.
     let single = plan(site(renamed.clone()));
     assert_eq!(
-        SharedCteFilters.optimize(single.clone()).unwrap(),
+        PredicatePushdown.optimize(single.clone()).unwrap(),
         (single, false)
     );
     // Equal spellings at two sites constrain different producer columns.
@@ -203,7 +312,7 @@ fn consumer_restrictions_follow_replay_positions() {
         schema: source.clone(),
     };
     TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
-    let (out, changed) = SharedCteFilters.optimize(plan(body)).unwrap();
+    let (out, changed) = PredicatePushdown.optimize(plan(body)).unwrap();
     assert!(changed);
     assert_eq!(TEST_CTE_REBOUND_COLUMNS.with(std::cell::Cell::get), 2);
     let LogicalPlan::WithCtes { ctes, .. } = &out else {
@@ -228,7 +337,7 @@ fn consumer_restrictions_follow_replay_positions() {
         };
         let original = plan(body);
         assert_eq!(
-            SharedCteFilters.optimize(original.clone()).unwrap(),
+            PredicatePushdown.optimize(original.clone()).unwrap(),
             (original, false)
         );
     }
@@ -237,8 +346,12 @@ fn consumer_restrictions_follow_replay_positions() {
 #[test]
 fn recollects_each_node_of_a_deep_restricted_producer_once() {
     const DEPTH: usize = 4096;
-    let leaf = scan("t", &["k"]);
-    let schema = leaf.schema();
+    let base = scan("t", &["k"]);
+    let schema = base.schema();
+    let leaf = LogicalPlan::CteRef {
+        id: 0,
+        schema: schema.clone(),
+    };
     let mut producer = leaf.clone();
     for _ in 0..DEPTH {
         producer = LogicalPlan::Union {
@@ -247,28 +360,36 @@ fn recollects_each_node_of_a_deep_restricted_producer_once() {
         };
     }
     let plan = LogicalPlan::WithCtes {
-        ctes: vec![CteDef {
-            id: 1,
-            materialized: true,
-            plan: producer,
-        }],
+        ctes: vec![
+            CteDef {
+                id: 0,
+                materialized: true,
+                plan: base,
+            },
+            CteDef {
+                id: 1,
+                materialized: true,
+                plan: producer,
+            },
+        ],
         body: Box::new(filter(
             LogicalPlan::CteRef { id: 1, schema },
             col("k").eq(lit(5i64)),
         )),
     };
     TEST_CTE_COLLECT_NODES.with(|c| c.set(0));
-    let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+    let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
     assert!(changed);
     let LogicalPlan::WithCtes { ctes, .. } = &out else {
         panic!()
     };
-    // Each union has one new leaf. Each leaf receives a filter.
+    // Each union has one new leaf. Each leaf receives a filter. The body adds one more
+    // filtered reference, and the scan below the first definition is never visited.
     assert_eq!(
         TEST_CTE_COLLECT_NODES.with(std::cell::Cell::get),
-        DEPTH + 2 * (DEPTH + 1)
+        DEPTH + 2 * (DEPTH + 1) + 2
     );
-    let mut current = &ctes[0].plan;
+    let mut current = &ctes[1].plan;
     while let LogicalPlan::Union { inputs, .. } = current {
         current = &inputs[0];
     }
@@ -301,7 +422,7 @@ fn hundreds_of_consumers_keep_common_bounds_with_bounded_deduplication() {
         body: Box::new(LogicalPlan::Union { inputs, schema }),
     };
     TEST_CTE_DEDUP_COMPARISONS.with(|c| c.set(0));
-    let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+    let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
     let comparisons = TEST_CTE_DEDUP_COMPARISONS.with(std::cell::Cell::get);
     assert!(
         changed && (1..=512 * 9).contains(&comparisons),
@@ -342,7 +463,7 @@ fn ambiguous_consumer_columns_do_not_restrict_a_producer() {
         body: Box::new(LogicalPlan::Union { inputs, schema }),
     };
     assert_eq!(
-        SharedCteFilters.optimize(plan.clone()).unwrap(),
+        PredicatePushdown.optimize(plan.clone()).unwrap(),
         (plan, false)
     );
 }
@@ -390,7 +511,7 @@ fn materialized_diamonds_push_ranges_to_the_scan_in_one_pass() {
             body: Box::new(body),
         };
         crate::assert_converges(&plan);
-        let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+        let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed);
         let LogicalPlan::WithCtes { ctes, .. } = &out else {
             panic!()
@@ -407,7 +528,7 @@ fn materialized_diamonds_push_ranges_to_the_scan_in_one_pass() {
             assert!(s.filters.iter().any(|e| e.to_string() == "(id <= 20)"));
         }
         assert_eq!(
-            SharedCteFilters.optimize(out.clone()).unwrap(),
+            PredicatePushdown.optimize(out.clone()).unwrap(),
             (out, false)
         );
     }
@@ -453,7 +574,7 @@ fn asymmetric_diamonds_bound_consumer_predicates() {
         ctes,
         body: Box::new(filter(reference(20), col("s").eq(lit("keep")))),
     };
-    let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
+    let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
     assert!(changed);
     fn check(plan: &LogicalPlan) {
         if let LogicalPlan::Filter { predicate, .. } = plan {
@@ -741,7 +862,7 @@ fn wide_union_bounds_cumulative_predicate_copies() {
         )),
     };
     TEST_UNION_COPY_BYTES.set(0);
-    let (shared, changed) = SharedCteFilters.optimize(plan).unwrap();
+    let (shared, changed) = PredicatePushdown.optimize(plan).unwrap();
     assert!(!changed);
     let (pushed, _) = goose_optimizer::rules::PredicatePushdown
         .optimize(shared)
@@ -796,7 +917,7 @@ fn projected_payload_is_charged_for_each_reference_before_substitution() {
             predicate.clone(),
         )),
     };
-    let (_, changed) = SharedCteFilters.optimize(plan).unwrap();
+    let (_, changed) = PredicatePushdown.optimize(plan).unwrap();
     assert!(!changed);
     let direct = filter(producer, predicate);
     let (pushed, changed) = goose_optimizer::rules::PredicatePushdown
@@ -810,18 +931,24 @@ fn projected_payload_is_charged_for_each_reference_before_substitution() {
 #[test]
 fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     const WIDTH: usize = 4096;
-    let optimize = |plan| {
+    let measure = |plan: LogicalPlan| {
         TEST_SLOT_FIELDS.set(0);
         #[cfg(debug_assertions)]
         goose_ir::properties::TEST_SLOT_FIELDS.set(0);
-        let result = SharedCteFilters.optimize(plan).unwrap();
+        let result = PredicatePushdown.optimize(plan).unwrap();
         let fields = TEST_SLOT_FIELDS.get();
         #[cfg(debug_assertions)]
-        let fields = {
-            let ir_fields = goose_ir::properties::TEST_SLOT_FIELDS.get();
-            assert!(ir_fields >= WIDTH);
-            fields + ir_fields
+        let fields = fields + goose_ir::properties::TEST_SLOT_FIELDS.get();
+        (result, fields)
+    };
+    let optimize = |plan: LogicalPlan| {
+        let LogicalPlan::WithCtes { body, .. } = &plan else {
+            panic!("expected WithCtes")
         };
+        // Exclude the pushdown inside the consumers, which happens without a definition too.
+        let (_, consumers) = measure((**body).clone());
+        let (result, total) = measure(plan);
+        let fields = total - consumers;
         // Rebinding is indexed. Remaining scans are limited by the installed filter size.
         assert!(
             (WIDTH..=4 * MAX_CTE_PREDICATE_NODES * WIDTH).contains(&fields),
@@ -1004,7 +1131,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     };
     let mut comp_converged = false;
     for _ in 0..8 {
-        let (next, changed) = SharedCteFilters.optimize(comp_plan).unwrap();
+        let (next, changed) = PredicatePushdown.optimize(comp_plan).unwrap();
         let LogicalPlan::WithCtes {
             ctes: next_ctes, ..
         } = &next
@@ -1318,7 +1445,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
             huge_or,
         )),
     };
-    let (huge_out, _) = SharedCteFilters.optimize(huge_plan).unwrap();
+    let (huge_out, _) = PredicatePushdown.optimize(huge_plan).unwrap();
     let LogicalPlan::WithCtes {
         ctes: huge_ctes, ..
     } = &huge_out
@@ -1513,7 +1640,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
             nested_or,
         )),
     };
-    let (nested_shared, _) = SharedCteFilters.optimize(nested_cte_plan.clone()).unwrap();
+    let (nested_shared, _) = PredicatePushdown.optimize(nested_cte_plan.clone()).unwrap();
     let LogicalPlan::WithCtes {
         ctes: shared_ctes, ..
     } = &nested_shared
@@ -1654,7 +1781,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     };
     let mut union_converged = false;
     for _ in 0..8 {
-        let (next, changed) = SharedCteFilters.optimize(union_plan).unwrap();
+        let (next, changed) = PredicatePushdown.optimize(union_plan).unwrap();
         let LogicalPlan::WithCtes {
             ctes: next_ctes, ..
         } = &next

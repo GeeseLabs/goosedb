@@ -837,13 +837,6 @@ pub(crate) fn diagnose_why_not(
                 )
             }
         }
-        Some(BuiltinRuleId::SharedCteFilters) => {
-            if inv.ctes == 0 {
-                "no WithCtes nodes in plan".to_owned()
-            } else {
-                "no common filter predicates pushable across CTE consumers".to_owned()
-            }
-        }
         Some(BuiltinRuleId::ConstantFolding) => {
             "no foldable constant or simplifiable scalar expressions".to_owned()
         }
@@ -910,7 +903,7 @@ pub(crate) fn diagnose_why_not(
                 )
             }
         }
-        Some(BuiltinRuleId::ProjectionPruning) => {
+        Some(BuiltinRuleId::ProjectionPruning | BuiltinRuleId::PostLayoutPruning) => {
             "no unused, infallible output can be removed".to_owned()
         }
         Some(BuiltinRuleId::ExistentialSelfJoin) => {
@@ -970,13 +963,6 @@ pub(crate) fn diagnose_why_not(
         }
         Some(BuiltinRuleId::PreReorderCommonSubplans | BuiltinRuleId::CommonSubplans) => {
             "no repeated eligible common subplans detected".to_owned()
-        }
-        Some(BuiltinRuleId::NarrowJoinProject) => {
-            if inv.joins == 0 {
-                "no Join nodes in plan".to_owned()
-            } else {
-                "join output projections already narrow".to_owned()
-            }
         }
         Some(BuiltinRuleId::EagerDistinctPushdown) => {
             if !has_stats {

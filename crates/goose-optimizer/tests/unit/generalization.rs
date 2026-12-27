@@ -463,7 +463,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
             schema,
         }),
     };
-    let (next, changed) = SharedCteFilters.optimize(root).unwrap();
+    let (next, changed) = PredicatePushdown.optimize(root).unwrap();
     assert!(changed);
     let LogicalPlan::WithCtes { ctes, .. } = &next else {
         panic!("with_ctes")

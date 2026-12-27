@@ -192,7 +192,7 @@ fn compare(ctx: &Catalog, plan: LogicalPlan, error: bool) {
     assert_eq!(expected.is_err(), error, "{plan}\n{expected:?}");
     let optimized = Optimizer::default()
         .optimize_with_observer(plan, None, |round, rule, changed, plan| {
-            if (rule == "EquivalencePropagation" || rule == "SharedCteFilters") && round == 7 {
+            if (rule == "EquivalencePropagation" || rule == "PredicatePushdown") && round == 7 {
                 assert!(!changed, "{rule} failed to converge: {plan}");
             }
         })

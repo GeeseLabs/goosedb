@@ -45,7 +45,7 @@ pub fn thresholds(direction: &str) -> &[(&str, u64)] {
         ],
         "sets_ctes" => &[
             ("InlineCte", 50),
-            ("SharedCteFilters", 25),
+            ("PredicatePushdown", 25),
             ("CommonSubplans", 25),
             ("LimitPushdown", 25),
         ],

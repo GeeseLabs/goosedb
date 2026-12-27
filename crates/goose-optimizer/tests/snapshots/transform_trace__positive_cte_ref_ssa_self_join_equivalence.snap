@@ -38,22 +38,6 @@ WithCtes
 WithCtes
 │ facts: const={k=7}, not_null=[k]
 ├─ CTE 1:
-│  └─ TableScan: t projection=[*]
-└─ Body:
-   └─ Project: [7 AS k, c2.v]
-      │ facts: const={k=7}, not_null=[k]
-      └─ Join (Inner): on=[c1.k = c2.k]
-         │ facts: const={k#10=7, k#20=7}, not_null=[k#10, k#20], equiv=[[k#10, k#20]]
-         ├─ Filter: (c1.k = 7)
-         │  │ facts: const={k=7}, not_null=[k]
-         │  └─ CteRef 1
-         └─ Filter: (k = 7)
-            │ facts: const={k=7}, not_null=[k]
-            └─ CteRef 1
-[main iter 0] SharedCteFilters (APPLIED) [verify: ok]
-WithCtes
-│ facts: const={k=7}, not_null=[k]
-├─ CTE 1:
 │  └─ Filter: (k = 7)
 │     │ facts: const={k=7}, not_null=[k]
 │     └─ TableScan: t projection=[*], filters=[(k = 7)]

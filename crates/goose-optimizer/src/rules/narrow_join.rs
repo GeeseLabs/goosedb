@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Pre-join evaluation of single-side expressions that narrow a join payload.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -25,22 +27,25 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::memo::PlanId;
-use goose_ir::memo::PlanMemo;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 use goose_ir::transform_plan_up;
 use stacksafe::stacksafe;
 
-use crate::BuiltinRuleId;
-use crate::OptimizerRule;
-
-/// Pushes pure, infallible single-side expressions from a `Project` directly onto the
-/// build side (`right`) of an `Inner` join when computing them before the join strictly
-/// narrows the build-side payload width (e.g. collapsing multiple wide `Decimal128`
-/// inputs into one derived measure before hash-table materialization).
-pub struct NarrowJoinProject;
+/// Moves pure, infallible single-side expressions below inner joins where computing them
+/// first strictly narrows the payload the join carries, such as several wide decimals
+/// collapsed into one measure. Join order must be settled, because the new projections
+/// separate neighbouring joins.
+pub(super) fn narrow_joins(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> {
+    transform_plan_up(plan, &mut |mut node| {
+        let transformed = narrow_project_node(&mut node) || narrow_filter_disjunction(&mut node);
+        Ok(Transformed {
+            data: node,
+            transformed,
+        })
+    })
+}
 
 /// Returns `true` when `plan` is a plain unfiltered `TableScan` (possibly under
 /// a pass-through `Project`), meaning the join does not prune
@@ -80,55 +85,50 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     else {
         return false;
     };
-    let mut did_change = false;
-    // 1. Always narrow the build side (`right`) when pure single-side expressions strictly reduce
-    //    its carried byte width.
-    let left_schema = left.schema();
-    let right_schema = right.schema();
-    if let Some((new_exprs, new_right_exprs, new_right_schema, new_join_schema)) = try_narrow_side(
-        exprs,
-        &left_schema,
-        &right_schema,
-        condition.as_ref(),
-        false,
-    ) {
-        let orig_right = right.take();
-        **right = LogicalPlan::Project {
-            exprs: new_right_exprs,
-            input: Box::new(orig_right),
-            schema: new_right_schema,
+    let mut narrow_side = |left: &mut LogicalPlan, right: &mut LogicalPlan, narrow_left: bool| {
+        let (left_schema, right_schema) = (left.schema(), right.schema());
+        let (side, side_schema, other_schema) = if narrow_left {
+            (left, left_schema, right_schema)
+        } else {
+            (right, right_schema, left_schema)
+        };
+        let Some((outer_exprs, side_exprs, side_schema, new_join_schema)) = try_narrow_side(
+            exprs,
+            &other_schema,
+            &side_schema,
+            condition.as_ref(),
+            narrow_left,
+        ) else {
+            return false;
+        };
+        *side = LogicalPlan::Project {
+            exprs: side_exprs,
+            input: Box::new(side.take()),
+            schema: side_schema,
         };
         *join_schema = new_join_schema;
-        *exprs = new_exprs;
-        did_change = true;
-    }
+        *exprs = outer_exprs;
+        true
+    };
+    // 1. Always narrow the build side (`right`) when pure single-side expressions strictly reduce
+    //    its carried byte width.
+    let mut changed = narrow_side(left, right, false);
     // 2. Also narrow a joined `left` subtree when `right` is an unfiltered scan (non-selective
     //    partner): narrows streaming probe batches and enables physical build-side flipping into a
     //    compact hash table.
-    if contains_join(left) && is_unfiltered_scan(right) {
-        let left_schema = left.schema();
-        let right_schema = right.schema();
-        let (_, residual) = crate::support::bindings::split_join_condition_infallible(
+    if contains_join(left)
+        && is_unfiltered_scan(right)
+        && crate::support::bindings::split_join_condition_infallible(
             condition.as_ref(),
-            &left_schema,
-            &right_schema,
-        );
-        if residual.is_none()
-            && let Some((new_exprs, new_left_exprs, new_left_schema, new_join_schema)) =
-                try_narrow_side(exprs, &right_schema, &left_schema, condition.as_ref(), true)
-        {
-            let orig_left = left.take();
-            **left = LogicalPlan::Project {
-                exprs: new_left_exprs,
-                input: Box::new(orig_left),
-                schema: new_left_schema,
-            };
-            *join_schema = new_join_schema;
-            *exprs = new_exprs;
-            did_change = true;
-        }
+            &left.schema_ref(),
+            &right.schema_ref(),
+        )
+        .1
+        .is_none()
+    {
+        changed |= narrow_side(left, right, true);
     }
-    did_change
+    changed
 }
 
 fn is_expensive_disjunct(expr: &Expr) -> bool {
@@ -375,35 +375,6 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         schema: orig_filter_schema,
     };
     true
-}
-
-impl OptimizerRule for NarrowJoinProject {
-    fn name(&self) -> &'static str {
-        "NarrowJoinProject"
-    }
-
-    fn builtin_id(&self) -> Option<BuiltinRuleId> {
-        Some(BuiltinRuleId::NarrowJoinProject)
-    }
-
-    fn optimize_with_memo_id(
-        &self,
-        plan: LogicalPlan,
-        root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        _memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        let res = transform_plan_up(plan, &mut |mut node| {
-            let changed = narrow_project_node(&mut node) || narrow_filter_disjunction(&mut node);
-            Ok(if changed {
-                Transformed::yes(node)
-            } else {
-                Transformed::no(node)
-            })
-        })?;
-        let out_id = (!res.transformed).then_some(root_id);
-        Ok((res.data, res.transformed, out_id))
-    }
 }
 
 fn collect_right_only_slots(
