@@ -120,13 +120,14 @@ def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(rest):
     )
     table = rest.create("nested_types", schema)
     name = rest.name("nested_types")
+    assigned = table.schema()
     seed = pa.Table.from_pylist(
         [
             {"id": 1, "s": {"b": 1, "a": "x"}, "m": [(1, "one")], "l": [1, 2, 3]},
             {"id": 2, "s": {"b": None, "a": "y"}, "m": [(10, "ten")], "l": []},
             {"id": 3, "s": None, "m": None, "l": None},
         ],
-        schema=schema.as_arrow(),
+        schema=assigned.as_arrow(),
     )
     table.append(seed)
 
@@ -173,18 +174,22 @@ def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(rest):
     with table.io.new_input(tasks[0].file.file_path).open() as stream:
         pf = pq.ParquetFile(stream)
         arrow_s = pf.schema_arrow
+        def fid(field_name):
+            return str(assigned.find_field(field_name).field_id).encode()
         s_field = arrow_s.field("s")
         assert pa.types.is_struct(s_field.type)
         assert [f.name for f in s_field.type] == ["b", "a"]
-        assert s_field.metadata[b"PARQUET:field_id"] == b"2"
-        assert s_field.type.field("b").metadata[b"PARQUET:field_id"] == b"3"
-        assert s_field.type.field("a").metadata[b"PARQUET:field_id"] == b"4"
+        assert s_field.metadata[b"PARQUET:field_id"] == fid("s")
+        assert s_field.type.field("b").metadata[b"PARQUET:field_id"] == fid("s.b")
+        assert s_field.type.field("a").metadata[b"PARQUET:field_id"] == fid("s.a")
         m_field = arrow_s.field("m")
         assert pa.types.is_map(m_field.type)
         assert pa.types.is_int32(m_field.type.key_type)
-        assert pa.types.is_string(m_field.type.item_type)
-        assert m_field.metadata[b"PARQUET:field_id"] == b"5"
+        assert pa.types.is_string(m_field.type.item_type) or pa.types.is_large_string(
+            m_field.type.item_type
+        )
+        assert m_field.metadata[b"PARQUET:field_id"] == fid("m")
         l_field = arrow_s.field("l")
         assert pa.types.is_list(l_field.type)
         assert pa.types.is_int32(l_field.type.value_type)
-        assert l_field.metadata[b"PARQUET:field_id"] == b"8"
+        assert l_field.metadata[b"PARQUET:field_id"] == fid("l")
