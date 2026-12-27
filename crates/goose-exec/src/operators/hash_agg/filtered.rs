@@ -1076,8 +1076,7 @@ fn arguments_with_programs<'a>(
         {
             let schema_dt = &batch.schema.field(idx).data_type;
             let col_vec = &batch.columns[idx];
-            let is_narrow_dec = matches!(schema_dt, DataType::Decimal(1..=18, _))
-                && col_vec.data_type() == DataType::Int64;
+            let is_narrow_dec = schema_dt.allows_narrow_i64_physical(&col_vec.data_type());
             let passthrough_ok = !is_narrow_dec
                 || (allow_narrow_decimal
                     && (spec.func == AggFunc::Count
@@ -1113,7 +1112,7 @@ pub fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
         if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
-            || !matches!(spec.input_type, DataType::Decimal(1..=18, _))
+            || !spec.input_type.is_narrow_decimal()
             || spec.distinct
             || spec.filter_expr.is_some()
             || !spec.order_by.is_empty()

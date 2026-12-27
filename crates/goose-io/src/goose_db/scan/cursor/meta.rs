@@ -230,7 +230,6 @@ impl GooseMorselCursor {
                         shared,
                         decomp,
                         prefetched_data,
-                        narrow_dict: None,
                     });
                 } else {
                     to_fetch.push(i);
@@ -418,7 +417,6 @@ impl GooseMorselCursor {
             shared,
             decomp,
             prefetched_data,
-            narrow_dict: None,
         });
         Ok(())
     }
@@ -528,9 +526,8 @@ impl GooseMorselCursor {
             let meta = self.cols[stage.local_col].meta.as_ref();
             let dict_mask = match meta.and_then(|m| m.shared.dict.as_ref()) {
                 Some(dv) => {
-                    // `dv` may have been decoded as Int64 if `narrow_decimal_cols` or `pushed_agg`
-                    // applied to a Decimal column; evaluate against the physical dictionary vector
-                    // by decoding with the logical schema type whenever predicates target it.
+                    // A dictionary decoded under another type cannot answer this field's
+                    // predicates.
                     if dv.data_type() != self.morsel.schema.field(stage.local_col).data_type {
                         None
                     } else {

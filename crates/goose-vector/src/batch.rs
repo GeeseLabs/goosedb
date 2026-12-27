@@ -21,10 +21,7 @@ use goose_ir::Schema;
 
 use crate::bitmap::SelectedIter;
 use crate::bitmap::SelectivityVector;
-use crate::buffer::AlignedBuffer;
 use crate::error::VectorError;
-use crate::vector::DictionaryVector;
-use crate::vector::FlatVector;
 use crate::vector::Vector;
 
 /// A columnar batch of rows paired with an optional lazy `SelectivityVector`.
@@ -103,9 +100,7 @@ impl RowVector {
             let physical = col.data_type();
             let declared = &schema.fields[i].data_type;
             // The executor can widen narrow coefficients. Arrow decimals require all 128 bits.
-            let narrow = allow_narrow_decimal
-                && physical == DataType::Int64
-                && matches!(declared, DataType::Decimal(1..=18, _));
+            let narrow = allow_narrow_decimal && declared.allows_narrow_i64_physical(&physical);
             if physical != *declared && !narrow {
                 exn::bail!(VectorError::type_mismatch(format!(
                     "Column {i} has type {physical}, expected {declared}"
@@ -247,7 +242,25 @@ impl RowVector {
         self.columns.iter().map(|c| c.get_scalar(row)).collect()
     }
 
+    /// Concatenates the active rows, widening `Int64` coefficients to the declared decimal.
     pub fn concat(schema: Arc<Schema>, batches: &[RowVector]) -> exn::Result<Self, VectorError> {
+        Self::concat_layout(schema, batches, false)
+    }
+
+    /// Like [`Self::concat`], but a `DECIMAL(1..=18)` column stays `Int64` when every batch with
+    /// active rows carries it as `Int64`.
+    pub fn concat_preserving_narrow(
+        schema: Arc<Schema>,
+        batches: &[Self],
+    ) -> exn::Result<Self, VectorError> {
+        Self::concat_layout(schema, batches, true)
+    }
+
+    fn concat_layout(
+        schema: Arc<Schema>,
+        batches: &[Self],
+        keep_narrow: bool,
+    ) -> exn::Result<Self, VectorError> {
         let materialized: Vec<_> = batches
             .iter()
             .filter(|b| b.active_rows() != 0)
@@ -277,16 +290,27 @@ impl RowVector {
         let mut columns = Vec::with_capacity(schema.len());
         let total_rows: usize = materialized.iter().map(|b| b.num_rows).sum();
         for (col_idx, field) in schema.fields.iter().enumerate() {
+            let narrow = keep_narrow
+                && materialized.iter().all(|b| {
+                    let physical = b.columns[col_idx].data_type();
+                    field.data_type.allows_narrow_i64_physical(&physical)
+                });
+            let data_type = if narrow {
+                &DataType::Int64
+            } else {
+                &field.data_type
+            };
             let columns_in: Vec<Cow<'_, Vector>> = materialized
                 .iter()
                 .map(|b| {
                     let column = &b.columns[col_idx];
-                    widen_narrow_decimal(column, &field.data_type)
+                    column
+                        .widen_narrow_decimal(data_type)
                         .map_or(Cow::Borrowed(column), Cow::Owned)
                 })
                 .collect();
             let col_vecs: Vec<&Vector> = columns_in.iter().map(AsRef::as_ref).collect();
-            let merged = Vector::concat(&field.data_type, &col_vecs)?;
+            let merged = Vector::concat(data_type, &col_vecs)?;
             columns.push(merged.repack_sparse_slabs());
         }
         Self::new_with_rows(schema, columns, total_rows)
@@ -393,41 +417,4 @@ impl RowVector {
             .map_or(0, |b| b.len().div_ceil(8));
         sel_bytes + self.columns.iter().map(vector_logical_bytes).sum::<usize>()
     }
-}
-
-/// [`RowVector`] admits `Int64` coefficients for a `DECIMAL(1..=18)` field. Returns such a
-/// column in the declared 128-bit layout, or `None` when it needs no conversion.
-pub(crate) fn widen_narrow_decimal(column: &Vector, declared: &DataType) -> Option<Vector> {
-    let DataType::Decimal(precision @ 1..=18, scale) = *declared else {
-        return None;
-    };
-    if column.data_type() != DataType::Int64 {
-        return None;
-    }
-    let widen = |flat: &FlatVector| {
-        let FlatVector::Int64 { values, nulls } = flat else {
-            unreachable!("Int64 column has Int64 storage")
-        };
-        FlatVector::Decimal128 {
-            values: AlignedBuffer::from_fn(values.len(), |i| values[i].into()),
-            precision,
-            scale,
-            nulls: nulls.clone(),
-        }
-    };
-    Some(match column {
-        Vector::Flat(flat) => Vector::Flat(widen(flat)),
-        Vector::Constant(constant) => {
-            let value = match constant.value() {
-                ScalarValue::Int64(v) => ScalarValue::Decimal128((*v).into(), precision, scale),
-                _ => ScalarValue::Null(declared.clone()),
-            };
-            Vector::new_constant(value, constant.len)
-        }
-        Vector::Dictionary(dictionary) => Vector::Dictionary(DictionaryVector {
-            indices: dictionary.indices.clone(),
-            values: Arc::new(widen(&dictionary.values)),
-            nulls: dictionary.nulls.clone(),
-        }),
-    })
 }

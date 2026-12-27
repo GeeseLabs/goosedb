@@ -80,10 +80,12 @@ impl ColKey {
         self.bound = schema
             .resolve_column(self.id, self.qualifier.as_deref(), &self.name)
             .map(|idx| {
-                let narrow_scale = match schema.fields().get(idx).map(|f| &f.data_type) {
-                    Some(DataType::Decimal(p @ 1..=18, s)) if (0..=(*p as i8)).contains(s) => {
-                        Some(*s)
-                    }
+                let narrow_scale = match schema
+                    .fields()
+                    .get(idx)
+                    .and_then(|f| f.data_type.narrow_decimal_spec())
+                {
+                    Some((p, s)) if (0..=(p as i8)).contains(&s) => Some(s),
                     _ => None,
                 };
                 (idx, narrow_scale)
@@ -101,8 +103,14 @@ impl ColKey {
                     .schema
                     .resolve_column(self.id, self.qualifier.as_deref(), &self.name)?;
             // A 64-bit physical decimal takes its precision and scale from the schema.
-            let narrow_scale = match batch.schema.fields().get(idx)?.data_type {
-                DataType::Decimal(p @ 1..=18, s) if (0..=(p as i8)).contains(&s) => Some(s),
+            let narrow_scale = match batch
+                .schema
+                .fields()
+                .get(idx)?
+                .data_type
+                .narrow_decimal_spec()
+            {
+                Some((p, s)) if (0..=(p as i8)).contains(&s) => Some(s),
                 _ => None,
             };
             (idx, narrow_scale)

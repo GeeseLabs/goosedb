@@ -539,12 +539,31 @@ fn narrow_decimal_columns_keep_values_through_concat_and_frames() {
         let mounted = GooseFrame::mount_slab(AlignedSlab::from_slice(&bytes)).unwrap();
         assert_rows(mounted.column(0), &expected, "frame");
 
+        let coefficients = input.column(0).widen_narrow_decimal(&dt).unwrap();
+        let narrowed = coefficients.try_narrow_decimal_to_i64().unwrap();
+        assert_eq!(narrowed, *input.column(0), "narrow");
+
         let full = batch(&dt, Vector::from_scalars(&dt, &wide).unwrap());
+        for (other, physical) in [(&input, DataType::Int64), (&full, dt.clone())] {
+            let parts = [input.clone(), other.clone()];
+            let merged = RowVector::concat_preserving_narrow(input.schema.clone(), &parts).unwrap();
+            assert_eq!(merged.column(0).data_type(), physical);
+        }
         for parts in [[input.clone(), input.clone()], [input.clone(), full]] {
             let merged = RowVector::concat(input.schema.clone(), &parts).unwrap();
             assert_eq!(merged.num_rows, 6);
             assert_rows(&merged.column(0).slice(0, 3), &expected, "concat");
         }
+    }
+}
+
+#[test]
+fn narrowing_a_decimal_rejects_values_outside_int64() {
+    let dt = DataType::Decimal(38, 0);
+    let value = ScalarValue::Decimal128(i128::from(i64::MAX) + 1, 38, 0);
+    let flat = Vector::from_scalars(&dt, std::slice::from_ref(&value)).unwrap();
+    for vector in [flat, Vector::new_constant(value, 1)] {
+        assert!(vector.try_narrow_decimal_to_i64().is_err());
     }
 }
 

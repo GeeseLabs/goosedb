@@ -901,11 +901,7 @@ fn try_enable_narrow_decimal_scan(
     }
     let narrow_slots: Vec<usize> = (0..input_schema.len())
         .filter(|&slot| {
-            !group_slots[slot]
-                && matches!(
-                    input_schema.field(slot).data_type,
-                    goose_ir::DataType::Decimal(1..=18, _)
-                )
+            !group_slots[slot] && input_schema.field(slot).data_type.is_narrow_decimal()
         })
         .collect();
     if narrow_slots.is_empty() {
@@ -966,9 +962,7 @@ fn compile_pushed_scan_aggregates(
             ),
             _ => return None,
         };
-        let DataType::Decimal(1..=18, col_s) = input_schema.field(slot).data_type else {
-            return None;
-        };
+        let (_, col_s) = input_schema.field(slot).data_type.narrow_decimal_spec()?;
         if col_s != *is {
             return None;
         }
@@ -1025,7 +1019,7 @@ fn compile_pushed_scan_aggregates(
                             | DataType::UInt64
                             | DataType::Date32
                             | DataType::TimestampMicros
-                            | DataType::Decimal(1..=18, _)
+                            | DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, _)
                     )
                 {
                     return None;
@@ -1089,7 +1083,7 @@ fn compile_pushed_scan_aggregates(
                             ScanAggStateKind::SignedIntSum2,
                         ) => ScanAggOp::SumCol { output_slot: slot },
                         (
-                            DataType::Decimal(1..=18, s1),
+                            DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, s1),
                             ScanAggStateKind::DecimalSum1 { scale: s2, .. }
                             | ScanAggStateKind::WideDecimalSum3 { scale: s2 },
                         ) if s1 == s2 => ScanAggOp::SumCol { output_slot: slot },
@@ -1114,13 +1108,9 @@ fn compile_pushed_scan_aggregates(
                         bare_column_index(left, input_schema),
                         bare_column_index(right, input_schema),
                     ) {
-                        let (DataType::Decimal(1..=18, s1), DataType::Decimal(1..=18, s2)) = (
-                            &input_schema.field(ls).data_type,
-                            &input_schema.field(rs).data_type,
-                        ) else {
-                            return None;
-                        };
-                        if i16::from(*s1) + i16::from(*s2) != i16::from(*prod_scale) {
+                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
+                        let (_, s2) = input_schema.field(rs).data_type.narrow_decimal_spec()?;
+                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
                             return None;
                         }
                         ScanAggOp::SumAdjustedProduct {
@@ -1131,9 +1121,7 @@ fn compile_pushed_scan_aggregates(
                     } else if let (Some(ls), Some((rs, s2, adj_op, k_i64))) =
                         (bare_column_index(left, input_schema), parse_adj(right))
                     {
-                        let DataType::Decimal(1..=18, s1) = input_schema.field(ls).data_type else {
-                            return None;
-                        };
+                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
                         if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
                             return None;
                         }
@@ -1145,9 +1133,7 @@ fn compile_pushed_scan_aggregates(
                     } else if let (Some((rs, s2, adj_op, k_i64)), Some(ls)) =
                         (parse_adj(left), bare_column_index(right, input_schema))
                     {
-                        let DataType::Decimal(1..=18, s1) = input_schema.field(ls).data_type else {
-                            return None;
-                        };
+                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
                         if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
                             return None;
                         }

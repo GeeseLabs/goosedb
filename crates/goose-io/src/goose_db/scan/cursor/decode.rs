@@ -20,9 +20,7 @@ use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_vector::AlignedBuffer;
 use goose_vector::ConstantVector;
-use goose_vector::FlatVector;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -39,7 +37,6 @@ use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
-use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_page;
 use crate::goose_db::paged::decode_page_selected;
@@ -57,52 +54,6 @@ pub(super) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<()
     Ok(())
 }
 
-fn narrow_decimal_vector_to_i64(vec: Vector) -> Result<Vector, IoError> {
-    match vec {
-        Vector::Constant(c) => match c.value() {
-            ScalarValue::Null(_) => Ok(Vector::Constant(ConstantVector::new(
-                ScalarValue::Null(DataType::Int64),
-                c.len,
-            ))),
-            ScalarValue::Decimal128(v, _, _) => {
-                let narrowed = i64::try_from(*v).map_err(|_| {
-                    IoError::data_corruption("Goose narrow decimal Frame value exceeds i64")
-                })?;
-                Ok(Vector::Constant(ConstantVector::new(
-                    ScalarValue::Int64(narrowed),
-                    c.len,
-                )))
-            }
-            _ => exn::bail!(IoError::data_corruption(
-                "Goose narrow decimal Frame did not decode to Decimal128"
-            )),
-        },
-        other => {
-            let FlatVector::Decimal128 { values, nulls, .. } = other.to_flat() else {
-                exn::bail!(IoError::data_corruption(
-                    "Goose narrow decimal Frame did not decode to Decimal128"
-                ));
-            };
-            let slice = values.as_slice();
-            let mut i64s = Vec::with_capacity(slice.len());
-            for (row, &v) in slice.iter().enumerate() {
-                if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
-                    i64s.push(0);
-                } else {
-                    let narrowed = i64::try_from(v).map_err(|_| {
-                        IoError::data_corruption("Goose narrow decimal Frame value exceeds i64")
-                    })?;
-                    i64s.push(narrowed);
-                }
-            }
-            Ok(Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&i64s),
-                nulls,
-            }))
-        }
-    }
-}
-
 impl GooseMorselCursor {
     pub(super) fn decode_payload_page_for_col(
         &mut self,
@@ -113,46 +64,21 @@ impl GooseMorselCursor {
         scratch: &mut PageDecodeScratch,
         decomp_ctx: &mut StripeDecomp,
     ) -> Result<Vector, IoError> {
-        let orig_field = self.morsel.schema.field(col_idx).clone();
-        let decode_field = self.decode_field_for(col_idx);
-        let orig_nullable = orig_field.nullable;
+        let field = self.morsel.schema.field(col_idx).clone();
         let col = &mut self.cols[col_idx];
         let meta = col
             .meta
             .as_mut()
             .ok_or_else(|| IoError::internal("Missing Goose column page metadata"))?;
-        if decode_field.data_type == DataType::Int64
-            && meta.narrow_dict.is_none()
-            && let Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) =
-                meta.shared.dict.as_ref().map(SharedDict::vector)
-        {
-            let i64s: Vec<i64> = values.as_slice().iter().map(|&v| v as i64).collect();
-            meta.narrow_dict = Some(SharedDict::from_vector(Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&i64s),
-                nulls: nulls.clone(),
-            })));
-        }
-        let payload_dict: Option<&SharedDict> =
-            if decode_field.data_type == DataType::Int64 && meta.narrow_dict.is_some() {
-                meta.narrow_dict.as_ref()
-            } else {
-                meta.shared.dict.as_ref()
-            };
+        let emit_narrow_i64 = meta.shared.narrow_decimal_i64
+            && (self.morsel.pushed_agg.is_some() && field.data_type.is_narrow_decimal()
+                || self.morsel.narrow_decimal_cols.get(col_idx) == Some(&true));
         let entry = &meta.shared.index.pages[p_idx];
-        let narrow_frame_decimal = entry.encoding() == PageEncoding::Frame
-            && decode_field.data_type == DataType::Int64
-            && matches!(orig_field.data_type, DataType::Decimal(..));
-        let page_field = if narrow_frame_decimal {
-            &orig_field
-        } else {
-            &decode_field
-        };
-        let narrow_flag =
-            meta.shared.narrow_decimal_i64 && matches!(page_field.data_type, DataType::Decimal(..));
         let decode_ctx = ColumnDecodeContext {
-            field: page_field,
-            narrow_decimal_i64: narrow_flag,
-            dict: payload_dict,
+            field: &field,
+            narrow_decimal_i64: meta.shared.narrow_decimal_i64,
+            emit_narrow_i64,
+            dict: meta.shared.dict.as_ref(),
             fsst: meta.shared.fsst.as_deref(),
         };
         let vec = match &col.payload_raw.as_ref().expect("loaded payload slots")[slot] {
@@ -163,7 +89,7 @@ impl GooseMorselCursor {
                     }
                     None => decode_page(raw, entry, decode_ctx, scratch)?,
                 };
-                reject_unexpected_nulls(&vec, orig_nullable)?;
+                reject_unexpected_nulls(&vec, field.nullable)?;
                 vec
             }
             PayloadSlotData::FullPage(bytes) => {
@@ -174,7 +100,7 @@ impl GooseMorselCursor {
                     let full = decode_sub_blocks(
                         bytes,
                         entry,
-                        &decode_field,
+                        &field,
                         &mut meta.decomp,
                         decomp_ctx,
                         scratch,
@@ -192,7 +118,7 @@ impl GooseMorselCursor {
                     )?;
                     decode_page_selected(raw, entry, decode_ctx, active_rows, scratch)?
                 } else if entry.encoding() == PageEncoding::Plain
-                    && matches!(decode_field.data_type, DataType::Utf8 | DataType::Binary)
+                    && matches!(field.data_type, DataType::Utf8 | DataType::Binary)
                     && entry.codec() != PageCodec::None
                 {
                     let owned = meta.decomp.decompress_owned(
@@ -204,7 +130,7 @@ impl GooseMorselCursor {
                     decode_plain_bytes_owned(
                         owned,
                         entry.num_rows as usize,
-                        &decode_field.data_type,
+                        &field.data_type,
                         scratch,
                     )?
                 } else {
@@ -216,7 +142,7 @@ impl GooseMorselCursor {
                     )?;
                     decode_page(raw, entry, decode_ctx, scratch)?
                 };
-                reject_unexpected_nulls(&vec, orig_nullable)?;
+                reject_unexpected_nulls(&vec, field.nullable)?;
                 vec
             }
             PayloadSlotData::SubBlocks(sb_bytes) => {
@@ -228,12 +154,12 @@ impl GooseMorselCursor {
                         let part = decode_sub_block_raw(
                             bytes,
                             sb,
-                            &decode_field,
+                            &field,
                             &mut meta.decomp,
                             decomp_ctx,
                             scratch,
                         )?;
-                        if !orig_nullable
+                        if !field.nullable
                             && part.may_have_nulls()
                             && (0..sb.num_rows as usize).any(|r| part.is_null(r))
                         {
@@ -244,7 +170,7 @@ impl GooseMorselCursor {
                         parts.push(part);
                     } else {
                         parts.push(Vector::Constant(ConstantVector::new(
-                            ScalarValue::Null(decode_field.data_type.clone()),
+                            ScalarValue::Null(field.data_type.clone()),
                             sb.num_rows as usize,
                         )));
                     }
@@ -253,7 +179,7 @@ impl GooseMorselCursor {
                     parts.pop().expect("single sub-block")
                 } else {
                     let refs: Vec<&Vector> = parts.iter().collect();
-                    Vector::concat(&decode_field.data_type, &refs).map_err(IoError::from_vector)?
+                    Vector::concat(&field.data_type, &refs).map_err(IoError::from_vector)?
                 };
                 if let Some(active_rows) = sparse_indices {
                     combined.take(active_rows)
@@ -262,9 +188,6 @@ impl GooseMorselCursor {
                 }
             }
         };
-        if narrow_frame_decimal {
-            return narrow_decimal_vector_to_i64(vec);
-        }
         Ok(vec)
     }
 

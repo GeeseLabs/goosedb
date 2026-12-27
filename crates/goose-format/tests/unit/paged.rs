@@ -93,6 +93,7 @@ mod tests {
         let decode_ctx = ColumnDecodeContext {
             field,
             narrow_decimal_i64: narrow,
+            emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };
@@ -451,6 +452,7 @@ mod tests {
                     let decode_ctx = ColumnDecodeContext {
                         field: &field,
                         narrow_decimal_i64: false,
+                        emit_narrow_i64: false,
                         dict: Some(&dict),
                         fsst: None,
                     };
@@ -540,6 +542,7 @@ mod tests {
         let decode_ctx = ColumnDecodeContext {
             field: &field,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: Some(&dict),
             fsst: None,
         };
@@ -951,6 +954,7 @@ mod tests {
         let decode_ctx = ColumnDecodeContext {
             field: &field,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };

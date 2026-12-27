@@ -65,6 +65,26 @@ pub enum DataType {
 }
 
 impl DataType {
+    /// Largest `Decimal` precision whose coefficients may be stored and streamed as `Int64`.
+    pub const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
+
+    /// `(precision, scale)` of a decimal whose coefficients fit `Int64`.
+    pub const fn narrow_decimal_spec(&self) -> Option<(u8, i8)> {
+        match self {
+            Self::Decimal(p @ 1..=Self::MAX_NARROW_DECIMAL_PRECISION, s) => Some((*p, *s)),
+            _ => None,
+        }
+    }
+
+    pub const fn is_narrow_decimal(&self) -> bool {
+        self.narrow_decimal_spec().is_some()
+    }
+
+    /// Whether a column declared as this type may carry `physical` `Int64` coefficients.
+    pub fn allows_narrow_i64_physical(&self, physical: &DataType) -> bool {
+        *physical == Self::Int64 && self.is_narrow_decimal()
+    }
+
     /// Cold planning estimate for one decoded value.
     pub fn nominal_byte_width(&self) -> usize {
         match self {

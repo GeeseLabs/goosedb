@@ -559,9 +559,7 @@ pub(super) fn column_encoding(
         "dictionary" | "rle_dictionary" if !matches!(ty, DataType::Boolean | DataType::Null) => {
             Encoding::RLE_DICTIONARY
         }
-        "delta" | "delta_binary_packed"
-            if integer || matches!(ty, DataType::Decimal(1..=18, _)) =>
-        {
+        "delta" | "delta_binary_packed" if integer || ty.is_narrow_decimal() => {
             Encoding::DELTA_BINARY_PACKED
         }
         "delta_length_byte_array" if bytes => Encoding::DELTA_LENGTH_BYTE_ARRAY,

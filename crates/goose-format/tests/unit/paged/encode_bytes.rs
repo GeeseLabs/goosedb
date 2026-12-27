@@ -118,6 +118,7 @@ mod tests {
             let ctx = ColumnDecodeContext {
                 field: &field,
                 narrow_decimal_i64: false,
+                emit_narrow_i64: false,
                 dict: dict.as_ref(),
                 fsst: fsst.as_ref(),
             };
@@ -471,6 +472,7 @@ mod tests {
             let decode_ctx = ColumnDecodeContext {
                 field: &field,
                 narrow_decimal_i64: false,
+                emit_narrow_i64: false,
                 dict: None,
                 fsst: Some(&tbl),
             };

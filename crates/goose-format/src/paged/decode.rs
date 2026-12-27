@@ -264,6 +264,8 @@ impl PageDecodeScratch {
 pub struct ColumnDecodeContext<'a> {
     pub field: &'a Field,
     pub narrow_decimal_i64: bool,
+    /// Emit a `narrow_decimal_i64` column as `Int64` coefficients instead of `Decimal128`.
+    pub emit_narrow_i64: bool,
     pub dict: Option<&'a SharedDict>,
     pub fsst: Option<&'a FsstTable>,
 }
@@ -765,14 +767,20 @@ fn decode_page_inner(
         None => decode_null_header(raw, num_rows)?,
         Some(rows) => decode_null_header_selected(raw, num_rows, rows)?,
     };
+    let int_kind = match int_like_kind(ctx.field, ctx.narrow_decimal_i64) {
+        Some(IntLikeKind::NarrowDecimal(..)) if ctx.emit_narrow_i64 => Some(IntLikeKind::Int64),
+        kind => kind,
+    };
     if all_null {
-        return Ok(Vector::Constant(ConstantVector::new(
-            ScalarValue::Null(ctx.field.data_type.clone()),
-            out_rows,
-        )));
+        let narrow = matches!(int_kind, Some(IntLikeKind::Int64));
+        let data_type = if narrow {
+            &DataType::Int64
+        } else {
+            &ctx.field.data_type
+        };
+        return Ok(Vector::new_null(data_type.clone(), out_rows));
     }
     let body = &raw[body_start..];
-    let int_kind = int_like_kind(ctx.field, ctx.narrow_decimal_i64);
 
     match encoding {
         PageEncoding::Constant => decode_constant_page(
@@ -791,7 +799,8 @@ fn decode_page_inner(
                 None => decode_dict_codes(body, num_rows, dict_vec.len())?,
                 Some(rows) => decode_dict_codes_selected(body, num_rows, dict_vec.len(), rows)?,
             };
-            Ok(materialize_dict_vector(dict_vec, indices, nulls))
+            let narrow = matches!(int_kind, Some(IntLikeKind::Int64));
+            Ok(materialize_dict_vector(dict_vec, indices, nulls, narrow))
         }
         PageEncoding::ForBitPack => {
             if ctx.field.data_type == DataType::UInt64 {
@@ -942,7 +951,13 @@ pub fn decode_page(
                 "Goose Frame page schema/rows mismatch"
             ));
         }
-        return Ok(one.columns.remove(0));
+        let column = one.columns.remove(0);
+        if ctx.emit_narrow_i64 {
+            return column
+                .try_narrow_decimal_to_i64()
+                .map_err(IoError::from_vector);
+        }
+        return Ok(column);
     }
     decode_page_inner(raw, entry, ctx, None, scratch)
 }
@@ -1092,7 +1107,7 @@ pub fn eval_page_predicates(
             )?;
             let vec = if need_output_vector && sel.active_count() > 0 {
                 let indices = decode_dict_codes(body, num_rows, dict_vec.len())?;
-                Some(materialize_dict_vector(dict_vec, indices, nulls))
+                Some(materialize_dict_vector(dict_vec, indices, nulls, false))
             } else {
                 None
             };
