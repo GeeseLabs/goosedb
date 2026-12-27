@@ -23,6 +23,32 @@ use goose_vector::FlatVector;
 use super::ordered_prefix;
 use crate::memory_pool::MemoryReservation;
 
+/// Maximum free pool headroom optional packed-order scratch must leave behind on bounded pools.
+const PACKED_SCRATCH_HEADROOM_MAX: usize = 8 * 1024 * 1024;
+
+/// Releases temporary packed-order scratch as soon as a partition finishes sorting/scanning.
+pub(super) struct PackedScratchGuard<'a>(&'a mut MemoryReservation);
+
+impl Drop for PackedScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Reserves optional packed-order scratch only if the bounded pool still retains headroom for
+/// concurrent workers and exchanges, releasing the charge as soon as the guard drops.
+pub(super) fn acquire_packed_scratch<'a>(
+    scratch: &'a mut MemoryReservation,
+    bytes: usize,
+) -> Option<PackedScratchGuard<'a>> {
+    let headroom = scratch.pool().filter(|p| p.is_bounded()).map_or(0, |p| {
+        (p.limit_bytes() / 8).min(PACKED_SCRATCH_HEADROOM_MAX)
+    });
+    scratch.clear();
+    scratch.try_grow_with_headroom(bytes, headroom).ok()?;
+    Some(PackedScratchGuard(scratch))
+}
+
 /// Order-preserving fixed-width column encoder for cache-local window partition sorting.
 /// Only constructed for non-null fixed-width columns so each row encodes directly into a `u64`
 /// matching the exact canonical SQL ordering (`OrderedF32`/`OrderedF64` for floats).
@@ -196,7 +222,7 @@ pub(super) fn order_partition(
                     .len()
                     .saturating_mul(size_of::<(u64, u32)>())
                     .saturating_mul(scratch_factor);
-                if packed_scratch.try_resize(bytes).is_ok() {
+                if let Some(_scratch) = acquire_packed_scratch(packed_scratch, bytes) {
                     if rows.len() >= 512 && radix_sort && limit.is_none() {
                         let (buf, min_key, max_key, is_sorted, rows_asc) =
                             ordered_prefix::build_packed_one(rows, c0, workers);
@@ -227,7 +253,7 @@ pub(super) fn order_partition(
                     .len()
                     .saturating_mul(size_of::<((u64, u64), u32)>())
                     .saturating_mul(scratch_factor);
-                if packed_scratch.try_resize(bytes).is_ok() {
+                if let Some(_scratch) = acquire_packed_scratch(packed_scratch, bytes) {
                     let buf: Vec<((u64, u64), u32)> = rows
                         .iter()
                         .map(|&r| {

@@ -974,21 +974,36 @@ impl HashJoinTable {
                     });
                 }
             }
-            Lookup::build_reserved(
-                keys,
-                n,
-                drivers,
-                max_direct_bytes,
-                null_equals_null,
-                |bytes| {
-                    reservation.resize(
-                        pinned_input_bytes
-                            .saturating_add(payload_bytes)
-                            .saturating_add(bytes.saturating_sub(shared)),
-                    )
-                },
-                fast_paths,
-            )?
+            let input_retained = reservation.retains_input();
+            let reserve = |bytes: usize| {
+                reservation.resize(
+                    pinned_input_bytes
+                        .saturating_add(payload_bytes)
+                        .saturating_add(bytes.saturating_sub(shared)),
+                )
+            };
+            // The caller retains its input only to spill it when this build does not fit.
+            if input_retained {
+                Lookup::build_spillable(
+                    keys,
+                    n,
+                    drivers,
+                    max_direct_bytes,
+                    null_equals_null,
+                    reserve,
+                    fast_paths,
+                )?
+            } else {
+                Lookup::build_reserved(
+                    keys,
+                    n,
+                    drivers,
+                    max_direct_bytes,
+                    null_equals_null,
+                    reserve,
+                    fast_paths,
+                )?
+            }
         };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);
         let matchable = index.as_ref().map_or(0, Lookup::matchable_rows);

@@ -2443,6 +2443,145 @@ mod spill_tests {
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn spillable_window_leaves_pool_headroom_and_declines_unfunded_packed_scratch() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Int32, false),
+            Field::new("day", DataType::Int32, false),
+            Field::new("price", DataType::Decimal(12, 2), false),
+        ]));
+        let n = 2048usize;
+        let ids: Vec<_> = (0..n as i64).map(ScalarValue::Int64).collect();
+        let regions: Vec<_> = (0..n as i32).map(|i| ScalarValue::Int32(i % 4)).collect();
+        let days: Vec<_> = (0..n as i32)
+            .map(|i| ScalarValue::Int32((i * 31) % 365))
+            .collect();
+        let prices: Vec<_> = (0..n as i128)
+            .map(|i| ScalarValue::Decimal128((i * 13) % 10_007 + 100, 12, 2))
+            .collect();
+        let batch = RowVector::new(
+            input.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Int32, &regions).unwrap(),
+                Vector::from_scalars(&DataType::Int32, &days).unwrap(),
+                Vector::from_scalars(&DataType::Decimal(12, 2), &prices).unwrap(),
+            ],
+        )
+        .unwrap();
+        let exprs = [WindowExpr {
+            func: WindowFunc::Sum,
+            args: vec![col("price")],
+            partition_by: vec![col("region")],
+            order_by: vec![
+                SortExpr::new(col("day"), true, false),
+                SortExpr::new(col("id"), true, false),
+            ],
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Decimal(38, 2),
+        }];
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
+        let config = ExecutionConfig {
+            batch_size: 256,
+            num_drivers: 1,
+            ..Default::default()
+        };
+
+        // Measure the exact in-memory peak with a roomy pool (packed prefix scan enabled).
+        let roomy_pool = MemoryPool::new(16 << 20);
+        let roomy_metrics = OperatorMetrics::new_arc();
+        let roomy_out = run_window_stage(
+            BatchStream::from_references(vec![batch.clone()]),
+            (input.clone(), schema.clone()),
+            (&exprs, None),
+            &config,
+            (Some(roomy_pool.clone()), None),
+            (roomy_metrics, None),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        let expected = rows(&roomy_out);
+        let inmem_peak = roomy_pool.peak_bytes();
+        assert!(
+            config
+                .fast_paths
+                .selections()
+                .count(goose_exec::FastPath::WindowPrefixScan)
+                > 0,
+            "roomy pool should admit packed WindowPrefixScan"
+        );
+        drop(roomy_out);
+        assert_eq!(roomy_pool.reserved_bytes(), 0);
+
+        // A budget just above `inmem_peak` leaves less than `limit / 4` (and `< limit / 8`)
+        // free after `work_bytes`:
+        // - Without a spill runtime, execution still finishes in memory and declines optional
+        //   packed scratch without OOMing.
+        // - With a spill runtime, `WindowStage` declines the near-full in-memory run and spills
+        //   cleanly while leaving headroom for concurrent readers/exchanges.
+        let tight = inmem_peak + inmem_peak / 20;
+        let non_spill_cfg = ExecutionConfig {
+            batch_size: 256,
+            num_drivers: 1,
+            ..Default::default()
+        };
+        let non_spill_pool = MemoryPool::new(tight);
+        let non_spill_metrics = OperatorMetrics::new_arc();
+        let non_spill_out = run_window_stage(
+            BatchStream::from_references(vec![batch.clone()]),
+            (input.clone(), schema.clone()),
+            (&exprs, None),
+            &non_spill_cfg,
+            (Some(non_spill_pool.clone()), None),
+            (non_spill_metrics.clone(), None),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        assert_eq!(rows(&non_spill_out), expected);
+        assert_eq!(non_spill_metrics.snapshot().spilled_bytes, 0);
+        assert_eq!(
+            non_spill_cfg
+                .fast_paths
+                .selections()
+                .count(goose_exec::FastPath::WindowPrefixScan),
+            0,
+            "tight bounded pool without 1/8 headroom must decline optional packed scratch"
+        );
+        drop(non_spill_out);
+        assert_eq!(non_spill_pool.reserved_bytes(), 0);
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let spill_pool = MemoryPool::new(tight);
+        let spill_metrics = OperatorMetrics::new_arc();
+        let spill_out = run_window_stage(
+            BatchStream::from_references(vec![batch]),
+            (input, schema),
+            (&exprs, None),
+            &non_spill_cfg,
+            (Some(spill_pool.clone()), Some(runtime.clone())),
+            (spill_metrics.clone(), None),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        assert_eq!(rows(&spill_out), expected);
+        assert!(
+            spill_metrics.snapshot().spilled_bytes > 0,
+            "spillable window must spill instead of filling the pool past its 1/4 headroom"
+        );
+        drop(spill_out);
+        assert_eq!(spill_pool.reserved_bytes(), 0);
+        assert!(spill_pool.peak_bytes() <= spill_pool.limit_bytes());
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 mod extrema_tests {

@@ -239,10 +239,22 @@ impl MemoryPool {
     /// Atomically attempts to reserve `bytes` for `operator`, failing with
     /// `ErrorCode::MemoryLimitExceeded` if `reserved + bytes > limit_bytes`.
     pub fn try_reserve(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
-        if bytes == 0 {
+        self.try_reserve_with_headroom(bytes, 0, operator)
+    }
+
+    /// Atomically reserves `bytes` only if at least `headroom` bytes still remain free in
+    /// every bounded ancestor pool afterwards, without charging `headroom` to `reserved_bytes`
+    /// or inflating `peak_bytes`.
+    pub(crate) fn try_reserve_with_headroom(
+        &self,
+        bytes: usize,
+        headroom: usize,
+        operator: &str,
+    ) -> exn::Result<(), ExecError> {
+        if bytes == 0 && headroom == 0 {
             return Ok(());
         }
-        if goose_ir::runtime::simulation_installed() {
+        if bytes > 0 && goose_ir::runtime::simulation_installed() {
             let context = goose_ir::GlobalContext::current();
             if let Some(runtime) = context.simulation() {
                 // An exhausted event budget ends the run like any other simulation failure.
@@ -256,41 +268,57 @@ impl MemoryPool {
                 }
             }
         }
-        self.admit(bytes, operator)
+        self.admit(bytes, headroom, operator)
     }
 
-    fn admit(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
+    fn admit(&self, bytes: usize, headroom: usize, operator: &str) -> exn::Result<(), ExecError> {
         if let Some(parent) = &self.parent {
             // Record the peak only once every ancestor admits the bytes. A refused
             // reservation was never held, so it must not raise this pool's peak.
-            let next = self.reserve_query(bytes, operator)?;
-            if let Err(error) = parent.admit(bytes, operator) {
-                self.reserved_bytes.0.fetch_sub(bytes, Ordering::AcqRel);
+            let next = self.reserve_query(bytes, headroom, operator)?;
+            if let Err(error) = parent.admit(bytes, headroom, operator) {
+                if bytes > 0 {
+                    self.reserved_bytes.0.fetch_sub(bytes, Ordering::AcqRel);
+                }
                 return Err(error);
             }
-            self.record_peak(next);
+            if bytes > 0 {
+                self.record_peak(next);
+            }
             return Ok(());
         }
-        if let Some(container) = &self.container {
+        if bytes > 0
+            && let Some(container) = &self.container
+        {
             self.check_rss_safety_valve(bytes, operator)?;
             container
                 .try_reserve(bytes, operator)
                 .map_err(ExecError::from_vector)?;
             let next = self
-                .reserve_query(bytes, operator)
+                .reserve_query(bytes, headroom, operator)
                 .inspect_err(|_| container.release(bytes))?;
             self.record_peak(next);
             return Ok(());
         }
-        self.check_rss_safety_valve(bytes, operator)?;
-        let next = self.reserve_query(bytes, operator)?;
-        self.record_peak(next);
+        if bytes > 0 {
+            self.check_rss_safety_valve(bytes, operator)?;
+        }
+        let next = self.reserve_query(bytes, headroom, operator)?;
+        if bytes > 0 {
+            self.record_peak(next);
+        }
         Ok(())
     }
 
-    /// Adds `bytes` to this pool's own counter and returns the new total. The caller
-    /// records the peak after all enclosing budgets admit the reservation.
-    fn reserve_query(&self, bytes: usize, operator: &str) -> exn::Result<usize, ExecError> {
+    /// Adds `bytes` to this pool's own counter (requiring `reserved + bytes + headroom <= limit`)
+    /// and returns the new total. The caller records the peak after all enclosing budgets admit
+    /// the reservation.
+    fn reserve_query(
+        &self,
+        bytes: usize,
+        headroom: usize,
+        operator: &str,
+    ) -> exn::Result<usize, ExecError> {
         if self.limit_bytes == usize::MAX {
             let prev = self.reserved_bytes.0.fetch_add(bytes, Ordering::Relaxed);
             return Ok(prev.saturating_add(bytes));
@@ -303,11 +331,20 @@ impl MemoryPool {
                     self.limit_bytes
                 )));
             };
-            if next > self.limit_bytes {
+            let Some(admitted) = next.checked_add(headroom) else {
                 exn::bail!(ExecError::memory_limit_exceeded(format!(
-                    "{operator} exceeded query memory limit ({next} > {} bytes, currently reserved {cur} bytes)",
+                    "{operator} memory reservation overflow (requested {bytes} bytes + {headroom} headroom, limit {} bytes)",
                     self.limit_bytes
                 )));
+            };
+            if admitted > self.limit_bytes {
+                exn::bail!(ExecError::memory_limit_exceeded(format!(
+                    "{operator} exceeded query memory limit ({admitted} > {} bytes, currently reserved {cur} bytes)",
+                    self.limit_bytes
+                )));
+            }
+            if bytes == 0 {
+                return Ok(cur);
             }
             match self.reserved_bytes.0.compare_exchange_weak(
                 cur,

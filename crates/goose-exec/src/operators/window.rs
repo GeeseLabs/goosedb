@@ -274,6 +274,7 @@ pub fn execute_batches_with_cancel(
         (&mut owned, 0, false),
         &spec,
         &mut reservation,
+        0,
         None,
         check_cancelled,
     )?
@@ -354,6 +355,7 @@ fn execute_charged(
     (input_batches, input_bytes, drop_input_early): (&mut Vec<RowVector>, usize, bool),
     spec: &WindowBatchSpec<'_>,
     reservation: &mut MemoryReservation,
+    spill_headroom: usize,
     post_filter: Option<&FilterOp>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<WindowOutput, ExecError> {
@@ -453,11 +455,9 @@ fn execute_charged(
         if config.fast_paths.enabled(FastPath::WindowPrefixScan)
             && let Some(result) = ordered_prefix::try_execute_ordered_batches(
                 src,
-                input,
-                exprs,
-                schema,
-                workers,
+                spec,
                 reservation,
+                spill_headroom,
                 check_cancelled,
             )?
         {
@@ -521,7 +521,7 @@ fn execute_charged(
             .saturating_mul(3)
             .saturating_add(total_rows.saturating_mul(grouping_width.saturating_add(output_width)))
     };
-    reservation.try_grow(work_bytes)?;
+    reservation.try_grow_with_headroom(work_bytes, spill_headroom)?;
     // A bounded ranking stage needs the payload only for surviving rows.
     let mut names = std::collections::HashSet::new();
     for w in exprs {
@@ -1142,7 +1142,9 @@ fn execute_charged(
                             .len()
                             .saturating_mul(size_of::<(u64, u32)>())
                             .saturating_mul(scratch_factor);
-                        if packed_scratch.try_resize(bytes).is_ok() {
+                        if let Some(_scratch) =
+                            partition_sort::acquire_packed_scratch(&mut packed_scratch, bytes)
+                        {
                             config.fast_paths.record(FastPath::WindowPrefixScan);
                             let (buf, min_key, max_key, is_sorted, rows_asc) =
                                 ordered_prefix::build_packed_one(group, c0, shard_workers);
@@ -1171,7 +1173,9 @@ fn execute_charged(
                             .len()
                             .saturating_mul(size_of::<((u64, u64), u32)>())
                             .saturating_mul(scratch_factor);
-                        if packed_scratch.try_resize(bytes).is_ok() {
+                        if let Some(_scratch) =
+                            partition_sort::acquire_packed_scratch(&mut packed_scratch, bytes)
+                        {
                             config.fast_paths.record(FastPath::WindowPrefixScan);
                             let mut buf = Vec::with_capacity(group.len());
                             for &r in group.iter() {

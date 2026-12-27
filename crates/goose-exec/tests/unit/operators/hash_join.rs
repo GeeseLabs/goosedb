@@ -1814,6 +1814,43 @@ mod multikey_rf_tests {
 }
 
 #[test]
+fn spillable_build_admits_direct_lookup_only_beside_the_salted_footprint() {
+    use goose_exec::test_utils::memory_pool::estimate_batches_bytes;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let rows = 4096;
+    let batches = vec![int_batch(&schema, 0..rows as i64)];
+    let input = estimate_batches_bytes(&batches);
+    // Both layouts keep the 8-byte keys. Direct adds a slot and a link per row, salted a
+    // directory word and an entry.
+    let (direct, salted) = (rows * (8 + 4 + 4), rows * (8 + 8 + 12));
+    let build = |free: usize, retained: bool| {
+        let pool = MemoryPool::new(input + free);
+        let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
+        collector.try_grow(input).unwrap();
+        let charge = (&mut collector, retained);
+        let keys = [col("k")];
+        let table = charged(
+            batches.clone(),
+            &keys,
+            JoinType::Inner,
+            (None, 1),
+            &pool,
+            charge,
+        );
+        table.map(|table| table.retained_bytes())
+    };
+
+    let between = direct + (salted - direct) / 2;
+    // The caller can spill, so the build must not fill the pool only because its keys are dense.
+    assert_oom(build(between, true));
+    // Without a spill path the smaller layout is the only way to finish.
+    build(between, false).unwrap();
+    // The extra room is returned once the direct table exists.
+    assert!(build(salted + 1024, true).unwrap() < input + direct);
+}
+
+#[test]
 fn failed_hash_index_build_returns_the_collector_charge() {
     use goose_exec::test_utils::memory_pool::estimate_batches_bytes;
 
