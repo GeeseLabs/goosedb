@@ -293,7 +293,7 @@ impl ShufflePartitionStore {
         };
         self.job_arbiters.lock().remove(&job_id);
         for attempt in &removed {
-            attempt.cancelled.store(true, Ordering::Release);
+            attempt.cleared.store(true, Ordering::Release);
             let mut aborted = attempt.aborted.lock();
             if aborted.is_none() && !attempt.sealed.load(Ordering::Acquire) {
                 *aborted = Some(DistributedError::cancelled("Shuffle job cleared"));
@@ -447,8 +447,8 @@ impl ShufflePartitionStore {
         let mut writer = spill
             .create_spill_file("exchange")
             .map_err(|e| DistributedError::from_io_value(&e))?;
-        for (_, _, _, payload) in &selected {
-            if cancelled.load(Ordering::Acquire) {
+        for (attempt, _, _, payload) in &selected {
+            if cancelled.load(Ordering::Acquire) || attempt.cleared.load(Ordering::Acquire) {
                 return Err(DistributedError::cancelled(
                     "Shuffle hot eviction cancelled",
                 ));
@@ -464,7 +464,7 @@ impl ShufflePartitionStore {
         );
         let mut total_freed_mem = 0u64;
         for (chunk_idx, (attempt, p_idx, byte_offset, _)) in selected.into_iter().enumerate() {
-            if attempt.cancelled.load(Ordering::Acquire) {
+            if attempt.is_cancelled() {
                 continue;
             }
             let mut part = attempt.partitions[p_idx].lock();
@@ -531,7 +531,7 @@ impl ShufflePartitionStore {
             .lock()
             .get(&(job_id, attempt.attempt_id))
             .is_none_or(|cur| !Arc::ptr_eq(cur, attempt))
-            || attempt.cancelled.load(Ordering::Acquire)
+            || attempt.is_cancelled()
             || QueryDeadline::current().remaining_ms() == Some(0)
     }
 
@@ -555,6 +555,11 @@ impl ShufflePartitionStore {
         attempt: &Arc<AttemptPartitions>,
         target_bytes: usize,
     ) -> Result<u64, DistributedError> {
+        if attempt.is_cancelled() {
+            return Err(DistributedError::cancelled(
+                "Shuffle hot eviction cancelled",
+            ));
+        }
         let Some(spill) = self.job_spill_runtime(job_id, attempt) else {
             return Ok(0);
         };

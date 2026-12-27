@@ -283,6 +283,10 @@ pub(super) struct AttemptPartitions {
     pub(super) aborted: Mutex<Option<DistributedError>>,
     pub(super) total_rows: AtomicU64,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Attempt-private cancellation flag set by [`ShufflePartitionStore::clear_job`] so clearing
+    /// a completed job interrupts in-flight drains without mutating a caller-shared `cancelled`
+    /// flag that may still be live for subsequent stages.
+    pub(super) cleared: Arc<AtomicBool>,
     pub(super) spill: Option<Arc<dyn SpillRuntime>>,
     pub(super) overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     pub(super) remote_extents: Mutex<Vec<RemoteBlockExtent>>,
@@ -332,6 +336,7 @@ impl AttemptPartitions {
             aborted: Mutex::new(None),
             total_rows: AtomicU64::new(0),
             cancelled,
+            cleared: Arc::new(AtomicBool::new(false)),
             spill,
             overflow_store,
             remote_extents: Mutex::default(),
@@ -343,6 +348,10 @@ impl AttemptPartitions {
         }
     }
 
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cleared.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
+
     fn check_open(&self) -> Result<(), DistributedError> {
         if let Some(err) = self.drain_error.lock().as_ref() {
             return Err(err.clone());
@@ -350,7 +359,7 @@ impl AttemptPartitions {
         if let Some(err) = self.aborted.lock().as_ref() {
             return Err(err.clone());
         }
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             return Err(DistributedError::cancelled(
                 "Shuffle partition attempt cancelled",
             ));

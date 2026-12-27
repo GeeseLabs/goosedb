@@ -414,6 +414,7 @@ fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_d
     struct MockS3Store {
         fail_writes: AtomicBool,
         gate_writes: AtomicBool,
+        saw_interrupted: AtomicBool,
         in_append: (Mutex<usize>, Condvar),
         allow_finish: (Mutex<bool>, Condvar),
         completed_puts: AtomicUsize,
@@ -424,6 +425,7 @@ fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_d
             Arc::new(Self {
                 fail_writes: AtomicBool::new(false),
                 gate_writes: AtomicBool::new(false),
+                saw_interrupted: AtomicBool::new(false),
                 in_append: (Mutex::new(0), Condvar::new()),
                 allow_finish: (Mutex::new(true), Condvar::new()),
                 completed_puts: AtomicUsize::new(0),
@@ -447,6 +449,9 @@ fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_d
                 let mut open = mu.lock();
                 while !*open {
                     cv.wait(&mut open);
+                }
+                if goose_vector::io_scheduler::interrupted() {
+                    self.store.saw_interrupted.store(true, Ordering::Release);
                 }
             }
             if self.store.fail_writes.load(Ordering::Acquire) {
@@ -610,18 +615,37 @@ fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_d
         cleared_tx.send(()).unwrap();
     });
 
-    // Wait until `clear_job` has marked `cancel_flag = true`; while the S3 PUT is still gated,
-    // `clear_job` must NOT have returned yet.
-    while !cancel_flag.load(Ordering::Acquire) {
+    // Wait until `clear_job` has detached attempt `(7204, 1)` from the store and entered its
+    // drain barrier; while the S3 PUT is still gated, `clear_job` must NOT return yet and must
+    // NOT mutate the caller-owned `cancel_flag`.
+    while store_async
+        .fetch_chunks(FetchChunkRequest {
+            job_id: 7204,
+            exchange_id: 1,
+            attempt_id: 1,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 16 * 1024,
+            wait_ms: 0,
+            pipelined: false,
+        })
+        .is_ok()
+    {
         std::thread::yield_now();
     }
+    assert!(
+        !cancel_flag.load(Ordering::Acquire),
+        "clear_job must not mutate caller-owned shared cancel flag"
+    );
     assert_eq!(
-        cleared_rx.try_recv(),
-        Err(mpsc::TryRecvError::Empty),
+        cleared_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
         "clear_job must wait for in-flight async S3 drain before returning"
     );
 
-    // Release the gated S3 PUT and verify `clear_job` finishes with all PUTs accounted for.
+    // Release the gated S3 PUT and verify `clear_job` finishes with all PUTs accounted for and
+    // the drain thread observed its attempt-private interrupt flag without mutating `cancel_flag`.
     {
         let (mu, cv) = &s3_async.allow_finish;
         *mu.lock() = true;
@@ -631,6 +655,14 @@ fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_d
         .recv_timeout(Duration::from_secs(5))
         .expect("clear_job must complete once in-flight drain finishes");
     clearer.join().unwrap();
+    assert!(
+        !cancel_flag.load(Ordering::Acquire),
+        "clear_job must leave caller-owned shared cancel flag untouched"
+    );
+    assert!(
+        s3_async.saw_interrupted.load(Ordering::Acquire),
+        "clear_job must interrupt in-flight drain InterruptScope via attempt-private flag"
+    );
     let puts_at_clear = s3_async.completed_puts.load(Ordering::Acquire);
     assert_eq!(puts_at_clear, 1);
     drop(writer_async);

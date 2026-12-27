@@ -602,8 +602,10 @@ impl ShuffleAttemptWriter {
                 let _host = host_ctx.enter();
                 let _tenant = tenant.enter();
                 let _deadline = deadline.enter();
-                let _interrupt =
-                    goose_vector::io_scheduler::InterruptScope::enter(&[&attempt.cancelled]);
+                let _interrupt = goose_vector::io_scheduler::InterruptScope::enter(&[
+                    &attempt.cancelled,
+                    &attempt.cleared,
+                ]);
 
                 let release_pending_on_error = |offsets: &[u64]| {
                     let mut part = attempt.partitions[p_idx].lock();

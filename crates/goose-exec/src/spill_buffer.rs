@@ -440,7 +440,9 @@ impl BatchStream {
             };
             self.transform.apply(&mut batch);
             let reservation = match reservation {
-                Some(reservation) if same_pool(reservation.pool(), Some(pool)) => reservation,
+                Some(reservation) if reservation_matches_pool(&reservation, Some(pool)) => {
+                    reservation
+                }
                 other => {
                     drop(other);
                     charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?
@@ -477,7 +479,7 @@ impl BatchStream {
         };
         self.transform.apply(&mut batch);
         let reservation = match reservation {
-            Some(mut reservation) if same_pool(reservation.pool(), pool.as_ref()) => {
+            Some(mut reservation) if reservation_matches_pool(&reservation, pool.as_ref()) => {
                 reservation.promote_exclusive_slabs(&batch)?;
                 reservation
             }
@@ -796,11 +798,19 @@ pub fn finish_spill_partitions<T: Send + Sync>(
     Ok(BatchStream::concat(streams.into_iter().flatten()))
 }
 
-fn same_pool(a: Option<&Arc<MemoryPool>>, b: Option<&Arc<MemoryPool>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
+/// Returns `true` when `reservation` satisfies the caller's `requested` pool requirement.
+///
+/// Passing `requested == None` preserves whatever pool reservation the batch already carries
+/// (matching `BatchCursor::read`'s `pool.or_else(|| self.replay_pool.clone())`), so pipeline
+/// replay paths that do not migrate pools keep live batches accounted on their source pool.
+/// Passing `requested == Some(dst)` requires `reservation` to belong to `dst`.
+fn reservation_matches_pool(
+    reservation: &MemoryReservation,
+    requested: Option<&Arc<MemoryPool>>,
+) -> bool {
+    match requested {
+        None => true,
+        Some(dst) => reservation.pool().is_some_and(|src| Arc::ptr_eq(src, dst)),
     }
 }
 

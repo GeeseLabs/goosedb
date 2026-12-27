@@ -873,4 +873,30 @@ fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
         0,
         "asof_join::Cursor::ensure_batch must leave zero leaked bytes on destination pool"
     );
+
+    // (e) `next_charged_batch_checking(None, ...)` on a pooled stream must preserve the source
+    // pool's live reservation while the batch is held, rather than dropping it to untracked.
+    let mut keep_buf = SpillableBatchBuffer::new(
+        Some(pool_src.clone()),
+        None,
+        OperatorMetrics::new_arc(),
+        "PooledKeepSrc",
+    );
+    keep_buf.push(batch(0, 32)).unwrap();
+    let keep_stream = keep_buf.finish().unwrap();
+    let expected_reserved = pool_src.reserved_bytes();
+    assert!(expected_reserved > 0);
+    let (_kept_batch, kept_charge) = keep_stream
+        .next_charged_batch_checking(None, "PreservePool", &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        kept_charge
+            .pool()
+            .is_some_and(|p| Arc::ptr_eq(p, &pool_src)),
+        "pool=None must preserve the batch's existing source-pool reservation"
+    );
+    assert_eq!(pool_src.reserved_bytes(), expected_reserved);
+    drop(kept_charge);
+    assert_eq!(pool_src.reserved_bytes(), 0);
 }
