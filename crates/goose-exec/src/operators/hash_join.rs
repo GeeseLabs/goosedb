@@ -285,6 +285,13 @@ impl HashJoinTable {
             .saturating_add(self.rf_reservation.lock().bytes())
     }
 
+    /// Returns `true` when this hash join table contains zero build rows (accounting for
+    /// existence-bitset builds that store only `index` without materializing `build_batch`).
+    #[inline]
+    pub(crate) fn is_build_empty(&self) -> bool {
+        self.build_batch.num_rows == 0 && self.index.is_none()
+    }
+
     /// Returns `true` when this is a `RightSemi` join whose matchable build rows
     /// have all been matched, so no further probe rows can change its output.
     pub(crate) fn is_right_semi_exhausted(&self) -> bool {

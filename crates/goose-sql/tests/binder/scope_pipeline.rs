@@ -283,3 +283,112 @@ fn dependencies_remote_rewrite_and_read_only_guardrails_cover_scope_pipelines() 
         "{local_err}"
     );
 }
+
+#[test]
+fn deep_pipeline_pivot_unpivot_lateral_unnest_and_correlation_composition() {
+    // 1. PIVOT -> UNPIVOT nested inside composable FROM pipelines + LATERAL UNNEST + correlated
+    //    EXISTS and correlated scalar FROM-pipeline subquery.
+    let composed_sql = "FROM (
+            FROM (FROM t WHERE a > 0 SELECT a, b, CAST(c AS BIGINT) AS c64)
+            PIVOT (SUM(c64) FOR b IN ('x' AS px, 'y' AS py))
+        )
+        UNPIVOT INCLUDE NULLS (metric_val FOR metric_name IN (px, py)) AS up
+        LEFT JOIN LATERAL UNNEST(ARRAY[up.metric_val, up.a]) WITH ORDINALITY AS u(elem, ord) ON TRUE
+        WHERE EXISTS (
+            FROM w
+            WHERE w.a = up.a AND w.e = TRUE
+        )
+        SELECT
+            up.a,
+            up.metric_name,
+            CAST(u.elem AS BIGINT) AS elem,
+            u.ord,
+            (FROM v WHERE v.x = CAST(u.ord AS INT) AGGREGATE count() AS cnt) AS match_cnt
+        WHERE elem IS NOT NULL
+        GROUP BY a, metric_name
+        AGGREGATE sum(elem) AS total_elem, max(match_cnt) AS max_matches
+        ORDER BY a, metric_name";
+    let composed = bind_plan(composed_sql);
+    assert_eq!(
+        names(&composed),
+        ["a", "metric_name", "total_elem", "max_matches"]
+    );
+
+    // 2. LATERAL derived pipeline wrapped by postfix PIVOT and UNPIVOT binds outer columns cleanly.
+    let lateral_pivot = bind_plan(
+        "FROM t
+         LEFT JOIN LATERAL (FROM u WHERE u.k = t.a SELECT b, d)
+             PIVOT (SUM(d) FOR b IN ('north' AS n, 'south' AS s)) AS lp
+         ON TRUE
+         SELECT t.a, lp.n, lp.s
+         ORDER BY a",
+    );
+    assert_eq!(names(&lateral_pivot), ["a", "n", "s"]);
+
+    let lateral_unpivot = bind_plan(
+        "SELECT t.a, lu.slot, lu.val
+         FROM t,
+              LATERAL (FROM u WHERE u.k = t.a SELECT d, d * 2.0 AS d2)
+                  UNPIVOT (val FOR slot IN (d, d2)) AS lu
+         ORDER BY t.a, lu.slot",
+    );
+    assert_eq!(names(&lateral_unpivot), ["a", "slot", "val"]);
+
+    // 3. Negative guards: RIGHT JOIN LATERAL + PIVOT and dynamic PIVOT IN (ANY) with outer ref.
+    let right_lat_err = bind_err(
+        "FROM t
+         RIGHT JOIN LATERAL (FROM u WHERE u.k = t.a SELECT b, d)
+             PIVOT (SUM(d) FOR b IN ('north' AS n)) AS lp
+         ON TRUE",
+    );
+    assert!(
+        right_lat_err.contains("LATERAL requires a CROSS, INNER, or LEFT join"),
+        "unexpected error: {right_lat_err}"
+    );
+
+    let dyn_corr_err = bind_err(
+        "FROM t
+         LEFT JOIN LATERAL (FROM u WHERE u.k = t.a SELECT b, d)
+             PIVOT (SUM(d) FOR b IN (ANY)) AS lp
+         ON TRUE",
+    );
+    assert!(
+        dyn_corr_err.contains("Dynamic PIVOT cannot reference outer correlated columns"),
+        "unexpected error: {dyn_corr_err}"
+    );
+
+    // 4. Dependency extraction and remote table qualification across nested pipeline PIVOT/UNPIVOT.
+    let deps = statement_sources(composed_sql).unwrap();
+    assert!(deps.read_only);
+    assert!(StatementSources::for_view(composed_sql, |_| true).is_ok());
+    let dep_tables: BTreeSet<&str> = deps
+        .sources
+        .iter()
+        .filter_map(|s| match s {
+            StatementSource::Table(parts) => Some(parts.last().unwrap().as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dep_tables, BTreeSet::from(["t", "v", "w"]));
+
+    let known = BTreeSet::from(["lake".to_owned()]);
+    let session = BTreeSet::new();
+    let views = BTreeMap::new();
+    let ctx = RemoteRewriteContext {
+        default_db: Some("lake.analytics"),
+        known_catalogs: &known,
+        session_tables: &session,
+        remote_views: &views,
+    };
+    let rewritten = prepare_remote_sql(composed_sql, &ctx).unwrap();
+    assert!(rewritten.default_db_applied);
+    for tbl in ["t", "w", "v"] {
+        assert!(
+            rewritten
+                .sql
+                .contains(&format!("\"lake\".\"analytics\".{tbl}")),
+            "missing qualified `{tbl}` in:\n{}",
+            rewritten.sql
+        );
+    }
+}

@@ -522,3 +522,67 @@ fn non_nullable_and_empty_leading_predicates_lift_fallible_in_subquery_without_c
         );
     }
 }
+
+#[test]
+fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
+    let a = non_null_scan("t0", &[("nn_k", DataType::Int64), ("v", DataType::Int64)]);
+    let b = non_null_scan("t1", &[("nn_k", DataType::Int64), ("v", DataType::Int64)]);
+    let s = non_null_scan("t2", &[("v", DataType::Int64)]);
+
+    let a_k = col_ref(a.schema().field(0));
+    let b_k = col_ref(b.schema().field(0));
+    let s_v = col_ref(s.schema().field(0));
+
+    let fallible_exists = |negated| Expr::Exists {
+        subquery: Box::new(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(s.clone()),
+                predicate: binary(lit(100i64), BinaryOp::Div, s_v.clone()).eq(lit(999_999i64)),
+            }),
+            exprs: vec![lit(1i64)],
+            schema: Schema::new(vec![
+                Field::new("one", DataType::Int64, false).with_id(next_column_id()),
+            ]),
+        }),
+        negated,
+    };
+
+    // 1. Comma join with fallible EXISTS before non-nullable equi-join joins `t0` and `t1` via
+    //    `Join (Inner)` and builds a `limit=1` `LeftSemi` permission CTE without any `t0 x t1`
+    //    cross join.
+    for negated in [false, true] {
+        let root = LogicalPlan::Filter {
+            input: Box::new(cross_join(a.clone(), b.clone())),
+            predicate: fallible_exists(negated).and(a_k.clone().eq(b_k.clone())),
+        };
+        let optimized = Optimizer::new()
+            .with_verify_each(true)
+            .optimize(root)
+            .unwrap();
+        let tree = optimized.display_tree();
+        assert!(
+            tree.contains("Join (Inner): on=[nn_k = nn_k]")
+                && tree.contains("WithCtes")
+                && tree.contains("TableScan: t0 projection=[], limit=1")
+                && tree.contains("TableScan: t1 projection=[], limit=1"),
+            "fallible EXISTS (negated={negated}) must join via Inner and guard with limit=1 permission CTE:\n{tree}"
+        );
+    }
+
+    // 2. Single unfiltered TableScan with fallible EXISTS as the sole WHERE conjunct lifts cleanly
+    //    to a direct `Join (LeftSemi)` without injecting a redundant permission `WithCtes`; empty
+    //    outer short-circuiting is enforced by the physical join executor.
+    let single_root = LogicalPlan::Filter {
+        input: Box::new(a),
+        predicate: fallible_exists(false),
+    };
+    let single_opt = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(single_root)
+        .unwrap();
+    let tree = single_opt.display_tree();
+    assert!(
+        !tree.contains("WithCtes") && tree.contains("Join (LeftSemi)"),
+        "fallible EXISTS on unfiltered TableScan should lift directly to LeftSemi without redundant WithCtes:\n{tree}"
+    );
+}

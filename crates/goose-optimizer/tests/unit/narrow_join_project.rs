@@ -523,3 +523,81 @@ fn guards_duplicate_unbound_columns_and_selective_right_left_pushdown() {
         "should still push expensive left disjunct when right side is an unfiltered scan"
     );
 }
+
+#[test]
+fn narrow_join_project_triggers_join_reorder_reorientation_in_one_pass() {
+    use goose_ir::ScalarFunc;
+    use goose_optimizer::Optimizer;
+
+    // Shrunk reproducer (sql_metamorphic_fuzzer seed=4429): NarrowJoinProject pushes `LIKE(s,
+    // '%0')` below the left join input, shrinking its projected width so JoinReorder prefers it as
+    // the build side. A single `Optimizer::new().optimize(...)` pass must converge to a strict
+    // fixpoint (`opt2 == opt1`).
+    let f_a_id = Field::new("id", DataType::Int64, false).with_id(next_column_id());
+    let f_a_uk = Field::new("uk", DataType::Int64, false).with_id(next_column_id());
+    let f_a_s = Field::new("s", DataType::Utf8, true).with_id(next_column_id());
+    let f_b_uk = Field::new("uk", DataType::Int64, false).with_id(next_column_id());
+    let f_b_v = Field::new("v", DataType::Int64, true).with_id(next_column_id());
+    let f_b_d = Field::new("d", DataType::Decimal(38, 6), true).with_id(next_column_id());
+
+    let left = LogicalPlan::TableScan(TableScanSpec::new(
+        "t1",
+        Schema::new(vec![f_a_id.clone(), f_a_uk.clone(), f_a_s.clone()]),
+    ));
+    let right = LogicalPlan::TableScan(TableScanSpec::new(
+        "t1",
+        Schema::new(vec![f_b_uk.clone(), f_b_v.clone(), f_b_d.clone()]),
+    ));
+    let join = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col_ref(&f_a_uk).eq(col_ref(&f_b_uk))),
+        schema: Schema::new(vec![
+            f_a_id.clone(),
+            f_a_uk.clone(),
+            f_a_s.clone(),
+            f_b_uk.clone(),
+            f_b_v.clone(),
+            f_b_d.clone(),
+        ]),
+    };
+    let like_pred = Expr::ScalarFunction {
+        func: ScalarFunc::Like,
+        args: vec![
+            col_ref(&f_a_s),
+            Expr::Literal(ScalarValue::Utf8("%0".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    let right_pred = Expr::BinaryExpr {
+        left: Box::new(col_ref(&f_b_v)),
+        op: BinaryOp::Gt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+        data_type: DataType::Boolean,
+    };
+    let plan = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate: like_pred.or(right_pred),
+        }),
+        exprs: vec![col_ref(&f_a_id), col_ref(&f_b_d)],
+        schema: Schema::new(vec![f_a_id, f_b_d]),
+    };
+
+    let opt1 = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(plan)
+        .unwrap();
+    let opt2 = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(opt1.clone())
+        .unwrap();
+    assert_eq!(
+        opt1,
+        opt2,
+        "optimizer must reach strict 1-pass fixpoint after NarrowJoinProject:\nOPT1:\n{}\nOPT2:\n{}",
+        opt1.display_tree(),
+        opt2.display_tree()
+    );
+}

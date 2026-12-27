@@ -160,9 +160,25 @@ pub fn build(
         unreachable!()
     };
     let left_result = run_streaming_pipeline(left, PipelineSinkKind::Collect, ctx)?;
-    let GlobalSinkResult::Batches(batches) = left_result.sink_result else {
+    let GlobalSinkResult::Batches(mut batches) = left_result.sink_result else {
         unreachable!()
     };
+    if super::pipeline::decompose::should_short_circuit_empty_join_side(
+        *join_type,
+        super::pipeline::decompose::JoinEmptySide::Left,
+        right,
+        &mut batches,
+        ctx,
+    )? {
+        return Ok((
+            PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                schema.clone(),
+                left_result.profile,
+            ),
+            None,
+        ));
+    }
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let (index, batches, actual_rows, within_ratio) =

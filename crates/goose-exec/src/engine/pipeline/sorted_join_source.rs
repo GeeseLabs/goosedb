@@ -322,8 +322,61 @@ pub(super) fn build_merge_join_source(
         .compatible_merge_join_order()
         .expect("verified SortMergeJoin order");
     let ordered_ctx = ctx.with_require_merge_join_order(true);
-    let (left_stream, lp) = crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
-    let (right_stream, rp) = crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+    let (left_stream, lp, right_stream, rp) = if matches!(
+        join_type,
+        goose_ir::JoinType::Right | goose_ir::JoinType::RightSemi
+    ) {
+        let (mut right_stream, rp) =
+            crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+        if super::decompose::should_short_circuit_empty_join_side(
+            *join_type,
+            super::decompose::JoinEmptySide::Right,
+            left,
+            &mut right_stream,
+            ctx,
+        )? {
+            let metrics = OperatorMetrics::new_join();
+            ctx.register_flow_plan(plan, &metrics);
+            return Ok(PipelineSource::Materialized {
+                batches: crate::spill_buffer::BatchStream::default(),
+                schema: schema.clone(),
+                metrics,
+                profile_kind: crate::ProfileOperatorKind::SortMergeJoin,
+                rf_meta: Default::default(),
+                preserved_metrics: None,
+                name: format!("SortMergeJoinExec ({join_type})"),
+                children_profiles: vec![rp],
+            });
+        }
+        let (left_stream, lp) = crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+        (left_stream, lp, right_stream, rp)
+    } else {
+        let (mut left_stream, lp) =
+            crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+        if super::decompose::should_short_circuit_empty_join_side(
+            *join_type,
+            super::decompose::JoinEmptySide::Left,
+            right,
+            &mut left_stream,
+            ctx,
+        )? {
+            let metrics = OperatorMetrics::new_join();
+            ctx.register_flow_plan(plan, &metrics);
+            return Ok(PipelineSource::Materialized {
+                batches: crate::spill_buffer::BatchStream::default(),
+                schema: schema.clone(),
+                metrics,
+                profile_kind: crate::ProfileOperatorKind::SortMergeJoin,
+                rf_meta: Default::default(),
+                preserved_metrics: None,
+                name: format!("SortMergeJoinExec ({join_type})"),
+                children_profiles: vec![lp],
+            });
+        }
+        let (right_stream, rp) =
+            crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+        (left_stream, lp, right_stream, rp)
+    };
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let batches = crate::operators::merge_join::execute_merge_join(

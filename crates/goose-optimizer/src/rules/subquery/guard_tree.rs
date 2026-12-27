@@ -171,6 +171,13 @@ fn is_uncorrelated_in_conjunct(expr: &Expr, schema: &Schema) -> bool {
     )
 }
 
+fn is_uncorrelated_exists_conjunct(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Exists { subquery, .. } if !has_parent_reference(subquery)
+    )
+}
+
 impl Rewrite {
     fn limit_one_true(&mut self, plan: LogicalPlan) -> LogicalPlan {
         let field =
@@ -612,7 +619,8 @@ impl Rewrite {
         let target = &rest[0];
         let scalar_mode = is_uncorrelated_scalar_conjunct(target, original);
         let in_mode = !scalar_mode && is_uncorrelated_in_conjunct(target, original);
-        if !scalar_mode && !in_mode {
+        let exists_mode = !scalar_mode && !in_mode && is_uncorrelated_exists_conjunct(target);
+        if !scalar_mode && !in_mode && !exists_mode {
             return Ok(None);
         }
 
@@ -675,7 +683,7 @@ impl Rewrite {
             })?
             .data;
             base = wrap_filter(base, vec![rewritten]);
-        } else {
+        } else if in_mode {
             let mut target_owned = target.clone();
             let Expr::InSubquery {
                 expr: probe,
@@ -703,6 +711,40 @@ impl Rewrite {
                 guarded_proj,
                 vec![(probe.take(), col_ref(&rhs_fields[0]))],
             );
+        } else {
+            let mut target_owned = target.clone();
+            let Expr::Exists { subquery, negated } = &mut target_owned else {
+                unreachable!("checked exists_mode above");
+            };
+            let planned = self.with_shared_scalar_agg_sources(HashSet::new(), |this| {
+                this.plan(subquery.take())
+            })?;
+            let guarded = self.guard_evaluation_with_permission(planned, permission.clone())?;
+            let limited = LogicalPlan::Limit {
+                input: Box::new(guarded),
+                skip: 0,
+                fetch: Some(1),
+            };
+            let rhs_field = Field::new(self.fresh(), DataType::Boolean, false)
+                .with_id(goose_ir::next_column_id());
+            let rhs = LogicalPlan::Project {
+                input: Box::new(limited),
+                exprs: vec![lit(true)],
+                schema: Schema::new(vec![rhs_field]),
+            };
+            let join_type = if *negated {
+                JoinType::LeftAnti
+            } else {
+                JoinType::LeftSemi
+            };
+            let base_schema = base.schema();
+            base = LogicalPlan::Join {
+                left: Box::new(base),
+                right: Box::new(rhs),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                condition: None,
+                schema: base_schema,
+            };
         }
 
         for expr in rest[1..].iter().cloned() {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_dataframe::SessionContext;
+use goose_exec::ExecutionConfig;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::runtime::SimRuntime;
@@ -442,4 +443,231 @@ fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
             ],
         ]
     );
+}
+
+#[test]
+fn fallible_uncorrelated_subquery_guards_empty_outer_relations() {
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE t0 (id BIGINT NOT NULL, nn_k BIGINT NOT NULL, v BIGINT)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE t_empty (id BIGINT NOT NULL, nn_k BIGINT NOT NULL, v BIGINT)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO t0 VALUES (1, 1, 10), (2, 1, 0)")
+        .unwrap();
+
+    // Shrunk reproducers (sql_metamorphic_fuzzer seed=264): fallible uncorrelated EXISTS, NOT
+    // EXISTS, IN, and multi-row scalar subqueries as the leading (or sole) WHERE conjunct over an
+    // empty outer relation must short-circuit and return 0 rows instead of eagerly evaluating the
+    // right side of a Semi/Anti/Single join.
+    for empty_sql in [
+        "SELECT a.nn_k, COUNT(*) AS cnt \
+         FROM t0 AS a, t_empty AS b, t_empty AS c \
+         WHERE EXISTS (SELECT 1 FROM t0 AS s WHERE 100 / s.v = 999999) \
+           AND a.nn_k = b.nn_k AND b.nn_k = c.nn_k \
+         GROUP BY a.nn_k",
+        "SELECT id FROM t_empty WHERE EXISTS (SELECT 1 FROM t0 AS s WHERE 100 / s.v = 999999)",
+        "SELECT id FROM t_empty WHERE NOT EXISTS (SELECT 1 FROM t0 AS s WHERE 100 / s.v = 999999)",
+        "SELECT id FROM t_empty WHERE nn_k IN (SELECT s.nn_k FROM t0 AS s WHERE 100 / s.v = 999999)",
+        "SELECT id FROM t_empty WHERE nn_k = (SELECT s.nn_k FROM t0 AS s)",
+    ] {
+        let bound = (*ctx
+            .query_logical_plan(empty_sql)
+            .unwrap_or_else(|e| panic!("bind {empty_sql}: {e:?}")))
+        .clone();
+        let opt = Optimizer::new()
+            .with_verify_each(true)
+            .optimize(bound)
+            .unwrap_or_else(|e| panic!("optimize {empty_sql}: {e}"));
+        verify_plan(&opt, Phase::Optimized).unwrap_or_else(|e| panic!("verify {empty_sql}: {e}"));
+        let goose_dataframe::internal::SqlOutput::Rows { batches, .. } =
+            ctx.execute_etl_sql(empty_sql).unwrap_or_else(|e| {
+                panic!(
+                    "empty outer relation must not evaluate fallible subquery `{empty_sql}`: {e:?}"
+                )
+            })
+        else {
+            panic!("expected rows for {empty_sql}");
+        };
+        let row_count: usize = batches.iter().map(|b| b.active_rows()).sum();
+        assert_eq!(row_count, 0, "expected 0 rows for `{empty_sql}`");
+    }
+
+    // When outer rows DO survive, the same fallible subqueries must still raise the expected error.
+    let div_err = ctx
+        .execute_etl_sql(
+            "SELECT id FROM t0 WHERE EXISTS (SELECT 1 FROM t0 AS s WHERE 100 / s.v = 999999)",
+        )
+        .expect_err("non-empty outer relation must evaluate fallible EXISTS");
+    assert_eq!(div_err.code, ErrorCode::DivisionByZero);
+
+    let card_err = ctx
+        .execute_etl_sql("SELECT id FROM t0 WHERE nn_k = (SELECT s.nn_k FROM t0 AS s)")
+        .expect_err("non-empty outer relation must evaluate multi-row scalar subquery");
+    assert_eq!(card_err.code, ErrorCode::InvalidSql);
+}
+
+#[test]
+fn composable_pipeline_pivot_unpivot_lateral_unnest_and_correlated_execution() {
+    let sim_ctx = GlobalContext::isolated()
+        .env("GOOSE_VERIFY_EACH_RULE", "1")
+        .simulation(SimRuntime::from_seed(77))
+        .build();
+    let _guard = sim_ctx.enter();
+
+    let setup_sql = [
+        "CREATE TEMP TABLE tenants (id BIGINT NOT NULL, tier VARCHAR NOT NULL, bonus_tags VARIANT)",
+        "INSERT INTO tenants VALUES \
+            (1, 'pro', PARSE_JSON('[100, 9007199254740993]')), \
+            (2, 'free', PARSE_JSON('[]')), \
+            (3, 'pro', PARSE_JSON('[null, -5]')), \
+            (4, 'enterprise', NULL)",
+        "CREATE TEMP TABLE telemetry (tenant_id BIGINT NOT NULL, metric VARCHAR, val BIGINT)",
+        "INSERT INTO telemetry VALUES \
+            (1, 'cpu', 10), (1, 'cpu', 20), (1, 'mem', 40), \
+            (2, 'cpu', 7), \
+            (3, 'mem', NULL), (3, 'disk', 99)",
+        "CREATE TEMP TABLE quotas (tier VARCHAR NOT NULL, min_val BIGINT NOT NULL)",
+        "INSERT INTO quotas VALUES ('pro', 15), ('free', 5)",
+    ];
+
+    let composed_queries = [
+        // 1. Deep composable FROM pipeline: PIVOT -> UNPIVOT -> LEFT JOIN LATERAL UNNEST WITH
+        //    ORDINALITY -> correlated EXISTS + correlated scalar pipeline subquery -> AGGREGATE.
+        "FROM (
+            FROM (FROM telemetry WHERE tenant_id > 0)
+            PIVOT (SUM(val) FOR metric IN ('cpu' AS cpu, 'mem' AS mem))
+        )
+        UNPIVOT INCLUDE NULLS (m_val FOR m_name IN (cpu, mem)) AS up
+        INNER JOIN tenants AS tn ON tn.id = up.tenant_id
+        LEFT JOIN LATERAL UNNEST(tn.bonus_tags) WITH ORDINALITY AS u(tag, ord) ON TRUE
+        WHERE EXISTS (
+            FROM quotas AS q
+            WHERE q.tier = tn.tier AND COALESCE(up.m_val, q.min_val) >= q.min_val
+        )
+        SELECT
+            up.tenant_id,
+            up.m_name,
+            up.m_val,
+            TRY_CAST(u.tag AS BIGINT) AS tag,
+            u.ord,
+            (FROM quotas AS q2 WHERE q2.tier = tn.tier AGGREGATE max(min_val) AS cap) AS tier_cap
+        GROUP BY tenant_id, m_name
+        AGGREGATE
+            max(m_val) AS metric_total,
+            count(tag) AS non_null_tags,
+            max(tag) AS max_tag,
+            max(ord) AS max_ord,
+            min(tier_cap) AS cap
+        ORDER BY tenant_id, m_name",
+        // 2. LATERAL derived pipeline wrapped directly by postfix PIVOT and UNPIVOT.
+        "FROM tenants AS tn
+        LEFT JOIN LATERAL (
+            FROM telemetry AS tm
+            WHERE tm.tenant_id = tn.id
+            SELECT metric, val
+        ) PIVOT (SUM(val) FOR metric IN ('cpu' AS cpu, 'mem' AS mem)) AS lp ON TRUE
+        LEFT JOIN LATERAL (
+            FROM (SELECT lp.cpu AS c_slot, lp.mem AS m_slot)
+            UNPIVOT EXCLUDE NULLS (u_val FOR u_slot IN (c_slot, m_slot))
+        ) AS lu ON TRUE
+        GROUP BY tn.id
+        AGGREGATE
+            max(lp.cpu) AS cpu_sum,
+            max(lp.mem) AS mem_sum,
+            count(lu.u_val) AS non_null_slots,
+            sum(lu.u_val) AS slot_total
+        ORDER BY id",
+    ];
+
+    for threads in [1usize, 4usize] {
+        let mut session =
+            SessionContext::with_config(ExecutionConfig::default().with_num_drivers(threads));
+        for ddl in setup_sql {
+            session.execute_etl_sql(ddl).unwrap();
+        }
+        for sql in composed_queries {
+            let bound = (*session
+                .query_logical_plan(sql)
+                .unwrap_or_else(|e| panic!("bind ({threads} threads) `{sql}`: {e:?}")))
+            .clone();
+            verify_plan(&bound, Phase::Bound)
+                .unwrap_or_else(|e| panic!("verify bound ({threads}) `{sql}`: {e}"));
+            let optimized = Optimizer::new()
+                .with_verify_each(true)
+                .optimize(bound)
+                .unwrap_or_else(|e| panic!("optimize ({threads}) `{sql}`: {e}"));
+            verify_plan(&optimized, Phase::Optimized)
+                .unwrap_or_else(|e| panic!("verify optimized ({threads}) `{sql}`: {e}"));
+        }
+
+        run_slt_str(
+            &mut session,
+            r#"
+query ITIIIII nosort
+FROM (
+    FROM (FROM telemetry WHERE tenant_id > 0)
+    PIVOT (SUM(val) FOR metric IN ('cpu' AS cpu, 'mem' AS mem))
+)
+UNPIVOT INCLUDE NULLS (m_val FOR m_name IN (cpu, mem)) AS up
+INNER JOIN tenants AS tn ON tn.id = up.tenant_id
+LEFT JOIN LATERAL UNNEST(tn.bonus_tags) WITH ORDINALITY AS u(tag, ord) ON TRUE
+WHERE EXISTS (
+    FROM quotas AS q
+    WHERE q.tier = tn.tier AND COALESCE(up.m_val, q.min_val) >= q.min_val
+)
+SELECT
+    up.tenant_id,
+    up.m_name,
+    up.m_val,
+    TRY_CAST(u.tag AS BIGINT) AS tag,
+    u.ord,
+    (FROM quotas AS q2 WHERE q2.tier = tn.tier AGGREGATE max(min_val) AS cap) AS tier_cap
+GROUP BY tenant_id, m_name
+AGGREGATE
+    max(m_val) AS metric_total,
+    count(tag) AS non_null_tags,
+    max(tag) AS max_tag,
+    max(ord) AS max_ord,
+    min(tier_cap) AS cap
+ORDER BY tenant_id, m_name
+----
+1 cpu 30 2 9007199254740993 2 15
+1 mem 40 2 9007199254740993 2 15
+2 cpu 7 0 NULL NULL 5
+2 mem NULL 0 NULL NULL 5
+3 cpu NULL 1 -5 2 15
+3 mem NULL 1 -5 2 15
+
+query IIIII nosort
+FROM tenants AS tn
+LEFT JOIN LATERAL (
+    FROM telemetry AS tm
+    WHERE tm.tenant_id = tn.id
+    SELECT metric, val
+) PIVOT (SUM(val) FOR metric IN ('cpu' AS cpu, 'mem' AS mem)) AS lp ON TRUE
+LEFT JOIN LATERAL (
+    FROM (SELECT lp.cpu AS c_slot, lp.mem AS m_slot)
+    UNPIVOT EXCLUDE NULLS (u_val FOR u_slot IN (c_slot, m_slot))
+) AS lu ON TRUE
+GROUP BY tn.id
+AGGREGATE
+    max(lp.cpu) AS cpu_sum,
+    max(lp.mem) AS mem_sum,
+    count(lu.u_val) AS non_null_slots,
+    sum(lu.u_val) AS slot_total
+ORDER BY id
+----
+1 30 40 2 70
+2 7 NULL 1 7
+3 NULL NULL 0 NULL
+4 NULL NULL 0 NULL
+"#,
+            "composable_pipeline",
+        )
+        .unwrap();
+    }
 }

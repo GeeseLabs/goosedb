@@ -209,3 +209,94 @@ fn intra_column_stage_sorts_more_selective_runtime_filter_first() {
     };
     assert_eq!(first.estimated_selectivity, 0.04);
 }
+
+#[test]
+fn adaptive_filter_feedback_throttles_resamples_recovers_and_bails_out_dict_probes() {
+    let fb = AdaptiveFilterFeedback::new(2);
+
+    // 1. Out-of-bounds column indices and zero-row records are safe no-ops.
+    assert!(!fb.should_skip_advisory(99));
+    assert!(!fb.should_skip_dict_first(99));
+    assert_eq!(fb.observed_pass_rate(99), None);
+    assert_eq!(fb.cost_per_eliminated_ns(99), None);
+    fb.record_dict_probe(99, false);
+    fb.record(99, 100_000, 10, 1_000, true);
+    fb.record(0, 0, 0, 500, true);
+    assert_eq!(fb.observed_pass_rate(0), None);
+    assert_eq!(fb.cost_per_eliminated_ns(0), None);
+
+    // 2. Below REORDER_WARMUP_ROWS (65,536): metrics stay `None`.
+    fb.record(0, 32_768, 16_384, 4_096, true);
+    assert_eq!(fb.observed_pass_rate(0), None);
+    assert_eq!(fb.cost_per_eliminated_ns(0), None);
+
+    // Reaching 65,536 rows exposes exact power-of-two pass rate (0.5) and scaled cost/eliminated.
+    fb.record(0, 32_768, 16_384, 4_096, true);
+    assert_eq!(fb.observed_pass_rate(0), Some(0.5));
+    // 8192 ns * 1024 / 32768 eliminated = 256.
+    assert_eq!(fb.cost_per_eliminated_ns(0), Some(256));
+    assert!(!fb.should_skip_advisory(0));
+
+    // 3. Zero eliminated rows (`rows_out >= rows_in`) saturates cleanly to `u64::MAX / 2` without
+    //    throttling when `can_disable_advisory = false`.
+    fb.record(1, 131_072, 131_072, 0, false);
+    assert_eq!(fb.observed_pass_rate(1), Some(1.0));
+    assert_eq!(fb.cost_per_eliminated_ns(1), Some(u64::MAX / 2));
+    assert!(!fb.should_skip_advisory(1));
+
+    // 4. High pass rate (>= 88% across >= 131,072 rows) with `can_disable_advisory = true`
+    //    throttles column 1, while allowing 1-in-16 periodic re-sampling morsels through.
+    fb.record(1, 131_072, 122_880, 1_000, true); // halving decay + 93.75% pass rate
+    let skipped: Vec<bool> = (0..16).map(|_| fb.should_skip_advisory(1)).collect();
+    assert_eq!(skipped[..15], [true; 15]);
+    assert!(!skipped[15], "16th call must re-sample advisory filter");
+
+    // 5. Selective re-sample (< 88% pass rate) immediately unthrottles and resets sample window.
+    fb.record(1, 65_536, 8_192, 2_048, true); // 12.5% pass rate
+    assert!(!fb.should_skip_advisory(1));
+    assert_eq!(fb.observed_pass_rate(1), Some(0.125));
+
+    // 6. Dictionary-first probe bailout disables only after DICT_BAILOUT_PROBES consecutive misses.
+    for _ in 0..(AdaptiveFilterFeedback::DICT_BAILOUT_PROBES - 1) {
+        fb.record_dict_probe(0, false);
+        assert!(!fb.should_skip_dict_first(0));
+    }
+    fb.record_dict_probe(0, false);
+    assert!(fb.should_skip_dict_first(0));
+
+    // A single pruning hit prevents dictionary-first bailout on column 1.
+    fb.record_dict_probe(1, true);
+    for _ in 0..(AdaptiveFilterFeedback::DICT_BAILOUT_PROBES + 4) {
+        fb.record_dict_probe(1, false);
+    }
+    assert!(!fb.should_skip_dict_first(1));
+}
+
+#[test]
+fn parquet_error_to_io_preserves_nested_typed_io_errors_and_maps_corruption() {
+    use goose_ir::ErrorCode;
+    use goose_parquet::IoError;
+    use goose_parquet::parquet_error_to_io;
+    use parquet::errors::ParquetError;
+
+    // Nested `std::io::Error` wrapping `IoError` (`Cancelled`) preserves `ErrorCode::Cancelled`.
+    let inner_cancel = std::io::Error::other(IoError::new(
+        ErrorCode::Cancelled,
+        "scan cancelled mid-page",
+    ));
+    let wrapped_cancel = ParquetError::External(Box::new(inner_cancel));
+    let mapped_cancel = parquet_error_to_io(wrapped_cancel);
+    assert_eq!(mapped_cancel.code, ErrorCode::Cancelled);
+    assert!(mapped_cancel.message.contains("scan cancelled mid-page"));
+
+    // Direct `ParquetError::External(Box<IoError>)` also unwraps without losing error code.
+    let direct =
+        ParquetError::External(Box::new(IoError::new(ErrorCode::Timeout, "read timed out")));
+    let mapped_direct = parquet_error_to_io(direct);
+    assert_eq!(mapped_direct.code, ErrorCode::Timeout);
+
+    // Untyped Parquet format errors map to `ErrorCode::DataCorruption`.
+    let corrupt = parquet_error_to_io(ParquetError::General("bad thrift header".to_owned()));
+    assert_eq!(corrupt.code, ErrorCode::DataCorruption);
+    assert!(corrupt.message.contains("bad thrift header"));
+}

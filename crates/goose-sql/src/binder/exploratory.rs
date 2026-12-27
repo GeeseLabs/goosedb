@@ -242,6 +242,11 @@ impl SqlBinder<'_> {
         pivot: &DynamicPivot,
     ) -> exn::Result<Vec<(Expr, Option<ast::Ident>)>, SqlError> {
         let mut plan = pivot.discovery_plan();
+        if plan.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. })) {
+            exn::bail!(SqlError::invalid_sql(
+                "Dynamic PIVOT cannot reference outer correlated columns; specify explicit IN (...) values"
+            ));
+        }
         let ctes = self.bound_ctes();
         if !ctes.is_empty() {
             plan = LogicalPlan::WithCtes {
