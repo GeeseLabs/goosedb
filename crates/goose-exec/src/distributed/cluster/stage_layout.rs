@@ -56,6 +56,7 @@ impl Layouts {
 
     /// Strict layout validator that always rejects missing exchanges regardless of
     /// build profile (`debug` vs `release`).
+    #[cfg(feature = "test-utils")]
     pub fn strict(observer: Option<crate::config::DispatchObserver>, execution: u64) -> Self {
         Self {
             reject: true,

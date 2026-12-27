@@ -160,10 +160,14 @@ impl StateLease {
         &self.state_id
     }
 
+    pub(crate) fn first_epoch(&self) -> u64 {
+        self.first_epoch
+    }
+
     /// Whether an ID epoch was issued by this coordinator, including epochs it
     /// advanced to after exhausting a sequence.
     pub(crate) fn issued(&self, epoch: u64) -> bool {
-        epoch >= self.first_epoch
+        (self.first_epoch..=self.held.lock().epoch).contains(&epoch)
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -174,7 +178,7 @@ impl StateLease {
         self.lost_event.wait().await;
     }
 
-    fn mark_lost(&self) {
+    pub(crate) fn mark_lost(&self) {
         if !self.lost.swap(true, Ordering::AcqRel) {
             log::error!(
                 "Coordinator {} lost state {} to a newer coordinator; stopping state writes",

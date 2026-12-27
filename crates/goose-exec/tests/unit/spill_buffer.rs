@@ -726,3 +726,177 @@ fn batch_coalescer_merges_tiny_batches_under_memory_pool_and_spill() {
     drop(stream);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn absorb_eval_scope_resize_releases_scope_bytes_on_untracked_or_cross_pool_mismatch() {
+    // (1) `self.pool == None` must drop `scope` naturally instead of stealing & leaking `held`.
+    let pool_a = MemoryPool::new(16 * 1024);
+    let scope_a = pool_a.enter_eval_memory_scope();
+    goose_vector::eval_memory::try_reserve_eval_bytes(4096).unwrap();
+    assert_eq!(pool_a.reserved_bytes(), 4096);
+    let mut untracked = MemoryReservation::new(None, "UntrackedTarget");
+    untracked.absorb_eval_scope_resize(scope_a, 2048).unwrap();
+    assert_eq!(
+        pool_a.reserved_bytes(),
+        0,
+        "untracked reservation must not leak scope bytes on scope's pool"
+    );
+    assert_eq!(untracked.bytes(), 2048);
+
+    // (2) Cross-pool `self.pool == Some(pool_b)` while `scope` belongs to `pool_a` (even when
+    // `pool_b` already holds unrelated reservations >= `held`): `pool_a` must drop back to 0 and
+    // `pool_b` must resize cleanly without underflowing on drop.
+    let pool_b = MemoryPool::new(32 * 1024);
+    let mut anchor_b = MemoryReservation::new(Some(pool_b.clone()), "AnchorB");
+    anchor_b.try_grow(8192).unwrap();
+    let scope_a2 = pool_a.enter_eval_memory_scope();
+    goose_vector::eval_memory::try_reserve_eval_bytes(4096).unwrap();
+    assert_eq!(pool_a.reserved_bytes(), 4096);
+
+    let mut res_b = MemoryReservation::new(Some(pool_b.clone()), "CrossPoolTarget");
+    res_b.absorb_eval_scope_resize(scope_a2, 1024).unwrap();
+    assert_eq!(
+        pool_a.reserved_bytes(),
+        0,
+        "cross-pool absorb must release scope bytes back to pool_a"
+    );
+    assert_eq!(pool_b.reserved_bytes(), 8192 + 1024);
+    drop(res_b);
+    assert_eq!(pool_b.reserved_bytes(), 8192);
+    drop(anchor_b);
+    assert_eq!(pool_b.reserved_bytes(), 0);
+
+    // (3) Same-pool `absorb_eval_scope_resize` at 100% capacity transfers without double-charging.
+    let pool_c = MemoryPool::new(4096);
+    let scope_c = pool_c.enter_eval_memory_scope();
+    goose_vector::eval_memory::try_reserve_eval_bytes(4096).unwrap();
+    let mut res_c = MemoryReservation::new(Some(pool_c.clone()), "SamePoolTarget");
+    res_c.absorb_eval_scope_resize(scope_c, 4096).unwrap();
+    assert_eq!(pool_c.reserved_bytes(), 4096);
+    assert_eq!(pool_c.peak_bytes(), 4096);
+    drop(res_c);
+    assert_eq!(pool_c.reserved_bytes(), 0);
+}
+
+#[test]
+fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
+    use goose_exec::test_utils::ext::MemoryReservationTestExt;
+    use goose_exec::test_utils::operators::asof_join::Cursor;
+    use goose_ir::BinaryOp;
+    use goose_ir::col;
+    use goose_ir::lit;
+
+    // Build a stream from an unpooled `SpillableBatchBuffer` (slots carry `MemoryReservation {
+    // pool: None }`).
+    let make_unpooled_stream = || {
+        let mut buf =
+            SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "UnpooledSrc");
+        buf.push(batch(10, 32)).unwrap();
+        buf.finish().unwrap()
+    };
+
+    // (a) `next_charged_batch_checking` must re-charge onto `pool_dst`.
+    let pool_dst = MemoryPool::new(64 * 1024);
+    let stream = make_unpooled_stream();
+    let (popped, charge) = stream
+        .next_charged_batch_checking(Some(pool_dst.clone()), "DstCharge", &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.num_rows, 32);
+    assert!(
+        charge.pool().is_some_and(|p| Arc::ptr_eq(p, &pool_dst)),
+        "returned reservation must belong to destination pool"
+    );
+    assert!(pool_dst.reserved_bytes() > 0);
+    drop(charge);
+    drop(popped);
+    assert_eq!(pool_dst.reserved_bytes(), 0);
+
+    // (b) Cross-pool `next_charged_batch_checking` releases `pool_src` and charges `pool_dst`.
+    let pool_src = MemoryPool::new(64 * 1024);
+    let mut src_buf = SpillableBatchBuffer::new(
+        Some(pool_src.clone()),
+        None,
+        OperatorMetrics::new_arc(),
+        "PooledSrc",
+    );
+    src_buf.push(batch(0, 32)).unwrap();
+    let src_stream = src_buf.finish().unwrap();
+    assert!(pool_src.reserved_bytes() > 0);
+    let (_b, dst_charge) = src_stream
+        .next_charged_batch_checking(Some(pool_dst.clone()), "Recharged", &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool_src.reserved_bytes(), 0);
+    assert!(pool_dst.reserved_bytes() > 0);
+    drop(dst_charge);
+    assert_eq!(pool_dst.reserved_bytes(), 0);
+
+    // (c) `collect_bounded` on an unpooled stream must enforce `tight_pool` admission.
+    let tight_pool = MemoryPool::new(16);
+    let err = make_unpooled_stream()
+        .collect_bounded(&tight_pool, "TightCollect", &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(tight_pool.reserved_bytes(), 0);
+
+    let collected = make_unpooled_stream()
+        .collect_bounded(&pool_dst, "BoundedCollect", &|| Ok(()))
+        .unwrap();
+    assert_eq!(collected.len(), 1);
+    assert_eq!(pool_dst.reserved_bytes(), 0);
+
+    // (d) `asof_join::Cursor::ensure_batch` evaluating computed key expressions over an unpooled
+    // `BatchStream` must charge `pool_dst` without leaking `EvalMemoryScope` allocations.
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let computed_group = goose_ir::Expr::BinaryExpr {
+        left: Box::new(col("n")),
+        op: BinaryOp::Add,
+        right: Box::new(lit(ScalarValue::Int64(1))),
+        data_type: DataType::Int64,
+    };
+    let mut cursor = Cursor::new(
+        make_unpooled_stream(),
+        vec![computed_group],
+        col("n"),
+        schema,
+    );
+    assert!(
+        cursor
+            .ensure_batch(Some(pool_dst.clone()), &|| Ok(()))
+            .unwrap()
+    );
+    assert!(pool_dst.reserved_bytes() > 0);
+    drop(cursor);
+    assert_eq!(
+        pool_dst.reserved_bytes(),
+        0,
+        "asof_join::Cursor::ensure_batch must leave zero leaked bytes on destination pool"
+    );
+
+    // (e) `next_charged_batch_checking(None, ...)` on a pooled stream must preserve the source
+    // pool's live reservation while the batch is held, rather than dropping it to untracked.
+    let mut keep_buf = SpillableBatchBuffer::new(
+        Some(pool_src.clone()),
+        None,
+        OperatorMetrics::new_arc(),
+        "PooledKeepSrc",
+    );
+    keep_buf.push(batch(0, 32)).unwrap();
+    let keep_stream = keep_buf.finish().unwrap();
+    let expected_reserved = pool_src.reserved_bytes();
+    assert!(expected_reserved > 0);
+    let (_kept_batch, kept_charge) = keep_stream
+        .next_charged_batch_checking(None, "PreservePool", &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        kept_charge
+            .pool()
+            .is_some_and(|p| Arc::ptr_eq(p, &pool_src)),
+        "pool=None must preserve the batch's existing source-pool reservation"
+    );
+    assert_eq!(pool_src.reserved_bytes(), expected_reserved);
+    drop(kept_charge);
+    assert_eq!(pool_src.reserved_bytes(), 0);
+}

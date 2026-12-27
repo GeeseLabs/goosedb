@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 
 use super::FRAME_TIMEOUT;
 use super::MAX_FRAME_BYTES;
+use super::framing::InterruptScope;
 use super::framing::PollHeader;
 use super::framing::TimeoutCache;
 use super::framing::host_cpus;
@@ -174,20 +175,58 @@ fn serve_data_connection(
             }
         };
 
-        let reply = match msg {
-            WireMessage::FetchShuffleChunk { req } => handle_fetch_chunk(store, inbox, req),
-            WireMessage::FetchShuffleBatch {
-                max_total_bytes,
-                stop_on_incomplete,
-                reqs,
-            } => handle_fetch_batch(store, inbox, max_total_bytes, stop_on_incomplete, reqs),
-            other => WireMessage::from_distributed(DistributedError::new(
-                ErrorCode::DataCorruption,
-                format!("Unexpected message on data fetch channel: {other:?}"),
-            )),
+        let transfer_scope = msg
+            .transfer_job()
+            .and_then(|job_id| inbox.transfer_scope(job_id));
+        let write_ok = {
+            let _transfer_deadline = transfer_scope
+                .as_ref()
+                .map(|(_, deadline)| deadline.enter());
+            let _transfer_interrupt = transfer_scope
+                .as_ref()
+                .map(|(cancelled, _)| InterruptScope::enter(&[cancelled]));
+            let stopped_err = if transfer_scope
+                .as_ref()
+                .is_some_and(|(cancelled, _)| cancelled.load(Ordering::Acquire))
+            {
+                Some(WireMessage::error(
+                    ErrorCode::Cancelled,
+                    "Worker job cancelled",
+                ))
+            } else if transfer_scope.is_some()
+                && goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+            {
+                Some(WireMessage::error(
+                    ErrorCode::Cancelled,
+                    "Query deadline expired",
+                ))
+            } else {
+                None
+            };
+            let reply = match stopped_err {
+                Some(err) => err,
+                None => match msg {
+                    WireMessage::FetchShuffleChunk { req } => handle_fetch_chunk(store, inbox, req),
+                    WireMessage::FetchShuffleBatch {
+                        max_total_bytes,
+                        stop_on_incomplete,
+                        reqs,
+                    } => {
+                        handle_fetch_batch(store, inbox, max_total_bytes, stop_on_incomplete, reqs)
+                    }
+                    other => WireMessage::from_distributed(DistributedError::new(
+                        ErrorCode::DataCorruption,
+                        format!("Unexpected message on data fetch channel: {other:?}"),
+                    )),
+                },
+            };
+            if matches!(&reply, WireMessage::Error { .. }) {
+                drop((_transfer_interrupt, _transfer_deadline));
+            }
+            timeouts.write_frame(&mut socket, &reply).is_ok()
         };
 
-        if timeouts.write_frame(&mut socket, &reply).is_err() {
+        if !write_ok {
             break;
         }
         last_activity_ns = GlobalContext::current().monotonic_ns();

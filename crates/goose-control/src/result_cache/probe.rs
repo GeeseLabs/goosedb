@@ -614,16 +614,48 @@ pub(crate) struct CacheProbe {
     pub(super) principal_subject: String,
     pub(super) principal_scopes: Vec<String>,
     pub(super) principal_roles: Vec<String>,
-    pub(super) caller_debug: Option<String>,
+    pub(super) caller_fingerprint: Option<[u8; 32]>,
     pub(super) location_policy: goose_io::LocationPolicy,
     pub(super) access_policy: Option<Arc<crate::CatalogAccessPolicy>>,
     pub(super) database: Option<String>,
     pub(super) namespace: Option<String>,
     pub(super) workspace_digest: Option<String>,
     pub(super) stage_execution_mode: String,
+    pub(super) max_recursion_iterations: u64,
+    pub(super) memory_limit_bytes: Option<usize>,
     pub(super) out_schema: Schema,
     pub(super) plan: LogicalPlan,
     pub(super) sources: Vec<(String, SourceProbe)>,
+}
+
+fn source_uses_delegated_auth(table_name: &str, state: &CatalogState) -> bool {
+    if let Some((true, uris)) = crate::planning::extract_goose_scan_uris(table_name)
+        && uris
+            .iter()
+            .any(|uri| !uri.starts_with("goose_scan://") && source_uses_delegated_auth(uri, state))
+    {
+        return true;
+    }
+    if state
+        .session
+        .runtime_mount_for_table(table_name)
+        .is_some_and(|(mount, _, _)| mount.is_delegated())
+    {
+        return true;
+    }
+    let workspace = state.session.workspace();
+    workspace
+        .tables
+        .get(table_name)
+        .and_then(|table| table.auth.as_deref())
+        .and_then(|auth| workspace.auth.get(auth))
+        .is_some_and(|auth| {
+            matches!(
+                auth,
+                goose_io::workspace::AuthSpec::Passthrough { .. }
+                    | goose_io::workspace::AuthSpec::OidcSts { .. }
+            )
+        })
 }
 
 /// Phase 1 (lock-held, zero I/O): validates determinism and captures lightweight
@@ -641,6 +673,9 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
     let table_names = ctx.plan.referenced_tables();
     let mut sources = Vec::with_capacity(table_names.len());
     for name in table_names {
+        if source_uses_delegated_auth(&name, ctx.state) {
+            return None;
+        }
         let source = ctx.catalog_snapshot.get(&name)?;
         let probe = extract_source_probe(&name, source, ctx.state)?;
         sources.push((name, probe));
@@ -654,19 +689,24 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
     principal_roles.dedup();
 
     let runtime = ctx.state.session.runtime_context();
+    let config = ctx.state.session.config();
     Some(CacheProbe {
         epoch: ctx.epoch,
         tenant_id: ctx.tenant_id.to_owned(),
         principal_subject: ctx.principal.subject.clone(),
         principal_scopes,
         principal_roles,
-        caller_debug: ctx.caller.map(|c| format!("{c:?}")),
+        caller_fingerprint: ctx
+            .caller
+            .map(goose_io::auth::CallerIdentity::cache_fingerprint),
         location_policy: ctx.state.session.location_policy().clone(),
         access_policy: ctx.access_policy.clone(),
         database: runtime.database().map(str::to_owned),
         namespace: runtime.namespace().map(str::to_owned),
         workspace_digest: ctx.state.session.workspace_digest().map(str::to_owned),
-        stage_execution_mode: format!("{:?}", ctx.state.session.config().stage_execution_mode),
+        stage_execution_mode: format!("{:?}", config.stage_execution_mode),
+        max_recursion_iterations: config.max_recursion_iterations,
+        memory_limit_bytes: config.memory_limit_bytes,
         out_schema: ctx.out_schema.clone(),
         plan: ctx.plan.clone(),
         sources,

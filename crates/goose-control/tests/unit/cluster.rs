@@ -658,3 +658,63 @@ fn drain_worker_rejects_offline_and_stale_workers_without_resurrection() {
         .unwrap();
     assert_eq!(drained_again.state, WorkerLifecycleState::Draining);
 }
+
+#[test]
+fn evict_stale_workers_wakes_blocked_pool_waiters() {
+    let runtime = goose_ir::runtime::SimRuntime::from_seed(19);
+    let context = goose_ir::GlobalContext::isolated()
+        .simulation(runtime.clone())
+        .build();
+    let _entered = context.enter();
+    let cluster = Arc::new(ClusterState::new(0));
+    let w1 = cluster
+        .start_worker_registration_for_test(
+            "w1".into(),
+            "127.0.0.1:4201".into(),
+            None,
+            (2, 2),
+            1,
+            None,
+        )
+        .unwrap();
+    cluster.finish_worker_registration_for_test(&w1).unwrap();
+    let guard = cluster
+        .start_pool(goose_control::PoolConfig {
+            slots_per_worker: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let pool = guard.pool_for_test();
+    let held = pool
+        .acquire(&cluster, "holder", 1, 1, None, |_| Ok(()))
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let cluster_ref = &*cluster;
+        let ctx_child = context.clone();
+        scope.spawn(move || {
+            let _child_entered = ctx_child.enter();
+            let outcome = pool
+                .acquire_outcome(cluster_ref, "waiter", 1, 1, None, |_| Ok(()))
+                .unwrap();
+            tx.send(matches!(
+                outcome,
+                goose_control::pool::AcquireOutcome::NoWorkers
+            ))
+            .unwrap();
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while pool.metrics().queued != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        runtime.advance_by(duration_ns_for_test(cluster.stale_timeout_for_test()) + 1);
+        assert_eq!(cluster.evict_stale_workers(), 1);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("evict_stale_workers must wake blocked pool waiter")
+        );
+    });
+    drop(held);
+}

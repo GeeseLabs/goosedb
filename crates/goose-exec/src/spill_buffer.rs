@@ -421,7 +421,7 @@ impl BatchStream {
     /// Drains all remaining batches into a `Vec<RowVector>` while holding their pool reservations
     /// until collection completes. Batches stay encapsulated until the reservations drop on
     /// return, so exclusive buffers remain on the lock-free fast path without slab promotion.
-    pub(crate) fn collect_bounded(
+    pub fn collect_bounded(
         &self,
         pool: &Arc<MemoryPool>,
         label: &'static str,
@@ -440,8 +440,13 @@ impl BatchStream {
             };
             self.transform.apply(&mut batch);
             let reservation = match reservation {
-                Some(reservation) => reservation,
-                None => charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?,
+                Some(reservation) if reservation_matches_pool(&reservation, Some(pool)) => {
+                    reservation
+                }
+                other => {
+                    drop(other);
+                    charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?
+                }
             };
             batches.push(batch);
             reservations.push(reservation);
@@ -474,11 +479,14 @@ impl BatchStream {
         };
         self.transform.apply(&mut batch);
         let reservation = match reservation {
-            Some(mut reservation) => {
+            Some(mut reservation) if reservation_matches_pool(&reservation, pool.as_ref()) => {
                 reservation.promote_exclusive_slabs(&batch)?;
                 reservation
             }
-            None => charge_batch(&batch, pool, label, None)?,
+            other => {
+                drop(other);
+                charge_batch(&batch, pool, label, None)?
+            }
         };
         Ok(Some((batch, reservation)))
     }
@@ -788,6 +796,22 @@ pub fn finish_spill_partitions<T: Send + Sync>(
         }
     }
     Ok(BatchStream::concat(streams.into_iter().flatten()))
+}
+
+/// Returns `true` when `reservation` satisfies the caller's `requested` pool requirement.
+///
+/// Passing `requested == None` preserves whatever pool reservation the batch already carries
+/// (matching `BatchCursor::read`'s `pool.or_else(|| self.replay_pool.clone())`), so pipeline
+/// replay paths that do not migrate pools keep live batches accounted on their source pool.
+/// Passing `requested == Some(dst)` requires `reservation` to belong to `dst`.
+fn reservation_matches_pool(
+    reservation: &MemoryReservation,
+    requested: Option<&Arc<MemoryPool>>,
+) -> bool {
+    match requested {
+        None => true,
+        Some(dst) => reservation.pool().is_some_and(|src| Arc::ptr_eq(src, dst)),
+    }
 }
 
 fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, SharedSlabs) {

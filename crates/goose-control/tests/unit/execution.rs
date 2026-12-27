@@ -147,3 +147,195 @@ fn sample_load_commit_and_deadline_cover_skipped_tables() {
     let error = control.execute_sql(LOAD, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
 }
+
+#[test]
+fn result_cache_scopes_caller_tokens_limits_and_bypasses_delegated_mounts() {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        result_cache: goose_control::ResultCacheConfig::enabled(),
+        ..Default::default()
+    });
+
+    // (a) Distinct OBO JWTs sharing identical (tenant, subject, roles, scopes) must not share
+    // entries.
+    let caller_a =
+        goose_io::test_utils::auth::caller_identity("ann", "obo-jwt-token-alpha", 4_000_000_000);
+    let caller_b =
+        goose_io::test_utils::auth::caller_identity("ann", "obo-jwt-token-beta", 4_000_000_000);
+    let caller_a_exp =
+        goose_io::test_utils::auth::caller_identity("ann", "obo-jwt-token-alpha", 4_000_000_060);
+    assert_eq!(format!("{caller_a:?}"), "CallerIdentity([redacted])");
+
+    let mut session_a = control.session_overlay();
+    session_a.set_caller_for_test(Some(caller_a));
+    let mut session_b = control.session_overlay();
+    session_b.set_caller_for_test(Some(caller_b));
+    let mut session_a_exp = control.session_overlay();
+    session_a_exp.set_caller_for_test(Some(caller_a_exp));
+
+    assert!(
+        !session_a
+            .execute_sql("SELECT 1 AS v", None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        session_a
+            .execute_sql("SELECT 1 AS v", None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        !session_b
+            .execute_sql("SELECT 1 AS v", None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        session_b
+            .execute_sql("SELECT 1 AS v", None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        !session_a_exp
+            .execute_sql("SELECT 1 AS v", None)
+            .unwrap()
+            .result_cache_hit
+    );
+
+    // (b) Tightening max_recursion_iterations or memory_limit_bytes must miss looser cached
+    // entries.
+    let recursive_sql = "WITH RECURSIVE cnt(n) AS (\
+        SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 10\
+    ) SELECT COUNT(*) AS c FROM cnt";
+    let loose_rec = control.session_overlay();
+    let first = loose_rec.execute_sql(recursive_sql, Some(10)).unwrap();
+    assert!(!first.result_cache_hit);
+    assert_eq!(first.rows, vec![vec![serde_json::json!(10)]]);
+    assert!(
+        loose_rec
+            .execute_sql(recursive_sql, Some(10))
+            .unwrap()
+            .result_cache_hit
+    );
+
+    let tight_rec = control.session_overlay();
+    tight_rec
+        .catalog
+        .with_session_mut_for_test(|s| s.set_max_recursion_depth(3));
+    assert!(
+        tight_rec.execute_sql(recursive_sql, None).is_err(),
+        "tighter max_recursion_iterations must miss the looser cached result and fail"
+    );
+
+    let mem_sql = "SELECT SUM(v) AS s FROM (VALUES (1), (2), (3)) AS t(v)";
+    let loose_mem = control.session_overlay();
+    assert!(
+        !loose_mem
+            .execute_sql(mem_sql, None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        loose_mem
+            .execute_sql(mem_sql, None)
+            .unwrap()
+            .result_cache_hit
+    );
+
+    let tight_mem = control.session_overlay();
+    tight_mem
+        .catalog
+        .with_session_mut_for_test(|s| s.clamp_memory_limit(1024 * 1024));
+    assert!(
+        !tight_mem
+            .execute_sql(mem_sql, None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        tight_mem
+            .execute_sql(mem_sql, None)
+            .unwrap()
+            .result_cache_hit
+    );
+
+    let tighter_mem = control.session_overlay();
+    tighter_mem
+        .catalog
+        .with_session_mut_for_test(|s| s.clamp_memory_limit(512 * 1024));
+    assert!(
+        !tighter_mem
+            .execute_sql(mem_sql, None)
+            .unwrap()
+            .result_cache_hit
+    );
+
+    // (c) Delegated/passthrough mounts must bypass the result cache completely.
+    let spec = crate::common::workspace(
+        r#"
+[auth.obo]
+type = "passthrough"
+token_exchange_uri = "https://exchange.example/token"
+
+[catalogs.lake]
+type = "iceberg_rest"
+uri = "https://catalog.example"
+auth = "obo"
+"#,
+    );
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "id",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let batch = goose_vector::RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int64,
+                &[goose_ir::ScalarValue::Int64(7)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    control
+        .catalog
+        .register_memory("lake.ns.items", schema.clone(), vec![batch.clone()]);
+    control
+        .catalog
+        .register_memory("plain_items", schema, vec![batch]);
+
+    let mut delegated_session = control.session_overlay();
+    delegated_session.set_caller_for_test(Some(goose_io::test_utils::auth::caller_identity(
+        "ann",
+        "obo-jwt-delegated",
+        4_000_000_000,
+    )));
+    let before = control.result_cache_stats();
+    for _ in 0..2 {
+        let res = delegated_session
+            .execute_sql("SELECT id FROM lake.ns.items", Some(10))
+            .unwrap();
+        assert!(!res.result_cache_hit);
+        assert_eq!(res.rows, vec![vec![serde_json::json!(7)]]);
+    }
+    let after_delegated = control.result_cache_stats();
+    assert_eq!(after_delegated.entries, before.entries);
+    assert!(after_delegated.bypasses >= before.bypasses + 2);
+
+    assert!(
+        !delegated_session
+            .execute_sql("SELECT id FROM plain_items", None)
+            .unwrap()
+            .result_cache_hit
+    );
+    assert!(
+        delegated_session
+            .execute_sql("SELECT id FROM plain_items", None)
+            .unwrap()
+            .result_cache_hit
+    );
+}

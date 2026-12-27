@@ -430,6 +430,7 @@ pub struct FusedAggDriver {
     plan: Arc<FusedAggPlan>,
     pub(super) state: DriverStateKind,
     pub(super) reservation: MemoryReservation,
+    pub(super) poison: Option<ExecError>,
     spill: Option<Arc<AggSpillCoordinator>>,
     pool: Option<Arc<MemoryPool>>,
     rows_seen: u64,
@@ -468,10 +469,18 @@ impl FusedAggDriver {
             plan,
             state: DriverStateKind::Primitive(Box::new(inner)),
             reservation,
+            poison: None,
             spill,
             pool,
             rows_seen: 0,
         })
+    }
+
+    pub(super) fn check_poison(&self) -> exn::Result<(), ExecError> {
+        if let Some(err) = &self.poison {
+            return Err(exn::Exn::new(err.clone()));
+        }
+        Ok(())
     }
 
     pub(super) fn ingest(
@@ -479,6 +488,7 @@ impl FusedAggDriver {
         batch: RowVector,
         flow_bytes: Option<u64>,
     ) -> exn::Result<(), ExecError> {
+        self.check_poison()?;
         let in_rows = batch.active_rows() as u64;
         if batch.num_rows == 0 || in_rows == 0 {
             return Ok(());
@@ -735,6 +745,7 @@ impl FusedAggDriver {
         &mut self,
         mut spill_work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
+        self.check_poison()?;
         if matches!(self.state, DriverStateKind::Fallback(_)) {
             return Ok(());
         }
@@ -756,30 +767,37 @@ impl FusedAggDriver {
         let spill = self.spill.as_ref();
         let mut direct_spill = spill_work.is_some() && spill.is_some();
         let mut hash_buf = Vec::new();
-        inner.mode.for_each_partial_chunk(&self.plan, |chunk| {
-            if direct_spill {
-                let sp = spill.expect("direct_spill requires spill coordinator");
-                return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
-            }
-            match agg_sink.ingest_partial(&chunk) {
-                Ok(()) => Ok(()),
-                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
-                    let sp = spill.unwrap();
-                    agg_sink.flush_memory()?;
-                    direct_spill = true;
-                    sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
+        let migrate_res = (|| -> exn::Result<(), ExecError> {
+            inner.mode.for_each_partial_chunk(&self.plan, |chunk| {
+                if direct_spill {
+                    let sp = spill.expect("direct_spill requires spill coordinator");
+                    return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
                 }
-                Err(err) => Err(err),
+                match agg_sink.ingest_partial(&chunk) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
+                        let sp = spill.unwrap();
+                        agg_sink.flush_memory()?;
+                        direct_spill = true;
+                        sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
+                    }
+                    Err(err) => Err(err),
+                }
+            })?;
+            if direct_spill && let Some(sp) = spill {
+                if spill_work.is_some() {
+                    sp.flush_staged_with(spill_work)?;
+                } else {
+                    sp.flush_staged()?;
+                }
             }
-        })?;
-        if direct_spill && let Some(sp) = spill {
-            if spill_work.is_some() {
-                sp.flush_staged_with(spill_work)?;
-            } else {
-                sp.flush_staged()?;
-            }
-        }
+            Ok(())
+        })();
         drop(inner);
+        if let Err(err) = migrate_res {
+            self.poison = Some((*err).clone());
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -818,6 +836,9 @@ fn replay_tail_steps_into_fallback(
 impl SpillConsumer for Mutex<FusedAggDriver> {
     fn reclaimable_bytes(&self) -> usize {
         let driver = self.lock();
+        if driver.poison.is_some() {
+            return 0;
+        }
         match &driver.state {
             DriverStateKind::Primitive(inner) if inner.mode.has_groups() => {
                 driver.reservation.releasable_charge()
@@ -829,6 +850,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
 
     fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
         let mut driver = self.lock();
+        driver.check_poison()?;
         match &mut driver.state {
             DriverStateKind::Primitive(inner) => {
                 if !inner.mode.has_groups() {
@@ -841,7 +863,13 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
                 driver.transition_to_fallback_inner(Some(work))?;
                 Ok(freed)
             }
-            DriverStateKind::Fallback(agg_sink) => agg_sink.spill_with_work(work),
+            DriverStateKind::Fallback(agg_sink) => match agg_sink.spill_with_work(work) {
+                Ok(freed) => Ok(freed),
+                Err(err) => {
+                    driver.poison = Some((*err).clone());
+                    Err(err)
+                }
+            },
         }
     }
 }

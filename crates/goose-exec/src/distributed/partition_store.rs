@@ -127,8 +127,14 @@ impl AsRef<[u8]> for ChargedWireBytes {
 pub(super) struct OwnedSpan {
     pub(super) bytes: Vec<u8>,
     pub(super) _reservation: MemoryReservation,
-    // Dropped after `_reservation` so freed bytes are visible before waking waiting replays.
-    pub(super) _replay_guard: ReplayActiveGuard,
+    pub(super) replays: Arc<ReplayWaiters>,
+}
+
+impl Drop for OwnedSpan {
+    fn drop(&mut self) {
+        self._reservation.clear();
+        self.replays.notify_release();
+    }
 }
 
 pub(super) struct SpanSlice {
@@ -225,6 +231,16 @@ impl PartitionState {
         offset
     }
 
+    /// Advances `readable_bytes` to `total_bytes` once all pending/draining spill chunks settle.
+    pub(super) fn refresh_readable(&mut self) -> bool {
+        if self.pending_spill_count == 0 && self.readable_bytes < self.total_bytes {
+            self.readable_bytes = self.total_bytes;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drops already-consumed prefix chunks (`chunk_end <= offset`) on a single-consumer
     /// pipelined attempt and returns `true` if any hot memory was freed.
     fn reclaim_consumed_before(&mut self, offset: u64) -> bool {
@@ -237,7 +253,10 @@ impl PartitionState {
                     ChunkLoc::HotWire { mem_bytes, .. } | ChunkLoc::HotLocal { mem_bytes, .. } => {
                         self.hot_bytes = self.hot_bytes.saturating_sub(*mem_bytes);
                     }
-                    _ => {}
+                    ChunkLoc::PendingSpill { .. } | ChunkLoc::Draining => {
+                        self.pending_spill_count = self.pending_spill_count.saturating_sub(1);
+                    }
+                    ChunkLoc::Spilled { .. } | ChunkLoc::RemoteOverflow => {}
                 }
                 drop(dropped);
                 freed = true;
@@ -245,6 +264,7 @@ impl PartitionState {
                 break;
             }
         }
+        self.refresh_readable();
         freed
     }
 }
@@ -263,6 +283,10 @@ pub(super) struct AttemptPartitions {
     pub(super) aborted: Mutex<Option<DistributedError>>,
     pub(super) total_rows: AtomicU64,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Attempt-private cancellation flag set by [`ShufflePartitionStore::clear_job`] so clearing
+    /// a completed job interrupts in-flight drains without mutating a caller-shared `cancelled`
+    /// flag that may still be live for subsequent stages.
+    pub(super) cleared: Arc<AtomicBool>,
     pub(super) spill: Option<Arc<dyn SpillRuntime>>,
     pub(super) overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     pub(super) remote_extents: Mutex<Vec<RemoteBlockExtent>>,
@@ -312,6 +336,7 @@ impl AttemptPartitions {
             aborted: Mutex::new(None),
             total_rows: AtomicU64::new(0),
             cancelled,
+            cleared: Arc::new(AtomicBool::new(false)),
             spill,
             overflow_store,
             remote_extents: Mutex::default(),
@@ -323,6 +348,10 @@ impl AttemptPartitions {
         }
     }
 
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cleared.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
+
     fn check_open(&self) -> Result<(), DistributedError> {
         if let Some(err) = self.drain_error.lock().as_ref() {
             return Err(err.clone());
@@ -330,7 +359,7 @@ impl AttemptPartitions {
         if let Some(err) = self.aborted.lock().as_ref() {
             return Err(err.clone());
         }
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             return Err(DistributedError::cancelled(
                 "Shuffle partition attempt cancelled",
             ));
@@ -366,29 +395,22 @@ pub(super) struct SpillShardState {
 }
 
 #[derive(Default)]
+pub(super) struct ReplayWaitState {
+    pub(super) active: usize,
+    pub(super) epoch: u64,
+}
+
+#[derive(Default)]
 pub(super) struct ReplayWaiters {
-    pub(super) users: Mutex<usize>,
+    pub(super) state: Mutex<ReplayWaitState>,
     pub(super) changed: Condvar,
 }
 
-pub(super) struct ReplayActiveGuard {
-    pub(super) waiters: Arc<ReplayWaiters>,
-}
-
-impl ReplayActiveGuard {
-    fn acquire(waiters: &Arc<ReplayWaiters>) -> Self {
-        *waiters.users.lock() += 1;
-        Self {
-            waiters: Arc::clone(waiters),
-        }
-    }
-}
-
-impl Drop for ReplayActiveGuard {
-    fn drop(&mut self) {
-        let mut users = self.waiters.users.lock();
-        *users = users.saturating_sub(1);
-        self.waiters.changed.notify_all();
+impl ReplayWaiters {
+    pub(super) fn notify_release(&self) {
+        let mut st = self.state.lock();
+        st.epoch = st.epoch.wrapping_add(1);
+        self.changed.notify_all();
     }
 }
 
@@ -399,8 +421,10 @@ pub(super) struct ReplayLease {
 
 impl Drop for ReplayLease {
     fn drop(&mut self) {
-        self.memory.shrink(self.memory.bytes());
-        *self.waiters.users.lock() -= 1;
+        self.memory.clear();
+        let mut st = self.waiters.state.lock();
+        st.active = st.active.saturating_sub(1);
+        st.epoch = st.epoch.wrapping_add(1);
         self.waiters.changed.notify_all();
     }
 }

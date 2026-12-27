@@ -332,6 +332,19 @@ impl CallerIdentity {
             .map_or(u64::MAX, |d| d.as_secs());
         now_secs >= self.expires
     }
+
+    /// Returns a non-reversible digest of the verified bearer token and its expiration
+    /// timestamp for scoping cache entries without exposing credentials.
+    pub fn cache_fingerprint(&self) -> [u8; 32] {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"goosedb-caller-identity-v1");
+        ctx.update(&(self.jwt.len() as u64).to_le_bytes());
+        ctx.update(self.jwt.as_bytes());
+        ctx.update(&self.expires.to_le_bytes());
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(ctx.finish().as_ref());
+        bytes
+    }
 }
 
 impl std::fmt::Debug for CallerIdentity {

@@ -416,16 +416,19 @@ fn timeouts_during_admission_survive_cancellation_and_cleanup() {
     let id = &job.job_id;
     jobs.waiting_for_test(id, 1, JobState::Queued).unwrap();
     jobs.stop_timeout_for_test(id).unwrap();
+    // Without removing a queued task from `exec_pool`, `stop()` records the reason
+    // and leaves terminal publication to the runner / reservation drop.
     let stopped = jobs.cancel_job(id).unwrap();
-    assert_eq!(stopped.state, JobState::Failed);
-    assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
+    assert_eq!(stopped.state, JobState::Queued);
     let error = jobs
         .run_for_test(&control, id, req, None, false)
         .unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
     drop(reservation);
     assert_eq!(jobs.active_job_count(), 0);
-    assert_eq!(jobs.store.get(id).unwrap().error_code, stopped.error_code);
+    let published = jobs.store.get(id).unwrap();
+    assert_eq!(published.state, JobState::Failed);
+    assert_eq!(published.error_code.as_deref(), Some("timeout"));
 }
 
 #[test]
@@ -438,7 +441,7 @@ fn cancelling_queued_work_prevents_execution() {
     c.jobs.store.update(&j).unwrap();
     assert_eq!(
         c.jobs.cancel_job(&j.job_id).unwrap().state,
-        JobState::Cancelled
+        JobState::Queued
     );
     assert_eq!(
         c.jobs
@@ -448,6 +451,7 @@ fn cancelling_queued_work_prevents_execution() {
         CANCELLED_FOR_TEST
     );
     assert!(c.history.list(1).is_empty());
+    drop(new);
     assert_eq!(
         c.jobs.cancel_job(&j.job_id).unwrap().state,
         JobState::Cancelled
@@ -819,7 +823,7 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     let (record, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
     assert_eq!(
         jobs.cancel_job(&record.job_id).unwrap().state,
-        JobState::Cancelled
+        JobState::Queued
     );
     // The worker that owns the reservation has not released it yet.
     assert_eq!(jobs.active_job_count(), 1);
@@ -1393,4 +1397,55 @@ fn script_dry_run_honors_use_statement_across_subsequent_statements() {
         )
         .unwrap();
     assert!(read_only);
+}
+
+#[test]
+fn stop_does_not_prematurely_publish_executing_queued_job_or_allow_eviction() {
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(1)), Default::default())
+        .unwrap();
+    let jobs = &control.jobs;
+    let req = JobRequest::sql("SELECT 1");
+    let (record, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
+    let id = record.job_id.clone();
+
+    // Job is already running on a worker thread (not in `exec_pool` queue) while
+    // `job.state == JobState::Queued` (e.g., during Pool preflight or between statements).
+    jobs.waiting_for_test(&id, 1, JobState::Queued).unwrap();
+    let after_stop = jobs.cancel_job(&id).unwrap();
+    assert_eq!(
+        after_stop.state,
+        JobState::Queued,
+        "stop() must not prematurely persist terminal state when job is not queued in exec_pool"
+    );
+    assert_eq!(jobs.store.get(&id).unwrap().state, JobState::Queued);
+
+    // Because `id` is still non-terminal in MemoryJobStore (max_terminal_history = 1),
+    // completing a concurrent job must not evict `id` before `Active.done` fires.
+    let other_req = JobRequest::sql("SELECT 2");
+    let (other, other_reservation) = jobs
+        .reserve_for_test(&control, &other_req, |_| Ok(()))
+        .unwrap();
+    jobs.run_for_test(&control, &other.job_id, other_req, None, false)
+        .unwrap();
+    drop(other_reservation);
+    assert_eq!(
+        jobs.store
+            .get(&id)
+            .expect("non-terminal active job must not be evicted before runner publishes")
+            .state,
+        JobState::Queued,
+    );
+    assert_eq!(
+        jobs.store.get(&other.job_id).unwrap().state,
+        JobState::Succeeded,
+    );
+
+    let err = jobs
+        .run_for_test(&control, &id, req, None, false)
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+    drop(reservation);
+    assert_eq!(jobs.active_job_count(), 0);
+    assert_eq!(jobs.store.get(&id).unwrap().state, JobState::Cancelled);
 }

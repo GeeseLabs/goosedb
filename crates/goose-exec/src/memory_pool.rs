@@ -321,9 +321,7 @@ impl MemoryPool {
         if !self.is_bounded() {
             return None;
         }
-        Some(goose_vector::eval_memory::EvalMemoryScope::enter(
-            Arc::clone(self) as Arc<dyn goose_vector::eval_memory::EvalMemoryTracker>,
-        ))
+        Some(self.enter_tracked_eval_scope())
     }
 
     pub(crate) fn prepaid_eval_tracker(

@@ -27,6 +27,7 @@ use goose_sql::ExplainOptions;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 
+pub(crate) use self::guard::extract_goose_scan_uris;
 pub(crate) use self::preview::QueryPreview;
 use self::schema_provider::PivotDiscovery;
 use crate::ControlError;

@@ -147,13 +147,15 @@ def _callback(cls, name):
 
 
 def _release(ptr):
+    if not ptr:
+        return
     node = ptr.contents
     node.release = type(node.release)()
     owner = _owners.pop(node.private_data, None)
     if owner is not None:
         for i in range(node.n_children):
             child = node.children[i]
-            if child.contents.release:
+            if child and child.contents.release:
                 child.contents.release(child)
 
 
@@ -272,41 +274,92 @@ def _batch(fields, batch, body):
     return _export(ArrowArray(length=rows, n_buffers=1, buffers=(C.c_void_p * 1)()), children)
 
 
+def _fail(state, exc):
+    try:
+        if isinstance(exc, KeyboardInterrupt):
+            state.interrupt()
+        return state.error(exc)
+    except BaseException:
+        return errno.EIO
+
+
 @_callback(ArrowArrayStream, "get_schema")
 def _get_schema(ptr, out):
-    state = _owners[ptr.contents.private_data]
+    state = None
     try:
+        if out:
+            C.memset(out, 0, C.sizeof(ArrowSchema))
+        if not ptr or not out:
+            return errno.EINVAL
+        state = _owners.get(ptr.contents.private_data)
+        if state is None:
+            return errno.EINVAL
         state.get_schema(out)
         return 0
-    except Exception as exc:
-        return state.error(exc)
+    except BaseException as exc:
+        if out:
+            try:
+                if out.contents.release:
+                    out.contents.release(out)
+            except BaseException:
+                pass
+            C.memset(out, 0, C.sizeof(ArrowSchema))
+        if state is None:
+            return errno.EINVAL
+        return _fail(state, exc)
 
 
 @_callback(ArrowArrayStream, "get_next")
 def _get_next(ptr, out):
-    state = _owners[ptr.contents.private_data]
+    state = None
     try:
-        C.memset(out, 0, C.sizeof(ArrowArray))
+        if out:
+            C.memset(out, 0, C.sizeof(ArrowArray))
+        if not ptr or not out:
+            return errno.EINVAL
+        state = _owners.get(ptr.contents.private_data)
+        if state is None:
+            return errno.EINVAL
         state.next_batch(out)
         return 0
     except BaseException as exc:
-        if isinstance(exc, KeyboardInterrupt):
-            state.interrupt()
-        return state.error(exc)
+        if out:
+            try:
+                if out.contents.release:
+                    out.contents.release(out)
+            except BaseException:
+                pass
+            C.memset(out, 0, C.sizeof(ArrowArray))
+        if state is None:
+            return errno.EINVAL
+        return _fail(state, exc)
 
 
 # Use a raw pointer return to keep the error buffer alive across the C call.
 @C.CFUNCTYPE(C.c_void_p, C.POINTER(ArrowArrayStream))
 def _last_error(ptr):
-    return C.addressof(_owners[ptr.contents.private_data].message)
+    try:
+        if not ptr:
+            return 0
+        state = _owners.get(ptr.contents.private_data)
+        if state is None:
+            return 0
+        return C.addressof(state.message)
+    except BaseException:
+        return 0
 
 
 @_callback(ArrowArrayStream, "release")
 def _release_stream(ptr):
-    ptr.contents.release = _callback(ArrowArrayStream, "release")()
-    state = _owners.pop(ptr.contents.private_data, None)
-    if state:
-        state.close()
+    try:
+        if not ptr:
+            return
+        ptr.contents.release = _callback(ArrowArrayStream, "release")()
+        state = _owners.pop(ptr.contents.private_data, None)
+        if state:
+            state.close()
+    except BaseException:
+        pass
 
 
 class Reader:
@@ -363,15 +416,22 @@ class PrefixedReader(Reader):
     def __init__(self, source, batches):
         self.source = source
         self.batches = batches
+        self._closed = False
         self.message = C.create_string_buffer(b"Arrow stream error")
 
     def get_schema(self, out):
+        if self._closed or not self.source.release or not self.source.get_schema:
+            raise GooseError("Arrow stream was already closed")
         if self.source.get_schema(C.byref(self.source), out):
             raise _stream_error(self.source, "Could not read the Arrow schema")
 
     def next_batch(self, out):
+        if self._closed:
+            raise GooseError("Arrow stream was already closed")
         if self.batches:
             _copy_out(out, self.batches.popleft())
+        elif not self.source.release or not self.source.get_next:
+            raise GooseError("Arrow stream was already closed")
         elif self.source.get_next(C.byref(self.source), out):
             raise _stream_error(self.source, "Could not read the next Arrow batch")
 
@@ -379,8 +439,11 @@ class PrefixedReader(Reader):
         self.close()
 
     def close(self):
+        was_closed = self._closed
+        self._closed = True
         while self.batches:
             batch = self.batches.popleft()
-            batch.release(C.byref(batch))
-        if self.source.release:
+            if batch.release:
+                batch.release(C.byref(batch))
+        if not was_closed and self.source.release:
             self.source.release(C.byref(self.source))

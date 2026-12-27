@@ -313,13 +313,6 @@ impl State {
         self.leased_memory.get(worker_id).copied().unwrap_or(0)
     }
 
-    fn total_leased_slots(&self) -> usize {
-        self.leased_slots
-            .values()
-            .copied()
-            .fold(0, usize::saturating_add)
-    }
-
     fn release_worker_leases(&mut self, leases: &[(String, u64)]) {
         for (id, mem) in leases {
             if let Some(count) = self.leased_slots.get_mut(id) {
@@ -699,6 +692,17 @@ impl Pool {
         }
     }
 
+    fn healthy_slot_room(&self, state: &State, healthy: &[WorkerEntry]) -> usize {
+        healthy
+            .iter()
+            .map(|w| {
+                self.cfg
+                    .effective_worker_slots(w)
+                    .saturating_sub(state.slots_on(&w.worker_id))
+            })
+            .sum()
+    }
+
     pub fn try_publish_warm<'a>(
         &'a self,
         cluster: &'a ClusterState,
@@ -742,10 +746,7 @@ impl Pool {
         });
         let (workers, idle) = self.ranked_workers(&state, healthy, &demand.affinity_keys, req_mem);
         let minimum = if retry { required } else { effective_required };
-        let total_slots_cap: usize = workers
-            .iter()
-            .map(|w| self.cfg.effective_worker_slots(w))
-            .sum();
+        let room = self.healthy_slot_room(&state, &workers);
         let workers: Vec<_> = workers
             .into_iter()
             .filter(|w| self.worker_eligible(&state, w, req_mem))
@@ -753,7 +754,6 @@ impl Pool {
         if state.stopped || !state.pending.is_empty() || minimum == 0 || workers.len() < minimum {
             return WarmAdmission::Unavailable;
         }
-        let room = total_slots_cap.saturating_sub(state.total_leased_slots());
         if room < minimum {
             return WarmAdmission::Unavailable;
         }
@@ -940,11 +940,7 @@ impl Pool {
                 break Ok(AcquireOutcome::NoWorkers);
             }
             let head = state.head();
-            let cluster_max_slots: usize = healthy
-                .iter()
-                .map(|w| self.cfg.effective_worker_slots(w))
-                .sum();
-            let room = cluster_max_slots.saturating_sub(state.total_leased_slots());
+            let room = self.healthy_slot_room(&state, &healthy);
             let effective_need = req.need.min(healthy_count);
             if head == Some(id) && room > 0 {
                 let req_mem = per_worker_memory_bytes(req.estimated_memory_bytes, effective_need);

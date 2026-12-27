@@ -391,7 +391,26 @@ where
     }
     let _queue_guard = CloseQueueOnDrop(Arc::clone(&staged_queue));
 
+    struct ConsumerAbortGuard<'a, J, R> {
+        staged_queue: &'a StagedIoQueue<J>,
+        rx: &'a IoReceiver<exn::Result<(J, R), IoError>>,
+        completed: bool,
+    }
+    impl<J, R> Drop for ConsumerAbortGuard<'_, J, R> {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.staged_queue.close();
+                self.rx.close_and_abort();
+            }
+        }
+    }
+
     let run_consumer = |rx: IoReceiver<exn::Result<(Job, Raw), IoError>>| {
+        let mut guard = ConsumerAbortGuard {
+            staged_queue: &staged_queue,
+            rx: &rx,
+            completed: false,
+        };
         while let Some(msg) = rx.recv_blocking() {
             if shared_err.is_failed() {
                 staged_queue.close();
@@ -428,6 +447,7 @@ where
                 }
             }
         }
+        guard.completed = true;
     };
 
     if cpu_workers <= 1 {

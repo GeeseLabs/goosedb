@@ -343,6 +343,7 @@ impl TieredSpillFileWriter {
         let seg_idx = self.completed.len();
         if let Some(local) = self.ensure_local()? {
             let before = local.num_batches();
+            let before_compressed = local.compressed_bytes();
             let res = if streaming {
                 local.write_streaming_batch(batch)
             } else {
@@ -366,15 +367,17 @@ impl TieredSpillFileWriter {
                     return Ok(written);
                 }
                 Err(err) if err.code == ErrorCode::QuotaExceeded => {
+                    let local_written = local.compressed_bytes().saturating_sub(before_compressed);
                     let rows_already_written = self.transition_to_remote(before)?;
                     if rows_already_written == 0 {
                         return self.write_remote_batch(batch, streaming);
                     }
                     let tail = slice_remaining_active_rows(batch, rows_already_written);
                     if tail.active_rows() == 0 {
-                        return Ok(0);
+                        return Ok(local_written);
                     }
-                    return self.write_remote_batch(&tail, streaming);
+                    let remote_written = self.write_remote_batch(&tail, streaming)?;
+                    return Ok(local_written.saturating_add(remote_written));
                 }
                 Err(err) => return Err(err),
             }

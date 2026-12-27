@@ -1035,6 +1035,50 @@ fn staged_interleaved_pipeline_starts_stage2_before_slow_stage1_finishes() {
 }
 
 #[test]
+fn staged_pipeline_consumer_panic_unwinds_without_deadlocking() {
+    use std::sync::mpsc;
+
+    use asyncband::event::ManualResetEvent;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let ctx = goose_ir::GlobalContext::isolated().parallelism(4).build();
+        let _entered = ctx.enter();
+        let hold = Arc::new(ManualResetEvent::new());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            meta_pipeline::run_staged_interleaved_pipeline(
+                hold,
+                vec![0usize, 1, 2, 3],
+                Vec::new(),
+                4,
+                |hold, &job| {
+                    let hold = Arc::clone(hold);
+                    Box::pin(async move {
+                        if job != 0 {
+                            hold.wait().await;
+                        }
+                        Ok(job)
+                    })
+                },
+                |job, _raw, _enqueue_low| {
+                    if job == 0 {
+                        panic!("simulated decode panic on consumer thread");
+                    }
+                    Ok(())
+                },
+            )
+        }));
+        let _ = done_tx.send(res.is_err());
+    });
+
+    let panicked = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("staged pipeline must unwind promptly instead of deadlocking when decode panics");
+    assert!(panicked);
+    handle.join().unwrap();
+}
+
+#[test]
 fn run_io_polls_exclusively_on_goose_io_threads_and_propagates_panics() {
     assert!(!goose_io::test_utils::global::is_io_runtime_thread());
     let caller_id = std::thread::current().id();

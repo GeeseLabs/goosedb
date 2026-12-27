@@ -535,3 +535,67 @@ fn worker_pool_contention_attributes_driver_zero_queue_wait() {
         sample.breakdown.pool_queue_wait_ns
     );
 }
+
+#[test]
+fn credit_run_driver_panic_retires_credit_blocked_sibling_without_hanging() {
+    use std::sync::atomic::AtomicBool;
+
+    for ticketed in [false, true] {
+        let (done_tx, done_rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let pool = Arc::new(MorselThreadPool::for_worker(2));
+            let _node = MorselThreadPool::enter_worker(Some(Arc::clone(&pool)));
+            let signal = Arc::new(DriverSignal::default());
+            let (sibling_blocked_tx, sibling_blocked_rx) = mpsc::channel();
+            let sibling_blocked_rx = Mutex::new(sibling_blocked_rx);
+            let sibling_retired = AtomicBool::new(false);
+
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                goose_exec::test_utils::pool::credit::run::<()>(2, |driver| {
+                    if driver == 1 {
+                        let mut announced = false;
+                        loop {
+                            let ticket =
+                                ticketed.then(|| DriverTicket::new(&signal, signal.generation()));
+                            if !announced {
+                                announced = true;
+                                sibling_blocked_tx.send(()).unwrap();
+                            }
+                            if let Err(err) = goose_exec::test_utils::pool::credit::checkpoint(
+                                Some(DriverBlock::output_credit(ticket)),
+                            ) {
+                                sibling_retired.store(
+                                    goose_exec::test_utils::pool::credit::retired(),
+                                    Ordering::Release,
+                                );
+                                return Err(err);
+                            }
+                        }
+                    }
+                    sibling_blocked_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    panic!("credit driver 0 panic");
+                })
+            }));
+            let panic_msg = match outcome {
+                Err(payload) => payload
+                    .downcast_ref::<&'static str>()
+                    .copied()
+                    .unwrap_or("non-str panic"),
+                Ok(_) => panic!("expected panic from driver 0"),
+            };
+            done_tx
+                .send((panic_msg, sibling_retired.load(Ordering::Acquire)))
+                .unwrap();
+        });
+
+        let (panic_msg, was_retired) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pool::credit::run hung when driver 0 panicked while sibling waited on credit");
+        runner.join().unwrap();
+        assert_eq!(panic_msg, "credit driver 0 panic");
+        assert!(was_retired, "credit-blocked sibling must observe retired()");
+    }
+}

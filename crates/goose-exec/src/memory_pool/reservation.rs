@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_vector::RowVector;
@@ -26,6 +29,46 @@ use super::slabs::SlabKey;
 use super::slabs::group_by_shard;
 use super::slabs::slab_shard_idx;
 use crate::error::ExecError;
+
+struct PoolEvalTracker {
+    pool: Arc<MemoryPool>,
+    live_bytes: AtomicUsize,
+}
+
+impl goose_vector::eval_memory::EvalMemoryTracker for PoolEvalTracker {
+    fn try_reserve(&self, bytes: usize) -> exn::Result<(), goose_vector::VectorError> {
+        goose_vector::eval_memory::EvalMemoryTracker::try_reserve(self.pool.as_ref(), bytes)?;
+        self.live_bytes.fetch_add(bytes, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize) {
+        self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        goose_vector::eval_memory::EvalMemoryTracker::release(self.pool.as_ref(), bytes);
+    }
+}
+
+thread_local! {
+    static ACTIVE_POOL_SCOPES: RefCell<Vec<Weak<PoolEvalTracker>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl MemoryPool {
+    pub(super) fn enter_tracked_eval_scope(
+        self: &Arc<Self>,
+    ) -> goose_vector::eval_memory::EvalMemoryScope {
+        let tracker = Arc::new(PoolEvalTracker {
+            pool: Arc::clone(self),
+            live_bytes: AtomicUsize::new(0),
+        });
+        let weak = Arc::downgrade(&tracker);
+        ACTIVE_POOL_SCOPES.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            stack.retain(|w| w.strong_count() >= 2);
+            stack.push(weak);
+        });
+        goose_vector::eval_memory::EvalMemoryScope::enter(tracker)
+    }
+}
 
 /// Minimum consecutive small `try_grow` calls before engaging wholesale quantum prefetch, so
 /// one-shot allocations and tiny builds remain byte-exact without peak inflation.
@@ -196,23 +239,58 @@ impl MemoryReservation {
 
     /// Atomically transfers bytes held by an `EvalMemoryScope` into `self` and resizes `self` to
     /// `target_total` with zero release-before-reserve race window and zero double-charging.
-    pub(crate) fn absorb_eval_scope_resize(
+    ///
+    /// When `self.pool` is `None` or backed by a different [`MemoryPool`] than `scope`, `scope`
+    /// drops normally to release its held bytes back to its own tracker and `self` resizes
+    /// directly against `self.pool`.
+    pub fn absorb_eval_scope_resize(
         &mut self,
         scope: Option<goose_vector::eval_memory::EvalMemoryScope>,
         target_total: usize,
     ) -> exn::Result<(), ExecError> {
-        let held = scope.as_ref().map_or(0, |s| s.take_held_bytes());
+        let Some(pool) = self.pool.as_ref() else {
+            drop(scope);
+            self.bytes = target_total;
+            self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);
+            return Ok(());
+        };
+        let Some(scope) = scope else {
+            return self.try_resize(target_total);
+        };
+        let matched_tracker = ACTIVE_POOL_SCOPES.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            stack.retain(|w| w.strong_count() >= 2);
+            stack.last().and_then(Weak::upgrade)
+        });
+        let same_tracker = matched_tracker.as_ref().is_some_and(|t| {
+            Arc::ptr_eq(&t.pool, pool)
+                && t.live_bytes.load(Ordering::Acquire) >= goose_vector::eval_memory::held_bytes()
+        });
+        if !same_tracker {
+            drop(matched_tracker);
+            drop(scope);
+            return self.try_resize(target_total);
+        }
+        let tracker = matched_tracker.expect("checked same_tracker");
+        let held = scope.take_held_bytes();
+        tracker.live_bytes.fetch_sub(held, Ordering::AcqRel);
+        drop(tracker);
+        drop(scope);
         self.absorb_reserved_bytes_resize(held, target_total)
     }
 
-    /// Atomically absorbs `held` already-reserved pool bytes into `self` and resizes `self` to
-    /// `target_total`.
+    /// Atomically absorbs `held` already-reserved pool bytes from `self.pool` into `self` and
+    /// resizes `self` to `target_total`.
     pub(crate) fn absorb_reserved_bytes_resize(
         &mut self,
         held: usize,
         target_total: usize,
     ) -> exn::Result<(), ExecError> {
         if self.pool.is_none() {
+            debug_assert_eq!(
+                held, 0,
+                "cannot absorb reserved pool bytes into an unbounded reservation"
+            );
             self.bytes = target_total;
             self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);
             return Ok(());
@@ -232,7 +310,7 @@ impl MemoryReservation {
 
     /// Atomically transfers bytes held by an `EvalMemoryScope` into `self` and grows `self` by
     /// `additional_retained` bytes.
-    pub(crate) fn absorb_eval_scope(
+    pub fn absorb_eval_scope(
         &mut self,
         scope: Option<goose_vector::eval_memory::EvalMemoryScope>,
         additional_retained: usize,

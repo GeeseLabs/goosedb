@@ -763,3 +763,80 @@ fn prometheus_metrics_export_query_histogram_errors_slow_queries_and_governor() 
         "expected Linux /metrics to include goose_process_rss_bytes"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_channel_client_close_does_not_deadlock_on_current_thread_with_saturated_queue() {
+    use asyncband::event::ManualResetEvent;
+    use goose_exec::distributed::protocol::WireMessage;
+    use goose_exec::distributed::transport::TUNNEL_FRAME_REQUEST;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sent_ping = Arc::new(ManualResetEvent::new());
+    let sent_ping_srv = Arc::clone(&sent_ping);
+    let server = tokio::spawn(async move {
+        let mut ws = accept_mock_ws(&listener).await;
+        let WsMessage::Binary(hello_frame) = ws.read_message(64 * 1024).await.unwrap() else {
+            panic!("expected binary Hello");
+        };
+        let (call_id, kind, _) = decode_tunnel_frame(&hello_frame).unwrap();
+        assert_eq!(call_id, 0);
+        assert_eq!(kind, TUNNEL_FRAME_CONTROL);
+        let reg = serde_json::to_vec(&WorkerChannelServerMsg::Registered {
+            generation: 1,
+            rpc_addr: "tunnel://deadlock-test#1".into(),
+        })
+        .unwrap();
+        ws.write_binary(&encode_tunnel_frame(0, TUNNEL_FRAME_CONTROL, &reg))
+            .await
+            .unwrap();
+        // Dispatch a request onto the worker's tunnel dispatcher, then close without draining.
+        let req = encode_tunnel_frame(
+            1,
+            TUNNEL_FRAME_REQUEST,
+            &WireMessage::Ping {
+                version: goose_exec::distributed::protocol::PROTOCOL_VERSION,
+            }
+            .encode(),
+        );
+        let _ = ws.write_binary(&req).await;
+        sent_ping_srv.set();
+        let _ = ws
+            .read_message_timeout(64 * 1024, Duration::from_secs(1))
+            .await;
+        drop(ws);
+    });
+
+    let mut worker = WorkerNode::start_tunnel_only(
+        ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider_with_spill_dir(None),
+        None,
+        None,
+    )
+    .unwrap();
+    let cfg = WorkerChannelConfig {
+        coordinator_url: format!("http://{addr}"),
+        worker_id: "current-thread-worker".into(),
+        memory_budget_bytes: None,
+        direct_tcp_addr: None,
+        http_addr: None,
+        auth_token: None,
+    };
+    let timeouts = WorkerChannelTimeouts {
+        hello_timeout: Duration::from_secs(2),
+        keepalive_interval: Duration::from_secs(10),
+        read_idle_timeout: Duration::from_secs(10),
+        write_timeout: Duration::from_secs(10),
+        outbound_send_timeout: Duration::from_secs(10),
+        outbound_queue_capacity: 1,
+    };
+    let client = WorkerChannelClient::connect_with_timeouts(&worker, &cfg, timeouts)
+        .await
+        .unwrap();
+    sent_ping.wait().await;
+    tokio::time::timeout(Duration::from_secs(3), client.close())
+        .await
+        .expect("WorkerChannelClient::close must not deadlock on a current_thread runtime");
+    let _ = server.await;
+    worker.stop();
+}
