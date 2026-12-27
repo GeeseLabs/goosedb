@@ -513,6 +513,44 @@ impl BatchStream {
         Ok(Some((batch, reservation)))
     }
 
+    /// Returns `true` if this stream yields at least one active row, without consuming it.
+    ///
+    /// Materialized (`Memory`/`Indexed`) streams answer in `O(1)` from `self.rows`; lazy `Pull`
+    /// streams peek until the first non-empty batch and push it back to the front with its
+    /// existing memory reservation intact.
+    pub(crate) fn has_any_rows(
+        &mut self,
+        check_cancelled: CheckCancelled<'_>,
+    ) -> exn::Result<bool, ExecError> {
+        let has_pull = self
+            .segments
+            .get_mut()
+            .iter()
+            .any(|(seg, _)| matches!(seg, Segment::Pull(_) | Segment::SharedPull(_)));
+        if !has_pull {
+            return Ok(self.rows > 0);
+        }
+        loop {
+            check_cancelled()?;
+            let Some((batch, reservation)) = self.next_batch_preserving_charge(check_cancelled)?
+            else {
+                return Ok(false);
+            };
+            let rows = batch.active_rows();
+            if rows == 0 {
+                continue;
+            }
+            let mut slot = VecDeque::with_capacity(1);
+            slot.push_back(BufferedBatch { batch, reservation });
+            self.segments
+                .get_mut()
+                .push_front((Segment::Memory(slot), BatchTransform::default()));
+            self.batches = self.batches.saturating_add(1);
+            self.rows = self.rows.saturating_add(rows);
+            return Ok(true);
+        }
+    }
+
     fn ensure_memory_slabs_shared(&self) -> exn::Result<(), ExecError> {
         let needs_promote = self.segments.read().iter().any(|(segment, _)| {
             matches!(segment, Segment::Memory(slots) if slots.iter().any(|s| {

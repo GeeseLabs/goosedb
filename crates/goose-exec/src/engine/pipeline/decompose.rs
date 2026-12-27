@@ -169,6 +169,7 @@ pub(super) fn decompose_for_sink<'plan>(
         }
         if runtime_filters.is_empty()
             && !crossed_mark
+            && !set_op_dedup_needs_empty_probe_guard(plan, ctx.catalog)
             && let Some((left_plan, fused)) =
                 crate::engine::set_op_dedup::SetOpDedup::try_build(plan, ctx)?
         {
@@ -234,20 +235,113 @@ pub(super) fn decompose_for_sink<'plan>(
 
     rev_nodes.reverse();
     rev_set_ops.reverse();
+
+    // Physical SSOT empty-probe short-circuit: for any leading empty-preserving prefix containing
+    // a join (`Inner`, `Cross`, `Left`, `LeftSemi`, `LeftAnti`, `NotIn`), 0 probe rows guarantee
+    // 0 prefix output rows without evaluating right-side build subqueries.
+    let mut pre_materialized_source: Option<PipelineSource<'plan>> = None;
+    if preserved_build.is_none() && copartitioned_plan.is_none() {
+        let mut prefix_end = 0usize;
+        let mut prefix_has_join = false;
+        let mut prefix_has_fallible_right = false;
+        while prefix_end < rev_nodes.len() {
+            let node = rev_nodes[prefix_end];
+            if rev_set_ops[prefix_end].is_some() {
+                prefix_end += 1;
+                continue;
+            }
+            match node {
+                PhysicalPlan::HashJoin {
+                    join_type, right, ..
+                } => {
+                    if !empty_left_means_empty_output(*join_type) {
+                        break;
+                    }
+                    prefix_has_join = true;
+                    if plan_may_error(right) {
+                        prefix_has_fallible_right = true;
+                    }
+                    prefix_end += 1;
+                }
+                PhysicalPlan::Filter { .. }
+                    if crate::engine::subquery_join::NotInSpec::new(node).is_some() =>
+                {
+                    let spec = crate::engine::subquery_join::NotInSpec::new(node)
+                        .expect("checked NotInSpec");
+                    prefix_has_join = true;
+                    if plan_may_error(spec.right) {
+                        prefix_has_fallible_right = true;
+                    }
+                    prefix_end += 1;
+                }
+                PhysicalPlan::Filter { .. }
+                | PhysicalPlan::Project { .. }
+                | PhysicalPlan::Limit { .. }
+                | PhysicalPlan::Unnest { .. }
+                | PhysicalPlan::Expand { .. }
+                | PhysicalPlan::Window { .. } => {
+                    prefix_end += 1;
+                }
+                _ => break,
+            }
+        }
+        if prefix_has_join {
+            let empty_probe_profile = if plan_is_statically_empty(plan) {
+                Some(crate::metrics::ExecutionProfileNode {
+                    kind: crate::ProfileOperatorKind::Other,
+                    rf_meta: Default::default(),
+                    operator: "EmptyProbeShortCircuit".into(),
+                    metrics: Default::default(),
+                    children: vec![],
+                })
+            } else if prefix_has_fallible_right || plan_base_rows(plan, ctx.catalog) == Some(0) {
+                let (mut probe_stream, lp) =
+                    crate::engine::execute_node_stream(plan, ctx, &mut None)?;
+                if !probe_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                    Some(lp)
+                } else {
+                    pre_materialized_source =
+                        Some(PipelineSource::replay(probe_stream, plan.schema(), lp));
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(empty_profile) = empty_probe_profile {
+                let empty_schema = rev_nodes[prefix_end - 1].schema();
+                let empty_source = PipelineSource::replay(
+                    crate::spill_buffer::BatchStream::default(),
+                    empty_schema,
+                    empty_profile,
+                );
+                if prefix_end == rev_nodes.len() {
+                    return Ok((empty_source, vec![]));
+                }
+                rev_nodes.drain(..prefix_end);
+                rev_set_ops.drain(..prefix_end);
+                pre_materialized_source = Some(empty_source);
+            }
+        }
+    }
+
     let has_join = rev_nodes
         .iter()
         .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
-    let grouped = (has_join || !runtime_filters.is_empty())
+    let grouped = (pre_materialized_source.is_none() && (has_join || !runtime_filters.is_empty()))
         .then(|| filter_lineage::grouped_columns(plan, ctx.catalog))
         .flatten();
-    let (scan_proj_schema, scan_table_source) = match plan {
-        PhysicalPlan::Scan { spec } => (
-            Some(spec.projected_schema()),
-            ctx.catalog.get(&spec.table_name),
-        ),
-        PhysicalPlan::Union { schema, .. } => (Some(schema.clone()), None),
-        _ if grouped.is_some() => (Some(plan.schema()), None),
-        _ => (None, None),
+    let (scan_proj_schema, scan_table_source) = if pre_materialized_source.is_some() {
+        (None, None)
+    } else {
+        match plan {
+            PhysicalPlan::Scan { spec } => (
+                Some(spec.projected_schema()),
+                ctx.catalog.get(&spec.table_name),
+            ),
+            PhysicalPlan::Union { schema, .. } => (Some(schema.clone()), None),
+            _ if grouped.is_some() => (Some(plan.schema()), None),
+            _ => (None, None),
+        }
     };
     let join_specs = if has_join {
         filter_lineage::keys(plan, &rev_nodes, grouped.as_ref())
@@ -446,12 +540,14 @@ pub(super) fn decompose_for_sink<'plan>(
         let PhysicalPlan::HashJoin { left, .. } = rev_nodes[spill_idx] else {
             unreachable!()
         };
-        let mut source = execute_grace_join_step(
-            rev_nodes[spill_idx],
-            GraceProbeInput::Plan(left, runtime_filters),
-            spilled,
-            ctx,
-        )?;
+        let probe_input = if spill_idx == 0
+            && let Some(source) = pre_materialized_source.take()
+        {
+            GraceProbeInput::Decomposed(Box::new(source), vec![])
+        } else {
+            GraceProbeInput::Plan(left, runtime_filters)
+        };
+        let mut source = execute_grace_join_step(rev_nodes[spill_idx], probe_input, spilled, ctx)?;
         let mut tail_steps = Vec::new();
         for (offset, (node, retained)) in rev_nodes[spill_idx + 1..]
             .iter()
@@ -483,7 +579,85 @@ pub(super) fn decompose_for_sink<'plan>(
         return Ok((source, tail_steps));
     }
 
-    let semi_filter = if preserved_build.is_none() {
+    // Physical SSOT empty-build short-circuit: if any built join has 0 build rows and its join
+    // type guarantees 0 output rows on an empty right side (`Inner`, `Cross`, `LeftSemi`,
+    // `Right`, `RightSemi`), skip scanning the probe subtree up through that join.
+    if preserved_build.is_none()
+        && copartitioned_plan.is_none()
+        && let Some(empty_build_idx) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
+            let PhysicalPlan::HashJoin { join_type, .. } = node else {
+                return false;
+            };
+            if !empty_right_means_empty_output(*join_type) {
+                return false;
+            }
+            match built_joins[rev_idx].as_ref() {
+                Some(BuiltJoin::Full { table, .. }) => table.is_build_empty(),
+                Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
+                    matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty)
+                }
+                _ => false,
+            }
+        })
+    {
+        let empty_profile = match built_joins[empty_build_idx].take() {
+            Some(BuiltJoin::Full { right_profile, .. })
+            | Some(BuiltJoin::ElidedExactRf { right_profile, .. }) => right_profile,
+            _ => unreachable!(),
+        };
+        let empty_schema = rev_nodes[empty_build_idx].schema();
+        let empty_source = PipelineSource::replay(
+            crate::spill_buffer::BatchStream::default(),
+            empty_schema,
+            empty_profile,
+        );
+        if empty_build_idx + 1 == rev_nodes.len() {
+            return Ok((empty_source, vec![]));
+        }
+        let mut tail_end = empty_build_idx + 1;
+        while tail_end < rev_nodes.len() {
+            let preserves_empty = match rev_nodes[tail_end] {
+                PhysicalPlan::HashJoin { join_type, .. } => {
+                    empty_left_means_empty_output(*join_type)
+                }
+                PhysicalPlan::Filter { .. }
+                | PhysicalPlan::Project { .. }
+                | PhysicalPlan::Limit { .. }
+                | PhysicalPlan::Unnest { .. }
+                | PhysicalPlan::Expand { .. }
+                | PhysicalPlan::Window { .. } => true,
+                _ if rev_set_ops[tail_end].is_some() => true,
+                _ => false,
+            };
+            if !preserves_empty {
+                break;
+            }
+            tail_end += 1;
+        }
+        if tail_end == rev_nodes.len() {
+            let final_schema = rev_nodes[rev_nodes.len() - 1].schema();
+            return Ok((
+                PipelineSource::replay(
+                    crate::spill_buffer::BatchStream::default(),
+                    final_schema,
+                    crate::metrics::ExecutionProfileNode {
+                        kind: crate::ProfileOperatorKind::Other,
+                        rf_meta: Default::default(),
+                        operator: "EmptyBuildShortCircuit".into(),
+                        metrics: Default::default(),
+                        children: vec![],
+                    },
+                ),
+                vec![],
+            ));
+        }
+        rev_nodes.drain(..=empty_build_idx);
+        rev_set_ops.drain(..=empty_build_idx);
+        built_joins.drain(..=empty_build_idx);
+        pre_materialized_source = Some(empty_source);
+    }
+
+    let semi_filter = if preserved_build.is_none() && pre_materialized_source.is_none() {
         detect_disjunctive_left_semi_filter(plan, &rev_nodes, &built_joins)
     } else {
         None
@@ -580,16 +754,211 @@ pub(super) fn decompose_for_sink<'plan>(
         return Ok((source, steps));
     }
     clear_ordered_limit_after_unordered_join(&mut steps);
-    let source = build_pipeline_source(
-        plan,
-        &mut steps,
-        runtime_filters,
-        grouped.as_ref().map(|g| &g.names),
-        rank,
-        semi_filter,
-        ctx,
-    )?;
+    let source = if let Some(source) = pre_materialized_source {
+        source
+    } else {
+        build_pipeline_source(
+            plan,
+            &mut steps,
+            runtime_filters,
+            grouped.as_ref().map(|g| &g.names),
+            rank,
+            semi_filter,
+            ctx,
+        )?
+    };
     Ok((source, steps))
+}
+
+/// Whether a join with 0 left (probe) rows is guaranteed to produce 0 output rows.
+#[inline]
+pub(in crate::engine) fn empty_left_means_empty_output(join_type: JoinType) -> bool {
+    !matches!(
+        join_type,
+        JoinType::Right | JoinType::Full | JoinType::RightSemi
+    )
+}
+
+/// Whether a join with 0 right (build) rows is guaranteed to produce 0 output rows.
+#[inline]
+pub(in crate::engine) fn empty_right_means_empty_output(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::Cross
+            | JoinType::LeftSemi
+            | JoinType::Right
+            | JoinType::RightSemi
+    )
+}
+
+fn plan_is_statically_empty(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            ..
+        } => true,
+        PhysicalPlan::Values { rows, .. } => rows.is_empty(),
+        PhysicalPlan::Scan { spec } => spec.limit == Some(0),
+        _ => false,
+    }
+}
+
+fn set_op_dedup_needs_empty_probe_guard(
+    plan: &PhysicalPlan,
+    catalog: &crate::planner::cardinality::Catalog,
+) -> bool {
+    let PhysicalPlan::HashAgg { input, .. } = plan else {
+        return false;
+    };
+    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+        return false;
+    };
+    plan_is_statically_empty(left)
+        || plan_base_rows(left, catalog) == Some(0)
+        || plan_may_error(right)
+}
+
+#[stacksafe::stacksafe]
+fn plan_may_error(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan { spec } => {
+            let schema = &spec.schema;
+            spec.filters
+                .iter()
+                .any(|expr| !goose_function::expr_is_infallible(expr, Some(schema)))
+        }
+        PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. }
+        | PhysicalPlan::CteRef { .. }
+        | PhysicalPlan::ExchangeSource { .. } => false,
+        PhysicalPlan::Filter { input, predicate } => {
+            let schema = input.schema();
+            !goose_function::expr_is_infallible(predicate, Some(&schema)) || plan_may_error(input)
+        }
+        PhysicalPlan::Project { input, exprs, .. } => {
+            let schema = input.schema();
+            exprs
+                .iter()
+                .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
+                || plan_may_error(input)
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            filter,
+            ..
+        } => {
+            if *join_type == JoinType::Single {
+                return true;
+            }
+            let ls = left.schema();
+            let rs = right.schema();
+            let combined = ls.merge(&rs);
+            on.iter().any(|(l, r)| {
+                !goose_function::expr_is_infallible(l, Some(&ls))
+                    || !goose_function::expr_is_infallible(r, Some(&rs))
+            }) || filter
+                .as_ref()
+                .is_some_and(|expr| !goose_function::expr_is_infallible(expr, Some(&combined)))
+                || plan_may_error(left)
+                || plan_may_error(right)
+        }
+        PhysicalPlan::AsofJoin {
+            left,
+            right,
+            on,
+            left_time,
+            right_time,
+            ..
+        } => {
+            let ls = left.schema();
+            let rs = right.schema();
+            on.iter().any(|(l, r)| {
+                !goose_function::expr_is_infallible(l, Some(&ls))
+                    || !goose_function::expr_is_infallible(r, Some(&rs))
+            }) || !goose_function::expr_is_infallible(left_time, Some(&ls))
+                || !goose_function::expr_is_infallible(right_time, Some(&rs))
+                || plan_may_error(left)
+                || plan_may_error(right)
+        }
+        PhysicalPlan::HashAgg {
+            input,
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            let schema = input.schema();
+            group_exprs
+                .iter()
+                .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
+                || aggr_exprs
+                    .iter()
+                    .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
+                || plan_may_error(input)
+        }
+        PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Exchange { input, .. }
+        | PhysicalPlan::OrderedProducer { input }
+        | PhysicalPlan::Sink { input, .. } => plan_may_error(input),
+        PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
+            let schema = input.schema();
+            exprs
+                .iter()
+                .any(|s| !goose_function::expr_is_infallible(&s.expr, Some(&schema)))
+                || plan_may_error(input)
+        }
+        PhysicalPlan::Expand {
+            input, projections, ..
+        } => {
+            let schema = input.schema();
+            projections.iter().any(|row| {
+                row.iter()
+                    .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
+            }) || plan_may_error(input)
+        }
+        PhysicalPlan::Unnest {
+            input,
+            exprs,
+            outer_on,
+            ..
+        } => {
+            let schema = input.schema();
+            exprs
+                .iter()
+                .any(|expr| !goose_function::expr_is_infallible(expr, Some(&schema)))
+                || outer_on.is_some()
+                || plan_may_error(input)
+        }
+        PhysicalPlan::Window {
+            input,
+            window_exprs,
+            ..
+        } => {
+            let schema = input.schema();
+            window_exprs.iter().any(|w| {
+                w.args
+                    .iter()
+                    .any(|e| !goose_function::expr_is_infallible(e, Some(&schema)))
+                    || w.partition_by
+                        .iter()
+                        .any(|e| !goose_function::expr_is_infallible(e, Some(&schema)))
+                    || w.order_by
+                        .iter()
+                        .any(|s| !goose_function::expr_is_infallible(&s.expr, Some(&schema)))
+            }) || plan_may_error(input)
+        }
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(plan_may_error),
+        PhysicalPlan::WithCtes { ctes, body } => {
+            ctes.iter().any(|c| plan_may_error(&c.plan)) || plan_may_error(body)
+        }
+        PhysicalPlan::RecursiveUnion { base, step, .. } => {
+            plan_may_error(base) || plan_may_error(step)
+        }
+    }
 }
 
 /// Clears `ordered_input` on any `StreamStep::Limit` positioned above an unordered parallel join

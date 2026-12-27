@@ -54,7 +54,7 @@ use crate::spill_buffer::charge_batch;
 pub(super) struct NotInSpec<'a> {
     plan: &'a PhysicalPlan,
     pub(super) left: &'a PhysicalPlan,
-    right: &'a PhysicalPlan,
+    pub(super) right: &'a PhysicalPlan,
     probe: usize,
     member: usize,
     schema: &'a Schema,
@@ -613,7 +613,24 @@ pub(super) fn execute_subquery_join(
     else {
         unreachable!()
     };
-    let (probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
+    let (mut probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
+    if !probe.has_any_rows(&|| ctx.check_cancelled())? {
+        let metrics = OperatorMetrics::new_join();
+        ctx.register_flow_plan(plan, &metrics);
+        return Ok((
+            BatchStream::default(),
+            ExecutionProfileNode {
+                kind: Kind::HashJoin,
+                rf_meta: RfMeta {
+                    join_id: metrics.join_id,
+                    ..Default::default()
+                },
+                operator: format!("HashJoinExec ({join_type})"),
+                metrics: metrics.snapshot(),
+                children: vec![lp],
+            },
+        ));
+    }
     let uncorrelated_single = *join_type == JoinType::Single && on.is_empty() && filter.is_none();
     let (build, rp) = if uncorrelated_single {
         execute_uncorrelated_single_build(right, ctx, sink_summary)?

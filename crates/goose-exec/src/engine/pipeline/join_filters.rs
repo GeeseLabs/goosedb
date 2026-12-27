@@ -510,7 +510,19 @@ pub(super) fn build_semi_probe_filter(
     else {
         unreachable!()
     };
-    let (probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+    let (mut probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+    if super::decompose::empty_left_means_empty_output(*join_type)
+        && !probe.has_any_rows(&|| ctx.check_cancelled())?
+    {
+        return Ok((
+            crate::engine::steps::PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                plan.schema(),
+                lp,
+            ),
+            None,
+        ));
+    }
     let left_schema = left.schema();
     let right_schema = right.schema();
     let check_cancelled = || ctx.check_cancelled();

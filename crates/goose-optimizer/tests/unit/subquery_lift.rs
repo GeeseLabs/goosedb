@@ -569,8 +569,9 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
         );
     }
 
-    // 2. Single potentially-empty TableScan with fallible EXISTS as the sole WHERE conjunct must
-    //    still wrap the subquery scan behind a permission LeftSemi guard.
+    // 2. Single unfiltered TableScan with fallible EXISTS as the sole WHERE conjunct lifts cleanly
+    //    to a direct `Join (LeftSemi)` without injecting a redundant permission `WithCtes`; empty
+    //    outer short-circuiting is enforced by the physical join executor.
     let single_root = LogicalPlan::Filter {
         input: Box::new(a),
         predicate: fallible_exists(false),
@@ -581,7 +582,7 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
         .unwrap();
     let tree = single_opt.display_tree();
     assert!(
-        tree.contains("WithCtes") && tree.contains("Join (LeftSemi)"),
-        "fallible EXISTS on potentially-empty scan must guard evaluation:\n{tree}"
+        !tree.contains("WithCtes") && tree.contains("Join (LeftSemi)"),
+        "fallible EXISTS on unfiltered TableScan should lift directly to LeftSemi without redundant WithCtes:\n{tree}"
     );
 }
