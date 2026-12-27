@@ -314,3 +314,112 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     {"operator":"CteScan","attributes":{"cte":"1","id":"5"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>"},"children":[]}]}]}
     "#);
 }
+
+#[test]
+fn ds58_non_nullable_join_keys_lift_fallible_in_subquery_without_cross_join() {
+    use goose_ir::ScalarValue;
+
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE store_sales (ss_item_sk BIGINT NOT NULL, ss_sold_date_sk BIGINT NOT NULL, ss_ext_sales_price DOUBLE NOT NULL)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE item (i_item_sk BIGINT NOT NULL, i_item_id VARCHAR NOT NULL)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE date_dim (d_date_sk BIGINT NOT NULL, d_date VARCHAR NOT NULL, d_week_seq BIGINT NOT NULL)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(
+        "INSERT INTO store_sales VALUES (1, 10, 12.5), (1, 11, 7.5), (2, 12, 99.0)",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO item VALUES (1, 'A'), (2, 'B')")
+        .unwrap();
+    ctx.execute_etl_sql(
+        "INSERT INTO date_dim VALUES (10, '2000-01-03', 42), (11, '2000-01-04', 42), (12, '2000-01-10', 43)",
+    )
+    .unwrap();
+
+    for sql in [
+        // Exact DS58 shape: non-nullable leading equi-join + fallible IN subquery + trailing join.
+        "SELECT i_item_id, SUM(ss_ext_sales_price) AS rev \
+         FROM store_sales, item, date_dim \
+         WHERE ss_item_sk = i_item_sk \
+           AND d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03')) \
+           AND ss_sold_date_sk = d_date_sk \
+         GROUP BY i_item_id ORDER BY i_item_id",
+        // Fallible IN subquery before all join keys (`plain_len == 0`).
+        "SELECT i_item_id, SUM(ss_ext_sales_price) AS rev \
+         FROM store_sales, item, date_dim \
+         WHERE d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03')) \
+           AND ss_item_sk = i_item_sk \
+           AND ss_sold_date_sk = d_date_sk \
+         GROUP BY i_item_id ORDER BY i_item_id",
+        // Single-table leading predicate only (`edge_map.is_empty()`).
+        "SELECT i_item_id, SUM(ss_ext_sales_price) AS rev \
+         FROM store_sales, item, date_dim \
+         WHERE i_item_id = 'A' \
+           AND d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03')) \
+           AND ss_item_sk = i_item_sk \
+           AND ss_sold_date_sk = d_date_sk \
+         GROUP BY i_item_id ORDER BY i_item_id",
+    ] {
+        let SqlOutput::Explain(explain) = ctx.execute_etl_sql(&format!("EXPLAIN {sql}")).unwrap()
+        else {
+            panic!("expected explain");
+        };
+        assert!(
+            !explain.contains("CrossJoinExec") && !explain.contains("Join (Cross)"),
+            "plan must not contain a CrossJoin for {sql}:\n{explain}"
+        );
+        let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {
+            panic!("expected rows");
+        };
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                let c = b.compact();
+                (0..c.num_rows).map(move |r| c.get_row(r))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![vec![
+                ScalarValue::Utf8("A".into()),
+                ScalarValue::Float64(20.0)
+            ]],
+            "unexpected result for {sql}"
+        );
+    }
+
+    // Strict short-circuit soundness: make the inner scalar subquery return 2 rows (cardinality
+    // error when evaluated). When `leading_plain` matches zero rows (`i_item_id = 'MISSING'` or
+    // empty join match), the fallible subquery MUST NOT fire; when a row survives, it MUST error.
+    ctx.execute_etl_sql("INSERT INTO date_dim VALUES (13, '2000-01-03', 99)")
+        .unwrap();
+    let short_circuit_sql = "SELECT i_item_id FROM store_sales, item, date_dim \
+         WHERE i_item_id = 'MISSING' \
+           AND d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03')) \
+           AND ss_item_sk = i_item_sk \
+           AND ss_sold_date_sk = d_date_sk";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(short_circuit_sql).unwrap() else {
+        panic!("expected empty rows");
+    };
+    assert_eq!(
+        batches.iter().map(|b| b.active_rows()).sum::<usize>(),
+        0,
+        "fallible subquery must short-circuit when leading predicate eliminates all rows"
+    );
+
+    let firing_sql = "SELECT i_item_id FROM store_sales, item, date_dim \
+         WHERE ss_item_sk = i_item_sk \
+           AND d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03')) \
+           AND ss_sold_date_sk = d_date_sk";
+    assert!(
+        ctx.execute_etl_sql(firing_sql).is_err(),
+        "fallible scalar subquery must error when leading join produces >= 1 row"
+    );
+}
