@@ -174,6 +174,14 @@ impl LocalSql {
             self.invalidate_catalog();
         }
         let wall_ms = clock.monotonic_ns().saturating_sub(started_ns) as f64 / 1e6;
+        // The session keeps the finished query's scan ledger until the next query starts:
+        // `progress.bytes_scanned` is decoded vector output, while `completed_scan_bytes` is
+        // physical storage I/O bytes across completed scan ranges.
+        let progress = self.session.progress();
+        let bytes_scanned = progress
+            .bytes_scanned
+            .max(goose_control::aggregate_bytes_scanned(&profile));
+        let io_bytes = Some(progress.completed_scan_bytes).filter(|&n| n > 0);
         Ok(QueryOutput {
             query_id: goose_control::jobs::new_job_id(),
             routing_mode: goose_control::RoutingMode::LocalScaleUp,
@@ -182,7 +190,8 @@ impl LocalSql {
                 .iter()
                 .map(goose_vector::RowVector::active_rows)
                 .sum(),
-            bytes_scanned: goose_control::aggregate_bytes_scanned(&profile),
+            bytes_scanned,
+            io_bytes,
             pruned_files: profile.aggregate_pruned_files(),
             file_counts_incomplete: profile.aggregate_file_counts_incomplete(),
             pruned_row_groups: profile.aggregate_pruned_row_groups(),

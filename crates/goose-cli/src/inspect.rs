@@ -621,7 +621,7 @@ pub(crate) fn reader(path: &Path) -> Option<&'static str> {
         "parquet" => Some("read_parquet"),
         "csv" => Some("read_csv"),
         "tsv" => Some("read_tsv"),
-        "json" | "jsonl" | "ndjson" => Some("read_json"),
+        "json" | "jsonl" | "ndjson" => Some("read_jsonl"),
         "goose" => Some("read_goose"),
         _ => None,
     }

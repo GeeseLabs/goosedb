@@ -86,6 +86,8 @@ pub struct RenderOptions {
     pub ascii: bool,
     pub agent_mode: bool,
     pub agent_table: bool,
+    /// Report statement errors as single-line JSON envelopes instead of human text.
+    pub json_errors: bool,
     pub(crate) max_rows: usize,
     pub(crate) max_rows_explicit: bool,
     pub max_width: usize,
@@ -182,6 +184,7 @@ impl RenderOptions {
             ascii: false,
             agent_mode: false,
             agent_table: false,
+            json_errors: false,
             max_rows: 0,
             max_rows_explicit: false,
             max_width: 0,
@@ -310,7 +313,11 @@ pub struct QueryOutput {
     pub batches: Vec<RowVector>,
     pub routing_mode: goose_control::RoutingMode,
     pub total_rows: usize,
+    /// Decoded in-memory bytes produced by scans.
     pub bytes_scanned: u64,
+    /// Physical storage bytes read by completed scan ranges (compressed file or object bytes),
+    /// when the execution path reports them.
+    pub io_bytes: Option<u64>,
     pub pruned_files: u64,
     pub file_counts_incomplete: bool,
     pub pruned_row_groups: u64,
@@ -360,6 +367,7 @@ impl From<goose_control::QueryExecutionResponse> for QueryOutput {
             routing_mode: res.routing_mode,
             total_rows: res.total_rows,
             bytes_scanned: res.bytes_scanned,
+            io_bytes: None,
             pruned_files: res.pruned_files,
             file_counts_incomplete: res.file_counts_incomplete,
             pruned_row_groups: res.pruned_row_groups,
@@ -537,9 +545,14 @@ pub fn render_sql_output(
         } else {
             res.pruned_files.to_string()
         };
+        let io_bytes = res
+            .io_bytes
+            .filter(|&n| n > 0)
+            .map(|n| format!(", io_bytes={n}"))
+            .unwrap_or_default();
         writeln!(
             err,
-            "\nWhite-Box Profile [routing={:?}, wall={:.2} ms, rows={}, bytes_scanned={}, pruned_rgs={}, pruned_files={pruned_files}]:",
+            "\nWhite-Box Profile [routing={:?}, wall={:.2} ms, rows={}, decoded_bytes={}{io_bytes}, pruned_rgs={}, pruned_files={pruned_files}]:",
             res.routing_mode, res.wall_ms, res.total_rows, res.bytes_scanned, res.pruned_row_groups
         )?;
         if let Some(ref root) = res.profile {

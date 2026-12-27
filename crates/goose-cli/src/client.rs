@@ -140,9 +140,23 @@ pub struct Remote {
     layers: crate::workspace::SessionSettings,
     max_recursion_depth: Option<u64>,
     stage_execution_mode: Option<crate::config::StageExecutionModeArg>,
+    job_options: JobOptions,
     active_catalog: Option<String>,
     active_namespace: Option<String>,
     remote_catalogs: std::collections::BTreeSet<String>,
+}
+
+/// Per-invocation job submission options from `--write-origin` and `--idempotency-key`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JobOptions {
+    pub write_origin: Option<crate::cli::WriteOriginArg>,
+    pub idempotency_key: Option<String>,
+}
+
+impl JobOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.write_origin.is_none() && self.idempotency_key.is_none()
+    }
 }
 
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
@@ -226,10 +240,16 @@ impl Remote {
             layers: Default::default(),
             max_recursion_depth: None,
             stage_execution_mode: None,
+            job_options: JobOptions::default(),
             active_catalog: None,
             active_namespace: None,
             remote_catalogs: std::collections::BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn with_job_options(mut self, options: JobOptions) -> Self {
+        self.job_options = options;
+        self
     }
 
     pub(crate) fn with_stage_execution_mode(
@@ -711,6 +731,13 @@ impl Remote {
             && body.get("stage_execution_mode").is_none()
         {
             body["stage_execution_mode"] = json!(mode.as_str());
+        }
+        if let Some(origin) = &self.job_options.write_origin {
+            body["write_origin"] = origin.to_json();
+        }
+        // A caller-chosen key replaces the key derived for staged uploads.
+        if let Some(key) = &self.job_options.idempotency_key {
+            body["idempotency_key"] = json!(key);
         }
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)

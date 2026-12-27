@@ -30,6 +30,10 @@ use crate::repl;
 
 const MAX_RESULT_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+fn sum_profile_io_bytes(node: &goose_control::ProfileNodeDto) -> u64 {
+    node.metrics.bytes_scanned + node.children.iter().map(sum_profile_io_bytes).sum::<u64>()
+}
+
 impl Remote {
     /// Waits for a job and reads its whole retained result, refusing streams over `max_bytes`.
     pub(crate) async fn download(
@@ -222,7 +226,16 @@ impl Remote {
         let total_job_rows = job.total_rows;
         let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
-        let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        let io_bytes = Some(job.progress.completed_scan_bytes)
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                job.profile
+                    .as_ref()
+                    .map(sum_profile_io_bytes)
+                    .filter(|&n| n > 0)
+            });
+        let mut result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        result.io_bytes = io_bytes;
         Ok((result, total_job_rows, job_coordinator, stored_sql))
     }
 

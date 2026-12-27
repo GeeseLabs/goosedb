@@ -35,3 +35,94 @@ fn structured_http_codes_override_proxy_status_fallback() {
         ErrorCode::Transport
     );
 }
+
+#[test]
+fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
+    use api::diagnostic::format_agent_error;
+    use api::diagnostic::format_human_error;
+    // (code, message, expected hint fragment or None for no hint line)
+    let cases: &[(ErrorCode, &str, Option<&str>)] = &[
+        (
+            ErrorCode::AccessDenied,
+            "Cannot modify a read-only catalog",
+            Some("read_only = true"),
+        ),
+        (
+            ErrorCode::AccessDenied,
+            "Cannot modify a read-only mounted table",
+            Some("--profile"),
+        ),
+        (
+            ErrorCode::AccessDenied,
+            "Server is running in read-only mode; only read-only queries are allowed",
+            Some("started with --read-only"),
+        ),
+        (
+            ErrorCode::InvalidSql,
+            "Cannot create table 'lake.t' in read-only catalog 'lake'",
+            Some("read_only = true"),
+        ),
+        (
+            ErrorCode::AccessDenied,
+            "Read-only SQL session: Read-only guardrail: expected a query without writes or locks",
+            Some("-w <Goosefile>"),
+        ),
+        (ErrorCode::AccessDenied, "Forbidden", Some("--token")),
+        (
+            ErrorCode::TableNotFound,
+            "Table 'missing' not found",
+            Some("SHOW TABLES"),
+        ),
+        // The catch-all hint for invalid arguments adds nothing for a person.
+        (
+            ErrorCode::InvalidSql,
+            "--detach requires exactly one SQL statement",
+            None,
+        ),
+        // A message that already carries its own hint gets no second one.
+        (
+            ErrorCode::InvalidSql,
+            "bad source\n  hint: use --where",
+            None,
+        ),
+    ];
+    for &(code, message, hint) in cases {
+        let err = CliError::new(code, message);
+        let human = format_human_error(&err);
+        let first = human.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "error [{}]: {}",
+                code.as_str(),
+                message.lines().next().unwrap()
+            ),
+            "{human}"
+        );
+        assert!(!human.starts_with('{'), "{human}");
+        let hint_lines: Vec<_> = human
+            .lines()
+            .filter(|l| l.starts_with("  hint: "))
+            .collect();
+        match hint {
+            Some(fragment) => {
+                assert_eq!(hint_lines.len(), 1, "{human}");
+                assert!(hint_lines[0].contains(fragment), "{human}");
+                if message.to_ascii_lowercase().contains("read-only") {
+                    assert!(!human.contains("--token"), "{human}");
+                    // The JSON envelope classifies the same way.
+                    let json: serde_json::Value =
+                        serde_json::from_str(&format_agent_error(&err)).unwrap();
+                    assert!(
+                        json["error"]["hint"].as_str().unwrap().contains(fragment),
+                        "{json}"
+                    );
+                }
+            }
+            None => assert!(
+                hint_lines.len() <= usize::from(message.contains("hint:")),
+                "{human}"
+            ),
+        }
+    }
+}

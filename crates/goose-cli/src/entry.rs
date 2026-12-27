@@ -164,7 +164,12 @@ pub fn main() {
     if is_daemon || matches!(cli.command, Command::Ui(_)) {
         raise_file_limit();
     }
-    let agent_mode = cli::effective_agent_mode(&cli.command);
+    let log_json = cli.log_format.or_else(|| {
+        goose_ir::GlobalContext::current()
+            .non_empty_env("GOOSE_LOG_FORMAT")
+            .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
+    }) == Some(cli::LogFormatArg::Json);
+    let json_errors = cli::json_error_mode(&cli.command, log_json);
     let control_threads = goose_ir::GlobalContext::current()
         .available_parallelism()
         .clamp(1, 8);
@@ -201,7 +206,7 @@ pub fn main() {
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => error_code,
             Err(e) => {
-                if agent_mode {
+                if json_errors {
                     eprintln!("{}", crate::diagnostic::format_agent_error(&e));
                 } else {
                     let show_trace = goose_ir::GlobalContext::current()
@@ -210,7 +215,7 @@ pub fn main() {
                     if show_trace {
                         eprintln!("{}", e.format_trace());
                     } else {
-                        eprintln!("error: {e}");
+                        eprintln!("{}", crate::diagnostic::format_human_error(&e));
                     }
                 }
                 error_code

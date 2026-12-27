@@ -46,13 +46,34 @@ fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
 }
 
 pub(crate) fn init(path: &Path) -> exn::Result<(), CliError> {
-    const STARTER: &str = r#"# Goose workspace
+    const STARTER: &str = r#"# Goose workspace. Validate with `goose workspace check`.
 [defaults]
 catalog = "lake"
 
+# Local files under ./data (Parquet, CSV, JSON lines or .goose). Omitting `type` mounts a
+# directory; other types are "iceberg", "iceberg_rest", "sample" and "remote".
 [catalogs.lake]
 uri = "./data"
 read_only = true
+
+# An Iceberg warehouse on object storage:
+# [catalogs.warehouse]
+# type = "iceberg"
+# uri = "s3://bucket/warehouse"
+# read_only = false
+
+# One table over a set of files, queried as `events`:
+# [tables.events]
+# uri = "./data/events/*.parquet"
+
+# Guardrails for every query in this workspace:
+# [limits]
+# timeout = "30s"
+# max_scan = "2GiB"
+
+# Overrides applied with `--profile prod`:
+# [profiles.prod.catalogs.lake]
+# uri = "s3://bucket/lake"
 "#;
     let _format = output_format(path)?;
     goose_ir::GlobalContext::current()

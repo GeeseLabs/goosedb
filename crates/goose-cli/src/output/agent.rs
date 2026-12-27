@@ -162,6 +162,11 @@ pub(super) fn write_agent_cost_summary(
         " scanned_rows={scanned_rows} scanned_bytes={}",
         bytes(res.bytes_scanned)
     )?;
+    // `scanned_bytes` counts decoded in-memory bytes; `io_bytes` counts the compressed file or
+    // object bytes actually read from storage.
+    if let Some(io_bytes) = res.io_bytes.filter(|&n| n > 0) {
+        write!(err, " io_bytes={}", bytes(io_bytes))?;
+    }
     if spilled_bytes > 0 {
         write!(err, " spilled_bytes={}", bytes(spilled_bytes))?;
     }

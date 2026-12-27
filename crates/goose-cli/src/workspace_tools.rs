@@ -336,6 +336,51 @@ fn reload_remote(
     Ok(lines.join("\n"))
 }
 
+/// Collapses `/./` segments that path resolution leaves in local catalog and table URIs.
+fn normalize_dot_segments(uri: &str) -> String {
+    let mut out = uri.to_owned();
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    if let Some(stripped) = out.strip_suffix("/.") {
+        out = stripped.to_owned();
+    }
+    out
+}
+
+fn tidy_resolved_uris(spec: &mut WorkspaceSpec) {
+    use goose_io::workspace::CatalogSpec;
+    use goose_io::workspace::OneOrMany;
+    for catalog in spec.catalogs.values_mut() {
+        if let CatalogSpec::Iceberg { uri, .. } | CatalogSpec::Directory { uri, .. } = catalog {
+            *uri = normalize_dot_segments(uri);
+        }
+    }
+    for table in spec.tables.values_mut() {
+        match &mut table.uri {
+            OneOrMany::One(uri) => *uri = normalize_dot_segments(uri),
+            OneOrMany::Many(uris) => {
+                for uri in uris {
+                    *uri = normalize_dot_segments(uri);
+                }
+            }
+        }
+    }
+}
+
+/// Adds the valid choices to a Goosefile error about an unknown catalog `type`.
+fn explain_workspace_error(message: &str) -> String {
+    let catalog_type = message.contains("catalogs.")
+        && message.contains(".type")
+        && message.contains("invalid field type or variant");
+    if !catalog_type {
+        return message.to_owned();
+    }
+    format!(
+        "{message}\n  hint: valid catalog `type` values are \"iceberg\", \"iceberg_rest\", \"directory\", \"sample\" and \"remote\"; omit `type` to mount a local directory or .goose file"
+    )
+}
+
 fn execute(args: &Tools) -> exn::Result<String, CliError> {
     match args {
         Tools::Reload {
@@ -401,7 +446,12 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                         posture,
                     )?;
                 }
-                let spec = loaded.spec.redacted();
+                let mut spec = loaded.spec.redacted();
+                tidy_resolved_uris(&mut spec);
+                let sources: std::collections::BTreeMap<String, String> = sources
+                    .into_iter()
+                    .map(|(k, v)| (k, normalize_dot_segments(&v)))
+                    .collect();
                 return match opts.format {
                     CheckFormat::Json => {
                         let mut result = json!(spec);
@@ -466,7 +516,7 @@ pub(crate) fn run(args: &Tools) -> i32 {
                 && matches!(opts.format, CheckFormat::Json)
             {
                 (
-                    json!({"file": opts.explicit_file(), "valid": false, "diagnostics": [{"message": e.message}]})
+                    json!({"file": opts.explicit_file(), "valid": false, "diagnostics": [{"message": explain_workspace_error(&e.message)}]})
                         .to_string(),
                     1,
                 )
@@ -485,7 +535,11 @@ pub(crate) fn run(args: &Tools) -> i32 {
                     1,
                 )
             } else {
-                let _ = writeln!(io::stderr().lock(), "{}", e.message);
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "{}",
+                    explain_workspace_error(&e.message)
+                );
                 return 1;
             }
         }

@@ -25,6 +25,7 @@ use crate::cli::JobArgs;
 use crate::cli::JobCommand;
 use crate::cli::OutputFormat;
 use crate::cli::SqlOptions;
+use crate::cli::TableJsonFormat;
 use crate::client::JobRef;
 use crate::client::Remote;
 use crate::config::client::ClientSettings;
@@ -41,7 +42,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         operation,
     } = args;
     let (reference, format, expanded, ascii) = match &operation {
-        JobCommand::Ls => (None, None, false, false),
+        JobCommand::Ls { .. } => (None, None, false, false),
         JobCommand::Show { reference }
         | JobCommand::Wait { reference }
         | JobCommand::Cancel { reference } => (Some(reference.as_str()), None, false, false),
@@ -91,7 +92,20 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         settings
     };
     let mut record = match operation {
-        JobCommand::Ls => remote.call(Method::GET, "/api/v1/jobs", None).await?,
+        JobCommand::Ls { format } => {
+            let mut record = remote.call(Method::GET, "/api/v1/jobs", None).await?;
+            let json = job_list_wants_json(format, &opts.remote.files, io::stdout().is_terminal())?;
+            if !json {
+                return crate::output::stdout_line(format_args!(
+                    "{}",
+                    render_job_table(&record).trim_end()
+                ));
+            }
+            if !verbose {
+                compact_job_json(&mut record);
+            }
+            return crate::output::stdout_line(format_args!("{record}"));
+        }
         JobCommand::Show { .. } => {
             remote
                 .call_on(
@@ -149,6 +163,118 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         compact_job_json(&mut record);
     }
     crate::output::stdout_line(format_args!("{record}"))
+}
+
+/// Chooses JSON or a human table for `goose job ls`: `--format`, then `GOOSE_FORMAT`, then
+/// `[client].format`, then a table on a terminal and JSON when piped.
+fn job_list_wants_json(
+    explicit: Option<TableJsonFormat>,
+    files: &crate::cli::ConfigFiles,
+    stdout_is_tty: bool,
+) -> exn::Result<bool, CliError> {
+    if let Some(format) = explicit {
+        return Ok(format == TableJsonFormat::Json);
+    }
+    let configured = match crate::config::non_empty_env("GOOSE_FORMAT") {
+        Some(raw) => Some(OutputFormat::parse(&raw)?),
+        None => {
+            crate::config::layers::Settings::load(files, false)?
+                .file
+                .client
+                .format
+        }
+    };
+    Ok(match configured {
+        Some(format) => matches!(format, OutputFormat::Json | OutputFormat::Jsonl),
+        None => {
+            let agent = crate::cli::resolve_agent_mode(false, false, stdout_is_tty)
+                .map(|(enabled, _)| enabled)
+                .unwrap_or(false);
+            !stdout_is_tty || agent
+        }
+    })
+}
+
+const JOB_TABLE_SQL_WIDTH: usize = 60;
+
+/// Renders the `GET /api/v1/jobs` listing as an aligned plain-text table.
+pub fn render_job_table(listing: &serde_json::Value) -> String {
+    let jobs = listing["jobs"]
+        .as_array()
+        .or_else(|| listing.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if jobs.is_empty() {
+        return "No jobs.\n".to_owned();
+    }
+    let text = |value: &serde_json::Value| match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "-".to_owned(),
+        other => other.to_string(),
+    };
+    let headers = ["JOB_ID", "STATE", "WALL", "ROWS", "SCANNED", "SQL"];
+    let rows: Vec<[String; 6]> = jobs
+        .iter()
+        .map(|job| {
+            let sql = job["sql"]
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let sql = if sql.chars().count() > JOB_TABLE_SQL_WIDTH {
+                let mut clipped: String = sql.chars().take(JOB_TABLE_SQL_WIDTH - 1).collect();
+                clipped.push('…');
+                clipped
+            } else {
+                sql
+            };
+            [
+                text(&job["job_id"]),
+                text(&job["state"]),
+                job["wall_ms"]
+                    .as_f64()
+                    .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}ms")),
+                text(&job["total_rows"]),
+                job["bytes_scanned"]
+                    .as_u64()
+                    .map_or_else(|| "-".to_owned(), crate::output::bytes),
+                sql,
+            ]
+        })
+        .collect();
+    let mut widths = headers.map(|h| h.chars().count());
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cells: [&str; 6]| {
+        let mut parts = Vec::with_capacity(6);
+        for (i, cell) in cells.iter().enumerate() {
+            let pad = widths[i].saturating_sub(cell.chars().count());
+            parts.push(match i {
+                2..=4 => format!("{}{cell}", " ".repeat(pad)),
+                5 => (*cell).to_owned(),
+                _ => format!("{cell}{}", " ".repeat(pad)),
+            });
+        }
+        out.push_str(parts.join("  ").trim_end());
+        out.push('\n');
+    };
+    line(headers);
+    for row in &rows {
+        line(row.each_ref().map(String::as_str));
+    }
+    if listing["truncated"].as_bool() == Some(true) {
+        out.push_str(&format!(
+            "({} of {} jobs shown)\n",
+            rows.len(),
+            text(&listing["total_count"])
+        ));
+    }
+    out
 }
 
 fn page_bounds(offset: Option<usize>, limit: Option<usize>) -> Option<(usize, usize)> {
@@ -215,7 +341,7 @@ async fn save_job_result(
             let src = staged.to_string_lossy().replace('\'', "''");
             let dst = dest.to_string_lossy().replace('\'', "''");
             let sql = format!(
-                "COPY (FROM read_goose('{src}')) TO '{dst}' (FORMAT PARQUET, OVERWRITE true)"
+                "COPY (FROM read_goose('{src}')) TO '{dst}' WITH (FORMAT PARQUET, OVERWRITE true)"
             );
             let mut stream = db.query(&sql, &[]).map_err(CliError::from_dataframe)?;
             while stream

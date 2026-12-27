@@ -256,7 +256,7 @@ pub(crate) fn run_with_ai_context(
                     if !interactive || error.is_interrupted() {
                         return Err(error);
                     }
-                    record_error(&mut first_error, error, session.settings.render.agent_mode)?;
+                    record_error(&mut first_error, error, session.settings.render.json_errors)?;
                 }
             }
             Ok(false)
@@ -266,7 +266,7 @@ pub(crate) fn run_with_ai_context(
             Ok(false) => {}
             Err(error) if !interactive => return Err(error),
             Err(error) => {
-                record_error(&mut first_error, error, session.settings.render.agent_mode)?
+                record_error(&mut first_error, error, session.settings.render.json_errors)?
             }
         }
         if eof {
@@ -277,7 +277,7 @@ pub(crate) fn run_with_ai_context(
         record_error(
             &mut first_error,
             output_error(error).into(),
-            session.settings.render.agent_mode,
+            session.settings.render.json_errors,
         )?;
     }
     first_error.map_or(Ok(()), Err)
@@ -314,21 +314,24 @@ fn handle_repl_ai_prompt(
     write_message(out, &format!("-- Suggested SQL (not executed):\n{sql}\n"))
 }
 
-fn report_repl_error(error: &CliError, agent_mode: bool) -> exn::Result<(), CliError> {
-    if agent_mode {
+fn report_repl_error(error: &CliError, json_errors: bool) -> exn::Result<(), CliError> {
+    if json_errors {
         crate::output::stderr_line(format_args!(
             "{}",
             crate::diagnostic::format_agent_error(error)
         ))
     } else {
-        crate::output::stderr_line(format_args!("error: {error}"))
+        crate::output::stderr_line(format_args!(
+            "{}",
+            crate::diagnostic::format_human_error(error)
+        ))
     }
 }
 
 fn record_error(
     first: &mut Option<exn::Exn<CliError>>,
     error: exn::Exn<CliError>,
-    agent_mode: bool,
+    json_errors: bool,
 ) -> exn::Result<(), CliError> {
     if error.is_output_error() || error.is_interrupted() {
         // A reader that stops early ends the script but does not hide an earlier failure.
@@ -340,7 +343,7 @@ fn record_error(
         return Err(error);
     }
     if !error.reported {
-        report_repl_error(&error, agent_mode)?;
+        report_repl_error(&error, json_errors)?;
     }
     first.get_or_insert_with(|| {
         let mut reported = (*error).clone();
@@ -946,7 +949,7 @@ impl Session {
                         return Err(error);
                     }
                     if let Some(previous) = first.replace(error) {
-                        report_repl_error(&previous, self.settings.render.agent_mode)?;
+                        report_repl_error(&previous, self.settings.render.json_errors)?;
                     }
                 }
             }
@@ -1011,7 +1014,7 @@ impl Session {
                             );
                             self.settings.render.expanded = saved_expanded;
                             if let Err(error) = result {
-                                record_error(&mut first, error, self.settings.render.agent_mode)?;
+                                record_error(&mut first, error, self.settings.render.json_errors)?;
                             }
                         }
                     }

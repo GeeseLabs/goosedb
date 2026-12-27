@@ -284,7 +284,7 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
     assert_eq!(
         plan.copy_sql.as_deref(),
         Some(
-            "COPY (FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10) TO 'out.tsv' (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
+            "COPY (FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10) TO 'out.tsv' WITH (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
         )
     );
 

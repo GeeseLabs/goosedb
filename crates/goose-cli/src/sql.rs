@@ -72,6 +72,17 @@ pub(crate) async fn run_sql_with_upload(
             .map_err(CliError::invalid_arg)?;
     }
     let stdin_inputs = args.inputs.iter().filter(|s| s.ends_with("=-")).count();
+    let job_options = client::JobOptions {
+        write_origin: args.write_origin.clone(),
+        idempotency_key: args.idempotency_key.clone(),
+    };
+    if job_options
+        .idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        exn::bail!(CliError::invalid_arg("--idempotency-key cannot be empty"));
+    }
     if stdin_inputs > 1
         || (stdin_inputs == 1
             && args.command.is_none()
@@ -119,6 +130,23 @@ pub(crate) async fn run_sql_with_upload(
     let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let target = settings.target()?;
+    if !job_options.is_empty() {
+        if target.is_none() && !args.detach {
+            exn::bail!(CliError::invalid_arg(
+                "--write-origin and --idempotency-key apply to remote jobs; select a coordinator with --connect (-C) <TARGET>"
+            ));
+        }
+        if job_options.idempotency_key.is_some()
+            && !args.detach
+            && script
+                .as_deref()
+                .is_none_or(|sql| split_sql_statement_ranges(sql).len() != 1)
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--idempotency-key requires exactly one SQL statement"
+            ));
+        }
+    }
     if target.is_some() {
         let common = &args.options.common;
         let cache = &args.options.cache;
@@ -173,6 +201,7 @@ pub(crate) async fn run_sql_with_upload(
             (
                 client::Remote::from_target(&target)?
                     .with_stage_execution_mode(settings.stage_execution_mode)
+                    .with_job_options(job_options.clone())
                     .with_workspace(spec)?,
                 sql[range.clone()].to_owned(),
             )
@@ -193,11 +222,13 @@ pub(crate) async fn run_sql_with_upload(
             )
             .map_err(CliError::from_dataframe)?;
             let local = LocalSql::new_with_posture(&db, posture)?;
-            local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
-                CliError::invalid_arg(
-                    "--detach requires a coordinator. Select --connect, or use a remote catalog.",
-                )
-            })?
+            let (remote, submit_sql) =
+                local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
+                    CliError::invalid_arg(
+                        "--detach requires a coordinator. Select --connect, or use a remote catalog.",
+                    )
+                })?;
+            (remote.with_job_options(job_options.clone()), submit_sql)
         };
         let mut release_on_err = true;
         let result = async {
@@ -262,6 +293,7 @@ pub(crate) async fn run_sql_with_upload(
     mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
     mode.render.agent_table = settings.agent_table;
+    mode.render.json_errors = settings.json_errors;
     mode.render.null_value = settings.null_value.clone();
     mode.render.profile_export = args.perf_out.clone();
     if let Some(max_rows) = settings.max_rows {
@@ -339,6 +371,7 @@ pub(crate) async fn run_sql_with_upload(
             .await?;
             let mut remote = client::Remote::from_target(&target)?
                 .with_stage_execution_mode(settings.stage_execution_mode)
+                .with_job_options(job_options.clone())
                 .with_workspace(spec)?;
             let mut interrupt = repl::Interrupt::new()?;
             let mut upload_format = format;
@@ -430,15 +463,18 @@ pub(crate) async fn run_sql_with_upload(
             });
             return crate::output::stdout_line(format_args!("{placement}"));
         }
+        let spec = workspace::load_with_profile(
+            settings.workspace.as_deref(),
+            args.options.profile.as_deref(),
+            WorkspacePosture::RemoteUntrusted,
+        )
+        .await?;
+        let remote = client::Remote::from_target(&target)?
+            .with_stage_execution_mode(settings.stage_execution_mode)
+            .with_job_options(job_options)
+            .with_workspace(spec)?;
         return run_remote_sql(
-            &target,
-            workspace::load_with_profile(
-                settings.workspace.as_deref(),
-                args.options.profile.as_deref(),
-                WorkspacePosture::RemoteUntrusted,
-            )
-            .await?,
-            settings.stage_execution_mode,
+            remote,
             script.as_deref(),
             &source_name,
             settings.connection_label,
@@ -701,17 +737,12 @@ where
 }
 
 pub(crate) async fn run_remote_sql(
-    target: &config::CoordinatorTarget,
-    spec: WorkspaceSpec,
-    stage_execution_mode: Option<config::StageExecutionModeArg>,
+    mut remote: client::Remote,
     script: Option<&str>,
     source_name: &str,
     connection_label: String,
     mode: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
-    let mut remote = client::Remote::from_target(target)?
-        .with_stage_execution_mode(stage_execution_mode)
-        .with_workspace(spec)?;
     if let Some(script) = script {
         for range in split_sql_statement_ranges(script) {
             remote

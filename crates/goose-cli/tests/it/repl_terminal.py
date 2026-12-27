@@ -140,7 +140,7 @@ def repl(binary, endpoint):
         start = len(data)
         query = (
             f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
-            f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;\r"
+            f"FROM read_jsonl('{fixture}') a JOIN read_jsonl('{fixture}') b ON a.k = b.k;\r"
         ).encode()
         os.write(fd, query)
         wait_for(fd, b"Ctrl+C to cancel", data, start, plain=True)
