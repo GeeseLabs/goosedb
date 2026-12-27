@@ -190,7 +190,7 @@ impl ShuffleAttemptWriter {
                         }
                         if !self.attempt.consume_once && has_drain_tier {
                             let dispatched = self.try_dispatch_drains(cap);
-                            let has_inflight = *self.attempt.inflight_drains.lock() > 0
+                            let has_inflight = *self.attempt.inflight_drains.count.lock() > 0
                                 || self.store.reservoir.has_inflight_slots();
                             if (dispatched || has_inflight) && cap <= self.store.pool.limit_bytes()
                             {
@@ -472,18 +472,40 @@ impl ShuffleAttemptWriter {
     /// Returns `true` if at least one block was dispatched.
     fn try_dispatch_drains(&self, needed_bytes: usize) -> bool {
         struct InflightDrainGuard {
-            attempt: Arc<AttemptPartitions>,
+            drains: Arc<super::InflightDrains>,
             reservoir: Arc<WorkerShuffleReservoir>,
         }
         impl Drop for InflightDrainGuard {
             fn drop(&mut self) {
-                let mut n = self.attempt.inflight_drains.lock();
+                let mut n = self.drains.count.lock();
                 *n = n.saturating_sub(1);
                 if *n == 0 {
-                    self.attempt.drain_done_cv.notify_all();
+                    self.drains.done_cv.notify_all();
                 }
                 self.reservoir.notify_all();
             }
+        }
+        struct DrainTaskPayload {
+            store: Arc<ShufflePartitionStore>,
+            attempt: Arc<AttemptPartitions>,
+            spill: Option<Arc<dyn SpillRuntime>>,
+            slot_guard: crate::distributed::shuffle_reservoir::DrainSlotGuard,
+            block_mem: usize,
+            p_idx: usize,
+            start_offset: u64,
+            end_offset: u64,
+            items: Vec<(u64, ChunkLoc)>,
+            host_ctx: Arc<GlobalContext>,
+            deadline: QueryDeadline,
+            tenant: goose_ir::TenantTag,
+        }
+        struct DrainTask {
+            // Field order is load-bearing: `payload` (holding strong `Arc<AttemptPartitions>`,
+            // `Arc<ShufflePartitionStore>`, `Option<Arc<dyn SpillRuntime>>`, and `slot_guard`)
+            // MUST drop before `_inflight_guard` decrements `inflight_drains` and notifies
+            // `done_cv`, on normal return, early return, panic unwind, and unexecuted drop.
+            payload: Option<DrainTaskPayload>,
+            _inflight_guard: InflightDrainGuard,
         }
 
         let has_local = self.spill.is_some();
@@ -579,26 +601,49 @@ impl ShuffleAttemptWriter {
                 (slot_guard, block_mem, start_offset, end_offset, items)
             };
 
-            let (mut slot_guard, block_mem, start_offset, end_offset, items) = extracted;
-            *self.attempt.inflight_drains.lock() += 1;
-            let inflight_guard = InflightDrainGuard {
-                attempt: Arc::clone(&self.attempt),
-                reservoir: Arc::clone(&self.store.reservoir),
+            let (slot_guard, block_mem, start_offset, end_offset, items) = extracted;
+            *self.attempt.inflight_drains.count.lock() += 1;
+            let drain_task = DrainTask {
+                payload: Some(DrainTaskPayload {
+                    store: Arc::clone(&self.store),
+                    attempt: Arc::clone(&self.attempt),
+                    spill: self.spill.clone(),
+                    slot_guard,
+                    block_mem,
+                    p_idx,
+                    start_offset,
+                    end_offset,
+                    items,
+                    host_ctx: GlobalContext::current(),
+                    deadline: QueryDeadline::current(),
+                    tenant: goose_ir::TenantTag::current(),
+                }),
+                _inflight_guard: InflightDrainGuard {
+                    drains: Arc::clone(&self.attempt.inflight_drains),
+                    reservoir: Arc::clone(&self.store.reservoir),
+                },
             };
             dispatched_any = true;
 
-            let store = Arc::clone(&self.store);
-            let attempt = Arc::clone(&self.attempt);
-            let spill = self.spill.clone();
-            let host_ctx = GlobalContext::current();
-            let deadline = QueryDeadline::current();
-            let tenant = goose_ir::TenantTag::current();
-
-            // Both `inflight_guard` and `slot_guard` are constructed BEFORE pushing onto the
-            // drain pool so dropping an unexecuted task on pool shutdown or panicking inside the
-            // task always releases `inflight_drains`, `q_local`/`q_s3`, and `inflight_*_bytes`.
-            let task: crate::global::PullPrefetchTask = Box::new(move |_execute: bool| {
-                let _inflight_guard = inflight_guard;
+            // Both `payload` and `_inflight_guard` are packed into `DrainTask` BEFORE pushing onto
+            // the drain pool so normal completion, early error return, panic unwinding, and
+            // unexecuted drop all release `attempt`, `store`, `spill`, and `slot_guard` BEFORE
+            // decrementing `inflight_drains` and waking `done_cv`.
+            fn execute_drain_task(payload: DrainTaskPayload) {
+                let DrainTaskPayload {
+                    store,
+                    attempt,
+                    spill,
+                    mut slot_guard,
+                    block_mem,
+                    p_idx,
+                    start_offset,
+                    end_offset,
+                    items,
+                    host_ctx,
+                    deadline,
+                    tenant,
+                } = payload;
                 let _host = host_ctx.enter();
                 let _tenant = tenant.enter();
                 let _deadline = deadline.enter();
@@ -782,6 +827,12 @@ impl ShuffleAttemptWriter {
                             attempt.record_drain_error(err);
                         }
                     }
+                }
+            }
+            let task: crate::global::PullPrefetchTask = Box::new(move |_execute: bool| {
+                let mut drain_task = drain_task;
+                if let Some(payload) = drain_task.payload.take() {
+                    execute_drain_task(payload);
                 }
             });
 

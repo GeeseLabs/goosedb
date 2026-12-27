@@ -269,6 +269,12 @@ impl PartitionState {
     }
 }
 
+#[derive(Default)]
+pub(super) struct InflightDrains {
+    pub(super) count: Mutex<usize>,
+    pub(super) done_cv: Condvar,
+}
+
 pub(super) struct AttemptPartitions {
     pub(super) job_id: u64,
     pub(super) attempt_id: u64,
@@ -290,8 +296,7 @@ pub(super) struct AttemptPartitions {
     pub(super) spill: Option<Arc<dyn SpillRuntime>>,
     pub(super) overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     pub(super) remote_extents: Mutex<Vec<RemoteBlockExtent>>,
-    pub(super) inflight_drains: Mutex<usize>,
-    pub(super) drain_done_cv: Condvar,
+    pub(super) inflight_drains: Arc<InflightDrains>,
     pub(super) drain_error: Mutex<Option<DistributedError>>,
     pub(super) async_spilled_bytes: AtomicU64,
     pub(super) async_spill_files: AtomicU64,
@@ -340,8 +345,7 @@ impl AttemptPartitions {
             spill,
             overflow_store,
             remote_extents: Mutex::default(),
-            inflight_drains: Mutex::new(0),
-            drain_done_cv: Condvar::new(),
+            inflight_drains: Arc::new(InflightDrains::default()),
             drain_error: Mutex::new(None),
             async_spilled_bytes: AtomicU64::new(0),
             async_spill_files: AtomicU64::new(0),
@@ -376,9 +380,9 @@ impl AttemptPartitions {
     }
 
     fn wait_for_inflight_drains(&self) {
-        let mut inflight = self.inflight_drains.lock();
+        let mut inflight = self.inflight_drains.count.lock();
         while *inflight > 0 {
-            self.drain_done_cv.wait(&mut inflight);
+            self.inflight_drains.done_cv.wait(&mut inflight);
         }
     }
 

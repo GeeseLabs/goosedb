@@ -307,7 +307,7 @@ impl ShufflePartitionStore {
             .monotonic_ns()
             .saturating_add(CLEAR_DRAIN_TIMEOUT_NS);
         for attempt in &removed {
-            let mut inflight = attempt.inflight_drains.lock();
+            let mut inflight = attempt.inflight_drains.count.lock();
             while *inflight > 0 {
                 let now_ns = GlobalContext::current().monotonic_ns();
                 if now_ns >= deadline_ns {
@@ -315,7 +315,8 @@ impl ShufflePartitionStore {
                 }
                 let wait = Duration::from_nanos(deadline_ns - now_ns);
                 if attempt
-                    .drain_done_cv
+                    .inflight_drains
+                    .done_cv
                     .wait_for(&mut inflight, wait)
                     .timed_out()
                 {
@@ -507,7 +508,7 @@ impl ShufflePartitionStore {
         self.attempts
             .lock()
             .iter()
-            .any(|(&(j, _), a)| j == job_id && *a.inflight_drains.lock() > 0)
+            .any(|(&(j, _), a)| j == job_id && *a.inflight_drains.count.lock() > 0)
     }
 
     fn get_attempt(
@@ -741,12 +742,15 @@ impl ShufflePartitionStore {
 
     /// Selects chunks in `[req.byte_offset, req.end_offset)` up to `req.max_bytes`, waiting
     /// up to `wait_ms` when pipelined-over-pull has no readable bytes yet.
+    ///
+    /// On `consume_once` attempts, only chunks strictly before `req.byte_offset` (already
+    /// acknowledged by the consumer) are reclaimed here; reclaiming `[req.byte_offset,
+    /// next_offset)` is deferred until after materialization succeeds so failed fetches never
+    /// silently drop chunks on retry.
     fn select_chunks(
         &self,
         attempt: &Arc<AttemptPartitions>,
         req: FetchChunkRequest,
-        reclaim_selected: bool,
-        allow_reclaim_on_select: bool,
     ) -> Result<ChunkSelection, DistributedError> {
         let p_idx = usize::from(req.partition_id);
         if p_idx >= attempt.partitions.len() {
@@ -827,13 +831,6 @@ impl ShufflePartitionStore {
                     part.sealed || next_offset >= req.end_offset
                 };
 
-                if attempt.consume_once
-                    && allow_reclaim_on_select
-                    && (reclaim_selected || slice_done)
-                    && !selected.is_empty()
-                {
-                    freed_space |= part.reclaim_consumed_before(next_offset);
-                }
                 let sealed = part.sealed;
                 drop(part);
                 if freed_space {
@@ -1191,19 +1188,27 @@ impl ShufflePartitionStore {
                 None,
             )));
         };
-        let (selected, next_offset, status) =
-            self.select_chunks(&attempt, req, false, !non_blocking)?;
+        let (selected, next_offset, status) = self.select_chunks(&attempt, req)?;
         let had_selected = !selected.is_empty();
         let Some(chunks) = self.materialize_wire_chunks(&attempt, selected, non_blocking)? else {
             return Ok(None);
         };
-        let pending_reclaim =
-            (non_blocking && attempt.consume_once && had_selected && status == FetchStatus::Eof)
-                .then(|| PendingConsumeReclaim {
+        let reclaim =
+            (attempt.consume_once && had_selected && status == FetchStatus::Eof).then(|| {
+                PendingConsumeReclaim {
                     attempt: Arc::clone(&attempt),
                     partition_id: req.partition_id,
                     next_offset,
-                });
+                }
+            });
+        let pending_reclaim = if non_blocking {
+            reclaim
+        } else {
+            if let Some(r) = reclaim {
+                self.commit_consume_once_reclaim(r);
+            }
+            None
+        };
         Ok(Some((
             FetchChunkResponse {
                 chunks,
@@ -1255,8 +1260,7 @@ impl ShufflePartitionStore {
                 None,
             )));
         };
-        let (selected, next_offset, status) =
-            self.select_chunks(&attempt, req, true, !non_blocking)?;
+        let (selected, next_offset, status) = self.select_chunks(&attempt, req)?;
         if selected.is_empty() {
             return Ok(Some((
                 LocalFetchResponse {
@@ -1291,12 +1295,19 @@ impl ShufflePartitionStore {
                 out[pos] = Some(LocalFetchItem::Wire(payload));
             }
         }
-        let pending_reclaim =
-            (non_blocking && attempt.consume_once).then(|| PendingConsumeReclaim {
-                attempt: Arc::clone(&attempt),
-                partition_id: req.partition_id,
-                next_offset,
-            });
+        let reclaim = attempt.consume_once.then(|| PendingConsumeReclaim {
+            attempt: Arc::clone(&attempt),
+            partition_id: req.partition_id,
+            next_offset,
+        });
+        let pending_reclaim = if non_blocking {
+            reclaim
+        } else {
+            if let Some(r) = reclaim {
+                self.commit_consume_once_reclaim(r);
+            }
+            None
+        };
         Ok(Some((
             LocalFetchResponse {
                 items: out
