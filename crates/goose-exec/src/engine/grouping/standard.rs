@@ -137,14 +137,6 @@ pub(super) fn execute_raw_spill_grouping(
     Ok((profile, out, Arc::new(agg_exec_inner)))
 }
 
-pub(in crate::engine) fn configure_parallel_groups(
-    exec: &mut HashAggExec,
-    schema: &Schema,
-    ctx: &ExecutionContext<'_>,
-) {
-    configure_parallel_groups_with_domain(exec, schema, None, ctx);
-}
-
 pub fn configure_parallel_groups_with_domain(
     exec: &mut HashAggExec,
     schema: &Schema,
@@ -403,7 +395,7 @@ pub fn certified_multi_int_group_bounds(
     out
 }
 
-pub(in crate::engine) fn aggregate_spill_coordinator(
+fn aggregate_spill_coordinator(
     agg_exec: &Arc<HashAggExec>,
     ctx: &ExecutionContext<'_>,
 ) -> Option<Arc<AggSpillCoordinator>> {

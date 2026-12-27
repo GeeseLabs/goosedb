@@ -29,12 +29,8 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use self::salted::GenericSaltedRows;
-use self::salted::PACKED_BLOCK_SIZE;
 use self::salted::PackedU128Rows;
-pub use self::salted::SALTED_BLOCK_MIN_BUCKETS;
 pub(crate) use self::salted::SaltedU64Rows;
-use self::salted::Utf8SaltedRows;
-use self::salted::mark_salted_batched;
 use super::DirectIntKey;
 use super::HashJoinTable;
 use super::JoinProbeScratch;
@@ -661,24 +657,14 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                if active_bloom.is_some()
-                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                        && self.fast_paths.select(FastPath::JoinBlockProbe))
-                {
-                    emitter.probe_salted_block(
-                        &salted,
-                        active_bloom,
-                        out_probe_indices,
-                        out_build_indices,
-                    )
+                if let Some(bloom) = active_bloom {
+                    emitter.probe_salted_block(&salted, bloom, out_probe_indices, out_build_indices)
                 } else {
                     emitter.probe_matches(&salted, out_probe_indices, out_build_indices)
                 }
-            } else if let (Some((entries, directory, overflow)), Some((values, valid))) =
-                (index.salted_u128_info(), probe.hashed_u128_slices())
-                && (active_bloom.is_some()
-                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                        && self.fast_paths.select(FastPath::JoinBlockProbe)))
+            } else if let Some(bloom) = active_bloom
+                && let (Some((entries, directory, overflow)), Some((values, valid))) =
+                    (index.salted_u128_info(), probe.hashed_u128_slices())
             {
                 let wide = PackedU128Rows {
                     entries,
@@ -687,68 +673,24 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                emitter.probe_salted_block(
-                    &wide,
-                    active_bloom,
-                    out_probe_indices,
-                    out_build_indices,
-                )
-            } else if let (
-                Some((entries, directory, overflow, build_keys, null_eq)),
-                Some((probe_hashes, probe_flat_keys, valid)),
-            ) = (index.salted_generic_info(), probe.hashed_generic_slices())
-                && (active_bloom.is_some()
-                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                        && self.fast_paths.select(FastPath::JoinBlockProbe)))
+                emitter.probe_salted_block(&wide, bloom, out_probe_indices, out_build_indices)
+            } else if let Some(bloom) = active_bloom
+                && let (
+                    Some((entries, directory, overflow, build_keys, null_eq)),
+                    Some((probe_hashes, probe_flat_keys, valid)),
+                ) = (index.salted_generic_info(), probe.hashed_generic_slices())
             {
-                if null_eq.is_empty()
-                    && let (
-                        [
-                            FlatVector::Utf8 {
-                                views: probe_views,
-                                buffers: probe_bufs,
-                                ..
-                            },
-                        ],
-                        [
-                            FlatVector::Utf8 {
-                                views: build_views,
-                                buffers: build_bufs,
-                                ..
-                            },
-                        ],
-                    ) = (probe_flat_keys, build_keys)
-                {
-                    let utf8 = Utf8SaltedRows {
-                        entries,
-                        directory,
-                        overflow,
-                        probe_hashes,
-                        probe_views: probe_views.as_slice(),
-                        probe_bufs: probe_bufs.as_slice(),
-                        build_views: build_views.as_slice(),
-                        build_bufs: build_bufs.as_slice(),
-                        valid,
-                    };
-                    emitter.probe_salted_block(&utf8, None, out_probe_indices, out_build_indices)
-                } else {
-                    let generic = GenericSaltedRows {
-                        entries,
-                        directory,
-                        overflow,
-                        probe_hashes,
-                        probe_keys: probe_flat_keys,
-                        build_keys,
-                        null_equals_null: null_eq,
-                        valid,
-                    };
-                    emitter.probe_salted_block(
-                        &generic,
-                        active_bloom,
-                        out_probe_indices,
-                        out_build_indices,
-                    )
-                }
+                let generic = GenericSaltedRows {
+                    entries,
+                    directory,
+                    overflow,
+                    probe_hashes,
+                    probe_keys: probe_flat_keys,
+                    build_keys,
+                    null_equals_null: null_eq,
+                    valid,
+                };
+                emitter.probe_salted_block(&generic, bloom, out_probe_indices, out_build_indices)
             } else {
                 emitter.probe_matches(
                     &LookupRows {
@@ -1165,88 +1107,6 @@ impl HashJoinTable {
             num_rows,
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         );
-        if let (Some((entries, directory, overflow)), Some((values, valid))) =
-            (index.salted_u64_info(), probe.hashed_u64_slices())
-            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-            && self.fast_paths.select(FastPath::JoinBlockProbe)
-        {
-            let salted = SaltedU64Rows {
-                entries,
-                directory,
-                overflow,
-                probe: values,
-                valid,
-            };
-            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&salted, num_rows, sel, keep);
-            return;
-        }
-        if let (Some((entries, directory, overflow)), Some((values, valid))) =
-            (index.salted_u128_info(), probe.hashed_u128_slices())
-            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-            && self.fast_paths.select(FastPath::JoinBlockProbe)
-        {
-            let wide = PackedU128Rows {
-                entries,
-                directory,
-                overflow,
-                probe: values,
-                valid,
-            };
-            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&wide, num_rows, sel, keep);
-            return;
-        }
-        if let (
-            Some((entries, directory, overflow, build_keys, null_eq)),
-            Some((probe_hashes, probe_flat_keys, valid)),
-        ) = (index.salted_generic_info(), probe.hashed_generic_slices())
-            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-            && self.fast_paths.select(FastPath::JoinBlockProbe)
-        {
-            if null_eq.is_empty()
-                && let (
-                    [
-                        FlatVector::Utf8 {
-                            views: probe_views,
-                            buffers: probe_bufs,
-                            ..
-                        },
-                    ],
-                    [
-                        FlatVector::Utf8 {
-                            views: build_views,
-                            buffers: build_bufs,
-                            ..
-                        },
-                    ],
-                ) = (probe_flat_keys, build_keys)
-            {
-                let utf8 = Utf8SaltedRows {
-                    entries,
-                    directory,
-                    overflow,
-                    probe_hashes,
-                    probe_views: probe_views.as_slice(),
-                    probe_bufs: probe_bufs.as_slice(),
-                    build_views: build_views.as_slice(),
-                    build_bufs: build_bufs.as_slice(),
-                    valid,
-                };
-                mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&utf8, num_rows, sel, keep);
-                return;
-            }
-            let generic = GenericSaltedRows {
-                entries,
-                directory,
-                overflow,
-                probe_hashes,
-                probe_keys: probe_flat_keys,
-                build_keys,
-                null_equals_null: null_eq,
-                valid,
-            };
-            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&generic, num_rows, sel, keep);
-            return;
-        }
         if let Some(sel) = sel {
             for row in sel.iter_selected() {
                 if !keep[row] && probe.contains(row) {

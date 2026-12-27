@@ -42,9 +42,8 @@ fn physical_work() {
         }
     }
     // Each join kind and distribution has a tight/ample pair for each width.
-    let (matrix, partitioned) = joins.split_at(16);
-    assert_eq!(partitioned[0].output_rows, 4096);
-    for [thin, narrow, thick, wide] in matrix.as_chunks::<4>().0 {
+    assert_eq!(joins.len(), 16);
+    for [thin, narrow, thick, wide] in joins.as_chunks::<4>().0 {
         assert!(thin.spilled_bytes > 0 && thick.spilled_bytes > 0);
         assert_eq!(narrow.input_rows, wide.input_rows);
         let extra = 4096 * (256 - 16);

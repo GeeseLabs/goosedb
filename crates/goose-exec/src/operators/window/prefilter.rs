@@ -66,56 +66,25 @@ impl RankPrefix {
         })
     }
 
-    pub(crate) fn driver(&self) -> DriverRankPrefix {
-        DriverRankPrefix {
-            prefix: self.clone(),
-            cutoffs: None,
-        }
-    }
-}
-
-pub struct DriverRankPrefix {
-    prefix: RankPrefix,
-    cutoffs: Option<Box<super::rank_cutoffs::GeneralPartitionCutoffs>>,
-}
-
-impl DriverRankPrefix {
-    pub(crate) fn reduce(
-        &mut self,
+    /// Keeps the rows of `batch` that rank within the limit among the batch's own rows.
+    pub fn reduce(
+        &self,
         batch: RowVector,
         pool: Option<&Arc<MemoryPool>>,
     ) -> exn::Result<RowVector, ExecError> {
-        let prefix = &self.prefix;
-        if competing_partition_keys(&prefix.exprs[0].partition_by, &batch.schema) {
-            return Ok(batch);
-        }
-        let shared_spec = prefix.exprs.iter().all(|w| {
-            w.partition_by == prefix.exprs[0].partition_by && w.order_by == prefix.exprs[0].order_by
-        });
-        let (batch, all_tracked) = if shared_spec {
-            super::rank_cutoffs::filter_general(
-                batch,
-                &prefix.exprs[0],
-                &prefix.keys,
-                prefix.limit,
-                prefix.function,
-                pool,
-                &mut self.cutoffs,
-            )?
-        } else {
-            (batch, false)
-        };
-        // When every partition in this batch was pruned against its persistent top-K cutoff,
-        // the batch already holds at most K (or K + ties) rows per partition.
-        if all_tracked || batch.active_rows() <= prefix.limit {
+        debug_assert!(batch.selection.is_none());
+        let first = &self.exprs[0];
+        if batch.num_rows <= self.limit
+            || competing_partition_keys(&first.partition_by, &batch.schema)
+        {
             return Ok(batch);
         }
         let candidates = prefilter_with_keys(
             std::slice::from_ref(&batch),
-            (&prefix.exprs[0], &prefix.keys),
-            &prefix.exprs,
-            prefix.limit,
-            prefix.function,
+            (first, &self.keys),
+            &self.exprs,
+            self.limit,
+            self.function,
             1,
             pool,
         )?;

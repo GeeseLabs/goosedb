@@ -43,10 +43,7 @@ use goose_vector::StringView;
 
 pub(super) use self::finalize::RadixFinalizeParams;
 pub(in crate::operators) use self::finalize::RadixFinalizeStats;
-pub(in crate::operators) use self::finalize::RadixPartitionSpec;
 pub(super) use self::finalize::finalize_radix;
-pub(in crate::operators) use self::finalize::merge_radix_partition;
-pub(in crate::operators) use self::finalize::split_locals_parallel;
 pub use self::stage::DriverRadixStage;
 pub use self::stage::PartitionPiece;
 pub(in crate::operators) use self::stage::StageCol;

@@ -727,13 +727,6 @@ impl Packed {
         for_each_words_pair!(&self.words, &other.words, |a, b| a[i] == b[j])
     }
 
-    #[inline]
-    pub(in crate::operators) fn small_words(&self) -> Option<&[u64]> {
-        match &self.words {
-            Words::Small(words) => Some(words.as_slice()),
-            _ => None,
-        }
-    }
     pub(super) fn push_from(&mut self, other: &Self, i: usize) {
         for_each_words_pair!(&mut self.words, &other.words, |a, b| a.push(b[i]));
     }

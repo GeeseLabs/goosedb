@@ -93,9 +93,6 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
         PipelineSource::Grace { source, profile } => {
             Some(PipelineSource::Grace { source, profile })
         }
-        PipelineSource::CoPartitionedAggJoin { source, profile } => {
-            Some(PipelineSource::CoPartitionedAggJoin { source, profile })
-        }
         PipelineSource::Table {
             scan_table,
             scan_pass,

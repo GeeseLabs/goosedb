@@ -535,33 +535,8 @@ impl HashAggExec {
         self.radix_finalize_stats.note()
     }
 
-    pub(in crate::operators) fn radix_finalize_stats(&self) -> &shared::RadixFinalizeStats {
-        &self.radix_finalize_stats
-    }
-
-    pub(crate) fn key_types(&self) -> &[DataType] {
-        &self.key_types
-    }
-
     pub(crate) fn radix_partitions_count(&self) -> usize {
         self.radix.as_ref().map_or(0, |r| r.partitions)
-    }
-
-    pub(crate) fn supports_copartitioned_radix(&self) -> bool {
-        !self.group_exprs.is_empty()
-            && !self.needs_raw_spill()
-            && self
-                .agg_specs
-                .iter()
-                .all(|s| s.supports_radix_staging(false))
-    }
-
-    pub(crate) fn set_shared_radix_partitions(&mut self, partitions: usize) {
-        let partitions = partitions.max(2).next_power_of_two();
-        if let Some(radix) = &mut self.radix {
-            radix.partitions = partitions;
-        }
-        self.num_partitions = self.num_partitions.min(partitions).max(1);
     }
 
     fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {

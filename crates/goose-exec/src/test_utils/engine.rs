@@ -140,4 +140,3 @@ pub fn execute_streaming_stage(
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     crate::engine::execute_streaming_stage(plan, ctx, stream)
 }
-pub use crate::operators::witness_groups::NotEqState;

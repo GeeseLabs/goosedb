@@ -80,8 +80,6 @@ fast_paths! {
     AggRadix => "agg-radix",
     /// Two dictionary-encoded keys grouped by code pair.
     AggDictionaryPairs => "agg-dictionary-pairs",
-    /// Join of two pure deduplicating aggregates as co-partitioned radix aggregation.
-    CopartitionAggJoin => "copartition-agg-join",
     /// Single integer build key stored in a direct-mapped array.
     JoinDirectLookup => "join-direct-lookup",
     /// Vectorized probe of a unique direct-mapped build.
@@ -92,8 +90,6 @@ fast_paths! {
     JoinPackedKeys => "join-packed-keys",
     /// Large builds bucketed by parallel shards.
     JoinShardedBuild => "join-sharded-build",
-    /// Prefetching block probe of large packed builds.
-    JoinBlockProbe => "join-block-probe",
     /// Dictionary-encoded probe keys looked up once per dictionary value.
     JoinDictionaryProbe => "join-dictionary-probe",
     /// Right semi join stops reading its probe once every build row matched.
@@ -104,12 +100,8 @@ fast_paths! {
     JoinReversedMembership => "join-reversed-membership",
     /// Semi/anti join with an inequality residual via per-key MIN/MAX witnesses.
     JoinWitness => "join-witness",
-    /// Nested witness semi/anti joins over the same table fused into one scan.
-    JoinWitnessStacked => "join-witness-stacked",
     /// `NOT IN` evaluated as a probe-side filter instead of a mark join.
     JoinNotInFused => "join-not-in-fused",
-    /// `IN` mark join keeps a second lookup over full keys and NULL rows.
-    JoinInMembershipIndex => "join-in-membership-index",
     /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
     JoinSetOpDedup => "join-set-op-dedup",
     /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over

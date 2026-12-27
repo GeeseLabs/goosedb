@@ -39,7 +39,6 @@ use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::VariantVectorBuilder;
 use crate::operators::hash_agg::table::eq_bytes_fast;
 use crate::operators::hash_agg::table::eq_stored_str_view;
-use crate::operators::hash_agg::table::push_null_flag;
 use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_bytes_paged;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
@@ -989,65 +988,6 @@ impl RowTupleStore {
                 }
             }
         }
-    }
-
-    /// Materializes `RowTupleStore` back into columnar `key_cols` for external consumers
-    /// (`copartition_join`) that read `RowKeyStore::key_cols` directly after `prepare_emit()`.
-    pub(super) fn materialize_into_key_cols(
-        &mut self,
-        key_cols: &mut [StoredKeyCol],
-        key_types: &[DataType],
-    ) -> Vec<Arc<Vec<StringBuffer>>> {
-        let backing = self.var_arena.finish();
-        let total = self.len;
-        for (col, dt) in key_cols.iter_mut().zip(key_types) {
-            *col = StoredKeyCol::new(dt);
-            col.reserve(total);
-        }
-        for gid in 0..total {
-            let slot = self.row_bytes(gid);
-            for (col_idx, col) in key_cols.iter_mut().enumerate() {
-                let kind = self.layout.kinds[col_idx];
-                let off = self.layout.col_offsets[col_idx];
-                let is_null = is_null_bit(slot, col_idx);
-                match col {
-                    StoredKeyCol::Fixed { .. } => {
-                        if is_null || kind == RowKeyKind::Null {
-                            col.push_word(None);
-                        } else {
-                            col.push_word(Some(read_fixed_word(slot, off, kind)));
-                        }
-                    }
-                    StoredKeyCol::Bytes {
-                        views,
-                        nulls,
-                        has_null,
-                        ..
-                    } => {
-                        push_null_flag(nulls, has_null, views.len(), is_null);
-                        views.push(if is_null {
-                            StringView::default()
-                        } else {
-                            read_view(slot, off)
-                        });
-                    }
-                }
-            }
-        }
-        self.pages.clear();
-        self.pages.shrink_to_fit();
-        self.len = 0;
-        let empty = Arc::new(Vec::new());
-        key_cols
-            .iter_mut()
-            .map(|col| match col {
-                StoredKeyCol::Bytes { arena, .. } => {
-                    let _ = arena.finish();
-                    Arc::clone(&backing)
-                }
-                _ => Arc::clone(&empty),
-            })
-            .collect()
     }
 
     #[inline(always)]

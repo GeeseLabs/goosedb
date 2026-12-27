@@ -51,7 +51,6 @@ The dispatcher is `execute_grouping_filtered_inner` in `engine/grouping/execute.
 | `agg-partial-passthrough` | `crates/goose-exec/src/engine/grouping/execute.rs:487` | A distributed Partial aggregate over a scan whose sampled keys are at least 90% unique. | Partial hash aggregation. | Expected: distributed only (e.g., TPC-H Q18 subquery). |
 | `agg-scan-pushdown` | `crates/goose-exec/src/engine/grouping/execute.rs:604,619` | Ungrouped COUNT, MIN, MAX and SUM forms over a plain scan that every morsel can compute. | Scan rows into a global aggregate. | Expected: native `.goose` scans (e.g., TPC-H Q06). |
 | `agg-narrow-decimal-scan` | `crates/goose-exec/src/engine/grouping/execute.rs:651,654` | Decimal columns of precision 18 or less read by an aggregate directly over a scan. | Decode to 128-bit decimals. | Expected: native `.goose` scans (e.g., TPC-H Q01). |
-| `copartition-agg-join` | `crates/goose-exec/src/engine/pipeline/decompose.rs:159` | A join of two pure deduplicating aggregates keyed on the join keys, with at least 16 MiB of memory per driver. | Aggregate each side, then hash join. | SF5 Parquet: TPC-DS DS97. |
 
 ### Aggregation: other engine selection points
 
@@ -81,15 +80,12 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | `join-existence-bitset` | `crates/goose-exec/src/operators/hash_join/build.rs:1309,1329`<br>`crates/goose-exec/src/operators/hash_join/lookup.rs:466,485` | A semi/anti join or EXISTS mark join that needs only the existence of one integer key. | A direct or hashed table. | Observed: TPC-H Q04, Q20, Q22. SF5 Parquet: TPC-H Q22; TPC-DS DS10, DS16, DS33, DS35. |
 | `join-packed-keys` | `crates/goose-exec/src/operators/hash_join/lookup.rs:568,584` | Two or more integer build keys whose value ranges fit in 128 bits. | Hashed keys. | Observed: TPC-H Q05, Q09, Q20. SF5 Parquet: TPC-H Q05, Q09, Q20; 18 TPC-DS queries. |
 | `join-sharded-build` | `crates/goose-exec/src/operators/hash_join/lookup.rs:619,636` | More than 131,072 build rows and several drivers. | Atomic chaining of every row. | SF5 Parquet: 9 TPC-H queries; 13 TPC-DS queries. |
-| `join-block-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:901,1296` | A packed 64-bit build with at least 131,072 buckets. | The general probe loop. | SF5 Parquet: 9 TPC-H queries; 14 TPC-DS queries. |
 | `join-dictionary-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:822` | One dictionary-encoded probe key with fewer values than rows. | Probe each row's key. | SF5 Parquet: TPC-DS DS08. |
 | `join-right-semi-early-stop` | `crates/goose-exec/src/engine/pipeline/stage.rs:184` | A right semi join behind infallible steps. | Read the whole probe. | SF5 Parquet: TPC-H Q04; 8 TPC-DS queries. |
 | `join-elided-exact-filter` | `crates/goose-exec/src/engine/pipeline/join_build.rs:322` | A single-key inner or semi join that outputs no build columns, has unique keys and an exact runtime filter the scan accepts. | Hash join. | SF5 Parquet: 7 TPC-H queries; 73 TPC-DS queries. |
 | `join-reversed-membership` | `crates/goose-exec/src/engine/pipeline/decompose.rs:81` | A small preserved side of a semi or anti join filters the build scan first. | Hash join with the build on the right. | Observed: TPC-H Q04, Q22. SF5 Parquet: TPC-H Q22; 10 TPC-DS queries. |
 | `join-witness` | `crates/goose-exec/src/engine/pipeline/decompose.rs:80` | A semi/anti join with one integer key and one integer inequality residual over a small preserved side. | Hash join with a residual. | Observed: TPC-H Q21. SF5 Parquet: TPC-H Q21; TPC-DS DS16, DS94. |
-| `join-witness-stacked` | `crates/goose-exec/src/engine/witness.rs:69` | Two nested witness joins on the same table and key. | Plain witness joins. | Observed: TPC-H Q21. SF5 Parquet: TPC-H Q21. |
 | `join-not-in-fused` | `crates/goose-exec/src/engine/pipeline/decompose.rs:114`<br>`crates/goose-exec/src/engine/steps.rs:264` | `NOT IN` over an uncorrelated single-key subquery. | A mark join followed by a filter. | Observed: TPC-H Q16. SF5 Parquet: TPC-H Q16. |
-| `join-in-membership-index` | `crates/goose-exec/src/operators/subquery_join.rs:394` | An `IN` mark join without a fallible residual. | Per-row equality over the subquery domain. | SF5 Parquet: TPC-DS DS45. |
 | `join-set-op-dedup` | `crates/goose-exec/src/engine/set_op_dedup.rs:351,465` | `INTERSECT` or `EXCEPT` (without `ALL`): a key-only distinct aggregate over a null-safe semi or anti join without a residual. | A semi or anti join followed by a hash aggregate. | Expected: TPC-DS DS08, DS14, DS38 (`INTERSECT`) and DS87 (`EXCEPT`); not yet measured. |
 | `join-cross-fanout` | `crates/goose-exec/src/engine/pipeline/cross_fanout.rs:128,242` | A keyless cross join whose pipeline source started fewer drivers than are available, with at least 65,536 projected probe-by-build pairs, and an unordered sink. | Probe on the source driver only. | Not yet measured. |
 
@@ -105,7 +101,7 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | --- | --- | --- |
 | Floating-point global SUM over a whole batch | `operators/hash_agg/slot/update.rs` (`SumF64`) | No identical fallback. The row-by-row fallback rounds differently. |
 | AS OF join | `engine/pipeline/source.rs` (`PhysicalPlan::AsofJoin`) | No generic equivalent: only the sort-merge cursor implements AS OF semantics. |
-| Subquery join executor for mark and scalar joins | `engine.rs` (`execute_subquery_join`) | Mandatory: the hash join rejects mark and scalar joins. Its optional parts have switches above. |
+| Subquery join executor for mark and scalar joins | `engine.rs` (`execute_subquery_join`) | Mandatory: the hash join rejects mark and scalar joins. Its `IN` membership index is always on; its other optional parts have switches above. |
 | Grace hash join, aggregate spill and raw DISTINCT spill | `engine/pipeline/join_build.rs`, `engine/grouping/execute.rs` | Resource fallbacks under memory pressure, not alternate algorithms. |
 | ROLLUP cascade | `operators/hash_agg/rollup.rs` | The only implementation of ROLLUP plans the planner emits. |
 | Packed group keys and single-key group stores | `operators/hash_agg/exec.rs` (`Layout::static_fixed`, `new_driver_state`) | The layout also fixes the hash function used by promotion, radix staging and spill. A switch needs those paths audited first. |

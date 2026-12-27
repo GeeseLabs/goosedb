@@ -22,7 +22,6 @@ pub mod project;
 pub mod sort;
 
 pub mod asof_join;
-pub(crate) mod copartition_join;
 pub mod ie_join;
 pub(crate) mod join_emit;
 pub mod merge_join;

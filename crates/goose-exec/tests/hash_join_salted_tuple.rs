@@ -13,15 +13,14 @@
 // limitations under the License.
 
 //! Integration tests for the chainless 16-bit salted Bloom tag hash directory,
-//! paged row-store build tuple container, and all-key-type chunked block probe.
+//! paged row-store build tuple container, and large-build probes over every key layout.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
-use goose_exec::FastPath;
-use goose_exec::FastPathSet;
 use goose_exec::FastPathSwitches;
 use goose_exec::MemoryPool;
 use goose_exec::OperatorMetrics;
@@ -714,8 +713,7 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
 }
 
 #[test]
-fn chunked_block_probe_matches_serial_for_u128_utf8_and_composite_keys() {
-    // >= 20,000 rows -> 65,536 directory slots (>= SALTED_BLOCK_MIN_BUCKETS = 32,768).
+fn large_build_probe_matches_oracle_for_u128_utf8_and_composite_keys() {
     let build_rows = 20_000usize;
     let probe_rows = 300usize;
 
@@ -823,12 +821,7 @@ fn chunked_block_probe_matches_serial_for_u128_utf8_and_composite_keys() {
             probe_rows,
         )
         .unwrap();
-        assert_block_vs_serial_parity(
-            &schema,
-            vec![build_batch],
-            &probe_batch,
-            &[col("k1"), col("k2")],
-        );
+        assert_probe_matches_oracle(&schema, &build_batch, &probe_batch, &[col("k1"), col("k2")]);
     }
 
     // 2. Single Utf8 key (inline + out-of-line + duplicates + NULLs).
@@ -890,7 +883,7 @@ fn chunked_block_probe_matches_serial_for_u128_utf8_and_composite_keys() {
             probe_rows,
         )
         .unwrap();
-        assert_block_vs_serial_parity(&schema, vec![build_batch], &probe_batch, &[col("sk")]);
+        assert_probe_matches_oracle(&schema, &build_batch, &probe_batch, &[col("sk")]);
     }
 
     // 3. Multi-column Generic key (Utf8 + Decimal128).
@@ -975,21 +968,42 @@ fn chunked_block_probe_matches_serial_for_u128_utf8_and_composite_keys() {
             probe_rows,
         )
         .unwrap();
-        assert_block_vs_serial_parity(
-            &schema,
-            vec![build_batch],
-            &probe_batch,
-            &[col("sk"), col("dk")],
-        );
+        assert_probe_matches_oracle(&schema, &build_batch, &probe_batch, &[col("sk"), col("dk")]);
     }
 }
 
-fn assert_block_vs_serial_parity(
+/// Probes one build batch with every hash join type and checks the emitted rows, the matched
+/// build flags and `mark_matching_rows` against a map from key values to build rows.
+fn assert_probe_matches_oracle(
     schema: &Arc<Schema>,
-    build_batches: Vec<RowVector>,
+    build_batch: &RowVector,
     probe_batch: &RowVector,
     keys: &[Expr],
 ) {
+    // Keys are the leading columns. A NULL key matches nothing.
+    let key_of = |batch: &RowVector, row: usize| {
+        let values: Vec<_> = (0..keys.len())
+            .map(|c| batch.column(c).get_scalar(row))
+            .collect();
+        (!values.iter().any(ScalarValue::is_null)).then(|| format!("{values:?}"))
+    };
+    let mut build_rows: HashMap<String, Vec<usize>> = HashMap::new();
+    for row in 0..build_batch.num_rows {
+        if let Some(key) = key_of(build_batch, row) {
+            build_rows.entry(key).or_default().push(row);
+        }
+    }
+    let hits = |batch: &RowVector, row: usize| {
+        key_of(batch, row)
+            .and_then(|key| build_rows.get(&key))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let null_row: Vec<_> = schema
+        .fields
+        .iter()
+        .map(|f| ScalarValue::Null(f.data_type.clone()))
+        .collect();
+
     let out_both = Arc::new(schema.merge(schema));
     let sparse_mask: Vec<bool> = (0..probe_batch.num_rows).map(|i| i % 2 == 0).collect();
     let sparse_probe = probe_batch
@@ -997,9 +1011,6 @@ fn assert_block_vs_serial_parity(
         .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
             &sparse_mask,
         )));
-
-    let serial_fp = FastPathSwitches::disabling(FastPathSet::from_iter([FastPath::JoinBlockProbe]));
-    let block_fp = FastPathSwitches::default();
 
     for join_type in [
         JoinType::Inner,
@@ -1015,39 +1026,48 @@ fn assert_block_vs_serial_parity(
             _ => Arc::clone(&out_both),
         };
         for p_batch in [probe_batch, &sparse_probe] {
-            let t_block = HashJoinTable::build_with_spec(
-                build_batches.clone(),
-                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
-                    build_schema: Arc::clone(schema),
-                    build_key_exprs: keys,
-                    join_type,
-                    right_output_indices: None,
-                    metrics: OperatorMetrics::new_arc(),
-                    drivers: 4,
-                    memory_pool: None,
-                    null_equals_null: &[],
-                    fast_paths: &block_fp,
-                },
-                None,
-            )
-            .unwrap();
-            let t_serial = HashJoinTable::build_with_spec(
-                build_batches.clone(),
-                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
-                    build_schema: Arc::clone(schema),
-                    build_key_exprs: keys,
-                    join_type,
-                    right_output_indices: None,
-                    metrics: OperatorMetrics::new_arc(),
-                    drivers: 4,
-                    memory_pool: None,
-                    null_equals_null: &[],
-                    fast_paths: &serial_fp,
-                },
-                None,
-            )
-            .unwrap();
+            let mut expected = Vec::new();
+            let mut expected_flags = vec![false; build_batch.num_rows];
+            for row in p_batch.active_indices() {
+                let matches = hits(p_batch, row);
+                let left = p_batch.get_row(row);
+                for &hit in matches {
+                    expected_flags[hit] = true;
+                }
+                match join_type {
+                    JoinType::LeftSemi if !matches.is_empty() => expected.push(left),
+                    JoinType::LeftAnti if matches.is_empty() => expected.push(left),
+                    JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi => {}
+                    _ => {
+                        for &hit in matches {
+                            expected.push([left.clone(), build_batch.get_row(hit)].concat());
+                        }
+                        if matches.is_empty()
+                            && matches!(join_type, JoinType::Left | JoinType::Full)
+                        {
+                            expected.push([left, null_row.clone()].concat());
+                        }
+                    }
+                }
+            }
+            expected.sort_by_key(|row| format!("{row:?}"));
 
+            let table = HashJoinTable::build_with_spec(
+                vec![build_batch.clone()],
+                goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                    build_schema: Arc::clone(schema),
+                    build_key_exprs: keys,
+                    join_type,
+                    right_output_indices: None,
+                    metrics: OperatorMetrics::new_arc(),
+                    drivers: 4,
+                    memory_pool: None,
+                    null_equals_null: &[],
+                    fast_paths: &FastPathSwitches::default(),
+                },
+                None,
+            )
+            .unwrap();
             let spec = ProbeSpec {
                 probe_keys: keys,
                 residual_filter: None,
@@ -1055,66 +1075,51 @@ fn assert_block_vs_serial_parity(
                 output_projection: None,
                 batch_size: 29,
             };
-            let mut b_block = Vec::new();
-            let mut b_serial = Vec::new();
-            let mut s1 = JoinProbeScratch::default();
-            let mut s2 = JoinProbeScratch::default();
-            t_block
-                .probe_with_scratch(p_batch, &spec, &mut s1, |b| {
-                    b_block.push(b);
-                    Ok(())
-                })
-                .unwrap();
-            t_serial
-                .probe_with_scratch(p_batch, &spec, &mut s2, |b| {
-                    b_serial.push(b);
+            let mut actual = Vec::new();
+            let mut scratch = JoinProbeScratch::default();
+            table
+                .probe_with_scratch(p_batch, &spec, &mut scratch, |b| {
+                    actual.push(b);
                     Ok(())
                 })
                 .unwrap();
             assert_eq!(
-                collect_sorted_rows(&b_block),
-                collect_sorted_rows(&b_serial),
+                collect_sorted_rows(&actual),
+                expected,
                 "join_type={join_type:?}"
             );
             if matches!(
                 join_type,
                 JoinType::Right | JoinType::Full | JoinType::RightSemi
             ) {
-                let m1: Vec<bool> = t_block
+                let flags: Vec<bool> = table
                     .matched_build
                     .iter()
                     .map(|f| f.load(Ordering::Relaxed))
                     .collect();
-                let m2: Vec<bool> = t_serial
-                    .matched_build
-                    .iter()
-                    .map(|f| f.load(Ordering::Relaxed))
-                    .collect();
-                assert_eq!(m1, m2, "matched_build mismatch for {join_type:?}");
+                assert_eq!(
+                    flags, expected_flags,
+                    "matched_build mismatch for {join_type:?}"
+                );
             }
 
-            // Also verify `mark_matching_rows` block vs serial parity.
             if join_type == JoinType::Inner {
                 let flat_keys: Vec<FlatVector> = (0..keys.len())
                     .map(|i| p_batch.column(i).to_flat())
                     .collect();
-                let mut k1 = vec![false; p_batch.num_rows];
-                let mut k2 = vec![false; p_batch.num_rows];
-                t_block.mark_matching_rows(
+                let mut keep = vec![false; p_batch.num_rows];
+                table.mark_matching_rows(
                     &flat_keys,
                     p_batch.num_rows,
                     p_batch.selection.as_ref(),
-                    &mut k1,
-                    &mut s1,
+                    &mut keep,
+                    &mut scratch,
                 );
-                t_serial.mark_matching_rows(
-                    &flat_keys,
-                    p_batch.num_rows,
-                    p_batch.selection.as_ref(),
-                    &mut k2,
-                    &mut s2,
-                );
-                assert_eq!(k1, k2, "mark_matching_rows mismatch");
+                let mut expected_keep = vec![false; p_batch.num_rows];
+                for row in p_batch.active_indices() {
+                    expected_keep[row] = !hits(p_batch, row).is_empty();
+                }
+                assert_eq!(keep, expected_keep, "mark_matching_rows mismatch");
             }
         }
     }

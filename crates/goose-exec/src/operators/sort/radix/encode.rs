@@ -122,56 +122,6 @@ impl KeyLayout {
         Self::plan_multi(std::slice::from_ref(&keys), specs, max_bytes)
     }
 
-    /// Plans a schema-stable fixed-width key layout that always reserves 1 null tag byte per
-    /// column so encoding remains identical across batches regardless of per-batch nullability.
-    pub(crate) fn plan_fixed_nullable(
-        keys: &[FlatVector],
-        specs: &[SortExpr],
-        max_bytes: usize,
-    ) -> Option<Self> {
-        if specs.is_empty() {
-            return None;
-        }
-        let mut cols = Vec::with_capacity(specs.len());
-        let mut offset = 0usize;
-        for (col_idx, (vec, spec)) in keys.iter().zip(specs).enumerate() {
-            let encoding = match vec {
-                FlatVector::Boolean { .. } => ColEncoding::Boolean,
-                FlatVector::Int8 { .. } => ColEncoding::Int8,
-                FlatVector::UInt8 { .. } => ColEncoding::UInt8,
-                FlatVector::Int16 { .. } => ColEncoding::Int16,
-                FlatVector::UInt16 { .. } => ColEncoding::UInt16,
-                FlatVector::Int32 { .. } | FlatVector::Date32 { .. } => ColEncoding::Int32,
-                FlatVector::UInt32 { .. } => ColEncoding::UInt32,
-                FlatVector::Int64 { .. } | FlatVector::TimestampMicros { .. } => ColEncoding::Int64,
-                FlatVector::UInt64 { .. } => ColEncoding::UInt64,
-                FlatVector::Float32 { .. } => ColEncoding::Float32,
-                FlatVector::Float64 { .. } => ColEncoding::Float64,
-                FlatVector::Decimal128 { .. } => ColEncoding::Decimal128,
-                _ => return None,
-            };
-            let width = 1 + encoding.value_bytes();
-            if offset + width > max_bytes {
-                return None;
-            }
-            cols.push(ColKeyLayout {
-                col_index: col_idx,
-                offset,
-                has_nulls: true,
-                asc: spec.asc,
-                nulls_first: spec.nulls_first,
-                encoding,
-            });
-            offset += width;
-        }
-        Some(Self {
-            cols,
-            total_bytes: offset,
-            exact: true,
-            lcp_prefix: Vec::new(),
-        })
-    }
-
     /// Plans a unified normalized sort key layout across multiple batches of flat sort key columns.
     pub fn plan_multi<S: AsRef<[FlatVector]>>(
         batch_keys: &[S],

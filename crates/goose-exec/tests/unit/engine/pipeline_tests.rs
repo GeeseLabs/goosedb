@@ -14,8 +14,6 @@
 
 //! Pipeline execution tests grouped by the layer they exercise.
 
-#[path = "pipeline_tests/copartitioned_join.rs"]
-mod copartitioned_join;
 #[path = "pipeline_tests/decompose.rs"]
 mod decompose;
 #[path = "pipeline_tests/join_build.rs"]
