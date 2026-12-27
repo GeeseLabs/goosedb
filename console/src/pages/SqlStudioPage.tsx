@@ -756,10 +756,11 @@ export function SqlStudioPage({
     jobId: string,
     format: "csv" | "tsv" | "jsonl" | "json",
     view?: ResultViewQuery | null,
+    schema?: FieldDto[],
   ) {
     const hasView = Boolean(view && (view.sort || (view.filters && view.filters.length > 0)));
     try {
-      const blob = await api.exportJobResults(jobId, format, view);
+      const blob = await api.exportJobResults(jobId, format, view, schema);
       downloadBlob(blob, `goose-job-${jobId}${hasView ? "-view" : ""}.${format}`);
       onToast(
         hasView
@@ -778,7 +779,7 @@ export function SqlStudioPage({
         ? activeJob
         : currentTabState.lastSucceeded?.job ?? activeJob;
     if (!exportTarget) return;
-    await handleExportJob(exportTarget.job_id, format, activeResultView);
+    await handleExportJob(exportTarget.job_id, format, activeResultView, exportTarget.schema);
   }
 
   function handleSaveCurrentQuery() {
@@ -1120,7 +1121,7 @@ export function SqlStudioPage({
               onAddCell={notebook.handleAddCell}
               onMoveCell={notebook.handleMoveNotebookCell}
               onDeleteCell={notebook.handleDeleteNotebookCell}
-              onExportCsv={(jobId, view) => void handleExportJob(jobId, "csv", view)}
+              onExportCsv={(jobId, view, schema) => void handleExportJob(jobId, "csv", view, schema)}
               onToast={onToast}
             />
           </div>

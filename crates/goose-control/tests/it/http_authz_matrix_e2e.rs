@@ -75,8 +75,6 @@ async fn route_scope_allowlist() {
             ("GET", "/api/v1/jobs/{}", jobs, 200, ""),
             ("GET", "/api/v1/jobs/{}/profile", jobs, 200, ""),
             ("GET", "/api/v1/jobs/{}/results", jobs, 200, ""),
-            ("POST", "/api/v1/jobs/{}/results", jobs, 200, "{}"),
-            ("POST", "/api/v1/jobs/{}/column-stats", jobs, 200, "{}"),
             ("DELETE", "/api/v1/jobs/{}", jobs, 200, ""),
             ("POST", "/api/v1/uploads?format=csv", &write, 201, "id\n1\n"),
             ("DELETE", "/api/v1/uploads/{}", &write, 204, ""),
@@ -85,8 +83,6 @@ async fn route_scope_allowlist() {
             ("PUT", "/api/v1/workspace", &edit, 409, note),
             ("GET", "/api/v1/tables", &[READ], 200, ""),
             ("GET", "/api/v1/tables/{}", &[READ], 200, ""),
-            ("GET", "/api/v1/tables/{}/sample", &[READ], 200, ""),
-            ("GET", "/api/v1/functions", &[READ], 200, ""),
             ("GET", "/api/v1/local-files", &[READ], 200, ""),
             ("GET", "/api/v1/notebooks", &["notebook:read"], 200, ""),
             ("GET", "/api/v1/notebooks/", &["notebook:read"], 200, ""),
@@ -304,6 +300,15 @@ async fn metadata_permission_does_not_grant_sampling() {
     let sample = http_request("GET", &format!("{table}/sample"), None, &[])
         .await
         .unwrap();
-    assert_eq!(sample.status, 403);
+    assert_eq!(sample.status, 404);
+    let query = http_request(
+        "POST",
+        &format!("{}/api/v1/query", server.url()),
+        Some(br#"{"sql":"SELECT * FROM sample.telemetry.events LIMIT 5"}"#),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(query.status, 403);
     server.stop().await;
 }

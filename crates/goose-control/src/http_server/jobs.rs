@@ -31,7 +31,6 @@ use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
 use crate::jobs::format::JsonWindow;
-use crate::jobs::view::ResultQueryRequest;
 
 fn error(code: u16, message: impl ToString) -> HttpOut {
     let message = goose_io::redact_uri_in_text(&message.to_string());
@@ -78,8 +77,6 @@ struct Window {
     rows: usize,
     index: usize,
     count: usize,
-    total_rows: Option<usize>,
-    source_total_rows: Option<usize>,
     next: Option<(usize, Value)>,
 }
 /// Encodes a result window on a blocking thread.
@@ -132,8 +129,6 @@ fn stream_results(
             index: window.index,
             count: window.count,
             rows: window.rows,
-            total_rows: window.total_rows,
-            source_total_rows: window.source_total_rows,
             next: window.next,
         }),
     )?;
@@ -187,16 +182,6 @@ fn ensure_materialized(record: &JobRecord, subject: &str) -> Result<(), HttpOut>
         ));
     }
     Ok(())
-}
-
-fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(
-    body: &[u8],
-    label: &str,
-) -> Result<T, HttpOut> {
-    if body.is_empty() {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(body).map_err(|e| error(400, format!("Invalid {label} request: {e}")))
 }
 
 fn encode_ascii_json_header<T: serde::Serialize>(value: &T) -> Option<String> {
@@ -317,8 +302,6 @@ async fn results(
         }),
         index: offset / crate::jobs::CHUNK_ROWS,
         count,
-        total_rows: None,
-        source_total_rows: None,
     };
     let manager = control.jobs.clone();
     let source = match spawn_checked("Result fetch failed", move || {
@@ -487,6 +470,10 @@ pub(super) async fn route(
                 if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
                     return HttpOut::error(&ControlError::invalid_request("Invalid cursor"));
                 }
+                let include_internal = req
+                    .query
+                    .get("include_internal")
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
                 let (mut jobs, total) = control.jobs.store.list_before(
                     state,
                     limit + 1,
@@ -494,6 +481,7 @@ pub(super) async fn route(
                     (!control.principal.scopes.contains("cluster:admin"))
                         .then_some(control.principal.subject.as_str()),
                     cursor,
+                    include_internal,
                 );
                 let more = jobs.len() > limit;
                 jobs.truncate(limit);
@@ -531,16 +519,12 @@ pub(super) async fn route(
             Cancel,
             Profile,
             Results,
-            QueryResults,
-            ColumnStats,
         }
         let op = match (req.method.as_str(), segments.next(), segments.next()) {
             ("GET", None, None) => Operation::Status,
             ("DELETE", None, None) => Operation::Cancel,
             ("GET", Some("profile"), None) => Operation::Profile,
             ("GET", Some("results"), None) => Operation::Results,
-            ("POST", Some("results"), None) => Operation::QueryResults,
-            ("POST", Some("column-stats"), None) => Operation::ColumnStats,
             _ => return error(404, "Unknown job route"),
         };
         let durable = control.jobs.options.job_store_tier == crate::JobStoreTier::ObjectStore;
@@ -633,92 +617,6 @@ pub(super) async fn route(
                 }
             }
             Operation::Results => results(req, control, j).await,
-            Operation::QueryResults => query_results(req, control, j).await,
-            Operation::ColumnStats => query_column_stats(req, control, j).await,
         }
-    }
-}
-
-async fn query_results(
-    req: &ParsedHttpRequest,
-    control: &ControlPlane,
-    record: JobRecord,
-) -> HttpOut {
-    if let Err(response) = ensure_materialized(&record, "Results") {
-        return response;
-    }
-    let Some(format) = Format::negotiate(req.headers.get("accept")) else {
-        return error(406, "Unsupported result format");
-    };
-    let query: ResultQueryRequest = match parse_optional_json(&req.body, "result query") {
-        Ok(q) => q,
-        Err(response) => return response,
-    };
-    let source_total_rows = record.total_rows;
-    let manager = control.jobs.clone();
-    let id = record.job_id.clone();
-    let (source, filtered_total, query) =
-        match spawn_checked("Result query task failed", move || {
-            manager
-                .query_view(&record, &query.filters, query.sort.as_ref())
-                .map(|(source, total)| (source, total, query))
-        })
-        .await
-        {
-            Ok(view) => view,
-            Err(e) => return HttpOut::error(&e),
-        };
-    let count = filtered_total.div_ceil(crate::jobs::CHUNK_ROWS);
-    let offset = query.offset.unwrap_or(0).min(filtered_total);
-    let limit = query
-        .limit
-        .unwrap_or(filtered_total)
-        .min(filtered_total.saturating_sub(offset));
-    let end = offset + limit;
-    let window = Window {
-        offset,
-        rows: limit,
-        index: offset / crate::jobs::CHUNK_ROWS,
-        count,
-        total_rows: Some(filtered_total),
-        source_total_rows: Some(source_total_rows),
-        next: (format == Format::Json && end < filtered_total).then(|| {
-            let mut next = query::link(control, format!("/api/v1/jobs/{id}/results"));
-            next["method"] = json!("POST");
-            next["headers"]["Content-Type"] = json!("application/json");
-            next["body"] = json!({"offset": end, "limit": limit.max(1),
-                "filters": query.filters, "sort": query.sort});
-            (end, next)
-        }),
-    };
-    HttpOut::streamed(
-        format.media(),
-        spawn_result_stream(source, format, window),
-        None,
-    )
-}
-
-async fn query_column_stats(
-    req: &ParsedHttpRequest,
-    control: &ControlPlane,
-    record: JobRecord,
-) -> HttpOut {
-    if let Err(response) = ensure_materialized(&record, "Column stats") {
-        return response;
-    }
-    let body: ResultQueryRequest = match parse_optional_json(&req.body, "column-stats") {
-        Ok(b) => b,
-        Err(response) => return response,
-    };
-    let manager = control.jobs.clone();
-    // Sorting and paging do not change statistics for the full filtered result.
-    let filters = body.filters;
-    match spawn_checked("Column stats task failed", move || {
-        manager.column_stats_filtered(&record, &filters)
-    })
-    .await
-    {
-        Ok(stats) => HttpOut::json(200, &stats),
-        Err(e) => HttpOut::error(&e),
     }
 }

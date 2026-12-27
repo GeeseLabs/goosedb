@@ -632,7 +632,7 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
     let body: serde_json::Value = serde_json::from_slice(&disabled_nb.body).unwrap();
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 
-    // 3. Canonical SQL types across JobRecord.schema, GET /api/v1/tables/{name}, and /sample.
+    // 3. Canonical SQL types across JobRecord.schema and GET /api/v1/tables/{name}.
     let typed_schema = goose_ir::Schema::new(vec![
         goose_ir::Field::new("id", goose_ir::DataType::Int64, false),
         goose_ir::Field::new("name", goose_ir::DataType::Utf8, false),
@@ -699,17 +699,6 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
         .map(|c| c["data_type"].as_str().unwrap())
         .collect();
     assert_eq!(desc_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
-
-    let sample_resp = test_request(req("GET", "/api/v1/tables/typed_t/sample"), &control).await;
-    assert_eq!(sample_resp.status, 200);
-    let sample_json: serde_json::Value = serde_json::from_slice(&sample_resp.body).unwrap();
-    let sample_types: Vec<&str> = sample_json["types"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(sample_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
 }
 
 #[tokio::test]

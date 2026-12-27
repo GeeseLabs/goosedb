@@ -170,6 +170,10 @@ async fn test_http_api_and_embedded_console_e2e() {
         ("GET", format!("jobs/{qid}/events")),
         ("POST", format!("jobs/{qid}/cancel")),
         ("GET", format!("jobs/{qid}/column-stats")),
+        ("POST", format!("jobs/{qid}/column-stats")),
+        ("POST", format!("jobs/{qid}/results")),
+        ("GET", "tables/orders/sample".to_owned()),
+        ("GET", "functions".to_owned()),
         ("GET", "cache".to_owned()),
         ("GET", "cache/stats".to_owned()),
         ("GET", "cluster/autoscaler".to_owned()),
@@ -231,6 +235,8 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
 
     for retired in [
         "/api/v1/query",
+        "/api/v1/functions",
+        "/column-stats",
         "/api/v1/explain",
         "/api/v1/pgo",
         "/api/v1/telemetry/summary",
@@ -620,7 +626,7 @@ dataset="tpch""#;
 }
 
 #[tokio::test]
-async fn job_column_stats_computes_exact_full_result_aggregates() {
+async fn sql_summarize_over_retained_result_computes_full_result_aggregates() {
     let control = ControlPlane::new(ControlPlaneConfig::default());
     let http_server = crate::common::TestHttpServer::start(control).await;
     let base = http_server.url();
@@ -643,45 +649,59 @@ async fn job_column_stats_computes_exact_full_result_aggregates() {
     let job: Value = serde_json::from_slice(&submit.body).unwrap();
     let job_id = job["job_id"].as_str().unwrap();
 
-    let stats_resp = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/column-stats"),
-        &json!({}),
+    // Console column stats query: `SUMMARIZE _result` bound via `inputs: { _result: job_id }`.
+    let stats_job = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({
+            "sql": "SUMMARIZE _result",
+            "inputs": { "_result": job_id },
+            "wait_ms": 5000
+        }),
     )
     .await
     .unwrap();
     assert_eq!(
-        stats_resp.status,
+        stats_job.status,
         200,
         "{}",
-        String::from_utf8_lossy(&stats_resp.body)
+        String::from_utf8_lossy(&stats_job.body)
     );
-    let stats: Value = serde_json::from_slice(&stats_resp.body).unwrap();
-    assert_eq!(stats["total_rows"], 2000);
-    let cols = stats["columns"].as_array().unwrap();
-    assert_eq!(cols.len(), 2);
-    // Exact full-result numeric aggregates (not just first page)
-    assert_eq!(cols[0]["name"], "id");
-    assert_eq!(cols[0]["distinct"], 2000);
-    assert_eq!(cols[0]["min"], "0");
-    assert_eq!(cols[0]["max"], "1999");
-    // The average of 0..=1999 is exactly representable and its integer sum is exact.
-    assert_eq!(cols[0]["avg"], json!(999.5));
-    let hist = cols[0]["histogram"].as_array().unwrap();
-    assert_eq!(hist.len(), 12);
-    let hist_sum: u64 = hist.iter().map(|b| b["count"].as_u64().unwrap()).sum();
-    assert_eq!(hist_sum, 2000);
-    // String column has top_values and omits meaningless min/max
-    assert_eq!(cols[1]["name"], "parity");
-    assert_eq!(cols[1]["distinct"], 2);
-    assert!(cols[1].get("min").is_none());
-    assert!(cols[1].get("max").is_none());
-    assert_eq!(cols[1]["top_values"].as_array().unwrap().len(), 2);
+    let stats_meta: Value = serde_json::from_slice(&stats_job.body).unwrap();
+    assert_eq!(stats_meta["state"], "SUCCEEDED", "{stats_meta}");
+    let stats_id = stats_meta["job_id"].as_str().unwrap();
+
+    let rows_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{stats_id}/results?offset=0&limit=500"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows_resp.status, 200);
+    let rows_body: Value = serde_json::from_slice(&rows_resp.body).unwrap();
+    let rows = rows_body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    // SUMMARIZE schema: [column_name, column_type, min, max, approx_unique, avg, std, q25, q50,
+    // q75, count, null_percentage]
+    assert_eq!(rows[0][0], "id");
+    assert_eq!(rows[0][2], "0");
+    assert_eq!(rows[0][3], "1999");
+    assert_eq!(rows[0][5], json!(999.5));
+    assert_eq!(rows[0][10], 2000);
+    assert_eq!(rows[0][11], json!(0.0));
+    assert_eq!(rows[1][0], "parity");
+    assert_eq!(rows[1][2], "even");
+    assert_eq!(rows[1][3], "odd");
+    assert_eq!(rows[1][4], 2);
+    assert!(rows[1][5].is_null());
+    assert_eq!(rows[1][10], 2000);
 
     http_server.stop().await;
 }
 
 #[tokio::test]
-async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
+async fn console_scopeql_result_views_sort_filter_export_and_summarize_over_retained_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let control = ControlPlane::new(ControlPlaneConfig::default())
         .with_job_store(
@@ -695,6 +715,40 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
         .unwrap();
     let http_server = crate::common::TestHttpServer::start(control).await;
     let base = http_server.url();
+
+    let run_derived = |sql: &str, upstream_id: &str, params: Value| {
+        let url = format!("{base}/api/v1/jobs");
+        let body = if params.as_object().is_some_and(|m| !m.is_empty()) {
+            json!({
+                "sql": sql,
+                "inputs": { "_result": upstream_id },
+                "params": params,
+                "wait_ms": 5000
+            })
+        } else {
+            json!({
+                "sql": sql,
+                "inputs": { "_result": upstream_id },
+                "wait_ms": 5000
+            })
+        };
+        async move {
+            let resp = http_post_json(&url, &body).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+            (resp.status, parsed)
+        }
+    };
+
+    let fetch_page = |job_id: &str, offset: usize, limit: usize| {
+        let url = format!("{base}/api/v1/jobs/{job_id}/results?offset={offset}&limit={limit}");
+        async move {
+            let resp = http_request("GET", &url, None, &[("Accept", "application/json")])
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice::<Value>(&resp.body).unwrap()
+        }
+    };
 
     // 300-row dataset spanning multiple pages, with NULLs, decimals, strings, and special column
     // name.
@@ -714,216 +768,174 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        submit.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&submit.body)
-    );
+    assert_eq!(submit.status, 200);
     let job: Value = serde_json::from_slice(&submit.body).unwrap();
     let job_id = job["job_id"].as_str().unwrap();
     assert_eq!(job["total_rows"], 300);
 
-    // 1. Sort descending by `score` (column_index=1) across ALL 300 rows (page 1 only has 50 rows).
-    // Global max is at i=299 (299*10 + 299%7 = 2995); i=300 has score=NULL and MUST sort NULLS
-    // LAST!
-    let sort_desc = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "offset": 0,
-            "limit": 50,
-            "sort": { "column_index": 1, "direction": "desc" },
-            "filters": []
-        }),
+    // 1. Sort DESC NULLS LAST across ALL 300 rows and page via GET /results.
+    let (status, desc_job) = run_derived(
+        "FROM _result ORDER BY \"score\" DESC NULLS LAST",
+        job_id,
+        json!({}),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        sort_desc.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&sort_desc.body)
-    );
-    let desc_body: Value = serde_json::from_slice(&sort_desc.body).unwrap();
-    assert_eq!(desc_body["total_rows"], 300);
-    assert_eq!(desc_body["source_total_rows"], 300);
-    assert_eq!(desc_body["row_count"], 50);
-    let desc_rows = desc_body["rows"].as_array().unwrap();
-    assert_eq!(desc_rows[0][0], 299);
-    assert_eq!(desc_rows[0][1], 2995);
+    .await;
+    assert_eq!(status, 200, "{desc_job}");
+    assert_eq!(desc_job["state"], "SUCCEEDED");
+    assert_eq!(desc_job["total_rows"], 300);
+    let desc_id = desc_job["job_id"].as_str().unwrap();
+    let desc_page = fetch_page(desc_id, 0, 50).await;
+    assert_eq!(desc_page["row_count"], 50);
+    assert_eq!(desc_page["rows"][0][0], 299);
+    assert_eq!(desc_page["rows"][0][1], 2995);
 
-    // Verify NULLS LAST at the tail page of DESC sort (offset=270..300 are the 30 NULL rows).
-    let desc_tail = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "offset": 270,
-            "limit": 50,
-            "sort": { "column_index": 1, "direction": "desc" },
-            "filters": []
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(desc_tail.status, 200);
-    let tail_body: Value = serde_json::from_slice(&desc_tail.body).unwrap();
-    assert_eq!(tail_body["row_count"], 30);
-    for row in tail_body["rows"].as_array().unwrap() {
+    let desc_tail = fetch_page(desc_id, 270, 50).await;
+    assert_eq!(desc_tail["row_count"], 30);
+    for row in desc_tail["rows"].as_array().unwrap() {
         assert!(row[1].is_null(), "expected NULLS LAST in DESC sort: {row}");
     }
 
-    // 2. Verify NULLS LAST in ASC sort too (first row is i=1 -> score=11; tail rows are NULL).
-    let sort_asc = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "offset": 0,
-            "limit": 10,
-            "sort": { "column_index": 1, "direction": "asc" },
-            "filters": []
-        }),
+    // 2. Sort ASC NULLS LAST.
+    let (status, asc_job) = run_derived(
+        "FROM _result ORDER BY \"score\" ASC NULLS LAST",
+        job_id,
+        json!({}),
     )
-    .await
-    .unwrap();
-    assert_eq!(sort_asc.status, 200);
-    let asc_body: Value = serde_json::from_slice(&sort_asc.body).unwrap();
-    assert_eq!(asc_body["rows"][0][0], 1);
-    assert_eq!(asc_body["rows"][0][1], 11);
+    .await;
+    assert_eq!(status, 200);
+    let asc_page = fetch_page(asc_job["job_id"].as_str().unwrap(), 0, 10).await;
+    assert_eq!(asc_page["rows"][0][0], 1);
+    assert_eq!(asc_page["rows"][0][1], 11);
 
-    // 3. Compound filters: case-insensitive `contains` on special-quoted column + numeric `gte` +
-    //    `is_not_null` + DESC sort.
-    let filtered = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "offset": 0,
-            "limit": 100,
-            "sort": { "column_index": 0, "direction": "desc" },
-            "filters": [
-                { "column_index": 2, "op": "contains", "value": "ALPHA-" },
-                { "column_index": 0, "op": "gte", "value": "250" },
-                { "column_index": 1, "op": "is_not_null" }
-            ]
+    // 3. Compound filters: case-insensitive ILIKE on special-quoted column + numeric gte +
+    //    is_not_null + DESC sort.
+    let (status, filtered_job) = run_derived(
+        "FROM _result WHERE \"tag \"\"name\"\"\" ILIKE $p0 ESCAPE '!' AND \"id\" >= $p1 AND \"score\" IS NOT NULL ORDER BY \"id\" DESC NULLS LAST",
+        job_id,
+        json!({
+            "p0": { "type": "STRING", "value": "%ALPHA-%" },
+            "p1": { "type": "INT64", "value": "250" }
         }),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        filtered.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&filtered.body)
-    );
-    let filtered_body: Value = serde_json::from_slice(&filtered.body).unwrap();
-    // Multiples of 3 in 250..=300 excluding multiples of 10:
-    // 252,255,258,261,264,267,273,276,279,282,285,288,291,294,297 -> 15 rows (270 and 300 excluded
-    // as NULL).
-    assert_eq!(filtered_body["total_rows"], 15);
-    assert_eq!(filtered_body["source_total_rows"], 300);
-    let frows = filtered_body["rows"].as_array().unwrap();
+    .await;
+    assert_eq!(status, 200, "{filtered_job}");
+    assert_eq!(filtered_job["state"], "SUCCEEDED");
+    assert_eq!(filtered_job["total_rows"], 15);
+    let fpage = fetch_page(filtered_job["job_id"].as_str().unwrap(), 0, 100).await;
+    let frows = fpage["rows"].as_array().unwrap();
     assert_eq!(frows[0][0], 297);
     assert_eq!(frows[14][0], 252);
 
     // 4. `is_null` filter + decimal `gt` filter.
-    let null_filtered = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "offset": 0,
-            "limit": 100,
-            "filters": [
-                { "column_index": 1, "op": "is_null" },
-                { "column_index": 3, "op": "gt", "value": "100.0" }
-            ]
-        }),
+    let (status, null_job) = run_derived(
+        "FROM _result WHERE \"score\" IS NULL AND \"amount\" > $p0",
+        job_id,
+        json!({ "p0": { "type": "DECIMAL", "value": "100.0" } }),
     )
-    .await
-    .unwrap();
-    assert_eq!(null_filtered.status, 200);
-    let null_body: Value = serde_json::from_slice(&null_filtered.body).unwrap();
-    // i in {210, 220, ..., 300} -> 10 rows (amount = i/2 > 100 => i > 200).
-    assert_eq!(null_body["total_rows"], 10);
+    .await;
+    assert_eq!(status, 200, "{null_job}");
+    assert_eq!(null_job["total_rows"], 10);
 
-    // 5. Export active sorted/filtered view as CSV via POST /results with Accept: text/csv.
-    let csv_body = serde_json::to_vec(&json!({
-        "sort": { "column_index": 0, "direction": "desc" },
-        "filters": [
-            { "column_index": 0, "op": "gte", "value": "298" }
-        ]
-    }))
-    .unwrap();
+    // 5. Export materialized sorted/filtered view as CSV via standard GET /results.
+    let (status, csv_job) = run_derived(
+        "FROM _result WHERE \"id\" >= $p0 ORDER BY \"id\" DESC NULLS LAST",
+        job_id,
+        json!({ "p0": { "type": "INT64", "value": "298" } }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let csv_id = csv_job["job_id"].as_str().unwrap();
     let csv_resp = http_request(
-        "POST",
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        Some(&csv_body),
-        &[("Content-Type", "application/json"), ("Accept", "text/csv")],
+        "GET",
+        &format!("{base}/api/v1/jobs/{csv_id}/results"),
+        None,
+        &[("Accept", "text/csv")],
     )
     .await
     .unwrap();
     assert_eq!(csv_resp.status, 200);
     let csv_text = String::from_utf8(csv_resp.body).unwrap();
     let lines: Vec<&str> = csv_text.lines().collect();
-    assert_eq!(lines.len(), 4); // header + 300, 299, 298
+    assert_eq!(lines.len(), 4);
     assert!(lines[1].starts_with("300,"));
     assert!(lines[2].starts_with("299,"));
     assert!(lines[3].starts_with("298,"));
 
-    // 6. Filtered full-result column stats reflect only matching rows.
-    let stats_resp = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/column-stats"),
+    // 6. Filtered column stats via `FROM _result WHERE ... SUMMARIZE`.
+    let (status, fstats_job) = run_derived(
+        "FROM _result WHERE \"id\" <= $p0 SUMMARIZE",
+        job_id,
+        json!({ "p0": { "type": "INT64", "value": "10" } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{fstats_job}");
+    assert_eq!(fstats_job["state"], "SUCCEEDED");
+    let fstats_page = fetch_page(fstats_job["job_id"].as_str().unwrap(), 0, 50).await;
+    assert_eq!(fstats_page["rows"][0][2], "1");
+    assert_eq!(fstats_page["rows"][0][3], "10");
+    assert_eq!(fstats_page["rows"][0][10], 10);
+
+    // 7. SQL injection attempt in parameter is treated strictly as a literal string.
+    let (status, sqli_job) = run_derived(
+        "FROM _result WHERE \"tag \"\"name\"\"\" = $p0",
+        job_id,
+        json!({ "p0": { "type": "STRING", "value": "x' OR 1=1; DROP TABLE foo; --" } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{sqli_job}");
+    assert_eq!(sqli_job["state"], "SUCCEEDED");
+    assert_eq!(sqli_job["total_rows"], 0);
+
+    // 8. Invalid typed parameter returns crisp HTTP 400.
+    let (bad_status, bad_body) = run_derived(
+        "FROM _result WHERE \"id\" > $p0",
+        job_id,
+        json!({ "p0": { "type": "INT64", "value": "not-a-number" } }),
+    )
+    .await;
+    assert_eq!(bad_status, 400, "{bad_body}");
+    assert_eq!(bad_body["error"]["code"], "invalid_request");
+
+    // 9. Duplicate column names handled cleanly via positional aliases.
+    let dup_submit = http_post_json(
+        &format!("{base}/api/v1/jobs"),
         &json!({
-            "sort": { "column_index": 0, "direction": "desc" },
-            "filters": [
-                { "column_index": 0, "op": "lte", "value": "10" }
-            ]
+            "sql": "SELECT 1 AS x, 100 AS x UNION ALL SELECT 2 AS x, 50 AS x",
+            "wait_ms": 5000
         }),
     )
     .await
     .unwrap();
-    assert_eq!(stats_resp.status, 200);
-    let stats_body: Value = serde_json::from_slice(&stats_resp.body).unwrap();
-    assert_eq!(stats_body["total_rows"], 10);
-    assert_eq!(stats_body["columns"][0]["min"], "1");
-    assert_eq!(stats_body["columns"][0]["max"], "10");
-
-    // 7. Original source job remains untouched and never polluted with extra jobs.
-    let orig = http_request(
-        "GET",
-        &format!("{base}/api/v1/jobs/{job_id}/results?offset=0&limit=5"),
-        None,
-        &[("Accept", "application/json")],
+    assert_eq!(dup_submit.status, 200);
+    let dup_id = serde_json::from_slice::<Value>(&dup_submit.body).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, dup_view) = run_derived(
+        "SELECT _r.\"_c0\" AS \"x\", _r.\"_c1\" AS \"x\" FROM _result AS _r(\"_c0\", \"_c1\") WHERE _r.\"_c1\" > $p0 ORDER BY _r.\"_c0\" DESC NULLS LAST",
+        &dup_id,
+        json!({ "p0": { "type": "INT64", "value": "60" } }),
     )
-    .await
-    .unwrap();
-    assert_eq!(orig.status, 200);
-    let orig_body: Value = serde_json::from_slice(&orig.body).unwrap();
-    assert_eq!(orig_body["rows"][0][0], 1);
+    .await;
+    assert_eq!(status, 200, "{dup_view}");
+    assert_eq!(dup_view["state"], "SUCCEEDED", "{dup_view}");
+    assert_eq!(dup_view["total_rows"], 1);
+    let dup_page = fetch_page(dup_view["job_id"].as_str().unwrap(), 0, 10).await;
+    assert_eq!(dup_page["rows"], json!([[1, 100]]));
 
-    // 8. SQL injection attempt in filter value is treated safely as a literal and never executed.
-    let sqli = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "filters": [
-                { "column_index": 2, "op": "eq", "value": "x' OR 1=1; DROP TABLE foo; --" }
-            ]
-        }),
+    let (status, dup_sum) = run_derived(
+        "SUMMARIZE SELECT _r.\"_c0\" AS \"x\", _r.\"_c1\" AS \"x\" FROM _result AS _r(\"_c0\", \"_c1\") WHERE _r.\"_c1\" > $p0",
+        &dup_id,
+        json!({ "p0": { "type": "INT64", "value": "60" } }),
     )
-    .await
-    .unwrap();
-    assert_eq!(sqli.status, 200);
-    let sqli_body: Value = serde_json::from_slice(&sqli.body).unwrap();
-    assert_eq!(sqli_body["total_rows"], 0);
+    .await;
+    assert_eq!(status, 200, "{dup_sum}");
+    assert_eq!(dup_sum["state"], "SUCCEEDED", "{dup_sum}");
+    let dup_sum_page = fetch_page(dup_sum["job_id"].as_str().unwrap(), 0, 10).await;
+    assert_eq!(dup_sum_page["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(dup_sum_page["rows"][0][10], 1);
 
-    // 9. Invalid typed filter value returns crisp 400 error.
-    let bad = http_post_json(
-        &format!("{base}/api/v1/jobs/{job_id}/results"),
-        &json!({
-            "filters": [
-                { "column_index": 0, "op": "gt", "value": "not-a-number" }
-            ]
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(bad.status, 400);
-
-    // 10. Parquet-spilled job results support full-result sort & filter identically.
+    // 10. Parquet-spilled job results support full-result sort & filter identically via `_result`.
     let spill_submit = http_post_json(
         &format!("{base}/api/v1/jobs"),
         &json!({
@@ -939,57 +951,23 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
     let spill_id = spill_job["job_id"].as_str().unwrap();
     assert!(spill_job["result_uri"].is_string());
 
-    let spill_view = http_post_json(
-        &format!("{base}/api/v1/jobs/{spill_id}/results"),
-        &json!({
-            "offset": 0,
-            "limit": 5,
-            "sort": { "column": "k", "direction": "desc" },
-            "filters": [
-                { "column": "label", "op": "contains", "value": "24" }
-            ]
-        }),
+    let (status, spill_view) = run_derived(
+        "FROM _result WHERE \"label\" ILIKE $p0 ESCAPE '!' ORDER BY \"k\" DESC NULLS LAST",
+        spill_id,
+        json!({ "p0": { "type": "STRING", "value": "%24%" } }),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        spill_view.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&spill_view.body)
-    );
-    let spill_body: Value = serde_json::from_slice(&spill_view.body).unwrap();
-    // Matches: 24, 124, 224, 240..=249 -> 13 rows; global max in DESC is 249.
-    assert_eq!(spill_body["total_rows"], 13);
-    assert_eq!(spill_body["rows"][0][0], 249);
-
-    // 11. Run > MAX_VIEW_CACHE_ENTRIES (20) distinct views on the Parquet-spilled job to exercise
-    //     LRU eviction cleanly.
-    for threshold in 1..=20 {
-        let resp = http_post_json(
-            &format!("{base}/api/v1/jobs/{spill_id}/results"),
-            &json!({
-                "offset": 0,
-                "limit": 3,
-                "sort": { "column": "k", "direction": "asc" },
-                "filters": [
-                    { "column": "k", "op": "gte", "value": threshold.to_string() }
-                ]
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status, 200);
-        let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body["total_rows"], 251 - threshold);
-        assert_eq!(body["rows"][0][0], threshold);
-    }
+    .await;
+    assert_eq!(status, 200, "{spill_view}");
+    assert_eq!(spill_view["state"], "SUCCEEDED");
+    assert_eq!(spill_view["total_rows"], 13);
+    let spill_page = fetch_page(spill_view["job_id"].as_str().unwrap(), 0, 5).await;
+    assert_eq!(spill_page["rows"][0][0], 249);
 
     http_server.stop().await;
 }
 
 #[tokio::test]
-async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() {
+async fn retained_result_inputs_enforce_max_input_rows_and_bytes_guardrails() {
     // 1. Row-limit guardrail: max_input_rows = 50 on a 100-row result returns crisp HTTP 400.
     let control_rows = ControlPlane::new(ControlPlaneConfig::default())
         .with_job_store(
@@ -1019,12 +997,11 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
         .to_owned();
 
     let over_rows = http_post_json(
-        &format!("{base_rows}/api/v1/jobs/{job_id}/results"),
+        &format!("{base_rows}/api/v1/jobs"),
         &json!({
-            "offset": 0,
-            "limit": 10,
-            "sort": { "column": "id", "direction": "desc" },
-            "filters": []
+            "sql": "FROM _result ORDER BY \"id\" DESC NULLS LAST",
+            "inputs": { "_result": job_id },
+            "wait_ms": 5000
         }),
     )
     .await
@@ -1067,11 +1044,12 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
         .to_owned();
 
     let over_bytes = http_post_json(
-        &format!("{base_bytes}/api/v1/jobs/{job_id_b}/results"),
+        &format!("{base_bytes}/api/v1/jobs"),
         &json!({
-            "offset": 0,
-            "limit": 10,
-            "filters": [{ "column": "id", "op": "gt", "value": "10" }]
+            "sql": "FROM _result WHERE \"id\" > $p0",
+            "inputs": { "_result": job_id_b },
+            "params": { "p0": { "type": "INT64", "value": "10" } },
+            "wait_ms": 5000
         }),
     )
     .await
@@ -1084,4 +1062,170 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
         "expected byte limit in error: {msg_b}"
     );
     srv_bytes.stop().await;
+}
+
+#[tokio::test]
+async fn ephemeral_ui_queries_do_not_pollute_jobs_list_or_evict_parent_result() {
+    // Tight cache budget: fits 1 parent result (200 rows × ~120 B ≈ 26 KiB) + small headroom,
+    // strictly smaller than 2 parent-sized results so non-isolated derived views would immediately
+    // evict the parent. MemoryJobStore(4) also proves ephemeral history cannot evict parent jobs.
+    let cache_budget = 36 * 1024;
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(4)),
+            JobOptions {
+                max_inline_result_bytes: cache_budget,
+                max_cached_result_bytes: cache_budget,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let server = crate::common::TestHttpServer::start(control).await;
+    let base = server.url();
+
+    // 1. Ephemeral flag rejects mutations so callers cannot hide writes from GET /api/v1/jobs.
+    let write_ephemeral = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({
+            "sql": "CREATE TABLE blocked_ephemeral_write (x INT)",
+            "ephemeral": true,
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(write_ephemeral.status, 400);
+    let write_err: Value = serde_json::from_slice(&write_ephemeral.body).unwrap();
+    assert_eq!(write_err["error"]["code"], "invalid_request");
+
+    // 2. Submit one real user parent query.
+    let parent_sql = "SELECT CAST(i AS BIGINT) AS id, repeat('x', 100) || CAST(i AS VARCHAR) AS payload FROM range(1, 201) AS t(i)";
+    let parent_resp = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": parent_sql, "wait_ms": 5000 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent_resp.status, 200);
+    let parent: Value = serde_json::from_slice(&parent_resp.body).unwrap();
+    assert_eq!(parent["state"], "SUCCEEDED", "{parent}");
+    assert_eq!(parent["total_rows"], 200);
+    assert!(parent.get("ephemeral").is_none());
+    let parent_id = parent["job_id"].as_str().unwrap().to_owned();
+
+    // 3. Run 5 sorted/filtered `_result` views + 1 `SUMMARIZE _result` with `ephemeral: true`
+    // (exceeding both the 36 KiB result cache budget and the 4-entry terminal job history limit).
+    let derived_queries = [
+        r#"FROM _result ORDER BY "id" DESC NULLS LAST"#,
+        r#"FROM _result ORDER BY "id" ASC NULLS LAST"#,
+        r#"FROM _result WHERE "id" >= 2 ORDER BY "payload" DESC NULLS LAST"#,
+        r#"FROM _result WHERE "id" <= 199 ORDER BY "id" DESC NULLS LAST"#,
+        r#"FROM _result WHERE "id" != 100 ORDER BY "id" ASC NULLS LAST"#,
+        r#"SUMMARIZE _result"#,
+    ];
+    for sql in derived_queries {
+        let resp = http_post_json(
+            &format!("{base}/api/v1/jobs"),
+            &json!({
+                "sql": sql,
+                "inputs": { "_result": parent_id },
+                "wait_ms": 5000,
+                "ephemeral": true
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200, "derived query `{sql}` failed");
+        let rec: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(rec["state"], "SUCCEEDED", "{rec}");
+        assert_eq!(rec["ephemeral"], true);
+        let derived_id = rec["job_id"].as_str().unwrap();
+        let page = http_request(
+            "GET",
+            &format!("{base}/api/v1/jobs/{derived_id}/results?offset=0&limit=3"),
+            None,
+            &[("Accept", "application/json")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.status, 200,
+            "derived result `{sql}` should be readable"
+        );
+    }
+
+    // 4. Default `GET /api/v1/jobs` hides all ephemeral UI helper jobs (and `limit=0` counts
+    //    match).
+    let list_default = http_request("GET", &format!("{base}/api/v1/jobs?limit=50"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(list_default.status, 200);
+    let default_body: Value = serde_json::from_slice(&list_default.body).unwrap();
+    assert_eq!(default_body["total_count"], 1, "{default_body}");
+    assert_eq!(default_body["returned_count"], 1, "{default_body}");
+    assert_eq!(default_body["jobs"][0]["job_id"], parent_id);
+
+    let list_count_only = http_request("GET", &format!("{base}/api/v1/jobs?limit=0"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(list_count_only.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list_count_only.body).unwrap()["total_count"],
+        1
+    );
+
+    // 5. `?include_internal=true` exposes ephemeral jobs (capped to store history without evicting
+    //    parent).
+    let list_internal = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs?limit=50&include_internal=true"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_internal.status, 200);
+    let internal_body: Value = serde_json::from_slice(&list_internal.body).unwrap();
+    assert_eq!(internal_body["total_count"], 5, "{internal_body}");
+    let jobs = internal_body["jobs"].as_array().unwrap();
+    assert!(jobs.iter().any(|j| j["job_id"] == parent_id));
+    assert_eq!(jobs.iter().filter(|j| j["ephemeral"] == true).count(), 4);
+
+    // 6. Parent result is still cached, readable via GET /results, and usable as `_result` input.
+    let parent_page = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{parent_id}/results?offset=0&limit=3"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent_page.status, 200, "parent result must not be evicted");
+    let page_json: Value = serde_json::from_slice(&parent_page.body).unwrap();
+    assert_eq!(page_json["rows"][0][0], 1);
+    assert_eq!(page_json["rows"][2][0], 3);
+
+    // 7. Positive control: a second NON-ephemeral parent-sized query exceeds the 36 KiB budget
+    // and evicts `parent_id`, proving the budget truly fits only 1 parent result + headroom.
+    let second_parent = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": parent_sql, "wait_ms": 5000 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_parent.status, 200);
+    let evicted = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{parent_id}/results?offset=0&limit=1"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        evicted.status, 410,
+        "expected non-ephemeral second result to evict parent under 36 KiB budget"
+    );
+
+    server.stop().await;
 }

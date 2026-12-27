@@ -35,15 +35,9 @@ pub mod results;
 mod results;
 mod runner;
 mod scratch;
-mod stats;
 mod store;
 mod types;
 pub(crate) mod uploads;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub mod view;
-#[cfg(not(feature = "test-utils"))]
-pub(crate) mod view;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -348,6 +342,9 @@ impl JobManager {
             .map_err(|e| ControlError::internal(e.to_string()))?;
             if req.read_only {
                 h.update(b"read_only:1");
+            }
+            if req.ephemeral {
+                h.update(b"ephemeral:1");
             }
             // The label alone cannot distinguish a managed owner named "adhoc".
             let kind = match &req.write_origin {
@@ -750,10 +747,14 @@ impl JobManager {
             }
             ActiveOutput::Durable {
                 force_parquet,
+                ephemeral,
                 attempt: slot,
             } => {
                 let attempt = Arc::new(Mutex::new(DurableAttempt {
-                    writer: self.results.writer(id, &schema, *force_parquet),
+                    writer: self
+                        .results
+                        .writer(id, &schema, *force_parquet)
+                        .ephemeral(*ephemeral),
                     logical_bytes: 0,
                 }));
                 let previous = slot.replace(attempt.clone());
@@ -864,34 +865,6 @@ impl JobManager {
         limit: usize,
     ) -> Result<Vec<Vec<Value>>, results::PageError> {
         self.results.page(r, cursor, limit)
-    }
-
-    pub(crate) fn query_view(
-        &self,
-        r: &JobRecord,
-        filters: &[view::ResultFilterSpec],
-        sort: Option<&view::ResultSortSpec>,
-    ) -> exn::Result<(ResultData, usize), ControlError> {
-        self.results.query_view(
-            r,
-            filters,
-            sort,
-            self.options.max_input_rows,
-            self.options.max_input_bytes,
-        )
-    }
-
-    pub(crate) fn column_stats_filtered(
-        &self,
-        r: &JobRecord,
-        filters: &[view::ResultFilterSpec],
-    ) -> exn::Result<results::JobColumnStats, ControlError> {
-        self.results.column_stats_filtered(
-            r,
-            filters,
-            self.options.max_input_rows,
-            self.options.max_input_bytes,
-        )
     }
 }
 

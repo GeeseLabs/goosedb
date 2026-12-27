@@ -55,6 +55,7 @@ pub(super) enum ActiveOutput {
     Stream(Arc<live::LiveArrow>),
     Durable {
         force_parquet: bool,
+        ephemeral: bool,
         attempt: Option<Arc<Mutex<DurableAttempt>>>,
     },
 }
@@ -280,6 +281,11 @@ impl JobManager {
                     "Session is read-only; only read-only queries are allowed",
                 )
                 .into());
+            }
+            if req.ephemeral && !read_only {
+                return Err(
+                    ControlError::invalid_request("Ephemeral jobs must be read-only").into(),
+                );
             }
             if stream && !read_only {
                 return Err(ControlError::invalid_sql(stream_err_msg).into());
@@ -704,6 +710,7 @@ impl JobManager {
             {
                 active.output = ActiveOutput::Durable {
                     force_parquet: result_mode.is_spill_parquet(),
+                    ephemeral: req.ephemeral,
                     attempt: None,
                 };
             }
@@ -731,8 +738,13 @@ impl JobManager {
                 bytes = attempt.logical_bytes;
                 attempt.writer.finish(&self.results)?
             } else {
-                self.results
-                    .save(id, &q, result_mode.is_spill_parquet(), &flag)?
+                self.results.save_with_ephemeral(
+                    id,
+                    &q,
+                    result_mode.is_spill_parquet(),
+                    req.ephemeral,
+                    &flag,
+                )?
             };
             Ok::<_, exn::Exn<ControlError>>((q, uri, bytes))
         }))

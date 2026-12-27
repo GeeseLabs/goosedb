@@ -3,10 +3,17 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { columnTypeGlyph, fmtNum, formatNumericText } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
+import { computeNumericBoxGeometry, detectConstantColumn, type SummarizeColumnRow } from "../lib/tableSummary";
 import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse, ResultFilterSpec } from "../types";
 
 interface NormalizedColStat extends ColumnQuickStats {
   distinctCapped?: boolean;
+  rawMin?: string;
+  rawMax?: string;
+  std?: number;
+  q25?: number;
+  q50?: number;
+  q75?: number;
 }
 
 function fmtEdge(n: number): string {
@@ -24,15 +31,46 @@ function dtoToStat(dto: ColumnStatsDto): NormalizedColStat {
     nullPct: dto.null_pct,
     distinct: dto.distinct,
     distinctCapped: dto.distinct_capped,
+    rawMin: dto.min,
+    rawMax: dto.max,
     min: dto.min !== undefined ? fmtBound(dto.min) : undefined,
     max: dto.max !== undefined ? fmtBound(dto.max) : undefined,
     avg: dto.avg,
+    std: dto.std,
+    q25: dto.q25,
+    q50: dto.q50,
+    q75: dto.q75,
     histogram: dto.histogram,
     topValues: dto.top_values,
   };
 }
 
-function DistributionChart({ stat }: { stat: NormalizedColStat }) {
+function statToSummarizeRow(col: FieldDto, stat: NormalizedColStat, totalRows: number): SummarizeColumnRow {
+  return {
+    columnName: col.name,
+    columnType: col.data_type,
+    min: stat.rawMin ?? stat.min ?? null,
+    max: stat.rawMax ?? stat.max ?? null,
+    approxUnique: stat.distinct,
+    avg: stat.avg ?? null,
+    std: stat.std ?? null,
+    q25: stat.q25 ?? null,
+    q50: stat.q50 ?? null,
+    q75: stat.q75 ?? null,
+    count: totalRows,
+    nullPercentage: stat.nullPct,
+  };
+}
+
+function DistributionChart({
+  col,
+  stat,
+  totalRows,
+}: {
+  col: FieldDto;
+  stat: NormalizedColStat;
+  totalRows: number;
+}) {
   if (stat.histogram && stat.histogram.length > 0) {
     const maxCount = Math.max(1, ...stat.histogram.map((b) => b.count));
     const width = 100;
@@ -85,7 +123,96 @@ function DistributionChart({ stat }: { stat: NormalizedColStat }) {
       </div>
     );
   }
-  return <div className="col-empty-dist">All NULL</div>;
+  if (totalRows === 0) {
+    return <div className="col-empty-dist">0 rows</div>;
+  }
+  if (stat.nonNull === 0) {
+    return <div className="col-empty-dist">All NULL</div>;
+  }
+
+  const summaryRow = statToSummarizeRow(col, stat, totalRows);
+  const constant = detectConstantColumn(summaryRow);
+  if (constant) {
+    const valText = constant.value !== null ? fmtBound(constant.value) : null;
+    const label = valText !== null ? `constant ${valText}` : "constant";
+    return (
+      <div className="ts-const-dist" title={valText !== null ? `Constant value: ${constant.value}` : "Constant column"}>
+        <span className="ts-const-label">{label}</span>
+      </div>
+    );
+  }
+
+  const geom = computeNumericBoxGeometry(summaryRow);
+  if (geom) {
+    const w = 120;
+    const h = 18;
+    const pad = 4;
+    const innerW = w - pad * 2;
+    const xOf = (pct: number) => pad + (pct / 100) * innerW;
+    const x25 = xOf(geom.q25Pct);
+    const x50 = xOf(geom.q50Pct);
+    const x75 = xOf(geom.q75Pct);
+    const boxX = Math.min(x25, x75);
+    const boxW = Math.max(2, Math.abs(x75 - x25));
+    const tooltip = [
+      stat.min !== undefined ? `min ${stat.min}` : null,
+      stat.q25 !== undefined ? `q25 ${fmtEdge(stat.q25)}` : null,
+      stat.q50 !== undefined ? `median ${fmtEdge(stat.q50)}` : null,
+      stat.q75 !== undefined ? `q75 ${fmtEdge(stat.q75)}` : null,
+      stat.max !== undefined ? `max ${stat.max}` : null,
+      stat.avg !== undefined ? `avg ${fmtEdge(stat.avg)}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <svg
+        className="ts-dist-svg"
+        viewBox={`0 0 ${w} ${h}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`Numeric distribution for ${col.name}`}
+      >
+        <title>{tooltip}</title>
+        <line x1={pad} y1={h / 2} x2={w - pad} y2={h / 2} stroke="var(--border-soft)" strokeWidth="1.5" />
+        <line x1={pad} y1={4} x2={pad} y2={h - 4} stroke="var(--ink-muted)" strokeWidth="1.2" />
+        <line x1={w - pad} y1={4} x2={w - pad} y2={h - 4} stroke="var(--ink-muted)" strokeWidth="1.2" />
+        <rect
+          x={boxX}
+          y={3}
+          width={boxW}
+          height={h - 6}
+          rx={2}
+          fill="var(--accent)"
+          fillOpacity={0.28}
+          stroke="var(--accent)"
+          strokeWidth="1.2"
+        />
+        <line x1={x50} y1={2} x2={x50} y2={h - 2} stroke="var(--accent)" strokeWidth="1.8" />
+        {geom.avgPct !== null && <circle cx={xOf(geom.avgPct)} cy={h / 2} r={2.2} fill="var(--ink)" />}
+      </svg>
+    );
+  }
+
+  const ratio = stat.nonNull > 0 ? Math.max(0, Math.min(100, (stat.distinct / stat.nonNull) * 100)) : 0;
+  const label =
+    ratio >= 99
+      ? "unique"
+      : ratio >= 1
+        ? `${ratio.toFixed(0)}% distinct`
+        : ratio > 0
+          ? "<1% distinct"
+          : "0% distinct";
+  return (
+    <div
+      className="ts-card-bar"
+      title={`~${fmtNum(stat.distinct)} distinct of ${fmtNum(stat.nonNull)} non-null rows (${ratio.toFixed(1)}%)`}
+    >
+      <div className="ts-card-bar-track">
+        <div className="ts-card-bar-fill" style={{ width: `${Math.max(4, ratio)}%` }} />
+      </div>
+      <span className="ts-card-bar-label">{label}</span>
+    </div>
+  );
 }
 
 export function ColumnStatsPanel({
@@ -113,6 +240,10 @@ export function ColumnStatsPanel({
   const [fallbackError, setFallbackError] = useState(false);
 
   const filterKey = useMemo(() => JSON.stringify(filters ?? []), [filters]);
+  const schemaKey = useMemo(
+    () => JSON.stringify(schema.map((f) => [f.name, f.data_type])),
+    [schema],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -120,7 +251,7 @@ export function ColumnStatsPanel({
     setLoading(true);
     setFallbackError(false);
     api
-      .jobColumnStats(jobId, controller.signal, filters)
+      .jobColumnStats(jobId, schema, controller.signal, filters)
       .then((res) => {
         if (!controller.signal.aborted) {
           setServerStats(res);
@@ -134,7 +265,7 @@ export function ColumnStatsPanel({
         }
       });
     return () => controller.abort();
-  }, [jobId, filterKey]);
+  }, [jobId, filterKey, schemaKey]);
 
   const fallbackStats = useMemo(
     () => (serverStats ? [] : computeColumnStats(rows, schema)),
@@ -148,11 +279,12 @@ export function ColumnStatsPanel({
     return fallbackStats;
   }, [serverStats, fallbackStats]);
 
+  const effectiveTotalRows = serverStats ? serverStats.total_rows : rows.length;
   const needle = query.trim().toLowerCase();
   const items = useMemo(
     () =>
       schema
-        .map((col, idx) => ({ col, stat: stats[idx] }))
+        .map((col, idx) => ({ col, idx, stat: stats[idx] }))
         .filter(({ col, stat }) => {
           if (!stat) return false;
           return !needle || col.name.toLowerCase().includes(needle) || col.data_type.toLowerCase().includes(needle);
@@ -202,8 +334,8 @@ export function ColumnStatsPanel({
         {loading && !serverStats && !localCoversAll ? (
           <div className="col-empty-dist py-3 text-center">Computing full-result column stats…</div>
         ) : (
-          items.map(({ col, stat }) => (
-            <div key={col.name} className="col-stat-card">
+          items.map(({ col, idx, stat }) => (
+            <div key={`${idx}:${col.name}`} className="col-stat-card">
               <div className="col-stat-head">
                 <span className="col-type-icon" aria-hidden="true">
                   {columnTypeGlyph(col.data_type)}
@@ -213,7 +345,7 @@ export function ColumnStatsPanel({
                 </span>
                 <span className="col-stat-type">{col.data_type.toLowerCase()}</span>
               </div>
-              <DistributionChart stat={stat} />
+              <DistributionChart col={col} stat={stat} totalRows={effectiveTotalRows} />
               <div className="col-stat-meta">
                 <span>
                   {fmtNum(stat.distinct)}

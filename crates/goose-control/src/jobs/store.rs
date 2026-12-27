@@ -42,10 +42,12 @@ pub trait JobStore: Send + Sync {
         tenant: Option<&str>,
         subject: Option<&str>,
         cursor: Option<&str>,
+        include_internal: bool,
     ) -> (Vec<JobRecord>, usize) {
         let mut rows = self.list(state, usize::MAX);
         rows.retain(|r| {
-            tenant.is_none_or(|id| id == r.tenant_id)
+            (include_internal || !r.ephemeral)
+                && tenant.is_none_or(|id| id == r.tenant_id)
                 && subject.is_none_or(|id| id == r.owner_subject)
         });
         let total = rows.len();
@@ -113,10 +115,13 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
     Ok(())
 }
 
+const MAX_EPHEMERAL_HISTORY: usize = 64;
+
 #[derive(Default)]
 struct MemoryJobs {
     rows: Index,
     completed: VecDeque<String>,
+    completed_ephemeral: VecDeque<String>,
 }
 
 pub struct MemoryJobStore {
@@ -138,14 +143,22 @@ impl MemoryJobStore {
         let prior = jobs.rows.insert(job.job_id.clone(), job.clone());
         let was_evictable = prior.is_some_and(|r| r.state.terminal() && !r.publication_uncertain);
         let is_evictable = job.state.terminal() && !job.publication_uncertain;
+        let (queue, max_history) = if job.ephemeral {
+            (
+                &mut jobs.completed_ephemeral,
+                self.max_terminal_history.min(MAX_EPHEMERAL_HISTORY),
+            )
+        } else {
+            (&mut jobs.completed, self.max_terminal_history)
+        };
         if is_evictable && !was_evictable {
-            jobs.completed.push_back(job.job_id.clone());
-            if jobs.completed.len() > self.max_terminal_history {
-                let oldest = jobs.completed.pop_front().expect("history exceeded limit");
+            queue.push_back(job.job_id.clone());
+            if queue.len() > max_history {
+                let oldest = queue.pop_front().expect("history exceeded limit");
                 jobs.rows.remove(&oldest);
             }
         } else if was_evictable && !is_evictable {
-            jobs.completed.retain(|id| id != &job.job_id);
+            queue.retain(|id| id != &job.job_id);
         }
         Ok(())
     }
@@ -173,14 +186,17 @@ impl JobStore for MemoryJobStore {
         tenant: Option<&str>,
         subject: Option<&str>,
         cursor: Option<&str>,
+        include_internal: bool,
     ) -> (Vec<JobRecord>, usize) {
         let index = &self.jobs.lock().rows;
         let matches = |job: &&JobRecord| {
-            tenant.is_none_or(|id| id == job.tenant_id)
+            (include_internal || !job.ephemeral)
+                && tenant.is_none_or(|id| id == job.tenant_id)
                 && subject.is_none_or(|id| id == job.owner_subject)
                 && state.is_none_or(|s| s == job.state)
         };
-        let total = if state.is_none() && tenant.is_none() && subject.is_none() {
+        let total = if include_internal && state.is_none() && tenant.is_none() && subject.is_none()
+        {
             index.len()
         } else {
             index.values().filter(matches).count()
@@ -494,6 +510,11 @@ impl ObjectStoreJobStore {
 
 impl JobStore for ObjectStoreJobStore {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        // Ephemeral UI helper jobs stay strictly in the local hot cache and never persist to
+        // durable object storage.
+        if job.ephemeral {
+            return self.hot.create(job);
+        }
         // Even without a key, a successor must be able to find an in-flight job by ID.
         let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
         if self
@@ -530,7 +551,7 @@ impl JobStore for ObjectStoreJobStore {
     }
 
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        if !job.state.terminal() {
+        if job.ephemeral || !job.state.terminal() {
             return self.hot.update(job);
         }
         let (winner, error) = match self.publish(job) {
@@ -633,7 +654,9 @@ impl JobStore for ObjectStoreJobStore {
         tenant: Option<&str>,
         subject: Option<&str>,
         cursor: Option<&str>,
+        include_internal: bool,
     ) -> (Vec<JobRecord>, usize) {
-        self.hot.list_before(state, limit, tenant, subject, cursor)
+        self.hot
+            .list_before(state, limit, tenant, subject, cursor, include_internal)
     }
 }

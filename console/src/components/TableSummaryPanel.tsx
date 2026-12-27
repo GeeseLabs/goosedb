@@ -302,6 +302,7 @@ export function TableSummaryPanel({
             sql,
             workspace: wsTrim ? wsTrim : undefined,
             wait_ms: 0,
+            ephemeral: true,
           },
           controller.signal,
         );

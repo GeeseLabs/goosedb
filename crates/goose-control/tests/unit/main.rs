@@ -41,7 +41,6 @@ mod http_server_query;
 mod jobs;
 mod jobs_live;
 mod jobs_results;
-mod jobs_view;
 mod local_admission;
 mod metrics;
 mod notebooks;

@@ -68,8 +68,6 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("DELETE", "/api/v1/jobs/{}", Route::Jobs),
     ("GET", "/api/v1/jobs/{}/profile", Route::Jobs),
     ("GET", "/api/v1/jobs/{}/results", Route::Jobs),
-    ("POST", "/api/v1/jobs/{}/results", Route::Jobs),
-    ("POST", "/api/v1/jobs/{}/column-stats", Route::Jobs),
     ("POST", uploads::PATH, Route::Upload),
     ("DELETE", "/api/v1/uploads/{}", Route::Upload),
     ("POST", "/api/v1/workspaces/validate", Route::Validate),
@@ -77,8 +75,6 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("PUT", "/api/v1/workspace", Route::EditWorkspace),
     ("GET", "/api/v1/tables", Route::Discovery),
     ("GET", "/api/v1/tables/{}", Route::Discovery),
-    ("GET", "/api/v1/tables/{}/sample", Route::Discovery),
-    ("GET", "/api/v1/functions", Route::Discovery),
     ("GET", "/api/v1/local-files", Route::Discovery),
     ("GET", "/api/v1/notebooks", Route::NotebookRead),
     ("GET", "/api/v1/notebooks/", Route::NotebookRead),
@@ -475,8 +471,6 @@ async fn route_authorized_request(
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
     ) || (req.path == "/api/v1/cluster/reload" && !req.body.is_empty())
-        || (req.path.starts_with("/api/v1/jobs/")
-            && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
             && internal
             && (req.path.ends_with("/drain") || req.path.ends_with("/undrain")));
