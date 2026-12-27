@@ -2845,31 +2845,28 @@ LIMIT 100
 WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ ProjectExec
-│     └─ HashJoinExec (Inner): on=[i_brand_id = brand_id, i_category_id = category_id, i_class_id = class_id], pruned_cols=(1+0), build=right
-│        ├─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│        └─ ProjectExec
-│           └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│              ├─ ProjectExec
-│              │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│              │     ├─ HashAggExec (Single): keys=[brand_id, class_id, category_id], aggs=[]
-│              │     │  └─ ProjectExec
-│              │     │     └─ HashJoinExec (LeftSemi): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│              │     │        ├─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│              │     │        │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
-│              │     │        │  └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│              │     │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│              │     └─ HashAggExec (Single): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│              │        └─ HashJoinExec (LeftSemi): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│              │           ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│              │           │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
-│              │           │  └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│              │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│              └─ HashAggExec (Single): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                 └─ HashJoinExec (RightSemi): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
-│                    ├─ HashJoinExec (LeftSemi): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-│                    │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
-│                    │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                    └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│     └─ HashJoinExec (Inner): on=[brand_id = i_brand_id, category_id = i_category_id, class_id = i_class_id], pruned_cols=(0+1), build=right
+│        ├─ ProjectExec
+│        │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│        │     ├─ HashAggExec (Single): keys=[brand_id, class_id, category_id], aggs=[]
+│        │     │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│        │     │     ├─ ProjectExec
+│        │     │     │  └─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│        │     │     │     ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│        │     │     │     │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
+│        │     │     │     │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│        │     │     │     └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│        │     │     └─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│        │     │        ├─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│        │     │        │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
+│        │     │        │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│        │     │        └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│        │     └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│        │        ├─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│        │        │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
+│        │        │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│        │        └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│        └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
 ├─ SharedCteExec 2:
 │  └─ ProjectExec
 │     └─ HashAggExec (Single): keys=[], aggs=[AVG((CAST(quantity AS Decimal(19,0)) * list_price))]
@@ -2940,45 +2937,38 @@ WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ ShuffleExchangeExec: Broadcast
 │     └─ ProjectExec
-│        └─ HashJoinExec (Inner): on=[i_brand_id = brand_id, i_category_id = category_id, i_class_id = class_id], pruned_cols=(1+0), build=right
-│           ├─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 4)
-│           │  └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│           └─ ProjectExec
-│              └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│                 ├─ ProjectExec
-│                 │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│                 │     ├─ HashAggExec (Final): keys=[brand_id, class_id, category_id], aggs=[]
-│                 │     │  └─ ShuffleExchangeExec: Hash([brand_id, class_id, category_id], 4)
-│                 │     │     └─ HashAggExec (Partial): keys=[brand_id, class_id, category_id], aggs=[]
-│                 │     │        └─ ProjectExec
-│                 │     │           └─ HashJoinExec (LeftSemi): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│                 │     │              ├─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│                 │     │              │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
-│                 │     │              │  └─ ShuffleExchangeExec: Broadcast
-│                 │     │              │     └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│                 │     │              └─ ShuffleExchangeExec: Broadcast
-│                 │     │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                 │     └─ HashAggExec (Final): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                 │        └─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 4)
-│                 │           └─ HashAggExec (Partial): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                 │              └─ HashJoinExec (LeftSemi): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│                 │                 ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│                 │                 │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
-│                 │                 │  └─ ShuffleExchangeExec: Broadcast
-│                 │                 │     └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│                 │                 └─ ShuffleExchangeExec: Broadcast
-│                 │                    └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                 └─ HashAggExec (Final): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                    └─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 4)
-│                       └─ HashAggExec (Partial): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                          └─ HashJoinExec (RightSemi): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
-│                             ├─ ShuffleExchangeExec: Hash([ws_item_sk], 4)
-│                             │  └─ HashJoinExec (LeftSemi): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-│                             │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
-│                             │     └─ ShuffleExchangeExec: Broadcast
-│                             │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                             └─ ShuffleExchangeExec: Hash([i_item_sk], 4)
-│                                └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│        └─ HashJoinExec (Inner): on=[brand_id = i_brand_id, category_id = i_category_id, class_id = i_class_id], pruned_cols=(0+1), build=right
+│           ├─ ProjectExec
+│           │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│           │     ├─ HashAggExec (Single): keys=[brand_id, class_id, category_id], aggs=[]
+│           │     │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│           │     │     ├─ ShuffleExchangeExec: Hash([brand_id, category_id, class_id], 4)
+│           │     │     │  └─ ProjectExec
+│           │     │     │     └─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │     │     │        ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │     │     │        │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
+│           │     │     │        │  └─ ShuffleExchangeExec: Broadcast
+│           │     │     │        │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │     │     │        └─ ShuffleExchangeExec: Broadcast
+│           │     │     │           └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           │     │     └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 4)
+│           │     │        └─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │     │           ├─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │     │           │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
+│           │     │           │  └─ ShuffleExchangeExec: Broadcast
+│           │     │           │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │     │           └─ ShuffleExchangeExec: Broadcast
+│           │     │              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           │     └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 4)
+│           │        └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │           ├─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │           │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
+│           │           │  └─ ShuffleExchangeExec: Broadcast
+│           │           │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │           └─ ShuffleExchangeExec: Broadcast
+│           │              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 4)
+│              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
 ├─ SharedCteExec 2:
 │  └─ ShuffleExchangeExec: Broadcast
 │     └─ ProjectExec
@@ -3072,45 +3062,40 @@ WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ ShuffleExchangeExec: Hash([ss_item_sk], 16)
 │     └─ ProjectExec
-│        └─ HashJoinExec (Inner): on=[i_brand_id = brand_id, i_category_id = category_id, i_class_id = class_id], pruned_cols=(1+0), build=right
-│           ├─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 16)
-│           │  └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│           └─ ProjectExec
-│              └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│                 ├─ ProjectExec
-│                 │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
-│                 │     ├─ HashAggExec (Final): keys=[brand_id, class_id, category_id], aggs=[]
-│                 │     │  └─ ShuffleExchangeExec: Hash([brand_id, class_id, category_id], 16)
-│                 │     │     └─ HashAggExec (Partial): keys=[brand_id, class_id, category_id], aggs=[]
-│                 │     │        └─ ProjectExec
-│                 │     │           └─ HashJoinExec (LeftSemi): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│                 │     │              ├─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│                 │     │              │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
-│                 │     │              │  └─ ShuffleExchangeExec: Broadcast
-│                 │     │              │     └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│                 │     │              └─ ShuffleExchangeExec: Broadcast
-│                 │     │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                 │     └─ HashAggExec (Final): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                 │        └─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 16)
-│                 │           └─ HashAggExec (Partial): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                 │              └─ HashJoinExec (LeftSemi): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│                 │                 ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(1+3), build=right
-│                 │                 │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
-│                 │                 │  └─ ShuffleExchangeExec: Broadcast
-│                 │                 │     └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
-│                 │                 └─ ShuffleExchangeExec: Broadcast
-│                 │                    └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                 └─ HashAggExec (Final): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                    └─ ShuffleExchangeExec: Hash([i_brand_id, i_class_id, i_category_id], 16)
-│                       └─ HashAggExec (Partial): keys=[i_brand_id, i_class_id, i_category_id], aggs=[]
-│                          └─ HashJoinExec (RightSemi): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
-│                             ├─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
-│                             │  └─ HashJoinExec (LeftSemi): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-│                             │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
-│                             │     └─ ShuffleExchangeExec: Broadcast
-│                             │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
-│                             └─ ShuffleExchangeExec: Hash([i_item_sk], 16)
-│                                └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│        └─ HashJoinExec (Inner): on=[brand_id = i_brand_id, category_id = i_category_id, class_id = i_class_id], pruned_cols=(0+1), build=right
+│           ├─ ProjectExec
+│           │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│           │     ├─ HashAggExec (Single): keys=[brand_id, class_id, category_id], aggs=[]
+│           │     │  └─ HashJoinExec (LeftSemi): on=[brand_id IS NOT DISTINCT FROM i_brand_id, category_id IS NOT DISTINCT FROM i_category_id, class_id IS NOT DISTINCT FROM i_class_id], build=right
+│           │     │     ├─ ShuffleExchangeExec: Hash([brand_id, category_id, class_id], 16)
+│           │     │     │  └─ ProjectExec
+│           │     │     │     └─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │     │     │        ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │     │     │        │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk]
+│           │     │     │        │  └─ ShuffleExchangeExec: Broadcast
+│           │     │     │        │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │     │     │        └─ ShuffleExchangeExec: Broadcast
+│           │     │     │           └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           │     │     └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 16)
+│           │     │        └─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │     │           ├─ ShuffleExchangeExec: Hash([cs_item_sk], 16)
+│           │     │           │  └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │     │           │     ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk]
+│           │     │           │     └─ ShuffleExchangeExec: Broadcast
+│           │     │           │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │     │           └─ ShuffleExchangeExec: Hash([i_item_sk], 16)
+│           │     │              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           │     └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 16)
+│           │        └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(0+3), build=right
+│           │           ├─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
+│           │           │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
+│           │           │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk]
+│           │           │     └─ ShuffleExchangeExec: Broadcast
+│           │           │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year BETWEEN 1999 AND 2001)]
+│           │           └─ ShuffleExchangeExec: Hash([i_item_sk], 16)
+│           │              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
+│           └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id], 16)
+│              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_class_id, i_category_id]
 ├─ SharedCteExec 2:
 │  └─ ShuffleExchangeExec: Broadcast
 │     └─ ProjectExec
@@ -6576,17 +6561,14 @@ WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ ProjectExec
 │     └─ FilterExec
-│        └─ HashAggExec (Final): keys=[w_warehouse_name, w_warehouse_sk, i_item_sk, d_moy], aggs=[STDDEV_SAMP(inv_quantity_on_hand), AVG(inv_quantity_on_hand)]
-│           └─ ProjectExec
-│              └─ HashJoinExec (Inner): on=[inv_warehouse_sk = w_warehouse_sk], pruned_cols=(9+2), build=right
-│                 ├─ ProjectExec
-│                 │  └─ HashJoinExec (Inner): on=[inv_item_sk = i_item_sk], pruned_cols=(9+1), build=right
-│                 │     ├─ HashAggExec (Partial): keys=[inv_item_sk, inv_warehouse_sk, d_moy], aggs=[STDDEV_SAMP(inv_quantity_on_hand), AVG(inv_quantity_on_hand)]
-│                 │     │  └─ HashJoinExec (Inner): on=[inv_date_sk = d_date_sk], pruned_cols=(3+1), build=right
-│                 │     │     ├─ MorselScanExec: inventory projection=[*]
-│                 │     │     └─ MorselScanExec: date_dim projection=[d_date_sk, d_moy], filters=[(d_moy >= 1), (d_moy <= 2), (d_year = 2001), (d_moy IN (1, 2))]
-│                 │     └─ MorselScanExec: item projection=[i_item_sk]
-│                 └─ MorselScanExec: warehouse projection=[w_warehouse_sk, w_warehouse_name]
+│        └─ HashAggExec (Single): keys=[w_warehouse_name, w_warehouse_sk, i_item_sk, d_moy], aggs=[STDDEV_SAMP(inv_quantity_on_hand), AVG(inv_quantity_on_hand)]
+│           └─ HashJoinExec (Inner): on=[inv_warehouse_sk = w_warehouse_sk], pruned_cols=(3+2), build=right
+│              ├─ HashJoinExec (Inner): on=[inv_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+│              │  ├─ HashJoinExec (Inner): on=[inv_date_sk = d_date_sk], pruned_cols=(3+1), build=right
+│              │  │  ├─ MorselScanExec: inventory projection=[*]
+│              │  │  └─ MorselScanExec: date_dim projection=[d_date_sk, d_moy], filters=[(d_moy >= 1), (d_moy <= 2), (d_year = 2001), (d_moy IN (1, 2))]
+│              │  └─ MorselScanExec: item projection=[i_item_sk]
+│              └─ MorselScanExec: warehouse projection=[w_warehouse_sk, w_warehouse_name]
 └─ Body:
    └─ SortExec: [wsk1 ASC NULLS FIRST, isk1 ASC NULLS FIRST, dmoy1 ASC NULLS FIRST, mean1 ASC NULLS FIRST, cov1 ASC NULLS FIRST, d_moy ASC NULLS FIRST, mean ASC NULLS FIRST, cov ASC NULLS FIRST]
       └─ ProjectExec
@@ -13592,23 +13574,19 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC
                ├─ ProjectExec
                │  └─ HashJoinExec (Left): on=[s_store_sk = s_store_sk], pruned_cols=(3+2), build=right
                │     ├─ ProjectExec
-               │     │  └─ HashAggExec (Final): keys=[s_store_sk], aggs=[SUM(ss_ext_sales_price), SUM(ss_net_profit)]
-               │     │     └─ ProjectExec
-               │     │        └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+1), build=right
-               │     │           ├─ HashAggExec (Partial): keys=[ss_store_sk], aggs=[SUM(ss_ext_sales_price), SUM(ss_net_profit)]
-               │     │           │  └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-               │     │           │     ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_store_sk, ss_ext_sales_price, ss_net_profit]
-               │     │           │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
-               │     │           └─ MorselScanExec: store projection=[s_store_sk]
+               │     │  └─ HashAggExec (Single): keys=[s_store_sk], aggs=[SUM(ss_ext_sales_price), SUM(ss_net_profit)]
+               │     │     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+1), build=right
+               │     │        ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+               │     │        │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_store_sk, ss_ext_sales_price, ss_net_profit]
+               │     │        │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
+               │     │        └─ MorselScanExec: store projection=[s_store_sk]
                │     └─ ProjectExec
-               │        └─ HashAggExec (Final): keys=[s_store_sk], aggs=[SUM(sr_return_amt), SUM(sr_net_loss)]
-               │           └─ ProjectExec
-               │              └─ HashJoinExec (Inner): on=[sr_store_sk = s_store_sk], pruned_cols=(2+1), build=right
-               │                 ├─ HashAggExec (Partial): keys=[sr_store_sk], aggs=[SUM(sr_return_amt), SUM(sr_net_loss)]
-               │                 │  └─ HashJoinExec (Inner): on=[sr_returned_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-               │                 │     ├─ MorselScanExec: store_returns projection=[sr_returned_date_sk, sr_store_sk, sr_return_amt, sr_net_loss]
-               │                 │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
-               │                 └─ MorselScanExec: store projection=[s_store_sk]
+               │        └─ HashAggExec (Single): keys=[s_store_sk], aggs=[SUM(sr_return_amt), SUM(sr_net_loss)]
+               │           └─ HashJoinExec (Inner): on=[sr_store_sk = s_store_sk], pruned_cols=(2+1), build=right
+               │              ├─ HashJoinExec (Inner): on=[sr_returned_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+               │              │  ├─ MorselScanExec: store_returns projection=[sr_returned_date_sk, sr_store_sk, sr_return_amt, sr_net_loss]
+               │              │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
+               │              └─ MorselScanExec: store projection=[s_store_sk]
                ├─ ProjectExec
                │  └─ HashJoinExec (Cross): on=[], build=right
                │     ├─ ProjectExec
@@ -13624,14 +13602,12 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC
                └─ ProjectExec
                   └─ HashJoinExec (Left): on=[wp_web_page_sk = wp_web_page_sk], pruned_cols=(3+2), build=right
                      ├─ ProjectExec
-                     │  └─ HashAggExec (Final): keys=[wp_web_page_sk], aggs=[SUM(ws_ext_sales_price), SUM(ws_net_profit)]
-                     │     └─ ProjectExec
-                     │        └─ HashJoinExec (Inner): on=[ws_web_page_sk = wp_web_page_sk], pruned_cols=(2+1), build=right
-                     │           ├─ HashAggExec (Partial): keys=[ws_web_page_sk], aggs=[SUM(ws_ext_sales_price), SUM(ws_net_profit)]
-                     │           │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-                     │           │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_page_sk, ws_ext_sales_price, ws_net_profit]
-                     │           │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
-                     │           └─ MorselScanExec: web_page projection=[wp_web_page_sk]
+                     │  └─ HashAggExec (Single): keys=[wp_web_page_sk], aggs=[SUM(ws_ext_sales_price), SUM(ws_net_profit)]
+                     │     └─ HashJoinExec (Inner): on=[ws_web_page_sk = wp_web_page_sk], pruned_cols=(2+1), build=right
+                     │        ├─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                     │        │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_page_sk, ws_ext_sales_price, ws_net_profit]
+                     │        │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-22')]
+                     │        └─ MorselScanExec: web_page projection=[wp_web_page_sk]
                      └─ ProjectExec
                         └─ HashAggExec (Single): keys=[wp_web_page_sk], aggs=[SUM(wr_return_amt), SUM(wr_net_loss)]
                            └─ HashJoinExec (Inner): on=[wr_web_page_sk = wp_web_page_sk], pruned_cols=(2+1), build=right

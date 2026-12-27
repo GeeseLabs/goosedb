@@ -834,7 +834,7 @@ impl TableSource for StatsOnlyTable {
 }
 
 #[test]
-fn single_node_q10_wide_dim_pushes_eager_partial_and_preserves_negative_guards() {
+fn single_node_wide_dim_pushes_eager_partial_only_when_probes_outweigh_regrouping() {
     let fact_schema = Schema::new(vec![
         Field::new("o_custkey", DataType::Int64, false),
         Field::new("rev", DataType::Decimal(18, 2), false),
@@ -910,30 +910,32 @@ fn single_node_q10_wide_dim_pushes_eager_partial_and_preserves_negative_guards()
         ndvs: vec![("c_custkey", 150_000)],
     });
 
-    // 1. Q10 positive case: 300,000 fact rows -> 50,000 distinct `o_custkey` before wide `customer`
-    //    join MUST push `HashAgg(Partial)` below `HashJoin` on single-node (`workers = 1`), for
-    //    both full 7-column wide `GROUP BY` and narrower 2-column `GROUP BY`.
-    let q10_fact: Arc<dyn TableSource> = Arc::new(StatsOnlyTable {
-        name: "fact_ord",
-        schema: fact_schema.clone(),
-        rows: 300_000,
-        bytes: 300_000 * 24,
-        ndvs: vec![("o_custkey", 50_000)],
-    });
-    let q10_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
-        ("fact_ord".into(), q10_fact),
-        ("wide_cust".into(), Arc::clone(&cust_src)),
-    ]);
-    for narrow_group in [false, true] {
-        let logical = make_logical_q10(narrow_group);
-        let phys = PhysicalPlanner::new(&cfg, &q10_cat)
-            .plan_for_workers(&logical, 1)
-            .unwrap();
-        let tree = phys.display_tree();
-        assert!(
-            tree.contains("HashAggExec (Partial)") && tree.contains("HashAggExec (Final)"),
-            "Q10 (narrow_group={narrow_group}) should push eager Partial+Final below wide customer join:\n{tree}"
-        );
+    // 1. GROUP BY keeps the join key, so one table above the join already forms the same 50,000
+    //    groups. Six rows per key save too few probes to pay for a second table over the wide rows;
+    //    six hundred do.
+    for (rows, push) in [(300_000, false), (30_000_000, true)] {
+        let fact: Arc<dyn TableSource> = Arc::new(StatsOnlyTable {
+            name: "fact_ord",
+            schema: fact_schema.clone(),
+            rows,
+            bytes: rows * 24,
+            ndvs: vec![("o_custkey", 50_000)],
+        });
+        let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+            ("fact_ord".into(), fact),
+            ("wide_cust".into(), Arc::clone(&cust_src)),
+        ]);
+        for narrow_group in [false, true] {
+            let tree = PhysicalPlanner::new(&cfg, &catalog)
+                .plan_for_workers(&make_logical_q10(narrow_group), 1)
+                .unwrap()
+                .display_tree();
+            assert_eq!(
+                tree.contains("HashAggExec (Partial)"),
+                push,
+                "rows={rows} narrow_group={narrow_group}:\n{tree}"
+            );
+        }
     }
 
     // 2. Negative guard (<10% reduction): 300,000 fact rows with 285,000 distinct keys MUST decline

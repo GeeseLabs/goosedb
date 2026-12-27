@@ -14,6 +14,7 @@
 
 //! Shrink highly repetitive inputs before materializing a null-safe `LeftSemi` intersection.
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::JoinKind;
@@ -21,15 +22,23 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
+use goose_ir::properties::column_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::stats::reduction::CACHED_DIMENSION_ROWS;
+use goose_ir::stats::reduction::ReductionInput;
+use goose_ir::stats::reduction::bare;
+use goose_ir::stats::reduction::filter_input;
+use goose_ir::stats::reduction::key_ndv;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::column_id;
 use crate::support::bindings::is_positional_distinct_aggregate;
 
 pub struct IntersectInputs;
@@ -54,6 +63,59 @@ fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
     })
 }
 
+/// Whether some join below `plan` repeats rows only because of a side that supplies no output.
+/// Grouping that side by its join keys first removes the same duplicates while hashing fewer
+/// rows and narrower keys, and leaves the join itself less to probe.
+fn reduces_below_join(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> bool {
+    fn visit(plan: &LogicalPlan, output: &[ColumnId], stats: &dyn StatisticsProvider) -> bool {
+        let (
+            join @ LogicalPlan::Join {
+                left,
+                right,
+                kind: JoinKind::Regular(JoinType::Inner),
+                ..
+            },
+            _,
+        ) = filter_input(plan)
+        else {
+            return false;
+        };
+        let (on, _) = join.equi_keys();
+        [(left, true), (right, false)]
+            .into_iter()
+            .any(|(side, is_left)| {
+                let schema = side.schema_ref();
+                if output.iter().any(|&id| schema.index_of_id(id).is_some()) {
+                    return visit(side, output, stats);
+                }
+                let rows = estimate_cardinality(side, Some(stats)).est_rows;
+                let keys = on.iter().try_fold(1.0, |keys, (l, r)| {
+                    let key = bare(if is_left { l } else { r })?;
+                    Some(keys * key_ndv(side.as_ref(), key, stats)? as f64)
+                });
+                rows > CACHED_DIMENSION_ROWS as f64 && keys.is_some_and(|keys| rows > 2.0 * keys)
+            })
+    }
+    let mut node = plan;
+    let mut output: Vec<_> = plan.schema_ref().fields.iter().map(col_ref).collect();
+    while let LogicalPlan::Project {
+        input,
+        exprs,
+        schema,
+    } = node
+    {
+        for e in &mut output {
+            let Some(source) = column_slot(e, schema).and_then(|i| exprs.get(i)) else {
+                return false;
+            };
+            *e = source.clone();
+        }
+        node = input;
+    }
+    let ids: Option<Vec<_>> = output.iter().map(column_id).collect();
+    ids.is_some_and(|ids| visit(node, &ids, stats))
+}
+
 fn try_shrink_input(input: &mut LogicalPlan, stats: &dyn StatisticsProvider) -> bool {
     if matches!(
         input,
@@ -76,7 +138,9 @@ fn try_shrink_input(input: &mut LogicalPlan, stats: &dyn StatisticsProvider) -> 
     };
     // A separate hash pass must at least halve the rows retained and
     // rehashed by the semi join. Unknown domains keep the old plan.
-    if estimate_cardinality(input, Some(stats)).est_rows > 2.0 * groups as f64 {
+    if estimate_cardinality(input, Some(stats)).est_rows > 2.0 * groups as f64
+        && !reduces_below_join(input, stats)
+    {
         *input = LogicalPlan::distinct(input.take());
         true
     } else {

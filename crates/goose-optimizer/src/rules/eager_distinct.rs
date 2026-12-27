@@ -34,7 +34,6 @@
 
 use std::collections::HashSet;
 
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -44,7 +43,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
-use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::join_condition;
@@ -54,10 +52,14 @@ use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
 use goose_ir::split_join_condition;
-use goose_ir::stats::cardinality::DEFAULT_BASE_ROWS;
-use goose_ir::stats::estimate_predicate_selectivity;
-use goose_ir::stats::literal_domain;
-use goose_ir::stats::scan_cardinality;
+use goose_ir::stats::reduction::bare;
+use goose_ir::stats::reduction::base_rows;
+use goose_ir::stats::reduction::composite_key_ndv;
+use goose_ir::stats::reduction::distinct_is_cheaper;
+use goose_ir::stats::reduction::key_ndv;
+use goose_ir::stats::reduction::selectivity;
+use goose_ir::stats::reduction::surviving_groups;
+use goose_ir::stats::reduction::unfiltered_dimension;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
@@ -217,13 +219,6 @@ impl OptimizerRule for EagerDistinctPushdown {
     }
 }
 
-fn bare(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Column { name, .. } => Some(name.as_str()),
-        _ => None,
-    }
-}
-
 fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
     expr.is_deterministic_scalar() && only_uses_schema(expr, schema, false) && total(expr, schema)
 }
@@ -252,27 +247,6 @@ fn only_uses_schema(expr: &Expr, schema: &Schema, require_column: bool) -> bool 
     (!require_column || has_column) && !invalid
 }
 
-fn plan_has_filter_or_reduction(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::TableScan(spec) => !spec.filters.is_empty() || spec.limit.is_some(),
-        LogicalPlan::Values { .. } => false,
-        LogicalPlan::Window {
-            partition_limit: Some(_),
-            ..
-        } => true,
-        LogicalPlan::Unnest { input, .. }
-        | LogicalPlan::Window { input, .. }
-        | LogicalPlan::WithCtes { body: input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Project { input, .. } => plan_has_filter_or_reduction(input),
-        LogicalPlan::Union { inputs, .. } => inputs.iter().any(plan_has_filter_or_reduction),
-        _ => true,
-    }
-}
-
-/// An unfiltered dimension may itself be a tree of inner equi-joins after join
-/// reordering. Its duplicate matches can still repeat fact rows, which the outer
-/// `Aggregate` removes.
 fn is_single_table_dimension(mut plan: &LogicalPlan) -> bool {
     loop {
         match plan {
@@ -281,299 +255,6 @@ fn is_single_table_dimension(mut plan: &LogicalPlan) -> bool {
             _ => return false,
         }
     }
-}
-
-fn unfiltered_dimension(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Regular(JoinType::Inner),
-            condition,
-            ..
-        } => {
-            let (on, residual) =
-                split_join_condition(condition.as_ref(), &left.schema(), &right.schema());
-            residual.is_none()
-                && !on.is_empty()
-                && on
-                    .iter()
-                    .all(|(l, r)| bare(l).is_some() && bare(r).is_some())
-                && unfiltered_dimension(left)
-                && unfiltered_dimension(right)
-        }
-        LogicalPlan::Project { input, .. } => unfiltered_dimension(input),
-        _ => !plan_has_filter_or_reduction(plan),
-    }
-}
-
-fn split_equality_rows(
-    filters: &[Expr],
-    table: &str,
-    stats: &dyn StatisticsProvider,
-) -> Option<f64> {
-    let [
-        Expr::BinaryExpr {
-            left,
-            op: BinaryOp::Eq,
-            right,
-            ..
-        },
-    ] = filters
-    else {
-        return None;
-    };
-    match (left.as_ref(), right.as_ref()) {
-        (Expr::Column { name, .. }, Expr::Literal(v))
-        | (Expr::Literal(v), Expr::Column { name, .. }) => stats.equality_rows(table, name, v),
-        _ => None,
-    }
-}
-
-fn scan_rows(
-    spec: &TableScanSpec,
-    stats: &dyn StatisticsProvider,
-    fallback: Option<f64>,
-) -> Option<goose_ir::stats::CardinalityEstimate> {
-    let matching = split_equality_rows(&spec.filters, &spec.table_name, stats);
-    scan_cardinality(spec, &spec.filters, Some(stats), matching, fallback)
-        .map(goose_ir::stats::RowEstimate::cardinality)
-}
-
-fn filter_input(mut plan: &LogicalPlan) -> (&LogicalPlan, f64) {
-    let mut factor = 1.0;
-    loop {
-        plan = match plan {
-            LogicalPlan::Filter { input, predicate } => {
-                if !matches!(
-                    input.as_ref(),
-                    LogicalPlan::TableScan(spec) if spec.filters.contains(predicate)
-                ) {
-                    factor *= estimate_predicate_selectivity(predicate);
-                }
-                input
-            }
-            LogicalPlan::Project { input, .. } => input,
-            _ => return (plan, factor),
-        };
-    }
-}
-
-fn base_rows(plan: &LogicalPlan, stats: &dyn StatisticsProvider, fact_only: bool) -> Option<u64> {
-    match plan {
-        LogicalPlan::TableScan(spec) => stats
-            .table_stats(&spec.table_name)?
-            .num_rows
-            .map(goose_ir::stats::Estimate::costing_value),
-        LogicalPlan::Values { rows, .. } => Some(rows.len() as u64),
-        LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
-            base_rows(input, stats, fact_only)
-        }
-        LogicalPlan::Join {
-            left,
-            kind: JoinKind::Regular(JoinType::Inner),
-            ..
-        } => base_rows(left, stats, fact_only),
-        LogicalPlan::Join {
-            right,
-            kind: JoinKind::Regular(JoinType::RightSemi),
-            ..
-        } if !fact_only => base_rows(right, stats, fact_only),
-        LogicalPlan::Join { left, .. } if !fact_only => base_rows(left, stats, fact_only),
-        LogicalPlan::Union { inputs, .. } if !inputs.is_empty() => {
-            inputs.iter().try_fold(0u64, |acc, input| {
-                Some(acc.saturating_add(base_rows(input, stats, fact_only)?))
-            })
-        }
-        _ if fact_only => None,
-        LogicalPlan::WithCtes { body, .. }
-        | LogicalPlan::Sort { input: body, .. }
-        | LogicalPlan::Limit { input: body, .. }
-        | LogicalPlan::Aggregate { input: body, .. }
-        | LogicalPlan::Window { input: body, .. }
-        | LogicalPlan::Unnest { input: body, .. } => base_rows(body, stats, false),
-        _ => None,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NdvMode {
-    Unfiltered,
-    Filtered,
-    CompositeDistinct,
-}
-
-/// Unified key-NDV estimator across unfiltered base domains, filtered dimension sides,
-/// and composite `DISTINCT` keys (bounding smaller joined dimensions by their filtered
-/// surviving rows without double-attenuating the dominant fact spine).
-fn estimate_key_ndv(
-    plan: &LogicalPlan,
-    name: &str,
-    stats: &dyn StatisticsProvider,
-    mode: NdvMode,
-) -> Option<u64> {
-    let row_cap = |rows: f64| (rows.is_finite() && rows > 0.0).then(|| rows.ceil() as u64);
-    match plan {
-        LogicalPlan::TableScan(spec) => {
-            let base = stats
-                .distinct_estimate(&spec.table_name, name)
-                .map(goose_ir::stats::Estimate::costing_value)
-                .into_iter()
-                .chain(spec.filters.iter().filter_map(|e| literal_domain(e, name)))
-                .min();
-            if mode == NdvMode::Filtered {
-                let scan_cap = scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows));
-                match (base, scan_cap) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-            } else {
-                base
-            }
-        }
-        LogicalPlan::Project {
-            input,
-            schema,
-            exprs,
-        } => estimate_key_ndv(input, bare(&exprs[schema.index_of(name)?])?, stats, mode),
-        LogicalPlan::Filter { input, predicate } => {
-            let inner = estimate_key_ndv(input, name, stats, mode);
-            let lit = literal_domain(predicate, name);
-            let rows_cap = (mode == NdvMode::Filtered)
-                .then(|| match filter_input(plan) {
-                    (LogicalPlan::TableScan(spec), factor) => {
-                        scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows * factor))
-                    }
-                    _ => {
-                        let est =
-                            goose_ir::stats::cardinality::estimate_cardinality(plan, Some(stats));
-                        row_cap(est.est_rows)
-                    }
-                })
-                .flatten();
-            inner.into_iter().chain(lit).chain(rows_cap).min()
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_exprs,
-            schema,
-            ..
-        } => {
-            let expr = group_exprs.get(schema.index_of(name)?)?;
-            estimate_key_ndv(input, bare(expr)?, stats, mode)
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            let (source, other) =
-                match (left.schema().index_of(name), right.schema().index_of(name)) {
-                    (Some(_), None) => (left, right),
-                    (None, Some(_)) => (right, left),
-                    _ => return None,
-                };
-            let child_mode = if mode == NdvMode::CompositeDistinct
-                && matches!(
-                    (
-                        base_rows(source, stats, false),
-                        base_rows(other, stats, false),
-                    ),
-                    (Some(s), Some(o)) if s < o
-                ) {
-                NdvMode::Filtered
-            } else {
-                mode
-            };
-            estimate_key_ndv(source, name, stats, child_mode)
-                .or_else(|| base_rows(source, stats, true))
-        }
-        LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
-            let idx = schema.index_of(name)?;
-            inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema_ref();
-                let field = input_schema.fields.get(idx)?;
-                Some(acc.saturating_add(estimate_key_ndv(input, &field.name, stats, mode)?))
-            })
-        }
-        _ => None,
-    }
-}
-
-fn key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
-    estimate_key_ndv(plan, name, stats, NdvMode::Unfiltered)
-}
-
-fn distinct_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
-    estimate_key_ndv(plan, name, stats, NdvMode::CompositeDistinct)
-}
-
-fn selectivity(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> f64 {
-    let (node, factor) = filter_input(plan);
-    let fraction = match node {
-        LogicalPlan::TableScan(spec) => {
-            let c = scan_rows(spec, stats, Some(DEFAULT_BASE_ROWS))
-                .expect("eager distinct provides a scan cardinality fallback");
-            (c.est_rows / c.base_rows.max(1.0)).clamp(0.0, 1.0)
-        }
-        LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Regular(JoinType::Inner),
-            condition,
-            ..
-        } => {
-            let (on, _) = split_join_condition(condition.as_ref(), &left.schema(), &right.schema());
-            let flipped = base_rows(right, stats, true).unwrap_or(0)
-                > base_rows(left, stats, true).unwrap_or(0);
-            let (probe, build) = if flipped {
-                (right, left)
-            } else {
-                (left, right)
-            };
-            let coverage = on
-                .iter()
-                .filter_map(|(l, r)| {
-                    let (p, b) = if flipped { (r, l) } else { (l, r) };
-                    Some(
-                        key_ndv(build, bare(b)?, stats)? as f64
-                            / key_ndv(probe, bare(p)?, stats)?.max(1) as f64,
-                    )
-                })
-                .reduce(f64::min)
-                .unwrap_or(1.0);
-            selectivity(probe, stats) * (selectivity(build, stats) * coverage.max(1.0)).min(1.0)
-        }
-        LogicalPlan::Union { inputs, .. } if !inputs.is_empty() => {
-            let mut total = 0.0;
-            let mut selected = 0.0;
-            for input in inputs {
-                let Some(rows) =
-                    base_rows(input, stats, true).or_else(|| base_rows(input, stats, false))
-                else {
-                    return factor;
-                };
-                let rows = rows as f64;
-                total += rows;
-                selected += rows * selectivity(input, stats);
-            }
-            if total > 0.0 {
-                (selected / total).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        }
-        _ => 1.0,
-    };
-    factor * fraction
-}
-
-fn cheaper_distinct(
-    rows: f64,
-    groups: f64,
-    partial_width: usize,
-    final_width: usize,
-    join_width: usize,
-) -> bool {
-    let single = (join_width + final_width) as f64;
-    let with = rows * partial_width as f64 + groups.min(rows) * (join_width + final_width) as f64;
-    with < rows * single
 }
 
 fn inline_projection(expr: &Expr, schema: &Schema, exprs: &[Expr]) -> Option<Expr> {
@@ -652,6 +333,7 @@ fn push_distinct_below_join(
             join_keys.push(pair);
         }
     }
+    let (left, right) = (left.as_ref(), right.as_ref());
     let Some((l, r)) = base_rows(left, stats, true).zip(base_rows(right, stats, true)) else {
         return Ok(None);
     };
@@ -742,7 +424,7 @@ fn push_distinct_below_join(
                 .and_then(|n| key_ndv(dim, n, stats).or_else(|| base_rows(dim, stats, true)));
             let expression_domain = columns.iter().try_fold(1u64, |n, c| {
                 let col_ndv = if composite_distinct {
-                    distinct_key_ndv(fact, c, stats)?
+                    composite_key_ndv(fact, c, stats)?
                 } else {
                     key_ndv(fact, c, stats)?
                 };
@@ -765,11 +447,7 @@ fn push_distinct_below_join(
         }
     };
     let full_rows = l.max(r) as f64;
-    let estimate = if fact_rows < full_rows && estimate < full_rows {
-        -estimate * ((-fact_rows / full_rows).ln_1p() * (full_rows / estimate)).exp_m1()
-    } else {
-        estimate
-    };
+    let estimate = surviving_groups(estimate, fact_rows, full_rows);
 
     // Include out-of-line storage and comparison work for staged values.
     let width = |dt: &DataType| match dt {
@@ -783,7 +461,7 @@ fn push_distinct_below_join(
     let final_width = key_width(&groups, &fs.merge(&ds))?;
     let partial_width = key_width(&keys, &fs)?;
     let join_width: usize = ds.fields.iter().map(|f| width(&f.data_type)).sum();
-    let cheaper = cheaper_distinct(fact_rows, estimate, partial_width, final_width, join_width);
+    let cheaper = distinct_is_cheaper(fact_rows, estimate, partial_width, final_width + join_width);
 
     let dim_join_keys: Vec<Expr> = join_keys
         .iter()
@@ -807,7 +485,7 @@ fn push_distinct_below_join(
         None if cheaper => (
             LogicalPlan::Aggregate {
                 default_groups: Vec::new(),
-                input: fact.clone(),
+                input: Box::new(fact.clone()),
                 group_exprs: keys,
                 grouping_sets: Vec::new(),
                 aggr_exprs: Vec::new(),
@@ -821,14 +499,14 @@ fn push_distinct_below_join(
 
     let dedup_schema = dedup_fact.schema();
     let (new_left, new_right) = if swapped {
-        (dim.clone(), Box::new(dedup_fact))
+        (dim.clone(), dedup_fact)
     } else {
-        (Box::new(dedup_fact), dim.clone())
+        (dedup_fact, dim.clone())
     };
     let join_schema = new_left.schema().merge(&new_right.schema_ref());
     let new_join = LogicalPlan::Join {
-        left: new_left,
-        right: new_right,
+        left: Box::new(new_left),
+        right: Box::new(new_right),
         kind: JoinKind::Regular(JoinType::Inner),
         condition: join_condition(join_keys, None),
         schema: join_schema.clone(),
