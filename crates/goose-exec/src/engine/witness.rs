@@ -163,9 +163,13 @@ pub fn build(
     let GlobalSinkResult::Batches(mut batches) = left_result.sink_result else {
         unreachable!()
     };
-    if super::pipeline::decompose::empty_left_means_empty_output(*join_type)
-        && !batches.has_any_rows(&|| ctx.check_cancelled())?
-    {
+    if super::pipeline::decompose::should_short_circuit_empty_join_side(
+        *join_type,
+        super::pipeline::decompose::JoinEmptySide::Left,
+        right,
+        &mut batches,
+        ctx,
+    )? {
         return Ok((
             PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),

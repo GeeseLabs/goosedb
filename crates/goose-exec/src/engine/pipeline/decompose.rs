@@ -236,14 +236,21 @@ pub(super) fn decompose_for_sink<'plan>(
     rev_nodes.reverse();
     rev_set_ops.reverse();
 
-    // Physical SSOT empty-probe short-circuit: for any leading empty-preserving prefix containing
-    // a join (`Inner`, `Cross`, `Left`, `LeftSemi`, `LeftAnti`, `NotIn`), 0 probe rows guarantee
-    // 0 prefix output rows without evaluating right-side build subqueries.
+    // Physical SSOT zero-materialization empty-probe guard:
+    // Only when a leading empty-preserving join (`Inner`, `Cross`, `Left`, `LeftSemi`,
+    // `LeftAnti`, `NotIn`) has a potentially-fallible right subtree (`plan_may_error(right)`),
+    // verify its actual left input `left_k` has at least one row before evaluating `right`:
+    //   1. Statically empty (`EmptyRelation` / empty `Values` / `limit=0`) -> O(1) short-circuit.
+    //   2. Unfiltered non-empty base `Scan` without deletes (`base_rows > 0`, no filters/RFs) ->
+    //      O(1) proven non-empty, 0 pre-reads, 100% normal RF pushdown + streaming scan.
+    //   3. General pure `left_k` -> 1-row `Limit(1)` existence probe (reads at most 1 morsel); if
+    //      empty -> short-circuit; if non-empty -> discard probe and run full normal streaming
+    //      pipeline with Runtime Filters intact (ZERO full-probe materialization!).
+    //   4. Volatile/one-shot `left_k` (only when `left_k` is the leaf `plan`) -> reuse stream.
     let mut pre_materialized_source: Option<PipelineSource<'plan>> = None;
     if preserved_build.is_none() && copartitioned_plan.is_none() {
         let mut prefix_end = 0usize;
-        let mut prefix_has_join = false;
-        let mut prefix_has_fallible_right = false;
+        let mut fallible_join_inputs: Vec<(usize, &'plan PhysicalPlan)> = Vec::new();
         while prefix_end < rev_nodes.len() {
             let node = rev_nodes[prefix_end];
             if rev_set_ops[prefix_end].is_some() {
@@ -252,14 +259,16 @@ pub(super) fn decompose_for_sink<'plan>(
             }
             match node {
                 PhysicalPlan::HashJoin {
-                    join_type, right, ..
+                    left,
+                    right,
+                    join_type,
+                    ..
                 } => {
                     if !empty_left_means_empty_output(*join_type) {
                         break;
                     }
-                    prefix_has_join = true;
-                    if plan_may_error(right) {
-                        prefix_has_fallible_right = true;
+                    if join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Left, right) {
+                        fallible_join_inputs.push((prefix_end, left.as_ref()));
                     }
                     prefix_end += 1;
                 }
@@ -268,9 +277,8 @@ pub(super) fn decompose_for_sink<'plan>(
                 {
                     let spec = crate::engine::subquery_join::NotInSpec::new(node)
                         .expect("checked NotInSpec");
-                    prefix_has_join = true;
                     if plan_may_error(spec.right) {
-                        prefix_has_fallible_right = true;
+                        fallible_join_inputs.push((prefix_end, spec.left));
                     }
                     prefix_end += 1;
                 }
@@ -285,42 +293,72 @@ pub(super) fn decompose_for_sink<'plan>(
                 _ => break,
             }
         }
-        if prefix_has_join {
-            let empty_probe_profile = if plan_is_statically_empty(plan) {
-                Some(crate::metrics::ExecutionProfileNode {
+        let mut empty_probe_profile: Option<crate::metrics::ExecutionProfileNode> = None;
+        let mut materialized_prefix: Option<(usize, PipelineSource<'plan>)> = None;
+        for (join_idx, left_k) in fallible_join_inputs {
+            if plan_is_statically_empty(left_k) {
+                empty_probe_profile = Some(crate::metrics::ExecutionProfileNode {
                     kind: crate::ProfileOperatorKind::Other,
                     rf_meta: Default::default(),
                     operator: "EmptyProbeShortCircuit".into(),
                     metrics: Default::default(),
                     children: vec![],
-                })
-            } else if prefix_has_fallible_right || plan_base_rows(plan, ctx.catalog) == Some(0) {
-                let (mut probe_stream, lp) =
-                    crate::engine::execute_node_stream(plan, ctx, &mut None)?;
-                if !probe_stream.has_any_rows(&|| ctx.check_cancelled())? {
-                    Some(lp)
-                } else {
-                    pre_materialized_source =
-                        Some(PipelineSource::replay(probe_stream, plan.schema(), lp));
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(empty_profile) = empty_probe_profile {
-                let empty_schema = rev_nodes[prefix_end - 1].schema();
-                let empty_source = PipelineSource::replay(
-                    crate::spill_buffer::BatchStream::default(),
-                    empty_schema,
-                    empty_profile,
-                );
-                if prefix_end == rev_nodes.len() {
-                    return Ok((empty_source, vec![]));
-                }
-                rev_nodes.drain(..prefix_end);
-                rev_set_ops.drain(..prefix_end);
-                pre_materialized_source = Some(empty_source);
+                });
+                break;
             }
+            if runtime_filters.is_empty() && scan_is_statically_non_empty(left_k, ctx.catalog) {
+                continue;
+            }
+            if !plan_is_volatile_or_oneshot(left_k) {
+                let probe_one = PhysicalPlan::Limit {
+                    input: Box::new(left_k.clone()),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                let (mut one_stream, lp) =
+                    crate::engine::execute_node_stream(&probe_one, ctx, &mut None)?;
+                if !one_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                    empty_probe_profile = Some(lp);
+                    break;
+                }
+                // Non-empty: drop the 1-row probe so the full pipeline runs normally with
+                // Runtime Filter pushdown and multi-driver streaming intact.
+                continue;
+            }
+            if materialized_prefix.is_none() {
+                let (mut probe_stream, lp) =
+                    crate::engine::execute_node_stream(left_k, ctx, &mut None)?;
+                if !probe_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                    empty_probe_profile = Some(lp);
+                    break;
+                }
+                materialized_prefix = Some((
+                    join_idx,
+                    PipelineSource::replay(probe_stream, left_k.schema(), lp),
+                ));
+                // Do not re-execute a volatile/one-shot prefix for later joins in the same spine.
+                break;
+            }
+        }
+        if let Some(empty_profile) = empty_probe_profile {
+            let empty_schema = rev_nodes[prefix_end - 1].schema();
+            let empty_source = PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                empty_schema,
+                empty_profile,
+            );
+            if prefix_end == rev_nodes.len() {
+                return Ok((empty_source, vec![]));
+            }
+            rev_nodes.drain(..prefix_end);
+            rev_set_ops.drain(..prefix_end);
+            pre_materialized_source = Some(empty_source);
+        } else if let Some((drain_upto, source)) = materialized_prefix {
+            if drain_upto > 0 {
+                rev_nodes.drain(..drain_upto);
+                rev_set_ops.drain(..drain_upto);
+            }
+            pre_materialized_source = Some(source);
         }
     }
 
@@ -579,16 +617,22 @@ pub(super) fn decompose_for_sink<'plan>(
         return Ok((source, tail_steps));
     }
 
-    // Physical SSOT empty-build short-circuit: if any built join has 0 build rows and its join
-    // type guarantees 0 output rows on an empty right side (`Inner`, `Cross`, `LeftSemi`,
-    // `Right`, `RightSemi`), skip scanning the probe subtree up through that join.
+    // Physical SSOT empty-build guard: only when a built join has 0 build rows, its join type
+    // guarantees 0 output rows on an empty right side (`Inner`, `Cross`, `LeftSemi`, `Right`,
+    // `RightSemi`), AND its probe subtree `left` may error (`plan_may_error(left)` — e.g.
+    // `RightSemi` flipping a fallible `IN` subquery to the probe side of an empty outer table),
+    // skip scanning `left`. Infallible probes keep the normal `RuntimeFilterKind::Empty` path
+    // so `EXPLAIN ANALYZE` profile trees remain intact.
     if preserved_build.is_none()
         && copartitioned_plan.is_none()
         && let Some(empty_build_idx) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
-            let PhysicalPlan::HashJoin { join_type, .. } = node else {
+            let PhysicalPlan::HashJoin {
+                left, join_type, ..
+            } = node
+            else {
                 return false;
             };
-            if !empty_right_means_empty_output(*join_type) {
+            if !join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Right, left) {
                 return false;
             }
             match built_joins[rev_idx].as_ref() {
@@ -770,6 +814,14 @@ pub(super) fn decompose_for_sink<'plan>(
     Ok((source, steps))
 }
 
+/// Side of a join whose emptiness is tested to decide whether the opposite (potentially
+/// fallible) side can be skipped without evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine) enum JoinEmptySide {
+    Left,
+    Right,
+}
+
 /// Whether a join with 0 left (probe) rows is guaranteed to produce 0 output rows.
 #[inline]
 pub(in crate::engine) fn empty_left_means_empty_output(join_type: JoinType) -> bool {
@@ -792,6 +844,36 @@ pub(in crate::engine) fn empty_right_means_empty_output(join_type: JoinType) -> 
     )
 }
 
+/// Centralized SSOT predicate: returns `true` when an empty `empty_side` guarantees 0 output
+/// rows AND `skipped_plan` may raise an execution error, so short-circuiting is required for
+/// SQL soundness. Infallible opposite sides keep normal execution to preserve profile trees.
+#[inline]
+pub(in crate::engine) fn join_empty_side_needs_error_guard(
+    join_type: JoinType,
+    empty_side: JoinEmptySide,
+    skipped_plan: &PhysicalPlan,
+) -> bool {
+    let guarantees_empty = match empty_side {
+        JoinEmptySide::Left => empty_left_means_empty_output(join_type),
+        JoinEmptySide::Right => empty_right_means_empty_output(join_type),
+    };
+    guarantees_empty && plan_may_error(skipped_plan)
+}
+
+/// Centralized SSOT short-circuit decision for stream-based join entrypoints.
+pub(in crate::engine) fn should_short_circuit_empty_join_side(
+    join_type: JoinType,
+    empty_side: JoinEmptySide,
+    skipped_plan: &PhysicalPlan,
+    checked_stream: &mut crate::spill_buffer::BatchStream,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<bool, ExecError> {
+    if !join_empty_side_needs_error_guard(join_type, empty_side, skipped_plan) {
+        return Ok(false);
+    }
+    Ok(!checked_stream.has_any_rows(&|| ctx.check_cancelled())?)
+}
+
 fn plan_is_statically_empty(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::EmptyRelation {
@@ -806,21 +888,144 @@ fn plan_is_statically_empty(plan: &PhysicalPlan) -> bool {
 
 fn set_op_dedup_needs_empty_probe_guard(
     plan: &PhysicalPlan,
-    catalog: &crate::planner::cardinality::Catalog,
+    _catalog: &crate::planner::cardinality::Catalog,
 ) -> bool {
     let PhysicalPlan::HashAgg { input, .. } = plan else {
         return false;
     };
-    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+    let PhysicalPlan::HashJoin {
+        right, join_type, ..
+    } = input.as_ref()
+    else {
         return false;
     };
-    plan_is_statically_empty(left)
-        || plan_base_rows(left, catalog) == Some(0)
-        || plan_may_error(right)
+    join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Left, right)
+}
+
+fn scan_is_statically_non_empty(
+    plan: &PhysicalPlan,
+    catalog: &crate::planner::cardinality::Catalog,
+) -> bool {
+    match plan {
+        PhysicalPlan::Values { rows, .. } => !rows.is_empty(),
+        PhysicalPlan::EmptyRelation {
+            produce_one_row: true,
+            ..
+        } => true,
+        PhysicalPlan::Scan { spec } => {
+            spec.filters.is_empty()
+                && spec.key_sets.is_empty()
+                && spec.limit != Some(0)
+                && catalog.get(&spec.table_name).is_some_and(|src| {
+                    matches!(
+                        src.estimated_row_count(),
+                        Some(goose_ir::stats::Estimate::Exact { value, .. }) if value > 0
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 #[stacksafe::stacksafe]
-fn plan_may_error(plan: &PhysicalPlan) -> bool {
+fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
+    let is_non_det = |e: &goose_ir::Expr| !e.is_deterministic();
+    match plan {
+        PhysicalPlan::ExchangeSource { .. } => true,
+        PhysicalPlan::Scan { spec } => spec.filters.iter().any(is_non_det),
+        PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. }
+        | PhysicalPlan::CteRef { .. } => false,
+        PhysicalPlan::Filter { input, predicate } => {
+            is_non_det(predicate) || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Project { input, exprs, .. } => {
+            exprs.iter().any(is_non_det) || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            on,
+            filter,
+            ..
+        } => {
+            on.iter().any(|(l, r)| is_non_det(l) || is_non_det(r))
+                || filter.as_ref().is_some_and(is_non_det)
+                || plan_is_volatile_or_oneshot(left)
+                || plan_is_volatile_or_oneshot(right)
+        }
+        PhysicalPlan::AsofJoin {
+            left,
+            right,
+            on,
+            left_time,
+            right_time,
+            ..
+        } => {
+            on.iter().any(|(l, r)| is_non_det(l) || is_non_det(r))
+                || is_non_det(left_time)
+                || is_non_det(right_time)
+                || plan_is_volatile_or_oneshot(left)
+                || plan_is_volatile_or_oneshot(right)
+        }
+        PhysicalPlan::HashAgg {
+            input,
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            group_exprs.iter().any(is_non_det)
+                || aggr_exprs.iter().any(is_non_det)
+                || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Exchange { input, .. }
+        | PhysicalPlan::OrderedProducer { input }
+        | PhysicalPlan::Sink { input, .. } => plan_is_volatile_or_oneshot(input),
+        PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
+            exprs.iter().any(|s| is_non_det(&s.expr)) || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Expand {
+            input, projections, ..
+        } => {
+            projections.iter().any(|r| r.iter().any(is_non_det))
+                || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Unnest {
+            input,
+            exprs,
+            outer_on,
+            ..
+        } => {
+            exprs.iter().any(is_non_det)
+                || outer_on.as_ref().is_some_and(is_non_det)
+                || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Window {
+            input,
+            window_exprs,
+            ..
+        } => {
+            window_exprs.iter().any(|w| {
+                w.args.iter().any(is_non_det)
+                    || w.partition_by.iter().any(is_non_det)
+                    || w.order_by.iter().any(|s| is_non_det(&s.expr))
+            }) || plan_is_volatile_or_oneshot(input)
+        }
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(plan_is_volatile_or_oneshot),
+        PhysicalPlan::WithCtes { ctes, body } => {
+            ctes.iter().any(|c| plan_is_volatile_or_oneshot(&c.plan))
+                || plan_is_volatile_or_oneshot(body)
+        }
+        PhysicalPlan::RecursiveUnion { base, step, .. } => {
+            plan_is_volatile_or_oneshot(base) || plan_is_volatile_or_oneshot(step)
+        }
+    }
+}
+
+#[stacksafe::stacksafe]
+pub(in crate::engine) fn plan_may_error(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan { spec } => {
             let schema = &spec.schema;

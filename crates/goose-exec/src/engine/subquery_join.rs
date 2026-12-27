@@ -614,7 +614,13 @@ pub(super) fn execute_subquery_join(
         unreachable!()
     };
     let (mut probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
-    if !probe.has_any_rows(&|| ctx.check_cancelled())? {
+    if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
+        *join_type,
+        crate::engine::pipeline::decompose::JoinEmptySide::Left,
+        right,
+        &mut probe,
+        ctx,
+    )? {
         let metrics = OperatorMetrics::new_join();
         ctx.register_flow_plan(plan, &metrics);
         return Ok((

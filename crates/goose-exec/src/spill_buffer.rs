@@ -515,38 +515,62 @@ impl BatchStream {
 
     /// Returns `true` if this stream yields at least one active row, without consuming it.
     ///
-    /// Materialized (`Memory`/`Indexed`) streams answer in `O(1)` from `self.rows`; lazy `Pull`
-    /// streams peek until the first non-empty batch and push it back to the front with its
-    /// existing memory reservation intact.
+    /// Materialized (`Memory`/`Indexed`) segments are inspected in place without popping or
+    /// re-applying transforms. Lazy `Pull`/`SharedPull` segments pop raw batches via `pop_owned`
+    /// (leaving `self.transform` unapplied) until the first non-empty batch and push it back to
+    /// the front with its original memory reservation intact.
     pub(crate) fn has_any_rows(
         &mut self,
         check_cancelled: CheckCancelled<'_>,
     ) -> exn::Result<bool, ExecError> {
-        let has_pull = self
-            .segments
-            .get_mut()
-            .iter()
-            .any(|(seg, _)| matches!(seg, Segment::Pull(_) | Segment::SharedPull(_)));
-        if !has_pull {
-            return Ok(self.rows > 0);
+        let mut saw_pull = false;
+        for (seg, _) in self.segments.get_mut().iter() {
+            match seg {
+                Segment::Memory(slots) => {
+                    if slots.iter().any(|s| s.batch.active_rows() > 0) {
+                        return Ok(true);
+                    }
+                }
+                Segment::Indexed(cursor) => {
+                    let has_rows = match &cursor.backing {
+                        BatchBacking::Resident(slots) => slots
+                            .iter()
+                            .skip(cursor.next)
+                            .any(|s| s.batch.active_rows() > 0),
+                        BatchBacking::Disk(reader) => (cursor.next..cursor.end())
+                            .any(|i| reader.batch_rows(i).unwrap_or(1) > 0),
+                    };
+                    if has_rows {
+                        return Ok(true);
+                    }
+                }
+                Segment::Pull(_) | Segment::SharedPull(_) => {
+                    saw_pull = true;
+                    break;
+                }
+            }
+        }
+        if !saw_pull {
+            return Ok(false);
         }
         loop {
             check_cancelled()?;
-            let Some((batch, reservation)) = self.next_batch_preserving_charge(check_cancelled)?
-            else {
+            let Some(buffered) = self.pop_owned(None, "BatchStream", check_cancelled)? else {
+                self.batches = 0;
+                self.rows = 0;
                 return Ok(false);
             };
-            let rows = batch.active_rows();
+            let rows = buffered.batch.active_rows();
             if rows == 0 {
                 continue;
             }
             let mut slot = VecDeque::with_capacity(1);
-            slot.push_back(BufferedBatch { batch, reservation });
+            slot.push_back(buffered);
             self.segments
                 .get_mut()
                 .push_front((Segment::Memory(slot), BatchTransform::default()));
-            self.batches = self.batches.saturating_add(1);
-            self.rows = self.rows.saturating_add(rows);
+            self.batches = self.batches.max(1);
+            self.rows = self.rows.max(rows);
             return Ok(true);
         }
     }

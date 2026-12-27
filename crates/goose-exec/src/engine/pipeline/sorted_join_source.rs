@@ -328,7 +328,13 @@ pub(super) fn build_merge_join_source(
     ) {
         let (mut right_stream, rp) =
             crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
-        if !right_stream.has_any_rows(&|| ctx.check_cancelled())? {
+        if super::decompose::should_short_circuit_empty_join_side(
+            *join_type,
+            super::decompose::JoinEmptySide::Right,
+            left,
+            &mut right_stream,
+            ctx,
+        )? {
             let metrics = OperatorMetrics::new_join();
             ctx.register_flow_plan(plan, &metrics);
             return Ok(PipelineSource::Materialized {
@@ -347,9 +353,13 @@ pub(super) fn build_merge_join_source(
     } else {
         let (mut left_stream, lp) =
             crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
-        if super::decompose::empty_left_means_empty_output(*join_type)
-            && !left_stream.has_any_rows(&|| ctx.check_cancelled())?
-        {
+        if super::decompose::should_short_circuit_empty_join_side(
+            *join_type,
+            super::decompose::JoinEmptySide::Left,
+            right,
+            &mut left_stream,
+            ctx,
+        )? {
             let metrics = OperatorMetrics::new_join();
             ctx.register_flow_plan(plan, &metrics);
             return Ok(PipelineSource::Materialized {

@@ -511,9 +511,13 @@ pub(super) fn build_semi_probe_filter(
         unreachable!()
     };
     let (mut probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
-    if super::decompose::empty_left_means_empty_output(*join_type)
-        && !probe.has_any_rows(&|| ctx.check_cancelled())?
-    {
+    if super::decompose::should_short_circuit_empty_join_side(
+        *join_type,
+        super::decompose::JoinEmptySide::Left,
+        right,
+        &mut probe,
+        ctx,
+    )? {
         return Ok((
             crate::engine::steps::PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),
