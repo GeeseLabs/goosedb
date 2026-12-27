@@ -472,7 +472,7 @@ pub(super) fn split_mapped_conjuncts(
     (deduped, keep)
 }
 
-pub(crate) fn branch_column(e: &Expr, schema: &Schema, branch: &Schema) -> Option<Expr> {
+pub(super) fn branch_column(e: &Expr, schema: &Schema, branch: &Schema) -> Option<Expr> {
     let i = slot(e, schema)?;
     let field = branch.fields.get(i)?;
     if field.data_type != schema.field(i).data_type {

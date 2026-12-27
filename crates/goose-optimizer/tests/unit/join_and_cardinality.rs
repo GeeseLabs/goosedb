@@ -733,7 +733,7 @@ fn limit_and_topn_pushdown_through_left_and_right_join_preserved_side() {
 #[test]
 fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
     // 1. Inner join with enforcing `LogicalPlan::Filter(b.ts < DATE(20000))` and `a.ts <= b.ts` in
-    //    join condition -> derives `a.ts < DATE(20000)` on TableScan(a).
+    //    join condition does not copy the bound across the ordering comparison.
     let a_id = bind("a_id", DataType::Int64, false);
     let a_ts = bind("a_ts", DataType::Date32, false);
     let b_id = bind("b_id", DataType::Int64, false);
@@ -770,17 +770,8 @@ fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
     let opt = Optimizer::new().optimize(inner).unwrap();
     let a_filters = scan_filters_for(&opt, "a");
     assert!(
-        a_filters.iter().any(|f| {
-            matches!(
-                f,
-                Expr::BinaryExpr {
-                    op: BinaryOp::Lt,
-                    right,
-                    ..
-                } if matches!(right.as_ref(), Expr::Literal(ScalarValue::Date32(20_000)))
-            )
-        }),
-        "expected `a_ts < DATE(20000)` pushed to scan `a`, got filters={a_filters:?}\n{}",
+        a_filters.is_empty(),
+        "an ordering comparison must not add a filter to scan `a`, got filters={a_filters:?}\n{}",
         opt.display_tree()
     );
 
@@ -894,7 +885,7 @@ fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
         asof_opt.display_tree()
     );
 
-    // 4. InList + directed inequality: `a <= b AND b IN (10, 50, 100)` => `a <= 100`.
+    // 4. InList + directed inequality: `a <= b AND b IN (10, 50, 100)` adds no bound on `a`.
     let x = bind("x", DataType::Int64, false);
     let y = bind("y", DataType::Int64, false);
     let xy_scan = LogicalPlan::TableScan(TableScanSpec::new(
@@ -915,12 +906,7 @@ fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
         predicate: pred,
     };
     let (in_out, in_changed) = EquivalencePropagation.optimize(filtered).unwrap();
-    assert!(in_changed, "InList upper bound should propagate via x <= y");
-    assert!(
-        in_out.display_tree().contains("<= 100"),
-        "expected `x <= 100` in:\n{}",
-        in_out.display_tree()
-    );
+    assert!(!in_changed, "{}", in_out.display_tree());
 }
 
 struct RichStats {

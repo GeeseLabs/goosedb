@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
@@ -36,8 +34,6 @@ use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
 
-use super::ExactDomainMap;
-use super::ScopeLayer;
 use super::bound;
 use super::bound_in_root_from_schema;
 use super::bound_in_root_indexed;
@@ -46,19 +42,17 @@ use super::compact;
 use super::constrained_column;
 use super::constrained_column_in;
 use super::domain_to_predicates;
-use super::enforced::PropView;
-use super::enforced::in_region;
-use super::merge_shifted;
+use super::implied;
+use super::propagate::Region;
+use super::propagate::in_region;
 use super::resolved_slot;
 use super::resolved_slot_in;
 #[cfg(feature = "test-utils")]
 use super::test_counters::TEST_KEY_INTERVALS;
-use crate::algebra::Scope;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::all_conjuncts_ref;
 use crate::support::bindings::column_id;
 use crate::support::bindings::resolved_col_ref;
-use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::slot;
 
 pub(super) fn predicate_may_have_col_edge(e: &Expr) -> bool {
@@ -134,35 +128,28 @@ pub(super) fn restrictions(
     vec![]
 }
 
+/// Restate a restriction on `source` for `dest`, given that both columns are equal.
 pub(super) fn transfer_indexed(
     p: &Expr,
-    edge: BinaryOp,
     root_index: &SchemaSlotIndex<'_>,
     source: usize,
     dest: usize,
 ) -> Option<Expr> {
     let schema = root_index.schema();
     let (from, to) = (schema.field(source), schema.field(dest));
-    let target = root_index.resolved_col_ref(dest)?;
-    if edge == BinaryOp::Eq {
-        let pred = rename_constraint(p.clone(), &target);
-        if from.data_type == to.data_type {
-            return Some(pred);
-        }
-        // Only an explicit widening edge can connect different integer types.
-        return goose_ir::transform_expr_up_opt(pred, &mut |e| match e {
-            Expr::Literal(ref v) if v.data_type() == from.data_type => Some(Transformed::yes(lit(
-                ScalarValue::from_integer(v.as_integer()?, &to.data_type).ok()?,
-            ))),
-            Expr::Literal(_) => None,
-            _ => Some(Transformed::no(e)),
-        })
-        .map(|r| r.data);
+    let pred = rename_constraint(p.clone(), &root_index.resolved_col_ref(dest)?);
+    if from.data_type == to.data_type {
+        return Some(pred);
     }
-    if from.data_type != to.data_type {
-        return None;
-    }
-    transfer_directed_bound(p, edge, &from.data_type, target)
+    // Only an explicit widening edge can connect different integer types.
+    goose_ir::transform_expr_up_opt(pred, &mut |e| match e {
+        Expr::Literal(ref v) if v.data_type() == from.data_type => Some(Transformed::yes(lit(
+            ScalarValue::from_integer(v.as_integer()?, &to.data_type).ok()?,
+        ))),
+        Expr::Literal(_) => None,
+        _ => Some(Transformed::no(e)),
+    })
+    .map(|r| r.data)
 }
 
 pub(super) fn transfer_directed_bound(
@@ -245,173 +232,18 @@ pub(super) fn transfer_directed_bound(
     Some(goose_ir::binary(target, op, value.clone()))
 }
 
-#[derive(Clone, Default)]
-pub(super) struct VariantFacts {
-    lit_shift: isize,
-    col_shift: isize,
-    eq_literals: Vec<(isize, Expr)>,
-    eq_cols: Vec<(isize, isize)>,
-}
-
-impl VariantFacts {
-    pub(super) fn is_empty(&self) -> bool {
-        self.eq_literals.is_empty() && self.eq_cols.is_empty()
-    }
-
-    pub(super) fn push_lit(&mut self, slot: usize, lit_expr: Expr) {
-        let key = slot as isize - self.lit_shift;
-        if !self
-            .eq_literals
-            .iter()
-            .any(|(s, e)| *s == key && same_physical_expr(e, &lit_expr))
-        {
-            self.eq_literals.push((key, lit_expr));
-        }
-    }
-
-    pub(super) fn push_pair(&mut self, a: usize, b: usize) {
-        if a == b {
-            return;
-        }
-        let (a, b) = if a < b { (a, b) } else { (b, a) };
-        let pair = (a as isize - self.col_shift, b as isize - self.col_shift);
-        if !self.eq_cols.contains(&pair) {
-            self.eq_cols.push(pair);
-        }
-    }
-
-    pub(super) fn record_predicate(&mut self, pred: &Expr, schema: &Schema) {
-        for c in split_conjunction(pred.clone()) {
-            if !crate::rules::predicate_pushdown::expr_is_total_for_filter(&c, schema) {
-                break;
-            }
-            let Some(bound_c) = bound(&c, schema) else {
-                continue;
-            };
-            let Expr::BinaryExpr {
-                left,
-                op: BinaryOp::Eq,
-                right,
-                ..
-            } = &bound_c
-            else {
-                continue;
-            };
-            if left.get_type() != DataType::Variant || right.get_type() != DataType::Variant {
-                continue;
-            }
-            if literal(right)
-                && let Some(s) = resolved_slot(left, schema)
-            {
-                self.push_lit(s, (**right).clone());
-            } else if literal(left)
-                && let Some(s) = resolved_slot(right, schema)
-            {
-                self.push_lit(s, (**left).clone());
-            } else if let (Some(l), Some(r)) =
-                (resolved_slot(left, schema), resolved_slot(right, schema))
-            {
-                self.push_pair(l, r);
-            }
-        }
-    }
-}
-
-pub(super) fn derive_variant_facts(
-    plan: &LogicalPlan,
-    mut child_facts: Vec<VariantFacts>,
-    child_schemas: &[Arc<Schema>],
-) -> VariantFacts {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            let mut out = child_facts.pop().unwrap_or_default();
-            let schema = match child_schemas.first() {
-                Some(s) => Cow::Borrowed(s.as_ref()),
-                None => input.schema_ref(),
-            };
-            if schema
-                .fields
-                .iter()
-                .any(|f| f.data_type == DataType::Variant)
-            {
-                out.record_predicate(predicate, &schema);
-            }
-            out
-        }
-        LogicalPlan::Join {
-            left,
-            right,
-            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-            condition,
-            ..
-        } => {
-            let mut kids = child_facts.into_iter();
-            let mut out = kids.next().unwrap_or_default();
-            let right_facts = kids.next().unwrap_or_default();
-            let left_schema = match child_schemas.first() {
-                Some(s) => Cow::Borrowed(s.as_ref()),
-                None => left.schema_ref(),
-            };
-            let right_schema = match child_schemas.get(1) {
-                Some(s) => Cow::Borrowed(s.as_ref()),
-                None => right.schema_ref(),
-            };
-            let has_variant = left_schema
-                .fields
-                .iter()
-                .chain(&right_schema.fields)
-                .any(|f| f.data_type == DataType::Variant);
-            if out.is_empty() && right_facts.is_empty() && !has_variant {
-                return VariantFacts::default();
-            }
-            let lw = left_schema.len();
-            merge_shifted(
-                &mut out.eq_literals,
-                &mut out.lit_shift,
-                right_facts.eq_literals,
-                right_facts.lit_shift,
-                lw,
-                |(s, e), d| (s + d, e),
-            );
-            merge_shifted(
-                &mut out.eq_cols,
-                &mut out.col_shift,
-                right_facts.eq_cols,
-                right_facts.col_shift,
-                lw,
-                |(a, b), d| (a + d, b + d),
-            );
-            if has_variant && let Some(cond) = condition {
-                out.record_predicate(cond, &left_schema.merge(&right_schema));
-            }
-            out
-        }
-        _ => VariantFacts::default(),
-    }
-}
-
-pub(super) struct BoundaryInfo<'a> {
-    pub(super) plan: &'a LogicalPlan,
-    pub(super) cached_scope: Option<Rc<ScopeLayer>>,
-    pub(super) slot: usize,
-    pub(super) opaque: Option<bool>,
-    pub(super) exact: Option<&'a ExactDomainMap>,
-    pub(super) props_domain: Option<&'a ProvenDomain>,
-}
-
-pub(super) struct Facts<'a> {
+pub(super) struct Facts {
     pub(super) allow_ineq: bool,
     pub(super) has_strict_edge: bool,
     // Each edge describes the target relative to the source.
     pub(super) neighbors: BTreeMap<usize, Vec<(usize, BinaryOp)>>,
     pub(super) predicates: Vec<(usize, Expr)>,
     pub(super) seen: HashSet<ExprKey>,
-    pub(super) domains: BTreeMap<usize, ProvenDomain>,
-    // Start checks for translated filters at the region boundary, avoiding
-    // another walk down the join tree for every inferred predicate.
-    pub(super) boundaries: HashMap<usize, BoundaryInfo<'a>>,
+    pub(super) domains: HashMap<usize, ProvenDomain>,
+    // The slot of the region input that supplies each column, with that input's facts.
+    boundaries: HashMap<usize, (Rc<LogicalProperties>, usize)>,
 }
-impl<'a> Facts<'a> {
+impl Facts {
     pub(super) fn new(allow_ineq: bool) -> Self {
         Self {
             allow_ineq,
@@ -419,9 +251,23 @@ impl<'a> Facts<'a> {
             neighbors: BTreeMap::new(),
             predicates: Vec::new(),
             seen: HashSet::new(),
-            domains: BTreeMap::new(),
+            domains: HashMap::new(),
             boundaries: HashMap::new(),
         }
+    }
+    pub(super) fn has_equality(&self) -> bool {
+        let mut edges = self.neighbors.values().flatten();
+        edges.any(|(_, op)| *op == BinaryOp::Eq)
+    }
+    /// Whether the region input that supplies slot `i` already satisfies `pred`.
+    pub(super) fn enforced(&self, i: usize, pred: &Expr, domain: Option<&ProvenDomain>) -> bool {
+        self.boundaries.get(&i).is_some_and(|(props, slot)| {
+            domain.is_some_and(|d| props.slot_within(*slot, d))
+                || props
+                    .schema
+                    .as_deref()
+                    .is_some_and(|schema| implied(props, pred, schema))
+        })
     }
     pub(super) fn edge(
         &mut self,
@@ -593,20 +439,15 @@ impl<'a> Facts<'a> {
     #[stacksafe::stacksafe]
     pub(super) fn collect(
         &mut self,
-        p: &'a LogicalPlan,
-        scope: &mut Scope,
+        p: &LogicalPlan,
         root_index: &SchemaSlotIndex<'_>,
         joins_safe: bool,
-        view: PropView<'a>,
+        region: &Region,
     ) {
         let root = root_index.schema();
         match p {
             LogicalPlan::Filter { input, predicate } => {
-                let child_view = view.child(0);
-                let in_schema = match child_view.schema() {
-                    Some(s) => Cow::Borrowed(s),
-                    None => input.schema_ref(),
-                };
+                let in_schema = input.schema_ref();
                 let same_as_root = std::ptr::eq(in_schema.as_ref(), root);
                 let mut saw_fallible = false;
                 all_conjuncts_ref(predicate, &mut |c| {
@@ -641,7 +482,7 @@ impl<'a> Facts<'a> {
                     && (joins_safe
                         || (!in_region(input) && expr_is_infallible(predicate, Some(&in_schema))))
                 {
-                    self.collect(input, scope, root_index, joins_safe, child_view);
+                    self.collect(input, root_index, joins_safe, region);
                 }
             }
             LogicalPlan::Join {
@@ -652,17 +493,8 @@ impl<'a> Facts<'a> {
                 schema,
                 ..
             } if joins_safe => {
-                let left_view = view.child(0);
-                let right_view = view.child(1);
                 if let Some(cond) = condition {
-                    let ls = match left_view.schema() {
-                        Some(s) => Cow::Borrowed(s),
-                        None => left.schema_ref(),
-                    };
-                    let rs = match right_view.schema() {
-                        Some(s) => Cow::Borrowed(s),
-                        None => right.schema_ref(),
-                    };
+                    let (ls, rs) = (left.schema_ref(), right.schema_ref());
                     let owned_merged;
                     let join_schema: &Schema = if schema.len() == ls.len() + rs.len()
                         && schema.fields[..ls.len()] == ls.fields
@@ -682,43 +514,27 @@ impl<'a> Facts<'a> {
                         self.record(root_index, &pred);
                     }
                 }
-                self.collect(left, scope, root_index, true, left_view);
-                self.collect(right, scope, root_index, true, right_view);
+                let unknown = Region::Input(None);
+                let (l, r) = match region {
+                    Region::Join(sides) => (&sides.0, &sides.1),
+                    Region::Input(_) => (&unknown, &unknown),
+                };
+                self.collect(left, root_index, true, l);
+                self.collect(right, root_index, true, r);
             }
-            LogicalPlan::Union { .. }
-            | LogicalPlan::Sort { .. }
-            | LogicalPlan::Limit { .. }
-            | LogicalPlan::Window { .. }
-            | LogicalPlan::CteRef { .. }
-            | LogicalPlan::WithCtes { .. }
-            | LogicalPlan::Project { .. }
-            | LogicalPlan::Aggregate { .. } => {
-                let schema = match view.schema() {
-                    Some(s) => std::borrow::Cow::Borrowed(s),
-                    None => p.schema_ref(),
+            _ => {
+                let Region::Input(Some(props)) = region else {
+                    return;
                 };
-                let owned;
-                let props = match view.props() {
-                    Some(cached) => cached,
-                    None => {
-                        owned = LogicalProperties::in_scope_mut(p, scope);
-                        &owned
-                    }
-                };
+                let schema = p.schema_ref();
                 let root_col = |i: usize| child_slot_in_root_indexed(&schema, i, root_index);
+                let infer = !matches!(p, LogicalPlan::Join { .. } | LogicalPlan::Unnest { .. });
                 for i in 0..schema.len() {
                     if let Some((output, _)) = root_col(i) {
-                        self.boundaries.insert(
-                            output,
-                            BoundaryInfo {
-                                plan: p,
-                                cached_scope: view.cte_scope(),
-                                slot: i,
-                                opaque: view.slot_opaque(i),
-                                exact: view.exact_domains(),
-                                props_domain: view.props().and_then(|pr| pr.domain(i)),
-                            },
-                        );
+                        self.boundaries.insert(output, (Rc::clone(props), i));
+                        if !infer {
+                            continue;
+                        }
                         if let Some(d) = props.domain(i) {
                             self.domains.insert(output, compact(d.clone()));
                         }
@@ -729,7 +545,7 @@ impl<'a> Facts<'a> {
                         }
                     }
                 }
-                if self.allow_ineq {
+                if self.allow_ineq && infer {
                     for class in &props.equivalences {
                         for pair in class.windows(2) {
                             if let (Some((_, a)), Some((_, b))) =
@@ -739,27 +555,8 @@ impl<'a> Facts<'a> {
                             }
                         }
                     }
-                    if let Some(vf) = view.variant_facts() {
-                        for (slot_idx, lit_expr) in &vf.eq_literals {
-                            if let Ok(slot_idx) = usize::try_from(*slot_idx + vf.lit_shift)
-                                && let Some((_, col)) = root_col(slot_idx)
-                            {
-                                self.record(root_index, &col.eq(lit_expr.clone()));
-                            }
-                        }
-                        for &(a, b) in &vf.eq_cols {
-                            if let (Ok(a), Ok(b)) = (
-                                usize::try_from(a + vf.col_shift),
-                                usize::try_from(b + vf.col_shift),
-                            ) && let (Some((_, fa)), Some((_, fb))) = (root_col(a), root_col(b))
-                            {
-                                self.edge(root_index, &fa, BinaryOp::Eq, &fb);
-                            }
-                        }
-                    }
                 }
             }
-            _ => {}
         }
     }
 }

@@ -749,7 +749,7 @@ SortExec: [l_shipmode ASC NULLS LAST]
          ├─ MorselScanExec: orders projection=[o_orderkey, o_orderpriority]
          └─ ProjectExec
             └─ FilterExec
-               └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_commitdate < DATE '1995-01-01'), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
+               └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
 ---- physical plan, workers=4
 SortExec: [l_shipmode ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
@@ -763,7 +763,7 @@ SortExec: [l_shipmode ASC NULLS LAST]
                   └─ ShuffleExchangeExec: Hash([l_orderkey], 4)
                      └─ ProjectExec
                         └─ FilterExec
-                           └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_commitdate < DATE '1995-01-01'), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
+                           └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
 ---- physical plan, workers=16
 SortExec: [l_shipmode ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
@@ -777,7 +777,7 @@ SortExec: [l_shipmode ASC NULLS LAST]
                   └─ ShuffleExchangeExec: Hash([l_orderkey], 16)
                      └─ ProjectExec
                         └─ FilterExec
-                           └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_commitdate < DATE '1995-01-01'), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipdate < DATE '1995-01-01'), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
+                           └─ MorselScanExec: lineitem projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], filters=[(l_commitdate < l_receiptdate), (l_receiptdate >= DATE '1994-01-01'), (l_receiptdate < DATE '1995-01-01'), (l_shipdate < l_commitdate), (l_shipmode >= 'MAIL'), (l_shipmode <= 'SHIP'), (l_shipmode IN ('MAIL', 'SHIP'))]
 
 == Q13
 SELECT c_count, COUNT(*) AS custdist

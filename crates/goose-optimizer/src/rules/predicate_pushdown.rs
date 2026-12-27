@@ -997,7 +997,6 @@ pub(crate) use push::is_cross_side_in_join;
 use push::push_filter_through;
 pub(crate) use safety::MAX_PROJECTED_PREDICATE_BYTES;
 pub(crate) use safety::MAX_SUBSTITUTED_PREDICATE_NODES;
-pub(crate) use safety::branch_column;
 pub(crate) use safety::existing_filter_nodes;
 pub(crate) use safety::expr_is_total_for_filter;
 use safety::legacy_key_sets;

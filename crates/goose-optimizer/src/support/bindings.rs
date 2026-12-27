@@ -13,8 +13,6 @@
 // limitations under the License.
 
 //! Positional column binding and expression identity for optimizer rewrites.
-use std::borrow::Borrow;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -455,7 +453,7 @@ fn positional_column(s: &Schema, idx: usize, start: usize) -> Option<Expr> {
 /// Hash by structural identity, then verify cached types and literal encodings.
 /// Only resolved slots can participate in a rewrite within a schema.
 #[derive(Eq)]
-pub struct ExprKey<T: Borrow<Expr> = Expr>(T);
+pub struct ExprKey(Expr);
 
 impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
@@ -483,27 +481,15 @@ impl ExprKey {
     }
 }
 
-impl<'a> ExprKey<Cow<'a, Expr>> {
-    pub(crate) fn borrowed(e: &'a Expr) -> Option<Self> {
-        e.intrinsic_properties()
-            .can_cse()
-            .then_some(Self(Cow::Borrowed(e)))
-    }
-
-    pub(crate) fn into_owned(self) -> ExprKey<Cow<'static, Expr>> {
-        ExprKey(Cow::Owned(self.0.into_owned()))
-    }
-}
-
-impl<T: Borrow<Expr>> std::hash::Hash for ExprKey<T> {
+impl std::hash::Hash for ExprKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.borrow().hash(state);
+        self.0.hash(state);
     }
 }
 
-impl<T: Borrow<Expr>> PartialEq for ExprKey<T> {
+impl PartialEq for ExprKey {
     fn eq(&self, other: &Self) -> bool {
-        same_physical_expr(self.0.borrow(), other.0.borrow())
+        same_physical_expr(&self.0, &other.0)
     }
 }
 

@@ -50,7 +50,6 @@ pub(crate) use infallibility::node_is_infallible;
 pub(crate) use infallibility::node_is_infallible_with_schemas;
 pub(crate) use infallibility::node_is_structurally_infallible;
 pub(crate) use infallibility::node_is_structurally_infallible_with_schemas;
-pub(crate) use infallibility::plan_is_infallible_in_scope_mut;
 pub(crate) use infallibility::plan_is_infallible_memo;
 pub(crate) use infallibility::plan_is_infallible_subquery_mut;
 pub(crate) use infallibility::plan_is_structurally_infallible;

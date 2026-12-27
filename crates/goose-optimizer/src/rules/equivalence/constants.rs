@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
@@ -35,24 +34,18 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
 
 use super::DirectConsts;
-use super::Enforced;
-use super::ScopeLayer;
 use super::bound;
-use super::classes::VariantFacts;
 use super::classes::bare_resolves;
 use super::classes::key_constraints;
 use super::classes::rename_constraint;
 use super::classes::transfer_directed_bound;
 use super::compact;
-use super::enforced::EnforcedFacts;
-use super::enforced::derive_enforced_state;
-use super::enforced::enforced;
+use super::implied;
 use super::resolved_slot;
 #[cfg(feature = "test-utils")]
 use super::test_counters::TEST_DIRECT_CONST_INTERVALS;
 #[cfg(feature = "test-utils")]
 use super::test_counters::TEST_UNION_BRANCH_CHECKS;
-use crate::algebra::Scope;
 use crate::algebra::join_exprs_safe;
 use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use crate::support::bindings::ExprKey;
@@ -295,10 +288,7 @@ pub(super) struct ConstRewriteCustom {
     pub(super) safe: bool,
     pub(super) props: LogicalProperties,
     pub(super) schema: Arc<Schema>,
-    pub(super) enforced: EnforcedFacts,
     pub(super) direct_consts: DirectConsts,
-    pub(super) variant_facts: VariantFacts,
-    pub(super) cte_scope: Option<Rc<ScopeLayer>>,
 }
 
 #[derive(Default)]
@@ -306,10 +296,7 @@ pub(super) struct ChildOutputs {
     pub(super) props: Vec<LogicalProperties>,
     pub(super) schemas: Vec<Arc<Schema>>,
     pub(super) safes: Vec<bool>,
-    pub(super) enforced: Vec<EnforcedFacts>,
     pub(super) directs: Vec<DirectConsts>,
-    pub(super) variants: Vec<VariantFacts>,
-    pub(super) scopes: Vec<Option<Rc<ScopeLayer>>>,
 }
 
 pub(super) fn apply_constant_rewrites(
@@ -317,16 +304,12 @@ pub(super) fn apply_constant_rewrites(
     allow_ineq: bool,
     orig_safe: bool,
     children: &mut ChildOutputs,
-    forwarded_scope: Option<Rc<ScopeLayer>>,
 ) -> Result<(bool, Option<ConstRewriteCustom>), goose_ir::IrError> {
     let ChildOutputs {
         props: child_props,
         schemas: child_schemas,
         safes: child_safes,
-        enforced: child_enforced,
         directs: child_directs,
-        variants: child_variants,
-        scopes: child_scopes,
     } = children;
     match plan {
         // Even an empty branch can prevent a filter from entering a fallible
@@ -342,45 +325,25 @@ pub(super) fn apply_constant_rewrites(
                         prop.infallible || *safe
                     }) =>
         {
-            let orig_len = inputs.len();
-            let mut kept_inputs = Vec::with_capacity(orig_len);
-            let mut kept_props = Vec::with_capacity(orig_len);
-            let mut kept_schemas = Vec::with_capacity(orig_len);
-            let mut kept_safes = Vec::with_capacity(orig_len);
-            let mut kept_enforced = Vec::with_capacity(orig_len);
-            let mut kept_directs = Vec::with_capacity(orig_len);
-            let mut kept_variants = Vec::with_capacity(orig_len);
-            let mut kept_scopes = Vec::with_capacity(orig_len);
-            for (((((((branch, prop), cschema), csafe), cenf), cdir), cvar), cscope) in
-                std::mem::take(inputs)
-                    .into_iter()
-                    .zip(std::mem::take(child_props))
-                    .zip(child_schemas.iter().cloned())
-                    .zip(child_safes.iter().copied())
-                    .zip(std::mem::take(child_enforced))
-                    .zip(std::mem::take(child_directs))
-                    .zip(std::mem::take(child_variants))
-                    .zip(std::mem::take(child_scopes))
+            if !child_props.iter().any(LogicalProperties::is_contradictory) {
+                return Ok((false, None));
+            }
+            let mut kept_inputs = Vec::with_capacity(inputs.len());
+            let mut kept_props = Vec::with_capacity(inputs.len());
+            let mut kept_safes = Vec::with_capacity(inputs.len());
+            let mut kept_directs = Vec::with_capacity(inputs.len());
+            for (((branch, prop), &csafe), cdir) in std::mem::take(inputs)
+                .into_iter()
+                .zip(std::mem::take(child_props))
+                .zip(child_safes.iter())
+                .zip(std::mem::take(child_directs))
             {
                 if !prop.is_contradictory() {
                     kept_inputs.push(branch);
                     kept_props.push(prop);
-                    kept_schemas.push(cschema);
                     kept_safes.push(csafe);
-                    kept_enforced.push(cenf);
                     kept_directs.push(cdir);
-                    kept_variants.push(cvar);
-                    kept_scopes.push(cscope);
                 }
-            }
-            if kept_inputs.len() == orig_len {
-                *inputs = kept_inputs;
-                *child_props = kept_props;
-                *child_enforced = kept_enforced;
-                *child_directs = kept_directs;
-                *child_variants = kept_variants;
-                *child_scopes = kept_scopes;
-                return Ok((false, None));
             }
             if kept_inputs.is_empty() {
                 let empty = LogicalPlan::empty(schema.clone());
@@ -393,10 +356,7 @@ pub(super) fn apply_constant_rewrites(
                         safe: true,
                         props,
                         schema: out_schema,
-                        enforced: EnforcedFacts::default(),
                         direct_consts: DirectConsts::new(),
-                        variant_facts: VariantFacts::default(),
-                        cte_scope: None,
                     }),
                 ));
             }
@@ -413,7 +373,7 @@ pub(super) fn apply_constant_rewrites(
                 if unwrapped {
                     let only_branch = kept_inputs.pop().unwrap();
                     let only_prop = kept_props.pop().unwrap();
-                    let only_schema = kept_schemas.pop().unwrap();
+                    let only_schema = only_prop.schema.clone().expect("derived schema");
                     return Ok((
                         true,
                         Some(ConstRewriteCustom {
@@ -421,10 +381,7 @@ pub(super) fn apply_constant_rewrites(
                             safe: kept_safes[0],
                             props: only_prop,
                             schema: only_schema,
-                            enforced: kept_enforced.pop().unwrap(),
                             direct_consts: kept_directs.pop().unwrap(),
-                            variant_facts: kept_variants.pop().unwrap(),
-                            cte_scope: kept_scopes.pop().unwrap(),
                         }),
                     ));
                 }
@@ -433,13 +390,6 @@ pub(super) fn apply_constant_rewrites(
             let union_plan = std::mem::replace(plan, LogicalPlan::empty(Schema::empty()));
             let props = LogicalProperties::from_children(&union_plan, kept_props);
             let out_schema = props.schema.clone().expect("derived schema");
-            let enforced = derive_enforced_state(
-                &union_plan,
-                kept_enforced,
-                &kept_schemas,
-                &out_schema,
-                false,
-            );
             Ok((
                 true,
                 Some(ConstRewriteCustom {
@@ -447,10 +397,7 @@ pub(super) fn apply_constant_rewrites(
                     safe: kept_safes.iter().all(|&s| s),
                     props,
                     schema: out_schema,
-                    enforced,
                     direct_consts: DirectConsts::new(),
-                    variant_facts: VariantFacts::default(),
-                    cte_scope: None,
                 }),
             ))
         }
@@ -554,14 +501,6 @@ pub(super) fn apply_constant_rewrites(
                     schema: Schema::new(kept_fields),
                 };
                 let agg_props = LogicalProperties::from_children(&agg, std::mem::take(child_props));
-                let agg_schema = agg_props.schema.clone().expect("derived schema");
-                let agg_enforced = derive_enforced_state(
-                    &agg,
-                    std::mem::take(child_enforced),
-                    child_schemas,
-                    &agg_schema,
-                    false,
-                );
                 let agg_direct =
                     derive_direct_if_needed(&agg, std::mem::take(child_directs), allow_ineq);
                 let proj = LogicalPlan::Project {
@@ -571,13 +510,6 @@ pub(super) fn apply_constant_rewrites(
                 };
                 let proj_props = LogicalProperties::from_children(&proj, vec![agg_props]);
                 let proj_schema = proj_props.schema.clone().expect("derived schema");
-                let proj_enforced = derive_enforced_state(
-                    &proj,
-                    vec![agg_enforced],
-                    &[agg_schema],
-                    &proj_schema,
-                    false,
-                );
                 let proj_direct = derive_direct_if_needed(&proj, vec![agg_direct], allow_ineq);
                 Ok((
                     true,
@@ -586,10 +518,7 @@ pub(super) fn apply_constant_rewrites(
                         safe: orig_safe,
                         props: proj_props,
                         schema: proj_schema,
-                        enforced: proj_enforced,
                         direct_consts: proj_direct,
-                        variant_facts: VariantFacts::default(),
-                        cte_scope: forwarded_scope,
                     }),
                 ))
             } else {
@@ -613,7 +542,6 @@ pub(super) fn propagate_key_bounds(
     condition: Option<&Expr>,
     asof_edge: Option<(&Expr, &Expr, BinaryOp)>,
     flags: KeyBoundFlags,
-    scope: &mut Scope,
 ) -> Result<bool, goose_ir::IrError> {
     let KeyBoundFlags {
         reverse,
@@ -719,7 +647,7 @@ pub(super) fn propagate_key_bounds(
                 break 'keys;
             }
             budget -= cost;
-            let implied = if edge_op == BinaryOp::Eq {
+            let bound = if edge_op == BinaryOp::Eq {
                 rename_constraint(predicate, &column)
             } else {
                 let Some(transferred) =
@@ -729,36 +657,32 @@ pub(super) fn propagate_key_bounds(
                 };
                 transferred
             };
-            if !goose_function::expr_is_infallible(&implied, Some(&dst_schema))
-                || !ExprKey::new(&implied, &dst_schema).is_some_and(|key| seen.insert(key))
+            if !goose_function::expr_is_infallible(&bound, Some(&dst_schema))
+                || !ExprKey::new(&bound, &dst_schema).is_some_and(|key| seen.insert(key))
             {
                 continue;
             }
-            let should_push =
-                if let Some((_, d)) = ProvenDomain::from_predicate(&implied, &dst_schema) {
-                    !target_props
-                        .domain(ri)
-                        .is_some_and(|old| old.is_subset_of(&d))
-                } else {
-                    rf.data_type == DataType::Variant
-                };
-            if should_push && enforced(target, &implied, scope) == Enforced::No {
-                pending.push(implied);
+            let needed = match ProvenDomain::from_predicate(&bound, &dst_schema) {
+                Some((_, d)) => !target_props.slot_within(ri, &d),
+                None => rf.data_type == DataType::Variant,
+            };
+            if needed && !implied(target_props, &bound, &dst_schema) {
+                pending.push(bound);
             }
         }
     }
-    let Some(implied) = combine_conjunction(pending) else {
+    let Some(bounds) = combine_conjunction(pending) else {
         return Ok(false);
     };
-    if !crate::rules::predicate_pushdown::push_implied(target, implied.clone())? {
+    if !crate::rules::predicate_pushdown::push_implied(target, bounds.clone())? {
         return Ok(false);
     }
     if target.is_empty_values() {
         *target_props = LogicalProperties::from_children(target, vec![]);
     } else {
         target_props.min_rows = 0;
-        target_props.apply_filter_predicate(&implied, &dst_schema);
-        target_props.infallible &= implied.is_infallible();
+        target_props.apply_filter_predicate(&bounds, &dst_schema);
+        target_props.infallible &= bounds.is_infallible();
     }
     Ok(true)
 }
