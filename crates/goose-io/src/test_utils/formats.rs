@@ -188,8 +188,14 @@ pub mod goose_db {
 pub mod parquet_reader {
     use std::sync::Arc;
 
+    pub use arrow_array;
+    pub use arrow_buffer;
+    pub use arrow_schema;
+    pub use bytes;
+    pub use goose_parquet;
     pub use goose_parquet::metadata::decode_parquet_footer_metadata;
     pub use goose_parquet::metadata::footer_length;
+    pub use parquet;
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaData;
     use parquet::file::properties::EnabledStatistics;

@@ -47,9 +47,7 @@ pub(super) fn validate_selected(
             ));
         }
         let meta = row_group.metadata().column(index).column_descr();
-        let column = row_group
-            .get_column_reader(index)
-            .map_err(crate::parquet_error_to_io)?;
+        let column = crate::decoder::fallback::open_rg_column_reader(row_group, index)?;
         let ColumnReader::Int96ColumnReader(mut column) = column else {
             exn::bail!(IoError::data_corruption(
                 "Invalid nested Parquet INT96 column storage"

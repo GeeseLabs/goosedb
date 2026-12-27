@@ -1248,7 +1248,9 @@ pub fn eval_variant_field_path(
             .and_then(normalize_extracted)
     };
     if src.broadcast_value().is_some() {
-        return constant_lookup(lookup(0), text, len);
+        return constant_lookup(lookup(0), text, len)?
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
     }
     collect_lookup(len, text, |i| {
         Ok(if active.is_none_or(|s| s.is_selected(i)) {

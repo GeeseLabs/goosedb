@@ -57,6 +57,14 @@ use goose_vector::SelectivityVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 
+#[path = "common/func_matrix_fuzz.rs"]
+mod func_matrix_fuzz;
+
+#[test]
+fn universal_func_registry_vector_encoding_fuzz() {
+    func_matrix_fuzz::run_universal_func_registry_fuzz();
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic PRNG for reproducible fuzz/differential testing
 // ---------------------------------------------------------------------------

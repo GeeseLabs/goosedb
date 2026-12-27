@@ -785,7 +785,21 @@ fn variant_kernels_cover_constant_dictionary_null_and_utf8_inputs() {
     assert_eq!(got_utf8.get_scalar(0), ScalarValue::Utf8("1".into()));
     let fp_c = eval_variant_field_path(&const_var, &["a", "b"], false, Some(&mask)).unwrap();
     assert!(fp_c.variant_at(0).is_some());
+    assert!(fp_c.is_null(1), "inactive row must be masked to NULL");
     assert!(fp_c.variant_at(2).is_some());
+    let fp_c_text = eval_variant_field_path(&const_var, &["a"], true, Some(&mask)).unwrap();
+    assert_eq!(
+        fp_c_text.get_scalar(0),
+        ScalarValue::Utf8(r#"{"b":1}"#.into())
+    );
+    assert!(
+        fp_c_text.is_null(1),
+        "inactive row on Constant Variant text extraction must be NULL"
+    );
+    assert_eq!(
+        fp_c_text.get_scalar(2),
+        ScalarValue::Utf8(r#"{"b":1}"#.into())
+    );
     let fp_d = eval_variant_field_path(&dict_var, &["a", "b"], true, Some(&dict_mask)).unwrap();
     assert_eq!(fp_d.get_scalar(0), ScalarValue::Utf8("1".into()));
     assert!(fp_d.is_null(1) && fp_d.is_null(2) && fp_d.is_null(3));
