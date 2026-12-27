@@ -16,9 +16,9 @@
 //!
 //! When two adjacent `LeftSemi` / `LeftAnti` hash joins share the same equality join key,
 //! hash partitioning, and underlying witness table (e.g., an unfiltered `EXISTS` stacked above
-//! a conditionally filtered `NOT EXISTS` over the same fact table), single-node execution fuses
-//! both scans into one pass via `engine::witness`. Without distributed fusion, the stage DAG
-//! cuts an intermediate exchange between the two joins, scans the witness table twice, and can
+//! a conditionally filtered `NOT EXISTS` over the same fact table), single-node execution runs
+//! them as two sequential witness joins. Without distributed fusion, the stage DAG cuts an
+//! intermediate exchange between the two joins, scans the witness table twice, and can
 //! shuffle unaggregated raw witness rows when the candidate side exceeds the per-stage summary cap.
 //!
 //! This module fuses both witness branches into one partial-to-final extremum aggregate stage:

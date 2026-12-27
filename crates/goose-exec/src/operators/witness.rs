@@ -22,9 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
 use fastant::Instant;
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::BloomFilter;
@@ -35,13 +33,10 @@ use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::witness_groups::DualWitnessValue;
 pub use super::witness_groups::Extrema;
-pub(crate) use super::witness_groups::NotEqState;
 use super::witness_groups::SHARDS;
-use super::witness_groups::Sharded;
+pub use super::witness_groups::Sharded;
 pub use super::witness_groups::WitnessGroups;
-pub use super::witness_groups::WitnessTable;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::error::ExecError;
@@ -49,7 +44,6 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
-use crate::operators::exchange::PreparedFilter;
 use crate::operators::hash_join::membership_budget;
 use crate::planner::WitnessSpec as Spec;
 use crate::pool::MorselThreadPool;
@@ -76,34 +70,12 @@ pub fn integer(vector: &Vector, row: usize) -> Option<i64> {
     }
 }
 
-pub struct FusedObserve {
-    pub(crate) unfiltered_val: usize,
-    pub(crate) filtered_val: usize,
-    pub(crate) cond_pred: Option<Expr>,
-    pub compact_not_eq: bool,
-}
-
-pub struct StackedFilterSpec {
-    /// Extrema slot 0 check (unfiltered side).
-    pub(crate) val0: usize,
-    pub(crate) cmp0: BinaryOp,
-    pub(crate) semi0: bool,
-    /// Extrema slot 1 check (filtered side).
-    pub(crate) val1: usize,
-    pub(crate) cmp1: BinaryOp,
-    pub(crate) semi1: bool,
-}
-
 pub struct CandidateIndex {
     pub spec: Spec,
     #[cfg(feature = "test-utils")]
-    pub groups: WitnessTable,
+    pub groups: Sharded,
     #[cfg(not(feature = "test-utils"))]
-    groups: WitnessTable,
-    #[cfg(feature = "test-utils")]
-    pub fused: Option<(FusedObserve, PreparedFilter)>,
-    #[cfg(not(feature = "test-utils"))]
-    fused: Option<(FusedObserve, PreparedFilter)>,
+    groups: Sharded,
     #[cfg(feature = "test-utils")]
     pub charge: MemoryReservation,
     #[cfg(not(feature = "test-utils"))]
@@ -143,7 +115,7 @@ pub fn admitted(spec: &Spec, has_spill: bool, memory_pool: Option<&Arc<MemoryPoo
     let Some(rows) = spec.candidate_rows else {
         return false;
     };
-    let index = WitnessGroups::<Extrema>::slots_for(rows)
+    let index = WitnessGroups::slots_for(rows)
         .unwrap_or(usize::MAX)
         .saturating_mul(size_of::<(i64, Extrema)>());
     let bytes = rows
@@ -160,21 +132,14 @@ impl CandidateIndex {
 
     pub fn create(
         spec: Spec,
-        fused: Option<FusedObserve>,
         batches: &BatchStream,
         memory_pool: Option<&Arc<MemoryPool>>,
         check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
         metrics: Arc<OperatorMetrics>,
     ) -> exn::Result<Option<Self>, ExecError> {
-        let groups = match &fused {
-            None => WitnessTable::Single(Sharded::default()),
-            Some(f) if f.compact_not_eq => WitnessTable::DualNotEq(Sharded::default()),
-            Some(_) => WitnessTable::Dual(Sharded::default()),
-        };
         let mut index = Self {
             spec,
-            groups,
-            fused: fused.map(|f| (f, PreparedFilter::new(memory_pool))),
+            groups: Sharded::default(),
             metrics,
             charge: MemoryReservation::new(memory_pool.cloned(), "Candidate join index"),
         };
@@ -229,17 +194,7 @@ impl CandidateIndex {
                 })
                 .into_iter()
                 .collect::<exn::Result<Vec<_>, ExecError>>()?;
-            match &mut self.groups {
-                WitnessTable::Single(g) => {
-                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
-                }
-                WitnessTable::Dual(g) => {
-                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
-                }
-                WitnessTable::DualNotEq(g) => {
-                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
-                }
-            }
+            self.groups = Sharded::build(&buckets, budget, &mut self.charge, check)?;
             return Ok(());
         }
         drop(temp);
@@ -325,21 +280,10 @@ impl CandidateIndex {
 
     pub(crate) fn observe(&self, batch: &RowVector) -> exn::Result<(), ExecError> {
         let start = Instant::now();
-        match (&self.groups, &self.fused) {
-            (WitnessTable::Single(groups), None) => {
-                if let Some(sel) = &batch.selection {
-                    self.observe_rows(groups, batch, sel.iter_selected());
-                } else {
-                    self.observe_rows(groups, batch, 0..batch.num_rows);
-                }
-            }
-            (WitnessTable::Dual(groups), Some(fused)) => {
-                self.observe_dual_batch(groups, fused, batch)?;
-            }
-            (WitnessTable::DualNotEq(groups), Some(fused)) => {
-                self.observe_dual_batch(groups, fused, batch)?;
-            }
-            _ => unreachable!("WitnessTable variant matches fused config"),
+        if let Some(sel) = &batch.selection {
+            self.observe_rows(batch, sel.iter_selected());
+        } else {
+            self.observe_rows(batch, 0..batch.num_rows);
         }
         self.metrics.add_rows_in(batch.active_rows() as u64);
         self.metrics.add_batches_in(1);
@@ -347,12 +291,8 @@ impl CandidateIndex {
         Ok(())
     }
 
-    fn observe_rows(
-        &self,
-        groups: &Sharded<Extrema>,
-        batch: &RowVector,
-        rows: impl Iterator<Item = usize>,
-    ) {
+    fn observe_rows(&self, batch: &RowVector, rows: impl Iterator<Item = usize>) {
+        let groups = &self.groups;
         let keys = batch.column(self.spec.right_key);
         let values = batch.column(self.spec.right_value);
         // Merge adjacent witnesses in batch-local registers before sharing their extrema
@@ -394,113 +334,11 @@ impl CandidateIndex {
             flush(last);
         }
     }
-
-    fn observe_dual_batch<V: DualWitnessValue>(
-        &self,
-        groups: &Sharded<V>,
-        (fused, program): &(FusedObserve, PreparedFilter),
-        batch: &RowVector,
-    ) -> exn::Result<(), ExecError> {
-        let cond_mask = match &fused.cond_pred {
-            Some(pred) => Some(program.eval(pred, batch)?),
-            None => None,
-        };
-        if let Some(sel) = &batch.selection {
-            self.observe_dual_rows(
-                groups,
-                fused,
-                cond_mask.as_ref(),
-                batch,
-                sel.iter_selected(),
-            );
-        } else {
-            self.observe_dual_rows(groups, fused, cond_mask.as_ref(), batch, 0..batch.num_rows);
-        }
-        Ok(())
-    }
-
-    fn observe_dual_rows<V: DualWitnessValue>(
-        &self,
-        groups: &Sharded<V>,
-        fused: &FusedObserve,
-        cond_mask: Option<&SelectivityVector>,
-        batch: &RowVector,
-        rows: impl Iterator<Item = usize>,
-    ) {
-        let keys = batch.column(self.spec.right_key);
-        let vals0 = batch.column(fused.unfiltered_val);
-        let vals1 = batch.column(fused.filtered_val);
-        let same_val = fused.unfiltered_val == fused.filtered_val;
-        let flush = |(key, lo0, hi0, lo1, hi1): (i64, i64, i64, i64, i64)| {
-            if let Some(pair) = groups.get(&key) {
-                pair.observe_pair(lo0, hi0, lo1, hi1);
-            }
-        };
-        let clustered = batch.num_rows >= 32
-            && crate::operators::has_clustered_prefix(
-                (0..batch.num_rows).map(|r| integer(keys, r)),
-            );
-        if !clustered {
-            for row in rows {
-                let Some(pair) = integer(keys, row).and_then(|k| groups.get(&k)) else {
-                    continue;
-                };
-                let v0 = integer(vals0, row);
-                if let Some(v) = v0 {
-                    pair.observe_first(v);
-                }
-                if cond_mask.is_none_or(|m| m.is_selected(row)) {
-                    let v1 = if same_val { v0 } else { integer(vals1, row) };
-                    if let Some(v) = v1 {
-                        pair.observe_second(v);
-                    }
-                }
-            }
-            return;
-        }
-        let mut run: Option<(i64, i64, i64, i64, i64)> = None;
-        for row in rows {
-            let Some(key) = integer(keys, row) else {
-                continue;
-            };
-            let v0 = integer(vals0, row);
-            let cond = cond_mask.is_none_or(|m| m.is_selected(row));
-            let v1 = if cond {
-                if same_val { v0 } else { integer(vals1, row) }
-            } else {
-                None
-            };
-            if v0.is_none() && v1.is_none() {
-                continue;
-            }
-            if let Some((last, lo0, hi0, lo1, hi1)) = &mut run {
-                if *last == key {
-                    if let Some(v) = v0 {
-                        *lo0 = (*lo0).min(v);
-                        *hi0 = (*hi0).max(v);
-                    }
-                    if let Some(v) = v1 {
-                        *lo1 = (*lo1).min(v);
-                        *hi1 = (*hi1).max(v);
-                    }
-                    continue;
-                }
-                flush((*last, *lo0, *hi0, *lo1, *hi1));
-            }
-            let (lo0, hi0) = v0.map_or((i64::MAX, i64::MIN), |v| (v, v));
-            let (lo1, hi1) = v1.map_or((i64::MAX, i64::MIN), |v| (v, v));
-            run = Some((key, lo0, hi0, lo1, hi1));
-        }
-        if let Some(last) = run {
-            flush(last);
-        }
-    }
 }
 
 pub struct CandidateJoin {
     index: CandidateIndex,
     semi: bool,
-    stacked: Option<StackedFilterSpec>,
     output: Arc<Schema>,
     projection: Option<Vec<usize>>,
     pub metrics: Arc<OperatorMetrics>,
@@ -511,7 +349,6 @@ pub struct CandidateJoin {
 pub(crate) struct WitnessJoinSpec {
     pub(crate) index: CandidateIndex,
     pub(crate) semi: bool,
-    pub(crate) stacked: Option<StackedFilterSpec>,
     pub(crate) output: Arc<Schema>,
     pub(crate) projection: Option<Vec<usize>>,
     pub(crate) metrics: Arc<OperatorMetrics>,
@@ -524,7 +361,6 @@ impl CandidateJoin {
         Self {
             index: spec.index,
             semi: spec.semi,
-            stacked: spec.stacked,
             output: spec.output,
             projection: spec.projection,
             metrics: spec.metrics,
@@ -537,25 +373,14 @@ impl CandidateJoin {
         let start = Instant::now();
         let spec = &self.index.spec;
         let mut keep = MutableBitmap::with_capacity(batch.num_rows);
-        match (&self.index.groups, &self.stacked) {
-            (WitnessTable::Single(groups), None) => {
-                for row in 0..batch.num_rows {
-                    let active = batch.selection.as_ref().is_none_or(|s| s.is_selected(row));
-                    let matches = active
-                        && integer(batch.column(spec.left_key), row)
-                            .and_then(|key| groups.get(&key))
-                            .zip(integer(batch.column(spec.left_value), row))
-                            .is_some_and(|(group, value)| group.matches(value, spec.comparison));
-                    keep.push(active && matches == self.semi);
-                }
-            }
-            (WitnessTable::Dual(groups), Some(st)) => {
-                Self::filter_dual(groups, st, spec.left_key, &batch, &mut keep);
-            }
-            (WitnessTable::DualNotEq(groups), Some(st)) => {
-                Self::filter_dual(groups, st, spec.left_key, &batch, &mut keep);
-            }
-            _ => unreachable!("WitnessTable variant matches stacked config"),
+        for row in 0..batch.num_rows {
+            let active = batch.selection.as_ref().is_none_or(|s| s.is_selected(row));
+            let matches = active
+                && integer(batch.column(spec.left_key), row)
+                    .and_then(|key| self.index.groups.get(&key))
+                    .zip(integer(batch.column(spec.left_value), row))
+                    .is_some_and(|(group, value)| group.matches(value, spec.comparison));
+            keep.push(active && matches == self.semi);
         }
         self.metrics.add_rows_in(batch.active_rows() as u64);
         self.metrics.add_batches_in(1);
@@ -571,36 +396,6 @@ impl CandidateJoin {
         }
         self.metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
         (n != 0).then_some(batch)
-    }
-
-    fn filter_dual<V: DualWitnessValue>(
-        groups: &Sharded<V>,
-        st: &StackedFilterSpec,
-        left_key: usize,
-        batch: &RowVector,
-        keep: &mut MutableBitmap,
-    ) {
-        let key_col = batch.column(left_key);
-        let val0_col = batch.column(st.val0);
-        let val1_col = batch.column(st.val1);
-        let same_val = st.val0 == st.val1;
-        for row in 0..batch.num_rows {
-            let active = batch.selection.as_ref().is_none_or(|s| s.is_selected(row));
-            if !active {
-                keep.push(false);
-                continue;
-            }
-            let pair = integer(key_col, row).and_then(|key| groups.get(&key));
-            let v0 = integer(val0_col, row);
-            let v1 = if same_val { v0 } else { integer(val1_col, row) };
-            let m0 = pair
-                .zip(v0)
-                .is_some_and(|(p, v)| p.matches_first(v, st.cmp0));
-            let m1 = pair
-                .zip(v1)
-                .is_some_and(|(p, v)| p.matches_second(v, st.cmp1));
-            keep.push(m0 == st.semi0 && m1 == st.semi1);
-        }
     }
 
     pub(crate) fn profile(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {

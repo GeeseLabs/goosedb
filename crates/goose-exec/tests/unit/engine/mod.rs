@@ -249,7 +249,6 @@ pub(crate) mod witness {
     pub(crate) use crate::operators::witness::CandidateIndex;
     pub(crate) use crate::operators::witness::Extrema;
     pub(crate) use crate::operators::witness::WitnessGroups;
-    pub(crate) use crate::operators::witness::WitnessTable;
     pub(crate) use crate::operators::witness::repeated_probes_favor_exact;
     #[path = "witness_tests.rs"]
     mod tests;

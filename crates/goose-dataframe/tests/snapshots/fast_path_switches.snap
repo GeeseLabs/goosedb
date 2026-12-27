@@ -335,7 +335,7 @@ GROUP BY s_name
 ORDER BY numwait DESC, s_name
 LIMIT 100
 ---- fast paths, 1 driver
-join-direct-lookup,join-direct-probe,join-witness,join-witness-stacked
+join-direct-lookup,join-direct-probe,join-witness
 == Q22
 SELECT cntrycode, COUNT(*) AS numcust, SUM(c_acctbal) AS totacctbal
 FROM (

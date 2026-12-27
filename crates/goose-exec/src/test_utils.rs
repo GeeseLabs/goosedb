@@ -674,9 +674,6 @@ pub mod operators {
         pub mod frames {
             pub use crate::operators::window::frames::*;
         }
-        pub mod rank_cutoffs {
-            pub use crate::operators::window::rank_cutoffs::*;
-        }
         pub mod spill {
             pub use crate::operators::window::spill::ordered::ValueCursor;
             pub use crate::operators::window::spill::ordered::input_allocations;

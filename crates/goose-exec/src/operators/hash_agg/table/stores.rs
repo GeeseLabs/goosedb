@@ -942,11 +942,10 @@ impl GroupKeyStore for RowKeyStore {
     }
 
     fn prepare_emit(&mut self) -> Vec<Arc<Vec<StringBuffer>>> {
-        if !self.row_store.is_empty() {
-            return self
-                .row_store
-                .materialize_into_key_cols(&mut self.key_cols, &self.key_types);
-        }
+        debug_assert!(
+            self.row_store.is_empty(),
+            "row-mode groups emit through `emit_keys_direct`"
+        );
         let empty = Arc::new(Vec::new());
         self.key_cols
             .iter_mut()

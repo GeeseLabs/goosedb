@@ -31,7 +31,6 @@ use super::hash_join::lookup::LookupUse;
 use super::hash_join::lookup::Probe;
 use super::hash_join::lookup::equal_value;
 use super::hash_join::take_with_null_sentinel;
-use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
@@ -476,7 +475,6 @@ impl<'a> SubqueryJoin<'a> {
             && residual
                 .as_ref()
                 .is_none_or(|projection| !projection.fallible)
-            && fast_paths.select(FastPath::JoinInMembershipIndex)
         {
             let mut null_rows_charge =
                 MemoryReservation::new(memory.clone(), "SubqueryJoinNullRows");

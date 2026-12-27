@@ -37,10 +37,8 @@ use goose_exec::test_utils::operators::sort::compare_scalars_with_sort;
 use goose_exec::test_utils::operators::sort::merge_topn_states;
 use goose_exec::test_utils::operators::sort::sort_batches_parallel;
 use goose_exec::test_utils::operators::window::RankPrefix;
-use goose_exec::test_utils::operators::window::WindowKeys;
 use goose_exec::test_utils::operators::window::execute_batches_with_pool;
 use goose_exec::test_utils::operators::window::frames::SlidingSegmentTree;
-use goose_exec::test_utils::operators::window::rank_cutoffs::filter_general;
 use goose_exec::test_utils::operators::window::spill::WindowPartitionWriters;
 use goose_exec::test_utils::operators::window::spill::WindowStage;
 use goose_io::DiskSpillRuntime;
@@ -665,28 +663,33 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
         );
     }
 
+    // The last field tells whether batches hold enough rows per partition for the prefix to drop
+    // a quarter of them. About three rows per `uid` and batch do not.
     let specs = vec![
         // Single Int64 partition, TimestampMicros DESC (U128 tier), ROW_NUMBER / RANK / DENSE_RANK
         (
             vec![col("uid")],
             vec![SortExpr::new(col("ts"), false, false)],
+            false,
         ),
         // Multi-column partition (Int64 + long Utf8), Decimal128 ASC NULLS FIRST (Fixed24 tier)
         (
             vec![col("uid"), col("dept")],
             vec![SortExpr::new(col("amount"), true, true)],
+            false,
         ),
         // Long Utf8 order key (Scalar fallback tier)
         (
             vec![col("dept")],
             vec![SortExpr::new(col("tag"), false, true)],
+            true,
         ),
         // Unpartitioned
-        (vec![], vec![SortExpr::new(col("ts"), false, false)]),
+        (vec![], vec![SortExpr::new(col("ts"), false, false)], true),
     ];
 
     let config = ExecutionConfig::default().with_num_drivers(2);
-    for (part_by, order_by) in specs {
+    for (part_by, order_by, prunes) in specs {
         for func in [
             WindowFunc::RowNumber,
             WindowFunc::Rank,
@@ -705,36 +708,21 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
             let k = 3usize;
             let expected = run_window_reference(&batches, &schema, &expr, k);
 
-            // Simulate streaming DriverRankPrefix reduction across all 10 batches first.
+            // Reduce all 10 batches to their rank prefixes first, as a window input sink does.
             let pool = MemoryPool::new(32 << 20);
-            let programs = WindowKeys::default();
-            let mut state = None;
+            let prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(k)).unwrap();
             let mut reduced = Vec::new();
             let mut kept_total = 0usize;
             for b in &batches {
-                let (out, all_tracked) = filter_general(
-                    b.clone(),
-                    &expr,
-                    &programs,
-                    k,
-                    func,
-                    Some(&pool),
-                    &mut state,
-                )
-                .unwrap();
-                assert!(all_tracked);
+                let out = prefix.reduce(b.clone(), Some(&pool)).unwrap();
                 kept_total += out.active_rows();
                 if out.active_rows() > 0 {
                     reduced.push(out);
                 }
             }
-            drop(state);
-            drop(programs);
+            drop(prefix);
             assert_eq!(pool.reserved_bytes(), 0);
-            assert!(
-                kept_total < 2560,
-                "streaming TopNRowNumber should prune rows for {func:?}"
-            );
+            assert_eq!(kept_total < 2560, prunes, "{func:?} kept {kept_total} rows");
 
             let mut out_fields = schema.fields.clone();
             out_fields.push(Field::new("rk", DataType::Int64, false));
@@ -757,7 +745,7 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
         }
     }
 
-    // Tight memory pool: untracked partitions pass through conservatively and still match exact.
+    // Tight memory pool: batches pass through unreduced and still match exact.
     let tight_pool = MemoryPool::new(2048);
     let expr = WindowExpr {
         func: WindowFunc::Rank,
@@ -770,26 +758,14 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
         ignore_nulls: false,
     };
     let expected = run_window_reference(&batches, &schema, &expr, 3);
-    let programs = WindowKeys::default();
-    let mut state = None;
+    let prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(3)).unwrap();
     let mut reduced = Vec::new();
     for b in &batches {
-        let (out, _) = filter_general(
-            b.clone(),
-            &expr,
-            &programs,
-            3,
-            WindowFunc::Rank,
-            Some(&tight_pool),
-            &mut state,
-        )
-        .unwrap();
-        if out.active_rows() > 0 {
-            reduced.push(out);
-        }
+        let out = prefix.reduce(b.clone(), Some(&tight_pool)).unwrap();
+        assert_eq!(out.num_rows, b.num_rows);
+        reduced.push(out);
     }
-    drop(state);
-    drop(programs);
+    drop(prefix);
     assert_eq!(tight_pool.reserved_bytes(), 0);
     let mut out_fields = schema.fields.clone();
     out_fields.push(Field::new("rk", DataType::Int64, false));
@@ -807,7 +783,6 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
     let mut actual = collect_rows(&actual_batches);
     actual.sort();
     assert_rows_eq(&actual, &expected);
-    assert!(RankPrefix::new(&[expr], Some(3)).is_some());
 }
 
 // =============================================================================
@@ -1969,7 +1944,7 @@ fn bench_d2_release_suite() {
     let config = ExecutionConfig::default().with_num_drivers(4);
 
     let t2 = Instant::now();
-    // Simulate 4 parallel pipeline drivers running DriverRankPrefix::reduce, then WindowExec.
+    // Simulate 4 parallel pipeline drivers running RankPrefix::reduce, then WindowExec.
     let shard_chunks: Vec<&[RowVector]> =
         win_batches.chunks(win_batches.len().div_ceil(4)).collect();
     let streamed: Vec<RowVector> = std::thread::scope(|s| {
@@ -1978,20 +1953,10 @@ fn bench_d2_release_suite() {
             .map(|slice| {
                 let expr = win_expr.clone();
                 s.spawn(move || {
-                    let programs = WindowKeys::default();
-                    let mut state = None;
+                    let prefix = RankPrefix::new(&[expr], Some(5)).unwrap();
                     let mut out_batches = Vec::new();
                     for b in slice {
-                        let (out, _) = filter_general(
-                            b.clone(),
-                            &expr,
-                            &programs,
-                            5,
-                            WindowFunc::RowNumber,
-                            None,
-                            &mut state,
-                        )
-                        .unwrap();
+                        let out = prefix.reduce(b.clone(), None).unwrap();
                         if out.active_rows() > 0 {
                             out_batches.push(out);
                         }

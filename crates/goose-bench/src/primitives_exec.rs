@@ -278,35 +278,6 @@ impl HashJoinRegimeBench {
                 }
             }
         }
-        let mut ctx = session();
-        let distinct = |input| {
-            Box::new(PhysicalPlan::Distinct {
-                input,
-                partial: false,
-            })
-        };
-        let left = distinct(scan(&mut ctx, "p", &keys, 0));
-        let right = distinct(scan(&mut ctx, "k", &keys, 0));
-        // Pure deduplication on both sides enables the co-partitioned radix join.
-        let plan = join(left, right, JoinType::LeftSemi);
-        out.extend(sweep(
-            &ctx,
-            &plan,
-            Kind::HashJoin,
-            "join/co-partitioned",
-            &[Unbounded],
-            |node| {
-                assert!(
-                    node.operator.contains("co-partitioned"),
-                    "{}",
-                    node.operator
-                );
-                (
-                    node.children[1].metrics.rows_out as usize * 8,
-                    node.metrics.rows_out as usize,
-                )
-            },
-        ));
         out
     }
 }

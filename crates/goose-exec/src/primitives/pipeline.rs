@@ -259,7 +259,6 @@ pub(crate) fn pipeline_source_schema(source: &PipelineSource<'_>) -> Option<Sche
     match source {
         PipelineSource::Union(_, schema, _) => Some(schema.as_ref().clone()),
         PipelineSource::Grace { source, .. } => Some(source.output_schema.as_ref().clone()),
-        PipelineSource::CoPartitionedAggJoin { .. } => None,
         PipelineSource::Table { output_schema, .. }
         | PipelineSource::ExchangeStream { output_schema, .. } => {
             Some(output_schema.as_ref().clone())

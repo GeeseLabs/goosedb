@@ -23,7 +23,7 @@ fn hash_partition_keeps_witness_home_slots_distributed() {
         .filter(|&k| goose_ir::hash::hash_u64(k as u64) & 63 == 0)
         .take(2048)
     {
-        let home = WitnessGroups::<Extrema>::position(&slots, key);
+        let home = WitnessGroups::position(&slots, key);
         occupied[home] = true;
         keys += 1;
     }

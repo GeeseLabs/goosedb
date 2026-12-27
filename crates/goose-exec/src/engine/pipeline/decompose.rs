@@ -98,7 +98,6 @@ pub(super) fn decompose_for_sink<'plan>(
     let mut rev_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> = Vec::new();
     let mut preserved_build = None;
     let mut crossed_mark = false;
-    let mut copartitioned_plan = None;
     loop {
         // A reversed semi join materializes its own probe side. Keep incoming
         // scan filters on the ordinary pipeline, including mandatory elisions.
@@ -209,22 +208,6 @@ pub(super) fn decompose_for_sink<'plan>(
                 {
                     break;
                 }
-                if runtime_filters.is_empty()
-                    && rank.is_none()
-                    && !crossed_mark
-                    && !rev_nodes
-                        .iter()
-                        .any(|n| matches!(n, PhysicalPlan::HashJoin { .. }))
-                    && let Some(prepared) = ctx
-                        .config
-                        .fast_paths
-                        .try_attempt(FastPath::CopartitionAggJoin, || {
-                            super::copartitioned_join::prepare_copartitioned_agg_join(plan, ctx)
-                        })?
-                {
-                    copartitioned_plan = Some(prepared);
-                    break;
-                }
                 rev_nodes.push(plan);
                 rev_set_ops.push(None);
                 plan = left;
@@ -248,7 +231,7 @@ pub(super) fn decompose_for_sink<'plan>(
     //      pipeline with Runtime Filters intact (ZERO full-probe materialization!).
     //   4. Volatile/one-shot `left_k` (only when `left_k` is the leaf `plan`) -> reuse stream.
     let mut pre_materialized_source: Option<PipelineSource<'plan>> = None;
-    if preserved_build.is_none() && copartitioned_plan.is_none() {
+    if preserved_build.is_none() {
         let mut prefix_end = 0usize;
         let mut fallible_join_inputs: Vec<(usize, &'plan PhysicalPlan)> = Vec::new();
         while prefix_end < rev_nodes.len() {
@@ -628,7 +611,6 @@ pub(super) fn decompose_for_sink<'plan>(
     // skip scanning `left`. Infallible probes keep the normal `RuntimeFilterKind::Empty` path
     // so `EXPLAIN ANALYZE` profile trees remain intact.
     if preserved_build.is_none()
-        && copartitioned_plan.is_none()
         && let Some(empty_build_idx) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
             let PhysicalPlan::HashJoin {
                 left, join_type, ..
@@ -760,11 +742,6 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
 
-    if let Some(prepared) = copartitioned_plan {
-        clear_ordered_limit_after_unordered_join(&mut steps);
-        let source = super::copartitioned_join::build_copartitioned_agg_join(prepared, ctx)?;
-        return Ok((source, steps));
-    }
     if let Some(build) = preserved_build {
         let (source, step) = match build {
             crate::planner::LeftBuild::Witness(spec) => {

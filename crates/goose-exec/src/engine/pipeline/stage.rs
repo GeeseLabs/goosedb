@@ -535,53 +535,6 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             }
             sinks
         }
-        DriverSourcePlan::CoPartitionedAggJoin(source) => {
-            let num_parts = source.tables.num_partitions();
-            let mut drivers = if ordered { 1 } else { num_drivers }.min(num_parts).max(1);
-            if bounded
-                && let Some(pool) = ctx.memory_pool.as_ref()
-                && pool.available_bytes() < (128 << 20)
-            {
-                drivers = drivers.min((pool.available_bytes() / (8 << 20)).max(1));
-            }
-            let next_part = std::sync::atomic::AtomicUsize::new(0);
-            let sinks = run_sink_driver_tasks_quanta(
-                &sink_kind,
-                drivers,
-                &steps,
-                ctx,
-                &source_metrics,
-                |_| (),
-                |state| {
-                    if pipeline_limit_exhausted(&steps) {
-                        return Ok(false);
-                    }
-                    let part_idx = next_part.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if part_idx >= num_parts {
-                        return Ok(false);
-                    }
-                    source.tables.push_partition(
-                        part_idx,
-                        ctx.config.batch_size,
-                        ctx.memory_pool.as_ref(),
-                        &|| ctx.check_cancelled(),
-                        &mut |batch| {
-                            ctx.check_cancelled()?;
-                            apply_steps_and_feed(
-                                batch,
-                                &steps,
-                                &mut state.scratches,
-                                &mut state.sink,
-                                ctx,
-                            )
-                        },
-                    )?;
-                    Ok(true)
-                },
-            )?;
-            source.finalize_profile(&mut source_profile);
-            sinks
-        }
         DriverSourcePlan::Materialized(batches, schema) => {
             let sort_sink = matches!(sink_kind, PipelineSinkKind::TableSink { .. })
                 && matches!(source_profile.kind, crate::engine::Kind::Sort);

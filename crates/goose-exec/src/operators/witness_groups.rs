@@ -59,159 +59,16 @@ impl Extrema {
     }
 }
 
-pub trait WitnessSlotValue {
-    fn empty() -> Self;
-}
-
-impl WitnessSlotValue for Extrema {
-    fn empty() -> Self {
-        Extrema::empty()
-    }
-}
-
-impl WitnessSlotValue for [Extrema; 2] {
-    fn empty() -> Self {
-        [Extrema::empty(), Extrema::empty()]
-    }
-}
-
-pub struct NotEqState(AtomicI64);
-
-impl NotEqState {
-    pub(crate) const EMPTY: i64 = i64::MIN;
-    pub(crate) const MULTIPLE: i64 = i64::MAX;
-
-    pub fn empty() -> Self {
-        Self(AtomicI64::new(Self::EMPTY))
-    }
-
-    #[inline]
-    pub fn observe(&self, minimum: i64, maximum: i64) {
-        debug_assert!(minimum > Self::EMPTY && maximum < Self::MULTIPLE);
-        if minimum != maximum {
-            if self.0.load(Relaxed) != Self::MULTIPLE {
-                self.0.store(Self::MULTIPLE, Relaxed);
-            }
-            return;
-        }
-        let value = minimum;
-        loop {
-            let cur = self.0.load(Relaxed);
-            if cur == Self::MULTIPLE || cur == value {
-                return;
-            }
-            let next = if cur == Self::EMPTY {
-                value
-            } else {
-                Self::MULTIPLE
-            };
-            if self
-                .0
-                .compare_exchange_weak(cur, next, Relaxed, Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-
-    #[inline]
-    pub fn matches(&self, candidate: i64) -> bool {
-        let state = self.0.load(Relaxed);
-        state != Self::EMPTY && (state == Self::MULTIPLE || candidate != state)
-    }
-}
-
-impl WitnessSlotValue for [NotEqState; 2] {
-    fn empty() -> Self {
-        [NotEqState::empty(), NotEqState::empty()]
-    }
-}
-
-pub(super) trait DualWitnessValue: WitnessSlotValue + Send + Sync {
-    fn observe_pair(&self, lo0: i64, hi0: i64, lo1: i64, hi1: i64);
-    fn observe_first(&self, value: i64);
-    fn observe_second(&self, value: i64);
-    fn matches_first(&self, value: i64, comparison: BinaryOp) -> bool;
-    fn matches_second(&self, value: i64, comparison: BinaryOp) -> bool;
-}
-
-impl DualWitnessValue for [Extrema; 2] {
-    #[inline]
-    fn observe_pair(&self, lo0: i64, hi0: i64, lo1: i64, hi1: i64) {
-        if lo0 <= hi0 {
-            self[0].observe(lo0, hi0);
-        }
-        if lo1 <= hi1 {
-            self[1].observe(lo1, hi1);
-        }
-    }
-
-    #[inline]
-    fn observe_first(&self, value: i64) {
-        self[0].observe(value, value);
-    }
-
-    #[inline]
-    fn observe_second(&self, value: i64) {
-        self[1].observe(value, value);
-    }
-
-    #[inline]
-    fn matches_first(&self, value: i64, comparison: BinaryOp) -> bool {
-        self[0].matches(value, comparison)
-    }
-
-    #[inline]
-    fn matches_second(&self, value: i64, comparison: BinaryOp) -> bool {
-        self[1].matches(value, comparison)
-    }
-}
-
-impl DualWitnessValue for [NotEqState; 2] {
-    #[inline]
-    fn observe_pair(&self, lo0: i64, hi0: i64, lo1: i64, hi1: i64) {
-        if lo0 <= hi0 {
-            self[0].observe(lo0, hi0);
-        }
-        if lo1 <= hi1 {
-            self[1].observe(lo1, hi1);
-        }
-    }
-
-    #[inline]
-    fn observe_first(&self, value: i64) {
-        self[0].observe(value, value);
-    }
-
-    #[inline]
-    fn observe_second(&self, value: i64) {
-        self[1].observe(value, value);
-    }
-
-    #[inline]
-    fn matches_first(&self, value: i64, comparison: BinaryOp) -> bool {
-        debug_assert_eq!(comparison, BinaryOp::NotEq);
-        self[0].matches(value)
-    }
-
-    #[inline]
-    fn matches_second(&self, value: i64, comparison: BinaryOp) -> bool {
-        debug_assert_eq!(comparison, BinaryOp::NotEq);
-        self[1].matches(value)
-    }
-}
-
 /// Keys and extrema share one probe slot. Zero has a separate slot so every
 /// signed integer is representable without an occupancy flag on the hot path.
-pub struct WitnessGroups<V> {
-    pub slots: Vec<(i64, V)>,
-    zero: Option<V>,
+pub struct WitnessGroups {
+    pub slots: Vec<(i64, Extrema)>,
+    zero: Option<Extrema>,
     count: usize,
     bounds: (i64, i64),
 }
 
-impl<V> Default for WitnessGroups<V> {
+impl Default for WitnessGroups {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
@@ -222,7 +79,7 @@ impl<V> Default for WitnessGroups<V> {
     }
 }
 
-impl<V: WitnessSlotValue> WitnessGroups<V> {
+impl WitnessGroups {
     pub(super) fn slots_for(entries: usize) -> Option<usize> {
         entries
             .max(4)
@@ -231,7 +88,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
             .checked_next_power_of_two()
     }
 
-    pub fn position(slots: &[(i64, V)], key: i64) -> usize {
+    pub fn position(slots: &[(i64, Extrema)], key: i64) -> usize {
         let mask = slots.len() - 1;
         // Hash exchange has already partitioned single integer keys on
         // the low bits. Reusing them here clusters a shard into long runs.
@@ -242,7 +99,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         pos
     }
 
-    pub fn get(&self, key: &i64) -> Option<&V> {
+    pub fn get(&self, key: &i64) -> Option<&Extrema> {
         if *key == 0 {
             return self.zero.as_ref();
         }
@@ -260,7 +117,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         let (slots, bytes) = Self::slots_for(entries)
-            .and_then(|n| n.checked_mul(size_of::<(i64, V)>()).map(|b| (n, b)))
+            .and_then(|n| n.checked_mul(size_of::<(i64, Extrema)>()).map(|b| (n, b)))
             .filter(|(_, bytes)| charge.bytes().saturating_add(*bytes) <= limit)
             .ok_or_else(|| {
                 ExecError::memory_limit_exceeded("Candidate join index exceeds headroom")
@@ -276,14 +133,14 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         Ok(())
     }
 
-    fn allocate(slots: usize) -> exn::Result<Vec<(i64, V)>, ExecError> {
+    fn allocate(slots: usize) -> exn::Result<Vec<(i64, Extrema)>, ExecError> {
         let mut next = Vec::new();
         if next.try_reserve_exact(slots).is_err() {
             exn::bail!(ExecError::memory_limit_exceeded(
                 "Candidate join index allocation refused"
             ));
         }
-        next.resize_with(slots, || (0, V::empty()));
+        next.resize_with(slots, || (0, Extrema::empty()));
         Ok(next)
     }
 
@@ -304,7 +161,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         self.bounds.0 = self.bounds.0.min(key);
         self.bounds.1 = self.bounds.1.max(key);
         if key == 0 {
-            self.zero.get_or_insert_with(V::empty);
+            self.zero.get_or_insert_with(Extrema::empty);
             return;
         }
         let pos = Self::position(&self.slots, key);
@@ -340,15 +197,15 @@ pub(super) fn shard(key: i64) -> usize {
 }
 
 /// Small or spilled streams keep a single incrementally grown table.
-pub struct Sharded<V>(Vec<WitnessGroups<V>>);
+pub struct Sharded(Vec<WitnessGroups>);
 
-impl<V> Default for Sharded<V> {
+impl Default for Sharded {
     fn default() -> Self {
         Self(vec![WitnessGroups::default()])
     }
 }
 
-impl<V: WitnessSlotValue + Send + Sync> Sharded<V> {
+impl Sharded {
     pub(super) fn build(
         buckets: &[[Vec<i64>; SHARDS]],
         budget: usize,
@@ -360,8 +217,8 @@ impl<V: WitnessSlotValue + Send + Sync> Sharded<V> {
         for (i, slots) in sizes.iter_mut().enumerate() {
             let rows = buckets.iter().map(|b| b[i].len()).sum();
             if rows != 0 {
-                *slots = WitnessGroups::<V>::slots_for(rows).unwrap_or(usize::MAX);
-                bytes = bytes.saturating_add(slots.saturating_mul(size_of::<(i64, V)>()));
+                *slots = WitnessGroups::slots_for(rows).unwrap_or(usize::MAX);
+                bytes = bytes.saturating_add(slots.saturating_mul(size_of::<(i64, Extrema)>()));
             }
         }
         if bytes > budget {
@@ -390,67 +247,35 @@ impl<V: WitnessSlotValue + Send + Sync> Sharded<V> {
     }
 
     #[inline]
-    pub fn get(&self, key: &i64) -> Option<&V> {
+    pub fn get(&self, key: &i64) -> Option<&Extrema> {
         self.0[shard(*key) & (self.0.len() - 1)].get(key)
     }
 
-    fn bounds(&self) -> (i64, i64) {
-        self.0.iter().fold((i64::MAX, i64::MIN), |(lo, hi), g| {
-            (lo.min(g.bounds.0), hi.max(g.bounds.1))
-        })
-    }
-
-    fn visit(&self, f: impl Fn(i64) + Sync) {
-        let visit = |i: usize| self.0[i].keys().for_each(&f);
-        if self.0.len() == 1 {
-            visit(0);
-        } else {
-            MorselThreadPool::global().scope(self.0.len(), &visit);
-        }
-    }
-}
-
-pub enum WitnessTable {
-    Single(Sharded<Extrema>),
-    Dual(Sharded<[Extrema; 2]>),
-    DualNotEq(Sharded<[NotEqState; 2]>),
-}
-
-impl WitnessTable {
     pub fn insert(
         &mut self,
         key: i64,
         budget: usize,
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
-        match self {
-            Self::Single(g) => g.0[0].insert(key, budget, charge),
-            Self::Dual(g) => g.0[0].insert(key, budget, charge),
-            Self::DualNotEq(g) => g.0[0].insert(key, budget, charge),
-        }
+        self.0[0].insert(key, budget, charge)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Single(g) => g.0.iter().map(WitnessGroups::len).sum(),
-            Self::Dual(g) => g.0.iter().map(WitnessGroups::len).sum(),
-            Self::DualNotEq(g) => g.0.iter().map(WitnessGroups::len).sum(),
-        }
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().map(WitnessGroups::len).sum()
     }
 
     pub(super) fn key_bounds(&self) -> (i64, i64) {
-        match self {
-            Self::Single(g) => g.bounds(),
-            Self::Dual(g) => g.bounds(),
-            Self::DualNotEq(g) => g.bounds(),
-        }
+        self.0.iter().fold((i64::MAX, i64::MIN), |(lo, hi), g| {
+            (lo.min(g.bounds.0), hi.max(g.bounds.1))
+        })
     }
 
     pub(super) fn visit(&self, f: impl Fn(i64) + Sync) {
-        match self {
-            Self::Single(g) => g.visit(f),
-            Self::Dual(g) => g.visit(f),
-            Self::DualNotEq(g) => g.visit(f),
+        let visit = |i: usize| self.0[i].keys().for_each(&f);
+        if self.0.len() == 1 {
+            visit(0);
+        } else {
+            MorselThreadPool::global().scope(self.0.len(), &visit);
         }
     }
 }

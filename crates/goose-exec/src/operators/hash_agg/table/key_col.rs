@@ -486,26 +486,6 @@ impl StoredKeyCol {
         self.eq_with(gid, other, o_gid, stored_view_bytes, stored_view_bytes)
     }
 
-    /// Compares two stored keys after `prepare_emit()` has moved each side's string arena slabs
-    /// into its `StringBuffer` backing vector.
-    #[inline]
-    pub(in crate::operators) fn eq_emitted(
-        &self,
-        gid: usize,
-        self_bufs: &[StringBuffer],
-        other: &Self,
-        o_gid: usize,
-        other_bufs: &[StringBuffer],
-    ) -> bool {
-        self.eq_with(
-            gid,
-            other,
-            o_gid,
-            |v, _| v.as_bytes(self_bufs),
-            |v, _| v.as_bytes(other_bufs),
-        )
-    }
-
     pub(super) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
         match (self, other) {
             (dest @ Self::Fixed { .. }, Self::Fixed { values, .. }) => {
@@ -529,31 +509,6 @@ impl StoredKeyCol {
                 va.push(rebase(vb[o_gid], base));
             }
             _ => unreachable!(),
-        }
-    }
-
-    pub(in crate::operators) fn has_nulls(&self) -> bool {
-        match self {
-            Self::Fixed {
-                values,
-                has_null_hint,
-                ..
-            } => values.has_null() || *has_null_hint,
-            Self::Bytes { has_null, .. } => *has_null,
-        }
-    }
-
-    #[inline]
-    pub(in crate::operators) fn is_null(&self, gid: usize) -> bool {
-        match self {
-            Self::Fixed { values, .. } => {
-                let (raw, valid) = values.view();
-                matches!(raw, goose_vector::FixedColumnRef::Null)
-                    || valid.is_some_and(|bm| !bm.is_set(gid))
-            }
-            Self::Bytes {
-                nulls, has_null, ..
-            } => *has_null && nulls[gid] != 0,
         }
     }
 

@@ -363,8 +363,8 @@ pub fn execute(
         .map_err(ExecError::from)?;
     let metrics = OperatorMetrics::new_arc();
     let out_schema = Arc::new(schema.clone());
-    // Persistent per-driver RankPrefix state across complete levels keeps partition
-    // cutoffs warm and avoids materializing lower-level rows into `output`.
+    // Reducing each complete-level batch to its rank prefix avoids materializing
+    // lower-level rows into `output`.
     let prune_state = if let Some(spec) = prune {
         let rank_prefix = crate::operators::window::RankPrefix::new(
             &spec.window_exprs,
@@ -391,15 +391,11 @@ pub fn execute(
             &eval_schema,
         )
         .map_err(ExecError::from)?;
-        let num_drivers = config.num_drivers.max(1);
-        let drivers: Vec<_> = (0..num_drivers)
-            .map(|_| parking_lot::Mutex::new(rank_prefix.driver()))
-            .collect();
         Some((
             spec,
             eval_schema,
             win_out_schema,
-            drivers,
+            rank_prefix,
             Vec::<RowVector>::new(),
             0usize,
             0usize,
@@ -509,7 +505,7 @@ pub fn execute(
             spec,
             eval_schema,
             win_out_schema,
-            drivers,
+            rank_prefix,
             candidates,
             candidate_rows,
             candidate_bytes,
@@ -552,26 +548,21 @@ pub fn execute(
                     let tasks = count.min(batches.len()).max(1);
                     let chunk_size = batches.len().div_ceil(tasks);
                     let chunks: Vec<&[RowVector]> = batches.chunks(chunk_size).collect();
-                    let kept_lists = run_partition_merge_tasks(
-                        chunks.into_iter().enumerate().collect(),
-                        tasks,
-                        |(tid, chunk)| {
-                            let mut prefix = drivers[tid % drivers.len()].lock();
-                            let mut kept = Vec::new();
-                            for batch in chunk {
-                                cancel.check()?;
-                                let reduced = prefix.reduce(emit_eval(batch)?, pool)?;
-                                if reduced.active_rows() > 0 {
-                                    kept.push(if reduced.selection.is_some() {
-                                        reduced.compact()
-                                    } else {
-                                        reduced
-                                    });
-                                }
+                    let kept_lists = run_partition_merge_tasks(chunks, tasks, |chunk| {
+                        let mut kept = Vec::new();
+                        for batch in chunk {
+                            cancel.check()?;
+                            let reduced = rank_prefix.reduce(emit_eval(batch)?, pool)?;
+                            if reduced.active_rows() > 0 {
+                                kept.push(if reduced.selection.is_some() {
+                                    reduced.compact()
+                                } else {
+                                    reduced
+                                });
                             }
-                            Ok(kept)
-                        },
-                    )?;
+                        }
+                        Ok(kept)
+                    })?;
                     for batch in kept_lists {
                         *candidate_rows += batch.active_rows();
                         *candidate_bytes += batch.approx_memory_bytes();
@@ -581,10 +572,9 @@ pub fn execute(
                 }
                 drop(batches);
             } else {
-                let mut prefix = drivers[0].lock();
                 partials.visit_batches(pool, |b| {
                     cancel.check()?;
-                    let reduced = prefix.reduce(emit_eval(&b)?, pool)?;
+                    let reduced = rank_prefix.reduce(emit_eval(&b)?, pool)?;
                     if reduced.active_rows() > 0 {
                         let compact = if reduced.selection.is_some() {
                             reduced.compact()

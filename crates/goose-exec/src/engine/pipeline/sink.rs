@@ -89,9 +89,7 @@ pub fn build_driver_sink<'a>(
             .split_budget(effective_drivers)
             .coalesce(ctx.config.batch_size),
             Arc::clone(metrics),
-            prefix
-                .as_ref()
-                .map(crate::operators::window::RankPrefix::driver),
+            prefix.clone(),
         )),
         PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.writer())),
         PipelineSinkKind::Pull(sink) => Ok(DriverSink::Pull(sink)),

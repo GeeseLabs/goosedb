@@ -316,9 +316,7 @@ fn partitioned_vs_broadcast_not_in_parity_across_two_and_four_workers() {
                     };
                     if disable_fast_paths {
                         cfg.fast_paths = FastPathSwitches::disabling(
-                            FastPathSet::default()
-                                .with(FastPath::JoinInMembershipIndex)
-                                .with(FastPath::JoinNotInFused),
+                            FastPathSet::default().with(FastPath::JoinNotInFused),
                         );
                     }
                     let ctx = register(cfg);
