@@ -65,8 +65,29 @@ async fn workspace_views_and_cached_jobs_are_tenant_scoped() {
 
         for (caller, status) in [(tenant, 200), ("other", 404)] {
             let request = ParsedHttpRequest {
-                method: "POST".into(),
+                method: "GET".into(),
                 path: format!("/api/v1/jobs/{}/results", job.job_id),
+                query: Default::default(),
+                headers: [
+                    ("host".into(), "localhost".into()),
+                    ("accept".into(), "application/json".into()),
+                    ("x-goose-tenant".into(), caller.into()),
+                ]
+                .into(),
+                body: Vec::new(),
+                keep_alive: false,
+                http_11: true,
+            };
+            let response =
+                route_request_for_test(request, ([127, 0, 0, 1], 80).into(), &control).await;
+            assert_eq!(response.status, status, "{:?}", response.body);
+        }
+
+        // Cross-tenant input binding over a retained job result must also be denied.
+        for (caller, status) in [(tenant, 200), ("other", 403)] {
+            let request = ParsedHttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/jobs".into(),
                 query: Default::default(),
                 headers: [
                     ("host".into(), "localhost".into()),
@@ -74,9 +95,11 @@ async fn workspace_views_and_cached_jobs_are_tenant_scoped() {
                     ("x-goose-tenant".into(), caller.into()),
                 ]
                 .into(),
-                body: serde_json::to_vec(
-                    &json!({"filters":[{"column":"id","op":"eq","value":"1"}]}),
-                )
+                body: serde_json::to_vec(&json!({
+                    "sql": "FROM _result WHERE \"id\" = 1",
+                    "inputs": { "_result": job.job_id },
+                    "wait_ms": 5000,
+                }))
                 .unwrap(),
                 keep_alive: false,
                 http_11: true,

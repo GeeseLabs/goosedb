@@ -108,24 +108,31 @@ async fn decimal_view_preserves_subcent_thresholds() {
         .jobs
         .execute(&control, "SELECT CAST(0 AS DECIMAL(9,2)) AS x", None)
         .unwrap();
-    for value in ["1e-3", "1E-4", "1.2e-3"] {
+    for value in ["0.001", "0.0001", "0.0012"] {
         let request = ParsedHttpRequest {
             method: "POST".into(),
-            path: format!("/api/v1/jobs/{}/column-stats", result.query_id),
+            path: "/api/v1/jobs".into(),
             query: Default::default(),
             headers: [
                 ("host".into(), "localhost".into()),
                 ("content-type".into(), "application/json".into()),
             ]
             .into(),
-            body: serde_json::to_vec(&json!({"filters":[{"column":"x","op":"lt","value":value}]}))
-                .unwrap(),
+            body: serde_json::to_vec(&json!({
+                "sql": "FROM _result WHERE \"x\" < $p0",
+                "inputs": { "_result": result.query_id },
+                "params": { "p0": { "type": "DECIMAL", "value": value } },
+                "wait_ms": 5000,
+            }))
+            .unwrap(),
             keep_alive: false,
             http_11: true,
         };
         let response = route_request_for_test(request, ([127, 0, 0, 1], 80).into(), &control).await;
-        let stats: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(stats["total_rows"], 1, "{value}: {stats}");
+        assert_eq!(response.status, 200);
+        let job: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(job["state"], "SUCCEEDED", "{value}: {job}");
+        assert_eq!(job["total_rows"], 1, "{value}: {job}");
     }
 }
 

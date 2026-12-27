@@ -1040,3 +1040,80 @@ async fn worker_undrain_requires_cluster_auth_when_configured() {
     worker.stop();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn retired_specialized_routes_return_404_while_get_results_remains_intact() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+
+    // 1. Discovery manifest omits retired `/sample` and `/functions` endpoints.
+    let manifest_resp = http_request("GET", &format!("{base}/api/v1"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(manifest_resp.status, 200);
+    let manifest: Value = serde_json::from_slice(&manifest_resp.body).unwrap();
+    let endpoints = manifest["endpoints"].as_object().unwrap();
+    assert!(endpoints.contains_key("query"));
+    assert!(endpoints.contains_key("jobs"));
+    assert!(endpoints.contains_key("tables"));
+    assert!(endpoints.contains_key("describe"));
+    assert!(!endpoints.contains_key("sample"));
+    assert!(!endpoints.contains_key("functions"));
+
+    // 2. Submit a job so we have a valid job_id for result route checks.
+    let (status, job) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELECT 1 AS id, 'ok' AS tag", "wait_ms": 5000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{job}");
+    let job_id = job["job_id"].as_str().unwrap();
+
+    // 3. GET /api/v1/jobs/{id}/results stays intact.
+    let get_results = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/results?offset=0&limit=10"),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_results.status, 200);
+    let page: Value = serde_json::from_slice(&get_results.body).unwrap();
+    assert_eq!(page["rows"], json!([[1, "ok"]]));
+
+    // 4. All 4 retired specialized routes return HTTP 404 with unified `not_found` envelope.
+    for (method, path, body) in [
+        (
+            "GET",
+            "/api/v1/tables/sample.tpch.region/sample".to_owned(),
+            None,
+        ),
+        ("GET", "/api/v1/functions".to_owned(), None),
+        (
+            "POST",
+            format!("/api/v1/jobs/{job_id}/results"),
+            Some(b"{}".as_slice()),
+        ),
+        (
+            "POST",
+            format!("/api/v1/jobs/{job_id}/column-stats"),
+            Some(b"{}".as_slice()),
+        ),
+    ] {
+        let headers = if body.is_some() {
+            &[("Content-Type", "application/json")][..]
+        } else {
+            &[][..]
+        };
+        let resp = http_request(method, &format!("{base}{path}"), body, headers)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 404, "{method} {path}");
+        let err: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(err["error"]["code"], "not_found", "{method} {path}: {err}");
+    }
+
+    server.stop().await;
+}

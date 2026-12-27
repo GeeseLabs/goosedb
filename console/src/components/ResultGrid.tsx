@@ -388,7 +388,7 @@ export function ResultGrid({
         });
     } else {
       api
-        .jobResultView(job.job_id, offset, fetchLimit, activeView, controller.signal)
+        .jobResultView(job.job_id, job.schema, offset, fetchLimit, activeView, controller.signal)
         .then((data) => {
           if (!controller.signal.aborted) {
             setViewErrorState(null);
@@ -405,10 +405,10 @@ export function ResultGrid({
             return;
           }
           if (
-            (err instanceof ApiError && (err.status === 404 || err.status === 405)) ||
+            (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 410)) ||
             !(err instanceof ApiError)
           ) {
-            // Offline / static profile or older server without POST /results: degrade cleanly.
+            // Offline / static profile or expired/unretained upstream result: degrade cleanly.
             setClientFallback(true);
             setViewErrorState(null);
             return;

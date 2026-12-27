@@ -20,7 +20,7 @@ source: /architecture/coordinator
 
 ## HTTP 路由、四工作区 Console 与原子热重载
 
-主要路由涵盖 `/api/v1/query`、`/api/v1/jobs`（含 `/results`、`/profile`、`/column-stats`）、`/api/v1/tables`、`/api/v1/workspace`（`GET` 脱敏只读查看、`PUT` 带 `expected_digest` 乐观锁与 `?dry_run=true` 校验写回）、`/api/v1/notebooks`、`/api/v1/workers/{id}`、`/api/v1/cluster`、`/api/v1/cluster/reload` 与 `/metrics`。嵌入式 Web Console 为零外链单 HTML 文件，提供 **`SQL ⌘1`、`Jobs ⌘2`、`Cluster ⌘3`、`Profile ⌘4`** 四大工作区，Unlock Token 仅存浏览器 `sessionStorage`。
+主要路由涵盖 `/api/v1/query`、`/api/v1/jobs`（含 `GET /results` 与 `/profile`；结果的过滤、排序与 `SUMMARIZE` 统计通过 `inputs` 提交标准 SQL / ScopeQL 作业完成）、`/api/v1/tables`、`/api/v1/workspace`（`GET` 脱敏只读查看、`PUT` 带 `expected_digest` 乐观锁与 `?dry_run=true` 校验写回）、`/api/v1/notebooks`、`/api/v1/workers/{id}`、`/api/v1/cluster`、`/api/v1/cluster/reload` 与 `/metrics`。嵌入式 Web Console 为零外链单 HTML 文件，提供 **`SQL ⌘1`、`Jobs ⌘2`、`Cluster ⌘3`、`Profile ⌘4`** 四大工作区，Unlock Token 仅存浏览器 `sessionStorage`。
 
 `POST /api/v1/cluster/reload`、Unix `SIGHUP`、`--watch`（500 ms 无外部依赖内容哈希/mtime 轮询，兼容 K8s ConfigMap symlink）及 `PUT /api/v1/workspace` 全部收敛到同一事务化重载流水线：内存校验通过后单写锁发布新代际，在途作业继续用原代际执行，不可热更启动项显式报告在 `restart_required_fields`；`--cluster-token-file` 按行支持多密钥平滑滚动轮换。表级访问由 `CatalogPolicyAuthorizer` 按 `[access]` 与 `policies.d/*.toml` 强制执行。
 

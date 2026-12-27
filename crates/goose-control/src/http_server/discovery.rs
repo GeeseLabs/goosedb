@@ -13,18 +13,13 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
 use goose_ir::TableScanSpec;
 use goose_ir::VariantRef;
-use goose_ir::WindowFunc;
-use goose_sql::FuncRegistry;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
@@ -45,8 +40,6 @@ pub(super) enum Route {
     Tables,
     LocalFiles,
     Describe(String),
-    Sample(String, usize),
-    Functions(String, usize, usize),
 }
 
 impl Route {
@@ -54,36 +47,16 @@ impl Route {
         if req.method != "GET" {
             return None;
         }
-        let limit = req.query.get("limit").and_then(|s| s.parse::<usize>().ok());
-        let offset = req
-            .query
-            .get("offset")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
         match req.path.as_str() {
             "/api/v1/tables" => Some(Self::Tables),
             "/api/v1/local-files" => Some(Self::LocalFiles),
-            "/api/v1/functions" => Some(Self::Functions(
-                req.query.get("search").cloned().unwrap_or_default(),
-                offset,
-                limit.unwrap_or(100).min(500),
-            )),
             path => {
                 // The HTTP parser has already percent-decoded the path once.
-                let path = path.strip_prefix("/api/v1/tables/")?;
-                let (name, action) = path
-                    .split_once('/')
-                    .map_or((path, None), |(n, a)| (n, Some(a)));
-                if name.is_empty() {
+                let name = path.strip_prefix("/api/v1/tables/")?;
+                if name.is_empty() || name.contains('/') {
                     return None;
                 }
-                match action {
-                    None => Some(Self::Describe(name.into())),
-                    Some("sample") => {
-                        Some(Self::Sample(name.into(), limit.unwrap_or(5).clamp(1, 50)))
-                    }
-                    _ => None,
-                }
+                Some(Self::Describe(name.into()))
             }
         }
     }
@@ -94,7 +67,7 @@ impl Route {
                 "GET discovery endpoints do not accept a request body; pass parameters in the query string",
             ));
         }
-        let workspace = if matches!(self, Self::Functions(..) | Self::LocalFiles) {
+        let workspace = if matches!(self, Self::LocalFiles) {
             None
         } else if let Some(raw_str) = req.query.get("workspace") {
             let raw = raw_str.as_bytes();
@@ -163,14 +136,10 @@ impl Route {
             let response = match self {
                 Self::Tables => tables(&ctrl),
                 Self::LocalFiles => local_files(&ctrl),
-                Self::Functions(search, offset, limit) => functions(&search, offset, limit),
                 Self::Describe(name) => {
                     let table = ctrl.resolve_catalog_table(&name)?;
                     check_time()?;
                     describe(&ctrl, table)?
-                }
-                Self::Sample(name, limit) => {
-                    sample(&ctrl, &ctrl.resolve_catalog_table(&name)?, limit)?
                 }
             };
             check_time()?;
@@ -250,66 +219,6 @@ fn authorize_select(
         table.mount_alias.as_deref(),
         Some(&table.record.location),
     )
-}
-
-fn sample(
-    ctrl: &ControlPlane,
-    table: &ResolvedCatalogTable,
-    limit: usize,
-) -> exn::Result<HttpOut, ControlError> {
-    authorize_select(ctrl, table)?;
-    let (schema, batches) = if let Some(source) = &table.source {
-        (
-            source.schema().clone(),
-            read_rows(ctrl, source, None, limit)?,
-        )
-    } else {
-        let state = ctrl.catalog.read_state();
-        let name = &table.record.name;
-        let mut session = state.session.fork_for_discovery(None);
-        if let Some(bytes) = ctrl.principal.quota.max_memory_bytes {
-            session.clamp_memory_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
-        }
-        let schema = session
-            .view_schema(name)
-            .ok_or_else(|| ControlError::table_not_found("Table unavailable"))?
-            .clone();
-        let mut plan = LogicalPlan::Limit {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                name,
-                schema.with_global_ids(),
-            ))),
-            skip: 0,
-            fetch: Some(limit),
-        };
-        goose_sql::SchemaProvider::expand_views(
-            &session,
-            &mut plan,
-            &goose_sql::SqlBinder::new(&session),
-        )
-        .map_err(ControlError::from_sql)?;
-        let statement = goose_sql::SqlStatement::Query(plan);
-        ctrl.authorize_statement(&state, &statement)?;
-        drop(state);
-        let goose_sql::SqlStatement::Query(plan) = statement else {
-            unreachable!()
-        };
-        let _active = ctrl.cluster.begin_query();
-        let (batches, _) = session
-            .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
-            .map_err(ControlError::from_dataframe)?;
-        (schema, batches)
-    };
-    let (fields, rows, _, _) = crate::batches_to_json_rows(&schema, &batches, limit);
-    let columns: Vec<_> = fields.iter().map(|f| &f.name).collect();
-    let types: Vec<_> = fields.iter().map(|f| &f.data_type).collect();
-    Ok(HttpOut::json(
-        200,
-        &json!({
-            "table": table.record.name, "columns": columns, "types": types,
-            "sampled_rows": rows.len(), "rows": rows
-        }),
-    ))
 }
 
 const OBSERVATION_TIMEOUT_MS: u64 = 1_000;
@@ -474,96 +383,6 @@ fn observed_type(value: VariantRef<'_>) -> String {
         }
     }
     .into()
-}
-
-fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
-    let registry = FuncRegistry::get();
-    let search = search.to_ascii_lowercase();
-    // Distinct execution implementations can share a SQL name and kind.
-    let mut matches = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut add = |name: &str, kind: &'static str, call: &str| {
-        let name = name.to_ascii_lowercase();
-        if name.contains(&search) {
-            let over = if kind == "window" { " OVER (...)" } else { "" };
-            let signature = format!("{name}{call}{over}");
-            matches.entry((name, kind)).or_default().insert(signature);
-        }
-    };
-    for entry in registry.sql_scalars() {
-        let sig = &entry.sig;
-        match entry.func {
-            ScalarFunc::DateBin => add(sig.name, "scalar", "(interval, timestamp[, origin])"),
-            ScalarFunc::JsonObject => add(sig.name, "scalar", "([key, value, ...])"),
-            ScalarFunc::JsonSet => add(
-                sig.name,
-                "scalar",
-                "(value, path, new_value[, path, new_value, ...])",
-            ),
-            ScalarFunc::JsonRemove => add(sig.name, "scalar", "(value, path[, ...])"),
-            ScalarFunc::ArrayConcat => add(sig.name, "scalar", "(array1, array2[, ...])"),
-            ScalarFunc::ArraySort => add(sig.name, "scalar", "(array[, direction])"),
-            _ => {
-                for count in sig.min_args..=sig.max_args.unwrap_or(sig.min_args) {
-                    let mut args = (1..=count).map(|i| format!("arg{i}")).collect::<Vec<_>>();
-                    if sig.max_args.is_none() {
-                        args.push("...".into());
-                    }
-                    add(sig.name, "scalar", &format!("({})", args.join(", ")));
-                }
-            }
-        }
-    }
-    for entry in registry.sql_aggregates() {
-        let call = match entry.func {
-            AggFunc::PercentileCont | AggFunc::PercentileDisc => {
-                "(quantile) WITHIN GROUP (ORDER BY value)"
-            }
-            AggFunc::Mode => "() WITHIN GROUP (ORDER BY value)",
-            AggFunc::Corr | AggFunc::CovarPop | AggFunc::CovarSamp => "(x, y)",
-            AggFunc::ArgMin | AggFunc::ArgMax => "(value, key)",
-            AggFunc::StringAgg => "(value[, separator])",
-            AggFunc::ArrayAgg => "(value [IGNORE NULLS] [ORDER BY ...] [LIMIT n])",
-            AggFunc::JsonObjectAgg => "(key, value [IGNORE NULLS])",
-            AggFunc::ApproxCountDistinct => "(value[, error])",
-            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile => "(value, quantile)",
-            AggFunc::ApproxQuantiles => "(value, quantiles)",
-            AggFunc::Count => "(* | value)",
-            _ => "(value)",
-        };
-        add(entry.name, "aggregate", call);
-    }
-    for entry in registry.windows() {
-        let call = match entry.func {
-            WindowFunc::Lag | WindowFunc::Lead => "(value[, offset[, default]]) [IGNORE NULLS]",
-            WindowFunc::FirstValue | WindowFunc::LastValue => "(value) [IGNORE NULLS]",
-            WindowFunc::NthValue => "(value, n) [IGNORE NULLS]",
-            WindowFunc::Ntile => "(buckets)",
-            WindowFunc::Count => "(* | value)",
-            func if func.is_rank() || func.is_distribution() => "()",
-            _ => "(value)",
-        };
-        add(entry.name, "window", call);
-    }
-    add("flatten", "table", "(value[, path])");
-    let total = matches.len();
-    let functions: Vec<_> = matches
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(
-            |((name, kind), signatures)| json!({"name": name, "kind": kind, "signatures": signatures}),
-        )
-        .collect();
-    let has_more = offset.saturating_add(functions.len()) < total;
-    HttpOut::json(
-        200,
-        &json!({
-            "total": total,
-            "offset": offset,
-            "has_more": has_more,
-            "functions": functions
-        }),
-    )
 }
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 4;

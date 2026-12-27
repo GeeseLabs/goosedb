@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { api, ApiError, errorFromResponse, pollConsole, registerUnauthorizedHandler } from "../src/api.ts";
+import {
+  api,
+  ApiError,
+  clearResultQueryCache,
+  errorFromResponse,
+  pollConsole,
+  registerUnauthorizedHandler,
+} from "../src/api.ts";
 
 function respond(t: TestContext, status: number, body: string, contentType = "application/json") {
   const original = globalThis.fetch;
@@ -147,22 +154,157 @@ test("worker inspection and drain target the observed registration", async (t) =
   assert.throws(() => api.drainWorker({ worker_id: "legacy", generation: 2 ** 53 }));
 });
 
-test("table inspection, workspace validation and column statistics use v1 resources", async (t) => {
-  const calls = respond(t, 200, "{}");
+test("table inspection, workspace validation and SQL-backed column statistics use v1 jobs", async (t) => {
+  clearResultQueryCache();
+  t.after(() => clearResultQueryCache());
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const summarizeSchema = [
+    { name: "column_name", data_type: "VARCHAR", nullable: false },
+    { name: "column_type", data_type: "VARCHAR", nullable: false },
+    { name: "min", data_type: "VARCHAR", nullable: true },
+    { name: "max", data_type: "VARCHAR", nullable: true },
+    { name: "approx_unique", data_type: "BIGINT", nullable: false },
+    { name: "avg", data_type: "DOUBLE", nullable: true },
+    { name: "std", data_type: "DOUBLE", nullable: true },
+    { name: "q25", data_type: "DOUBLE", nullable: true },
+    { name: "q50", data_type: "DOUBLE", nullable: true },
+    { name: "q75", data_type: "DOUBLE", nullable: true },
+    { name: "count", data_type: "BIGINT", nullable: false },
+    { name: "null_percentage", data_type: "DOUBLE", nullable: true },
+  ];
+  let statsJobSeq = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push({ url, init });
+    if (url === "/api/v1/jobs") {
+      statsJobSeq += 1;
+      return Response.json({
+        job_id: `job_stats_${statsJobSeq}`,
+        state: "SUCCEEDED",
+        total_rows: 1,
+        schema: summarizeSchema,
+      });
+    }
+    if (url.startsWith("/api/v1/jobs/job_stats_")) {
+      return Response.json({
+        chunk_index: 0,
+        chunk_count: 1,
+        row_count: 1,
+        rows: [["id", "BIGINT", "1", "10", 10, 5.5, 3.0, 3, 5.5, 8, 10, 0]],
+      });
+    }
+    return Response.json({});
+  });
+
   await api.tableMaintenance("sales orders");
   await api.validateWorkspace("");
+  const schema = [{ name: "id", data_type: "BIGINT", nullable: true }];
   const filters = [{ column_index: 0, op: "is_null" as const }];
-  await api.jobColumnStats("job_1");
-  await api.jobColumnStats("job_1", undefined, filters);
+  const s1 = await api.jobColumnStats("job_1", schema);
+  const s2 = await api.jobColumnStats("job_1", schema, undefined, filters);
+  // Cached call hits memory without issuing extra requests.
+  const s1Cached = await api.jobColumnStats("job_1", schema);
+
   assert.equal(calls[0].url, "/api/v1/tables/sales%20orders");
   assert.equal(calls[1].url, "/api/v1/workspaces/validate");
-  for (const { init } of calls.slice(1)) {
-    assert.equal(init?.method, "POST");
-    assert.equal(new Headers(init?.headers).get("Content-Type"), "application/json");
-  }
-  for (const { url } of calls.slice(2)) assert.equal(url, "/api/v1/jobs/job_1/column-stats");
-  assert.equal(calls[2].init?.body, "{}");
-  assert.equal(calls[3].init?.body, JSON.stringify({ filters }));
+  assert.equal(calls[2].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[2].init?.body)), {
+    sql: "SUMMARIZE _result",
+    inputs: { _result: "job_1" },
+    wait_ms: 5000,
+  });
+  assert.equal(calls[3].url, "/api/v1/jobs/job_stats_1/results?offset=0&limit=500");
+  assert.equal(calls[4].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(String(calls[4].init?.body)), {
+    sql: 'FROM _result WHERE "id" IS NULL SUMMARIZE',
+    inputs: { _result: "job_1" },
+    wait_ms: 5000,
+  });
+  assert.equal(calls[5].url, "/api/v1/jobs/job_stats_2/results?offset=0&limit=500");
+  assert.equal(calls.length, 6);
+  assert.equal(s1.total_rows, 10);
+  assert.equal(s1.columns[0].avg, 5.5);
+  assert.equal(s2.total_rows, 10);
+  assert.deepEqual(s1Cached, s1);
+});
+
+test("jobResultView and exportJobResults materialize views via POST /api/v1/jobs and read via GET /results", async (t) => {
+  clearResultQueryCache();
+  t.after(() => clearResultQueryCache());
+  const calls: { url: string; method: string; body?: string; accept?: string | null }[] = [];
+  let viewJobSeq = 0;
+  let expireOnce = true;
+
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    calls.push({ url, method, body: init?.body ? String(init.body) : undefined, accept: headers.get("Accept") });
+    if (url === "/api/v1/jobs" && method === "POST") {
+      viewJobSeq += 1;
+      return Response.json({
+        job_id: `job_view_${viewJobSeq}`,
+        state: "SUCCEEDED",
+        total_rows: 20,
+        schema: [{ name: "id", data_type: "BIGINT", nullable: false }],
+      });
+    }
+    if (url === "/api/v1/jobs/job_view_1/results?offset=10&limit=10" && expireOnce) {
+      expireOnce = false;
+      return Response.json({ error: { code: "expired", message: "Results expired" } }, { status: 410 });
+    }
+    if (url.includes("/results?offset=")) {
+      return Response.json({ chunk_index: 0, chunk_count: 1, row_count: 2, rows: [[20], [19]] });
+    }
+    if (url.endsWith("/results") && method === "GET") {
+      return new Response("id\n20\n19\n", { status: 200, headers: { "Content-Type": "text/csv" } });
+    }
+    return Response.json({}, { status: 404 });
+  });
+
+  const schema = [{ name: "id", data_type: "BIGINT", nullable: false }];
+  const view = {
+    sort: { column_index: 0, direction: "desc" as const },
+    filters: [{ column_index: 0, op: "gte" as const, value: "10" }],
+  };
+
+  // First page materializes view job 1 via POST /api/v1/jobs with inputs._result, then GETs results.
+  const page1 = await api.jobResultView("job_src", schema, 0, 10, view);
+  assert.equal(page1.total_rows, 20);
+  assert.deepEqual(page1.rows, [[20], [19]]);
+  assert.equal(calls[0].url, "/api/v1/jobs");
+  assert.deepEqual(JSON.parse(calls[0].body!), {
+    sql: 'FROM _result WHERE "id" >= $p0 ORDER BY "id" DESC NULLS LAST',
+    inputs: { _result: "job_src" },
+    wait_ms: 5000,
+    params: { p0: { type: "INT64", value: "10" } },
+  });
+  assert.equal(calls[1].method, "GET");
+  assert.equal(calls[1].url, "/api/v1/jobs/job_view_1/results?offset=0&limit=10");
+
+  // Second page reuses cache, hits 410 once, re-materializes job_view_2, and succeeds.
+  const page2 = await api.jobResultView("job_src", schema, 10, 10, view);
+  assert.equal(page2.total_rows, 20);
+  assert.equal(calls[2].url, "/api/v1/jobs/job_view_1/results?offset=10&limit=10");
+  assert.equal(calls[3].url, "/api/v1/jobs");
+  assert.equal(calls[4].url, "/api/v1/jobs/job_view_2/results?offset=10&limit=10");
+
+  // Export uses cached job_view_2 over GET /results with Accept: text/csv (never POST /results).
+  const blob = await api.exportJobResults("job_src", "csv", view, schema);
+  assert.equal(await blob.text(), "id\n20\n19\n");
+  assert.equal(calls[5].method, "GET");
+  assert.equal(calls[5].url, "/api/v1/jobs/job_view_2/results");
+  assert.equal(calls[5].accept, "text/csv");
+
+  // Unfiltered export reads directly from the source job over GET /results.
+  const rawBlob = await api.exportJobResults("job_src", "csv");
+  assert.equal(await rawBlob.text(), "id\n20\n19\n");
+  assert.equal(calls[6].method, "GET");
+  assert.equal(calls[6].url, "/api/v1/jobs/job_src/results");
+
+  // Ensure POST /results and POST /column-stats are NEVER called.
+  assert.equal(
+    calls.some((c) => c.method === "POST" && (c.url.includes("/results") || c.url.includes("/column-stats"))),
+    false,
+  );
 });
 
 test("cluster reload posts empty JSON object to /api/v1/cluster/reload", async (t) => {

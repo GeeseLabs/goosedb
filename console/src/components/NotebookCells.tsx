@@ -28,6 +28,7 @@ import {
 import { getConsoleCapabilities } from "../lib/posture";
 import type {
   CatalogView,
+  FieldDto,
   NotebookMetaDto,
   ResultViewQuery,
   SandboxPosture,
@@ -148,7 +149,7 @@ function NotebookCellItem({
   onCancel: () => void;
   onMove: (delta: -1 | 1) => void;
   onDelete: () => void;
-  onExportCsv: (jobId: string, view?: ResultViewQuery | null) => void;
+  onExportCsv: (jobId: string, view?: ResultViewQuery | null, schema?: FieldDto[]) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const editorRef = useRef<SqlEditorHandle | null>(null);
@@ -401,7 +402,7 @@ function NotebookCellItem({
             headerRight={
               <button
                 className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                onClick={() => onExportCsv(state.job!.job_id, cellResultView)}
+                onClick={() => onExportCsv(state.job!.job_id, cellResultView, state.job!.schema)}
               >
                 <Download size={11} />
                 {cellResultView ? "Export view CSV" : "Export CSV"}
@@ -487,7 +488,7 @@ export function NotebookCellsView({
   onAddCell: (kind?: NotebookCellKind) => void;
   onMoveCell: (cellId: string, delta: -1 | 1) => void;
   onDeleteCell: (cellId: string) => void;
-  onExportCsv: (jobId: string, view?: ResultViewQuery | null) => void;
+  onExportCsv: (jobId: string, view?: ResultViewQuery | null, schema?: FieldDto[]) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const { canMutate, canEditNotebooks } = getConsoleCapabilities(sandbox);

@@ -70,9 +70,8 @@ When a caller selects **`result_mode: "stream_arrow"`**, the coordinator opens a
 | --- | --- |
 | `/api/v1/jobs` | Submit SQL jobs (`POST`) and list job history with execution profiles (`GET`). |
 | `/api/v1/jobs/{id}` | Long-poll job status (`GET`) or cancel (`DELETE`). |
-| `/api/v1/jobs/{id}/results` | Fetch or filter materialized results, or attach to a `stream_arrow` cursor. |
+| `/api/v1/jobs/{id}/results` | Fetch paged materialized results (`GET`), or attach to a live `stream` / `stream_arrow` cursor (filtering, sorting, and `SUMMARIZE` run as standard SQL/ScopeQL jobs via `inputs`). |
 | `/api/v1/jobs/{id}/profile` | Export a `goose-profile-v1` `.gprof.jsonl` execution profile (`?redacted=true&max_bytes=`). |
-| `/api/v1/jobs/{id}/column-stats` | Compute per-column summary statistics (`POST`). |
 | `/api/v1/tables`, `/api/v1/tables/{name}` | List visible tables and inspect maintenance metadata. |
 | `/api/v1/workspace` | Inspect redacted server `Goosefile.toml` (`GET`) or validate/atomically save-and-reload (`PUT`, with optimistic digest lock & `?dry_run=true`). |
 | `/api/v1/workspaces/validate` | Validate a remote workspace specification. |

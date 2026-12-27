@@ -36,14 +36,6 @@ use serde_json::Value;
 
 use super::JobRecord;
 use super::JobState;
-#[cfg(feature = "test-utils")]
-pub use super::stats::ColumnStatsDto;
-#[cfg(feature = "test-utils")]
-pub use super::stats::HistogramBinDto;
-pub use super::stats::JobColumnStats;
-#[cfg(feature = "test-utils")]
-pub use super::stats::TopValueDto;
-use super::stats::column_stats_from_opener;
 use crate::ControlError;
 use crate::QueryExecutionResponse;
 use crate::scalar_to_json;
@@ -102,7 +94,6 @@ pub struct Results {
     inline_limit: usize,
     total_limit: usize,
     cache: Mutex<Cache>,
-    views: Mutex<super::view::ViewCache>,
 }
 impl Results {
     pub fn new(dir: Option<&Path>, inline: usize, total: usize) -> exn::Result<Self, ControlError> {
@@ -115,7 +106,6 @@ impl Results {
         Ok(results)
     }
     pub fn memory(inline: usize, total: usize) -> Self {
-        let view_limit = (total / 2).max(4 << 20);
         Self {
             directory: None,
             directory_lock: None,
@@ -125,10 +115,6 @@ impl Results {
             inline_limit: inline,
             total_limit: total,
             cache: Mutex::default(),
-            views: Mutex::new(super::view::ViewCache::new(
-                super::view::MAX_VIEW_CACHE_ENTRIES,
-                view_limit,
-            )),
         }
     }
     pub fn writer(&self, id: &str, schema: &Schema, force: bool) -> ResultWriter {
@@ -166,7 +152,6 @@ impl Results {
     /// Prunes Parquet spills whose owning jobs have been evicted from the job store.
     pub fn prune_expired_files(&self, store: &dyn super::JobStore) {
         self.files.lock().retain(|id, _| store.contains(id));
-        self.views.lock().retain_jobs(|id| store.contains(id));
     }
 
     pub fn discard(&self, id: &str) {
@@ -181,7 +166,6 @@ impl Results {
             let uri = result_uri(&store, id);
             let _ = goose_io::run_io(async move { store.delete_object(&uri).await });
         }
-        self.views.lock().remove_job(id);
         let mut cache = self.cache.lock();
         if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id)
             && let Some(entry) = cache.entries.remove(pos)
@@ -190,74 +174,6 @@ impl Results {
         }
     }
 
-    fn is_available(&self, r: &JobRecord) -> bool {
-        if r.state != JobState::Succeeded {
-            return false;
-        }
-        if r.total_rows == 0 {
-            return true;
-        }
-        if let Some(path) = &r.result_uri {
-            if let Some(store) = &self.remote {
-                *path == result_uri(store, &r.job_id)
-            } else {
-                self.files
-                    .lock()
-                    .get(&r.job_id)
-                    .is_some_and(|f| f.path.is_file())
-            }
-        } else {
-            self.cache.lock().entries.iter().any(|e| e.id == r.job_id)
-        }
-    }
-
-    pub(super) fn query_view(
-        &self,
-        r: &JobRecord,
-        filters: &[super::view::ResultFilterSpec],
-        sort: Option<&super::view::ResultSortSpec>,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> exn::Result<(ResultData, usize), ControlError> {
-        if r.state != JobState::Succeeded {
-            exn::bail!(ControlError::internal("Results are not ready"));
-        }
-        if filters.is_empty() && sort.is_none() {
-            let data = self.open(r).map_err(ControlError::from)?;
-            return Ok((data, r.total_rows));
-        }
-        let schema = logical_schema(&r.columns).map_err(ControlError::from)?;
-        let compiled = super::view::compile_view(&r.job_id, &schema, filters, sort)?;
-        if !self.is_available(r) {
-            self.views.lock().remove_job(&r.job_id);
-            exn::bail!(ControlError::expired("Results expired"));
-        }
-        if let Some((cached_schema, batches, total_rows)) =
-            self.views.lock().get(&compiled.cache_key)
-        {
-            return Ok((ResultData::from_inline(cached_schema, batches), total_rows));
-        }
-        let data = self.open(r).map_err(ControlError::from)?;
-        let view = super::view::execute_view(
-            data,
-            &compiled,
-            r.total_rows,
-            r.result.total_bytes,
-            max_rows,
-            max_bytes,
-        )?;
-        let out_schema = Arc::clone(&view.schema);
-        let out_batches = Arc::clone(&view.batches);
-        let total_rows = view.total_rows;
-        self.views.lock().insert(super::view::CachedView {
-            key: compiled.cache_key,
-            schema: view.schema,
-            batches: view.batches,
-            total_rows: view.total_rows,
-            bytes: view.bytes,
-        });
-        Ok((ResultData::from_inline(out_schema, out_batches), total_rows))
-    }
     pub fn open(&self, r: &JobRecord) -> Result<ResultData, PageError> {
         if r.state != JobState::Succeeded {
             return Err(PageError::Io("Results are not ready".into()));
@@ -314,37 +230,6 @@ impl Results {
         limit: usize,
     ) -> Result<Vec<Vec<Value>>, PageError> {
         self.open(r)?.json_page(offset, limit, None)
-    }
-
-    pub fn column_stats(&self, r: &JobRecord) -> Result<JobColumnStats, PageError> {
-        let data = self.open(r)?;
-        column_stats_from_opener(&data.schema.clone(), || self.open(r))
-    }
-
-    pub(super) fn column_stats_filtered(
-        &self,
-        r: &JobRecord,
-        filters: &[super::view::ResultFilterSpec],
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> exn::Result<JobColumnStats, ControlError> {
-        if filters.is_empty() {
-            return self
-                .column_stats(r)
-                .map_err(|e| ControlError::from(e).into());
-        }
-        let (data, _) = self.query_view(r, filters, None, max_rows, max_bytes)?;
-        let schema = Arc::clone(&data.schema);
-        let Storage::Inline(batches) = data.storage else {
-            unreachable!("filtered view always materializes inline batches");
-        };
-        column_stats_from_opener(&schema, || {
-            Ok(ResultData::from_inline(
-                Arc::clone(&schema),
-                Arc::clone(&batches),
-            ))
-        })
-        .map_err(|e| ControlError::from(e).into())
     }
 }
 
@@ -671,13 +556,6 @@ fn normalize_null_columns(batch: &mut RowVector, schema: Arc<Schema>) {
 }
 
 impl ResultData {
-    pub fn from_inline(schema: Arc<Schema>, batches: Arc<Vec<RowVector>>) -> Self {
-        Self {
-            schema,
-            storage: Storage::Inline(batches),
-        }
-    }
-
     /// Bytes kept alive by a reader after cache eviction, including shared backing buffers.
     pub(crate) fn retained_bytes(&self) -> Option<usize> {
         let bytes = match &self.storage {

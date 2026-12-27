@@ -151,8 +151,6 @@ pub(crate) struct JsonWindow {
     pub(crate) index: usize,
     pub(crate) count: usize,
     pub(crate) rows: usize,
-    pub(crate) total_rows: Option<usize>,
-    pub(crate) source_total_rows: Option<usize>,
     pub(crate) next: Option<(usize, Value)>,
 }
 
@@ -189,12 +187,6 @@ impl<W: Write> Encoder<W> {
                 w.index, w.count, w.rows
             )
             .map_err(io_error)?;
-            if let Some(total) = w.total_rows {
-                write!(out, ",\"total_rows\":{total}").map_err(io_error)?;
-            }
-            if let Some(source_total) = w.source_total_rows {
-                write!(out, ",\"source_total_rows\":{source_total}").map_err(io_error)?;
-            }
             if let Some((offset, next)) = w.next {
                 write!(
                     out,

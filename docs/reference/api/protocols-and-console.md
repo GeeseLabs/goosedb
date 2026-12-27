@@ -1,5 +1,5 @@
 ---
-description: Discover tables and functions, preview SQL with dry_run, and follow HTTP query results through jobs and paginated JSON.
+description: Discover tables, preview SQL with dry_run, and follow HTTP query results through jobs and paginated JSON.
 ---
 
 # Protocols, Metrics & Web Console
@@ -30,8 +30,8 @@ The following routes require `query:read`. Use names from the index and URL-enco
 | --- | --- |
 | `/api/v1/tables` | `schemas` maps catalog → schema → qualified table names. The response also includes `tables` and `catalogs`. |
 | `/api/v1/tables/{name}` | Use `sample.telemetry.events` or `telemetry.events` in the current or implicit catalog. Encode unit separators in nested namespaces as `%1F`. The response includes `table`, top-level maintenance fields, `columns`, `estimated_rows` and `estimated_bytes`. |
-| `/api/v1/tables/{name}/sample` | Returns column names, types, row arrays and `sampled_rows`. The default `limit` is 5, clamped to 1–50. |
-| `/api/v1/functions?search=count&offset=0&limit=20` | Case-insensitive name search returns `functions` with kinds and signatures. Advance `offset` by the number returned while `has_more` is true. The default limit is 100, capped at 500. |
+
+To preview sample rows or profile columns of a table, run standard SQL or ScopeQL through `POST /api/v1/query` or `POST /api/v1/jobs` (for example `SELECT * FROM sample.telemetry.events LIMIT 5` or `SUMMARIZE sample.telemetry.events`).
 
 A `VARIANT` column may include `observed_paths`, a path-to-type map inferred from at most 64 rows within a one-second sampling budget. Each column reports at most 64 paths up to six levels deep. Missing paths can still occur in other rows.
 
@@ -86,15 +86,12 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll caller's own job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
 | `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result for caller's own job using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
 | `GET /api/v1/jobs/{id}/profile` | Control | `query:read` / `query:write` / `cluster:admin` | Download a `goose-profile-v1` (`.gprof.jsonl`) execution profile (`?redacted=true` strips SQL/plans; `?max_bytes=` caps size up to 64 MiB) |
-| `POST /api/v1/jobs/{id}/results` | Data | Same as GET | Filter, sort and page a materialized result |
-| `POST /api/v1/jobs/{id}/column-stats` | Data | Same as results | Send `{}` for all rows or supply `filters`. An optional `sort` does not affect statistics |
 | `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel caller's own job |
 | `GET /api/v1/workspace` | Admin | `cluster:admin` | Read the coordinator's server `Goosefile.toml` with inline secrets redacted, returning `editable`, `digest`, `has_auth_section`, and `read_only` |
 | `PUT /api/v1/workspace` | Admin | `cluster:admin` | Validate (`?dry_run=true`) or atomically write-and-reload `Goosefile.toml` with optimistic `expected_digest` lock (`409` on drift, `403` when read-only) |
 | `POST /api/v1/workspaces/validate` | Control | `workspace:override` for non-empty input | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
 | `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing (`"default"` root schema, optional `?workspace=` query parameter; GET bodies are rejected) |
 | `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
-| `GET /api/v1/tables/{name}/sample`, `GET /api/v1/functions` | Introspection | `query:read` | Sample rows (`?limit=1..50`, optional `?workspace=` query parameter; GET bodies are rejected) or search function signatures |
 | `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `notebook:read` | List or read saved SQL Studio notebooks |
 | `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `notebook:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
 | `POST /api/v1/notebooks/check-versions` | Console | `notebook:read` | Check notebook source versions against the current catalog |
@@ -177,7 +174,7 @@ For single-statement read-only streaming, submit `"result_mode": "stream"` (or `
 | `text/csv` / `text/tab-separated-values` | RFC 4180 CSV or escaped TSV |
 | `application/json` | `{ chunk_index, chunk_count, row_count, rows: [[...], ...] }` using the same lossless decimal/hex encoding |
 
-For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/results?offset=0&limit=100`. While `has_more` is true, `next_offset` identifies the first unread row and `next` gives the request. For filtered or sorted reads, POST to the same path with `filters` or `sort` in the JSON body. Replay the returned POST link including its body to preserve the view. The final page has `has_more: false`, a null `next_offset` and no link.
+For JSON pages, send `Accept: application/json` on `GET /api/v1/jobs/{id}/results?offset=0&limit=100`. While `has_more` is true, `next_offset` identifies the first unread row and `next` gives the request. The final page has `has_more: false`, a null `next_offset` and no link. To filter, sort, or compute column statistics over a retained materialized result, submit standard SQL or ScopeQL to `POST /api/v1/jobs` (or `POST /api/v1/query`) binding the upstream job via `"inputs": {"_result": "<job_id>"}` (for example `FROM _result WHERE ... ORDER BY ... NULLS LAST` or `SUMMARIZE _result`).
 
 ### Conditional notebook updates
 
@@ -187,7 +184,7 @@ Notebook `GET` and `PUT` responses include the same quoted content hash in the `
 
 The seven scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, upload creation and deletion, notebook mutations, workspace edits and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[access]` / `policies.d/*.toml` catalog policies (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
 
-Table samples require `TableAccess::Select` in addition to metadata access. With only `TableAccess::Show`, table descriptions omit variant paths inferred from rows.
+Reading table rows requires `TableAccess::Select` in addition to metadata access. With only `TableAccess::Show`, table descriptions omit variant paths inferred from rows.
 
 The reload endpoint applies the usual Origin and Host checks. Success returns HTTP 200 with counts such as `{"reloaded":true,"mounts":2,"static_tokens":3,"cluster_tokens":2}`. Invalid configuration returns 400 and retains the active generation. An embedded coordinator without a reload callback returns 409.
 

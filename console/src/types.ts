@@ -555,6 +555,10 @@ export interface ColumnStatsDto {
   min?: string;
   max?: string;
   avg?: number;
+  std?: number;
+  q25?: number;
+  q50?: number;
+  q75?: number;
   histogram?: ColumnHistogramBinDto[];
   top_values?: ColumnTopValueDto[];
 }

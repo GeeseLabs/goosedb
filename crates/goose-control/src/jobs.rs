@@ -35,15 +35,9 @@ pub mod results;
 mod results;
 mod runner;
 mod scratch;
-mod stats;
 mod store;
 mod types;
 pub(crate) mod uploads;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub mod view;
-#[cfg(not(feature = "test-utils"))]
-pub(crate) mod view;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -864,34 +858,6 @@ impl JobManager {
         limit: usize,
     ) -> Result<Vec<Vec<Value>>, results::PageError> {
         self.results.page(r, cursor, limit)
-    }
-
-    pub(crate) fn query_view(
-        &self,
-        r: &JobRecord,
-        filters: &[view::ResultFilterSpec],
-        sort: Option<&view::ResultSortSpec>,
-    ) -> exn::Result<(ResultData, usize), ControlError> {
-        self.results.query_view(
-            r,
-            filters,
-            sort,
-            self.options.max_input_rows,
-            self.options.max_input_bytes,
-        )
-    }
-
-    pub(crate) fn column_stats_filtered(
-        &self,
-        r: &JobRecord,
-        filters: &[view::ResultFilterSpec],
-    ) -> exn::Result<results::JobColumnStats, ControlError> {
-        self.results.column_stats_filtered(
-            r,
-            filters,
-            self.options.max_input_rows,
-            self.options.max_input_bytes,
-        )
     }
 }
 

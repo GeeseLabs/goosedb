@@ -70,22 +70,8 @@ async fn catalog_names_round_trip_with_variant_paths() {
 }
 
 #[tokio::test]
-async fn samples_are_bounded_and_names_are_literal() {
+async fn describe_names_are_literal_and_retired_discovery_routes_return_404() {
     let control = ControlPlane::new(Default::default());
-    for (target, count) in [
-        ("sample.telemetry.events/sample?limit=3", 3),
-        ("telemetry.events/sample", 5),
-        ("telemetry.events/sample?limit=0", 1),
-        ("telemetry.events/sample?limit=999", 50),
-    ] {
-        let body = get(&control, &format!("tables/{target}"), 200).await;
-        assert_eq!(body["table"], "sample.telemetry.events");
-        assert_eq!(body["sampled_rows"], count);
-        assert_eq!(body["rows"].as_array().unwrap().len(), count);
-        let width = body["columns"].as_array().unwrap().len();
-        assert_eq!(body["types"].as_array().unwrap().len(), width);
-        assert_eq!(body["rows"][0].as_array().unwrap().len(), width);
-    }
     let data = control
         .execute_sql("SELECT 42 AS id, parse_json('[]') AS empty_array", None)
         .unwrap();
@@ -95,16 +81,21 @@ async fn samples_are_bounded_and_names_are_literal() {
     let name = "tables/odd%20%22name%3B--";
     let body = get(&control, name, 200).await;
     assert!(body["columns"][1].get("observed_paths").is_none());
-    let body = get(&control, &format!("{name}/sample"), 200).await;
-    assert_eq!(body["rows"], json!([[42, []]]));
-    for target in [
-        "tables/missing",
+    assert_eq!(
+        get(&control, "tables/missing", 404).await["error"]["code"],
+        "table_not_found"
+    );
+    for retired in [
+        "tables/sample.telemetry.events/sample?limit=3",
+        &format!("{name}/sample"),
         "tables/missing/sample",
-        "tables/events%3BSELECT%201/sample",
+        "functions",
+        "functions?search=count&limit=10",
     ] {
         assert_eq!(
-            get(&control, target, 404).await["error"]["code"],
-            "table_not_found"
+            get(&control, retired, 404).await["error"]["code"],
+            "not_found",
+            "{retired}"
         );
     }
 }
@@ -165,99 +156,6 @@ fn observed_paths_are_bounded_and_unambiguous() {
 }
 
 #[tokio::test]
-async fn empty_table_sample_retains_columns_and_types() {
-    let control = ControlPlane::new(Default::default());
-    let data = control
-        .execute_sql("SELECT 1 AS id, 'a' AS label WHERE 1 = 0", None)
-        .unwrap();
-    control
-        .catalog
-        .register_memory("empty_items", data.schema, data.batches);
-    let body = get(&control, "tables/empty_items/sample", 200).await;
-    assert_eq!(body["table"], "empty_items");
-    assert_eq!(body["sampled_rows"], 0);
-    assert_eq!(body["rows"], json!([]));
-    assert_eq!(body["columns"], json!(["id", "label"]));
-    assert_eq!(body["types"].as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn functions_filter_before_limiting() {
-    let control = ControlPlane::new(Default::default());
-    let body = get(&control, "functions?search=PeRcEnTiLe&limit=1", 200).await;
-    assert_eq!(body["total"], 3);
-    assert_eq!(body["offset"], 0);
-    assert_eq!(body["has_more"], true);
-    let results = body["functions"].as_array().unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["name"], "approx_percentile");
-    assert_eq!(results[0]["kind"], "aggregate");
-    let page2 = get(
-        &control,
-        "functions?search=percentile&offset=1&limit=1",
-        200,
-    )
-    .await;
-    assert_eq!(page2["total"], 3);
-    assert_eq!(page2["offset"], 1);
-    assert_eq!(page2["has_more"], true);
-    assert_eq!(page2["functions"][0]["name"], "percentile_cont");
-    assert!(
-        page2["functions"][0]["signatures"][0]
-            .as_str()
-            .unwrap()
-            .contains("WITHIN GROUP")
-    );
-    let page3 = get(
-        &control,
-        "functions?search=percentile&offset=2&limit=1",
-        200,
-    )
-    .await;
-    assert_eq!(page3["total"], 3);
-    assert_eq!(page3["offset"], 2);
-    assert_eq!(page3["has_more"], false);
-    assert_eq!(page3["functions"][0]["name"], "percentile_disc");
-    get(&control, "functions?offset=abc", 400).await;
-    get(&control, "functions?limit=abc", 400).await;
-    let body = get(&control, "functions?search=", 200).await;
-    assert_eq!(body["functions"].as_array().unwrap().len(), 100);
-    let all = get(&control, "functions?limit=999", 200).await;
-    let results = all["functions"].as_array().unwrap();
-    assert_eq!(all["total"], results.len());
-    for (name, kind) in [
-        ("ntile", "window"),
-        ("nth_value", "window"),
-        ("percent_rank", "window"),
-        ("cume_dist", "window"),
-        ("approx_percentile", "aggregate"),
-        ("approx_quantile", "aggregate"),
-        ("approx_quantiles", "aggregate"),
-        ("json_object_agg", "aggregate"),
-        ("bit_and_agg", "aggregate"),
-        ("bit_or_agg", "aggregate"),
-        ("bit_xor_agg", "aggregate"),
-    ] {
-        assert!(
-            results
-                .iter()
-                .any(|entry| entry["name"] == name && entry["kind"] == kind),
-            "missing discovered {kind} function {name}"
-        );
-    }
-    assert!(
-        results
-            .iter()
-            .any(|f| f["kind"] == "window" && f["name"] == "lag")
-    );
-    assert!(
-        results
-            .iter()
-            .any(|f| f["kind"] == "scalar" && f["name"] == "upper")
-    );
-}
-
-#[tokio::test]
 async fn discovery_requires_read_scope() {
     for (scope, status) in [("query:read", 200), ("query:write", 403)] {
         let mut principal = Principal::operator();
@@ -273,12 +171,7 @@ async fn discovery_requires_read_scope() {
                 },
             )
             .unwrap();
-        for target in [
-            "tables",
-            "tables/sample.tpch.region",
-            "tables/sample.tpch.region/sample",
-            "functions",
-        ] {
+        for target in ["tables", "tables/sample.tpch.region"] {
             get(&control, target, status).await;
         }
     }

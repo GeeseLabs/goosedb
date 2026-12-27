@@ -65,8 +65,7 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
             "endpoints": {
                 "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs",
                 "tables": "GET /api/v1/tables", "local_files": "GET /api/v1/local-files",
-                "describe": "GET /api/v1/tables/{name}",
-                "sample": "GET /api/v1/tables/{name}/sample", "functions": "GET /api/v1/functions"
+                "describe": "GET /api/v1/tables/{name}"
             },
             "limits": {
                 "timeout_ms": options.default_timeout_ms, "max_scan_bytes": options.default_max_scan_bytes,
@@ -76,7 +75,7 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
     )
 }
 
-pub(super) fn link(control: &ControlPlane, url: String) -> Value {
+fn link(control: &ControlPlane, url: String) -> Value {
     json!({
         "method": "GET", "url": url,
         "headers": {"Accept": "application/json", "X-Goose-Coordinator-Id": control.jobs.coordinator_id()}

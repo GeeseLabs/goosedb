@@ -2789,26 +2789,44 @@ async fn query_wide_rows_resume_at_the_first_omitted_row() {
 }
 
 #[tokio::test]
-async fn filtered_next_replays_the_view_and_stops_at_the_filtered_total() {
+async fn filtered_view_query_paginates_via_get_results_and_stops_at_filtered_total() {
     let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
     let base = server.url();
     let body = json!({"sql":"SELECT i FROM range(0, 7) t(i)"});
     let (_, job) = call(&base, "POST", "/api/v1/query", Some(body)).await;
-    let path = format!("/api/v1/jobs/{}/results", job["job_id"].as_str().unwrap());
-    let view = json!({"limit":2, "filters":[{"column":"i","op":"lt","value":"3"}],
-        "sort":{"column":"i","direction":"desc"}});
-    let (status, page) = call(&base, "POST", &path, Some(view)).await;
+    let upstream_id = job["job_id"].as_str().unwrap();
+
+    // POST /api/v1/jobs/{id}/results is retired.
+    let (retired_status, retired_err) = call(
+        &base,
+        "POST",
+        &format!("/api/v1/jobs/{upstream_id}/results"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(retired_status, 404, "{retired_err}");
+
+    // Filter + sort over retained `_result` via unified SQL/ScopeQL + GET /results pagination.
+    let (status, page) = call(
+        &base,
+        "POST",
+        "/api/v1/query",
+        Some(json!({
+            "sql": "FROM _result WHERE \"i\" < 3 ORDER BY \"i\" DESC NULLS LAST",
+            "inputs": { "_result": upstream_id },
+            "max_rows": 2,
+        })),
+    )
+    .await;
     assert_eq!(status, 200, "{page}");
-    assert_eq!(page["source_total_rows"], 7);
-    assert_eq!(page["total_rows"], 3);
+    assert_eq!(page["stats"]["total_rows"], 3);
     assert_eq!(page["rows"], json!([[2], [1]]));
-    assert_eq!(page["has_more"], true);
-    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["truncated"], true);
     let next = &page["next"];
-    assert_eq!(next["method"], "POST");
-    assert_eq!(next["url"], path);
-    assert_eq!(next["headers"]["Content-Type"], "application/json");
-    let (_, last) = call(&base, "POST", &path, Some(next["body"].clone())).await;
+    assert_eq!(next["method"], "GET");
+    let next_url = next["url"].as_str().unwrap();
+    let (last_status, last) = call(&base, "GET", next_url, None).await;
+    assert_eq!(last_status, 200, "{last}");
     assert_eq!(last["rows"], json!([[0]]));
     assert_eq!(last["has_more"], false);
     assert_eq!(last.get("next_offset"), Some(&Value::Null));
@@ -2930,7 +2948,7 @@ async fn workspace_query_discovery_and_isolation() {
     let (body_status, body_err) = call(
         &base,
         "GET",
-        "/api/v1/tables/summary/sample",
+        "/api/v1/tables/summary",
         Some(envelope.clone()),
     )
     .await;
@@ -2968,15 +2986,6 @@ async fn workspace_query_discovery_and_isolation() {
     assert_eq!(status, 200, "{desc}");
     assert_eq!(desc["kind"], "view");
     assert_eq!(desc["columns"][0]["name"], "id");
-    let (status, sample) = call(
-        &base,
-        "GET",
-        &format!("/api/v1/tables/summary/sample?workspace={encoded_ws}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{sample}");
-    assert_eq!(sample["rows"], json!([[42]]));
     assert_eq!(
         call(&base, "GET", "/api/v1/tables/summary", None).await.0,
         404
