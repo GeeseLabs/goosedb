@@ -29,8 +29,9 @@ use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
 
 use super::SessionContext;
+use super::builtin_metadata_readonly_error;
 use super::information_schema::InformationView;
-use super::information_schema::is_information_schema_table;
+use super::is_builtin_metadata_table;
 use super::registration;
 use super::runtime;
 use super::scan_uri;
@@ -98,7 +99,7 @@ impl SessionContext {
         use goose_io::mounts::MountKind;
 
         let mounted = self.runtime_mount_for_table(name);
-        if is_information_schema_table(name) || self.view_schema(name).is_some() {
+        if is_builtin_metadata_table(name) || self.view_schema(name).is_some() {
             return Ok(SinkResolution::ExistingNonWritable);
         }
         if self.registered_source(name).is_some() {
@@ -184,7 +185,7 @@ impl SessionContext {
         name: &str,
         schema: impl Fn(&dyn TableSource) -> &Schema,
     ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
-        if is_information_schema_table(name) {
+        if is_builtin_metadata_table(name) {
             return Ok(InformationView::named(name).map(|view| view.schema()));
         }
         if let Some(schema) = self.workspace_view_schema(name) {
@@ -205,7 +206,7 @@ impl SessionContext {
 
     /// Statistics lookups may inspect sources already opened by binding.
     pub(super) fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
-        if is_information_schema_table(name) {
+        if is_builtin_metadata_table(name) {
             return None;
         }
         self.registered_source(name)
@@ -241,12 +242,9 @@ impl SchemaProvider for SessionContext {
             .cloned()
             .collect();
         names.extend(
-            [
-                "information_schema.schemata",
-                "information_schema.tables",
-                "information_schema.columns",
-            ]
-            .map(str::to_owned),
+            InformationView::ALL
+                .iter()
+                .map(|view| view.qualified_name().to_owned()),
         );
         let active = self.runtime.database();
         for mount in self.runtime.mounts().catalogs() {
@@ -321,10 +319,8 @@ impl SchemaProvider for SessionContext {
         temporary: bool,
     ) -> exn::Result<(), goose_sql::SqlError> {
         self.validate_workspace_write(name).map_err(df_to_sql)?;
-        if is_information_schema_table(name) {
-            exn::bail!(goose_sql::SqlError::invalid_sql(
-                "The information_schema is read-only"
-            ));
+        if let Some(message) = builtin_metadata_readonly_error(name) {
+            exn::bail!(goose_sql::SqlError::invalid_sql(message));
         }
         if (!temporary || name.contains('.'))
             && self
@@ -353,7 +349,7 @@ impl SchemaProvider for SessionContext {
     }
 
     fn table_schema(&self, name: &str) -> Option<Schema> {
-        if is_information_schema_table(name) {
+        if is_builtin_metadata_table(name) {
             return InformationView::named(name).map(|view| view.schema());
         }
         if let Some(schema) = self.view_schema(name) {
@@ -368,7 +364,7 @@ impl SchemaProvider for SessionContext {
 
     fn catalog_table_exists(&self, name: &str) -> exn::Result<bool, goose_sql::SqlError> {
         let _context = self.enter_context();
-        if is_information_schema_table(name) {
+        if is_builtin_metadata_table(name) {
             return Ok(InformationView::named(name).is_some());
         }
         Ok(self.view_schema(name).is_some()
@@ -589,6 +585,22 @@ impl SchemaProvider for SessionContext {
     fn read_only_catalog_for_table(&self, name: &str) -> Option<String> {
         let (mount, _, _) = self.runtime_mount_for_table(name)?;
         mount.read_only.then(|| mount.alias.clone())
+    }
+
+    fn resolve_show_scope(
+        &self,
+        catalog: Option<&str>,
+        schema: Option<&str>,
+        default_to_session: bool,
+    ) -> exn::Result<(Option<String>, Option<String>), goose_sql::SqlError> {
+        self.resolve_show_scope_for_control(catalog, schema, default_to_session)
+    }
+
+    fn relation_identity(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<[String; 3]>, goose_sql::SqlError> {
+        self.relation_identity_for_control(name)
     }
 }
 

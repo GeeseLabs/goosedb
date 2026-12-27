@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Monotonic per-session sandbox de-escalation (`SET sandbox_*`, `SET sandbox_lock = true`,
-//! `SHOW sandbox`).
+//! Monotonic per-session sandbox de-escalation (`SET sandbox_*`, `SET sandbox_lock = true`)
+//! and the session values behind `system.settings`.
 //!
 //! Transitions form a strict meet-semilattice: once enabled or tightened, no subsequent SQL
 //! statement can relax a sandbox restriction, and `SET sandbox_lock = true` permanently seals
@@ -25,6 +25,7 @@ use goose_io::TableSource;
 use goose_ir::ScalarValue;
 use goose_sql::SandboxSetting;
 use goose_sql::SandboxUpdate;
+use goose_sql::SessionSetting;
 
 use super::SessionContext;
 use super::information_schema::is_information_schema_table;
@@ -241,45 +242,47 @@ impl SessionSandbox {
         }
     }
 
-    /// Formats the effective sandbox state for `SHOW sandbox` and `SET sandbox_*` output.
-    pub(super) fn rows(&self, effective: SandboxEffective) -> Vec<Vec<ScalarValue>> {
-        let locked = self.locked;
-        let row = |setting: SandboxSetting, value: String| {
-            vec![
-                ScalarValue::Utf8(setting.as_str().to_owned()),
-                ScalarValue::Utf8(value),
-                ScalarValue::Boolean(locked),
-            ]
-        };
+    /// Returns the effective value of one sandbox setting as shown by `system.settings`.
+    fn value(&self, setting: SandboxSetting, effective: SandboxEffective) -> String {
+        match setting {
+            SandboxSetting::ReadOnly => (self.read_only || effective.read_only).to_string(),
+            SandboxSetting::DenyLocal => (self.deny_local || effective.deny_local).to_string(),
+            SandboxSetting::MaxScanBytes => {
+                opt_display(opt_min(self.max_scan_bytes, effective.max_scan_bytes))
+            }
+            SandboxSetting::MaxMemory => {
+                opt_display(opt_min(self.max_memory_bytes, effective.max_memory_bytes))
+            }
+            SandboxSetting::TimeoutMs => {
+                opt_display(opt_min(self.timeout_ms, effective.timeout_ms))
+            }
+            SandboxSetting::MaxRecursionDepth => opt_display(opt_min(
+                self.max_recursion_depth,
+                effective.max_recursion_depth,
+            )),
+            SandboxSetting::Lock => self.locked.to_string(),
+        }
+    }
+}
+
+/// One row of `system.settings` and of a `SET` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSettingRow {
+    pub name: &'static str,
+    pub value: String,
+    pub default_value: String,
+    pub locked: bool,
+    pub description: &'static str,
+}
+
+impl SessionSettingRow {
+    pub(super) fn into_scalars(self) -> Vec<ScalarValue> {
         vec![
-            row(
-                SandboxSetting::ReadOnly,
-                (self.read_only || effective.read_only).to_string(),
-            ),
-            row(
-                SandboxSetting::DenyLocal,
-                (self.deny_local || effective.deny_local).to_string(),
-            ),
-            row(
-                SandboxSetting::MaxScanBytes,
-                opt_display(opt_min(self.max_scan_bytes, effective.max_scan_bytes)),
-            ),
-            row(
-                SandboxSetting::MaxMemory,
-                opt_display(opt_min(self.max_memory_bytes, effective.max_memory_bytes)),
-            ),
-            row(
-                SandboxSetting::TimeoutMs,
-                opt_display(opt_min(self.timeout_ms, effective.timeout_ms)),
-            ),
-            row(
-                SandboxSetting::MaxRecursionDepth,
-                opt_display(opt_min(
-                    self.max_recursion_depth,
-                    effective.max_recursion_depth,
-                )),
-            ),
-            row(SandboxSetting::Lock, locked.to_string()),
+            ScalarValue::Utf8(self.name.to_owned()),
+            ScalarValue::Utf8(self.value),
+            ScalarValue::Utf8(self.default_value),
+            ScalarValue::Boolean(self.locked),
+            ScalarValue::Utf8(self.description.to_owned()),
         ]
     }
 }
@@ -383,8 +386,42 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn sandbox_rows(&self) -> Vec<Vec<ScalarValue>> {
-        self.sandbox.rows(self.sandbox_effective())
+    /// Lists every registered session setting with its current and default value. The
+    /// registry ([`goose_sql::SESSION_SETTINGS`]) is the single source of names and meanings.
+    pub fn session_settings(&self) -> Vec<SessionSettingRow> {
+        let effective = self.sandbox_effective();
+        let defaults = SessionSandbox::default();
+        goose_sql::SESSION_SETTINGS
+            .iter()
+            .map(|descriptor| {
+                let (value, default_value) = match descriptor.setting {
+                    SessionSetting::MaxRecursionDepth => (
+                        self.config.max_recursion_iterations.to_string(),
+                        goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS.to_string(),
+                    ),
+                    SessionSetting::Sandbox(setting) => (
+                        self.sandbox.value(setting, effective),
+                        defaults.value(setting, SandboxEffective::default()),
+                    ),
+                };
+                SessionSettingRow {
+                    name: descriptor.name,
+                    value,
+                    default_value,
+                    locked: self.sandbox.locked,
+                    description: descriptor.description,
+                }
+            })
+            .collect()
+    }
+
+    /// The `system.settings` row of one setting, returned by `SET` and `RESET`.
+    pub(super) fn setting_rows(&self, name: &str) -> Vec<Vec<ScalarValue>> {
+        self.session_settings()
+            .into_iter()
+            .filter(|row| row.name == name)
+            .map(SessionSettingRow::into_scalars)
+            .collect()
     }
 
     /// Monotonically merges a connection-level `SessionSandbox` into this session and applies

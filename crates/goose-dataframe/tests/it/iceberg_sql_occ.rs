@@ -115,7 +115,7 @@ fn concurrent_sql_retries_rewrites_but_rejects_overlapping_updates() {
         ctx.register_table("delta", input);
         ctx.execute_etl_sql(sql)
     };
-    let optimize = "OPTIMIZE TABLE items (DATA, FORCE)";
+    let optimize = "OPTIMIZE TABLE items WITH (DATA, FORCE)";
     let update = "UPDATE items SET v = v + 1 FROM delta WHERE items.id = delta.id";
     for (sql, keys) in [
         ("INSERT INTO items SELECT id, id * 10 FROM delta", &[4][..]),
@@ -151,7 +151,7 @@ fn concurrent_sql_retries_rewrites_but_rejects_overlapping_updates() {
     assert_eq!(
         query_rows(
             &session(&path),
-            "SELECT COUNT(*), COUNT(*) FILTER (WHERE operation = 'replace') FROM items.snapshots"
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE operation = 'replace') FROM iceberg_snapshots('items')"
         ),
         [[Int64(11), Int64(4)]]
     );

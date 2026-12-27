@@ -628,7 +628,7 @@ fn scoped_write_options_use_output_names_and_identifier_quoting() {
         "'ENCODING.mixedcol'",
     ] {
         for sql in [
-            format!(r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' ({key} = ' DELTA ')"#),
+            format!(r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' WITH ({key} = ' DELTA ')"#),
             format!(r#"CREATE TABLE out ("MixedCol" BIGINT) WITH ({key} = ' DELTA ') AS SELECT 1"#),
         ] {
             let stmt = sql_to_plan(&sql, &catalog).unwrap();
@@ -641,9 +641,9 @@ fn scoped_write_options_use_output_names_and_identifier_quoting() {
         }
     }
     for sql in [
-        r#"COPY (SELECT 1 AS "a", 2 AS "A") TO 'out.parquet' (encoding.a = 'plain')"#,
-        r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' (encoding."mixedcol" = 'plain')"#,
-        "COPY (SELECT 1 AS x) TO 'out.parquet' ('encoding.'='plain')",
+        r#"COPY (SELECT 1 AS "a", 2 AS "A") TO 'out.parquet' WITH (encoding.a = 'plain')"#,
+        r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' WITH (encoding."mixedcol" = 'plain')"#,
+        "COPY (SELECT 1 AS x) TO 'out.parquet' WITH ('encoding.'='plain')",
         "CREATE TABLE out (x INT ENCODING 'plain' ENCODING 'delta') AS SELECT 1",
         "CREATE TABLE out (x INT, y INT) AS SELECT 1",
     ] {
@@ -665,7 +665,7 @@ fn overwrite_option_has_the_same_effect_for_copy_and_create() {
         ("OVERWRITE = FALSE", SinkWriteMode::ErrorIfExists),
     ] {
         for sql in [
-            format!("COPY (SELECT 1 AS n) TO 'output.parquet' (FORMAT PARQUET, {option})"),
+            format!("COPY (SELECT 1 AS n) TO 'output.parquet' WITH (FORMAT PARQUET, {option})"),
             format!("CREATE TABLE t LOCATION 'output.parquet' WITH ({option}) AS SELECT 1 AS n"),
             format!("CREATE TABLE t WITH ({option}) AS SELECT 1 AS n"),
         ] {
@@ -695,7 +695,7 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
 
     for (sql, offending) in [
         ("COPY (SELECT '雪') TO\n  ''", "''"),
-        ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
+        ("COPY lineitem FROM\n  '  ' WITH (format bcol)", "'  '"),
         ("DESCRIBE\n  ' '", "' '"),
         ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
         ("  EXPLAIN CALL load_sample('tpch')", "EXPLAIN"),
@@ -711,7 +711,7 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
             "sf = 1001",
         ),
         (
-            "COPY (SELECT '雪') TO 't.parquet' (marker 'x')",
+            "COPY (SELECT '雪') TO 't.parquet' WITH (marker 'x')",
             "marker 'x'",
         ),
         (
@@ -727,11 +727,11 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
             "COMPRESSION 'zstd'",
         ),
         (
-            "COPY (SELECT 1 AS n) TO 't.parquet' (partition_by (42))",
+            "COPY (SELECT 1 AS n) TO 't.parquet' WITH (partition_by (42))",
             "partition_by (42)",
         ),
         (
-            "OPTIMIZE TABLE t (dry_run true, dry_run false)",
+            "OPTIMIZE TABLE t WITH (dry_run true, dry_run false)",
             "dry_run false",
         ),
     ] {
@@ -740,7 +740,7 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
         let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
         assert_eq!(&sql[span.start..span.end], offending, "{sql}: {error}");
     }
-    let sql = "OPTIMIZE TABLE t (dry_run true,\n  dry_run false)";
+    let sql = "OPTIMIZE TABLE t WITH (dry_run true,\n  dry_run false)";
     let err = parse_context_sql(sql).unwrap_err();
     assert!(err.to_string().contains("line 2, column 3"), "{err}");
     for sql in [
@@ -754,10 +754,10 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
     validate_sql_syntax(sql).unwrap();
     let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
     assert!(error.message.contains("CREATE"), "{error}");
-    let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' ("a"."b" = 'v', format bcol)"#;
+    let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' WITH ("a"."b" = 'v', format bcol)"#;
     let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
     assert_eq!(sink(&stmt).1.options.format_options["a.b"], "v");
-    let sql = "COPY (SELECT 1 AS n) TO 't.bcol' (marker 'x', format bcol)";
+    let sql = "COPY (SELECT 1 AS n) TO 't.bcol' WITH (marker 'x', format bcol)";
     validate_sql_syntax(sql).unwrap();
     assert!(sql_to_plan(sql, &test_catalog()).is_err());
     let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
@@ -772,8 +772,8 @@ fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
         "SELECT $1::INT + 10 FROM unknown_table",
         "DESCRIBE 'example.csv'",
         "SUMMARIZE SELECT * FROM unknown_table",
-        "EXPLAIN COPY unknown_table TO 'data.parquet' (OVERWRITE TRUE)",
-        "CREATE ICEBERG TABLE t LOCATION '/tmp/example' WITH (FORMAT_VERSION 3) AS SELECT * FROM unknown_table",
+        "EXPLAIN COPY unknown_table TO 'data.parquet' WITH (OVERWRITE TRUE)",
+        "CREATE TABLE t USING iceberg LOCATION '/tmp/example' WITH (FORMAT_VERSION 3) AS SELECT * FROM unknown_table",
         "DROP TEMP TABLE t",
     ] {
         validate_sql_syntax(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
@@ -874,7 +874,7 @@ fn insert_does_not_rebind_a_read_only_exact_table() {
 fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     let catalog = test_catalog();
     for sql in [
-        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY ("Part"))"#,
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' WITH (FORMAT PARQUET, PARTITION_BY ("Part"))"#,
         r#"CREATE TABLE parts WITH (PARTITION_BY = "Part") AS SELECT 1 AS "Part", 2 AS "part""#,
     ] {
         let stmt = sql_to_plan(sql, &catalog).unwrap();
@@ -890,7 +890,7 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     };
     assert_eq!(partition_by, ["Part"]);
     for sql in [
-        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY (PART))"#,
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' WITH (FORMAT PARQUET, PARTITION_BY (PART))"#,
         r#"CREATE TABLE parts WITH (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
         r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITION BY (PART BIGINT)"#,
         r#"CREATE TABLE parts PARTITION BY (PART BIGINT) AS SELECT 1 AS "Part", 2 AS "part""#,
@@ -908,7 +908,7 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
         );
     }
     let missing = sql_to_plan(
-        r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY ("PART"))"#,
+        r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' WITH (FORMAT PARQUET, PARTITION_BY ("PART"))"#,
         &catalog,
     )
     .unwrap_err();
@@ -1204,7 +1204,7 @@ fn custom_read_functions_require_registered_drivers_and_encode_options() {
 fn copy_and_create_promote_options_only_for_custom_formats() {
     let catalog = custom_catalog();
     for sql in [
-        "COPY (SELECT 1 AS n) TO 'fixture.bcol' (marker 'A&B', FORMAT BCOL)",
+        "COPY (SELECT 1 AS n) TO 'fixture.bcol' WITH (marker 'A&B', FORMAT BCOL)",
         "CREATE TABLE fixture USING BCOL WITH (marker 'A&B') AS SELECT 1 AS n",
         "CREATE OR REPLACE TABLE fixture USING bcol WITH (marker = 'A&B') AS SELECT 1 AS n",
     ] {
@@ -1244,7 +1244,7 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
 
     for (sql, expected) in [
         (
-            "COPY (SELECT 1) TO 'fixture.parquet' (marker 'x', FORMAT PARQUET)",
+            "COPY (SELECT 1) TO 'fixture.parquet' WITH (marker 'x', FORMAT PARQUET)",
             "Unsupported COPY option 'marker'",
         ),
         (
@@ -1252,7 +1252,7 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
             "Unsupported CREATE TABLE option 'marker'",
         ),
         (
-            "COPY (SELECT 1) TO 'fixture.other' (FORMAT OTHER)",
+            "COPY (SELECT 1) TO 'fixture.other' WITH (FORMAT OTHER)",
             "Unregistered format driver 'other'",
         ),
         (
@@ -1370,11 +1370,11 @@ fn create_and_copy_reject_empty_names_and_temp_storage_clauses() {
     let catalog = custom_catalog();
     for (sql, message) in [
         (
-            r#"COPY (SELECT 1) TO 'fixture.bcol' (FORMAT bcol, "" 'value')"#,
+            r#"COPY (SELECT 1) TO 'fixture.bcol' WITH (FORMAT bcol, "" 'value')"#,
             "Empty COPY option name",
         ),
         (
-            r#"COPY (SELECT 1) TO 'fixture.parquet' (FORMAT PARQUET, "" 'value')"#,
+            r#"COPY (SELECT 1) TO 'fixture.parquet' WITH (FORMAT PARQUET, "" 'value')"#,
             "Empty COPY option name",
         ),
         (
@@ -1456,12 +1456,23 @@ fn copy_from_matches_source_names_unless_positional() {
         (vec!["column0", "column1"], "missing"),
     ] {
         catalog.tables.insert("source.csv".into(), schema(&names));
-        let err = sql_to_plan("COPY loaded FROM 'source.csv' (HEADER TRUE)", &catalog).unwrap_err();
+        let err =
+            sql_to_plan("COPY loaded FROM 'source.csv' WITH (HEADER TRUE)", &catalog).unwrap_err();
         assert!(err.message.contains(message), "{err}");
     }
-    sql_to_plan("COPY loaded FROM 'source.csv' (HEADER FALSE)", &catalog).unwrap();
+    sql_to_plan(
+        "COPY loaded FROM 'source.csv' WITH (HEADER FALSE)",
+        &catalog,
+    )
+    .unwrap();
     for bad in ["BY other", "BY POSITION, BY POSITION"] {
-        assert!(sql_to_plan(&format!("COPY loaded FROM 'source.csv' ({bad})"), &catalog).is_err());
+        assert!(
+            sql_to_plan(
+                &format!("COPY loaded FROM 'source.csv' WITH ({bad})"),
+                &catalog
+            )
+            .is_err()
+        );
     }
     catalog
         .tables
@@ -1474,7 +1485,7 @@ fn copy_from_matches_source_names_unless_positional() {
 fn copy_text_rejects_compression_and_row_groups() {
     let catalog = test_catalog();
     for format in ["csv", "json", "ndjson", "jsonl"] {
-        let sql = format!("COPY (SELECT 1) TO 'out' (FORMAT {format}");
+        let sql = format!("COPY (SELECT 1) TO 'out' WITH (FORMAT {format}");
         sql_to_plan(&format!("{sql})"), &catalog).unwrap();
         for option in [
             "compression 'gzip'",
@@ -1493,7 +1504,7 @@ fn copy_text_rejects_compression_and_row_groups() {
 #[test]
 fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
     let mut catalog = custom_catalog();
-    let sql = "COPY LOADED FROM 'fixture.bcol' (marker 'A&B=%', FORMAT BCOL)";
+    let sql = "COPY LOADED FROM 'fixture.bcol' WITH (marker 'A&B=%', FORMAT BCOL)";
     let stmt = sql_to_plan(sql, &catalog).unwrap();
     let (input, spec) = sink(&stmt);
     assert_eq!(spec.table_name.as_deref(), Some("loaded"));
@@ -1508,31 +1519,31 @@ fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
     validate_read_only_sql(&format!("EXPLAIN {sql}")).unwrap_err();
 
     let auth = sql_to_plan(
-        "COPY loaded FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        "COPY loaded FROM 's3://restricted/private.bcol' WITH (FORMAT bcol)",
         &catalog,
     )
     .unwrap_err();
     assert_eq!(auth.code, ErrorCode::AuthRequired);
     let read_only = sql_to_plan(
-        "COPY read_only FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        "COPY read_only FROM 's3://restricted/private.bcol' WITH (FORMAT bcol)",
         &catalog,
     )
     .unwrap_err();
     assert_eq!(read_only.code, ErrorCode::InvalidSql);
     assert!(read_only.message.contains("writable sink target"));
     let missing = sql_to_plan(
-        r#"COPY "LOADED" FROM 'fixture.bcol' (FORMAT bcol)"#,
+        r#"COPY "LOADED" FROM 'fixture.bcol' WITH (FORMAT bcol)"#,
         &catalog,
     )
     .unwrap_err();
     assert_eq!(missing.code, ErrorCode::TableNotFound);
 
     for sql in [
-        "COPY (SELECT 1) FROM 'fixture.bcol' (FORMAT bcol)",
+        "COPY (SELECT 1) FROM 'fixture.bcol' WITH (FORMAT bcol)",
         "COPY loaded FROM 'fixture.bcol'",
-        "COPY loaded FROM 'fixture.bcol' (FORMAT unknown)",
-        "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, URI 'other.bcol')",
-        "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, FORMAT bcol)",
+        "COPY loaded FROM 'fixture.bcol' WITH (FORMAT unknown)",
+        "COPY loaded FROM 'fixture.bcol' WITH (FORMAT bcol, URI 'other.bcol')",
+        "COPY loaded FROM 'fixture.bcol' WITH (FORMAT bcol, FORMAT bcol)",
     ] {
         assert_eq!(
             sql_to_plan(sql, &catalog).unwrap_err().code,
@@ -1544,7 +1555,7 @@ fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
     catalog.sink_targets.get_mut("loaded").unwrap().format =
         SinkFormat::from_str_or_custom("unregistered").unwrap();
     let absent_driver = sql_to_plan(
-        "COPY loaded FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        "COPY loaded FROM 's3://restricted/private.bcol' WITH (FORMAT bcol)",
         &catalog,
     )
     .unwrap_err();
@@ -1560,11 +1571,11 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
 
     let cat = test_catalog();
 
-    // 1. COPY (<query>) TO '<path>' (all options)
+    // 1. COPY (<query>) TO '<path>' WITH (all options)
     let copy_sql = "COPY (
             SELECT o.o_orderkey, c.c_mktsegment
             FROM orders o JOIN customer c ON o.o_custkey = c.c_custkey
-        ) TO '/tmp/etl_out' (
+        ) TO '/tmp/etl_out' WITH (
             FORMAT PARQUET,
             PROFILE 'compact',
             OVERWRITE TRUE,
@@ -1621,7 +1632,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     assert_eq!(ctas_spec.partition_by, vec!["c_mktsegment"]);
 
     // Iceberg explicit v2 override & COPY table shorthand
-    let copy_v2 = "COPY customer TO '/tmp/cust_v2' (FORMAT ICEBERG, FORMAT_VERSION 2)";
+    let copy_v2 = "COPY customer TO '/tmp/cust_v2' WITH (FORMAT ICEBERG, FORMAT_VERSION 2)";
     let v2_stmt = sql_to_plan(copy_v2, &cat).unwrap();
     let (_, v2_spec) = sink(&v2_stmt);
     assert_eq!(v2_spec.format, SinkFormat::Iceberg);
@@ -1630,7 +1641,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
 
     // Invalid format_version rejected
     assert!(sql_to_plan(
-            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad_v' (FORMAT ICEBERG, FORMAT_VERSION 9)",
+            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad_v' WITH (FORMAT ICEBERG, FORMAT_VERSION 9)",
             &cat
         )
         .is_err());
@@ -1663,7 +1674,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     // Invalid partition_by column rejected
     assert!(
         sql_to_plan(
-            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad' (PARTITION_BY (nonexistent))",
+            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad' WITH (PARTITION_BY (nonexistent))",
             &cat
         )
         .is_err()
@@ -1680,10 +1691,10 @@ fn test_read_only_guardrail_rejects_etl_writes() {
     // Must strictly reject COPY, CTAS, INSERT, and EXPLAIN-wrapped variants!
     for bad in [
         "COPY (SELECT 1) TO '/tmp/out.parquet'",
-        "COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT PARQUET, PROFILE 'compact', OVERWRITE TRUE)",
+        "COPY (SELECT 1) TO '/tmp/out.parquet' WITH (FORMAT PARQUET, PROFILE 'compact', OVERWRITE TRUE)",
         "/* comment */ COPY orders TO '/tmp/orders.parquet'",
         "EXPLAIN COPY (SELECT 1) TO '/tmp/out.parquet'",
-        "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT ICEBERG)",
+        "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/out.parquet' WITH (FORMAT ICEBERG)",
         "CREATE TABLE t LOCATION '/tmp/t' AS SELECT 1",
         "CREATE OR REPLACE TABLE t AS SELECT 1",
         "EXPLAIN CREATE TABLE t AS SELECT 1",
@@ -1918,7 +1929,7 @@ fn alter_and_schema_statements_bind_names_and_reject_invalid_changes() {
         TableChange::AddPartitionField { column, transform: PartitionTransform::Bucket(16), name: Some(name) }
             if column.name == "id" && name.name == "shard"
     ));
-    let TableChange::SetProperties(entries) = change("SET TBLPROPERTIES ('A.b'=1, c='x')") else {
+    let TableChange::SetProperties(entries) = change("SET PROPERTIES ('A.b'=1, c='x')") else {
         panic!();
     };
     assert_eq!(entries["A.b"], "1");
@@ -1932,16 +1943,24 @@ fn alter_and_schema_statements_bind_names_and_reject_invalid_changes() {
             "SET NOT NULL is not supported",
         ),
         (
-            "SET TBLPROPERTIES ('a'='1', 'a'='2')",
+            "SET PROPERTIES ('a'='1', 'a'='2')",
             "Duplicate table property 'a'",
         ),
-        ("SET TBLPROPERTIES ('a'=NULL)", "UNSET TBLPROPERTIES"),
-        ("SET TBLPROPERTIES ('a'=(1, 2))", "scalar value"),
+        ("SET PROPERTIES ('a'=NULL)", "UNSET PROPERTIES"),
+        ("SET PROPERTIES ('a'=(1, 2))", "scalar value"),
         (
-            "UNSET TBLPROPERTIES ('a', 'a')",
+            "UNSET PROPERTIES ('a', 'a')",
             "Duplicate table property 'a'",
         ),
-        ("UNSET TBLPROPERTIES ()", "at least one property"),
+        ("UNSET PROPERTIES ()", "at least one property"),
+        (
+            "SET TBLPROPERTIES ('a'='1')",
+            "Use SET PROPERTIES (...) or UNSET PROPERTIES (...)",
+        ),
+        (
+            "UNSET TBLPROPERTIES ('a')",
+            "Use SET PROPERTIES (...) or UNSET PROPERTIES (...)",
+        ),
         ("RENAME TO \"\"", "cannot be empty"),
     ] {
         let sql = format!("ALTER TABLE t {action}");
@@ -2163,7 +2182,7 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
     };
 
     sql_to_plan("COPY orders FROM './a.csv'", &catalog).unwrap();
-    sql_to_plan("COPY orders FROM './a.csv' (BY POSITION)", &catalog).unwrap();
+    sql_to_plan("COPY orders FROM './a.csv' WITH (BY POSITION)", &catalog).unwrap();
     sql_to_plan(
         "SELECT * FROM read_csv('./a.csv', columns => {'zip': 'VARCHAR', 'amount': 'DECIMAL(18, 4)'})",
         &catalog,

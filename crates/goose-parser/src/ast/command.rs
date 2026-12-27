@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Catalog, exploratory (`SUMMARIZE`/`PIVOT`/`UNPIVOT`), and sample procedure AST nodes.
+//! Catalog, `SHOW`, exploratory (`SUMMARIZE`/`PIVOT`/`UNPIVOT`), and sample procedure AST nodes.
 
 use std::fmt;
 
@@ -21,6 +21,7 @@ use super::ddl::SqlOption;
 use super::expr::Expr;
 use super::expr::ExprWithAlias;
 use super::expr::Ident;
+use super::expr::ObjectName;
 use super::query::Query;
 use super::query::QueryModifiers;
 use crate::SourceSpan;
@@ -37,100 +38,60 @@ pub enum ContextTarget<Name = String> {
     Location(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SandboxSetting {
-    ReadOnly,
-    DenyLocal,
-    MaxScanBytes,
-    MaxMemory,
-    TimeoutMs,
-    MaxRecursionDepth,
-    Lock,
-}
-
-impl SandboxSetting {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "sandbox_read_only",
-            Self::DenyLocal => "sandbox_deny_local",
-            Self::MaxScanBytes => "sandbox_max_scan_bytes",
-            Self::MaxMemory => "sandbox_max_memory",
-            Self::TimeoutMs => "sandbox_timeout_ms",
-            Self::MaxRecursionDepth => "sandbox_max_recursion_depth",
-            Self::Lock => "sandbox_lock",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SandboxUpdate {
-    ReadOnly(bool),
-    DenyLocal(bool),
-    MaxScanBytes(u64),
-    MaxMemory(u64),
-    TimeoutMs(u64),
-    MaxRecursionDepth(u64),
-    Lock(bool),
-    Reset(SandboxSetting),
-}
-
+/// A session or catalog command that is not a query.
 #[derive(Clone)]
-pub enum CatalogStatement<Options, Name = String, Depth = u64, Sandbox = SandboxUpdate> {
+pub enum CatalogCommand {
     Use {
-        database: Name,
-        namespace: Option<Name>,
+        database: Ident,
+        namespace: Option<Ident>,
     },
-    SetRecursionDepth(Option<Depth>),
-    ShowRecursionDepth,
-    SetSandbox(Sandbox),
-    ShowSandbox,
-    ShowDatabases,
-    ShowSchemas {
-        database: Option<Name>,
-    },
-    ShowTablesFrom {
-        database: Name,
-        namespace: Option<Name>,
-    },
-    ShowViewsFrom {
-        database: Name,
-        namespace: Option<Name>,
-    },
+    /// `SET [LOCAL | SESSION] <name> (= | TO) <value>`. `value` is `None` for `DEFAULT`
+    /// and for `RESET <name>`. The binder validates the name and value against the session
+    /// settings registry.
+    Set { name: Ident, value: Option<String> },
+    /// `REGISTER TABLE <name> [USING <format>] LOCATION '<uri>'`.
     RegisterTable {
-        name: Vec<Name>,
+        name: Vec<Ident>,
+        format: Option<Ident>,
         location: String,
     },
+    /// `OPTIMIZE [TABLE] [<target>] [WITH (...)]`.
     Optimize {
         kind: OptimizeKind,
-        target: Option<ContextTarget<Name>>,
-        options: Options,
+        target: Option<ContextTarget<Ident>>,
+        options: Vec<SqlOption>,
     },
 }
 
-pub type CatalogCommand =
-    CatalogStatement<Vec<SqlOption>, Ident, String, (SandboxSetting, Option<String>)>;
-
-impl<T, N, D, S> CatalogStatement<T, N, D, S> {
+impl CatalogCommand {
     pub fn allowed_read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::Use { .. }
-                | Self::SetRecursionDepth(_)
-                | Self::ShowRecursionDepth
-                | Self::SetSandbox(_)
-                | Self::ShowSandbox
-                | Self::ShowDatabases
-                | Self::ShowSchemas { .. }
-                | Self::ShowTablesFrom { .. }
-                | Self::ShowViewsFrom { .. }
-        )
+        matches!(self, Self::Use { .. } | Self::Set { .. })
     }
 }
 
-impl<T, N, D, S> fmt::Debug for CatalogStatement<T, N, D, S> {
+impl fmt::Debug for CatalogCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CatalogStatement([redacted])")
+        f.write_str("CatalogCommand([redacted])")
     }
+}
+
+/// `SHOW ...` sugar. Each form lowers to a query over the read-only `system` schema.
+#[derive(Clone, Debug)]
+pub enum ShowStatement {
+    Catalogs,
+    Schemas {
+        catalog: Option<Ident>,
+    },
+    Tables {
+        catalog: Option<Ident>,
+        schema: Option<Ident>,
+    },
+    Views {
+        catalog: Option<Ident>,
+        schema: Option<Ident>,
+    },
+    Properties(ObjectName),
+    Settings,
 }
 
 #[derive(Debug)]

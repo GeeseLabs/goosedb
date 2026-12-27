@@ -608,8 +608,6 @@ impl ControlPlane {
                     SqlStatement::RenameTable { .. } => ("RenameTable", true),
                     SqlStatement::CreateView { .. } => ("CreateView", true),
                     SqlStatement::DropView { .. } => ("DropView", true),
-                    SqlStatement::ShowViews => ("ShowViews", false),
-                    SqlStatement::ShowTables => ("ShowTables", false),
                     SqlStatement::DescribeTable { .. } => ("DescribeTable", false),
                     _ => ("NoOp", false),
                 };

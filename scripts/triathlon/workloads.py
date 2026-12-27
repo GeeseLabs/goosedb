@@ -112,7 +112,7 @@ COPY (
         (i % 101) + 1 AS v,
         concat('p_', cast(100000 + (i % 900000) as varchar), '_', repeat('x', 96)) AS pad
     FROM generate_series(1, {params.probe_rows}) AS t(i)
-) TO '{probe_path}' (FORMAT PARQUET)
+) TO '{probe_path}' WITH (FORMAT PARQUET)
 """.strip()
         build_sql = f"""
 COPY (
@@ -127,7 +127,7 @@ COPY (
         (j % 17) + 1 AS w,
         concat('m_', cast(10000000 + j as varchar), '_', repeat('y', 160)) AS meta
     FROM generate_series(1, {params.build_tail_rows}) AS t(j)
-) TO '{build_path}' (FORMAT PARQUET)
+) TO '{build_path}' WITH (FORMAT PARQUET)
 """.strip()
         return [(probe_path, probe_sql), (build_path, build_sql)]
 
@@ -140,7 +140,7 @@ COPY (
         concat('dv_', cast(1000000000 + (i % {params.agg_distinct_domain}) as varchar), '_', repeat('d', 32)) AS distinct_val,
         (i % 1009) + 1 AS amt
     FROM generate_series(1, {params.agg_rows}) AS t(i)
-) TO '{path}' (FORMAT PARQUET)
+) TO '{path}' WITH (FORMAT PARQUET)
 """.strip()
         return [(path, sql)]
 
@@ -158,7 +158,7 @@ COPY (
             ELSE concat('S', cast(10000000 + i as varchar))
         END AS payload
     FROM generate_series(1, {params.varlen_rows}) AS t(i)
-) TO '{path}' (FORMAT PARQUET)
+) TO '{path}' WITH (FORMAT PARQUET)
 """.strip()
         return [(path, sql)]
 

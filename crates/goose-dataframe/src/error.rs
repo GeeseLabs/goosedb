@@ -48,11 +48,24 @@ macro_rules! from_crate_error {
     };
 }
 
+const SCAN_BUDGET_HINT_SUFFIX: &str = " (hint: narrow the scan with predicates or LIMIT, or raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile)";
+
+fn attach_scan_budget_hint(code: ErrorCode, mut message: String) -> String {
+    if code == ErrorCode::QuotaExceeded
+        && message.contains("max_scan_bytes")
+        && !message.contains("limits.max_scan")
+    {
+        message.push_str(SCAN_BUDGET_HINT_SUFFIX);
+    }
+    message
+}
+
 impl DataFrameError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let message = attach_scan_budget_hint(code, message.into());
         Self {
             code,
-            message: message.into(),
+            message,
             sql_error: None,
             report: None,
         }

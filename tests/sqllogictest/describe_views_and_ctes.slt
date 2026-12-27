@@ -49,17 +49,11 @@ DESC TABLE "DescribeCase"
 Mixed INTEGER true false
 plain VARCHAR false false
 
-query TTTT
+statement error InvalidSql
 SHOW COLUMNS FROM "DescribeCase"
-----
-Mixed INTEGER true false
-plain VARCHAR false false
 
-query TTTT
+statement error InvalidSql
 SHOW FIELDS IN "DescribeCase"
-----
-Mixed INTEGER true false
-plain VARCHAR false false
 
 statement ok
 CREATE TEMP TABLE Describe_Folded (Value BIGINT)

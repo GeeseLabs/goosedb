@@ -26,7 +26,7 @@ COPY (SELECT 1 AS id) TO '{root}/no_ext_dir'
 
 # Explicit FORMAT overrides extensionless / non-standard targets; .pq infers Parquet
 statement ok
-COPY (SELECT 1 AS id, 'ok' AS label) TO '{root}/out.tsv' (FORMAT csv, delimiter = '\t')
+COPY (SELECT 1 AS id, 'ok' AS label) TO '{root}/out.tsv' WITH (FORMAT csv, delimiter = '\t')
 
 query IT
 SELECT id, label FROM read_csv('{root}/out.tsv', delimiter = '\t')

@@ -60,7 +60,7 @@ fn external_files_views_and_metadata() {
     fs::write(root.join("test.tsv"), "id\n5\n").unwrap();
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 7 AS id) TO '{}/data.parquet' (FORMAT PARQUET)",
+        "COPY (SELECT 7 AS id) TO '{}/data.parquet' WITH (FORMAT PARQUET)",
         root.display()
     ))
     .unwrap();
@@ -629,7 +629,7 @@ fn removing_directory_only_cleans_up_its_own_writes() {
     let path = dir.path().join("independent.parquet");
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 17 AS id) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT 17 AS id) TO '{}' WITH (FORMAT PARQUET)",
         path.display()
     ))
     .unwrap();
@@ -889,7 +889,7 @@ fn sample_overwrites_preflight_all_workspace_destinations() {
     let path = dir.path().join("region.parquet");
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 17 AS id) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT 17 AS id) TO '{}' WITH (FORMAT PARQUET)",
         path.display()
     ))
     .unwrap();
@@ -983,7 +983,7 @@ fn cancelled_query_does_not_cancel_workspace_metadata() {
     let path = dir.path().join("events.parquet");
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 11 AS id) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT 11 AS id) TO '{}' WITH (FORMAT PARQUET)",
         path.display()
     ))
     .unwrap();
@@ -1218,7 +1218,7 @@ fn sample_overwrite_cannot_replace_external_storage_under_another_name() {
     let path = root.join("sentinel.parquet");
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 17 AS id) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT 17 AS id) TO '{}' WITH (FORMAT PARQUET)",
         path.display()
     ))
     .unwrap();
@@ -1460,7 +1460,7 @@ fn anonymous_copy_refreshes_mounted_aliases_and_preserves_independent_readers() 
     let reader = ctx.catalog()["independent"].clone();
     let copy = |id| {
         format!(
-            "COPY (SELECT {id} AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+            "COPY (SELECT {id} AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
             path.display()
         )
     };
@@ -1685,7 +1685,7 @@ fn external_scan_bytes_are_enforced_locally_and_on_tcp_workers() {
     .unwrap();
     SessionContext::new()
         .execute_etl_sql(&format!(
-            "COPY (SELECT range AS id FROM range(100000)) TO '{}/events.parquet' (FORMAT PARQUET)",
+            "COPY (SELECT range AS id FROM range(100000)) TO '{}/events.parquet' WITH (FORMAT PARQUET)",
             root.display()
         ))
         .unwrap();
@@ -1820,7 +1820,7 @@ fn copy_overwrite_refreshes_both_mount_names_on_every_execution_path() {
             .query_logical_plan("SELECT sum(id) FROM files.events")
             .unwrap();
         let sql = format!(
-            "COPY (SELECT 2 AS id) TO '{}/events' (FORMAT PARQUET, OVERWRITE true)",
+            "COPY (SELECT 2 AS id) TO '{}/events' WITH (FORMAT PARQUET, OVERWRITE true)",
             dir.path().display()
         );
         match mode {
@@ -1873,7 +1873,7 @@ fn copy_to_child_refreshes_dataset_membership_across_sessions() {
     writer
         .query(
             &format!(
-                "COPY (SELECT 2 AS id) TO '{}/events/extra.parquet' (FORMAT PARQUET)",
+                "COPY (SELECT 2 AS id) TO '{}/events/extra.parquet' WITH (FORMAT PARQUET)",
                 dir.path().display()
             ),
             &[],
@@ -1934,7 +1934,7 @@ fn anonymous_copy_preserves_the_native_directory_leaf_on_reopen() {
     ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id")
         .unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+        "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT GOOSE, OVERWRITE true)",
         path.display()
     ))
     .unwrap();
@@ -2013,7 +2013,7 @@ fn shared_refresh_does_not_resurrect_prepared_copy_readers() {
         execute_prepared_write(
             &ctx,
             &format!(
-                "COPY (SELECT 2 AS id) TO '{}/events' (FORMAT PARQUET, OVERWRITE true)",
+                "COPY (SELECT 2 AS id) TO '{}/events' WITH (FORMAT PARQUET, OVERWRITE true)",
                 dir.path().display()
             ),
             physical,
@@ -2173,7 +2173,7 @@ fn prepared_anonymous_copy_uses_the_table_created_after_binding() {
             let path = dir.path().join("events");
             let logical = ctx
                 .query_logical_plan(&format!(
-                    "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, {mode})",
+                    "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT GOOSE, {mode})",
                     path.display()
                 ))
                 .unwrap();
@@ -2253,7 +2253,7 @@ fn namespaced_native_aliases_share_a_single_physical_destination() {
             .unwrap();
         check(&mut ctx, 11);
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT 9 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+            "COPY (SELECT 9 AS id) TO '{}' WITH (FORMAT GOOSE, OVERWRITE true)",
             path.display()
         ))
         .unwrap();
@@ -2296,7 +2296,7 @@ fn writes_to_explicit_location_refresh_prepared_and_shared_readers() {
             execute_prepared_write(
                 &ctx,
                 &format!(
-                    "COPY (SELECT 3 AS b, 4 AS a) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+                    "COPY (SELECT 3 AS b, 4 AS a) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
                     path.display()
                 ),
                 mode == "physical",
@@ -2347,7 +2347,7 @@ fn writes_to_explicit_location_refresh_prepared_and_shared_readers() {
         writer
             .query(
                 &format!(
-                    "COPY (SELECT 7 AS b, 8 AS a) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+                    "COPY (SELECT 7 AS b, 8 AS a) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
                     path.display()
                 ),
                 &[],
@@ -2468,7 +2468,7 @@ fn private_explicit_reader_follows_commits_without_publishing_its_name() {
     writer
         .query(
             &format!(
-                "COPY (SELECT 9 AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+                "COPY (SELECT 9 AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
                 path.display()
             ),
             &[],
@@ -2489,7 +2489,7 @@ fn parquet_with_sibling(root: &Path, location: &str) -> SessionContext {
     ))
     .unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 42 AS id) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT 42 AS id) TO '{}' WITH (FORMAT PARQUET)",
         root.join("events").display()
     ))
     .unwrap();
@@ -2521,7 +2521,7 @@ fn explicit_parquet_file_survives_sibling_directory_discovery() {
     let mut ctx = parquet_with_sibling(dir.path(), "events.parquet");
     let path = dir.path().join("events.parquet");
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 7 AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+        "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
         path.display()
     ))
     .unwrap();
@@ -2579,7 +2579,7 @@ fn information_schema_keeps_active_directory_namespace_after_copy() {
         check(&mut ctx);
         let path = dir.path().join(namespace.replace('.', "/")).join("events");
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+            "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT GOOSE, OVERWRITE true)",
             path.display()
         ))
         .unwrap();
@@ -2600,7 +2600,7 @@ fn parquet_file_list_cannot_replace_its_parent_directory() {
     let mut ctx = SessionContext::new();
     for (file, id) in [("a", 1), ("b", 2), ("unrelated", 42)] {
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT {id} AS id) TO '{}/{file}.parquet' (FORMAT PARQUET)",
+            "COPY (SELECT {id} AS id) TO '{}/{file}.parquet' WITH (FORMAT PARQUET)",
             root.display()
         ))
         .unwrap();
@@ -2970,7 +2970,7 @@ fn sample_if_not_exists_skips_relations_without_writable_sinks() {
             let paths = ["a.parquet", "b.parquet"].map(|file| dir.path().join(file));
             for path in &paths {
                 ctx.execute_etl_sql(&format!(
-                    "COPY (SELECT 21 AS id) TO '{}' (FORMAT PARQUET)",
+                    "COPY (SELECT 21 AS id) TO '{}' WITH (FORMAT PARQUET)",
                     path.display()
                 ))
                 .unwrap();
@@ -3135,7 +3135,7 @@ fn sample_directory_conflict_precedes_all_publication() {
         let mut ctx = writable_directory(root).0;
         if single_part {
             ctx.execute_etl_sql(&format!(
-                "COPY (SELECT 42 AS id) TO '{}/region/part.parquet' (FORMAT PARQUET)",
+                "COPY (SELECT 42 AS id) TO '{}/region/part.parquet' WITH (FORMAT PARQUET)",
                 root.display()
             ))
             .unwrap();
@@ -3239,7 +3239,7 @@ fn writer_prefixes_do_not_grant_ownership_of_a_parquet_namespace() {
     });
     drop(ctx);
     let copy = format!(
-        "COPY (SELECT 99 AS id) TO '{}/ns' (FORMAT PARQUET, OVERWRITE true)",
+        "COPY (SELECT 99 AS id) TO '{}/ns' WITH (FORMAT PARQUET, OVERWRITE true)",
         root.display()
     );
     for (sql, expected) in [
@@ -3318,7 +3318,7 @@ fn iceberg_snapshot_cannot_be_mutated_through_an_independent_destination() {
         (
             writable_directory(root).0,
             format!(
-                "COPY (SELECT 99 AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+                "COPY (SELECT 99 AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
                 snapshot.display()
             ),
         ),
@@ -3356,7 +3356,7 @@ fn individual_writer_parts_cannot_be_purged_or_overwritten() {
     for sql in [
         format!(r#"DROP TABLE files.events."{name}" PURGE"#),
         format!(
-            "COPY (SELECT 99 AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+            "COPY (SELECT 99 AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
             part.display()
         ),
     ] {
@@ -3383,22 +3383,22 @@ fn empty_hive_partition_cannot_be_purged_or_overwritten() {
     let events = root.join("events");
     SessionContext::new()
         .execute_etl_sql(&format!(
-            "COPY (SELECT 42 AS id, '' AS bucket) TO '{}' (FORMAT PARQUET, PARTITION_BY (bucket))",
+            "COPY (SELECT 42 AS id, '' AS bucket) TO '{}' WITH (FORMAT PARQUET, PARTITION_BY (bucket))",
             events.display()
         ))
         .unwrap();
     for sql in [
         r#"DROP TABLE files.events."bucket=" PURGE"#.to_owned(),
         format!(
-            "COPY (SELECT 99 AS id) TO '{}/bucket=' (FORMAT PARQUET, OVERWRITE true)",
+            "COPY (SELECT 99 AS id) TO '{}/bucket=' WITH (FORMAT PARQUET, OVERWRITE true)",
             events.display()
         ),
         format!(
-            "COPY (SELECT 'wrong' AS id, '' AS bucket) TO '{}/bucket=/extra.parquet' (FORMAT PARQUET, OVERWRITE false)",
+            "COPY (SELECT 'wrong' AS id, '' AS bucket) TO '{}/bucket=/extra.parquet' WITH (FORMAT PARQUET, OVERWRITE false)",
             events.display()
         ),
         format!(
-            "COPY (SELECT 99 AS id, '' AS bucket) TO '{}/bucket=' (FORMAT PARQUET, OVERWRITE false)",
+            "COPY (SELECT 99 AS id, '' AS bucket) TO '{}/bucket=' WITH (FORMAT PARQUET, OVERWRITE false)",
             events.display()
         ),
     ] {
@@ -3431,7 +3431,7 @@ fn mounted_hive_values_survive_discovery_and_whole_dataset_overwrite() {
         let events = dir.path().join("events");
         let copy = |id, options: &str| {
             format!(
-                "COPY (SELECT {id} AS id, {literal} AS bucket UNION ALL SELECT 2 AS id, 'a' AS bucket) TO '{}' (FORMAT PARQUET, PARTITION_BY (bucket){options})",
+                "COPY (SELECT {id} AS id, {literal} AS bucket UNION ALL SELECT 2 AS id, 'a' AS bucket) TO '{}' WITH (FORMAT PARQUET, PARTITION_BY (bucket){options})",
                 events.display()
             )
         };
@@ -3474,7 +3474,7 @@ fn invalid_sample_storage_fails_before_the_first_table_is_published() {
             let part = root.join("region/data/part-00001.parquet");
             SessionContext::new()
                 .execute_etl_sql(&format!(
-                    "COPY (SELECT 42 AS id) TO '{}' (FORMAT PARQUET)",
+                    "COPY (SELECT 42 AS id) TO '{}' WITH (FORMAT PARQUET)",
                     part.display()
                 ))
                 .unwrap();
@@ -3588,7 +3588,7 @@ fn hidden_entries_survive_dataset_replacement() {
         for sql in [
             "CREATE OR REPLACE TABLE files.events USING PARQUET AS SELECT 99 AS id".to_owned(),
             format!(
-                "COPY (SELECT 99 AS id) TO '{}/events' (FORMAT PARQUET, OVERWRITE true)",
+                "COPY (SELECT 99 AS id) TO '{}/events' WITH (FORMAT PARQUET, OVERWRITE true)",
                 root.display()
             ),
         ] {
@@ -3617,7 +3617,7 @@ fn copy_rejects_hidden_partition_columns_before_writing() {
     let events = dir.path().join("events");
     for name in [".bucket", "_bucket"] {
         let sql = format!(
-            r#"COPY (SELECT 1 AS id, 'x' AS "{name}") TO '{}' (FORMAT PARQUET, PARTITION_BY ("{name}"))"#,
+            r#"COPY (SELECT 1 AS id, 'x' AS "{name}") TO '{}' WITH (FORMAT PARQUET, PARTITION_BY ("{name}"))"#,
             events.display()
         );
         let error = SessionContext::new().execute_etl_sql(&sql).unwrap_err();
@@ -3657,7 +3657,7 @@ fn equals_in_a_standalone_parquet_filename_is_not_a_partition() {
     for id in [42, 99] {
         SessionContext::new()
             .execute_etl_sql(&format!(
-                "COPY (SELECT {id} AS id) TO '{}' (FORMAT PARQUET, OVERWRITE true)",
+                "COPY (SELECT {id} AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE true)",
                 path.display()
             ))
             .unwrap();
@@ -3689,11 +3689,11 @@ fn purge_cannot_remove_an_independently_named_part_of_a_hive_dataset() {
     let root = dir.path();
     let mut ctx = writable_directory(root).0;
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 42 AS id, 'x' AS bucket) TO '{}/events' (FORMAT PARQUET, PARTITION_BY (bucket))",
+        "COPY (SELECT 42 AS id, 'x' AS bucket) TO '{}/events' WITH (FORMAT PARQUET, PARTITION_BY (bucket))",
         root.display()
     )).unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 43 AS id, 'y' AS bucket) TO '{}/events/extra.parquet' (FORMAT PARQUET)",
+        "COPY (SELECT 43 AS id, 'y' AS bucket) TO '{}/events/extra.parquet' WITH (FORMAT PARQUET)",
         root.display()
     ))
     .unwrap();

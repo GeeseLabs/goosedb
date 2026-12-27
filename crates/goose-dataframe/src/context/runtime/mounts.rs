@@ -391,6 +391,16 @@ impl SessionContext {
     }
 
     pub(crate) fn catalog_metadata(&self) -> crate::internal::CatalogMetadata {
+        self.catalog_metadata_scoped(None, None, true)
+            .expect("unscoped catalog_metadata skips unavailable mounts")
+    }
+
+    pub(in crate::context) fn catalog_metadata_scoped(
+        &self,
+        catalog_filter: Option<&str>,
+        schema_filter: Option<&str>,
+        include_schemas: bool,
+    ) -> exn::Result<crate::internal::CatalogMetadata, crate::DataFrameError> {
         let _context = self.enter_context();
         let mut metadata = crate::internal::CatalogMetadata::default();
         let mut registered = self.registered_catalog();
@@ -404,13 +414,46 @@ impl SessionContext {
             .runtime
             .mounts
             .catalogs()
-            .filter(|m| self.visible_mount(m))
+            .filter(|m| self.visible_mount(m) && catalog_filter.is_none_or(|c| m.alias == c))
         {
             metadata.databases.push(mount.alias.clone());
             let mut seen = BTreeSet::new();
-            for active in self.metadata_namespaces(mount) {
-                let Ok(tables) = self.list_mounted_tables(&mount.alias, active) else {
-                    continue;
+            let namespaces: Vec<Option<String>> = match (catalog_filter, schema_filter) {
+                (Some(_), Some(ns)) => match mount.kind {
+                    MountKind::Iceberg | MountKind::IcebergRest => {
+                        vec![Some(ns.replace('.', "\x1f"))]
+                    }
+                    MountKind::Sample if mount.sample().is_none() => {
+                        if SampleDataset::parse(ns).is_ok() {
+                            vec![Some(ns.to_owned())]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    MountKind::Directory if !ns.is_empty() && ns != "default" => {
+                        vec![Some(ns.to_owned())]
+                    }
+                    _ => self
+                        .metadata_namespaces(mount)
+                        .map(|n| n.map(str::to_owned))
+                        .collect(),
+                },
+                _ => self
+                    .metadata_namespaces(mount)
+                    .map(|n| n.map(str::to_owned))
+                    .collect(),
+            };
+            for active in namespaces {
+                let active = active.as_deref();
+                let tables = match self.list_mounted_tables(&mount.alias, active) {
+                    Ok(tables) => tables,
+                    Err(err) if schema_filter.is_some() && err.code == ErrorCode::TableNotFound => {
+                        continue;
+                    }
+                    Err(err) if catalog_filter.is_some() => {
+                        return Err(crate::DataFrameError::from_io(err));
+                    }
+                    Err(_) => continue,
                 };
                 for (table, namespace) in tables {
                     let namespace =
@@ -429,12 +472,21 @@ impl SessionContext {
                     }
                     parts.push(table.clone());
                     let full = parts.join(".");
+                    let relative = parts[1..].join(".");
+                    if !include_schemas && mount.kind != MountKind::Directory {
+                        for key in [&full, &relative, &table] {
+                            if self.sink_mount(key).as_deref() == Some(mount.alias.as_str()) {
+                                registered.remove(key);
+                            }
+                        }
+                        metadata.tables.insert(parts, goose_ir::Schema::empty());
+                        continue;
+                    }
                     let Ok(Some(resolved)) =
                         self.inspect_mount_table(&mount.alias, namespace, &table, &full)
                     else {
                         continue;
                     };
-                    let relative = parts[1..].join(".");
                     for key in [&full, &relative, &table] {
                         if self.registration_matches_mount(key, &mount.alias, &resolved) {
                             registered.remove(key);
@@ -452,15 +504,20 @@ impl SessionContext {
                 }
             }
         }
-        for (name, source) in registered {
-            metadata.tables.insert(vec![name], source.schema().clone());
+        if catalog_filter.is_none_or(|c| c == "memory") {
+            for (name, source) in registered {
+                if catalog_filter == Some("memory") && !self.is_memory_catalog_table(&name) {
+                    continue;
+                }
+                metadata.tables.insert(vec![name], source.schema().clone());
+            }
+            for (name, schema) in self.views().filter(|(name, _)| {
+                self.visible_table(name) && self.check_view_sources_policy(name).is_ok()
+            }) {
+                metadata.tables.insert(vec![name.clone()], schema.clone());
+            }
         }
-        for (name, schema) in self.views().filter(|(name, _)| {
-            self.visible_table(name) && self.check_view_sources_policy(name).is_ok()
-        }) {
-            metadata.tables.insert(vec![name.clone()], schema.clone());
-        }
-        metadata
+        Ok(metadata)
     }
 
     /// Lists table names and namespaces in one mount. REST namespaces use the catalog separator.

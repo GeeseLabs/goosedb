@@ -102,11 +102,11 @@ class RelationSqlCompilationTest(unittest.TestCase):
         )
         self.assertEqual(
             goose.read("events.jsonl", ignore_errors=True).sql(),
-            "SELECT * FROM read_json('events.jsonl', ignore_errors = TRUE)",
+            "SELECT * FROM read_jsonl('events.jsonl', ignore_errors = TRUE)",
         )
         self.assertEqual(
             goose.read("events.ndjson.zst").sql(),
-            "SELECT * FROM read_json('events.ndjson.zst')",
+            "SELECT * FROM read_jsonl('events.ndjson.zst')",
         )
         self.assertEqual(
             goose.read("logs.CSV.GZ").sql(),
@@ -130,7 +130,7 @@ class RelationSqlCompilationTest(unittest.TestCase):
         )
         self.assertEqual(
             goose.read("data.raw", format="JSONL").sql(),
-            "SELECT * FROM read_json('data.raw')",
+            "SELECT * FROM read_jsonl('data.raw')",
         )
         self.assertEqual(
             Relation._from_sql(sess, "SELECT 1 AS a; ").sql(),

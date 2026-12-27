@@ -55,7 +55,7 @@ fn iceberg(dir: &tempfile::TempDir) -> Session {
 fn snapshot_qualifier_shadows_delete_target() {
     let dir = tempfile::tempdir().unwrap();
     let s = iceberg(&dir);
-    let snapshot = &rows(&s, "SELECT snapshot_id FROM s.t.snapshots")[0][0];
+    let snapshot = &rows(&s, "SELECT snapshot_id FROM iceberg_snapshots('s.t')")[0][0];
     // Only the current table has parent_id. The snapshot supplies id.
     rows(&s, "ALTER TABLE s.t ADD COLUMN parent_id BIGINT");
     rows(&s, "INSERT INTO s.t VALUES (8, 7), (9, 8)");

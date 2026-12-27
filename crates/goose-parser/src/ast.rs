@@ -18,7 +18,6 @@ mod expr;
 mod query;
 
 pub use command::CatalogCommand;
-pub use command::CatalogStatement;
 pub use command::ContextTarget;
 pub use command::Exploratory;
 pub use command::OptimizeKind;
@@ -26,8 +25,7 @@ pub use command::ParsedExploratory;
 pub use command::SampleArgument;
 pub use command::SampleCall;
 pub use command::SampleProcedure;
-pub use command::SandboxSetting;
-pub use command::SandboxUpdate;
+pub use command::ShowStatement;
 pub use ddl::AlterAction;
 pub use ddl::ColumnAction;
 pub use ddl::ColumnOverride;
@@ -203,7 +201,7 @@ pub enum Statement {
         if_exists: bool,
         purge: bool,
     },
-    ShowViews,
+    Show(ShowStatement),
     CreateView(Box<ParsedCreateView>),
     DropView {
         name: ObjectName,
@@ -220,7 +218,6 @@ pub enum Statement {
         cascade: bool,
     },
     AlterTable(Box<ParsedAlterTable>),
-    ShowTables,
     Describe(ObjectName),
     Unsupported(&'static str),
 }

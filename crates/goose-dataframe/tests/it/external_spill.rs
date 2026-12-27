@@ -335,7 +335,7 @@ fn external_sort_spill_matches_unlimited_oracle_and_fails_cleanly_without_scratc
     assert_dir_empty_or_missing(&spill_dir);
 
     let copy_sql = format!(
-        "COPY ({sql}) TO '{}' (FORMAT PARQUET)",
+        "COPY ({sql}) TO '{}' WITH (FORMAT PARQUET)",
         dir.path().join("sorted").display(),
     );
     let (_, spilled_prof) = run_sql_with_profile(&spill_ctx, &copy_sql).unwrap();
@@ -730,7 +730,7 @@ fn dataframe_pull_stream_obeys_the_ambient_scan_budget() {
     let error = stream
         .find_map(Result::err)
         .expect("scan must exceed the ambient limit");
-    assert_eq!(error.code, ErrorCode::InvalidSql);
+    assert_eq!(error.code, ErrorCode::QuotaExceeded);
     assert!(error.message.contains("max_scan_bytes"));
     assert!(stream.next().is_none());
 }
@@ -1251,7 +1251,7 @@ fn tight_budget_wide_count_distinct_spills_stacked_hash_aggs() {
                 concat('dv_', cast(100000 + (i % 9000) as varchar), '_', repeat('d', 40)) AS distinct_val,
                 (i % 100) + 1 AS amt
             FROM generate_series(1, 24000) AS t(i)
-        ) TO '{}' (FORMAT PARQUET)",
+        ) TO '{}' WITH (FORMAT PARQUET)",
         parquet_path.display()
     );
     db.query(&copy_sql, &[])

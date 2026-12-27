@@ -16,6 +16,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_sql::ResolvedTableSource;
+use goose_sql::ScanFileFormat;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlError;
 use goose_sql::TableFunctionSpec;
@@ -24,7 +25,7 @@ use goose_sql::sql_to_plan;
 use goose_sql::validate_sql_syntax;
 
 struct IcebergCatalog {
-    time_travel: TimeTravel,
+    expected: TableFunctionSpec,
 }
 
 impl SchemaProvider for IcebergCatalog {
@@ -36,13 +37,7 @@ impl SchemaProvider for IcebergCatalog {
         &self,
         spec: &TableFunctionSpec,
     ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
-        assert_eq!(
-            spec,
-            &TableFunctionSpec::IcebergSnapshot {
-                table: "orders".into(),
-                time_travel: self.time_travel.clone(),
-            }
-        );
+        assert_eq!(spec, &self.expected);
         Ok(Some(ResolvedTableSource::new(
             "orders",
             Schema::new(vec![Field::new("id", DataType::Int64, false)]),
@@ -51,24 +46,41 @@ impl SchemaProvider for IcebergCatalog {
 }
 
 #[test]
-fn iceberg_time_travel_aliases_select_the_same_snapshot() {
-    for prefix in ["FOR ", ""] {
-        for (clause, time_travel) in [
-            ("SYSTEM_VERSION AS OF 42", TimeTravel::SnapshotId(42)),
-            ("VERSION AS OF 42", TimeTravel::SnapshotId(42)),
-            (
-                "SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 00:00:01.234'",
-                TimeTravel::TimestampMs(1234),
-            ),
-            (
-                "TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:01.234'",
-                TimeTravel::TimestampMs(1234),
-            ),
-        ] {
-            let sql = format!("SELECT o.id FROM orders {prefix}{clause} AS o");
-            let catalog = IcebergCatalog { time_travel };
-            sql_to_plan(&sql, &catalog).unwrap();
-        }
+fn iceberg_at_selectors_bind_tables_and_read_iceberg() {
+    for (clause, time_travel) in [
+        ("AT (VERSION => 42)", TimeTravel::SnapshotId(42)),
+        (
+            "AT (TIMESTAMP => TIMESTAMP '1970-01-01 00:00:01.234')",
+            TimeTravel::TimestampMs(1234),
+        ),
+        ("AT (BRANCH => 'dev')", TimeTravel::Branch("dev".into())),
+        ("AT (TAG => 'v1')", TimeTravel::Tag("v1".into())),
+    ] {
+        let table_catalog = IcebergCatalog {
+            expected: TableFunctionSpec::IcebergSnapshot {
+                table: "orders".into(),
+                time_travel: time_travel.clone(),
+            },
+        };
+        sql_to_plan(
+            &format!("SELECT o.id FROM orders {clause} AS o"),
+            &table_catalog,
+        )
+        .unwrap();
+
+        let fn_catalog = IcebergCatalog {
+            expected: TableFunctionSpec::File {
+                format: ScanFileFormat::Iceberg,
+                location: "./warehouse/orders".into(),
+                time_travel: Some(time_travel),
+                options: Vec::new(),
+            },
+        };
+        sql_to_plan(
+            &format!("SELECT o.id FROM read_iceberg('./warehouse/orders') {clause} AS o"),
+            &fn_catalog,
+        )
+        .unwrap();
     }
 }
 
@@ -78,29 +90,27 @@ fn time_travel_keywords_remain_identifiers_and_implicit_aliases() {
     validate_sql_syntax("SELECT system_version FROM system_version").unwrap();
     validate_sql_syntax("SELECT system_time.id FROM orders system_time").unwrap();
     validate_sql_syntax("SELECT system_version.id FROM orders system_version").unwrap();
+    validate_sql_syntax("SELECT at.id FROM orders at").unwrap();
 }
 
 #[test]
 fn aliased_snapshot_scans_preserve_extreme_versions_and_floor_negative_times() {
     for (clause, time_travel) in [
         (
-            "VERSION AS OF 9223372036854775807",
+            "AT (VERSION => 9223372036854775807)",
             TimeTravel::SnapshotId(i64::MAX),
         ),
         (
-            "FOR SYSTEM_VERSION AS OF 9223372036854775807",
-            TimeTravel::SnapshotId(i64::MAX),
-        ),
-        (
-            "TIMESTAMP AS OF TIMESTAMP '1969-12-31 23:59:59.999999'",
-            TimeTravel::TimestampMs(-1),
-        ),
-        (
-            "FOR SYSTEM_TIME AS OF TIMESTAMP '1969-12-31 23:59:59.999999'",
+            "AT (TIMESTAMP => TIMESTAMP '1969-12-31 23:59:59.999999')",
             TimeTravel::TimestampMs(-1),
         ),
     ] {
-        let catalog = IcebergCatalog { time_travel };
+        let catalog = IcebergCatalog {
+            expected: TableFunctionSpec::IcebergSnapshot {
+                table: "orders".into(),
+                time_travel,
+            },
+        };
         let from = format!("FROM orders {clause} AS o(k)");
         sql_to_plan(&format!("SELECT o.k {from}"), &catalog).unwrap();
         assert!(sql_to_plan(&format!("SELECT o.id {from}"), &catalog).is_err());

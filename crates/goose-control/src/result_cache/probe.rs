@@ -395,9 +395,7 @@ fn extract_source_probe(
     }
     if any.is::<MemoryTableSource>() {
         // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
-        if table_name
-            .get(.."information_schema.".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("information_schema."))
+        if goose_dataframe::context::is_builtin_metadata_table(table_name)
             || table_name.starts_with("goose_scan://")
         {
             return None;

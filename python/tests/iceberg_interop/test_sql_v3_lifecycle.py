@@ -50,7 +50,7 @@ def test_sql_v3_lifecycle(warehouse):
            WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, 240)""")
     expected.update({3: 31, 24: 240})
     merged = check(deleted=3)
-    sql("OPTIMIZE TABLE lake.db.items (DATA, FORCE)")
+    sql("OPTIMIZE TABLE lake.db.items WITH (DATA, FORCE)")
     compacted = check()
     assert compacted.current_snapshot().summary.operation.value == "replace"
 
@@ -157,7 +157,7 @@ def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(rest):
         "WHEN NOT MATCHED THEN INSERT (id, s, m, l) VALUES "
         "(src.id, PARSE_JSON('{\"b\":null,\"a\":\"five\"}'), PARSE_JSON('{\"5\":\"five\"}'), PARSE_JSON('[]'))"
     )
-    rest.sql(f"OPTIMIZE TABLE {name} (DATA, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} WITH (DATA, FORCE)")
 
     # 3. PyIceberg reads back exact typed values and PyArrow confirms Parquet schema,
     #    declared struct order (b before a!), and nested PARQUET:field_id metadata.

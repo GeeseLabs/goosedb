@@ -230,13 +230,13 @@ fn check_lifecycle(client: &Client, catalog: &MockRestCatalog) {
     assert_eq!(replace["summary"]["operation"], "replace");
     assert_eq!(replace["summary"]["total-data-files"], "1");
     client.ok(
-        "OPTIMIZE lake.sales.orders (MANIFESTS TRUE, EXPIRE_SNAPSHOTS TRUE, \
+        "OPTIMIZE lake.sales.orders WITH (MANIFESTS TRUE, EXPIRE_SNAPSHOTS TRUE, \
          RETAIN_LAST 1, OLDER_THAN '0s')",
     );
     let (_, metadata) = table("orders").unwrap();
     assert_eq!(count(&metadata, "snapshots"), 1);
     assert_eq!(metadata["table-uuid"], created["table-uuid"]);
-    client.ok("OPTIMIZE lake.sales.orders (REMOVE_ORPHANS TRUE)");
+    client.ok("OPTIMIZE lake.sales.orders WITH (REMOVE_ORPHANS TRUE)");
     assert_eq!(client.ids("lake.sales.orders"), [10, 11, 12, 13]);
 
     // Creation from a query is one commit, and replacement keeps the table and its history.
@@ -327,9 +327,9 @@ async fn symlinked_local_rest_storage_completes_lifecycle() {
 const APPEND: &str = "INSERT INTO lake.sales.t VALUES (100)";
 const OVERWRITE: &str = "INSERT OVERWRITE lake.sales.t VALUES (100)";
 const COMPACT: &str = "OPTIMIZE lake.sales.t";
-const MANIFESTS: &str = "OPTIMIZE lake.sales.t (MANIFESTS TRUE)";
+const MANIFESTS: &str = "OPTIMIZE lake.sales.t WITH (MANIFESTS TRUE)";
 const EXPIRE: &str =
-    "OPTIMIZE lake.sales.t (EXPIRE_SNAPSHOTS TRUE, RETAIN_LAST 1, OLDER_THAN '0s')";
+    "OPTIMIZE lake.sales.t WITH (EXPIRE_SNAPSHOTS TRUE, RETAIN_LAST 1, OLDER_THAN '0s')";
 
 /// Recreates `lake.sales.t` with the rows 1, 2 and 3 in one file and snapshot each.
 fn seed(client: &Client, lake: &Lake) {

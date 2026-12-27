@@ -553,7 +553,7 @@ fn check_temporal_files(root: &str, credentials: &StorageCredentials) {
         "INSERT INTO clocks VALUES (1, TIMESTAMP '1969-12-31 23:59:59', TIMESTAMP '1969-12-31 23:59:59')"
     ).unwrap();
     let appended = inspect(2);
-    ctx.execute_etl_sql("OPTIMIZE TABLE clocks (DATA, FORCE)")
+    ctx.execute_etl_sql("OPTIMIZE TABLE clocks WITH (DATA, FORCE)")
         .unwrap();
     assert_ne!(inspect(1), appended);
     assert_eq!(

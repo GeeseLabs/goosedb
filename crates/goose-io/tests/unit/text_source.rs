@@ -1141,7 +1141,7 @@ fn csv_local_cursor_checks_cancellation_and_limits_during_record_framing() {
     let budget = goose_vector::ScanByteBudget::new(Some(64));
     let _scope = budget.enter();
     let error = cursor().next(0, 1024, &|| false).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert_eq!(error.code, goose_ir::ErrorCode::QuotaExceeded);
     assert!(error.message.contains("max_scan_bytes"));
     std::fs::remove_dir_all(dir).unwrap();
 }

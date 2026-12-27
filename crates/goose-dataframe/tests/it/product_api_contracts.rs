@@ -149,12 +149,12 @@ fn read_avro_and_symmetric_copy_from_support_all_builtin_formats() {
 
     // 3. Produce Parquet and Goose inputs via COPY TO
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 7::BIGINT AS id, 'pq_g' AS name) TO '{}' (FORMAT PARQUET, OVERWRITE TRUE)",
+        "COPY (SELECT 7::BIGINT AS id, 'pq_g' AS name) TO '{}' WITH (FORMAT PARQUET, OVERWRITE TRUE)",
         pq_path.display()
     ))
     .unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 8::BIGINT AS id, 'goose_h' AS name) TO '{}' (FORMAT GOOSE, OVERWRITE TRUE)",
+        "COPY (SELECT 8::BIGINT AS id, 'goose_h' AS name) TO '{}' WITH (FORMAT GOOSE, OVERWRITE TRUE)",
         goose_path.display()
     ))
     .unwrap();
@@ -207,13 +207,13 @@ fn read_avro_and_symmetric_copy_from_support_all_builtin_formats() {
 
     // 6. OPTIMIZE with canonical BSize64/DurationSpec options works; legacy *_mb / *_secs rejected
     ctx.execute_etl_sql(
-        "OPTIMIZE TABLE items (DATA = TRUE, EXPIRE_SNAPSHOTS = TRUE, TARGET_FILE_SIZE = '16MiB', MIN_FILE_SIZE = '1MiB', RETAIN_LAST = 1, OLDER_THAN = '0s')",
+        "OPTIMIZE TABLE items WITH (DATA = TRUE, EXPIRE_SNAPSHOTS = TRUE, TARGET_FILE_SIZE = '16MiB', MIN_FILE_SIZE = '1MiB', RETAIN_LAST = 1, OLDER_THAN = '0s')",
     )
     .unwrap();
     for legacy in [
-        "OPTIMIZE TABLE items (TARGET_FILE_SIZE_MB = 16)",
-        "OPTIMIZE TABLE items (MIN_FILE_SIZE_MB = 1)",
-        "OPTIMIZE TABLE items (EXPIRE_SNAPSHOTS = TRUE, OLDER_THAN_SECS = 0)",
+        "OPTIMIZE TABLE items WITH (TARGET_FILE_SIZE_MB = 16)",
+        "OPTIMIZE TABLE items WITH (MIN_FILE_SIZE_MB = 1)",
+        "OPTIMIZE TABLE items WITH (EXPIRE_SNAPSHOTS = TRUE, OLDER_THAN_SECS = 0)",
     ] {
         assert!(ctx.execute_etl_sql(legacy).is_err(), "{legacy}");
     }
@@ -301,15 +301,13 @@ fn show_tables_and_views_keep_stable_schema_across_mount_states() {
         vec![vec![ScalarValue::Int64(1)]]
     );
 
-    // SHOW CATALOGS includes built-in "memory" catalog with is_default = true when unmounted.
+    // SHOW CATALOGS delegates to system.catalogs (catalog_name, catalog_type, read_only).
     let unmounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
     assert!(
         unmounted_catalogs.contains(&vec![
             ScalarValue::Utf8("memory".into()),
             ScalarValue::Utf8("memory".into()),
-            ScalarValue::Utf8("memory://".into()),
             ScalarValue::Boolean(false),
-            ScalarValue::Boolean(true),
         ]),
         "expected built-in memory catalog in {unmounted_catalogs:?}"
     );
@@ -460,18 +458,16 @@ read_only = false"#,
         vec![vec![ScalarValue::Int64(7)]]
     );
 
-    // Re-apply lake workspace to verify memory catalog has is_default = false when mounted.
+    // Re-apply lake workspace to verify SHOW CATALOGS lists memory alongside mounted catalogs.
     ctx.edit_workspace(&workspace).unwrap();
     let mounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
     assert!(
         mounted_catalogs.contains(&vec![
             ScalarValue::Utf8("memory".into()),
             ScalarValue::Utf8("memory".into()),
-            ScalarValue::Utf8("memory://".into()),
-            ScalarValue::Boolean(false),
             ScalarValue::Boolean(false),
         ]),
-        "expected memory catalog with is_default=false in {mounted_catalogs:?}"
+        "expected memory catalog in {mounted_catalogs:?}"
     );
     let sample_schemas = query_rows(&ctx, "SHOW SCHEMAS FROM sample");
     assert_eq!(
@@ -494,7 +490,7 @@ fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
     let pipe_csv = dir.path().join("pipe.csv");
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 1 AS id, 'a|b' AS label UNION ALL SELECT 2, 'c,d' ORDER BY id) \
-         TO '{}' (FORMAT csv, delimiter = '|', header = true)",
+         TO '{}' WITH (FORMAT csv, delimiter = '|', header = true)",
         pipe_csv.display()
     ))
     .unwrap();
@@ -504,7 +500,7 @@ fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
     let no_header_csv = dir.path().join("nohdr.csv");
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 1 AS id, 'a''b|c' AS label) \
-         TO '{}' (FORMAT csv, delimiter = '|', header = false, quote = '''')",
+         TO '{}' WITH (FORMAT csv, delimiter = '|', header = false, quote = '''')",
         no_header_csv.display()
     ))
     .unwrap();
@@ -514,7 +510,7 @@ fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
     let tsv_csv = dir.path().join("tab.csv");
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 7 AS id, 'hello' AS label) \
-         TO '{}' (FORMAT csv, delimiter = '\\t')",
+         TO '{}' WITH (FORMAT csv, delimiter = '\\t')",
         tsv_csv.display()
     ))
     .unwrap();
@@ -531,7 +527,7 @@ fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
     ))
     .unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY csv_rt FROM '{}' (FORMAT csv, delimiter = '|', header = true)",
+        "COPY csv_rt FROM '{}' WITH (FORMAT csv, delimiter = '|', header = true)",
         pipe_csv.display()
     ))
     .unwrap();

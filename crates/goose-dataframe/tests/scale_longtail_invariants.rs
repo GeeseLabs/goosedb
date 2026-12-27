@@ -303,7 +303,7 @@ fn many_files_pruning_shuffle_and_partitioned_sink() {
                 let select = "SELECT p % 3 AS bucket, id FROM ice";
                 if mode == ShuffleMode::DirectTcp {
                     dist.execute_etl_sql(&format!(
-                        "COPY ({select}) TO '{}' (FORMAT PARQUET, PARTITION_BY (bucket))",
+                        "COPY ({select}) TO '{}' WITH (FORMAT PARQUET, PARTITION_BY (bucket))",
                         output.display()
                     ))
                     .unwrap();
@@ -450,7 +450,7 @@ fn wide_projection_and_dictionary_fallback_preserve_predicates() {
     let native = dir.path().join("strings.goose");
     oracle
         .execute_etl_sql(&format!(
-            "COPY (SELECT * FROM src) TO '{}' (FORMAT GOOSE, ROW_GROUP_ROWS 1024)",
+            "COPY (SELECT * FROM src) TO '{}' WITH (FORMAT GOOSE, ROW_GROUP_ROWS 1024)",
             native.display()
         ))
         .unwrap();

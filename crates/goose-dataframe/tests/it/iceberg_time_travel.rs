@@ -81,7 +81,7 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
         let mut c1 = fixed_ctx(TS1_MS);
         c1.execute_etl_sql(&format!(
             "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS val UNION ALL SELECT 2::BIGINT, 20::BIGINT) \
-             TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
+             TO '{loc}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
         ))
         .unwrap();
     }
@@ -120,7 +120,7 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
         let mut c3 = fixed_ctx(TS3_MS);
         c3.execute_etl_sql(&format!(
             "COPY (SELECT 1::BIGINT AS id, 100::BIGINT AS val UNION ALL SELECT 4::BIGINT, 40::BIGINT) \
-             TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
+             TO '{loc}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
         ))
         .unwrap();
     }
@@ -143,85 +143,80 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
     let rows_s2 = vec![(1, 10), (2, 20), (3, 30)];
     let rows_s3 = vec![(1, 100), (4, 40)];
 
-    // 1. FOR VERSION AS OF & bare VERSION AS OF (named table, constant expression, path,
-    //    read_iceberg).
+    // 1. AT (VERSION => ...) (named table, constant expression, path, read_iceberg).
     for (sql, expected) in [
         (
-            format!("SELECT id, val FROM events FOR VERSION AS OF {s1}"),
+            format!("SELECT id, val FROM events AT (VERSION => {s1})"),
             &rows_s1,
         ),
         (
-            format!("SELECT id, val FROM events VERSION AS OF {s1}"),
-            &rows_s1,
-        ),
-        (
-            format!("SELECT id, val FROM events FOR VERSION AS OF ({s2} + 0)"),
+            format!("SELECT id, val FROM events AT (VERSION => ({s2} + 0))"),
             &rows_s2,
         ),
         (
-            format!("SELECT id, val FROM events FOR VERSION AS OF {s3} AS latest"),
+            format!("SELECT id, val FROM events AT (VERSION => {s3}) AS latest"),
             &rows_s3,
         ),
         (
-            format!("SELECT id, val FROM '{loc}' FOR VERSION AS OF {s1}"),
+            format!("SELECT id, val FROM '{loc}' AT (VERSION => {s1})"),
             &rows_s1,
         ),
         (
-            format!("SELECT id, val FROM read_iceberg('{loc}') FOR VERSION AS OF {s2}"),
+            format!("SELECT id, val FROM read_iceberg('{loc}') AT (VERSION => {s2})"),
             &rows_s2,
         ),
     ] {
         assert_eq!(query_pairs(&mut ctx, &sql), *expected, "mismatch for {sql}");
     }
 
-    // 2. FOR TIMESTAMP AS OF: exact commit boundaries, sub-millisecond boundary, between commits,
+    // 2. AT (TIMESTAMP => ...): exact commit boundaries, sub-millisecond boundary, between commits,
     //    timezone offset, arithmetic expression, CAST, CURRENT_TIMESTAMP, path, read_iceberg.
     for (sql, expected) in [
         // Exact commit boundaries.
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF '2026-01-01T00:00:10.000Z'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => '2026-01-01T00:00:10.000Z')".to_owned(),
             &rows_s1,
         ),
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:20'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:20')".to_owned(),
             &rows_s2,
         ),
         (
-            "SELECT id, val FROM events TIMESTAMP AS OF TIMESTAMPTZ '2026-01-01T08:00:30+08:00'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => TIMESTAMPTZ '2026-01-01T08:00:30+08:00')".to_owned(),
             &rows_s3,
         ),
         // Sub-millisecond boundary around S2 (00:00:20.000): 1us before -> S1, +500us -> S2.
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:19.999999'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:19.999999')".to_owned(),
             &rows_s1,
         ),
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:20.000500'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:20.000500')".to_owned(),
             &rows_s2,
         ),
         // Between commits: S1..S2 -> S1; S2..S3 -> S2; after S3 -> S3.
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF '2026-01-01 00:00:15'".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => '2026-01-01 00:00:15')".to_owned(),
             &rows_s1,
         ),
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:20' + INTERVAL 5 SECOND".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:20' + INTERVAL 5 SECOND)".to_owned(),
             &rows_s2,
         ),
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF CAST('2026-01-01 00:00:25' AS TIMESTAMP)".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => CAST('2026-01-01 00:00:25' AS TIMESTAMP))".to_owned(),
             &rows_s2,
         ),
         (
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF CURRENT_TIMESTAMP - INTERVAL 45 SECOND".to_owned(),
+            "SELECT id, val FROM events AT (TIMESTAMP => CURRENT_TIMESTAMP - INTERVAL 45 SECOND)".to_owned(),
             &rows_s3,
         ),
         (
-            format!("SELECT id, val FROM '{loc}' FOR TIMESTAMP AS OF '2026-01-01T00:00:15Z'"),
+            format!("SELECT id, val FROM '{loc}' AT (TIMESTAMP => '2026-01-01T00:00:15Z')"),
             &rows_s1,
         ),
         (
-            format!("SELECT id, val FROM read_iceberg('{loc}') FOR TIMESTAMP AS OF '2026-01-01T00:00:25Z'"),
+            format!("SELECT id, val FROM read_iceberg('{loc}') AT (TIMESTAMP => '2026-01-01T00:00:25Z')"),
             &rows_s2,
         ),
     ] {
@@ -234,8 +229,8 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
             &mut ctx,
             &format!(
                 "SELECT a.val, b.val \
-                 FROM events FOR VERSION AS OF {s1} AS a \
-                 JOIN events FOR TIMESTAMP AS OF '2026-01-01T00:00:35Z' AS b ON a.id = b.id"
+                 FROM events AT (VERSION => {s1}) AS a \
+                 JOIN events AT (TIMESTAMP => '2026-01-01T00:00:35Z') AS b ON a.id = b.id"
             )
         ),
         vec![(10, 100)]
@@ -243,7 +238,7 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
 
     // 4. Timestamp before earliest snapshot fails closed.
     let before_err = ctx
-        .execute_etl_sql("SELECT * FROM events FOR TIMESTAMP AS OF '2026-01-01T00:00:09.999Z'")
+        .execute_etl_sql("SELECT * FROM events AT (TIMESTAMP => '2026-01-01T00:00:09.999Z')")
         .unwrap_err();
     assert_eq!(before_err.code, ErrorCode::InvalidSql);
 
@@ -253,22 +248,22 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
     ctx.register_iceberg("events", &tbl_dir, None).unwrap();
 
     assert!(
-        ctx.execute_etl_sql(&format!("SELECT * FROM events FOR VERSION AS OF {s1}"))
+        ctx.execute_etl_sql(&format!("SELECT * FROM events AT (VERSION => {s1})"))
             .is_err(),
         "expired snapshot ID must fail closed"
     );
     assert!(
-        ctx.execute_etl_sql(&format!("SELECT * FROM events FOR VERSION AS OF {s2}"))
+        ctx.execute_etl_sql(&format!("SELECT * FROM events AT (VERSION => {s2})"))
             .is_err(),
         "expired snapshot ID must fail closed"
     );
     assert!(
-        ctx.execute_etl_sql("SELECT * FROM events FOR TIMESTAMP AS OF '2026-01-01T00:00:15Z'")
+        ctx.execute_etl_sql("SELECT * FROM events AT (TIMESTAMP => '2026-01-01T00:00:15Z')")
             .is_err(),
         "timestamp before earliest retained snapshot after expiry must fail closed"
     );
     assert!(
-        ctx.execute_etl_sql("SELECT * FROM events FOR TIMESTAMP AS OF '2026-01-01T00:00:20Z'")
+        ctx.execute_etl_sql("SELECT * FROM events AT (TIMESTAMP => '2026-01-01T00:00:20Z')")
             .is_err(),
         "exact timestamp of expired snapshot must fail closed"
     );
@@ -276,29 +271,29 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
     assert_eq!(
         query_pairs(
             &mut ctx,
-            &format!("SELECT id, val FROM events FOR VERSION AS OF {s3}")
+            &format!("SELECT id, val FROM events AT (VERSION => {s3})")
         ),
         rows_s3
     );
     assert_eq!(
         query_pairs(
             &mut ctx,
-            "SELECT id, val FROM events FOR TIMESTAMP AS OF '2026-01-01T00:00:30Z'"
+            "SELECT id, val FROM events AT (TIMESTAMP => '2026-01-01T00:00:30Z')"
         ),
         rows_s3
     );
 
     // 6. Invalid time-travel expressions and non-Iceberg targets fail closed with InvalidSql.
     for bad_sql in [
-        "SELECT * FROM events FOR VERSION AS OF -1".to_owned(),
-        "SELECT * FROM events FOR VERSION AS OF NULL".to_owned(),
-        "SELECT * FROM events FOR VERSION AS OF 'not-an-id'".to_owned(),
-        "SELECT * FROM events FOR TIMESTAMP AS OF NULL".to_owned(),
-        "SELECT * FROM events FOR TIMESTAMP AS OF 12345".to_owned(),
-        "SELECT * FROM events FOR TIMESTAMP AS OF 'not-a-timestamp'".to_owned(),
-        format!("SELECT * FROM read_iceberg('{loc}', snapshot_id => {s3}) FOR VERSION AS OF {s3}"),
-        "WITH c AS (SELECT 1 AS x) SELECT * FROM c FOR VERSION AS OF 1".to_owned(),
-        "SELECT * FROM range(3) FOR TIMESTAMP AS OF '2026-01-01T00:00:30Z'".to_owned(),
+        "SELECT * FROM events AT (VERSION => -1)".to_owned(),
+        "SELECT * FROM events AT (VERSION => NULL)".to_owned(),
+        "SELECT * FROM events AT (VERSION => 'not-an-id')".to_owned(),
+        "SELECT * FROM events AT (TIMESTAMP => NULL)".to_owned(),
+        "SELECT * FROM events AT (TIMESTAMP => 12345)".to_owned(),
+        "SELECT * FROM events AT (TIMESTAMP => 'not-a-timestamp')".to_owned(),
+        format!("SELECT * FROM read_iceberg('{loc}', snapshot_id => {s3}) AT (VERSION => {s3})"),
+        "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT (VERSION => 1)".to_owned(),
+        "SELECT * FROM range(3) AT (TIMESTAMP => '2026-01-01T00:00:30Z')".to_owned(),
     ] {
         let err = ctx.execute_etl_sql(&bad_sql).unwrap_err();
         assert_eq!(

@@ -40,9 +40,16 @@ fn control_plane_enforces_sandbox_deescalation_and_lock() {
         ..ControlPlaneConfig::default()
     });
 
-    // 1. SHOW sandbox works and returns 7 settings.
-    let res = control.execute_sql("SHOW sandbox", None).unwrap();
-    assert_eq!(res.total_rows, 7);
+    // 1. SHOW SETTINGS works and returns all 8 session settings; legacy SHOW sandbox is rejected.
+    assert!(
+        control
+            .execute_sql("SHOW sandbox", None)
+            .unwrap_err()
+            .message
+            .contains("SHOW SETTINGS")
+    );
+    let res = control.execute_sql("SHOW SETTINGS", None).unwrap();
+    assert_eq!(res.total_rows, 8);
 
     // 2. De-escalate to read-only + deny-local + lock, then verify writes, local scans, and
     //    unlocking all fail closed with AccessDenied.
@@ -237,17 +244,17 @@ async fn pgwire_persists_connection_sandbox_and_blocks_quoted_reset_and_discard(
         "unexpected error: {err_msg}"
     );
 
-    // 2. Subsequent SHOW sandbox reflects persisted connection-level locked state.
-    let (had_err, rows, err_msg) = pg_query(&mut stream, "SHOW sandbox").await;
-    assert!(!had_err, "SHOW sandbox failed: {err_msg}");
+    // 2. Subsequent SHOW SETTINGS reflects persisted connection-level locked state.
+    let (had_err, rows, err_msg) = pg_query(&mut stream, "SHOW SETTINGS").await;
+    assert!(!had_err, "SHOW SETTINGS failed: {err_msg}");
     assert!(
         rows.iter()
-            .any(|r| r.len() == 3 && r[0] == "sandbox_read_only" && r[1] == "true" && r[2] == "t"),
+            .any(|r| r.len() == 5 && r[0] == "sandbox_read_only" && r[1] == "true" && r[3] == "t"),
         "expected sandbox_read_only=true locked=t, got: {rows:?}"
     );
     assert!(
         rows.iter()
-            .any(|r| r.len() == 3 && r[0] == "sandbox_lock" && r[1] == "true" && r[2] == "t"),
+            .any(|r| r.len() == 5 && r[0] == "sandbox_lock" && r[1] == "true" && r[3] == "t"),
         "expected sandbox_lock=true locked=t, got: {rows:?}"
     );
 
@@ -278,11 +285,11 @@ async fn pgwire_persists_connection_sandbox_and_blocks_quoted_reset_and_discard(
         "CREATE TABLE succeeded after RESET ALL / DISCARD ALL"
     );
 
-    let (had_err, rows, err_msg) = pg_query(&mut stream, "SHOW sandbox").await;
-    assert!(!had_err, "SHOW sandbox failed: {err_msg}");
+    let (had_err, rows, err_msg) = pg_query(&mut stream, "SHOW SETTINGS").await;
+    assert!(!had_err, "SHOW SETTINGS failed: {err_msg}");
     assert!(
         rows.iter()
-            .any(|r| r.len() == 3 && r[0] == "sandbox_read_only" && r[1] == "true" && r[2] == "t"),
+            .any(|r| r.len() == 5 && r[0] == "sandbox_read_only" && r[1] == "true" && r[3] == "t"),
         "sandbox_read_only did not survive RESET ALL / DISCARD ALL: {rows:?}"
     );
 
@@ -292,25 +299,25 @@ async fn pgwire_persists_connection_sandbox_and_blocks_quoted_reset_and_discard(
     pg_send_startup(&mut stream2).await;
     let (had_err, rows, err_msg) = pg_query(
         &mut stream2,
-        "SET default_transaction_read_only = on; SET statement_timeout = '50ms'; SET max_recursion_depth = 5; SET sandbox_lock = true",
+        "SET default_transaction_read_only = on; SET statement_timeout = '50ms'; SET max_recursion_depth = 5; SET sandbox_lock = true; SHOW SETTINGS",
     )
     .await;
     assert!(!had_err, "locking existing GUCs failed: {err_msg}");
     assert!(
         rows.iter()
-            .any(|r| r.len() == 3 && r[0] == "sandbox_read_only" && r[1] == "true" && r[2] == "t"),
+            .any(|r| r.len() == 5 && r[0] == "sandbox_read_only" && r[1] == "true" && r[3] == "t"),
         "expected locked sandbox_read_only=true, got: {rows:?}"
     );
     assert!(
         rows.iter()
-            .any(|r| r.len() == 3 && r[0] == "sandbox_timeout_ms" && r[1] == "50" && r[2] == "t"),
+            .any(|r| r.len() == 5 && r[0] == "sandbox_timeout_ms" && r[1] == "50" && r[3] == "t"),
         "expected locked sandbox_timeout_ms=50, got: {rows:?}"
     );
     assert!(
-        rows.iter().any(|r| r.len() == 3
+        rows.iter().any(|r| r.len() == 5
             && r[0] == "sandbox_max_recursion_depth"
             && r[1] == "5"
-            && r[2] == "t"),
+            && r[3] == "t"),
         "expected locked sandbox_max_recursion_depth=5, got: {rows:?}"
     );
     for sql in ["RESET ALL", "DISCARD ALL"] {

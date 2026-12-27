@@ -57,7 +57,7 @@ def test_round_trip(rest, partition):
     if partition:
         assert interop.check_partition_values(table) == files
 
-    rest.sql(f"OPTIMIZE TABLE {name} (DATA, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} WITH (DATA, FORCE)")
     table.refresh()
     assert pyiceberg_rows(table) == interop.ordered(EVENTS)
     compacted = interop.lineage(table.metadata)
@@ -75,7 +75,7 @@ def test_round_trip(rest, partition):
     assert interop.lineage(table.metadata)[:-1] == compacted
     assert goose_rows(rest.goose, f"SELECT * FROM {name}") == as_goose(rows)
     for snapshot, count in zip(interop.lineage(table.metadata), (4, 8, 11, 14, 14, 15), strict=True):
-        past = goose_rows(rest.goose, f"SELECT * FROM {name} FOR SYSTEM_VERSION AS OF {snapshot}")
+        past = goose_rows(rest.goose, f"SELECT * FROM {name} AT (VERSION => {snapshot})")
         assert len(past) == count
         assert past == as_goose(pyiceberg_rows(table, snapshot_id=snapshot))
 
@@ -95,7 +95,7 @@ def test_primitive_types_and_nulls(rest):
     table.append(interop.arrow_table([row | {"id": row["id"] + 3} for row in rows], schema))
     everything = rows + [row | {"id": row["id"] + 3} for row in rows]
     assert goose_rows(rest.goose, f"SELECT * FROM {name}") == as_goose(everything)
-    rest.sql(f"OPTIMIZE TABLE {name} (ALL, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} WITH (ALL, FORCE)")
     assert pyiceberg_rows(table.refresh()) == everything
 
 
@@ -118,7 +118,7 @@ def test_goosedb_writes_each_format_version(rest, version):
     name = rest.name("written")
     rest.sql(f"INSERT INTO {name} VALUES {interop.event_values_sql(EVENTS[:9])}")
     rest.sql(f"INSERT INTO {name} VALUES {interop.event_values_sql(EVENTS[9:])}")
-    rest.sql(f"OPTIMIZE TABLE {name} (DATA, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} WITH (DATA, FORCE)")
     table.refresh()
     assert table.format_version == version
     assert pyiceberg_rows(table) == interop.ordered(EVENTS)
@@ -127,7 +127,7 @@ def test_goosedb_writes_each_format_version(rest, version):
     if version == 3:
         assert [snapshot.first_row_id for snapshot in snapshots[:2]] == [0, 9]
         assert table.metadata.next_row_id >= len(EVENTS)
-    rest.sql(f"OPTIMIZE TABLE {name} (ALL, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} WITH (ALL, FORCE)")
     assert pyiceberg_rows(table.refresh()) == interop.ordered(EVENTS)
 
 
@@ -237,11 +237,11 @@ def test_metadata_relations_match(rest):
     table.append(interop.arrow_table(EVENTS[:5], EVENT_SCHEMA))
     rest.sql(f"INSERT INTO {name} VALUES {interop.event_values_sql(EVENTS[5:])}")
     table.refresh()
-    snapshots = rest.sql(f"SELECT snapshot_id, parent_id, operation FROM {name}.snapshots ORDER BY committed_at")
+    snapshots = rest.sql(f"SELECT snapshot_id, parent_id, operation FROM iceberg_snapshots('{name}') ORDER BY committed_at")
     assert snapshots == [
         (snapshot["snapshot_id"], snapshot["parent_id"], snapshot["operation"])
         for snapshot in table.inspect.snapshots().to_pylist()
     ]
-    files = rest.sql(f"SELECT record_count, file_size_in_bytes FROM {name}.files ORDER BY record_count")
+    files = rest.sql(f"SELECT record_count, file_size_in_bytes FROM iceberg_files('{name}') ORDER BY record_count")
     expected = [(file["record_count"], file["file_size_in_bytes"]) for file in table.inspect.files().to_pylist()]
     assert files == sorted(expected)

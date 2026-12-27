@@ -318,7 +318,8 @@ fn malformed_statements_stop_at_the_original_token() {
     for (marked, token) in [
         ("SELECT 1 §SELECT 2", "SELECT"),
         ("COPY t TO 'x' WITH §", ""),
-        ("COPY t TO 'x' (format = §)", ")"),
+        ("COPY t TO 'x' WITH (format = §)", ")"),
+        ("COPY t TO 'x' §(format = parquet)", "("),
         (
             "UNPIVOT t ON a,b INCLUDE NULLS INTO NAME k VALUE v §EXCLUDE NULLS",
             "EXCLUDE",
@@ -339,9 +340,15 @@ fn malformed_statements_stop_at_the_original_token() {
         ("ALTER TABLE t ADD COLUMN IF NOT §x INT", "x"),
         ("ALTER TABLE t RENAME §a b", "a"),
         ("ALTER TABLE t ALTER COLUMN a §RESET", "RESET"),
-        ("ALTER TABLE t UNSET TBLPROPERTIES (§a)", "a"),
+        (
+            "ALTER TABLE t SET §TBLPROPERTIES ('a' = '1')",
+            "TBLPROPERTIES",
+        ),
+        ("ALTER TABLE t UNSET §TBLPROPERTIES ('a')", "TBLPROPERTIES"),
+        ("ALTER TABLE t UNSET PROPERTIES (§a)", "a"),
         ("ALTER TABLE t DROP COLUMN a§, b", ","),
         ("CREATE §EXTERNAL TABLE t", "EXTERNAL"),
+        ("CREATE §ICEBERG TABLE t (a INT)", "ICEBERG"),
         (
             "SELECT * FROM UNNEST(ARRAY[1]) §TABLESAMPLE(100 PERCENT)",
             "TABLESAMPLE",
@@ -365,7 +372,7 @@ fn malformed_statements_stop_at_the_original_token() {
             "CREATE TABLE t (\"列\" BIGINT COMPRESSION 'zstd', other §)",
             ")",
         ),
-        ("COPY (SELECT 1) TO 'x' (format parquet) §junk", "junk"),
+        ("COPY (SELECT 1) TO 'x' WITH (format parquet) §junk", "junk"),
         ("CREATE TABLE t (\"列\" INT) §junk", "junk"),
         ("CREATE TABLE t AS SELECT 1; §VALUES(2)", "VALUES"),
         ("WITH t AS (SELECT 'é') SELECT (1 + §", ""),
@@ -710,7 +717,7 @@ fn standalone_span_and_partition_transform_syntax_types() {
 }
 
 #[test]
-fn parses_for_version_and_for_timestamp_as_of_time_travel() {
+fn parses_canonical_at_time_travel_and_rejects_as_of() {
     use goose_parser::ast::SetExpr;
     use goose_parser::ast::Statement;
     use goose_parser::ast::TableFactor;
@@ -727,58 +734,87 @@ fn parses_for_version_and_for_timestamp_as_of_time_travel() {
         sel.from[0].relation.clone()
     };
 
-    for (sql, expect_timestamp, expect_alias) in [
-        ("SELECT * FROM t VERSION AS OF 42", false, None),
-        ("SELECT * FROM t FOR VERSION AS OF 42", false, None),
+    for (sql, expected_kind, expect_alias) in [
+        ("SELECT * FROM t AT (VERSION => 42)", "version", None),
+        ("SELECT * FROM t AT (VERSION = 42)", "version", None),
         (
-            "SELECT * FROM t FOR VERSION AS OF (40 + 2) AS hist",
-            false,
+            "SELECT * FROM t AT (VERSION => (40 + 2)) AS hist",
+            "version",
             Some("hist"),
         ),
         (
-            "SELECT * FROM t FOR VERSION AS OF 42 hist",
-            false,
+            "SELECT * FROM t AT (VERSION => 42) hist",
+            "version",
             Some("hist"),
         ),
         (
-            "SELECT * FROM t FOR TIMESTAMP AS OF '2026-01-01T00:00:00Z'",
-            true,
+            "SELECT * FROM t AT (TIMESTAMP => '2026-01-01T00:00:00Z')",
+            "timestamp",
             None,
         ),
         (
-            "SELECT * FROM t TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00'",
-            true,
-            None,
-        ),
-        (
-            "SELECT * FROM t FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00' + INTERVAL 5 SECOND AS snap",
-            true,
+            "SELECT * FROM t AT (TIMESTAMP = TIMESTAMP '2026-01-01 00:00:00' + INTERVAL 5 SECOND) AS snap",
+            "timestamp",
             Some("snap"),
         ),
+        ("SELECT * FROM t AT (BRANCH => 'audit')", "branch", None),
         (
-            "SELECT * FROM 'path/to/tbl' FOR TIMESTAMP AS OF '2026-01-01'",
-            true,
+            "SELECT * FROM t AT (TAG = 'v1') AS tagged",
+            "tag",
+            Some("tagged"),
+        ),
+        (
+            "SELECT * FROM 'path/to/tbl' AT (TIMESTAMP => '2026-01-01')",
+            "timestamp",
             None,
         ),
         (
-            "SELECT * FROM read_iceberg('s3://b/t') FOR VERSION AS OF 7 AS r",
-            false,
+            "SELECT * FROM read_iceberg('s3://b/t') AT (VERSION => 7) AS r",
+            "version",
             Some("r"),
         ),
     ] {
         let TableFactor::Table { version, alias, .. } = first_factor(sql) else {
             panic!("expected table factor for {sql}");
         };
-        let version = version.unwrap_or_else(|| panic!("expected TableVersion for {sql}"));
-        assert_eq!(
-            matches!(version, TableVersion::Timestamp(_)),
-            expect_timestamp,
-            "unexpected version kind for {sql}"
-        );
+        let actual_kind = match version.unwrap_or_else(|| panic!("expected TableVersion for {sql}"))
+        {
+            TableVersion::Version(_) => "version",
+            TableVersion::Timestamp(_) => "timestamp",
+            TableVersion::Branch(_) => "branch",
+            TableVersion::Tag(_) => "tag",
+        };
+        assert_eq!(actual_kind, expected_kind, "unexpected kind for {sql}");
         assert_eq!(
             alias.map(|a| a.name.value),
             expect_alias.map(str::to_owned),
             "unexpected alias for {sql}"
+        );
+    }
+
+    assert!(matches!(
+        parse("CREATE TABLE c CLONE src AT (VERSION => 42)").unwrap(),
+        Statement::Create(c)
+            if matches!(c.source, CreateSource::Clone { version: Some(TableVersion::Version(_)), .. })
+    ));
+
+    for retired in [
+        "SELECT * FROM t VERSION AS OF 42",
+        "SELECT * FROM t FOR VERSION AS OF 42",
+        "SELECT * FROM t FOR SYSTEM_VERSION AS OF 42",
+        "SELECT * FROM t SYSTEM_VERSION AS OF 42",
+        "SELECT * FROM t TIMESTAMP AS OF '2026-01-01T00:00:00Z'",
+        "SELECT * FROM t FOR TIMESTAMP AS OF '2026-01-01T00:00:00Z'",
+        "SELECT * FROM t FOR SYSTEM_TIME AS OF '2026-01-01T00:00:00Z'",
+        "SELECT * FROM t BRANCH AS OF 'main'",
+        "SELECT * FROM t FOR TAG AS OF 'v1'",
+        "CREATE TABLE c CLONE src VERSION AS OF 42",
+    ] {
+        let err = parse(retired).unwrap_err();
+        assert!(
+            err.message
+                .contains("Use AT (VERSION => ...) or AT (TIMESTAMP => ...)"),
+            "`{retired}` -> {err}"
         );
     }
 
@@ -838,9 +874,20 @@ fn view_ddl_and_storage_order() {
             ..
         }
     ));
-    assert!(matches!(parse("SHOW VIEWS").unwrap(), Statement::ShowViews));
-    for sql in ["SHOW VIEWS FROM db", "SHOW VIEWS IN db.ns"] {
-        assert!(matches!(parse(sql).unwrap(), Statement::Catalog(_)));
+    for sql in [
+        "SHOW CATALOGS",
+        "SHOW SCHEMAS",
+        "SHOW SCHEMAS IN db",
+        "SHOW TABLES",
+        "SHOW TABLES FROM db",
+        "SHOW TABLES IN db.ns",
+        "SHOW VIEWS",
+        "SHOW VIEWS FROM db",
+        "SHOW VIEWS IN db.ns",
+        "SHOW PROPERTIES FROM db.ns.t",
+        "SHOW SETTINGS",
+    ] {
+        assert!(matches!(parse(sql).unwrap(), Statement::Show(_)), "{sql}");
     }
     let Statement::Create(c) =
         parse("CREATE TABLE t ORDER BY a DESC AS SELECT 1 AS a ORDER BY a ASC").unwrap()
@@ -854,9 +901,40 @@ fn view_ddl_and_storage_order() {
         "CREATE VIEW v AS DROP TABLE t",
         "DROP VIEW",
         "SHOW VIEWS FROM",
+        "SHOW PROPERTIES FROM",
         "CREATE TABLE t ORDER BY a ORDER BY a AS SELECT 1 AS a",
     ] {
         assert!(parse(sql).is_err(), "{sql}");
+    }
+    for (retired, expected_hint) in [
+        (
+            "CREATE ICEBERG TABLE t (id BIGINT)",
+            "CREATE ICEBERG TABLE is not supported; use CREATE TABLE ... USING iceberg",
+        ),
+        (
+            "CREATE OR REPLACE ICEBERG TABLE t AS SELECT 1 AS id",
+            "CREATE ICEBERG TABLE is not supported; use CREATE TABLE ... USING iceberg",
+        ),
+        ("SHOW DATABASES", "SHOW CATALOGS"),
+        ("SHOW COLUMNS FROM t", "DESCRIBE <relation>"),
+        ("SHOW FIELDS IN t", "DESCRIBE <relation>"),
+        ("SHOW SANDBOX", "SHOW SETTINGS"),
+        ("SHOW MAX_RECURSION_DEPTH", "SHOW SETTINGS"),
+        (
+            "COPY (SELECT 1) TO 'out.parquet' (FORMAT PARQUET)",
+            "Specify options with WITH (...)",
+        ),
+        (
+            "COPY t FROM 'in.parquet' (FORMAT PARQUET)",
+            "Specify options with WITH (...)",
+        ),
+        (
+            "OPTIMIZE TABLE cat.ns.t (ALL)",
+            "Specify options with WITH (...)",
+        ),
+    ] {
+        let err = parse(retired).unwrap_err().to_string();
+        assert!(err.contains(expected_hint), "`{retired}` -> {err}");
     }
     let ext_err = parse("CREATE EXTERNAL TABLE ext (id BIGINT) LOCATION 'data.parquet'")
         .unwrap_err()
@@ -864,7 +942,7 @@ fn view_ddl_and_storage_order() {
     assert!(!ext_err.contains("ATTACH"), "{ext_err}");
     assert!(
         ext_err.contains("Goosefile.toml [tables]")
-            && ext_err.contains("REGISTER TABLE ... USING ICEBERG LOCATION")
+            && ext_err.contains("REGISTER TABLE ... USING iceberg LOCATION")
             && ext_err.contains("CREATE VIEW")
             && ext_err.contains("read_<format>(...)"),
         "{ext_err}"
@@ -996,13 +1074,23 @@ fn alter_and_schema_statements_parse_into_one_action() {
         ColumnAction::SetNotNull(_)
     ));
     assert!(matches!(
-        action("SET TBLPROPERTIES ('a.b'='1', c=2)"),
+        action("SET PROPERTIES ('a.b'='1', c=2)"),
         AlterAction::SetProperties(options) if options.len() == 2
     ));
     assert!(matches!(
-        action("UNSET TBLPROPERTIES IF EXISTS ('a', 'b')"),
+        action("UNSET PROPERTIES IF EXISTS ('a', 'b')"),
         AlterAction::UnsetProperties { keys, if_exists: true } if keys.len() == 2
     ));
+    for retired in [
+        "ALTER TABLE c.s.t SET TBLPROPERTIES ('a'='1')",
+        "ALTER TABLE c.s.t UNSET TBLPROPERTIES ('a')",
+    ] {
+        let err = parse(retired).unwrap_err().to_string();
+        assert!(
+            err.contains("Use SET PROPERTIES (...) or UNSET PROPERTIES (...)"),
+            "`{retired}` -> {err}"
+        );
+    }
     for (sql, column, alias) in [
         ("ADD PARTITION FIELD day(ts) AS d", "ts", true),
         ("ADD PARTITION FIELD bucket(16, id)", "id", false),
@@ -1045,11 +1133,9 @@ fn alter_and_schema_statements_parse_into_one_action() {
 #[test]
 fn catalog_sandbox_optimize_and_parse_error_diagnostic_branches() {
     use goose_parser::CatalogCommand;
-    use goose_parser::CatalogStatement;
     use goose_parser::ContextTarget;
     use goose_parser::OptimizeKind;
     use goose_parser::ParseError;
-    use goose_parser::SandboxSetting;
     use goose_parser::SourceSpan;
     use goose_parser::ast::Ident;
     use goose_parser::ast::ObjectName;
@@ -1057,97 +1143,106 @@ fn catalog_sandbox_optimize_and_parse_error_diagnostic_branches() {
     use goose_parser::ast::ValueWithSpan;
     use goose_parser::catalog_command;
 
-    // 1. All 7 SandboxSetting variants, value forms (DEFAULT, quoted, negative, unit, word),
-    //    `as_str()`, and redacted `CatalogStatement` Debug output.
-    let sandbox_cases = [
+    // 1. Unified SET / RESET value forms (DEFAULT, quoted, negative, unit, word),
+    //    `allowed_read_only()`, and redacted `CatalogCommand` Debug output.
+    let set_cases = [
         (
             "SET sandbox_read_only = true",
-            SandboxSetting::ReadOnly,
             "sandbox_read_only",
             Some("true"),
         ),
         (
             "SET LOCAL sandbox_deny_local TO false",
-            SandboxSetting::DenyLocal,
             "sandbox_deny_local",
             Some("false"),
         ),
         (
             "SET SESSION sandbox_max_scan_bytes = 64 MB",
-            SandboxSetting::MaxScanBytes,
             "sandbox_max_scan_bytes",
             Some("64MB"),
         ),
         (
             "SET sandbox_max_memory = '256MiB'",
-            SandboxSetting::MaxMemory,
             "sandbox_max_memory",
             Some("256MiB"),
         ),
         (
             "SET sandbox_timeout_ms = -1",
-            SandboxSetting::TimeoutMs,
             "sandbox_timeout_ms",
             Some("-1"),
         ),
         (
             "SET sandbox_max_recursion_depth = DEFAULT",
-            SandboxSetting::MaxRecursionDepth,
             "sandbox_max_recursion_depth",
             None,
         ),
+        ("RESET sandbox_lock", "sandbox_lock", None),
         (
-            "RESET sandbox_lock",
-            SandboxSetting::Lock,
-            "sandbox_lock",
-            None,
+            "SET LOCAL MAX_RECURSION_DEPTH = -5",
+            "MAX_RECURSION_DEPTH",
+            Some("-5"),
         ),
+        ("RESET MAX_RECURSION_DEPTH", "MAX_RECURSION_DEPTH", None),
     ];
-    for (sql, expected_setting, expected_str, expected_val) in sandbox_cases {
-        assert_eq!(expected_setting.as_str(), expected_str);
+    for (sql, expected_name, expected_val) in set_cases {
         let stmt = parse(sql).unwrap();
         let Statement::Catalog(cmd) = stmt else {
             panic!("expected Catalog for `{sql}`, got {stmt:?}");
         };
+        assert!(cmd.allowed_read_only());
         assert!(
             matches!(
                 *cmd,
-                CatalogCommand::SetSandbox((s, ref v))
-                    if s == expected_setting && v.as_deref() == expected_val
+                CatalogCommand::Set { ref name, ref value }
+                    if name.value == expected_name && value.as_deref() == expected_val
             ),
             "`{sql}` -> {cmd:?}"
         );
     }
-    assert!(matches!(
-        catalog_command("SHOW SANDBOX").unwrap(),
-        Some(CatalogStatement::ShowSandbox)
-    ));
-    let redacted_dbg = format!("{:?}", CatalogCommand::ShowSandbox);
-    assert_eq!(redacted_dbg, "CatalogStatement([redacted])");
+    let redacted_dbg = format!(
+        "{:?}",
+        catalog_command("RESET max_recursion_depth")
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(redacted_dbg, "CatalogCommand([redacted])");
 
-    // 2. Recursion depth SET (positive & signed negative), RESET, SHOW, and OPTIMIZE Auto vs Table.
+    // 2. Generalized REGISTER TABLE [USING <format>] and OPTIMIZE ... [WITH (...)].
     assert!(matches!(
-        catalog_command("SET LOCAL MAX_RECURSION_DEPTH = -5").unwrap(),
-        Some(CatalogStatement::SetRecursionDepth(Some(ref d))) if d == "-5"
+        catalog_command("REGISTER TABLE cat.ns.tbl LOCATION 's3://b/t'")
+            .unwrap()
+            .unwrap(),
+        CatalogCommand::RegisterTable { ref name, format: None, ref location }
+            if name.len() == 3 && location == "s3://b/t"
     ));
     assert!(matches!(
-        catalog_command("RESET MAX_RECURSION_DEPTH").unwrap(),
-        Some(CatalogStatement::SetRecursionDepth(None))
+        catalog_command("REGISTER TABLE cat.ns.tbl USING custom_fmt LOCATION 's3://b/t'")
+            .unwrap()
+            .unwrap(),
+        CatalogCommand::RegisterTable { format: Some(ref f), .. } if f.value == "custom_fmt"
     ));
     assert!(matches!(
-        catalog_command("SHOW MAX_RECURSION_DEPTH").unwrap(),
-        Some(CatalogStatement::ShowRecursionDepth)
-    ));
-    assert!(matches!(
-        parse("OPTIMIZE 's3://bucket/tbl'").unwrap(),
+        parse("OPTIMIZE 's3://bucket/tbl' WITH (all, target_file_size = '128MiB')").unwrap(),
         Statement::Catalog(cmd)
             if matches!(
                 *cmd,
                 CatalogCommand::Optimize {
                     kind: OptimizeKind::Auto,
                     target: Some(ContextTarget::Location(_)),
-                    ..
-                }
+                    ref options,
+                } if options.len() == 2
+            )
+    ));
+    assert!(matches!(
+        parse("OPTIMIZE WITH (dry_run = true)").unwrap(),
+        Statement::Catalog(cmd)
+            if matches!(
+                *cmd,
+                CatalogCommand::Optimize {
+                    kind: OptimizeKind::Auto,
+                    target: None,
+                    ref options,
+                } if options.len() == 1
             )
     ));
     assert!(matches!(
@@ -1181,7 +1276,7 @@ fn catalog_sandbox_optimize_and_parse_error_diagnostic_branches() {
             "Configure mounts, settings and defaults in a workspace",
         ),
         (
-            "SET custom_var = 1",
+            "SET ROLE admin",
             "Configure mounts, settings and defaults in a workspace",
         ),
     ] {

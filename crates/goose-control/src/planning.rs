@@ -221,12 +221,10 @@ impl ControlPlane {
                 sink,
                 options,
             } => (plan, sink, Some(options)),
-            direct @ (SqlStatement::ShowViews
-            | SqlStatement::CreateView { .. }
+            direct @ (SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }
             | SqlStatement::Context(_)
             | SqlStatement::LoadSample(_)
-            | SqlStatement::ShowTables
             | SqlStatement::DescribeTable { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::CloneTable { .. }

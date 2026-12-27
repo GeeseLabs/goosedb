@@ -217,7 +217,10 @@ fn radix_hash_agg_spill_single_and_distributed_final_matches_oracle() {
 
     let cp = cp.with_tenant(goose_ir::TenantTag::new("spill_test", 1).unwrap());
     let dir_copy = dir.path().join("control_results");
-    let copy = format!("COPY ({sql}) TO '{}' (FORMAT PARQUET)", dir_copy.display());
+    let copy = format!(
+        "COPY ({sql}) TO '{}' WITH (FORMAT PARQUET)",
+        dir_copy.display()
+    );
     let cp_res = cp.execute_sql(&copy, Some(10)).unwrap();
     assert_eq!(cp_res.sink_summary.unwrap().rows_written, 30_000);
     let metrics = cp.prometheus_metrics();
@@ -337,7 +340,7 @@ fn bounded_parquet_copy_streams_many_batches_and_rejects_an_oversize_value() {
     });
     let good = dir.path().join("good.parquet");
     let sql = format!(
-        "COPY (SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM generate_series(100000,159999) AS t(i)) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM generate_series(100000,159999) AS t(i)) TO '{}' WITH (FORMAT PARQUET)",
         good.display()
     );
     let written = control.execute_sql(&sql, None).unwrap();
@@ -355,7 +358,7 @@ fn bounded_parquet_copy_streams_many_batches_and_rejects_an_oversize_value() {
 
     let bad = dir.path().join("bad.parquet");
     let sql = format!(
-        "COPY (SELECT repeat('x',600000) AS s) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT repeat('x',600000) AS s) TO '{}' WITH (FORMAT PARQUET)",
         bad.display()
     );
     assert_eq!(

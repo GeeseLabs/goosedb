@@ -49,34 +49,80 @@ impl SessionContext {
         };
         self.with_iceberg_source_checked(
             &params.uri,
-            "Iceberg time travel requires an Iceberg table",
+            |fmt| {
+                format!(
+                    "Table '{}' (format '{fmt}') does not support time travel (AT)",
+                    params.uri
+                )
+            },
             |source| {
                 Ok(Arc::new(source.at_selector(canonical_name, selector)?) as Arc<dyn TableSource>)
             },
         )?
-        .ok_or_else(|| IoError::table_not_found(format!("Unknown table '{}'", params.uri)).into())
+        .ok_or_else(|| {
+            IoError::table_not_found(goose_sql::IcebergMetadataTable::attach_lookup_hint(
+                format!("Table '{}' not found", params.uri),
+                &params.uri,
+            ))
+            .into()
+        })
     }
 
     pub(super) fn open_iceberg_metadata_scan(
         &self,
         canonical_name: &str,
+        kind: &str,
         params: &ScanUriOptions,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        let meta_name = params
-            .metadata_table
-            .as_deref()
-            .ok_or_else(|| IoError::invalid_sql("Missing Iceberg metadata_table parameter"))?;
+        let meta_name = match kind {
+            "iceberg_snapshots" => "snapshots",
+            "iceberg_history" => "history",
+            "iceberg_files" => "files",
+            "iceberg_manifests" => "manifests",
+            "iceberg_partitions" => "partitions",
+            _ => params
+                .metadata_table
+                .as_deref()
+                .ok_or_else(|| IoError::invalid_sql("Missing Iceberg metadata_table parameter"))?,
+        };
         let meta_kind = goose_io::IcebergMetadataTable::parse(meta_name).ok_or_else(|| {
             IoError::invalid_sql(format!("Unsupported Iceberg metadata table '{meta_name}'"))
         })?;
-        let err_ctx = format!(
-            "Iceberg metadata table '{}' requires an Iceberg table",
-            meta_kind.as_str()
-        );
-        self.with_iceberg_source_checked(&params.uri, &err_ctx, |source| {
-            source.open_metadata_table(canonical_name, meta_kind)
-        })?
-        .ok_or_else(|| IoError::table_not_found(format!("Unknown table '{}'", params.uri)).into())
+        let func_name = format!("iceberg_{}", meta_kind.as_str());
+        if let Some(meta) = self.with_iceberg_source_checked(
+            &params.uri,
+            |fmt| {
+                format!(
+                    "Table '{}' (format '{fmt}') does not support {func_name}()",
+                    params.uri
+                )
+            },
+            |source| source.open_metadata_table(canonical_name, meta_kind),
+        )? {
+            return Ok(meta);
+        }
+        if self
+            .catalog_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&params.uri, None, Some(&params.uri), true))
+        {
+            exn::bail!(IoError::access_denied("Table access denied"));
+        }
+        self.location_policy().check_read_path(&params.uri)?;
+        if !goose_io::is_remote_uri(&params.uri)
+            && !goose_io::local_path_from_location(&params.uri)?.exists()
+        {
+            exn::bail!(IoError::table_not_found(
+                goose_sql::IcebergMetadataTable::attach_lookup_hint(
+                    goose_sql::SchemaProvider::missing_table_message(self, &params.uri),
+                    &params.uri,
+                )
+            ));
+        }
+        let credentials = self.credentials_for_location(&params.uri)?;
+        let source =
+            IcebergTableSource::open_location(canonical_name, &params.uri, None, credentials)?;
+        source.open_metadata_table(canonical_name, meta_kind)
     }
 
     pub(super) fn open_iceberg_diff_scan(
@@ -86,7 +132,12 @@ impl SessionContext {
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         if let Some(diff) = self.with_iceberg_source_checked(
             &params.uri,
-            "iceberg_diff requires an Iceberg table",
+            |fmt| {
+                format!(
+                    "Table '{}' (format '{fmt}') does not support iceberg_diff()",
+                    params.uri
+                )
+            },
             |source| {
                 let meta_loc = source
                     .metadata_location()
@@ -111,6 +162,13 @@ impl SessionContext {
         )? {
             return Ok(diff);
         }
+        if self
+            .catalog_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&params.uri, None, Some(&params.uri), true))
+        {
+            exn::bail!(IoError::access_denied("Table access denied"));
+        }
         self.location_policy().check_read_path(&params.uri)?;
         let credentials = self.credentials_for_location(&params.uri)?;
         Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
@@ -128,6 +186,13 @@ impl SessionContext {
         uri: &str,
         selector: goose_io::IcebergSnapshotSelector,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        if self
+            .catalog_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(uri, None, Some(uri), true))
+        {
+            exn::bail!(IoError::access_denied("Table access denied"));
+        }
         self.location_policy().check_read_path(uri)?;
         let credentials = self.credentials_for_location(uri)?;
         Ok(Arc::new(IcebergTableSource::open_location_at(

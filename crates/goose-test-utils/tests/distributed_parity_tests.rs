@@ -1914,7 +1914,7 @@ fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
     );
     let items = dir.join("items.parquet");
     let seed = format!(
-        "COPY (SELECT * FROM (VALUES (1,10),(2,20),(3,30)) t(id,val)) TO '{}' (FORMAT PARQUET)",
+        "COPY (SELECT * FROM (VALUES (1,10),(2,20),(3,30)) t(id,val)) TO '{}' WITH (FORMAT PARQUET)",
         items.display()
     );
     SessionContext::new()
@@ -1925,7 +1925,7 @@ fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
     ctx.register_parquet("items", vec![items]).unwrap();
     let path = dir.join("copied.parquet");
     let copy = format!(
-        "COPY (WITH c AS (SELECT id,val FROM items) SELECT * FROM c UNION ALL SELECT * FROM c) TO '{}' (FORMAT PARQUET)",
+        "COPY (WITH c AS (SELECT id,val FROM items) SELECT * FROM c UNION ALL SELECT * FROM c) TO '{}' WITH (FORMAT PARQUET)",
         path.display()
     );
     let frame = ctx.fixture_query(&copy).unwrap();

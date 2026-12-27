@@ -161,26 +161,58 @@ impl SessionContext {
     }
 
     /// Resolves a registered or mounted table by name, enforces read policy, verifies it is an
-    /// Iceberg table (failing with `err_ctx` otherwise), and invokes `f` with the downcast source.
-    /// Returns `Ok(None)` when no registered or mounted table matches `name`.
+    /// Iceberg table (failing with `on_unsupported(format_name)` otherwise), and invokes `f`
+    /// with the downcast source. Returns `Ok(None)` when no registered or mounted table matches
+    /// `name`.
     pub(in crate::context) fn with_iceberg_source_checked<T>(
         &self,
         name: &str,
-        err_ctx: &str,
+        on_unsupported: impl FnOnce(&str) -> String,
         f: impl FnOnce(&IcebergTableSource) -> exn::Result<T, IoError>,
     ) -> exn::Result<Option<T>, IoError> {
-        let source = match self.registered_source(name) {
-            Some(source) => source,
+        let (source, is_registered) = match self.registered_source(name) {
+            Some(source) => (source, true),
             None => match self.mounted_table(name)? {
-                Some(source) => source,
-                None => return Ok(None),
+                Some(source) => (source, false),
+                None => {
+                    if self.view_schema(name).is_some() {
+                        exn::bail!(IoError::invalid_sql(on_unsupported("view")));
+                    }
+                    return Ok(None);
+                }
             },
         };
         self.check_registered_source_policy(name, source.as_ref())?;
+        if is_registered && let Some(filter) = &self.catalog_filter {
+            let alias = self
+                .runtime_mount_for_table(name)
+                .map(|(m, _, _)| m.alias.as_str());
+            let canonical = self.resolve_registered_key(name);
+            let reg_loc = self.registered_table_location(canonical.unwrap_or(name));
+            for candidate in std::iter::once(name).chain(canonical) {
+                if !filter(candidate, alias, reg_loc, true) {
+                    exn::bail!(IoError::access_denied("Table access denied"));
+                }
+                if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
+                    let meta_loc = iceberg
+                        .metadata_location()
+                        .unwrap_or(iceberg.table_location());
+                    if !filter(candidate, alias, Some(meta_loc), true)
+                        || !filter(candidate, alias, Some(iceberg.table_location()), true)
+                    {
+                        exn::bail!(IoError::access_denied("Table access denied"));
+                    }
+                }
+            }
+        }
         let iceberg = source
             .as_any()
             .downcast_ref::<IcebergTableSource>()
-            .ok_or_else(|| IoError::invalid_sql(err_ctx))?;
+            .ok_or_else(|| {
+                IoError::invalid_sql(on_unsupported(goose_io::source_format_name(
+                    source.as_ref(),
+                )))
+            })?;
         f(iceberg).map(Some)
     }
 
@@ -396,8 +428,12 @@ impl SessionContext {
                         .registered_target(name)
                         .is_some_and(|t| t.format != SinkFormat::Iceberg) =>
                 {
+                    let fmt = self.registered_target(name).map_or_else(
+                        || goose_io::source_format_name(source.as_ref()).to_owned(),
+                        |t| t.format.as_str().to_owned(),
+                    );
                     exn::bail!(DataFrameError::invalid_sql(format!(
-                        "Row-level {op} is currently supported only on Iceberg tables"
+                        "Table '{name}' (format '{fmt}') does not support row-level {op}"
                     )));
                 }
                 IcebergTargetMode::MaintainOptimize
@@ -539,12 +575,18 @@ impl SessionContext {
             return Ok(Some(iceberg));
         }
         match mode {
-            IcebergTargetMode::ReadClone => exn::bail!(DataFrameError::invalid_sql(format!(
-                "CREATE TABLE ... CLONE requires an Iceberg source table, but '{name}' is not an Iceberg table"
-            ))),
-            IcebergTargetMode::WriteDml { op, .. } => exn::bail!(DataFrameError::invalid_sql(
-                format!("Row-level {op} is currently supported only on Iceberg tables")
-            )),
+            IcebergTargetMode::ReadClone => {
+                let fmt = goose_io::source_format_name(source.as_ref());
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Table '{name}' (format '{fmt}') does not support CLONE"
+                )))
+            }
+            IcebergTargetMode::WriteDml { op, .. } => {
+                let fmt = goose_io::source_format_name(source.as_ref());
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Table '{name}' (format '{fmt}') does not support row-level {op}"
+                )))
+            }
             IcebergTargetMode::MaintainOptimize => {
                 if source.as_any().is::<GooseTableSource>() {
                     exn::bail!(DataFrameError::invalid_sql(GOOSE_IMMUTABLE_OPTIMIZE_MSG));

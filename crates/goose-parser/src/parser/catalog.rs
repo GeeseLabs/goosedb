@@ -25,40 +25,10 @@ use super::storage;
 use crate::ast::CatalogCommand;
 use crate::ast::ContextTarget;
 use crate::ast::OptimizeKind;
-use crate::ast::SandboxSetting;
 use crate::lexer::Kind;
 
-fn sandbox_setting(i: Grammar<'_>) -> Parsed<'_, SandboxSetting> {
-    token_if(
-        |t| {
-            t.kind == Kind::Word
-                && matches!(
-                    t.text.to_ascii_lowercase().as_str(),
-                    "sandbox_read_only"
-                        | "sandbox_deny_local"
-                        | "sandbox_max_scan_bytes"
-                        | "sandbox_max_memory"
-                        | "sandbox_timeout_ms"
-                        | "sandbox_max_recursion_depth"
-                        | "sandbox_lock"
-                )
-        },
-        "Expected a sandbox setting",
-    )
-    .map(|t| match t.text.to_ascii_lowercase().as_str() {
-        "sandbox_read_only" => SandboxSetting::ReadOnly,
-        "sandbox_deny_local" => SandboxSetting::DenyLocal,
-        "sandbox_max_scan_bytes" => SandboxSetting::MaxScanBytes,
-        "sandbox_max_memory" => SandboxSetting::MaxMemory,
-        "sandbox_timeout_ms" => SandboxSetting::TimeoutMs,
-        "sandbox_max_recursion_depth" => SandboxSetting::MaxRecursionDepth,
-        "sandbox_lock" => SandboxSetting::Lock,
-        _ => unreachable!(),
-    })
-    .parse(i)
-}
-
-fn sandbox_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
+/// The right-hand side of `SET <name> = <value>`. `DEFAULT` yields `None`.
+fn setting_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
     let default_kw = match_text("DEFAULT").map(|_| None);
     let quoted = storage::string.map(Some);
     let number = token_if(|t| t.kind == Kind::Number, "Expected a number");
@@ -82,55 +52,30 @@ fn sandbox_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
 }
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
-    let number = token_if(|t| t.kind == Kind::Number, "Expected a nonnegative integer");
-    let set_depth = rule! { "SET" ~ "LOCAL"? ~ "MAX_RECURSION_DEPTH" ~ ^"=" ~ "-"? ~ ^#number }
-        .map(|(_, _, _, _, sign, value)| {
-            let mut depth = value.value();
-            if sign.is_some() {
-                depth.insert(0, '-');
-            }
-            CatalogCommand::SetRecursionDepth(Some(depth))
-        });
-    let reset_depth =
-        rule! { "RESET" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::SetRecursionDepth(None));
-    let show_depth =
-        rule! { "SHOW" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::ShowRecursionDepth);
-    let set_sandbox = rule! {
-        "SET" ~ ("LOCAL" | "SESSION")? ~ #sandbox_setting ~ ^("=" | "TO") ~ ^#sandbox_value
+    let set = rule! {
+        "SET" ~ ("LOCAL" | "SESSION")? ~ #ident ~ ("=" | "TO") ~ ^#setting_value
     }
-    .map(|(_, _, setting, _, value)| CatalogCommand::SetSandbox((setting, value)));
-    let reset_sandbox = rule! { "RESET" ~ #sandbox_setting }
-        .map(|(_, setting)| CatalogCommand::SetSandbox((setting, None)));
-    let show_sandbox = rule! { "SHOW" ~ "SANDBOX" }.map(|_| CatalogCommand::ShowSandbox);
+    .map(|(_, _, name, _, value)| CatalogCommand::Set { name, value });
+    let reset =
+        rule! { "RESET" ~ ^#ident }.map(|(_, name)| CatalogCommand::Set { name, value: None });
     let use_stmt =
         rule! { "USE" ~ ^#ident ~ ("." ~ ^#ident)? }.map(|(_, database, ns)| CatalogCommand::Use {
             database,
             namespace: ns.map(|(_, n)| n),
         });
-    let dbs = rule! { "SHOW" ~ "CATALOGS" }.map(|_| CatalogCommand::ShowDatabases);
-    let schemas = rule! { "SHOW" ~ "SCHEMAS" ~ (("FROM" | "IN") ~ ^#ident)? }.map(|(_, _, db)| {
-        CatalogCommand::ShowSchemas {
-            database: db.map(|(_, name)| name),
-        }
-    });
-    let tables = rule! { "SHOW" ~ "TABLES" ~ ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }.map(
-        |(_, _, _, database, ns)| CatalogCommand::ShowTablesFrom {
-            database,
-            namespace: ns.map(|(_, n)| n),
-        },
-    );
-    let views = rule! { "SHOW" ~ "VIEWS" ~ ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }.map(
-        |(_, _, _, database, ns)| CatalogCommand::ShowViewsFrom {
-            database,
-            namespace: ns.map(|(_, n)| n),
-        },
-    );
     let table_name = name;
     let path = storage::string;
-    let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
-        .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });
-    rule! { #set_depth | #reset_depth | #show_depth | #set_sandbox | #reset_sandbox | #show_sandbox | #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
-        .parse(i)
+    let register = rule! {
+        "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ("USING" ~ ^#ident)? ~ ^"LOCATION" ~ ^#path
+    }
+    .map(
+        |(_, _, name, format, _, location)| CatalogCommand::RegisterTable {
+            name: name.0,
+            format: format.map(|(_, format)| format),
+            location,
+        },
+    );
+    rule! { #set | #reset | #restricted | #use_stmt | #register | #optimize }.parse(i)
 }
 
 fn optimize(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
@@ -141,17 +86,19 @@ fn optimize(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
         )));
     }
     let location = storage::string.map(ContextTarget::Location);
-    let name = rule! { #ident ~ ("." ~ ^#ident)? ~ ("." ~ ^#ident)? }.map(|(a, b, c)| {
-        ContextTarget::Name(
-            std::iter::once(a)
-                .chain(b.map(|(_, v)| v))
-                .chain(c.map(|(_, v)| v))
-                .collect(),
-        )
-    });
-    let options = storage::options;
+    let name = rule! { !("WITH" ~ "(") ~ #ident ~ ("." ~ ^#ident)? ~ ("." ~ ^#ident)? }.map(
+        |(_, a, b, c)| {
+            ContextTarget::Name(
+                std::iter::once(a)
+                    .chain(b.map(|(_, v)| v))
+                    .chain(c.map(|(_, v)| v))
+                    .collect(),
+            )
+        },
+    );
+    let options = storage::with_options;
     let (rest, (kind, target, options)) =
-        rule! { "TABLE"? ~ (#location | #name)? ~ #options? }.parse(after_kw)?;
+        rule! { "TABLE"? ~ (#location | #name)? ~ #options }.parse(after_kw)?;
     Ok((
         rest,
         CatalogCommand::Optimize {
@@ -161,7 +108,7 @@ fn optimize(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
                 OptimizeKind::Auto
             },
             target,
-            options: options.unwrap_or_default(),
+            options,
         },
     ))
 }

@@ -364,7 +364,7 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
 
     let sql = format!(
         "SELECT e.id, CAST(u.tag AS BIGINT)
-         FROM read_ndjson('s3://{BUCKET}/arrays/*.jsonl') AS e, UNNEST(e.tags) AS u(tag)
+         FROM read_jsonl('s3://{BUCKET}/arrays/*.jsonl') AS e, UNNEST(e.tags) AS u(tag)
          ORDER BY e.id, 2"
     );
     let distributed = run_sql(&control, &sql).await;
@@ -388,11 +388,11 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     assert_eq!(resp.routing_mode, RoutingMode::DistributedCluster);
     assert_eq!(resp.rows, vec![vec![json!(3), json!(120)]]);
 
-    // 3. read_ndjson() table function -> DistributedCluster across multi-file JSONL.
+    // 3. read_jsonl() table function -> DistributedCluster across multi-file JSONL.
     let resp = run_sql(
         &control,
         format!(
-            "SELECT model, count(*) AS cnt, sum(tokens) AS toks FROM read_ndjson('s3://{BUCKET}/traces/*.jsonl') GROUP BY model ORDER BY model"
+            "SELECT model, count(*) AS cnt, sum(tokens) AS toks FROM read_jsonl('s3://{BUCKET}/traces/*.jsonl') GROUP BY model ORDER BY model"
         ),
     )
     .await;
@@ -500,7 +500,7 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
             vec![vec![json!(30)]],
         ),
         (
-            format!("SELECT SUM(tokens) FROM read_ndjson('s3://{BUCKET}/compressed/*.jsonl.zst')"),
+            format!("SELECT SUM(tokens) FROM read_jsonl('s3://{BUCKET}/compressed/*.jsonl.zst')"),
             vec![vec![json!(200)]],
         ),
     ] {
@@ -595,13 +595,13 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     run_sql(&control, "INSERT INTO ice_t SELECT 2 AS id, 20 AS v").await;
     let ice_latest = run_sql(
         &control,
-        format!("SELECT count(*), sum(v) FROM iceberg_scan('{ice_loc}')"),
+        format!("SELECT count(*), sum(v) FROM read_iceberg('{ice_loc}')"),
     )
     .await;
     assert_eq!(ice_latest.rows, vec![vec![json!(2), json!(30)]]);
     let ice_tt = run_sql(
         &control,
-        format!("SELECT count(*), sum(v) FROM iceberg_scan('{ice_loc}', snapshot_id => {snap0})"),
+        format!("SELECT count(*), sum(v) FROM read_iceberg('{ice_loc}') AT (VERSION => {snap0})"),
     )
     .await;
     assert_eq!(ice_tt.rows, vec![vec![json!(1), json!(10)]]);
@@ -727,12 +727,12 @@ async fn distributed_jsonl_and_csv_sinks_with_native_variant_e2e() {
         );
     }
 
-    // Round-trip back via distributed `read_ndjson()` and extract nested Variant fields!
+    // Round-trip back via distributed `read_jsonl()` and extract nested Variant fields!
     let rt_resp = run_sql(
         &control,
         format!(
             "SELECT id, model, CAST(JSON_EXTRACT(trajectory, '$.messages[0].role') AS VARCHAR) AS first_role \
-             FROM read_ndjson('{clean_uri}') ORDER BY id"
+             FROM read_jsonl('{clean_uri}') ORDER BY id"
         ),
     )
     .await;
@@ -752,7 +752,7 @@ async fn distributed_jsonl_and_csv_sinks_with_native_variant_e2e() {
         format!(
             "COPY (SELECT id, model, PARSE_JSON(payload_json) AS trajectory \
              FROM read_parquet('s3://{BUCKET}/raw/*.parquet') WHERE score >= 0.8) \
-             TO '{shards_uri}' (FORMAT JSONL, PARTITION_BY (model))"
+             TO '{shards_uri}' WITH (FORMAT JSONL, PARTITION_BY (model))"
         ),
     )
     .await;
@@ -773,7 +773,7 @@ async fn distributed_jsonl_and_csv_sinks_with_native_variant_e2e() {
     let shard_read = run_sql(
         &control,
         format!(
-            "SELECT model, count(*) FROM read_ndjson('{shards_uri}') GROUP BY model ORDER BY model"
+            "SELECT model, count(*) FROM read_jsonl('{shards_uri}') GROUP BY model ORDER BY model"
         ),
     )
     .await;

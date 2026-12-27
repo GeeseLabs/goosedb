@@ -25,6 +25,8 @@ mod query;
 mod sample;
 mod scan;
 mod scope;
+mod settings;
+mod show;
 
 pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
@@ -56,9 +58,18 @@ pub use scan::IcebergMetadataTable;
 pub use scan::ResolvedTableSource;
 pub use scan::SampleCatalogKind;
 pub use scan::ScanFileFormat;
+pub use scan::TABLE_FUNCTIONS;
+pub use scan::TableFunctionSignature;
 pub use scan::TableFunctionSpec;
 pub use scan::TimeTravel;
 use scope::BindScope;
+pub use settings::SESSION_SETTINGS;
+pub use settings::SessionSetting;
+pub use settings::SettingDescriptor;
+pub use settings::lookup_setting;
+pub use settings::sandbox_descriptor;
+pub use settings::settings_schema;
+pub use show::system_table_schema;
 
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
@@ -249,7 +260,9 @@ pub trait SchemaProvider {
     /// (`SELECT * FROM 's3://...'`) surface real auth/transport errors instead of misreporting
     /// "Table not found".
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, SqlError> {
-        Ok(self.table_schema(name))
+        Ok(self
+            .table_schema(name)
+            .or_else(|| show::system_table_schema(name)))
     }
 
     /// Checks whether a table exists in the catalog, independently of ad-hoc path reads.
@@ -375,6 +388,45 @@ pub trait SchemaProvider {
     fn read_only_catalog_for_table(&self, _name: &str) -> Option<String> {
         None
     }
+
+    /// Validates the target catalog and optional schema of a `SHOW` statement and returns the
+    /// canonical `(catalog, schema)` filter values for `system.*`.
+    fn resolve_show_scope(
+        &self,
+        catalog: Option<&str>,
+        schema: Option<&str>,
+        default_to_session: bool,
+    ) -> exn::Result<(Option<String>, Option<String>), SqlError> {
+        let catalog = match catalog {
+            Some(c) => Some(c.to_owned()),
+            None if default_to_session => Some(show::MEMORY_CATALOG.to_owned()),
+            None => None,
+        };
+        Ok((catalog, schema.map(str::to_owned)))
+    }
+
+    /// Resolves a visible relation name to its `[catalog_name, schema_name, table_name]`
+    /// identity in `system.tables` / `system.views` for `SHOW PROPERTIES FROM <relation>`.
+    fn relation_identity(&self, name: &str) -> exn::Result<Option<[String; 3]>, SqlError> {
+        if self.table_schema_checked(name)?.is_none() {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = name.split('.').collect();
+        let [catalog, schema, table] = match parts.as_slice() {
+            [c, s, t] => [*c, *s, *t],
+            [s, t] => [show::MEMORY_CATALOG, *s, *t],
+            [t] => [show::MEMORY_CATALOG, "default", *t],
+            [c, mid @ .., t] => {
+                return Ok(Some([(*c).to_owned(), mid.join("."), (*t).to_owned()]));
+            }
+            [] => return Ok(None),
+        };
+        Ok(Some([
+            catalog.to_owned(),
+            schema.to_owned(),
+            table.to_owned(),
+        ]))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -416,7 +468,6 @@ pub enum SqlStatement {
         sink: Option<Box<goose_ir::SinkSpec>>,
         options: crate::ExplainOptions,
     },
-    ShowViews,
     CreateView {
         name: String,
         columns: Option<Vec<String>>,
@@ -431,7 +482,6 @@ pub enum SqlStatement {
         if_exists: bool,
         temporary: bool,
     },
-    ShowTables,
     DescribeTable {
         table_name: String,
     },
@@ -721,7 +771,7 @@ impl<'a> SqlBinder<'a> {
                 on,
                 clauses,
             } => self.bind_merge(&table, alias.as_ref(), &source, &on, &clauses),
-            Statement::ShowViews => Ok(SqlStatement::ShowViews),
+            Statement::Show(show) => self.bind_show(show),
             Statement::DropView {
                 name,
                 if_exists,
@@ -804,7 +854,6 @@ impl<'a> SqlBinder<'a> {
                 cascade,
             }),
             Statement::AlterTable(alter) => self.bind_alter_table(*alter),
-            Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(&table_name)?;
                 if name.is_empty() {
@@ -825,6 +874,12 @@ impl<'a> SqlBinder<'a> {
             } => {
                 let options: crate::ExplainOptions = options.into();
                 match statement.as_ref() {
+                    Statement::Show(_) => exn::bail!(
+                        SqlError::invalid_sql(
+                            "EXPLAIN is only supported for SELECT/VALUES/CTAS/INSERT/COPY statements"
+                        )
+                        .with_span(keyword)
+                    ),
                     Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
                         SqlError::invalid_sql("EXPLAIN cannot be used with sample loads")
                             .with_span(keyword)
@@ -965,7 +1020,13 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     if crate::strip_leading_sql_comments(sql).trim().is_empty() {
         return Ok(());
     }
-    crate::syntax::parse(sql).map(drop)
+    if let Statement::Catalog(cmd) = crate::syntax::parse(sql)?
+        && let goose_parser::CatalogCommand::Set { name, value } = *cmd
+    {
+        settings::bind_setting(&name.value, value.as_deref())
+            .map_err(|e| locate_error(sql, SqlError::at_span(e, name.span)))?;
+    }
+    Ok(())
 }
 
 /// Returns whether execution would mutate session-local temporary tables or views.

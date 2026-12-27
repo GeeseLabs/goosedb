@@ -178,7 +178,7 @@ fn run_adaptive_copy(
     profile_name: &str,
 ) -> exn::Result<(f64, SinkCommitSummary), BenchError> {
     let sql = format!(
-        "COPY ({WORKLOAD_A_SELECT}) TO '{}' (FORMAT PARQUET, PROFILE '{profile_name}', OVERWRITE TRUE)",
+        "COPY ({WORKLOAD_A_SELECT}) TO '{}' WITH (FORMAT PARQUET, PROFILE '{profile_name}', OVERWRITE TRUE)",
         out_dir.display()
     );
     let t0 = Instant::now();

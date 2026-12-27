@@ -360,7 +360,7 @@ statement ok
 CREATE TEMP TABLE column_info (n BIGINT NOT NULL)
 
 query TTTT
-SHOW COLUMNS FROM column_info
+DESCRIBE column_info
 ----
 n BIGINT false false
 

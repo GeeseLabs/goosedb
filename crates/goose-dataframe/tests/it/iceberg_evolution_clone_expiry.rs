@@ -69,7 +69,10 @@ fn historical_schema_and_partition_layout_survive_clone_expiry() {
     )
     .unwrap();
     let evolved = snapshot(&src);
-    let files = query_rows(&ctx, "SELECT file_path FROM src.files ORDER BY file_path");
+    let files = query_rows(
+        &ctx,
+        "SELECT file_path FROM iceberg_files('src') ORDER BY file_path",
+    );
     ctx.execute_etl_sql("INSERT INTO src VALUES (3, 30, 8)")
         .unwrap();
 
@@ -109,11 +112,17 @@ fn historical_schema_and_partition_layout_survive_clone_expiry() {
     .unwrap();
     assert_eq!(query_rows(&ctx, "SELECT * FROM dst ORDER BY id"), rows);
     assert_eq!(
-        query_rows(&ctx, "SELECT file_path FROM dst.files ORDER BY file_path"),
+        query_rows(
+            &ctx,
+            "SELECT file_path FROM iceberg_files('dst') ORDER BY file_path"
+        ),
         files
     );
     assert_eq!(
-        query_rows(&ctx, "SELECT COUNT(DISTINCT spec_id) FROM dst.files"),
+        query_rows(
+            &ctx,
+            "SELECT COUNT(DISTINCT spec_id) FROM iceberg_files('dst')"
+        ),
         [[Int64(2)]]
     );
     let cloned = snapshot(&dst);

@@ -1,6 +1,6 @@
 # The runner supplies a private storage root for every execution mode.
 statement ok
-CREATE ICEBERG TABLE settings(id BIGINT NOT NULL ENCODING 'delta' COMPRESSION 'snappy', label VARCHAR ENCODING 'dictionary') LOCATION '{root}/settings'
+CREATE TABLE settings(id BIGINT NOT NULL ENCODING 'delta' COMPRESSION 'snappy', label VARCHAR ENCODING 'dictionary') USING iceberg LOCATION '{root}/settings'
 
 statement ok
 INSERT INTO settings VALUES (1, 'one'), (2, NULL)
@@ -9,7 +9,7 @@ statement ok
 INSERT INTO settings VALUES (3, 'three')
 
 statement ok
-OPTIMIZE TABLE settings (FORCE true, PROFILE compact_archive)
+OPTIMIZE TABLE settings WITH (FORCE true, PROFILE compact_archive)
 
 query IT nosort
 SELECT id, label FROM settings ORDER BY id
@@ -27,7 +27,7 @@ SELECT renamed, empty_value FROM typed
 7 NULL
 
 statement ok
-COPY (SELECT id, label FROM settings) TO '{root}/copied.parquet' ('encoding.id' = 'delta_binary_packed', compression.label = 'gzip')
+COPY (SELECT id, label FROM settings) TO '{root}/copied.parquet' WITH ('encoding.id' = 'delta_binary_packed', compression.label = 'gzip')
 
 query I nosort
 SELECT SUM(id) FROM read_parquet('{root}/copied.parquet')
@@ -35,22 +35,22 @@ SELECT SUM(id) FROM read_parquet('{root}/copied.parquet')
 6
 
 statement error InvalidSql Table-level 'encoding' is not supported
-COPY (SELECT 1 AS x) TO '{root}/bad.parquet' (encoding = 'plain')
+COPY (SELECT 1 AS x) TO '{root}/bad.parquet' WITH (encoding = 'plain')
 
 statement error InvalidSql
-CREATE ICEBERG TABLE wrong (x VARCHAR ENCODING 'delta') LOCATION '{root}/bad'
+CREATE TABLE wrong (x VARCHAR ENCODING 'delta') USING iceberg LOCATION '{root}/bad'
 
 statement error InvalidSql
 CREATE TABLE dup (x INT ENCODING 'delta') LOCATION '{root}/bad' WITH ('ENCODING.X' = 'plain') AS SELECT 1
 
 statement error InvalidSql
-COPY (SELECT 1 AS x) TO '{root}/bad.parquet' ('compression.z' = 'auto')
+COPY (SELECT 1 AS x) TO '{root}/bad.parquet' WITH ('compression.z' = 'auto')
 
 statement error InvalidSql
-COPY (SELECT 1 AS x) TO '{root}/bad.csv' ('encoding.x' = 'plain')
+COPY (SELECT 1 AS x) TO '{root}/bad.csv' WITH ('encoding.x' = 'plain')
 
 statement error InvalidSql
-COPY (SELECT 1 AS x) TO '{root}/bad.jsonl' ('compression.x' = 'auto')
+COPY (SELECT 1 AS x) TO '{root}/bad.jsonl' WITH ('compression.x' = 'auto')
 
 statement error InvalidSql TEMP tables do not support ENCODING/COMPRESSION
 CREATE TEMP TABLE bad (x INT COMPRESSION 'snappy') AS SELECT 1
@@ -62,7 +62,7 @@ statement error TypeMismatch
 CREATE TABLE bad (x INT NOT NULL) LOCATION '{root}/bad.jsonl' USING JSONL AS SELECT NULL
 
 statement ok
-COPY (SELECT CASE WHEN id % 4 = 0 THEN NULL WHEN id % 2 = 0 THEN 'long_group_key_B' ELSE 'long_group_key_A' END AS a, CASE WHEN id % 8 < 4 THEN 'x' ELSE 'y' END AS b FROM range(8192) t(id)) TO '{root}/dictionary_groups.parquet' ('encoding.a' = 'dictionary', 'encoding.b' = 'dictionary')
+COPY (SELECT CASE WHEN id % 4 = 0 THEN NULL WHEN id % 2 = 0 THEN 'long_group_key_B' ELSE 'long_group_key_A' END AS a, CASE WHEN id % 8 < 4 THEN 'x' ELSE 'y' END AS b FROM range(8192) t(id)) TO '{root}/dictionary_groups.parquet' WITH ('encoding.a' = 'dictionary', 'encoding.b' = 'dictionary')
 
 query TTI nosort
 SELECT a, b, COUNT(*) FROM read_parquet('{root}/dictionary_groups.parquet') GROUP BY a, b ORDER BY a NULLS FIRST, b
@@ -88,7 +88,7 @@ COPY (SELECT id, CASE WHEN id=0 THEN 'a' WHEN id=1 THEN 'g'
                      WHEN id=2 THEN REPEAT('x',8192) WHEN id=3 THEN REPEAT('z',8192)
                      WHEN id>=6 THEN '' ELSE NULL END AS v
       FROM range(8) t(id) ORDER BY id)
-TO '{root}/text_statistics.parquet' (row_group_rows=2, 'encoding.v'='dictionary')
+TO '{root}/text_statistics.parquet' WITH (row_group_rows=2, 'encoding.v'='dictionary')
 
 query IIII nosort
 SELECT COUNT(*), COUNT(v), LENGTH(MIN(v)), LENGTH(MAX(v))
@@ -121,7 +121,7 @@ SELECT COUNT(*) FROM read_parquet('{root}/text_statistics.parquet') WHERE v=''
 statement ok
 COPY (SELECT id, CASE WHEN id IN (2,3,5) THEN NULL ELSE 7+id*23 END AS reading
       FROM range(8) t(id) ORDER BY id)
-TO '{root}/int_statistics.parquet' (row_group_rows=2, 'encoding.reading'='plain')
+TO '{root}/int_statistics.parquet' WITH (row_group_rows=2, 'encoding.reading'='plain')
 
 query IIII nosort
 SELECT COUNT(*), COUNT(reading), MIN(reading), MAX(reading)
@@ -141,7 +141,7 @@ SELECT COUNT(*) FROM read_parquet('{root}/int_statistics.parquet') WHERE reading
 
 statement ok
 COPY (SELECT id FROM range(3) t(id) WHERE FALSE)
-TO '{root}/empty_result.parquet' (row_group_rows=2)
+TO '{root}/empty_result.parquet' WITH (row_group_rows=2)
 
 query III nosort
 SELECT COUNT(*), MIN(id), MAX(id) FROM read_parquet('{root}/empty_result.parquet')
@@ -158,7 +158,7 @@ COPY (
   (31, DATE '2017-01-01', CAST('NaN' AS DOUBLE)),
   (83, CAST(NULL AS DATE), CAST(NULL AS DOUBLE)),
   (89, CAST(NULL AS DATE), CAST(NULL AS DOUBLE))) q(k,d,x) ORDER BY k
-) TO '{root}/boundary_ranges.parquet' (row_group_rows=2)
+) TO '{root}/boundary_ranges.parquet' WITH (row_group_rows=2)
 
 query II nosort
 SELECT COUNT(*),SUM(k) FROM read_parquet('{root}/boundary_ranges.parquet') WHERE x>1e300

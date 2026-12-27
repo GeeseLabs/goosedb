@@ -68,7 +68,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
 
     let local_file = dir.path().join("export.bcol");
     let export_sql = format!(
-        "COPY (SELECT * FROM read_bcol('{input}')) TO '{}' (FORMAT bcol, label 'export')",
+        "COPY (SELECT * FROM read_bcol('{input}')) TO '{}' WITH (FORMAT bcol, label 'export')",
         local_file.display(),
     );
     assert_eq!(
@@ -87,7 +87,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
         vec![vec![json!(1024)]]
     );
     let explain = control.execute_sql(
-        &format!("EXPLAIN ANALYZE COPY (SELECT * FROM read_bcol('{input}') WHERE id < 7) TO '{}' (FORMAT bcol, OVERWRITE true)", local_file.display()),
+        &format!("EXPLAIN ANALYZE COPY (SELECT * FROM read_bcol('{input}') WHERE id < 7) TO '{}' WITH (FORMAT bcol, OVERWRITE true)", local_file.display()),
         Some(1),
     ).unwrap();
     assert!(explain.sink_summary.is_some());
@@ -108,7 +108,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
     );
     control
         .execute_sql(
-            &format!("COPY copied FROM '{input}' (FORMAT bcol, label 'import')"),
+            &format!("COPY copied FROM '{input}' WITH (FORMAT bcol, label 'import')"),
             None,
         )
         .unwrap();
@@ -162,7 +162,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
         let reply = control
             .execute_sql(
                 &format!(
-            "COPY (SELECT * FROM read_bcol('{input}')) TO '{}' (FORMAT bcol, label '{tag}')",
+            "COPY (SELECT * FROM read_bcol('{input}')) TO '{}' WITH (FORMAT bcol, label '{tag}')",
             location.display(),
         ),
                 None,
@@ -272,7 +272,7 @@ async fn explain_enforces_scan_budget_and_cross_overlay_reads_fresh_custom_data(
             target.display()
         ))
         .unwrap_err();
-    assert_eq!(explain_err.code, ErrorCode::InvalidSql);
+    assert_eq!(explain_err.code, ErrorCode::QuotaExceeded);
 
     let http_server = crate::common::TestHttpServer::start(control.clone()).await;
     let addr = http_server.addr;
@@ -319,7 +319,7 @@ async fn explain_enforces_scan_budget_and_cross_overlay_reads_fresh_custom_data(
     overlay_b
         .execute_sql(
             &format!(
-                "COPY (SELECT CAST(99 AS BIGINT) AS id) TO '{path}' (FORMAT bcol, OVERWRITE true)"
+                "COPY (SELECT CAST(99 AS BIGINT) AS id) TO '{path}' WITH (FORMAT bcol, OVERWRITE true)"
             ),
             None,
         )

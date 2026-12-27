@@ -235,7 +235,7 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
     }
 
     // 2. C session (`goose_session_*`): import external Arrow C Stream, join with local Parquet
-    //    (`read_parquet`) AND Iceberg (`iceberg_scan`), export joined Arrow C Stream!
+    //    (`read_parquet`) AND Iceberg (`read_iceberg`), export joined Arrow C Stream!
     let ext_schema = Schema::new(vec![
         Field::new("user_id", DataType::Int64, false),
         Field::new("multiplier", DataType::Int64, false),
@@ -282,7 +282,7 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
             "SELECT u.user_id, u.tier, w.multiplier, w.tag, COUNT(*) AS ev_cnt \
              FROM py_weights AS w \
              JOIN read_parquet('{}') AS u ON w.user_id = u.user_id \
-             JOIN iceberg_scan('{}') AS d ON d.user_id = u.user_id \
+             JOIN read_iceberg('{}') AS d ON d.user_id = u.user_id \
              GROUP BY u.user_id, u.tier, w.multiplier, w.tag \
              ORDER BY u.user_id",
             pq_path.display(),

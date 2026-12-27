@@ -376,7 +376,7 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
     let c3 = control.clone();
     let compact_report = tokio::task::spawn_blocking(move || {
         c3.execute_sql(
-            "OPTIMIZE TABLE ro_lake (MIN_FILE_SIZE '1MiB', TARGET_FILE_SIZE '4MiB')",
+            "OPTIMIZE TABLE ro_lake WITH (MIN_FILE_SIZE '1MiB', TARGET_FILE_SIZE '4MiB')",
             Some(1),
         )
     })

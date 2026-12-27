@@ -217,7 +217,7 @@ fn row_level_dml_requires_an_iceberg_table() {
         assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
         assert_eq!(
             error.message,
-            format!("Row-level {operation} is currently supported only on Iceberg tables"),
+            format!("Table 'files' (format 'parquet') does not support row-level {operation}"),
             "{sql}"
         );
     }

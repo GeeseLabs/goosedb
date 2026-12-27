@@ -71,7 +71,7 @@ pub(super) fn run_workload_c(
                JOIN ddate d ON l.lo_orderdate = d.d_datekey \
                JOIN customer c ON l.lo_custkey = c.c_custkey \
                WHERE d.d_year IN (1993, 1994, 1995)) \
-         TO '{}' (FORMAT PARQUET, PROFILE 'balanced', OVERWRITE TRUE, PARTITION_BY (d_year))",
+         TO '{}' WITH (FORMAT PARQUET, PROFILE 'balanced', OVERWRITE TRUE, PARTITION_BY (d_year))",
         part_dir.display()
     );
     let t0 = Instant::now();

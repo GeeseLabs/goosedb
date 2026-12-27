@@ -79,9 +79,7 @@ impl SessionContext {
             ));
         }
         match statement {
-            metadata @ (SqlStatement::ShowViews
-            | SqlStatement::ShowTables
-            | SqlStatement::DescribeTable { .. }) => {
+            metadata @ SqlStatement::DescribeTable { .. } => {
                 let (batches, schema) = self.metadata_batches(metadata, virtual_table_schema)?;
                 Ok(rows_output(batches, schema))
             }

@@ -136,16 +136,26 @@ fn alter_column(i: Grammar<'_>) -> Parsed<'_, AlterAction> {
         .parse(i)
 }
 
+/// Rejects the retired `TBLPROPERTIES` keyword after `SET` / `UNSET`.
+fn properties_keyword(i: Grammar<'_>) -> Parsed<'_, ()> {
+    if i.at("TBLPROPERTIES") {
+        return Err(nom::Err::Failure(
+            i.error("Use SET PROPERTIES (...) or UNSET PROPERTIES (...)"),
+        ));
+    }
+    match_text("PROPERTIES").map(drop).parse(i)
+}
+
 fn set_properties(i: Grammar<'_>) -> Parsed<'_, AlterAction> {
     let options = storage::options;
-    rule! {"SET" ~ ^"TBLPROPERTIES" ~ ^#options}
+    rule! {"SET" ~ #properties_keyword ~ ^#options}
         .map(|(_, _, options)| AlterAction::SetProperties(options))
         .parse(i)
 }
 
 fn unset_properties(i: Grammar<'_>) -> Parsed<'_, AlterAction> {
     let keys = enclosed_list("(", ")", spanned(storage::string), true);
-    rule! {"UNSET" ~ ^"TBLPROPERTIES" ~ ("IF" ~ ^"EXISTS")? ~ ^#keys}
+    rule! {"UNSET" ~ ^#properties_keyword ~ ("IF" ~ ^"EXISTS")? ~ ^#keys}
         .map(|(_, _, exists, keys)| AlterAction::UnsetProperties {
             keys,
             if_exists: exists.is_some(),

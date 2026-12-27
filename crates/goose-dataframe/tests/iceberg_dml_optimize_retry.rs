@@ -144,7 +144,7 @@ fn sql_dml_transparently_retries_pure_optimize_replace_but_rejects_data_conflict
             .unwrap();
     }
 
-    // 1. Intervening OPTIMIZE (pure physical `replace`) compacts all 6 files mid-UPDATE while
+    // 1. Intervening OPTIMIZE WITH (pure physical `replace`) compacts all 6 files mid-UPDATE while
     //    referencing a table function (`range(1, 2)`) stored in `adhoc_sources` (verifying retries
     //    preserve ad-hoc sources instead of failing with TableNotFound).
     let opt_calls = Arc::new(AtomicUsize::new(0));
@@ -231,7 +231,7 @@ fn sql_dml_transparently_retries_pure_optimize_replace_but_rejects_data_conflict
             Arc::clone(&trigger_schema),
             &[8],
             loc_str.clone(),
-            "OPTIMIZE items (DATA, FORCE)".to_owned(),
+            "OPTIMIZE items WITH (DATA, FORCE)".to_owned(),
             Arc::clone(&delete_calls),
         )),
     );
@@ -371,12 +371,12 @@ fn cancelled_optimize_preserves_snapshot() {
         sized.register_iceberg("items", &root, None).unwrap();
         let mut cancelled = sized.fork_for_direct_execution(Some(Arc::new(AtomicBool::new(true))));
         let err = cancelled
-            .execute_etl_sql("OPTIMIZE TABLE items (DATA, FORCE)")
+            .execute_etl_sql("OPTIMIZE TABLE items WITH (DATA, FORCE)")
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Cancelled, "{err}");
         assert_eq!(snapshot(), before);
     }
-    ctx.execute_etl_sql("OPTIMIZE TABLE items (DATA, FORCE)")
+    ctx.execute_etl_sql("OPTIMIZE TABLE items WITH (DATA, FORCE)")
         .unwrap();
     assert_ne!(snapshot(), before);
 }

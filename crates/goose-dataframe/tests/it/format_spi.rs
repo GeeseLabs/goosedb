@@ -153,7 +153,7 @@ impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
             ));
         }
         let sql = format!(
-            "COPY ({}) TO '{}' ({opts})",
+            "COPY ({}) TO '{}' WITH ({opts})",
             self.sql,
             path.replace('\'', "''")
         );
@@ -448,7 +448,7 @@ fn sql_custom_scan_copy_and_ctas_preserve_format_options() {
     );
 
     ctx.fixture_output(&format!(
-        "COPY (SELECT * FROM read_bcol('{source}')) TO '{copy}' (FORMAT bcol, write_label 'copy')"
+        "COPY (SELECT * FROM read_bcol('{source}')) TO '{copy}' WITH (FORMAT bcol, write_label 'copy')"
     ))
     .unwrap();
     assert_eq!(
@@ -471,7 +471,7 @@ fn sql_custom_scan_copy_and_ctas_preserve_format_options() {
     );
     ctx.execute_etl_sql(&format!("CREATE TABLE archive USING bcol LOCATION '{target}' AS SELECT * FROM read_bcol('{source}') WHERE id < 2")).unwrap();
     ctx.execute_etl_sql(&format!(
-        "COPY archive FROM '{copy}' (FORMAT bcol, read_label 'copy source')"
+        "COPY archive FROM '{copy}' WITH (FORMAT bcol, read_label 'copy source')"
     ))
     .unwrap();
     assert_eq!(
@@ -531,7 +531,7 @@ fn builtin_write_format_and_same_session_overwrite_observe_fresh_rows() {
     session
         .query(
             &format!(
-                "COPY (SELECT CAST(11 AS BIGINT) AS id) TO '{}' (FORMAT bcol, OVERWRITE true)",
+                "COPY (SELECT CAST(11 AS BIGINT) AS id) TO '{}' WITH (FORMAT bcol, OVERWRITE true)",
                 custom.display()
             ),
             &[],
@@ -701,7 +701,7 @@ fn custom_ddl_guards_external_if_not_exists_adhoc_explain_and_option_bounds() {
         .unwrap();
 
     ctx.fixture_output(&format!(
-        "COPY (SELECT CAST(42 AS BIGINT) AS id) TO '{}' (FORMAT bcol)",
+        "COPY (SELECT CAST(42 AS BIGINT) AS id) TO '{}' WITH (FORMAT bcol)",
         existing.display()
     ))
     .unwrap();
@@ -785,7 +785,7 @@ fn custom_ddl_guards_external_if_not_exists_adhoc_explain_and_option_bounds() {
         existing.display()
     ));
     query(format!(
-        "COPY (SELECT id FROM (VALUES (1), (2), (3)) AS v(id)) TO '{}' (FORMAT bcol, OVERWRITE true)",
+        "COPY (SELECT id FROM (VALUES (1), (2), (3)) AS v(id)) TO '{}' WITH (FORMAT bcol, OVERWRITE true)",
         existing.display()
     ));
     assert_eq!(
@@ -815,7 +815,7 @@ fn custom_ddl_guards_external_if_not_exists_adhoc_explain_and_option_bounds() {
     let oversized = "x".repeat(goose_ir::SinkOptions::MAX_FORMAT_OPTION_VALUE_BYTES + 1);
     assert_eq!(
         ctx.fixture_output(&format!(
-            "COPY (SELECT CAST(1 AS BIGINT) AS id) TO '{}' (FORMAT bcol, meta '{oversized}')",
+            "COPY (SELECT CAST(1 AS BIGINT) AS id) TO '{}' WITH (FORMAT bcol, meta '{oversized}')",
             dir.path().join("oversized.bcol").display()
         ))
         .unwrap_err()

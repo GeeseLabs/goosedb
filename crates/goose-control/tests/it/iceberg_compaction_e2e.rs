@@ -178,7 +178,7 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     let http_server = crate::common::TestHttpServer::start(control.clone()).await;
     let base = http_server.url();
     let body = serde_json::to_vec(&json!({
-        "sql": "OPTIMIZE TABLE sales (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, REMOVE_ORPHANS, RETAIN_LAST 1, SORT_BY 'id', PROFILE balanced)"
+        "sql": "OPTIMIZE TABLE sales WITH (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, REMOVE_ORPHANS, RETAIN_LAST 1, SORT_BY 'id', PROFILE balanced)"
     })).unwrap();
     let auth = String::from("Bearer maintenance-client");
     let resp = http_request(
@@ -336,7 +336,10 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     }
     let files = |control: &ControlPlane| {
         control
-            .execute_sql("SELECT COUNT(*) FROM lake.default.orders.files", Some(1))
+            .execute_sql(
+                "SELECT COUNT(*) FROM iceberg_files('lake.default.orders')",
+                Some(1),
+            )
             .unwrap()
             .rows[0][0]
             .clone()
@@ -344,7 +347,7 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     assert_eq!(files(&control), json!(3));
 
     let optimized = control
-        .execute_sql("OPTIMIZE TABLE orders (DATA, FORCE)", Some(10))
+        .execute_sql("OPTIMIZE TABLE orders WITH (DATA, FORCE)", Some(10))
         .unwrap();
     assert_eq!(optimized.total_rows, 1, "{:?}", optimized.rows);
     assert_eq!(files(&control), json!(1));
@@ -365,14 +368,14 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
         .execute_etl_sql("INSERT INTO orders VALUES (4)")
         .unwrap();
     session
-        .execute_etl_sql("OPTIMIZE TABLE lake.default.orders (DATA, FORCE)")
+        .execute_etl_sql("OPTIMIZE TABLE lake.default.orders WITH (DATA, FORCE)")
         .unwrap();
     assert_eq!(files(&control), json!(1));
 
     // The other maintenance actions run on the same table.
     control
         .execute_sql(
-            "OPTIMIZE TABLE orders (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, RETAIN_LAST 1, FORCE)",
+            "OPTIMIZE TABLE orders WITH (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, RETAIN_LAST 1, FORCE)",
             Some(10),
         )
         .unwrap();
@@ -501,8 +504,9 @@ read_only = false
         run_sql(&format!("INSERT INTO items VALUES ({id})"));
     }
     let snapshot_count =
-        || run_sql("SELECT COUNT(*) FROM lake.default.items.snapshots")[0][0].clone();
-    let file_count = || run_sql("SELECT COUNT(*) FROM lake.default.items.files")[0][0].clone();
+        || run_sql("SELECT COUNT(*) FROM iceberg_snapshots('lake.default.items')")[0][0].clone();
+    let file_count =
+        || run_sql("SELECT COUNT(*) FROM iceberg_files('lake.default.items')")[0][0].clone();
     let before_snaps = snapshot_count();
     assert_eq!(file_count(), ScalarValue::Int64(3));
 
@@ -524,7 +528,7 @@ read_only = false
         let cancel_session = Arc::clone(&session);
         let optimize = tokio::task::spawn_blocking(move || {
             session
-                .query("OPTIMIZE TABLE items (DATA, FORCE)", &[])
+                .query("OPTIMIZE TABLE items WITH (DATA, FORCE)", &[])
                 .map(|_| ())
         });
         put.wait().await;
@@ -537,7 +541,7 @@ read_only = false
     }
 
     // A fresh uncancelled OPTIMIZE succeeds cleanly on the untouched snapshot.
-    run_sql("OPTIMIZE TABLE items (DATA, FORCE)");
+    run_sql("OPTIMIZE TABLE items WITH (DATA, FORCE)");
     assert_eq!(file_count(), ScalarValue::Int64(1));
 
     shutdown.request_shutdown();

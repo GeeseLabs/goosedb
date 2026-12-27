@@ -84,14 +84,18 @@ impl SqlBinder<'_> {
         let target = self.resolve_insert_target(&table_name)?;
         if target.format != SinkFormat::Iceberg {
             exn::bail!(SqlError::invalid_sql(format!(
-                "Row-level {op_name} is currently supported only on Iceberg tables"
+                "Table '{table_name}' (format '{}') does not support row-level {op_name}",
+                target.format.as_str()
             )));
         }
         let base_schema = self
             .provider
             .table_schema_checked(&table_name)?
             .ok_or_else(|| {
-                SqlError::table_not_found(self.provider.missing_table_message(&table_name))
+                SqlError::table_not_found(crate::IcebergMetadataTable::attach_lookup_hint(
+                    self.provider.missing_table_message(&table_name),
+                    &table_name,
+                ))
             })?;
         let visible_len = base_schema.len();
         let mut suffix = 0usize;
@@ -1045,7 +1049,10 @@ impl SqlBinder<'_> {
             return Ok(target);
         }
         exn::bail!(SqlError::table_not_found(
-            self.provider.missing_table_message(name)
+            crate::IcebergMetadataTable::attach_lookup_hint(
+                self.provider.missing_table_message(name),
+                name,
+            )
         ));
     }
 

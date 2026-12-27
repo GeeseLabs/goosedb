@@ -347,151 +347,88 @@ impl SessionContext {
         Ok(grants.with_location_policy(self.location_policy().clone()))
     }
 
-    pub(super) fn read_context_statement(
+    /// Validates the target catalog and optional schema of a `SHOW` statement without querying
+    /// remote services during schema-only planning.
+    #[doc(hidden)]
+    pub fn resolve_show_scope_for_control(
         &self,
-        statement: &ContextStatement,
-    ) -> exn::Result<SqlOutput, DataFrameError> {
-        let schema = goose_sql::context_statement_result_schema(statement);
-        let rows = match statement {
-            ContextStatement::ShowRecursionDepth => {
-                vec![vec![ScalarValue::UInt64(
-                    self.config.max_recursion_iterations,
-                )]]
-            }
-            ContextStatement::ShowSandbox => self.sandbox_rows(),
-            ContextStatement::ShowDatabases => {
-                let mut rows: Vec<Vec<ScalarValue>> = self
-                    .runtime
-                    .mounts
-                    .catalogs()
-                    .filter(|mount| self.visible_mount(mount))
-                    .map(|mount| {
-                        vec![
-                            ScalarValue::Utf8(mount.alias.clone()),
-                            ScalarValue::Utf8(mount.kind.as_str().to_owned()),
-                            ScalarValue::Utf8(mount.public_source()),
-                            ScalarValue::Boolean(mount.read_only),
-                            ScalarValue::Boolean(
-                                self.runtime.database.as_ref() == Some(&mount.alias),
-                            ),
-                        ]
-                    })
-                    .collect();
-                if self.runtime.mounts.resolve("memory").is_none() {
-                    rows.push(vec![
-                        ScalarValue::Utf8("memory".into()),
-                        ScalarValue::Utf8("memory".into()),
-                        ScalarValue::Utf8("memory://".into()),
-                        ScalarValue::Boolean(self.is_read_only()),
-                        ScalarValue::Boolean(self.runtime.database.is_none()),
-                    ]);
-                    rows.sort_by(|a, b| match (&a[0], &b[0]) {
-                        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.cmp(y),
-                        _ => std::cmp::Ordering::Equal,
-                    });
-                }
-                rows
-            }
-            ContextStatement::ShowSchemas { database } => self
-                .catalog_schemas(database.as_deref())?
-                .into_iter()
-                .map(|(catalog, namespace)| {
-                    vec![ScalarValue::Utf8(catalog), ScalarValue::Utf8(namespace)]
-                })
-                .collect(),
-            ContextStatement::ShowViewsFrom {
-                database,
-                namespace,
-            } if database.eq_ignore_ascii_case("memory")
-                && self.runtime.mounts.resolve(database).is_none() =>
-            {
-                if let Some(ns) = namespace.as_deref()
-                    && !ns.eq_ignore_ascii_case("default")
-                {
-                    exn::bail!(DataFrameError::invalid_sql(format!(
-                        "Unknown schema '{ns}' in catalog 'memory'"
-                    )));
-                }
-                let mut names: Vec<&String> = self
-                    .views()
-                    .map(|(name, _)| name)
-                    .filter(|name| self.visible_table(name))
-                    .collect();
-                names.sort();
-                names
-                    .into_iter()
-                    .map(|name| {
-                        vec![
-                            ScalarValue::Utf8(name.clone()),
-                            ScalarValue::Utf8("default".into()),
-                        ]
-                    })
-                    .collect()
-            }
-            ContextStatement::ShowViewsFrom {
-                database,
-                namespace,
-            } => self
-                .list_sql_views(database, namespace.as_deref())?
-                .into_iter()
-                .map(|(name, ns)| {
-                    vec![
-                        ScalarValue::Utf8(name),
-                        ScalarValue::Utf8(ns.replace('\x1f', ".")),
-                    ]
-                })
-                .collect(),
-            ContextStatement::ShowTablesFrom {
-                database,
-                namespace,
-            } if database.eq_ignore_ascii_case("memory")
-                && self.runtime.mounts.resolve(database).is_none() =>
-            {
-                if let Some(ns) = namespace.as_deref()
-                    && !ns.eq_ignore_ascii_case("default")
-                {
-                    exn::bail!(DataFrameError::invalid_sql(format!(
-                        "Unknown schema '{ns}' in catalog 'memory'"
-                    )));
-                }
-                let registered = self.registered_catalog();
-                let mut names: Vec<&String> = registered
-                    .keys()
-                    .filter(|name| self.is_memory_catalog_table(name))
-                    .chain(self.views().map(|(name, _)| name))
-                    .filter(|name| self.visible_table(name))
-                    .collect();
-                names.sort();
-                names.dedup();
-                names
-                    .into_iter()
-                    .map(|name| {
-                        vec![
-                            ScalarValue::Utf8(name.clone()),
-                            ScalarValue::Utf8("default".into()),
-                        ]
-                    })
-                    .collect()
-            }
-            ContextStatement::ShowTablesFrom {
-                database,
-                namespace,
-            } => self
-                .list_mounted_tables(database, namespace.as_deref())
-                .map_err(DataFrameError::from_io)?
-                .into_iter()
-                .map(|(name, namespace)| {
-                    vec![
-                        ScalarValue::Utf8(name),
-                        ScalarValue::Utf8(namespace.replace('\x1f', ".")),
-                    ]
-                })
-                .collect(),
-            _ => exn::bail!(DataFrameError::invalid_sql(
-                "Session statement requires a mutable SQL session"
-            )),
+        catalog: Option<&str>,
+        schema: Option<&str>,
+        default_to_session: bool,
+    ) -> exn::Result<(Option<String>, Option<String>), goose_sql::SqlError> {
+        let (cat, ns) = match catalog {
+            Some(c) => (Some(c), schema),
+            None if default_to_session => (
+                Some(self.runtime.database().unwrap_or("memory")),
+                self.runtime.namespace(),
+            ),
+            None => (None, None),
         };
-        context_rows(schema, rows)
+        let Some(c) = cat else {
+            return Ok((None, None));
+        };
+        if c.eq_ignore_ascii_case("memory") && self.runtime.mounts.resolve(c).is_none() {
+            if let Some(s) = ns
+                && !s.eq_ignore_ascii_case("default")
+            {
+                exn::bail!(goose_sql::SqlError::invalid_sql(format!(
+                    "Unknown schema '{s}' in catalog 'memory'"
+                )));
+            }
+            return Ok((Some("memory".to_owned()), ns.map(|_| "default".to_owned())));
+        }
+        let Some(mount) = self
+            .runtime
+            .mounts
+            .resolve(c)
+            .filter(|m| self.visible_mount(m))
+        else {
+            exn::bail!(goose_sql::SqlError::invalid_sql(format!(
+                "Unknown catalog '{c}'"
+            )));
+        };
+        mount
+            .check_caller(self.caller.as_ref())
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        if mount.kind == MountKind::Sample
+            && mount.sample().is_none()
+            && let Some(s) = ns
+        {
+            goose_sample::SampleDataset::parse(s)
+                .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        }
+        Ok((Some(mount.alias.clone()), ns.map(str::to_owned)))
+    }
+
+    /// Resolves a visible relation name to `[catalog_name, schema_name, table_name]` for
+    /// `SHOW PROPERTIES FROM <relation>`.
+    #[doc(hidden)]
+    pub fn relation_identity_for_control(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<[String; 3]>, goose_sql::SqlError> {
+        use goose_sql::SchemaProvider;
+        if self.table_schema_checked(name)?.is_none() {
+            return Ok(None);
+        }
+        if self.view_schema(name).is_none()
+            && !(self.registered_source(name).is_some() && self.is_memory_catalog_table(name))
+            && let Some((mount, namespace, table)) = self.runtime_mount_for_table(name)
+        {
+            let schema = namespace
+                .map(|ns| ns.replace('\x1f', "."))
+                .unwrap_or_else(|| "default".to_owned());
+            return Ok(Some([mount.alias.clone(), schema, table.to_owned()]));
+        }
+        let leaf = name
+            .strip_prefix("memory.default.")
+            .or_else(|| name.strip_prefix("default."))
+            .unwrap_or(name);
+        Ok(Some([
+            "memory".to_owned(),
+            "default".to_owned(),
+            leaf.to_owned(),
+        ]))
     }
 
     /// Resolve the writable catalog and identifier without registering a table.
@@ -553,11 +490,12 @@ impl SessionContext {
                 self.set_max_recursion_depth(
                     limit.unwrap_or(goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS),
                 );
-                self.read_context_statement(&ContextStatement::ShowRecursionDepth)
+                context_rows(schema, self.setting_rows("max_recursion_depth"))
             }
             ContextStatement::SetSandbox(update) => {
+                let name = goose_sql::sandbox_descriptor(update.setting()).name;
                 self.apply_sandbox_update(update)?;
-                self.read_context_statement(&ContextStatement::ShowSandbox)
+                context_rows(schema, self.setting_rows(name))
             }
             ContextStatement::Use {
                 database,
@@ -648,7 +586,6 @@ impl SessionContext {
                 target,
                 options,
             } => self.optimize_context(kind, target, options, schema),
-            statement => self.read_context_statement(&statement),
         }
     }
 

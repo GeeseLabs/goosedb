@@ -767,7 +767,7 @@ fn split_sum_narrows_after_join_and_regrouping() {
     ] {
         ctx.execute_etl_sql(&format!(
             "COPY (SELECT {cols} FROM generate_series(0,1999) q(i))
-             TO '{root}/{name}.parquet' (FORMAT PARQUET)"
+             TO '{root}/{name}.parquet' WITH (FORMAT PARQUET)"
         ))
         .unwrap();
     }

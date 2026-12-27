@@ -136,15 +136,25 @@ pub(super) fn options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
     enclosed_list("(", ")", option, true)(i)
 }
 
+/// Optional trailing `WITH (...)` options of `COPY` and `OPTIMIZE`. A bare parenthesized
+/// list is rejected so every statement spells options the same way.
+pub(super) fn with_options(i: Grammar<'_>) -> Parsed<'_, Vec<SqlOption>> {
+    if i.at("(") {
+        return Err(nom::Err::Failure(
+            i.error("Specify options with WITH (...)"),
+        ));
+    }
+    rule! {("WITH" ~ ^#options)?}
+        .map(|opts| opts.map(|(_, opts)| opts).unwrap_or_default())
+        .parse(i)
+}
+
 pub(super) fn copy(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let query = query::query;
     let subquery = rule! {"(" ~ ^#query ~ ^")"}.map(|(_, q, _)| CopySource::Query(Box::new(q)));
     let table = name.map(CopySource::Table);
     let source = rule! {#subquery | #table};
-    let opts = || {
-        let with = rule! {"WITH" ~ ^#options}.map(|(_, o)| o);
-        rule! {(#with | #options)?}.map(Option::unwrap_or_default)
-    };
+    let opts = || with_options;
     let path = || spanned(string);
     let from = rule! {#name ~ "FROM" ~ ^#path() ~ #opts()}.map(|(name, _, location, options)| {
         Statement::CopyFrom(Box::new(ParsedCopyFrom {
@@ -349,10 +359,14 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         (false, Some(_)) => CreateConflict::Ignore,
         (false, None) => CreateConflict::Error,
     };
-    if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
+    if let Some(token) = storage {
         return Err(nom::Err::Failure(SyntaxError::at_span(
             token.span,
-            "CREATE EXTERNAL TABLE is not supported; configure a Goosefile.toml [tables] entry, REGISTER TABLE ... USING ICEBERG LOCATION ..., CREATE VIEW, or read_<format>(...)",
+            if token.word("ICEBERG") {
+                "CREATE ICEBERG TABLE is not supported; use CREATE TABLE ... USING iceberg"
+            } else {
+                "CREATE EXTERNAL TABLE is not supported; configure a Goosefile.toml [tables] entry, REGISTER TABLE ... USING iceberg LOCATION ..., CREATE VIEW, or read_<format>(...)"
+            },
         )));
     }
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);
@@ -444,7 +458,6 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
             partition_columns: partitions,
             storage_span,
             options,
-            iceberg: storage.is_some(),
             column_overrides,
             conflict,
         })),

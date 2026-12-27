@@ -475,7 +475,7 @@ class DatabaseTest(unittest.TestCase):
             path = root / "input.parquet"
             with goose.connect() as db:
                 db.sql(f"COPY (SELECT i FROM generate_series(1,40000) AS s(i)) "
-                       f"TO '{path}' (FORMAT PARQUET)").fetchall()
+                       f"TO '{path}' WITH (FORMAT PARQUET)").fetchall()
             query = "SELECT MEDIAN(i) FROM read_parquet($path)"
             params = {"path": str(path)}
             with goose.connect(memory_limit_bytes=256 * 1024, num_threads=1) as db:

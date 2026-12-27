@@ -1285,58 +1285,58 @@ fn common_table_expressions_scope_and_recurse() {
 fn statements_with_invalid_targets_or_options_return_structured_errors() {
     for (sql, needle) in [
         (
-            "COPY t TO 'out.csv' (FORMAT CSV, FORMAT PARQUET)",
+            "COPY t TO 'out.csv' WITH (FORMAT CSV, FORMAT PARQUET)",
             "Duplicate COPY option 'format'",
         ),
         (
-            "COPY t TO 'out.parquet' (COMPRESSION 'zstd', compression 'snappy')",
+            "COPY t TO 'out.parquet' WITH (COMPRESSION 'zstd', compression 'snappy')",
             "Duplicate COPY option 'compression'",
         ),
         (
-            "COPY t TO 'out.parquet' (PATH 'a', LOCATION 'b')",
+            "COPY t TO 'out.parquet' WITH (PATH 'a', LOCATION 'b')",
             "Duplicate COPY option 'location'",
         ),
         (
-            "COPY t TO 'out.parquet' (OVERWRITE TRUE, OVERWRITE FALSE)",
+            "COPY t TO 'out.parquet' WITH (OVERWRITE TRUE, OVERWRITE FALSE)",
             "Duplicate COPY option 'overwrite'",
         ),
         (
-            "COPY t TO 'out.parquet' (MODE 'overwrite')",
+            "COPY t TO 'out.parquet' WITH (MODE 'overwrite')",
             "Unsupported COPY option 'mode'; use 'overwrite'",
         ),
         (
-            "COPY t TO 'out.parquet' (PARTITION_BY (a), PARTITION_BY (b))",
+            "COPY t TO 'out.parquet' WITH (PARTITION_BY (a), PARTITION_BY (b))",
             "Duplicate COPY option 'partition_by'",
         ),
         (
-            "COPY t TO 'out.parquet' (FOO 1, foo 2)",
+            "COPY t TO 'out.parquet' WITH (FOO 1, foo 2)",
             "Duplicate COPY option 'foo'",
         ),
         (
-            "COPY t TO 'out.parquet' (PARTITION_BY (zz))",
+            "COPY t TO 'out.parquet' WITH (PARTITION_BY (zz))",
             "PARTITION_BY column 'zz' not found",
         ),
         (
-            "COPY t TO 'out.csv' (FOO 1)",
+            "COPY t TO 'out.csv' WITH (FOO 1)",
             "Unsupported COPY option 'foo'",
         ),
         (
-            "COPY t TO 'out.csv' (FORMAT 'nonexistent')",
+            "COPY t TO 'out.csv' WITH (FORMAT 'nonexistent')",
             "Unregistered format driver",
         ),
         ("COPY t TO ''", "COPY path cannot be empty"),
         ("COPY t FROM ''", "COPY path cannot be empty"),
         ("COPY t FROM 'in.unknown'", "could not infer file format"),
         (
-            "COPY t FROM 'in.csv' (delim ',')",
+            "COPY t FROM 'in.csv' WITH (delim ',')",
             "Unsupported COPY FROM option 'delim'; use 'delimiter'",
         ),
         (
-            "COPY t FROM 'in.csv' (sep ',')",
+            "COPY t FROM 'in.csv' WITH (sep ',')",
             "Unsupported COPY FROM option 'sep'; use 'delimiter'",
         ),
         (
-            "COPY t FROM 'in.parquet' (mode 'overwrite')",
+            "COPY t FROM 'in.parquet' WITH (mode 'overwrite')",
             "Unsupported COPY FROM option 'mode'; use 'overwrite'",
         ),
         (
@@ -1373,8 +1373,8 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "Duplicate CREATE TABLE option 'format'",
         ),
         (
-            "CREATE ICEBERG TABLE x (a INT) WITH (format = 'parquet')",
-            "Duplicate CREATE TABLE option 'format'",
+            "CREATE ICEBERG TABLE x (a INT)",
+            "CREATE ICEBERG TABLE is not supported; use CREATE TABLE ... USING iceberg",
         ),
         (
             "CREATE TABLE x (a INT) WITH (a = 1, a = 2)",
@@ -1473,8 +1473,8 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         assert_ne!(error.code, ErrorCode::Internal, "{sql}");
     }
     for sql in [
-        "COPY t TO 'out.parquet' (PARTITION_BY (a))",
-        "COPY t TO 'out.csv' (FORMAT CSV)",
+        "COPY t TO 'out.parquet' WITH (PARTITION_BY (a))",
+        "COPY t TO 'out.csv' WITH (FORMAT CSV)",
         "CREATE TABLE x (a INT) LOCATION '/tmp/x'",
         "CREATE TEMP TABLE IF NOT EXISTS t (a INT)",
         "CREATE OR REPLACE TEMP TABLE t (a INT)",
@@ -1508,7 +1508,7 @@ const CORPUS: &[&str] = &[
     "VALUES (1, 'a'), (2, NULL), (3, $t$c$t$)",
     "CREATE OR REPLACE TABLE x (a INT, b VARCHAR, c DECIMAL(9, 3)) PARTITION BY (a) WITH (format_version = 2)",
     "CREATE TEMP TABLE x AS SELECT a, b FROM t WHERE a > 0",
-    "COPY (SELECT a, b FROM t) TO 'out.parquet' (FORMAT PARQUET, PARTITION_BY (a), COMPRESSION 'zstd')",
+    "COPY (SELECT a, b FROM t) TO 'out.parquet' WITH (FORMAT PARQUET, PARTITION_BY (a), COMPRESSION 'zstd')",
     "INSERT INTO t (a, b) SELECT a, 'x' FROM u",
     "EXPLAIN ANALYZE SELECT a FROM t ORDER BY a",
     "DESCRIBE TABLE t",

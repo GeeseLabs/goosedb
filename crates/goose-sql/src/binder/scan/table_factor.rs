@@ -398,7 +398,13 @@ impl SqlBinder<'_> {
         let schema = self
             .provider
             .table_scan_schema_checked(&name)?
-            .ok_or_else(|| SqlError::table_not_found(self.provider.missing_table_message(&name)))?;
+            .or_else(|| crate::binder::show::system_table_schema(&name))
+            .ok_or_else(|| {
+                SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
+                    self.provider.missing_table_message(&name),
+                    &name,
+                ))
+            })?;
         Self::bind_scan(name, schema, visible_len, alias, qualifier)
     }
 
@@ -547,7 +553,7 @@ impl SqlBinder<'_> {
             ast::TableVersion::Version(_) => {
                 let value = registry.eval_constant_expr(&bound).ok_or_else(|| {
                     SqlError::invalid_sql(
-                        "VERSION AS OF requires a constant non-negative integer snapshot ID",
+                        "AT (VERSION => ...) requires a constant non-negative integer snapshot ID",
                     )
                     .with_span(span)
                 })?;
@@ -566,7 +572,7 @@ impl SqlBinder<'_> {
                     _ => {
                         exn::bail!(
                             SqlError::invalid_sql(
-                                "VERSION AS OF requires a constant non-negative integer snapshot ID"
+                                "AT (VERSION => ...) requires a constant non-negative integer snapshot ID"
                             )
                             .with_span(span)
                         );
@@ -585,7 +591,7 @@ impl SqlBinder<'_> {
             ast::TableVersion::Timestamp(_) => {
                 let value = registry.eval_constant_expr(&bound).ok_or_else(|| {
                     SqlError::invalid_sql(
-                        "TIMESTAMP AS OF requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string",
+                        "AT (TIMESTAMP => ...) requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string",
                     )
                     .with_span(span)
                 })?;
@@ -593,14 +599,15 @@ impl SqlBinder<'_> {
                     ScalarValue::TimestampMicros(us) => us.div_euclid(1_000),
                     ScalarValue::Date32(days) => {
                         i64::from(days).checked_mul(86_400_000).ok_or_else(|| {
-                            SqlError::overflow("TIMESTAMP AS OF date exceeds range").with_span(span)
+                            SqlError::overflow("AT (TIMESTAMP => ...) date exceeds range")
+                                .with_span(span)
                         })?
                     }
                     ScalarValue::Utf8(raw) => {
                         let us = goose_function::temporal::parse_timestamp_literal(&raw)
                             .ok_or_else(|| {
                                 SqlError::invalid_sql(format!(
-                                    "Invalid TIMESTAMP AS OF literal '{raw}'"
+                                    "Invalid AT (TIMESTAMP => ...) literal '{raw}'"
                                 ))
                                 .with_span(span)
                             })?;
@@ -609,7 +616,7 @@ impl SqlBinder<'_> {
                     _ => {
                         exn::bail!(
                             SqlError::invalid_sql(
-                                "TIMESTAMP AS OF requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string"
+                                "AT (TIMESTAMP => ...) requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string"
                             )
                             .with_span(span)
                         );
@@ -705,15 +712,30 @@ impl SqlBinder<'_> {
             let time_travel = self.bind_table_version(version)?;
             if let Some(table_args) = args {
                 let func_name = object_name_str(name).to_ascii_lowercase();
-                if !matches!(func_name.as_str(), "read_iceberg" | "iceberg_scan") {
+                if matches!(func_name.as_str(), "range" | "generate_series")
+                    || sample::is_sample_table_function(&func_name)
+                {
                     exn::bail!(
-                        SqlError::invalid_sql(
-                            "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table"
-                        )
+                        SqlError::invalid_sql(format!(
+                            "Table '{func_name}' (format 'table_function') does not support time travel (AT)"
+                        ))
                         .with_span(version.expr().span)
                     );
                 }
                 let mut spec = bind_file_table_function(self, &func_name, table_args)?;
+                if func_name != "read_iceberg" {
+                    let fmt = match &spec {
+                        TableFunctionSpec::File { format, .. } => format.as_str(),
+                        TableFunctionSpec::CustomFormat { driver, .. } => driver.as_str(),
+                        _ => "table_function",
+                    };
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Table '{func_name}' (format '{fmt}') does not support time travel (AT)"
+                        ))
+                        .with_span(version.expr().span)
+                    );
+                }
                 if let TableFunctionSpec::File {
                     time_travel: existing,
                     ..
@@ -762,35 +784,16 @@ impl SqlBinder<'_> {
                 );
             }
             if let [part] = ident_parts(name).as_slice()
-                && self.resolve_cte(*part)?.is_some()
+                && let Some((cte_name, _, _)) = self.resolve_cte(*part)?
             {
                 exn::bail!(
-                    SqlError::invalid_sql(
-                        "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table"
-                    )
+                    SqlError::invalid_sql(format!(
+                        "Table '{cte_name}' (format 'cte') does not support time travel (AT)"
+                    ))
                     .with_span(version.expr().span)
                 );
             }
             let table = self.resolve_table_reference(name)?;
-            if name.0.len() >= 2
-                && self.provider.table_schema_checked(&table)?.is_none()
-                && let Some(last) = name.0.last()
-                && IcebergMetadataTable::parse(&declared_name(last)).is_some()
-            {
-                let parent_name = ast::ObjectName(name.0[..name.0.len() - 1].to_vec());
-                let parent_raw = object_name_str(&parent_name);
-                let parent_lower = fold_unquoted_parts(&parent_name);
-                for candidate in relation_candidates(&parent_raw, &parent_lower) {
-                    if self.provider.table_schema_checked(candidate)?.is_some() {
-                        exn::bail!(
-                            SqlError::invalid_sql(
-                                "Time travel (VERSION AS OF / TIMESTAMP AS OF) is not supported on Iceberg metadata tables"
-                            )
-                            .with_span(version.expr().span)
-                        );
-                    }
-                }
-            }
             let spec = TableFunctionSpec::IcebergSnapshot {
                 table: table.clone(),
                 time_travel,
@@ -799,7 +802,10 @@ impl SqlBinder<'_> {
                 .provider
                 .resolve_table_function(&spec)?
                 .ok_or_else(|| {
-                    SqlError::table_not_found(self.provider.missing_table_message(&table))
+                    SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
+                        self.provider.missing_table_message(&table),
+                        &table,
+                    ))
                 })?;
             let folded = table != object_name_str(name);
             if folded {
@@ -891,7 +897,10 @@ impl SqlBinder<'_> {
                         self.provider
                             .table_schema_checked(&location)?
                             .ok_or_else(|| {
-                                SqlError::table_not_found(format!("Table '{raw_name}' not found"))
+                                SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
+                                    format!("Table '{raw_name}' not found"),
+                                    &location,
+                                ))
                             })?;
                     return self.bind_source_scan(location, schema.len(), alias.as_ref(), raw_name);
                 }
@@ -926,62 +935,26 @@ impl SqlBinder<'_> {
                 self.provider.validate_source_read()?;
                 let mut resolved = None;
                 for candidate in relation_candidates(&raw_name, &lower) {
-                    if let Some(schema) = self.provider.table_schema_checked(candidate)? {
+                    if let Some(schema) = self
+                        .provider
+                        .table_schema_checked(candidate)?
+                        .or_else(|| crate::binder::show::system_table_schema(candidate))
+                    {
                         resolved = Some((candidate.to_owned(), schema));
                         break;
                     }
                 }
                 let Some((resolved_name, schema)) = resolved else {
-                    if name.0.len() >= 2
-                        && let Some(last) = name.0.last()
-                        && let Some(metadata_table) =
-                            IcebergMetadataTable::parse(&declared_name(last))
-                    {
-                        let parent_name = ast::ObjectName(name.0[..name.0.len() - 1].to_vec());
-                        let parent_parts = ident_parts(&parent_name);
-                        if let [part] = parent_parts.as_slice()
-                            && self.resolve_cte(*part)?.is_some()
-                        {
-                            exn::bail!(SqlError::invalid_sql(format!(
-                                "Iceberg metadata table '{metadata_table}' requires a named Iceberg table"
-                            )));
-                        }
-                        let parent_raw = object_name_str(&parent_name);
-                        let parent_lower = fold_unquoted_parts(&parent_name);
-                        let mut parent_table = None;
-                        for candidate in relation_candidates(&parent_raw, &parent_lower) {
-                            if self.provider.table_schema_checked(candidate)?.is_some() {
-                                parent_table = Some(candidate.to_owned());
-                                break;
-                            }
-                        }
-                        if let Some(table) = parent_table {
-                            let spec = TableFunctionSpec::IcebergMetadata {
-                                table: table.clone(),
-                                metadata_table,
-                            };
-                            let resolved = self
-                                .provider
-                                .resolve_table_function(&spec)?
-                                .ok_or_else(|| {
-                                    SqlError::table_not_found(
-                                        self.provider.missing_table_message(&table),
-                                    )
-                                })?;
-                            return self.bind_resolved_source_scan(
-                                resolved,
-                                alias.as_ref(),
-                                metadata_table.as_str().to_owned(),
-                            );
-                        }
-                    }
                     let missing = || {
                         let path_literal = name.0.iter().any(|part| part.quote_style == Some('\''));
-                        SqlError::table_not_found(if path_literal {
+                        let base = if path_literal {
                             format!("Table '{raw_name}' not found")
                         } else {
                             self.provider.missing_table_message(&raw_name)
-                        })
+                        };
+                        SqlError::table_not_found(IcebergMetadataTable::attach_lookup_hint(
+                            base, &raw_name,
+                        ))
                     };
                     let dataset = self
                         .sample_fallback_dataset

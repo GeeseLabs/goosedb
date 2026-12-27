@@ -406,7 +406,7 @@ fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
          WHEN NOT MATCHED THEN INSERT (id, s, m, l) VALUES (src.id, PARSE_JSON('{\"b\":40,\"a\":\"w\"}'), PARSE_JSON('{\"4\":\"four\"}'), PARSE_JSON('[4,5]'))",
     )
     .unwrap();
-    ctx.execute_etl_sql("OPTIMIZE TABLE nested_tbl (DATA, FORCE)")
+    ctx.execute_etl_sql("OPTIMIZE TABLE nested_tbl WITH (DATA, FORCE)")
         .unwrap();
 
     let final_rows = run_rows(

@@ -43,7 +43,7 @@ fn metadata_is_available_as_dataframes_and_script_results() {
     );
     let tables = ctx.fixture_query("SHOW TABLES").unwrap().collect().unwrap();
     assert_eq!(tables[0].get_row(0)[0], ScalarValue::Utf8("records".into()));
-    for sql in ["DESCRIBE records", "SHOW COLUMNS FROM records"] {
+    for sql in ["DESCRIBE records", "DESCRIBE TABLE records"] {
         let columns = ctx.fixture_query(sql).unwrap().collect().unwrap();
         assert_eq!(columns[0].get_row(0)[0], ScalarValue::Utf8("id".into()));
     }
@@ -54,7 +54,7 @@ fn retired_lake_format_is_rejected() {
     let mut ctx = SessionContext::new();
     for sql in [
         "CREATE TABLE removed USING DELTA LOCATION 'unused' AS SELECT 1",
-        "COPY (SELECT 1) TO 'unused' (FORMAT DELTA)",
+        "COPY (SELECT 1) TO 'unused' WITH (FORMAT DELTA)",
     ] {
         assert!(ctx.execute_etl_sql(sql).is_err(), "{sql}");
     }
@@ -341,7 +341,7 @@ read_only=false"#,
 
     // Write a single Parquet file and an Iceberg v3 table.
     let df_pq_path = dir.join("df_out.parquet");
-    let output = ctx.execute_etl_sql(&format!("COPY (SELECT * FROM sales WHERE yr = 1993) TO '{}' (FORMAT PARQUET, PROFILE 'compact_archive', OVERWRITE TRUE)",df_pq_path.display())).unwrap();
+    let output = ctx.execute_etl_sql(&format!("COPY (SELECT * FROM sales WHERE yr = 1993) TO '{}' WITH (FORMAT PARQUET, PROFILE 'compact_archive', OVERWRITE TRUE)",df_pq_path.display())).unwrap();
     let pq_sum = output.sink_summary().unwrap();
 
     assert_eq!(pq_sum.rows_written, 200);
@@ -391,7 +391,7 @@ read_only=false"#,
     // 2. SessionContext::execute_sql(&self) with COPY (...) TO '<path>' (partitioned!)
     let copy_dir = dir.join("copy_partitioned");
     let copy_sql = format!(
-        "COPY (SELECT id, yr, region, rev FROM sales WHERE yr IN (1993, 1994)) TO '{}' (FORMAT PARQUET, PROFILE 'fast_query', OVERWRITE TRUE, PARTITION_BY (yr))",
+        "COPY (SELECT id, yr, region, rev FROM sales WHERE yr IN (1993, 1994)) TO '{}' WITH (FORMAT PARQUET, PROFILE 'fast_query', OVERWRITE TRUE, PARTITION_BY (yr))",
         copy_dir.display()
     );
     let copy_out = ctx.fixture_output(&copy_sql).unwrap();

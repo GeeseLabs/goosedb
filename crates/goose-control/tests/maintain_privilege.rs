@@ -259,7 +259,7 @@ async fn maintain_scope_and_roles_separate_compaction_from_data_writes() {
     assert_eq!(opt.state, JobState::Succeeded, "{:?}", opt.error);
     let gc = submit_and_wait(
         &compactor,
-        "OPTIMIZE TABLE lake.events (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
+        "OPTIMIZE TABLE lake.events WITH (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
     )
     .await
     .unwrap();
@@ -430,7 +430,7 @@ fn maintain_location_grant_allows_optimize_and_blocks_data_writes() {
         .unwrap();
     maint_ctx
         .execute_etl_sql(&format!(
-            "OPTIMIZE TABLE '{}' (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
+            "OPTIMIZE TABLE '{}' WITH (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
             table_dir.display()
         ))
         .unwrap();
@@ -566,8 +566,8 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
 
-    // 2. Read-only server rejects OPTIMIZE (both SQL job and direct optimize_table) even when mount
-    //    is writable.
+    // 2. Read-only server rejects OPTIMIZE WITH (both SQL job and direct optimize_table) even when
+    //    mount is writable.
     let ro_server = ControlPlane::new(ControlPlaneConfig {
         mode: "serve".into(),
         allowed_local_roots: vec![dir.clone()],
@@ -808,7 +808,7 @@ async fn maintain_scope_with_managed_writer_role_compacts_owned_table_and_blocks
     let (status, resp) = http_post_json(
         addr,
         "/api/v1/query",
-        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')","write_origin":{"managed":"gooseflow"}}"#,
+        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders WITH (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')","write_origin":{"managed":"gooseflow"}}"#,
         Some("gf-maint-tok"),
     )
     .await;

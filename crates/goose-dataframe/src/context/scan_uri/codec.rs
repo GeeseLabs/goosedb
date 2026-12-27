@@ -112,9 +112,9 @@ pub(in crate::context) fn encode_table_function_uri(
             table,
             metadata_table,
         } => Ok(format!(
-            "goose_scan://iceberg_metadata?uri={}&metadata_table={}",
+            "goose_scan://{}?uri={}",
+            metadata_table.table_function_name(),
             encode_sql_scan_param(table),
-            encode_sql_scan_param(metadata_table.as_str()),
         )),
         TableFunctionSpec::IcebergDiff {
             location,

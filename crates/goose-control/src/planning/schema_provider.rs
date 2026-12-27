@@ -303,6 +303,37 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.warehouse_dir
             .map(|dir| dir.join(name).to_string_lossy().into_owned())
     }
+
+    fn resolve_show_scope(
+        &self,
+        catalog: Option<&str>,
+        schema: Option<&str>,
+        default_to_session: bool,
+    ) -> exn::Result<(Option<String>, Option<String>), goose_sql::SqlError> {
+        let runtime = self.session.runtime_context();
+        let target = catalog.or_else(|| runtime.database());
+        if let Some(mount) = target.and_then(|alias| runtime.mounts().resolve(alias)) {
+            self.control
+                .check_resource(
+                    self.session,
+                    &mount.alias,
+                    Some(&mount.alias),
+                    &mount.source,
+                    TableAccess::Show,
+                )
+                .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        }
+        self.session
+            .resolve_show_scope_for_control(catalog, schema, default_to_session)
+    }
+
+    fn relation_identity(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<[String; 3]>, goose_sql::SqlError> {
+        self.check_source(name)?;
+        self.session.relation_identity_for_control(name)
+    }
 }
 
 impl ControlPlane {

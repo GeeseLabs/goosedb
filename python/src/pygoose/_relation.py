@@ -60,9 +60,9 @@ _READ_FUNCTIONS = {
     "parquet": "read_parquet",
     "csv": "read_csv",
     "tsv": "read_tsv",
-    "json": "read_json",
-    "jsonl": "read_json",
-    "ndjson": "read_json",
+    "json": "read_jsonl",
+    "jsonl": "read_jsonl",
+    "ndjson": "read_jsonl",
     "goose": "read_goose",
 }
 _READ_EXTENSIONS = {
@@ -1091,7 +1091,7 @@ class Relation:
             if value is None:
                 continue
             opts.append(f"{key.upper()} {_format_option_value(key, value)}")
-        copy_sql = f"COPY ({self.sql()}) TO {_format_path(path)} ({', '.join(opts)})"
+        copy_sql = f"COPY ({self.sql()}) TO {_format_path(path)} WITH ({', '.join(opts)})"
         self._run(copy_sql, timeout=timeout).fetchall()
 
     def write(

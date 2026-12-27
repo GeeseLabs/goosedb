@@ -28,15 +28,23 @@ use crate::authz;
 use crate::catalog::CatalogState;
 
 /// Parses `goose_scan://<kind>?...` and returns `(is_iceberg_table_ref, uris)` where
-/// `is_iceberg_table_ref` is true for `iceberg_snapshot`, `iceberg_metadata`, and
-/// `iceberg_diff` scans whose `uri=` parameter may reference a registered catalog table.
+/// `is_iceberg_table_ref` is true for `iceberg_snapshot`, `iceberg_metadata`,
+/// `iceberg_{snapshots,history,files,manifests,partitions}`, and `iceberg_diff` scans whose
+/// `uri=` parameter may reference a registered or mounted catalog table.
 pub(crate) fn extract_goose_scan_uris(name: &str) -> Option<(bool, Vec<String>)> {
     let (kind, query) = name
         .strip_prefix("goose_scan://")
         .and_then(|s| s.split_once('?'))?;
     let is_iceberg_ref = matches!(
         kind,
-        "iceberg_snapshot" | "iceberg_metadata" | "iceberg_diff"
+        "iceberg_snapshot"
+            | "iceberg_metadata"
+            | "iceberg_snapshots"
+            | "iceberg_history"
+            | "iceberg_files"
+            | "iceberg_manifests"
+            | "iceberg_partitions"
+            | "iceberg_diff"
     );
     let uris = query
         .split('&')
@@ -341,21 +349,6 @@ impl ControlPlane {
                     }
                 }
             }
-            SqlStatement::ShowViews | SqlStatement::ShowTables => {
-                let runtime = state.session.runtime_context();
-                if let Some(mount) = runtime
-                    .database()
-                    .and_then(|db| runtime.mounts().resolve(db))
-                {
-                    self.check_resource(
-                        &state.session,
-                        &mount.alias,
-                        Some(&mount.alias),
-                        &mount.source,
-                        TableAccess::Show,
-                    )?;
-                }
-            }
             SqlStatement::Context(command) => {
                 use goose_sql::ContextStatement;
                 let runtime = state.session.runtime_context();
@@ -379,12 +372,7 @@ impl ControlPlane {
                         None
                     }
                     ContextStatement::Optimize { target: None, .. } => runtime.database(),
-                    ContextStatement::ShowSchemas { database } => {
-                        database.as_deref().or(runtime.database())
-                    }
-                    ContextStatement::Use { database, .. }
-                    | ContextStatement::ShowViewsFrom { database, .. }
-                    | ContextStatement::ShowTablesFrom { database, .. } => Some(database.as_str()),
+                    ContextStatement::Use { database, .. } => Some(database.as_str()),
                     _ => None,
                 };
                 if let Some(mount) = alias.and_then(|a| runtime.mounts().resolve(a)) {
