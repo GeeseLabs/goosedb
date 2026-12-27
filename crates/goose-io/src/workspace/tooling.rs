@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
-use std::fmt;
-
+use goose_iceberg_workspace as shared;
+pub use goose_iceberg_workspace::Change;
+pub use goose_iceberg_workspace::ChangeKind;
+pub use goose_iceberg_workspace::WorkspaceDiff;
 #[cfg(feature = "workspace-schema")]
 use schemars::Schema;
 #[cfg(feature = "workspace-schema")]
 use schemars::SchemaGenerator;
 #[cfg(feature = "workspace-schema")]
 use schemars::json_schema;
+#[cfg(feature = "workspace-schema")]
 use serde_json::Value;
 use serde_json::json;
 
@@ -33,14 +35,9 @@ use super::WorkspaceSpec;
 impl WorkspaceSpec {
     /// Include profile credentials in the redaction, even before profile selection.
     pub fn redacted(&self) -> Self {
-        let mut value = json!(self);
-        redact_auth(&mut value);
-        if let Some(profiles) = value.get_mut("profiles").and_then(Value::as_object_mut) {
-            for profile in profiles.values_mut() {
-                redact_auth(profile);
-            }
-        }
-        serde_json::from_value(value).expect("redaction preserves the workspace shape")
+        let mut out: Self = shared::WorkspaceSpec::from(self).redacted().into();
+        out.dormant_auth = self.dormant_auth.clone();
+        out
     }
 
     /// Hash the complete configuration, including literal values. File and
@@ -54,95 +51,12 @@ impl WorkspaceSpec {
     }
 }
 
-fn redact_auth(section: &mut Value) {
-    if let Some(entries) = section.get_mut("auth").and_then(Value::as_object_mut) {
-        for fields in entries.values_mut().filter_map(Value::as_object_mut) {
-            for literal in fields.values_mut().filter_map(|v| v.get_mut("literal")) {
-                *literal = Value::String("***".into());
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChangeKind {
-    Added,
-    Modified,
-    Removed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Change {
-    pub kind: ChangeKind,
-    pub section: &'static str,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WorkspaceDiff {
-    pub changes: Vec<Change>,
-}
-
-impl fmt::Display for WorkspaceDiff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for change in &self.changes {
-            let prefix = match change.kind {
-                ChangeKind::Added => '+',
-                ChangeKind::Modified => '~',
-                ChangeKind::Removed => '-',
-            };
-            writeln!(
-                f,
-                "{prefix} {}.{}",
-                change.section,
-                change.name.escape_default()
-            )?;
-        }
-        Ok(())
-    }
-}
-
 /// Compare actual values, but never expose them in the change list.
 pub fn diff(old: &WorkspaceSpec, new: &WorkspaceSpec) -> WorkspaceDiff {
-    let (old_val, new_val) = (json!(old), json!(new));
-    let mut changes = Vec::new();
-    let include_len = old.include.len().max(new.include.len());
-    for idx in 0..include_len {
-        let kind = match (old.include.get(idx), new.include.get(idx)) {
-            (None, Some(_)) => ChangeKind::Added,
-            (Some(_), None) => ChangeKind::Removed,
-            (Some(a), Some(b)) if a != b => ChangeKind::Modified,
-            _ => continue,
-        };
-        changes.push(Change {
-            kind,
-            section: "include",
-            name: idx.to_string(),
-        });
-    }
-    for section in [
-        "defaults", "limits", "auth", "catalogs", "tables", "views", "profiles",
-    ] {
-        let keys = [&old_val[section], &new_val[section]]
-            .into_iter()
-            .filter_map(Value::as_object)
-            .flat_map(|map| map.keys())
-            .collect::<BTreeSet<_>>();
-        for name in keys {
-            let kind = match (old_val[section].get(name), new_val[section].get(name)) {
-                (None, Some(_)) => ChangeKind::Added,
-                (Some(_), None) => ChangeKind::Removed,
-                (Some(a), Some(b)) if a != b => ChangeKind::Modified,
-                _ => continue,
-            };
-            changes.push(Change {
-                kind,
-                section,
-                name: name.clone(),
-            });
-        }
-    }
-    WorkspaceDiff { changes }
+    shared::diff(
+        &shared::WorkspaceSpec::from(old),
+        &shared::WorkspaceSpec::from(new),
+    )
 }
 
 #[cfg(feature = "workspace-schema")]

@@ -386,7 +386,7 @@ fn resolve_order(
 }
 
 // Narrow integers widen on disk. The field handles UUID text and fixed-width binary.
-pub(super) fn bound(field: &IcebergField, bytes: &[u8], ty: &DataType) -> Option<ScalarValue> {
+pub(crate) fn bound(field: &IcebergField, bytes: &[u8], ty: &DataType) -> Option<ScalarValue> {
     match ty {
         DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 => {
             decode_iceberg_bound(bytes, &DataType::Int32)

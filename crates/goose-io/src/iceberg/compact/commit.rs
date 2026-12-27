@@ -52,6 +52,7 @@ use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::health::compute_physical_health_tracked;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::metadata::IcebergDataFormat;
@@ -579,6 +580,8 @@ fn commit_data_compaction_once(
         "total-equality-deletes".to_string(),
         total_eq_deletes.to_string(),
     );
+    compute_physical_health_tracked(metadata, &all_data, &surviving_deletes)
+        .write_to_summary(&mut summary);
 
     metadata.last_sequence_number = ids.next_seq;
     metadata.last_updated_ms = ids.now_ms;
@@ -1144,6 +1147,8 @@ fn rewrite_manifests_once(
         "total-equality-deletes".to_string(),
         total_eq_deletes.to_string(),
     );
+    compute_physical_health_tracked(metadata, &existing_data, &existing_deletes)
+        .write_to_summary(&mut summary);
 
     metadata.last_sequence_number = ids.next_seq;
     metadata.last_updated_ms = ids.now_ms;
@@ -1188,6 +1193,7 @@ fn carry_forward_custom_summary(prev: &HashMap<String, String>) -> HashMap<Strin
     prev.iter()
         .filter(|(key, _)| {
             !goose_ir::SinkOptions::is_reserved_iceberg_summary_key(key)
+                && !goose_iceberg_spec::HEALTH_SUMMARY_KEYS.contains(&key.as_str())
                 && !key.starts_with("partitions.")
         })
         .map(|(k, v)| (k.clone(), v.clone()))

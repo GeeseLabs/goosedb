@@ -177,9 +177,18 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
     stdout(query("CREATE TABLE events (id BIGINT)"));
     stdout(query("INSERT INTO events VALUES (41)"));
     stdout(query("INSERT INTO lake.sales.events VALUES (1)"));
+    let events_dir = std::fs::read_dir(root.join("sales"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "events" || n.starts_with("events-"))
+        })
+        .unwrap();
     let scan = query(&format!(
         "SELECT * FROM iceberg_scan('{}')",
-        root.join("sales/events").display()
+        events_dir.display()
     ));
     assert!(!scan.status.success());
     let error = String::from_utf8_lossy(&scan.stderr);

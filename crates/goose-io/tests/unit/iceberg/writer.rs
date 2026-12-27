@@ -1805,6 +1805,7 @@ fn spec_schema_numbers_fields_from_one_and_keeps_nullability() {
         Field::new("at", DataType::TimestampMicros, false),
         Field::new("day", DataType::Date32, true),
         Field::new("flag", DataType::Boolean, true),
+        Field::new("payload", DataType::Variant, true),
     ]);
     let converted = ir_schema_to_iceberg_spec_schema(&schema).unwrap();
     assert_eq!(converted.schema_id, 0);
@@ -1823,10 +1824,11 @@ fn spec_schema_numbers_fields_from_one_and_keeps_nullability() {
             (4, "at", "timestamp", true),
             (5, "day", "date", false),
             (6, "flag", "boolean", false),
+            (7, "payload", "variant", false),
         ]
     );
 
-    for unsupported in [DataType::UInt32, DataType::Variant] {
+    for unsupported in [DataType::UInt32, DataType::UInt64] {
         let schema = Schema::new(vec![Field::new("v", unsupported, true)]);
         assert_eq!(
             ir_schema_to_iceberg_spec_schema(&schema).unwrap_err().code,

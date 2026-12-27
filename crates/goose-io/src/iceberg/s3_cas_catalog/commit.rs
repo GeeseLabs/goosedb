@@ -339,7 +339,12 @@ impl S3CasCommit {
             None => {
                 self.catalog.ensure_namespace_path(&self.namespace)?;
                 self.catalog
-                    .create_table(&self.namespace, &self.name, &next)?
+                    .create_table_with_origin(
+                        &self.namespace,
+                        &self.name,
+                        &next,
+                        &self.write_origin,
+                    )?
                     .pointer
                     .metadata_location
             }

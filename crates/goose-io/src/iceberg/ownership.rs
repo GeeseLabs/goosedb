@@ -14,10 +14,10 @@
 
 //! The `goose.managed_by` ownership fence on Iceberg table mutations.
 //!
-//! A table whose `goose.managed_by` property names an owner accepts commits and maintenance
-//! only from that owner or from an explicit override. Writers check the metadata they are
-//! about to replace before staging new metadata, so a rejected write leaves the table
-//! unchanged. A new table has no prior metadata and any writer may create it.
+//! A table whose `goose.managed_by` property names an owner accepts commits, maintenance,
+//! and managed creation only from that owner or from an explicit override. Writers check the
+//! metadata they are about to create or replace before staging new metadata, so a rejected
+//! write leaves the table unchanged and prevents ad-hoc writers from squatting `goose.managed_by`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;

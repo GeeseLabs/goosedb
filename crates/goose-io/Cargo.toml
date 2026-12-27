@@ -57,6 +57,7 @@ goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-iceberg-catalog = { workspace = true }
 goose-iceberg-spec = { workspace = true }
+goose-iceberg-workspace = { workspace = true }
 goose-ir = { workspace = true }
 goose-parquet = { workspace = true }
 goose-sample = { workspace = true }

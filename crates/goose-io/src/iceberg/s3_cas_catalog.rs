@@ -482,22 +482,50 @@ impl S3CasCatalogAdapter {
         self.with_cas_err(|inner| inner.drop_namespace(&ns))
     }
 
+    /// Creates a table as an ad-hoc writer. Declaring `goose.managed_by` requires
+    /// [`Self::create_table_with_origin`] with a matching managed origin or override.
     pub fn create_table(
         &self,
         namespace: &[String],
         name: &str,
         metadata: &TableMetadata,
     ) -> exn::Result<CommittedTable, IoError> {
+        self.create_table_with_origin(namespace, name, metadata, &WriteOriginWire::Adhoc)
+    }
+
+    /// Creates a table as `origin`, enforcing the `goose.managed_by` ownership fence on the
+    /// initial table metadata so ad-hoc writers cannot squat managed table ownership.
+    pub fn create_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        metadata: &TableMetadata,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<CommittedTable, IoError> {
         let ident = build_ident(namespace, name)?;
         self.verify_s3_cas_write_support()?;
+        goose_iceberg_catalog::check_managed_table_write(
+            &ident.to_string(),
+            metadata,
+            &super::ownership::write_origin(origin),
+        )
+        .map_err(|err| super::ownership::catalog_error(&err))?;
         self.with_cas_err(|inner| inner.create_table(&ident, metadata))
     }
 
-    fn table_metadata_location(&self, ident: &TableIdent) -> Option<String> {
-        let default_loc = self.inner.default_table_location(ident).ok()?;
+    /// Computes the deterministic catalog-encoded `<ns>/<name>` path without the per-table UUID
+    /// suffix that `S3CasCatalog::default_table_location` appends for fresh table roots.
+    fn encoded_table_relative_path(&self, ident: &TableIdent) -> exn::Result<String, IoError> {
+        let default_loc = self.with_cas_err(|inner| inner.default_table_location(ident))?;
         let relative = default_loc
-            .strip_prefix(&self.warehouse)?
-            .strip_prefix('/')?;
+            .strip_prefix(&self.warehouse)
+            .and_then(|p| p.strip_prefix('/'))
+            .ok_or_else(|| IoError::access_denied("Invalid table location"))?;
+        Ok(strip_uuid_v4_suffix(relative).to_owned())
+    }
+
+    fn table_metadata_location(&self, ident: &TableIdent) -> Option<String> {
+        let relative = self.encoded_table_relative_path(ident).ok()?;
         let pointer_path = format!("{}/_catalog/tables/{relative}.json", self.warehouse);
         let obj = self.inner.store().get_with_etag(&pointer_path).ok()??;
         json_str(&obj.bytes, "metadata_location")
@@ -600,13 +628,10 @@ impl S3CasCatalogAdapter {
             return Ok(None);
         }
         let ident = build_ident(ns, name)?;
-        let location = self.with_cas_err(|inner| inner.default_table_location(&ident))?;
+        let relative = self.encoded_table_relative_path(&ident)?;
+        let location = format!("{}/{relative}", self.warehouse);
         let root = crate::local_path_from_location(&self.warehouse)?;
         let dir = crate::local_path_from_location(&location)?.join("metadata");
-        let relative = location
-            .strip_prefix(&self.warehouse)
-            .and_then(|p| p.strip_prefix('/'))
-            .ok_or_else(|| IoError::access_denied("Invalid table location"))?;
         let (ns_key, table_key) = relative
             .split_once('/')
             .ok_or_else(|| IoError::invalid_sql("Missing namespace"))?;
@@ -789,15 +814,35 @@ impl S3CasCatalogAdapter {
         })
     }
 
-    /// Creates a view. A table or view with the same name makes this fail as already existing.
+    /// Creates a view as an ad-hoc writer. A table or view with the same name fails as already
+    /// existing; declaring `goose.managed_by` requires [`Self::create_view_with_origin`] with a
+    /// matching managed origin or override.
     pub fn create_view(
         &self,
         namespace: &[String],
         name: &str,
         request: CreateViewRequest,
     ) -> exn::Result<LoadedView, IoError> {
+        self.create_view_with_origin(namespace, name, request, &WriteOriginWire::Adhoc)
+    }
+
+    /// Creates a view as `origin`, enforcing `goose.managed_by` ownership on the initial view
+    /// properties so ad-hoc writers cannot squat managed view ownership.
+    pub fn create_view_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        request: CreateViewRequest,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedView, IoError> {
         let ident = build_ident(namespace, name)?;
         self.verify_s3_cas_write_support()?;
+        goose_iceberg_catalog::check_managed_write(
+            &ident.to_string(),
+            &request.properties,
+            &super::ownership::write_origin(origin),
+        )
+        .map_err(|err| super::ownership::catalog_error(&err))?;
         self.with_cas_err(|inner| inner.create_view(&ident, request))
     }
 
@@ -845,9 +890,12 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<LoadedView, IoError> {
         let ident = build_ident(namespace, name)?;
         self.verify_s3_cas_write_support()?;
-        self.with_cas_err(|inner| {
-            inner.replace_view_with_origin(&ident, request, &super::ownership::write_origin(origin))
-        })
+        let write_origin = super::ownership::write_origin(origin);
+        if let Some(props) = &request.properties {
+            goose_iceberg_catalog::check_managed_write(&ident.to_string(), props, &write_origin)
+                .map_err(|err| super::ownership::catalog_error(&err))?;
+        }
+        self.with_cas_err(|inner| inner.replace_view_with_origin(&ident, request, &write_origin))
     }
 
     pub fn drop_view(&self, namespace: &[String], name: &str) -> exn::Result<(), IoError> {
@@ -982,7 +1030,9 @@ impl S3CasCatalogAdapter {
             }
         }
         self.ensure_namespace_path(namespace)?;
-        self.create_table(namespace, name, &parsed)
+        // Registering an existing Iceberg table preserves whatever `goose.managed_by` owner its
+        // pre-existing metadata already records; subsequent mutations still enforce the fence.
+        self.create_table_with_origin(namespace, name, &parsed, &WriteOriginWire::Override)
     }
 
     /// Binds a SQL `CREATE [OR REPLACE] TABLE` target against the current S3-CAS pointer.
@@ -1056,6 +1106,23 @@ impl S3CasCatalogAdapter {
         ));
         IcebergTableMetadata::load_from_store(&store, metadata_location)
     }
+}
+
+fn strip_uuid_v4_suffix(path: &str) -> &str {
+    // `S3CasCatalog::default_table_location` appends `-<uuid-v4>` (37 ASCII bytes).
+    let Some(split) = path.len().checked_sub(37) else {
+        return path;
+    };
+    let Some((prefix, suffix)) = path.split_at_checked(split) else {
+        return path;
+    };
+    if !suffix.starts_with('-') {
+        return path;
+    }
+    let uuid = &suffix[1..];
+    let is_uuid = uuid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && uuid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    if is_uuid { prefix } else { path }
 }
 
 fn build_namespace(levels: &[String]) -> exn::Result<Namespace, IoError> {

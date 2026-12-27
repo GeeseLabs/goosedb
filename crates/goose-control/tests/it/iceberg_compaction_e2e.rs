@@ -507,8 +507,16 @@ read_only = false
     assert_eq!(file_count(), ScalarValue::Int64(3));
 
     // Pause mid-flight right as compaction writes its compacted Parquet object to S3.
+    let items_data_prefix = s3
+        .keys_with_prefix("warehouse/default/items")
+        .into_iter()
+        .find_map(|key| {
+            key.split_once("/data/")
+                .map(|(root, _)| format!("{root}/data/"))
+        })
+        .expect("items table data prefix");
     for threads in [1, 4] {
-        let put = s3.pause_next("PUT", "warehouse/default/items/data/");
+        let put = s3.pause_next("PUT", &items_data_prefix);
         let session = Arc::new(
             db.session(goose_dataframe::SessionOptions::new().with_num_threads(threads))
                 .unwrap(),

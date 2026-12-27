@@ -30,6 +30,11 @@ use super::stats::ParquetFooterStats;
 use super::stats::is_nan_scalar;
 use crate::IoError;
 use crate::child_uri;
+use crate::iceberg::health::PhysicalHealthWatermarks;
+use crate::iceberg::health::SMALL_DATA_FILE_BYTES;
+use crate::iceberg::health::compute_unclustered_bytes_for_entries;
+use crate::iceberg::health::delete_row_ratio_micros;
+use crate::iceberg::health::has_default_identity_sort_order;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
@@ -127,6 +132,17 @@ pub(super) fn build_commit_summary(
             summary.insert(key.to_owned(), total.to_string());
         }
     }
+    let deleted_rows = u64::try_from(totals.pos_deletes.unwrap_or(0).max(0))
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(totals.eq_deletes.unwrap_or(0).max(0)).unwrap_or(0));
+    let total_records = u64::try_from(totals.records.max(0)).unwrap_or(0);
+    let health = PhysicalHealthWatermarks {
+        small_data_files: totals.small_data_files,
+        puffin_dv_files: totals.puffin_dv_files,
+        delete_row_ratio_micros: delete_row_ratio_micros(total_records, deleted_rows),
+        unclustered_bytes: totals.unclustered_bytes,
+    };
+    health.write_to_summary(&mut summary);
     for (key, value) in custom_summary {
         SinkOptions::validate_iceberg_summary_entry(key, value)
             .map_err(|e| IoError::invalid_sql(e.to_string()))?;
@@ -301,6 +317,7 @@ pub(super) fn build_snapshot_artifacts(
     let mut manifest_entries = Vec::with_capacity(staged.len());
     let mut total_added_rows = 0i64;
     let mut total_added_bytes = 0i64;
+    let mut added_small_files = 0u64;
 
     for item in staged {
         let stats = item.footer_stats;
@@ -316,6 +333,9 @@ pub(super) fn build_snapshot_artifacts(
         total_added_bytes = total_added_bytes
             .checked_add(item.file_len)
             .ok_or_else(|| IoError::overflow("Iceberg added byte count overflow"))?;
+        if u64::try_from(item.file_len.max(0)).unwrap_or(0) < SMALL_DATA_FILE_BYTES {
+            added_small_files = added_small_files.saturating_add(1);
+        }
 
         let file_format = IcebergDataFormat::of_path(&item.data_uri);
         manifest_entries.push(build_data_manifest_entry(
@@ -356,6 +376,24 @@ pub(super) fn build_snapshot_artifacts(
         .ok_or_else(|| IoError::overflow("Iceberg assigned row count overflow"))?;
     let new_next_row_id = state.next_row_id_after(assigned_rows)?;
     let added_files = manifest_entries.len();
+    let active_spec_id = state
+        .active_part_spec
+        .as_ref()
+        .map_or(state.metadata.default_spec_id, |p| p.spec_id);
+    let unclustered_bytes = if !has_default_identity_sort_order(&state.metadata) {
+        0
+    } else if state.prior_totals.files == 0 {
+        let added_refs: Vec<(i32, &ManifestEntry)> = manifest_entries
+            .iter()
+            .map(|entry| (active_spec_id, entry))
+            .collect();
+        compute_unclustered_bytes_for_entries(&state.metadata, &added_refs)
+    } else {
+        state
+            .prior_totals
+            .unclustered_bytes
+            .saturating_add(u64::try_from(total_added_bytes.max(0)).unwrap_or(0))
+    };
     let existing_files = state.existing_entries.len();
     let mut min_sequence_number = state.next_seq;
     let mut existing_rows = 0i64;
@@ -426,6 +464,12 @@ pub(super) fn build_snapshot_artifacts(
         files: state.prior_totals.files + added_files as i64,
         records: state.prior_totals.records + total_added_rows,
         bytes: state.prior_totals.bytes.map(|b| b + total_added_bytes),
+        small_data_files: state
+            .prior_totals
+            .small_data_files
+            .saturating_add(added_small_files),
+        puffin_dv_files: state.prior_totals.puffin_dv_files,
+        unclustered_bytes,
         ..state.prior_totals
     };
     let summary = build_commit_summary(

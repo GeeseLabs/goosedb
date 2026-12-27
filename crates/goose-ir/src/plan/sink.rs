@@ -629,6 +629,10 @@ impl SinkOptions {
                 | "manifests-kept"
                 | "manifests-deleted"
                 | "manifests-added"
+                | "goose.small_data_files"
+                | "goose.puffin_dv_files"
+                | "goose.delete_row_ratio"
+                | "goose.unclustered_bytes"
         )
     }
 

@@ -68,7 +68,7 @@ struct ManagedTable {
 }
 
 impl ManagedTable {
-    /// Creates an empty table owned by [`OWNER`] as an ad-hoc writer.
+    /// Creates an empty table owned by [`OWNER`] using its matching managed origin.
     fn create() -> Self {
         let root = tempfile::tempdir().unwrap();
         let table = root.path().join("orders");
@@ -76,7 +76,9 @@ impl ManagedTable {
             table.to_str().unwrap(),
             &schema(),
             &[],
-            &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, OWNER),
+            &SinkOptions::default()
+                .with_write_origin(WriteOriginWire::Managed(OWNER.into()))
+                .with_iceberg_table_property(MANAGED_BY, OWNER),
             false,
             &StorageCredentials::default(),
         )
@@ -325,4 +327,133 @@ fn managed_writers_own_the_tables_they_create() {
         let metadata = IcebergTableMetadata::load_from_table_dir(&root.path().join(name)).unwrap();
         assert!(!metadata.properties.contains_key(MANAGED_BY));
     }
+
+    // Override may explicitly create a managed table with a recorded owner.
+    create(
+        "override_managed",
+        &SinkOptions::default()
+            .with_write_origin(WriteOriginWire::Override)
+            .with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+    )
+    .unwrap();
+    let overridden =
+        IcebergTableMetadata::load_from_table_dir(&root.path().join("override_managed")).unwrap();
+    assert_eq!(
+        overridden.properties.get(MANAGED_BY).map(String::as_str),
+        Some("gooseflow")
+    );
+}
+
+#[test]
+fn adhoc_cannot_squat_managed_by_on_create_or_replace() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let creds = StorageCredentials::default();
+
+    // 1. Ad-hoc CREATE TABLE (empty or with staged data) declaring `goose.managed_by` (including
+    //    whitespace-padded owner values) must fail closed and leave no artifacts.
+    for (name, value) in [
+        ("squat_empty", "gooseflow"),
+        ("squat_padded", " gooseflow "),
+    ] {
+        let table = root.path().join(name);
+        let err = IcebergTableWriter::create_empty_table_with_options(
+            table.to_str().unwrap(),
+            &schema(),
+            &[],
+            &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, value),
+            false,
+            &creds,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "{name}: {}", err.message);
+        assert!(err.message.contains("'gooseflow'"), "{}", err.message);
+        assert!(err.message.contains("adhoc"), "{}", err.message);
+        assert!(!table.join("metadata").exists(), "{name} left metadata");
+    }
+
+    let ctas_table = root.path().join("squat_ctas");
+    let staged_path = stage.path().join("ctas.parquet");
+    write_parquet_file_with_field_ids(&staged_path, &schema(), &[1], &[], 1024).unwrap();
+    let staged = IcebergStagedFile {
+        staged_path,
+        relative_name: "ctas.parquet".into(),
+        partition_values: HashMap::new(),
+        rows_written: 0,
+        bytes_written: 0,
+        remote_uri: None,
+        precomputed_stats: None,
+    };
+    let ctas_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+        ctas_table.to_str().unwrap(),
+        &schema(),
+        &[],
+        std::slice::from_ref(&staged),
+        SinkWriteMode::Overwrite,
+        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(ctas_err.code, ErrorCode::AccessDenied);
+    assert!(!ctas_table.join("metadata").exists());
+
+    // 2. Managed writer declaring blank or padded mismatched `goose.managed_by` is rejected.
+    for bad_owner in ["", " gooseflow ", "postberg"] {
+        let table = root.path().join(format!("bad_{}", bad_owner.len()));
+        let err = IcebergTableWriter::create_empty_table_with_options(
+            table.to_str().unwrap(),
+            &schema(),
+            &[],
+            &SinkOptions::default()
+                .with_write_origin(WriteOriginWire::Managed("gooseflow".into()))
+                .with_iceberg_table_property(MANAGED_BY, bad_owner),
+            false,
+            &creds,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::AccessDenied,
+            "{bad_owner:?}: {}",
+            err.message
+        );
+        assert!(!table.join("metadata").exists());
+    }
+
+    // 3. Ad-hoc CREATE OR REPLACE on an existing unmanaged table cannot inject `goose.managed_by`.
+    let unmanaged = root.path().join("unmanaged");
+    IcebergTableWriter::create_empty_table_with_options(
+        unmanaged.to_str().unwrap(),
+        &schema(),
+        &[],
+        &SinkOptions::default(),
+        false,
+        &creds,
+    )
+    .unwrap();
+    let replace_empty_err = IcebergTableWriter::create_empty_table_with_options(
+        unmanaged.to_str().unwrap(),
+        &schema(),
+        &[],
+        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        true,
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(replace_empty_err.code, ErrorCode::AccessDenied);
+
+    let replace_data_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+        unmanaged.to_str().unwrap(),
+        &schema(),
+        &[],
+        &[staged],
+        SinkWriteMode::Overwrite,
+        &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(replace_data_err.code, ErrorCode::AccessDenied);
+    assert_eq!(metadata_versions(&unmanaged), 1);
+    let intact = IcebergTableMetadata::load_from_table_dir(&unmanaged).unwrap();
+    assert!(!intact.properties.contains_key(MANAGED_BY));
 }

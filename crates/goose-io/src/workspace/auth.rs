@@ -14,8 +14,10 @@
 
 use std::collections::BTreeMap;
 
+use goose_iceberg_workspace as shared;
 use goose_ir::GlobalContext;
 
+use super::codec::map_workspace_error;
 use crate::IoError;
 use crate::secrets::SecretSpec;
 use crate::workspace::AuthSpec;
@@ -27,29 +29,21 @@ fn resolve(
     value: &SecretValue,
     posture: &TrustPosture,
 ) -> exn::Result<String, IoError> {
-    let host = GlobalContext::current();
-    match value {
-        SecretValue::Literal(value) => Ok(value.clone()),
-        _ if *posture != TrustPosture::TrustedHost => {
-            exn::bail!(IoError::access_denied("Host credentials require trust"))
-        }
-        SecretValue::Env(key) => host.env_var(key).ok_or_else(|| {
-            IoError::auth_required(format!(
-                "Missing workspace environment variable '{key}' for [auth.{auth_name}]"
-            ))
-            .into()
-        }),
-        SecretValue::File(path) => host
-            .read_host_to_string(path)
-            .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
-            .map_err(|_| {
-                IoError::auth_required(format!(
-                    "Cannot read workspace credential file '{}' for [auth.{auth_name}]",
-                    path.display()
-                ))
-                .into()
-            }),
+    let shared_secret = shared::SecretValue::from(value);
+    if shared_secret.is_host_bound() && *posture != TrustPosture::TrustedHost {
+        exn::bail!(IoError::access_denied("Host credentials require trust"));
     }
+    let host = GlobalContext::current();
+    shared_secret
+        .resolve_with(
+            auth_name,
+            |key| host.env_var(key),
+            |path| {
+                host.read_host_to_string(path)
+                    .map_err(|err| shared::WorkspaceError::io(err.to_string()))
+            },
+        )
+        .map_err(|err| map_workspace_error(err, Some(posture)))
 }
 
 pub fn compile_auth(

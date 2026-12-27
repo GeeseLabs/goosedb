@@ -17,6 +17,7 @@ pub mod clone;
 pub mod compact;
 pub mod deletion_vector;
 pub(crate) mod dml;
+pub(crate) mod health;
 pub mod manifest;
 pub mod metadata;
 pub(crate) mod metadata_tables;

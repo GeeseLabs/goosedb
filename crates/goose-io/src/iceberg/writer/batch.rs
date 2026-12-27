@@ -327,6 +327,13 @@ impl IcebergTableWriter {
                 data_format.property_value().to_owned(),
             );
         }
+        let data_refs: Vec<(i32, &ManifestEntry)> = manifest_entries
+            .iter()
+            .map(|e| (metadata.default_spec_id, e))
+            .collect();
+        let del_refs: Vec<&ManifestEntry> = delete_entries.iter().collect();
+        let health =
+            crate::iceberg::health::compute_physical_health(&metadata, &data_refs, &del_refs);
         let totals = SnapshotTotals {
             files: manifest_entries.len() as i64,
             records: total_rows,
@@ -334,6 +341,9 @@ impl IcebergTableWriter {
             delete_files: Some(delete_entries.len() as i64),
             pos_deletes: Some(total_pos_deletes),
             eq_deletes: Some(0),
+            small_data_files: health.small_data_files,
+            puffin_dv_files: health.puffin_dv_files,
+            unclustered_bytes: health.unclustered_bytes,
         };
         let summary = build_commit_summary(
             IcebergCommitMode::Append,

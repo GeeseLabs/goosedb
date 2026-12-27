@@ -1987,3 +1987,669 @@ async fn mid_commit_concurrent_compaction_retries_cleanly_while_concurrent_appen
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+#[test]
+fn iceberg_health_watermarks_small_files_dv_compaction_and_reserved_guard() {
+    use goose_iceberg_spec::HEALTH_SUMMARY_KEYS;
+    use goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
+    use goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY;
+    use goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
+    use goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
+    use goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
+    use goose_io::CompactionGroupTask;
+    use goose_io::DataCompactionConfig;
+    use goose_io::IcebergTableSource;
+    use goose_io::TableSource;
+    use goose_io::commit_data_compaction;
+    use goose_io::execute_compaction_group;
+    use goose_io::iceberg::IcebergDmlPolicy;
+    use goose_io::iceberg::IcebergDmlRequest;
+    use goose_io::iceberg::commit_iceberg_dml_location;
+    use goose_io::iceberg::compact::CompactionRun;
+    use goose_io::plan_data_compaction;
+    use goose_io::rewrite_manifests;
+
+    // 1. SSOT parity between `goose-ir` and `goose-iceberg-spec`.
+    assert_eq!(
+        SinkOptions::ICEBERG_IDEMPOTENCY_KEY,
+        SUMMARY_IDEMPOTENCY_KEY
+    );
+    for key in HEALTH_SUMMARY_KEYS {
+        assert!(
+            SinkOptions::is_reserved_iceberg_summary_key(key),
+            "missing reserved health key: {key}"
+        );
+        assert!(SinkOptions::validate_iceberg_summary_entry(key, "0").is_err());
+    }
+
+    let dir = TestDir::new("iceberg_health_lifecycle");
+    let staging = dir.path().join("staging");
+    let table_dir = dir.path().join("tbl");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = sample_schema();
+    let loc = table_dir.to_string_lossy().into_owned();
+    let creds = StorageCredentials::default();
+
+    // Negative: user summary properties cannot overwrite any of the 4 canonical health keys.
+    for key in HEALTH_SUMMARY_KEYS {
+        let f = stage_parquet(&staging, &format!("bad_{key}.parquet"), &[1], &["a"]);
+        let err = IcebergTableWriter::commit_parquet_files_with_options(
+            &table_dir,
+            &schema,
+            &[],
+            &[f],
+            IcebergCommitMode::Overwrite,
+            &SinkOptions::default().with_iceberg_summary_property(key, "99"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{key}: {}", err.message);
+    }
+
+    // 2. Append 4 small files (3 rows each = 12 rows total) with a custom gooseflow watermark.
+    let mut last_snap = 0i64;
+    for i in 0..4i64 {
+        let f = stage_parquet(
+            &staging,
+            &format!("small_{i}.parquet"),
+            &[i * 10, i * 10 + 1, i * 10 + 2],
+            &["a", "b", "c"],
+        );
+        let opts = SinkOptions::default()
+            .with_format_version(3)
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:4");
+        let mode = if i == 0 {
+            IcebergCommitMode::Overwrite
+        } else {
+            IcebergCommitMode::Append
+        };
+        let res = IcebergTableWriter::commit_parquet_files_with_options(
+            &table_dir,
+            &schema,
+            &[],
+            &[f],
+            mode,
+            &opts,
+        )
+        .unwrap();
+        last_snap = res.snapshot_id;
+    }
+
+    let meta_after_appends = load_local_metadata(&table_dir);
+    let snap_appends = meta_after_appends.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        snap_appends
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        snap_appends
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_appends
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.000000")
+    );
+    assert_eq!(
+        snap_appends
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // 3. Delete 3 of 12 rows via Puffin DV across 2 data files (ratio = 3 / 12 = 0.250000).
+    let src = IcebergTableSource::open("t", &table_dir, None)
+        .unwrap()
+        .with_row_locator_columns("__file", "__pos")
+        .unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut file_paths = std::collections::BTreeSet::new();
+    for morsel in morsels {
+        src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
+            for r in 0..batch.num_rows {
+                if let ScalarValue::Utf8(path) = batch.columns[2].get_scalar(r) {
+                    file_paths.insert(path);
+                }
+            }
+            Ok(true)
+        })
+        .unwrap();
+    }
+    let files: Vec<String> = file_paths.into_iter().collect();
+    assert_eq!(files.len(), 4);
+
+    let mut dml_req = IcebergDmlRequest::new(last_snap);
+    dml_req.policy = IcebergDmlPolicy {
+        cow_rewrite_ratio: 0.90,
+    };
+    dml_req
+        .deleted_positions
+        .insert(files[0].clone(), vec![0, 1]);
+    dml_req.deleted_positions.insert(files[1].clone(), vec![0]);
+    let dml = commit_iceberg_dml_location(&loc, dml_req, &creds).unwrap();
+    assert!(dml.committed && dml.deleted_rows == 3 && dml.dv_files_written == 1);
+
+    let meta_after_dv = load_local_metadata(&table_dir);
+    let snap_dv = meta_after_dv.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        snap_dv
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        snap_dv
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        snap_dv
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.250000")
+    );
+    assert_eq!(
+        snap_dv
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // 4. Subsequent append preserves puffin_dv_files, increments small_data_files, and recomputes
+    //    delete_row_ratio (3 / 16 = 0.187500).
+    let f5 = stage_parquet(
+        &staging,
+        "small_4.parquet",
+        &[40, 41, 42, 43],
+        &["d", "e", "f", "g"],
+    );
+    IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f5],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_format_version(3)
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:5"),
+    )
+    .unwrap();
+    let meta_after_append5 = load_local_metadata(&table_dir);
+    let snap_append5 = meta_after_append5.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        snap_append5
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(
+        snap_append5
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        snap_append5
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.187500")
+    );
+
+    // 5. OPTIMIZE compaction merges all 5 small files + Puffin DVs into 1 file: health watermarks
+    //    MUST drop cleanly (never carry forward stale pre-compaction counts), while custom
+    //    `gooseflow.*` summary keys still carry forward.
+    let cfg = DataCompactionConfig {
+        min_file_size_bytes: 64 << 20,
+        target_file_size_bytes: 64 << 20,
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table_dir, &cfg).unwrap();
+    assert!(!plan.groups.is_empty());
+    let run = CompactionRun::start(&table_dir, true).unwrap().unwrap();
+    let outcomes: Vec<_> = plan
+        .groups
+        .iter()
+        .map(|group| {
+            execute_compaction_group(&CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
+                storage_credentials: vec![],
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: cfg.target_file_size_bytes,
+                sort_by: cfg.sort_by.clone(),
+                encoder: cfg.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().into(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    let report = commit_data_compaction(&plan, outcomes).unwrap();
+    assert!(report.committed);
+
+    let meta_after_compact = load_local_metadata(&table_dir);
+    let snap_compact = meta_after_compact.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        snap_compact
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        snap_compact
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_compact
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.000000")
+    );
+    assert_eq!(
+        snap_compact
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_compact
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("raw:5")
+    );
+
+    // 6. Append one more small file (creating a 2nd manifest) and verify `rewrite_manifests` emits
+    //    freshly computed health watermarks while preserving custom keys.
+    let f6 = stage_parquet(&staging, "small_5.parquet", &[50, 51], &["h", "i"]);
+    IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f6],
+        IcebergCommitMode::Append,
+        &SinkOptions::default()
+            .with_format_version(3)
+            .with_iceberg_summary_property("gooseflow.upstream_watermarks", "raw:6"),
+    )
+    .unwrap();
+    let rm = rewrite_manifests(&table_dir, 1 << 20).unwrap();
+    assert!(rm.committed);
+    let meta_after_rm = load_local_metadata(&table_dir);
+    let snap_rm = meta_after_rm.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(
+        snap_rm
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        snap_rm
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_rm
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.000000")
+    );
+    assert_eq!(
+        snap_rm
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_rm
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("raw:6")
+    );
+}
+
+#[test]
+fn iceberg_health_watermarks_sorted_unclustered_ratio_rounding_and_legacy_backfill() {
+    use goose_iceberg_spec::HEALTH_SUMMARY_KEYS;
+    use goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
+    use goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
+    use goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
+    use goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
+    use goose_io::CompactionGroupTask;
+    use goose_io::DataCompactionConfig;
+    use goose_io::IcebergTableSource;
+    use goose_io::TableSource;
+    use goose_io::commit_data_compaction;
+    use goose_io::execute_compaction_group;
+    use goose_io::iceberg::IcebergDmlPolicy;
+    use goose_io::iceberg::IcebergDmlRequest;
+    use goose_io::iceberg::commit_iceberg_dml_location;
+    use goose_io::iceberg::compact::CompactionRun;
+    use goose_io::plan_data_compaction;
+
+    let dir = TestDir::new("iceberg_health_sorted_backfill");
+    let staging = dir.path().join("staging");
+    let table_dir = dir.path().join("sorted_tbl");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = sample_schema();
+    let creds = StorageCredentials::default();
+    let loc = table_dir.to_string_lossy().into_owned();
+
+    // 1. Create a sorted v3 table ordered by `id ASC`.
+    let mut create_opts = SinkOptions::default().with_format_version(3);
+    create_opts.sort_order.push(goose_ir::SinkSortField {
+        name: "id".into(),
+        asc: true,
+        nulls_first: false,
+    });
+    IcebergTableWriter::create_empty_table_with_options(
+        &loc,
+        &schema,
+        &[],
+        &create_opts,
+        false,
+        &creds,
+    )
+    .unwrap();
+
+    // First sorted file [1, 3, 5]: single file has 0 unclustered bytes.
+    let f1 = stage_parquet(&staging, "s1.parquet", &[1, 3, 5], &["a", "b", "c"]);
+    IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f1],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_format_version(3),
+    )
+    .unwrap();
+    let snap1 = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap1
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap1
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Append overlapping file [2, 4, 6]: unclustered bytes increases by added bytes.
+    let f2 = stage_parquet(&staging, "s2.parquet", &[2, 4, 6], &["d", "e", "f"]);
+    let f2_bytes = f2.bytes_written;
+    let res2 = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f2],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_format_version(3),
+    )
+    .unwrap();
+    let snap2 = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap2
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some(f2_bytes.to_string().as_str())
+    );
+    assert_eq!(
+        snap2
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("2")
+    );
+
+    // 2. Half-up rounding check on delete_row_ratio (1 / 6 = 0.166667, 2 / 6 = 0.333333).
+    let src = IcebergTableSource::open("t", &table_dir, None)
+        .unwrap()
+        .with_row_locator_columns("__file", "__pos")
+        .unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut file_paths = std::collections::BTreeSet::new();
+    for morsel in morsels {
+        src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
+            for r in 0..batch.num_rows {
+                if let ScalarValue::Utf8(path) = batch.columns[2].get_scalar(r) {
+                    file_paths.insert(path);
+                }
+            }
+            Ok(true)
+        })
+        .unwrap();
+    }
+    let first_file = file_paths.into_iter().next().unwrap();
+    let mut req1 = IcebergDmlRequest::new(res2.snapshot_id);
+    req1.policy = IcebergDmlPolicy {
+        cow_rewrite_ratio: 0.90,
+    };
+    req1.deleted_positions.insert(first_file.clone(), vec![0]);
+    let d1 = commit_iceberg_dml_location(&loc, req1, &creds).unwrap();
+    let snap_d1 = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap_d1
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.166667")
+    );
+    // Exact recompute during DML detects both overlapping files [1,5] and [2,6].
+    let unclustered_d1: u64 = snap_d1
+        .summary
+        .get(SUMMARY_UNCLUSTERED_BYTES)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(unclustered_d1 >= f2_bytes);
+
+    let mut req2 = IcebergDmlRequest::new(d1.new_snapshot_id.unwrap());
+    req2.policy = IcebergDmlPolicy {
+        cow_rewrite_ratio: 0.90,
+    };
+    req2.deleted_positions.insert(first_file, vec![1]);
+    commit_iceberg_dml_location(&loc, req2, &creds).unwrap();
+    let snap_d2 = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap_d2
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.333333")
+    );
+
+    // 3. Sorted compaction resolves both overlap and deletes -> unclustered_bytes drops to "0".
+    let cfg = DataCompactionConfig {
+        min_file_size_bytes: 64 << 20,
+        target_file_size_bytes: 64 << 20,
+        min_input_files: 2,
+        sort_by: vec!["id".into()],
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table_dir, &cfg).unwrap();
+    let run = CompactionRun::start(&table_dir, true).unwrap().unwrap();
+    let outcomes: Vec<_> = plan
+        .groups
+        .iter()
+        .map(|group| {
+            execute_compaction_group(&CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
+                storage_credentials: vec![],
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: cfg.target_file_size_bytes,
+                sort_by: cfg.sort_by.clone(),
+                encoder: cfg.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().into(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    assert!(commit_data_compaction(&plan, outcomes).unwrap().committed);
+    let snap_sorted = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap_sorted
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_sorted
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        snap_sorted
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_sorted
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.000000")
+    );
+
+    // 4. Legacy/external snapshot missing all 4 `goose.*` health keys backfills accurately on the
+    //    next append instead of silently resetting prior counts to 0.
+    let hint_path = table_dir.join("metadata/version-hint.text");
+    let ver: u64 = std::fs::read_to_string(&hint_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let meta_path = table_dir.join(format!("metadata/v{ver}.metadata.json"));
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    let current_id = raw["current-snapshot-id"].as_i64().unwrap();
+    for snap in raw["snapshots"].as_array_mut().unwrap() {
+        if snap["snapshot-id"].as_i64() == Some(current_id) {
+            let obj = snap["summary"].as_object_mut().unwrap();
+            for key in HEALTH_SUMMARY_KEYS {
+                obj.remove(key);
+            }
+        }
+    }
+    std::fs::write(&meta_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let f3 = stage_parquet(&staging, "s3.parquet", &[7, 8], &["g", "h"]);
+    let f3_bytes = f3.bytes_written;
+    IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f3],
+        IcebergCommitMode::Append,
+        &SinkOptions::default().with_format_version(3),
+    )
+    .unwrap();
+    let snap_backfilled = load_local_metadata(&table_dir)
+        .resolve_snapshot(None)
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        snap_backfilled
+            .summary
+            .get(SUMMARY_SMALL_DATA_FILES)
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        snap_backfilled
+            .summary
+            .get(SUMMARY_PUFFIN_DV_FILES)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        snap_backfilled
+            .summary
+            .get(SUMMARY_DELETE_ROW_RATIO)
+            .map(String::as_str),
+        Some("0.000000")
+    );
+    assert_eq!(
+        snap_backfilled
+            .summary
+            .get(SUMMARY_UNCLUSTERED_BYTES)
+            .map(String::as_str),
+        Some(f3_bytes.to_string().as_str())
+    );
+}

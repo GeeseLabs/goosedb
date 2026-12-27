@@ -548,7 +548,7 @@ pub(super) fn validate_output_specs(
     Ok(())
 }
 
-pub(super) fn canonical_partition_key(
+pub(crate) fn canonical_partition_key(
     part: &HashMap<String, Option<ScalarValue>>,
 ) -> BTreeMap<String, Option<ScalarValue>> {
     part.iter().map(|(k, v)| (k.clone(), v.clone())).collect()

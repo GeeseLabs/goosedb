@@ -320,6 +320,24 @@ impl CasObjectStore for OpenDalCasStore {
         }
     }
 
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> anyhow::Result<ConditionalWrite> {
+        anyhow::ensure!(!expected_etag.is_empty(), "expected ETag cannot be empty");
+        self.validate_object_path(path)?;
+        self.verify_cas_support()?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let etag = expected_etag.to_owned();
+        let deleted = run_io(async move { store.delete_if_match(&key, &etag).await })
+            .map_err(io_to_anyhow)?;
+        if deleted {
+            Ok(ConditionalWrite::Written {
+                etag: expected_etag.to_owned(),
+            })
+        } else {
+            Ok(ConditionalWrite::PreconditionFailed)
+        }
+    }
+
     fn delete_many(&self, keys: &[String]) -> Result<(), S3CasError> {
         if keys.is_empty() {
             return Ok(());
