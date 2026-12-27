@@ -20,6 +20,7 @@ use goose_vector::RowVector;
 
 use super::GroupingOutput;
 use super::GroupingRequest;
+use super::execute::try_push_scan_aggregates_or_narrow_decimals;
 use crate::ProfileHashAggMode;
 use crate::ProfileOperatorKind;
 use crate::config::FastPath;
@@ -72,39 +73,53 @@ pub(in crate::engine) fn try_streaming_partial(
     }
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
-    let exec = Arc::new(
-        HashAggExec::new(
-            group_exprs.clone(),
-            aggr_exprs,
-            &input.schema(),
-            HashAggMode::Partial,
-            Arc::new(schema.clone()),
-            ctx.config.aggregate_partitions(),
-            Arc::clone(&metrics),
-        )?
-        .with_memory_pool(ctx.memory_pool.as_ref())
-        .with_fast_paths(&ctx.config.fast_paths),
-    );
-    if !exec.can_streaming_partial_flush()
-        || !ctx.config.fast_paths.select(FastPath::AggStreamingPartial)
-    {
+    let input_schema = input.schema();
+    let mut exec = HashAggExec::new(
+        group_exprs.clone(),
+        aggr_exprs,
+        &input_schema,
+        HashAggMode::Partial,
+        Arc::new(schema.clone()),
+        ctx.config.aggregate_partitions(),
+        Arc::clone(&metrics),
+    )?
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
+    let fast_paths = &ctx.config.fast_paths;
+    if !exec.can_streaming_partial_flush() || !fast_paths.enabled(FastPath::AggStreamingPartial) {
         return Ok(None);
     }
 
-    // Streamed partial keys may repeat. Materialized partial aggregation retains its
-    // normal uniqueness guarantees and remains eligible for local passthrough.
-    let (source, steps) = decompose_pipeline(input, ctx, vec![])?;
-    let result = run_decomposed_pipeline(
-        source,
-        steps,
-        false,
-        PipelineSinkKind::HashAggStreamingPartial(exec, target),
-        ctx,
-    )?;
+    let (mut source, steps) = decompose_pipeline(input, ctx, vec![])?;
+    let pushed = steps.is_empty()
+        && try_push_scan_aggregates_or_narrow_decimals(
+            &mut source,
+            &mut exec,
+            &input_schema,
+            aggr_exprs,
+            true,
+            &metrics,
+            ctx,
+        )?;
+    let (sink, operator) = if pushed {
+        // The scan already emits one partial state per morsel, so nothing is left to group.
+        let sink = match target {
+            PartialSink::Shuffle(stream) => PipelineSinkKind::Stream(stream),
+            PartialSink::Pull(sink) => PipelineSinkKind::Pull(sink),
+        };
+        (sink, "HashAggExec (Partial)")
+    } else {
+        // Streamed partial keys may repeat. Materialized partial aggregation retains its
+        // normal uniqueness guarantees and remains eligible for local passthrough.
+        fast_paths.record(FastPath::AggStreamingPartial);
+        let sink = PipelineSinkKind::HashAggStreamingPartial(Arc::new(exec), target);
+        (sink, "HashAggExec (StreamingPartial)")
+    };
+    let result = run_decomposed_pipeline(source, steps, false, sink, ctx)?;
     Ok(Some(ExecutionProfileNode {
         kind: ProfileOperatorKind::HashAgg(ProfileHashAggMode::Partial),
         rf_meta: Default::default(),
-        operator: "HashAggExec (StreamingPartial)".into(),
+        operator: operator.into(),
         metrics: metrics.snapshot(),
         children: vec![result.profile],
     }))

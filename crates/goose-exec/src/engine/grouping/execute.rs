@@ -298,7 +298,7 @@ impl KeyEncodingPlan {
 /// Upgrades a bare scan feeding the aggregate with at most one of two paths: the whole
 /// global aggregate moves into the scan, or its decimal inputs are decoded narrow.
 /// Returns true when the scan now emits the partial states this operator would.
-fn try_push_scan_aggregates_or_narrow_decimals(
+pub(super) fn try_push_scan_aggregates_or_narrow_decimals(
     source: &mut PipelineSource<'_>,
     agg_exec: &mut HashAggExec,
     input_schema: &Schema,
