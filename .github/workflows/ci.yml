@@ -18,6 +18,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 env:
@@ -96,7 +98,7 @@ jobs:
           else
             echo "docs=false" >> "$GITHUB_OUTPUT"
           fi
-          if has_match '^python/|^crates/goose-dataframe/src/ffi|^scripts/verify-|^Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$'; then
+          if (grep -Ev '^python/README\.md$|^python/tests/iceberg_interop/' files.txt || true) | grep -Eq '^python/|^crates/goose-dataframe/(src/ffi|include)|^scripts/verify-|^Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$'; then
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
@@ -155,7 +157,7 @@ jobs:
 
   release-smoke:
     needs: changes
-    if: ${{ needs.changes.outputs.python == 'true' || (needs.changes.outputs.code == 'true' && github.event_name != 'pull_request') }}
+    if: ${{ needs.changes.outputs.python == 'true' || (needs.changes.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -185,7 +187,7 @@ jobs:
           GOOSE_NO_BUNDLE_LIB=1 uv build --sdist --out-dir "$RUNNER_TEMP/sdist" python
           python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/sdist/*.tar.gz
       - name: Release benchmark smoke test
-        if: ${{ needs.changes.outputs.code == 'true' && github.event_name != 'pull_request' }}
+        if: ${{ needs.changes.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         run: cargo x bench --quick
 
   python-install-gate:
