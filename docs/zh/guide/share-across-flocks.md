@@ -17,7 +17,7 @@ GooseDB 采用彻底的存算分离架构。你可以同时运行多个完全独
 | 层级 | 是否跨 Flock 共享 | 说明 |
 | --- | --- | --- |
 | **对象存储数据文件**（Parquet、Puffin 删除向量） | **共享** | 直接零拷贝读取 S3 / GCS / Azure Blob 中的不可变数据文件。 |
-| **Iceberg 表元数据与快照** | **共享** | 各 Flock 均可解析最新提交的 Iceberg 快照（或通过 `VERSION AS OF <snapshot_id>` 指定历史快照）。 |
+| **Iceberg 表元数据与快照** | **共享** | 各 Flock 均可解析最新提交的 Iceberg 快照（或通过 `AT (VERSION => <snapshot_id>)` 指定历史快照）。 |
 | **Worker 内存池与落盘目录** | **不共享** | 每个 Flock 独立执行 80% 宿主机/cgroup 内存包络与本地 `--scratch-dir`，重型 ETL 不会拖垮 BI Flock。 |
 | **L1/L2 对象缓存（`metadata.cache`、`blocks.cache`）** | **不共享** | 各 Flock 独立预热与淘汰本地缓存；缓存键绑定远端对象版本/ETag，不会产生脏读。 |
 | **Coordinator 作业状态与查询执行** | **不共享** | **单条 SQL 查询绝不跨越多个远端 Flock 执行。**每条查询只在其提交到的那一个 Flock 内部完整执行。 |
@@ -96,7 +96,7 @@ goose serve -w /etc/goose/bi-goosefile.toml \
 
 ```sql
 -- 合并小文件，仅清理 24 小时之前的旧快照，并始终保留最近 10 个快照
-OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' (
+OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' WITH (
   ALL,
   TARGET_FILE_SIZE '128MiB',
   EXPIRE_SNAPSHOTS,
@@ -105,8 +105,8 @@ OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' (
 );
 ```
 
-- **经验法则**：`OLDER_THAN` 至少设为所有只读 Flock 最大查询超时的 `2×`（例如 BI 查询超时 `30m` 时保留 `24h`），同时保留 `RETAIN_LAST >= 5`，保障时间旅行查询（`VERSION AS OF <snapshot_id>`）稳定可用。
-- **跨查询固定同一快照**：看板多图表需要严格一致的时间点时，先读取当前快照 ID，再在多条查询中显式指定 `SELECT ... FROM lake.analytics.orders VERSION AS OF <snapshot_id>`。
+- **经验法则**：`OLDER_THAN` 至少设为所有只读 Flock 最大查询超时的 `2×`（例如 BI 查询超时 `30m` 时保留 `24h`），同时保留 `RETAIN_LAST >= 5`，保障时间旅行查询（`AT (VERSION => <snapshot_id>)`）稳定可用。
+- **跨查询固定同一快照**：看板多图表需要严格一致的时间点时，先读取当前快照 ID，再在多条查询中显式指定 `SELECT ... FROM lake.analytics.orders AT (VERSION => <snapshot_id>)`。
 
 ## 下一步
 

@@ -8,12 +8,12 @@ goose ships as a single binary (`goose`) with 12 subcommands for local and remot
 cargo build --locked --release -p goose-cli
 
 # Query local Parquet, Iceberg, CSV/TSV, or JSONL directly
-./target/release/goose sql "COPY (SELECT id FROM range(1000) AS t(id)) TO './nums.parquet' (FORMAT PARQUET)"
+./target/release/goose sql "COPY (SELECT id FROM range(1000) AS t(id)) TO './nums.parquet' WITH (FORMAT PARQUET)"
 ./target/release/goose sql "SELECT COUNT(*) FROM read_parquet('./nums.parquet')"
-./target/release/goose sql "CREATE TABLE nums_ice USING ICEBERG LOCATION './nums_ice' AS SELECT * FROM './nums.parquet'"
+./target/release/goose sql "CREATE TABLE nums_ice USING iceberg LOCATION './nums_ice' AS SELECT * FROM './nums.parquet'"
 
 # Declare credentials ([auth.*]) and catalogs ([catalogs.*]) via a Goosefile (-w / --workspace)
-./target/release/goose sql -w Goosefile "SHOW DATABASES"
+./target/release/goose sql -w Goosefile "SHOW CATALOGS"
 ./target/release/goose sql --no-workspace ./data "SHOW TABLES"
 
 # Direct SQL over object storage
@@ -49,7 +49,7 @@ goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/c
 goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --id worker-2
 
 # Query remotely via CLI (stateless per-request workspace JSON + Arrow IPC /results)
-goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
+goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW CATALOGS" --format jsonl
 ```
 
 ## Docker & Kubernetes
@@ -109,7 +109,7 @@ Prometheus scraping uses authenticated bearer tokens (least-privilege `metrics:r
 
 ## Authentication, TLS & Session Confinement
 
-goose validates client credentials statelessly per request into a verified `Principal` (`subject`, `tenant`, `roles`, `scopes`, `quota`) using one configured mode: single-client `--token`/`--token-file`, scoped `[[auth.tokens]]` (literal `token` or 64-hex `sha256` digest, `scopes` validated against `query:read`/`query:maintain`/`query:write`/`workspace:override`/`metrics:read`/`cluster:admin`, role-derived when `scopes` is omitted and `roles` is non-empty), `HS256` HMAC JWT (`[auth].hmac_*` / `GOOSE_HMAC_*`), `RS256`/`ES256` OIDC+JWKS (`[auth].oidc_*` / `GOOSE_OIDC_*`, `tenant_claim` / `GOOSE_TENANT_CLAIM`), or ephemeral `--dev-token`:
+goose validates client credentials statelessly per request into a verified `Principal` (`subject`, `tenant`, `roles`, `scopes`, `quota`) using one configured mode: single-client `--token`/`--token-file`, scoped `[[auth.tokens]]` (literal `token` or 64-hex `sha256` digest, `tenant` defaulting to `"default"` when omitted, `scopes` validated against `query:read`/`query:maintain`/`query:write`/`workspace:override`/`metrics:read`/`cluster:admin`, role-derived when `scopes` is omitted and `roles` is non-empty), `HS256` HMAC JWT (`[auth].hmac_*` / `GOOSE_HMAC_*`), `RS256`/`ES256` OIDC+JWKS (`[auth].oidc_*` / `GOOSE_OIDC_*`, `tenant_claim` / `GOOSE_TENANT_CLAIM`), or ephemeral `--dev-token`:
 
 - **Plane separation**: Internal worker HTTP (`/api/v1/internal/worker/*`) and direct worker TCP RPCs accept only `--cluster-token-file`; client OIDC/HMAC/scoped-static/`--dev-token` credentials are rejected on worker RPCs, and cluster tokens are rejected on external routes.
 - **Compute-layer AuthZ & Quotas**: `JobRecord` binds `owner_subject` and `tenant_id`, `idempotency_key` namespaces by `(tenant_id, owner_subject, idempotency_key)`, `X-Goose-Tenant` overrides require `cluster:admin` (`403` otherwise), `PATCH /api/v1/workers/{id}` with `{"state":"draining"}` lets `cluster:admin` clients and the Web Console drain workers without touching cluster secrets, and `PrincipalQuota` clamps per-job `max_memory`, `max_timeout`, `max_scan`, and `max_concurrency` (`429 Too Many Requests`).

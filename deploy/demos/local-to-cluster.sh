@@ -73,7 +73,7 @@ for p in 0 1 2 3; do
       'category_' || CAST((i * 7) % 12 AS VARCHAR) AS category,
       CAST((i % 1000) + 1 AS DOUBLE) * 1.25 AS amount
     FROM generate_series(${start_id}, ${end_id}) AS t(i)
-  ) TO '${WORK_DIR}/sales/part-${p}.parquet' (FORMAT PARQUET);
+  ) TO '${WORK_DIR}/sales/part-${p}.parquet' WITH (FORMAT PARQUET);
   " >/dev/null
 done
 

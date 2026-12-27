@@ -256,20 +256,42 @@ Supported frame clauses:
 
 ## Table Functions
 
-Table functions appear in `FROM` clauses and joins. File readers accept local paths, globs (`*`, `?`, `**`), `-` (`stdin` for CSV/TSV/JSONL), and remote object-store URIs; see [Open Table & File Formats](../formats/open-formats.md) for CSV/JSON option details.
+Table functions appear in `FROM` clauses and joins, and every registered scalar, aggregate, window, and table function is queryable via `SELECT * FROM system.functions`. Named options accept either `option => value` or `option = value`.
+
+### Canonical `read_<format>` File & Table Readers
+
+File readers accept local paths, globs (`*`, `?`, `**`), `-` (`stdin` for CSV/TSV/JSONL), and remote object-store URIs; see [Open Table & File Formats](../formats/open-formats.md) for format option details.
 
 | Table Function | Arguments & Options | Description |
 | --- | --- | --- |
-| `read_parquet(uri[, filename = bool])` | `uri` (`path` / `location`), `filename` | Scans Parquet files, globs, or Hive-partitioned directories with schema unioning and pruning. |
-| `read_iceberg(uri[, snapshot_id = id])` | `uri`, `snapshot_id` (`snapshot`, or 2nd positional arg) | Scans an Apache Iceberg v1–v3 table directory or pinned snapshot (alias: `iceberg_scan`). |
-| `read_goose(uri[, table = name])` | `uri`, `table` (or 2nd positional arg) | Scans a table inside a `.goose` columnar container file. |
-| `read_csv(uri, ...)` | `delimiter`, `quote`, `escape`, `header`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`/`null`, `ignore_errors`, `filename` | Scans plain, `.gz`, or `.zst` CSV files in parallel. |
-| `read_tsv(uri, ...)` | Same options as `read_csv` (default `delimiter = '\t'`) | Scans tab-separated text files. |
-| `read_json(uri, ...)` | `ignore_errors`, `filename` | Scans JSONL/NDJSON, multiline JSON objects, or JSON object arrays (aliases: `read_jsonl`, `read_ndjson`). |
-| `read_avro(uri[, filename = bool])` | `uri` (`path` / `location`), `filename` | Scans Apache Avro Object Container Files (`.avro`) supporting `null`, `deflate`, `snappy`, and `zstandard` codecs. |
-| `read_<driver>(uri, ...)` | Custom `key = 'value'` options | Invokes a registered custom format plugin. |
+| `read_parquet(path[, filename => bool])` | `path` (`uri` / `location`), `filename` | Scans Parquet files, globs, or Hive-partitioned directories with schema unioning and pruning. |
+| `read_csv(path[, ...])` | `delimiter`, `quote`, `escape`, `header`, `sample_size`, `all_varchar`, `columns`/`types`, `null_padding`, `nullstr`/`null`, `ignore_errors`, `filename` | Scans plain, `.gz`, or `.zst` CSV files in parallel. |
+| `read_tsv(path[, ...])` | Same options as `read_csv` (default `delimiter => '\t'`) | Scans plain, `.gz`, or `.zst` tab-separated text files. |
+| `read_jsonl(path[, ...])` | `ignore_errors`, `filename` | Scans JSONL/NDJSON, multiline JSON objects, or JSON object arrays (plain, `.gz`, or `.zst`). |
+| `read_avro(path[, filename => bool])` | `path` (`uri` / `location`), `filename` | Scans Apache Avro Object Container Files (`.avro`) supporting `null`, `deflate`, `snappy`, and `zstandard` codecs. |
+| `read_goose(path[, table => name])` | `path`, `table` (or 2nd positional arg) | Scans a table inside a `.goose` columnar container file. |
+| `read_iceberg(path[, ...])` | `path`, plus at most one selector: `snapshot_id` (`snapshot`, or 2nd positional arg), `branch`, or `tag` | Scans an Apache Iceberg v1–v3 table directory at the current snapshot or a pinned snapshot/branch/tag. |
+| `read_<driver>(path[, ...])` | Custom `key => 'value'` options | Invokes a registered custom format plugin. |
+
+### Iceberg Integration Table Functions
+
+Pass either a mounted Iceberg table identifier (such as `'lake.sales.orders'` or `'orders'`) or a direct table directory/object-store URI as `target`:
+
+| Table Function | Output Columns | Description |
+| --- | --- | --- |
+| `iceberg_snapshots(target)` | `committed_at`, `snapshot_id`, `parent_id`, `operation`, `manifest_list`, `summary` (`Variant`) | Lists committed snapshots in the table metadata, including `goose.*` compaction health watermarks inside `summary`. |
+| `iceberg_history(target)` | `made_current_at`, `snapshot_id`, `parent_id`, `is_current_ancestor` | Lists the table's snapshot log and whether each entry is an ancestor of the current head snapshot. |
+| `iceberg_files(target)` | `content`, `file_path`, `file_format`, `spec_id`, `partition`, `record_count`, `file_size_in_bytes`, `column_sizes`, `value_counts`, `null_value_counts`, `nan_value_counts`, `lower_bounds`, `upper_bounds`, `split_offsets`, `equality_ids`, `referenced_data_file` | Lists live data files (`content = 0`), position delete files / v3 Puffin DVs (`content = 1`), and equality delete files (`content = 2`) for the current snapshot. |
+| `iceberg_manifests(target)` | `content`, `path`, `length`, `partition_spec_id`, `added_snapshot_id`, `added_data_files_count`, `existing_data_files_count`, `deleted_data_files_count`, `added_rows_count`, `existing_rows_count`, `deleted_rows_count`, `partition_summaries` | Lists manifest files referenced by the current snapshot's manifest list. |
+| `iceberg_partitions(target)` | `partition`, `spec_id`, `record_count`, `file_count`, `total_data_file_size_in_bytes`, `position_delete_record_count`, `position_delete_file_count`, `equality_delete_record_count`, `equality_delete_file_count`, `last_updated_at`, `last_updated_snapshot_id` | Aggregates live file, row, byte, and delete counts per partition key. |
+| `iceberg_diff(target, from_version, to_version)` | Target (`to_version`) table columns plus `_file` (`Utf8`), `_pos` (`Int64`), `_weight` (`Int64`) | Emits row-level incremental changes along an ancestor chain (`+1` added, `-1` deleted; `from_version` / `to_version` also accept `from_snapshot_id` / `to_snapshot_id` or `NULL`). |
+
+### Series, Array Expansion & Sample Generators
+
+| Table Function | Arguments & Options | Description |
+| --- | --- | --- |
 | `range([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the half-open interval `[start, stop)` (default `start = 0`, `step = 1`). |
 | `generate_series([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the closed interval `[start, stop]` (inclusive of `stop`). |
 | `UNNEST(arr[, ...]) [WITH ORDINALITY]` | One or more `Variant` array expressions | Expands array elements into rows, optionally appending a 1-based `Int64` ordinality column. |
 | `FLATTEN(v[, path])` | `Variant` expression and optional path string | Expands a `Variant` array or object (supporting `FROM FLATTEN(...)` and `LATERAL FLATTEN(t.v)`) into `(key VARCHAR, index BIGINT, value VARIANT)` rows (arrays set `key = NULL` and 0-based `index`; objects set `key` and `index = NULL`; empty containers, scalars, and SQL `NULL` emit 0 rows). |
-| `sample(dataset, table[, sf, seed])` | Built-in `tpch`, `telemetry`, `market` workloads | Generates a built-in sample table on the fly (`sample_datasets()` and `sample_queries([dataset])` list catalog metadata; `CALL LOAD_SAMPLE(...)` and `CALL SAMPLE_QUERY(...)` materialize tables or execute benchmark queries). |
+| `sample(dataset, table)` | Built-in `tpch`, `telemetry`, `market` workloads | Generates a built-in sample table on the fly (`sample_datasets()` and `sample_queries(dataset)` list catalog metadata; `CALL LOAD_SAMPLE(...)` and `CALL SAMPLE_QUERY(...)` materialize tables or execute benchmark queries). |

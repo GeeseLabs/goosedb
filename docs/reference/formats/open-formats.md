@@ -55,20 +55,22 @@ read_only = false
 
 ```sql
 SELECT * FROM read_iceberg('s3://warehouse/sales/orders');
-SELECT * FROM iceberg_scan('./warehouse/orders', snapshot_id = 48291042);
-SELECT * FROM lake.analytics.orders FOR VERSION AS OF 48291042;
+SELECT * FROM read_iceberg('./warehouse/orders', snapshot_id => 48291042);
+SELECT * FROM lake.analytics.orders AT (VERSION => 48291042);
+SELECT * FROM iceberg_snapshots('lake.analytics.orders');
 SELECT * FROM iceberg_diff('lake.analytics.orders', 48291042, 48291099);
 
-CREATE ICEBERG TABLE lake.analytics.orders (
+CREATE TABLE lake.analytics.orders (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
-) PARTITION BY (order_date)
+) USING iceberg
+PARTITION BY (order_date)
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 ```
 
-- **Zero-catalog Iceberg warehouse (`type = "iceberg"`, legacy alias `iceberg-s3`)**: Uses one layout across both local directory paths (`uri = "./warehouse"`) and S3 (`uri = "s3://bucket/warehouse"`), storing namespace markers (`_catalog/namespaces/<encoded>/_namespace.json`), table pointers (`_catalog/tables/<encoded>/<table-name>.json`), and persisted Iceberg View v1 pointers (`_catalog/views/<encoded>/<view-name>.json`) directly under the warehouse root without a separate catalog service. Every table or view commit publishes an immutable metadata file and atomically advances the pointer via local companion file locks + atomic rename or S3 conditional writes (`If-None-Match: *` and `If-Match: <etag>`). An `INSERT INTO` that loses a race to another commit rebases on it, up to five commits in total, unless the columns changed or the statement names an `expected_snapshot_id`; other writes fail with `cas_conflict`. Definitive `412 Precondition Failed` conflicts clean up staged metadata; uncertain transport errors return `DurabilityUncertain` (HTTP `503`) and preserve staged metadata for reconciliation. Supports full SQL `CREATE [OR REPLACE] TABLE`, `CREATE [OR REPLACE] [TEMP] VIEW`, `DROP TABLE [PURGE]`, `DROP VIEW`, `INSERT [INTO ... WITH ('summary.*', 'expected_snapshot_id')]`, `COPY`, `ALTER TABLE`, `CREATE SCHEMA`, `DROP SCHEMA`, `OPTIMIZE TABLE` (orphan cleanup defaults to 72 hours with a 24-hour floor for non-`Override` writes), `REGISTER TABLE`, `SHOW CATALOGS` / `SHOW SCHEMAS` / `SHOW TABLES` / `SHOW VIEWS`, `FOR VERSION` / `FOR TIMESTAMP AS OF` time travel, metadata tables, and `iceberg_diff`.
-- **Ownership write fence (`goose.managed_by`) & persisted views**: Tables and views stamped with `goose.managed_by = "<owner>"` reject ad hoc writes and cross-owner mutations with `403`, and ad hoc table or view creation/replacement cannot set `goose.managed_by`. `Managed(owner)` jobs automatically stamp `goose.managed_by = "<owner>"` on create and preserve it across `CREATE OR REPLACE` (and `query:maintain` with role `managed-writer:<owner>` authorizes statement-level `OPTIMIZE`); `Override` writes require `cluster:admin`. Persisted views execute as `SECURITY INVOKER` with live query type binding (rejecting only explicit pinned-column count mismatches) and never expose raw view SQL in `SHOW VIEWS` or `GET /api/v1/tables`.
+- **Zero-catalog Iceberg warehouse (`type = "iceberg"`)**: Uses one layout across both local directory paths (`uri = "./warehouse"`) and S3 (`uri = "s3://bucket/warehouse"`), storing namespace markers (`_catalog/namespaces/<encoded>/_namespace.json`), table pointers (`_catalog/tables/<encoded>/<table-name>.json`), and persisted Iceberg View v1 pointers (`_catalog/views/<encoded>/<view-name>.json`) directly under the warehouse root without a separate catalog service. Every table or view commit publishes an immutable metadata file and atomically advances the pointer via local companion file locks + atomic rename or S3 conditional writes (`If-None-Match: *` and `If-Match: <etag>`). An `INSERT INTO` that loses a race to another commit rebases on it, up to five commits in total, unless the columns changed or the statement names an `expected_snapshot_id`; other writes fail with `cas_conflict`. Definitive `412 Precondition Failed` conflicts clean up staged metadata; uncertain transport errors return `DurabilityUncertain` (HTTP `503`) and preserve staged metadata for reconciliation. Supports full SQL `CREATE [OR REPLACE] TABLE ... USING iceberg`, `CREATE [OR REPLACE] [TEMP] VIEW`, `DROP TABLE [PURGE]`, `DROP VIEW`, `INSERT [INTO ... WITH ('summary.*', 'expected_snapshot_id')]`, `COPY ... WITH (...)`, `ALTER TABLE`, `CREATE SCHEMA`, `DROP SCHEMA`, `OPTIMIZE TABLE ... [WITH (...)]` (orphan cleanup defaults to 72 hours with a 24-hour floor for non-`Override` writes), `REGISTER TABLE`, `SHOW CATALOGS` / `SHOW SCHEMAS` / `SHOW TABLES` / `SHOW VIEWS` / `SHOW PROPERTIES`, `AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)` time travel, and the `iceberg_{snapshots,history,files,manifests,partitions,diff}` table functions.
+- **Ownership write fence (`goose.managed_by`) & persisted views**: Tables and views stamped with `goose.managed_by = "<owner>"` reject ad hoc writes and cross-owner mutations with `403`, and ad hoc table or view creation/replacement cannot set `goose.managed_by`. `Managed(owner)` jobs automatically stamp `goose.managed_by = "<owner>"` on create and preserve it across `CREATE OR REPLACE` (and `query:maintain` with role `managed-writer:<owner>` authorizes statement-level `OPTIMIZE`); `Override` writes require `cluster:admin`. Persisted views execute as `SECURITY INVOKER` with live query type binding (rejecting only explicit pinned-column count mismatches) and never expose raw view SQL in `SHOW VIEWS`, `system.views`, or `information_schema.views`.
 - **Snapshot idempotency, compaction CAS fast-forward & health watermarks**: Iceberg commits record `goose.idempotency_key` in snapshot summaries to replay duplicate retries safely across coordinator restarts. Logical writers supplying `expected_snapshot_id` fast-forward cleanly across intervening pure physical `replace` `OPTIMIZE` commits when schema and partition specs are unchanged, and maintenance rewrites carry forward custom snapshot summary entries. Every committed Iceberg snapshot summary publishes four canonical compaction health watermarks: `goose.small_data_files` (live data files below `64 MiB`), `goose.puffin_dv_files` (distinct live v3 Puffin DV files), `goose.delete_row_ratio` (fixed 6-decimal ratio `"0.000000"`–`"1.000000"`), and `goose.unclustered_bytes` (overlapping or unbounded bytes under the default identity sort order, `"0"` when unsorted).
 - **Per-statement pointer freshness**: On every SQL read and write statement, mounted Iceberg catalogs check each referenced table's single-key catalog pointer without listing `metadata/`, lazily discovering externally created tables/views and failing closed with `AmbiguousIdentifier` if both a table and a view pointer share the same name.
 
@@ -84,19 +86,16 @@ WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
   | `timestamp_ns`, `timestamptz_ns` (v3) | `TIMESTAMP` | Read in microseconds, rounded down. Writes fail outside the range of 64-bit nanoseconds. |
 
   Nanosecond columns have further limits. GooseDB rejects data compaction of their tables, because it would drop nanoseconds, and equality deletes keyed on them. It cannot write to a table with an `identity` partition on one. Tables with these columns are available by path, but not through a directory or S3 warehouse mount, nor for writes through a REST catalog.
-- **Metadata tables**: Named Iceberg tables expose five read-only metadata relations via dotted suffixes — `<table>.snapshots`, `<table>.history`, `<table>.files`, `<table>.manifests`, and `<table>.partitions` (also inspectable with `DESCRIBE`):
-  - **Nested-namespace precedence**: Relation lookup always checks for an exact table match first. If a real table exists at `sales.snapshots`, `FROM sales.snapshots` resolves to that real table, while `FROM sales.snapshots.snapshots` resolves to its `snapshots` metadata relation.
-  - **Column-name scoping**: Metadata suffixes only apply in relation (`FROM`/`JOIN`/`DESCRIBE`) position; qualified column references such as `SELECT events.snapshots FROM events` resolve to columns in the active query scope, and both can coexist in the same query (`SELECT e.snapshots, s.snapshot_id FROM events AS e CROSS JOIN events.snapshots AS s`).
-  - **Read-only & Iceberg-only**: Metadata relations cannot be mutated (`INSERT`/`DROP`/`OPTIMIZE`), and applying a metadata suffix to a non-Iceberg table or CTE fails closed.
+- **Metadata & diff table functions**: Inspect any mounted Iceberg table (`'lake.analytics.orders'`) or direct table directory/URI (`'s3://warehouse/sales/orders'`) via six read-only table functions — `iceberg_snapshots(target)`, `iceberg_history(target)`, `iceberg_files(target)`, `iceberg_manifests(target)`, `iceberg_partitions(target)`, and `iceberg_diff(target, from_version, to_version)` (see [Iceberg Integration Table Functions](../sql/functions.md#iceberg-integration-table-functions)). Applying an `iceberg_*` function to a non-Iceberg table or CTE fails closed, while table properties remain queryable uniformly across catalogs via `SHOW PROPERTIES FROM <table>` and `system.table_properties`.
 
 ## CSV, TSV & JSONL / NDJSON
 
-Local scan drivers parse record-aligned blocks of plain, `.gz`, or `.zst` text in parallel. `read_json` (aliases `read_jsonl`, `read_ndjson`) accepts newline-delimited objects, multiline JSON objects, and JSON object arrays, and both CSV/TSV and JSON readers accept `-` (`stdin` up to `64 MiB`).
+Local scan drivers parse record-aligned blocks of plain, `.gz`, or `.zst` text in parallel. `read_jsonl` accepts newline-delimited objects, multiline JSON objects, and JSON object arrays, and both CSV/TSV and JSONL readers accept `-` (`stdin` up to `64 MiB`).
 
 ```sql
 SELECT * FROM read_csv('./logs/*.csv.gz', delimiter = ',', header = true, nullstr = 'N/A', ignore_errors = true, filename = true);
 SELECT * FROM read_tsv('./metrics.tsv.zst');
-SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_json('./events.jsonl') GROUP BY ALL;
+SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_jsonl('./events.jsonl') GROUP BY ALL;
 ```
 
 | Option | Applies To | Default | Notes |

@@ -89,7 +89,7 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 初始并行宽度按每个 Worker 约 256 MiB 估算，受当前健康 Worker 总数约束。分布式只读查询内存不足时，可在健康 Worker 总数上限内按两倍 Worker 数重试一次。
 
-在 `goose.toml`（`[execution]`）、REPL（`SET stage_execution_mode = "..."`）或作业请求中可选择多阶段执行策略：
+在 `goose.toml`（`[execution]`）或作业请求（`stage_execution_mode`）中可选择多阶段执行策略：
 
 | `stage_execution_mode` | 执行方式与适用场景 |
 | --- | --- |
@@ -152,7 +152,7 @@ PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst la
 - 该端口不提供 TLS，token 以明文传输。远程客户端请使用私有网络或 TLS 隧道。
 - 查询可以放在 `BEGIN`、`COMMIT`、`ROLLBACK` 之间，但每条查询读取各自的快照。事务块内的写语句无法回滚，因此会报错；写入时请在驱动中启用 autocommit。
 - `SET statement_timeout` 和 `SET default_transaction_read_only` 会生效，其他会话设置仅为兼容而接受，不影响查询结果。
-- 提供只读的 `information_schema.schemata`、`information_schema.tables`、`information_schema.views` 和 `information_schema.columns` 视图，同时支持 `SHOW TABLES` 与 `DESCRIBE`。不提供 `pg_catalog` 系统表（仅响应 `version()`、`current_database()`、`current_schema()`、`current_user` 等基础连接探测），因此依赖 `pg_catalog` 的客户端结构浏览器仍可能为空或报错。
+- 提供只读的 `system.*`（`catalogs`、`schemas`、`tables`、`views`、`columns`、`table_properties`、`settings`、`functions`）与 ANSI `information_schema.{schemata, tables, views, columns}` 视图，同时支持 `SHOW` 与 `DESCRIBE`。不提供 `pg_catalog` 系统表（仅响应 `version()`、`current_database()`、`current_schema()`、`current_user` 等基础连接探测），因此依赖 `pg_catalog` 的客户端结构浏览器仍可能为空或报错。
 - `UINT64` 列以 `NUMERIC` 发送，`VARIANT` 列以 `JSON` 发送。`TIMESTAMP` 不带时区，值为 UTC。
 
 ## 静态池路由与生命周期参数

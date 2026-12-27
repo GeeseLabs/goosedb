@@ -86,7 +86,7 @@ with pygoose.connect(
             SELECT * FROM features.events
             WHERE event_date BETWEEN DATE '2026-10-01' AND DATE '2026-12-01'
             ORDER BY user_id, event_ts
-        ) TO './training_set.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')
+        ) TO './training_set.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')
     """)
 ```
 

@@ -62,7 +62,7 @@ with pygoose.connect() as db:
     # 3. 写入本地 Apache Iceberg 表（默认 v3 格式）并通过 read_iceberg 查询
     db.sql("""
         COPY (SELECT * FROM sample.tpch.orders WHERE o_orderstatus = 'F')
-        TO './orders_iceberg' (FORMAT ICEBERG)
+        TO './orders_iceberg' WITH (FORMAT ICEBERG)
     """)
     res = db.sql("""
         SELECT o_orderpriority, COUNT(*) AS cnt, SUM(o_totalprice) AS total
@@ -108,13 +108,13 @@ goose "SHOW CATALOGS"
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
 goose "COPY (SELECT * FROM sample.market.trades) TO './trades.jsonl'"
 goose "SELECT o_orderstatus, COUNT(*) AS n FROM read_parquet('./orders.parquet') GROUP BY 1 ORDER BY 1"
-goose "SELECT side, COUNT(*) AS fills, AVG(price) AS avg_px FROM read_json('./trades.jsonl') GROUP BY 1"
+goose "SELECT side, COUNT(*) AS fills, AVG(price) AS avg_px FROM read_jsonl('./trades.jsonl') GROUP BY 1"
 
 # 3. 从标准输入流式读取 CSV 并以 JSON Lines 格式输出
 printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
 
 # 4. 创建并查询本地 Apache Iceberg v3 表
-goose "CREATE TABLE cli_orders USING ICEBERG LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
+goose "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
 goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
 ```
 

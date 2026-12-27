@@ -12,14 +12,14 @@ goose ./exports/orders.parquet | head
 goose ./exports | head
 
 # Query a positional file directly as `_` (and its file-stem alias)
-goose ./exports/orders.parquet "FROM _ WHERE o_totalprice > 250000 LIMIT 5"
+goose ./exports/orders.parquet "SELECT * FROM _ WHERE o_totalprice > 250000 LIMIT 5"
 
 # Pipe JSONL/CSV/TSV/Parquet/.goose directly into goose without quoting '-'
 cat events.jsonl | goose
-cat events.jsonl | goose "FROM _ WHERE latency_ms > 20 LIMIT 10"
+cat events.jsonl | goose "SELECT * FROM _ WHERE latency_ms > 20 LIMIT 10"
 
 # Query local Parquet/Iceberg or built-in sample data
-goose "FROM sample.tpch.orders SELECT o_orderstatus, COUNT(*) GROUP BY 1" --format markdown
+goose "SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1" --format markdown
 
 # Inspect schema, distinct counts, top values, percentiles & diagnostics (including stdin `-`)
 goose inspect ./exports/orders.parquet --format json --sample 3
@@ -204,7 +204,7 @@ goose sql --agent -c "SELECT id FROM orders ORDER BY id"
 goose sql --agent --format jsonl -c "SELECT id FROM orders ORDER BY id"
 ```
 
-`--agent` is a behavioral switch (auto-enabled when coding-agent env vars such as `AI_AGENT`, `CLAUDECODE`, `CODEX_CI`, `CURSOR_AGENT`, or `ANTIGRAVITY_AGENT` are set; disable with `--no-agent`). When `--format` is omitted, `--agent` renders compact typed-header Markdown (`| col:TYPE |`) bounded to 50 rows (override with `--max-rows 0`) with explicit truncation footers and emits a `[goose] elapsed=... rows=... scanned_rows=... scanned_bytes=...` summary on `stderr`, plus structured JSON errors on failure. It composes cleanly with any explicit `--format` (for example `--agent --format jsonl` or `--agent --format json`).
+`--agent` is a behavioral switch (auto-enabled when coding-agent env vars such as `AI_AGENT`, `CLAUDECODE`, `CODEX_CI`, `CURSOR_AGENT`, or `ANTIGRAVITY_AGENT` are set; disable with `--no-agent`). When `--format` is omitted, `--agent` renders compact typed-header Markdown (`| col:TYPE |`) bounded to 50 rows (override with `--max-rows 0`) with explicit truncation footers and emits a `[goose] elapsed=... rows=... scanned_rows=... scanned_bytes=... io_bytes=...` summary on `stderr`, plus structured JSON errors on failure. It composes cleanly with any explicit `--format` (for example `--agent --format jsonl` or `--agent --format json`).
 
 ### Reuse results and bind script parameters
 
@@ -245,6 +245,8 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID, remote job ID or job reference as a relation (repeatable). |
 | `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
+| `--write-origin <ORIGIN>` | — | — | `adhoc` | Writer identity for remote Iceberg mutations and `OPTIMIZE` maintenance (`adhoc`, `override`, or `managed:<owner>`; requires `-C` / `--connect`). |
+| `--idempotency-key <KEY>` | — | — | none | Non-empty idempotency key for a single remote SQL statement; retries with the same key return the original job (requires `-C` / `--connect`). |
 | `--format <FMT>` | — | `GOOSE_FORMAT` | `table` | `table`, `markdown` (`md`), `csv`, `tsv`, `json`, or `jsonl` (`ndjson`). |
 | `--expanded` | `-x` | — | `false` | Render vertical key-value record cards (orthogonal to `--format`). |
 | `--ascii` | — | — | `false` | Render plain ASCII borders in `table` mode even on a TTY. |
@@ -368,7 +370,7 @@ goose worker undrain worker-1 --connect http://127.0.0.1:8080
 
 | Command | Flags & Arguments | Behavior |
 | --- | --- | --- |
-| `goose job ls` (`list`) | `-C`/`--connect`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
+| `goose job ls` (`list`) | `-C`/`--connect`, `--token*`, `--format <table\|json>`, `--verbose` | Lists caller job records from `/api/v1/jobs` (`--format` honors CLI > `GOOSE_FORMAT` > `[client].format` > TTY/agent auto-detection; pass `-v`/`--verbose` for full query plans and profiles). |
 | `goose job show <REF>` (`status`) | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters (pass `-v`/`--verbose` for full plans and profiles). |
 | `goose job wait <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Long-polls until the job finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
 | `goose job cancel <REF>` | `<REF>`, `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
@@ -424,7 +426,7 @@ Unknown TOML sections and keys fail validation immediately with migration hints 
 | `[connection.<name>]` | `endpoint`, `token_file` (resolved relative to the declaring TOML file) |
 | `[execution]` | `threads`, `memory_limit`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `timeout`, `max_scan`, `stage_execution_mode` (`"auto"` \| `"interactive"` \| `"batch"`) |
 | `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `grants`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_compression`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_input_rows`, `max_input`, `result_cache_bytes`, `drain_timeout`, `idle_exit`, `scale_out_threshold`, `max_local_scan` |
-| `[auth]` | `token_file`, `cluster_token_file`, `cluster_token_files`, `tokens` (`scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim`, plus inline catalog access policies (`default_deny` and `[auth.catalogs.<name>]` with `public`, `allow_roles`, `maintain_roles`, `write_roles`) |
+| `[auth]` | `token_file`, `cluster_token_file`, `cluster_token_files`, `tokens` (`tenant` defaults to `"default"` when omitted, `scopes` incl. `query:maintain` and `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim`, plus inline catalog access policies (`default_deny` and `[auth.catalogs.<name>]` with `public`, `allow_roles`, `maintain_roles`, `write_roles`) |
 
 ## Output Formats & Exit Codes
 
@@ -456,7 +458,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Catalog** | `.schema [table]` | `\d` | List all tables or run `DESCRIBE <table>`. |
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>`. |
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>`. |
-| **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`stage_execution_mode`) and REPL settings. |
+| **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`SHOW SETTINGS` / `system.settings`) and REPL settings. |
 | **Workspace** | `.workspace [show\|init [path]\|load <file>\|save [path]\|reset]` | — | Show redacted workspace state, scaffold a `Goosefile`, load a file, save the current session, or reset interactive edits. |
 | **Display** | `.format [format]` | `.mode` | Show or change the active output format. |
 | **Display** | `.expanded [off\|on\|auto]` | `\x` | Toggle expanded single-row card display (`\G` for one-shot). |

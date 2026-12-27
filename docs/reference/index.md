@@ -11,10 +11,10 @@ Authoritative technical specifications for GooseDB, organized into **6 categorie
 
 | Looking for… | Jump to | Minimal example |
 | --- | --- | --- |
-| `SELECT`, composable pipelines, `QUALIFY`, `ASOF JOIN`, `PIVOT`, time travel | [Query Syntax](./sql/queries.md) | `FROM orders WHERE status = 'F' GROUP BY region AGGREGATE count() AS n;` |
-| Built-in scalar, `Variant`, aggregate & window functions | [Functions Reference](./sql/functions.md) | `SELECT DATE_BIN(INTERVAL '5 minutes', ts), APPROX_COUNT_DISTINCT(uid) FROM events;` |
+| `SELECT`, `QUALIFY`, `ASOF JOIN`, `PIVOT`, time travel | [Query Syntax](./sql/queries.md) | `SELECT region, COUNT(*) AS n FROM orders WHERE status = 'F' GROUP BY region;` |
+| Built-in scalar, `Variant`, aggregate, window & `iceberg_*` table functions | [Functions Reference](./sql/functions.md) | `SELECT DATE_BIN(INTERVAL '5 minutes', ts), APPROX_COUNT_DISTINCT(uid) FROM events;` |
 | Checked arithmetic, casts, `TRY_*`, `Decimal128`, `Variant` | [Data Types](./sql/data-types.md) · [Type Rules](./sql/type-rules.md) | `SELECT TRY_CAST('42' AS BIGINT), PARSE_JSON('{"k":1}')['k']::INT;` |
-| `CREATE TABLE`, `CLONE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `OPTIMIZE` | [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `COPY (SELECT * FROM sales) TO './out.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
+| `CREATE TABLE`, `CLONE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `OPTIMIZE`, `system.*` | [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `COPY (SELECT * FROM sales) TO './out.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');` |
 | `goose` subcommands, zero-SQL verbs, MCP, REPL/TUI, `goose.toml` | [CLI Reference](./cli.md) | `goose ./orders.parquet` · `goose diff a.parquet b.parquet --key id` |
 | Declarative catalogs, `[auth.*]` credentials, `[profiles.*]` | [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --posture remote --format json` |
 | HTTP `/api/v1/query`, `/api/v1/jobs`, `/metrics`, Web Console | [HTTP API, Metrics & Console](./api/protocols-and-console.md) | `curl -sS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
@@ -37,11 +37,11 @@ Authoritative technical specifications for GooseDB, organized into **6 categorie
 
 | Page | Covers |
 | --- | --- |
-| [Query Syntax](./sql/queries.md) | Leading `FROM`, composable pipelines (`WHERE`, `AGGREGATE`, `WINDOW`, `SUMMARIZE`), `* EXCLUDE/REPLACE/RENAME/ILIKE`, `COLUMNS('regex')`, `JOIN` / `ASOF JOIN`, Iceberg `AT (VERSION \| TIMESTAMP \| BRANCH \| TAG => ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE`, `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs. |
+| [Query Syntax](./sql/queries.md) | `SELECT` & leading `FROM`, `* EXCLUDE/REPLACE/RENAME/ILIKE`, `COLUMNS('regex')`, `JOIN` / `ASOF JOIN`, Iceberg `AT (VERSION \| TIMESTAMP \| BRANCH \| TAG => ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE`, `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and experimental composable pipelines (`ScopeQL`). |
 | [Data Types & Expressions](./sql/data-types.md) | Full type matrix (`Int8`–`UInt64`, `Decimal128`, `Date32`, `TimestampMicros`, `Binary`, `Variant`), literals, checked overflow, `TRY_*` helpers, bitwise, and `Variant` indexing. |
 | [SQL Type Rules](./sql/type-rules.md) | Implicit widening, variadic common types (`CASE`, `COALESCE`, `VALUES`), `DIV` vs. `/`, function overload resolution, and `NOT IN` three-valued logic. |
-| [Functions Reference](./sql/functions.md) | Complete index of numeric, string/binary/regex, date/timestamp/time-series, conditional/hash/encoding, array/map/`Variant`, aggregate, window, and table functions. |
-| [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `CREATE [ICEBERG] TABLE`, zero-copy `CLONE`, `CREATE TEMP TABLE`, `INSERT [OVERWRITE]`, `UPDATE`, `DELETE`, `MERGE INTO`, `COPY TO`, `REGISTER TABLE`, `CREATE VIEW`, `ALTER TABLE`, `OPTIMIZE TABLE`, `SHOW`, `DESCRIBE`, `SUMMARIZE`. |
+| [Functions Reference](./sql/functions.md) | Complete index of numeric, string/binary/regex, date/timestamp/time-series, conditional/hash/encoding, array/map/`Variant`, aggregate, window, `read_<format>`, and `iceberg_*` table functions. |
+| [DDL, DML & Maintenance](./sql/dml-and-ddl.md) | `CREATE TABLE ... USING <format>`, zero-copy `CLONE`, `CREATE TEMP TABLE`, `INSERT [OVERWRITE]`, `UPDATE`, `DELETE`, `MERGE INTO`, `COPY ... WITH (...)`, `REGISTER TABLE`, `CREATE VIEW`, `ALTER TABLE ... SET PROPERTIES`, `OPTIMIZE TABLE`, `system.*` views, `SHOW`, `DESCRIBE`, `SET`/`RESET`. |
 
 ```sql
 -- Representative analytical query: Iceberg scan + Variant extract + QUALIFY
@@ -111,6 +111,6 @@ with pygoose.connect() as db:
 ```sql
 -- Read Iceberg at a pinned snapshot and materialize a compressed Parquet export
 COPY (
-  SELECT * FROM read_iceberg('./warehouse/sales/orders', snapshot_id = 48291042)
-) TO './orders_snapshot.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
+  SELECT * FROM read_iceberg('./warehouse/sales/orders', snapshot_id => 48291042)
+) TO './orders_snapshot.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
 ```

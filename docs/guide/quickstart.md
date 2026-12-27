@@ -72,7 +72,7 @@ with pygoose.connect() as db:
     db.sql(
         """
         CREATE TABLE orders_iceberg
-        USING ICEBERG LOCATION './orders_iceberg'
+        USING iceberg LOCATION './orders_iceberg'
         AS SELECT * FROM './orders.parquet'
         """
     )
@@ -129,18 +129,18 @@ mkdir goose-demo && cd goose-demo
 
 # 1. Query built-in sample catalogs and auto-sniffed CSV on stdin (`_` or `stdin`)
 goose "CALL sample_query('tpch', 6)"
-printf 'id,amount\n1,125\n2,340\n' | goose "FROM _ WHERE amount > 200" --format jsonl
+printf 'id,amount\n1,125\n2,340\n' | goose "SELECT id, amount FROM _ WHERE amount > 200" --format jsonl
 
 # 2. Materialize, preview, inspect, copy/convert, and query a local Parquet file
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
 goose ./orders.parquet | head
 goose inspect ./orders.parquet
-goose "FROM './orders.parquet' GROUP BY o_orderstatus AGGREGATE count() AS orders ORDER BY o_orderstatus"
+goose "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY o_orderstatus ORDER BY o_orderstatus"
 goose copy ./orders.parquet ./orders_top.jsonl --where "o_totalprice > 250000" --limit 20 --overwrite
 goose diff ./orders.parquet ./orders.parquet --key o_orderkey
 
 # 3. Materialize and query a local Apache Iceberg v3 table
-goose "CREATE TABLE cli_orders USING ICEBERG LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
+goose "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
 goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
 ```
 

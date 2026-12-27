@@ -70,13 +70,12 @@ When a caller selects **`result_mode: "stream_arrow"`**, the coordinator opens a
 
 | Route | Purpose |
 | --- | --- |
-| `/api/v1/query` | Synchronous SQL execution (waits up to effective timeout when `wait_ms` is omitted) or `dry_run: true` plan/schema validation (`POST`). |
+| `/api/v1/query` | Synchronous SQL execution (waits up to effective timeout when `wait_ms` is omitted), `ephemeral: true` catalog/table introspection over `system.*` and `iceberg_*`, or `dry_run: true` plan/schema validation (`POST`). |
 | `/api/v1/jobs` | Submit SQL jobs (`POST`) and list job history with execution profiles (`GET`; pass `?include_internal=true` to include `ephemeral: true` helper jobs). |
 | `/api/v1/jobs/{id}` | Long-poll job status (`GET`) or cancel (`DELETE`). |
-| `/api/v1/jobs/{id}/results` | Fetch paged materialized results (`GET`), or attach to a live `stream` / `stream_arrow` cursor (filtering, sorting, and `SUMMARIZE` run as standard SQL/ScopeQL jobs via `inputs`). |
+| `/api/v1/jobs/{id}/results` | Fetch paged materialized results (`GET`), or attach to a live `stream` / `stream_arrow` cursor (filtering, sorting, and `SUMMARIZE` run as SQL jobs via `inputs`). |
 | `/api/v1/jobs/{id}/profile` | Export a `goose-profile-v1` `.gprof.jsonl` execution profile (`?redacted=true&max_bytes=`). |
 | `/api/v1/uploads` | Stage (`POST`, with optional `X-Content-SHA256` verification and `sha256` receipt) and release (`DELETE /api/v1/uploads/{id}`) temporary input files. |
-| `/api/v1/tables`, `/api/v1/tables/{name}` | List visible tables and inspect maintenance metadata. |
 | `/api/v1/workers/{id}` | Inspect slot events or trigger graceful drain/undrain. |
 | `/api/v1/cluster` | Inspect membership, sandbox posture, cache stats, and cluster metrics. |
 | `/api/v1/cluster/reload` | Atomically hot-reload server `Goosefile.toml`, secrets, tokens, and cluster keys (`POST`). |

@@ -16,7 +16,7 @@ Understanding the isolation boundary prevents surprises in production:
 | Layer | Shared across Flocks? | Details |
 | --- | --- | --- |
 | **Object storage files** (Parquet, Puffin delete vectors) | **Yes** | Immutable files in S3 / GCS / Azure Blob are read directly with zero copy. |
-| **Iceberg table metadata & snapshots** | **Yes** | Every Flock resolves the latest committed Iceberg snapshot (or an explicit `VERSION AS OF <snapshot_id>`). |
+| **Iceberg table metadata & snapshots** | **Yes** | Every Flock resolves the latest committed Iceberg snapshot (or an explicit `AT (VERSION => <snapshot_id>)`). |
 | **Worker memory pools & spill scratch** | **No** | Each Flock enforces its own 80% host/cgroup RAM pool and local `--scratch-dir`. Heavy ETL cannot OOM a BI Flock. |
 | **L1/L2 object caches (`metadata.cache`, `blocks.cache`)** | **No** | Each Flock warms and evicts its own local cache independently; objects are keyed by remote version/ETag so stale reads cannot happen. |
 | **Coordinator job state & query execution** | **No** | **A single SQL query never spans multiple remote Flocks.** Each query executes end-to-end inside the Flock that receives it. |
@@ -96,7 +96,7 @@ Always configure a snapshot retention window larger than your longest reader que
 ```sql
 -- Compact small files and expire only snapshots older than 24 hours,
 -- while always retaining at least the last 10 snapshots.
-OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' (
+OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' WITH (
   ALL,
   TARGET_FILE_SIZE '128MiB',
   EXPIRE_SNAPSHOTS,
@@ -105,8 +105,8 @@ OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' (
 );
 ```
 
-- **Rule of thumb**: Set `OLDER_THAN` to at least `2×` the maximum allowed query timeout across all reader Flocks (for example, `24h` when BI queries time out after `30m`), and keep `RETAIN_LAST` >= `5` so time-travel queries (`VERSION AS OF <snapshot_id>`) continue to work predictably.
-- **Pinning a consistent snapshot across multiple queries**: Capture the current snapshot ID and query `SELECT ... FROM lake.analytics.orders VERSION AS OF <snapshot_id>` when a dashboard needs multiple charts to reflect the exact same point in time.
+- **Rule of thumb**: Set `OLDER_THAN` to at least `2×` the maximum allowed query timeout across all reader Flocks (for example, `24h` when BI queries time out after `30m`), and keep `RETAIN_LAST` >= `5` so time-travel queries (`AT (VERSION => <snapshot_id>)`) continue to work predictably.
+- **Pinning a consistent snapshot across multiple queries**: Capture the current snapshot ID and query `SELECT ... FROM lake.analytics.orders AT (VERSION => <snapshot_id>)` when a dashboard needs multiple charts to reflect the exact same point in time.
 
 ## Next steps
 

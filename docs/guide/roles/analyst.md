@@ -53,13 +53,21 @@ goose ui
 GooseDB's analytical SQL cuts down repetitive boilerplate during exploration:
 
 ```sql
--- Composable FROM-first pipelines: filter, aggregate, filter aggregates, and rank in evaluation order
+-- Leading FROM + wildcard modifiers: drop bulky raw columns and rename inline
+FROM './events/dt=2026-12-*.parquet'
+SELECT * EXCLUDE (raw_payload) RENAME (event_ts AS ts)
+WHERE status >= 500
+LIMIT 50;
+
+-- Group, count distinct users, filter aggregates, and rank in standard SQL
+SELECT
+  service,
+  COUNT(*) AS errors,
+  COUNT(DISTINCT user_id) AS affected_users
 FROM './events/dt=2026-12-*.parquet'
 WHERE status >= 500
-SELECT * EXCLUDE (raw_payload) RENAME (event_ts AS ts)
 GROUP BY service
-AGGREGATE count() AS errors, count_distinct(user_id) AS affected_users
-WHERE errors >= 10
+HAVING COUNT(*) >= 10
 ORDER BY errors DESC
 LIMIT 20;
 
@@ -94,7 +102,7 @@ goose "COPY (
   FROM analytics.sales.orders
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
-) TO './daily_kpis.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
+) TO './daily_kpis.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
 # Or copy/convert format and filter in one zero-SQL command
 goose copy ./daily_kpis.parquet ./daily_kpis.csv --where "revenue > 1000" --overwrite
 ```
