@@ -319,7 +319,11 @@ fn jsonl_scalar_leaf_observes_duplicates_unicode_numbers_and_nulls() {
         let result = column.take(&leaf.data_type(), 0);
         for (i, raw) in rows.iter().enumerate() {
             let full = goose_ir::variant::parse_json(raw).unwrap();
-            let found = full.as_ref().get_field("a").and_then(|v| v.get_field("x"));
+            let found = full
+                .as_ref()
+                .get_field("a")
+                .and_then(|v| v.get_field("x"))
+                .filter(|v| !v.is_json_null());
             let expected = if text {
                 found
                     .and_then(|v| v.to_display_string())
@@ -371,7 +375,8 @@ fn sibling_leaves_validate_overwritten_objects_and_reset_missing_descendants() {
             let found = leaf
                 .path
                 .iter()
-                .try_fold(full.as_ref(), |v, k| v.get_field(k));
+                .try_fold(full.as_ref(), |v, k| v.get_field(k))
+                .filter(|v| !v.is_json_null());
             let expected = if leaf.text {
                 found
                     .and_then(|v| v.to_display_string())

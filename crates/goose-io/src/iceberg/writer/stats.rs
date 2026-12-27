@@ -38,7 +38,6 @@ use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
-use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::nested_parquet::ExpectedIcebergLeaf;
 use crate::iceberg::nested_parquet::collect_all_field_ids;
@@ -65,19 +64,18 @@ pub struct ParquetFooterStats {
     pub(crate) record_count: i64,
 }
 
-fn temporal_types(schema: &IcebergSchema) -> HashMap<i32, String> {
-    schema
-        .fields
-        .iter()
-        .filter_map(|field| Some((field.id, field.temporal_type()?.as_str().to_owned())))
-        .collect()
+fn temporal_types(schema: &IcebergSchema) -> exn::Result<HashMap<i32, String>, IoError> {
+    Ok(collect_expected_leaves(schema)?
+        .into_iter()
+        .filter_map(|leaf| Some((leaf.id, leaf.field.temporal_type()?.as_str().to_owned())))
+        .collect())
 }
 
 pub fn validate_precomputed_footer_stats(
     stats: &ParquetFooterStats,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<(), IoError> {
-    if stats.temporal_types != temporal_types(ice_schema) {
+    if stats.temporal_types != temporal_types(ice_schema)? {
         exn::bail!(IoError::data_corruption(
             "Precomputed Iceberg footer stats do not match the temporal column types"
         ));
@@ -237,7 +235,7 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
     }
 
     Ok(ParquetFooterStats {
-        temporal_types: temporal_types(ice_schema),
+        temporal_types: temporal_types(ice_schema)?,
         column_sizes,
         value_counts,
         null_value_counts: null_map,
@@ -306,7 +304,7 @@ pub fn goose_file_stats(
     }
     let mut covered = vec![false; ice_schema.fields.len()];
     let mut stats = ParquetFooterStats {
-        temporal_types: temporal_types(ice_schema),
+        temporal_types: temporal_types(ice_schema)?,
         column_sizes: HashMap::new(),
         value_counts: HashMap::new(),
         null_value_counts: HashMap::new(),
@@ -467,21 +465,12 @@ fn staged_leaf_columns(
     schema: &Schema,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<Vec<(ExpectedIcebergLeaf, usize)>, IoError> {
-    if schema.len() != ice_schema.fields.len() {
+    if schema.len() < ice_schema.fields.len() {
         exn::bail!(IoError::data_corruption(format!(
-            "Iceberg staged schema width ({}) does not match commit schema ({})",
+            "Iceberg staged schema width ({}) is narrower than commit schema ({})",
             schema.len(),
             ice_schema.fields.len()
         )));
-    }
-    for (ir_field, ice_field) in schema.fields.iter().zip(&ice_schema.fields) {
-        let expected_ir = iceberg_type_to_ir(&ice_field.field_type)?;
-        if ir_field.data_type != expected_ir {
-            exn::bail!(IoError::internal(format!(
-                "Incorrect staged Iceberg type for '{}'",
-                ice_field.name
-            )));
-        }
     }
     let nested = has_nested_fields(&ice_schema.fields);
     let expected_leaves = collect_expected_leaves(ice_schema)?;

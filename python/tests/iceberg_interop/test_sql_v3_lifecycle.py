@@ -81,7 +81,7 @@ def test_sql_v3_lifecycle(warehouse):
         {"id": i, "v": i * 10} for i in range(24)]
 
 
-def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(warehouse):
+def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(rest):
     import pyarrow as pa
     from pyiceberg.schema import Schema
     from pyiceberg.types import (
@@ -118,69 +118,59 @@ def test_nested_struct_map_list_roundtrip_sql_dml_and_optimize(warehouse):
             required=False,
         ),
     )
-    table = warehouse.catalog.create_table(
-        ("db", "nested_types"),
-        schema=schema,
-        properties={"format-version": "3"},
-    )
-    seed = pa.table(
-        {
-            "id": pa.array([1, 2, 3], pa.int64()),
-            "s": pa.array(
-                [{"b": 1, "a": "x"}, {"b": None, "a": "y"}, None],
-                pa.struct([("b", pa.int32()), ("a", pa.string())]),
-            ),
-            "m": pa.array(
-                [[(1, "one")], [(10, "ten")], None],
-                pa.map_(pa.int32(), pa.string()),
-            ),
-            "l": pa.array([[1, 2, 3], [], None], pa.list_(pa.int32())),
-        }
+    table = rest.create("nested_types", schema)
+    name = rest.name("nested_types")
+    seed = pa.Table.from_pylist(
+        [
+            {"id": 1, "s": {"b": 1, "a": "x"}, "m": [(1, "one")], "l": [1, 2, 3]},
+            {"id": 2, "s": {"b": None, "a": "y"}, "m": [(10, "ten")], "l": []},
+            {"id": 3, "s": None, "m": None, "l": None},
+        ],
+        schema=schema.as_arrow(),
     )
     table.append(seed)
 
-    sql = warehouse.sql
     # 1. Path extraction terminal NULL normalization: GROUP BY s['b'] collapses
     #    {"b": null} and outer s IS NULL into one SQL NULL bucket.
-    grouped = sql(
-        "SELECT CAST(s['b'] AS INT) AS k, COUNT(*) AS n "
-        "FROM lake.db.nested_types GROUP BY s['b'] ORDER BY k NULLS LAST"
-    )
+    grouped = rest.goose.sql(
+        f"SELECT CAST(s['b'] AS INT) AS k, COUNT(*) AS n "
+        f"FROM {name} GROUP BY s['b'] ORDER BY k NULLS LAST"
+    ).to_pylist()
     assert grouped == [{"k": 1, "n": 1}, {"k": None, "n": 2}]
 
     # 2. GooseDB INSERT, UPDATE, DELETE, MERGE, and OPTIMIZE on the typed nested Iceberg table.
-    sql(
-        "INSERT INTO lake.db.nested_types VALUES "
+    rest.sql(
+        f"INSERT INTO {name} VALUES "
         "(4, PARSE_JSON('{\"b\":4,\"a\":\"w\"}'), PARSE_JSON('{\"4\":\"four\"}'), PARSE_JSON('[4,5]'))"
     )
-    sql(
-        "UPDATE lake.db.nested_types "
+    rest.sql(
+        f"UPDATE {name} "
         "SET s = PARSE_JSON('{\"b\":20,\"a\":\"y2\"}'), m = PARSE_JSON('{\"20\":\"twenty\"}') "
         "WHERE id = 2"
     )
-    sql("DELETE FROM lake.db.nested_types WHERE id = 3")
-    sql(
-        "MERGE INTO lake.db.nested_types t "
+    rest.sql(f"DELETE FROM {name} WHERE id = 3")
+    rest.sql(
+        f"MERGE INTO {name} t "
         "USING (SELECT 1 AS id UNION ALL SELECT 5) src ON t.id = src.id "
         "WHEN MATCHED THEN UPDATE SET l = PARSE_JSON('[10,20]') "
         "WHEN NOT MATCHED THEN INSERT (id, s, m, l) VALUES "
         "(src.id, PARSE_JSON('{\"b\":null,\"a\":\"five\"}'), PARSE_JSON('{\"5\":\"five\"}'), PARSE_JSON('[]'))"
     )
-    sql("OPTIMIZE TABLE lake.db.nested_types (DATA, FORCE)")
+    rest.sql(f"OPTIMIZE TABLE {name} (DATA, FORCE)")
 
     # 3. PyIceberg reads back exact typed values and PyArrow confirms Parquet schema,
     #    declared struct order (b before a!), and nested PARQUET:field_id metadata.
-    refreshed = warehouse.load("nested_types")
-    rows = sorted(pyiceberg_rows(refreshed), key=lambda r: r["id"])
+    table.refresh()
+    rows = sorted(pyiceberg_rows(table), key=lambda r: r["id"])
     assert rows == [
         {"id": 1, "s": {"b": 1, "a": "x"}, "m": [(1, "one")], "l": [10, 20]},
         {"id": 2, "s": {"b": 20, "a": "y2"}, "m": [(20, "twenty")], "l": []},
         {"id": 4, "s": {"b": 4, "a": "w"}, "m": [(4, "four")], "l": [4, 5]},
         {"id": 5, "s": {"b": None, "a": "five"}, "m": [(5, "five")], "l": []},
     ]
-    tasks = list(refreshed.scan().plan_files())
+    tasks = list(table.scan().plan_files())
     assert len(tasks) == 1
-    with refreshed.io.new_input(tasks[0].file.file_path).open() as stream:
+    with table.io.new_input(tasks[0].file.file_path).open() as stream:
         pf = pq.ParquetFile(stream)
         arrow_s = pf.schema_arrow
         s_field = arrow_s.field("s")
