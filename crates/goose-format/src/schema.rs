@@ -79,7 +79,9 @@ pub(crate) fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
         | DataType::TimestampMicros => PhysicalType::Int64,
         DataType::UInt64 => PhysicalType::UInt64,
         DataType::Float32 | DataType::Float64 => PhysicalType::Float64,
-        DataType::Decimal(p, _) if *p <= 18 => PhysicalType::Int64,
+        DataType::Decimal(p, _) if *p <= DataType::MAX_NARROW_DECIMAL_PRECISION => {
+            PhysicalType::Int64
+        }
         DataType::Decimal(_, _) => PhysicalType::Int128,
         DataType::Binary | DataType::Utf8 | DataType::Variant => PhysicalType::Binary,
         _ => unreachable!("unsupported DataType: {dt:?}"),

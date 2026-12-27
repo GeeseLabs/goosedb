@@ -36,7 +36,6 @@ use goose_ir::Schema;
 use goose_ir::hash::TableMap;
 
 use crate::batch::RowVector;
-use crate::batch::widen_narrow_decimal;
 use crate::bitmap::Bitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::AlignedSlab;
@@ -1077,7 +1076,7 @@ impl GooseFrame {
 
         encode_schema(&mut meta, schema)?;
         for (col, field) in batch.columns.iter().zip(&schema.fields) {
-            let widened = widen_narrow_decimal(col, &field.data_type);
+            let widened = col.widen_narrow_decimal(&field.data_type);
             let col = widened.as_ref().unwrap_or(col);
             if field.data_type == DataType::Null {
                 write_u8(&mut meta, COL_ENC_NULL);

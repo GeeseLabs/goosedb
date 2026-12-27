@@ -395,6 +395,7 @@ pub(super) fn decode(
         let ctx = ColumnDecodeContext {
             field: &scalar,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: dictionary.as_ref(),
             fsst: None,
         };
@@ -440,6 +441,7 @@ pub(super) fn decode(
         let frame_ctx = ColumnDecodeContext {
             field,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };

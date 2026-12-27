@@ -84,6 +84,7 @@ fn check_pages(
         let ctx = ColumnDecodeContext {
             field: &field,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };

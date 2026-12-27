@@ -152,6 +152,7 @@ impl Page {
         let decode_ctx = ColumnDecodeContext {
             field: &field,
             narrow_decimal_i64: false,
+            emit_narrow_i64: false,
             dict: None,
             fsst: None,
         };
@@ -268,6 +269,7 @@ fn shredded_without_residual_rejects_invalid_headers() {
     let ctx = ColumnDecodeContext {
         field: &field,
         narrow_decimal_i64: false,
+        emit_narrow_i64: false,
         dict: None,
         fsst: None,
     };

@@ -1067,9 +1067,7 @@ impl LaneLowerer {
     ) -> Option<(Reg, Reg)> {
         if layout.kind == PackedKeyKind::Direct64 {
             let k = &key_vals[0];
-            let key_reg = if matches!(k.data_type, DataType::Decimal(1..=18, _))
-                && k.lane_ty == LaneType::Wide128
-            {
+            let key_reg = if k.data_type.is_narrow_decimal() && k.lane_ty == LaneType::Wide128 {
                 let dst = self.alloc_reg(LaneType::I64)?;
                 self.emit(LaneInst::Narrow128To64 {
                     dst,
@@ -1169,8 +1167,7 @@ impl LaneLowerer {
             if count >= 4 {
                 return None;
             }
-            let src_reg = if matches!(field.data_type, DataType::Decimal(1..=18, _))
-                && val.lane_ty == LaneType::Wide128
+            let src_reg = if field.data_type.is_narrow_decimal() && val.lane_ty == LaneType::Wide128
             {
                 let narrowed = self.alloc_reg(LaneType::I64)?;
                 self.emit(LaneInst::Narrow128To64 {

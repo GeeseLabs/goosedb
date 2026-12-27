@@ -785,19 +785,8 @@ pub(super) fn validate_inputs(
 }
 
 fn physical_type_compatible(col: &Vector, expected: &DataType) -> bool {
-    if col.data_type() == *expected {
-        return true;
-    }
-    matches!(expected, DataType::Decimal(1..=18, _))
-        && match col {
-            Vector::Flat(FlatVector::Int64 { .. }) => true,
-            Vector::Constant(c) => matches!(
-                c.value(),
-                ScalarValue::Int64(_) | ScalarValue::Null(DataType::Int64)
-            ),
-            Vector::Dictionary(d) => matches!(d.values.as_ref(), FlatVector::Int64 { .. }),
-            _ => false,
-        }
+    let physical = col.data_type();
+    physical == *expected || expected.allows_narrow_i64_physical(&physical)
 }
 
 fn decimal_flat_entry_within_precision(

@@ -551,7 +551,7 @@ struct ColumnSize {
 fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
     *actual == dst.data_type
         || (*actual == DataType::Null && dst.nullable)
-        || matches!((actual, &dst.data_type), (DataType::Int64, DataType::Decimal(p, _)) if *p <= 18)
+        || dst.data_type.allows_narrow_i64_physical(actual)
 }
 
 pub(crate) struct StripeWriter {

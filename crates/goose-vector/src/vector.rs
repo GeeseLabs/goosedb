@@ -1270,6 +1270,83 @@ impl Vector {
         })
     }
 
+    /// Returns an `Int64` coefficient vector in the `declared` narrow-decimal layout, or `None`
+    /// when it needs no conversion.
+    pub fn widen_narrow_decimal(&self, declared: &DataType) -> Option<Vector> {
+        let (precision, scale) = declared
+            .narrow_decimal_spec()
+            .filter(|_| self.data_type() == DataType::Int64)?;
+        let Ok(widened) = self.map_layout::<std::convert::Infallible>(
+            |flat| {
+                let FlatVector::Int64 { values, nulls } = flat else {
+                    unreachable!("Int64 column has Int64 storage")
+                };
+                Ok(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_fn(values.len(), |i| values[i].into()),
+                    precision,
+                    scale,
+                    nulls: nulls.clone(),
+                })
+            },
+            |value| {
+                Ok(match value {
+                    ScalarValue::Int64(v) => ScalarValue::Decimal128((*v).into(), precision, scale),
+                    _ => ScalarValue::Null(declared.clone()),
+                })
+            },
+        );
+        Some(widened)
+    }
+
+    /// Narrows a `Decimal128` vector to `Int64` coefficients, failing on any other layout or on a
+    /// valid value outside `i64`.
+    pub fn try_narrow_decimal_to_i64(&self) -> exn::Result<Vector, VectorError> {
+        let corrupt = || VectorError::data_corruption("Narrow decimal is not an Int64 coefficient");
+        let narrow = |v: i128| i64::try_from(v).map_err(|_| corrupt());
+        self.map_layout(
+            |flat| {
+                let FlatVector::Decimal128 { values, nulls, .. } = flat else {
+                    exn::bail!(corrupt());
+                };
+                let mut out = MutableBuffer::<i64>::zeroed(values.len());
+                for (row, (slot, &v)) in out.as_mut_slice().iter_mut().zip(&**values).enumerate() {
+                    if nulls.as_ref().is_none_or(|bits| bits.is_set(row)) {
+                        *slot = narrow(v)?;
+                    }
+                }
+                Ok(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.clone(),
+                })
+            },
+            |value| {
+                Ok(match value {
+                    ScalarValue::Decimal128(v, ..) => ScalarValue::Int64(narrow(*v)?),
+                    ScalarValue::Null(_) => ScalarValue::Null(DataType::Int64),
+                    _ => exn::bail!(corrupt()),
+                })
+            },
+        )
+    }
+
+    /// Converts the stored values while keeping the layout. A dictionary shares its indices and
+    /// converts only its values.
+    fn map_layout<E>(
+        &self,
+        flat: impl FnOnce(&FlatVector) -> Result<FlatVector, E>,
+        scalar: impl FnOnce(&ScalarValue) -> Result<ScalarValue, E>,
+    ) -> Result<Vector, E> {
+        Ok(match self {
+            Self::Flat(values) => Self::Flat(flat(values)?),
+            Self::Constant(c) => Self::new_constant(scalar(c.value())?, c.len),
+            Self::Dictionary(d) => Self::Dictionary(DictionaryVector {
+                indices: d.indices.clone(),
+                values: Arc::new(flat(&d.values)?),
+                nulls: d.nulls.clone(),
+            }),
+        })
+    }
+
     pub fn new_constant(value: ScalarValue, len: usize) -> Self {
         Vector::Constant(ConstantVector::new(value, len))
     }

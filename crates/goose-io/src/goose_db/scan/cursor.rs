@@ -32,9 +32,7 @@ use bytes::Bytes;
 use exn::Result;
 use fastant::Instant;
 use goose_function::predicate::eval_early_predicates;
-use goose_ir::DataType;
 use goose_ir::ErrorCode;
-use goose_ir::Field;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
@@ -59,7 +57,6 @@ use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageDecompressor;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PagePredicates;
-use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_sub_blocks;
 use crate::goose_db::paged::eval_page_predicates;
@@ -158,7 +155,6 @@ pub(super) struct V2ColMeta {
     pub(super) shared: Arc<SharedColMeta>,
     pub(super) decomp: PageDecompressor,
     pub(super) prefetched_data: Option<Bytes>,
-    pub(super) narrow_dict: Option<SharedDict>,
 }
 
 pub(super) enum PayloadSlotData {
@@ -479,51 +475,12 @@ impl GooseMorselCursor {
         Ok(())
     }
 
-    pub(super) fn decode_field_for(&self, local_col: usize) -> Field {
-        let orig = self.morsel.schema.field(local_col);
-        let force_narrow_i64 = self.morsel.pushed_agg.is_some()
-            && matches!(orig.data_type, DataType::Decimal(1..=18, _))
-            || self
-                .morsel
-                .narrow_decimal_cols
-                .get(local_col)
-                .copied()
-                .unwrap_or(false);
-        if force_narrow_i64
-            && self
-                .cols
-                .get(local_col)
-                .and_then(|c| c.meta.as_ref())
-                .is_some_and(|m| m.shared.narrow_decimal_i64)
-        {
-            Field::new(&orig.name, DataType::Int64, orig.nullable)
-        } else {
-            orig.clone()
-        }
-    }
-
     pub(super) fn concat_projected_batches(
         &self,
         batches: &[RowVector],
     ) -> Result<RowVector, IoError> {
-        let has_narrow_override =
-            self.morsel.projection.iter().any(|&i| {
-                self.decode_field_for(i).data_type != self.morsel.schema.field(i).data_type
-            });
-        if !has_narrow_override {
-            return RowVector::concat(Arc::clone(&self.morsel.output_schema), batches)
-                .map_err(IoError::from_vector);
-        }
-        let fields: Vec<Field> = self
-            .morsel
-            .projection
-            .iter()
-            .map(|&i| self.decode_field_for(i))
-            .collect();
-        let decode_schema = Arc::new(goose_ir::Schema::new(fields));
-        let mut merged = RowVector::concat(decode_schema, batches).map_err(IoError::from_vector)?;
-        merged.schema = Arc::clone(&self.morsel.output_schema);
-        Ok(merged)
+        RowVector::concat_preserving_narrow(Arc::clone(&self.morsel.output_schema), batches)
+            .map_err(IoError::from_vector)
     }
 }
 
@@ -894,6 +851,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         let decode_ctx = ColumnDecodeContext {
                                             field: &field,
                                             narrow_decimal_i64: meta.shared.narrow_decimal_i64,
+                                            emit_narrow_i64: false,
                                             dict: eff_dict,
                                             fsst: meta.shared.fsst.as_deref(),
                                         };

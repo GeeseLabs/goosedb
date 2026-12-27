@@ -5290,7 +5290,15 @@ mod differential_fuzzer {
 }
 
 #[test]
-fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
+fn narrow_decimal_outputs_match_across_page_encodings() {
+    for encoding in ["frame", "dictionary", "plain"] {
+        check_narrow_decimal_outputs(encoding);
+    }
+}
+
+/// Reads narrow decimal outputs and pushed aggregates from `encoding` decimal pages beside a
+/// `SubBlocks` string column. The last stripe is an all-NULL decimal page.
+fn check_narrow_decimal_outputs(encoding: &str) {
     use goose_vector::ScanAggAdjOp;
     use goose_vector::ScanAggOp;
     use goose_vector::ScanAggSpec;
@@ -5301,6 +5309,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
         Field::new("id", DataType::Int64, false),
         Field::new("price", DataType::Decimal(9, 2), true),
         Field::new("qty", DataType::Decimal(18, 3), true),
+        Field::new("blob", DataType::Utf8, false),
     ]);
     let rows = [
         [
@@ -5333,17 +5342,27 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
             ScalarValue::Decimal128(-250, 9, 2),
             ScalarValue::Decimal128(1_000, 18, 3),
         ],
+        [
+            ScalarValue::Int64(7),
+            ScalarValue::Null(DataType::Decimal(9, 2)),
+            ScalarValue::Null(DataType::Decimal(18, 3)),
+        ],
     ];
-    let cols: Vec<Vec<ScalarValue>> = (0..schema.len())
+    // Two of these exceed the sub-block target, so the string pages are `SubBlocks`.
+    let blobs: Vec<ScalarValue> = (0..rows.len())
+        .map(|r| ScalarValue::Utf8(r.to_string().repeat(600_000)))
+        .collect();
+    let mut cols: Vec<Vec<ScalarValue>> = (0..3)
         .map(|c| rows.iter().map(|r| r[c].clone()).collect())
         .collect();
+    cols.push(blobs.clone());
 
     let dir = TestDir::new("narrow-frame-dec");
     let path = dir.file("frame_decimal.goose");
     let opts = GooseWriteOptions {
         column_options: BTreeMap::from([
-            ("price".into(), column_option(Some("frame"), Some("lz4"))),
-            ("qty".into(), column_option(Some("frame"), Some("none"))),
+            ("price".into(), column_option(Some(encoding), Some("lz4"))),
+            ("qty".into(), column_option(Some(encoding), Some("none"))),
         ]),
         stripe_rows: Some(3),
         page_rows: Some(2),
@@ -5371,6 +5390,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
             .unwrap();
         let mut got_prices = Vec::new();
         let mut got_qtys = Vec::new();
+        let mut got_blobs = Vec::new();
         for m in &morsels {
             let narrowed = m.with_narrow_decimal_outputs(&[1, 2]).unwrap();
             for b in source.read_morsel(&narrowed, 16).unwrap() {
@@ -5378,6 +5398,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
                     let row = b.get_row(r);
                     got_prices.push(row[1].clone());
                     got_qtys.push(row[2].clone());
+                    got_blobs.push(row[3].clone());
                 }
             }
         }
@@ -5390,6 +5411,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
                 ScalarValue::Int64(999_999_999),
                 ScalarValue::Int64(500),
                 ScalarValue::Int64(-250),
+                ScalarValue::Null(DataType::Int64),
             ]
         );
         assert_eq!(
@@ -5401,10 +5423,12 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
                 ScalarValue::Null(DataType::Int64),
                 ScalarValue::Int64(4_000),
                 ScalarValue::Int64(1_000),
+                ScalarValue::Null(DataType::Int64),
             ]
         );
+        assert_eq!(got_blobs, blobs);
 
-        // Sparse filter selecting only id = 5 (tests decode_page_selected on Frame narrow decimal).
+        // Sparse filter selecting only id = 5 (tests selective narrow decimal decode).
         let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(5)));
         let (fmorsels, _) = source
             .plan_morsels(ScanPlanRequest::new(
@@ -5427,7 +5451,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
             vec![vec![ScalarValue::Int64(500), ScalarValue::Int64(4_000)]]
         );
 
-        // 2. Pushed aggregates (SumCol, MinCol, MaxCol, SumAdjustedProduct) over Frame decimals.
+        // 2. Pushed aggregates (SumCol, MinCol, MaxCol, SumAdjustedProduct) over narrow decimals.
         let specs = vec![
             ScanAggSpec {
                 op: ScanAggOp::CountStar,
@@ -5505,7 +5529,7 @@ fn narrow_decimal_frame_pages_support_narrow_outputs_and_pushed_aggregates() {
                 }
             }
         }
-        assert_eq!(cnt, 6);
+        assert_eq!(cnt, 7);
         assert_eq!(sum_p, 1_250 - 750 + 999_999_999 + 500 - 250);
         assert_eq!(min_p, Some(-750));
         assert_eq!(max_p, Some(999_999_999));

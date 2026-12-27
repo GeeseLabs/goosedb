@@ -929,11 +929,13 @@ impl SharedDict {
     }
 }
 
-/// Decodes an uncompressed Goose page directly into a `goose_vector::Vector`.
+/// Decodes an uncompressed Goose page directly into a `goose_vector::Vector`. `narrow` emits a
+/// decimal dictionary, whose entries are stored as `i64`, as `Int64` coefficients.
 pub(super) fn materialize_dict_vector(
     dict: &SharedDict,
     indices: AlignedBuffer<u32>,
     nulls: Option<Bitmap>,
+    narrow: bool,
 ) -> Vector {
     let nulls = nulls.filter(|bits| !bits.all_set());
     if let Some(shared_utf8) = &dict.utf8_values
@@ -979,6 +981,12 @@ pub(super) fn materialize_dict_vector(
             values: gather_flat(values.as_slice(), codes),
             nulls,
         }),
+        Vector::Flat(FlatVector::Decimal128 { values, .. }) if narrow => {
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_fn(codes.len(), |i| values[codes[i] as usize] as i64),
+                nulls,
+            })
+        }
         Vector::Flat(FlatVector::Decimal128 {
             values,
             precision,

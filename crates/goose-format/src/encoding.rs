@@ -125,7 +125,7 @@ impl EncodingChoice {
                 | DataType::UInt32
                 | DataType::Date32
                 | DataType::TimestampMicros
-        ) || matches!(ty, DataType::Decimal(p, _) if *p <= 18);
+        ) || ty.is_narrow_decimal();
         match self {
             Self::Auto | Self::Plain | Self::Frame => true,
             Self::Dictionary => *ty != DataType::Null,

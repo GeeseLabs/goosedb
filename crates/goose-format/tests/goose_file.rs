@@ -296,6 +296,7 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
             let decode_ctx = ColumnDecodeContext {
                 field,
                 narrow_decimal_i64: narrow_dec,
+                emit_narrow_i64: false,
                 dict: dict.as_ref(),
                 fsst: fsst.as_ref(),
             };

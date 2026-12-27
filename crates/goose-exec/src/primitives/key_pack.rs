@@ -140,7 +140,7 @@ impl KeyPackLayout {
                 | DataType::UInt64
                 | DataType::Float64
                 | DataType::TimestampMicros
-                | DataType::Decimal(1..=18, _) => {
+                | DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, _) => {
                     return Some(Self {
                         kind: PackedKeyKind::Direct64,
                         fields: vec![PackedKeyField {
@@ -192,7 +192,9 @@ impl KeyPackLayout {
                     | DataType::UInt64
                     | DataType::TimestampMicros
                     | DataType::Float64
-                    | DataType::Decimal(1..=18, _) => (64, 0, false),
+                    | DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, _) => {
+                        (64, 0, false)
+                    }
                     DataType::Utf8 if utf8_max == 3 => (26, 3, true),
                     DataType::Utf8 if utf8_max == 7 => (59, 7, true),
                     _ => return None,
