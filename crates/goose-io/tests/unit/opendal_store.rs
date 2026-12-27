@@ -73,12 +73,68 @@ fn service_errors_keep_diagnostics_without_echoed_credentials() {
     );
 }
 
-fn read_headers(reader: &mut impl std::io::BufRead) -> String {
+fn try_read_headers(reader: &mut impl std::io::BufRead) -> Option<String> {
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
-        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        match reader.read_line(&mut headers) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
     }
-    headers
+    Some(headers)
+}
+
+fn read_headers(reader: &mut impl std::io::BufRead) -> String {
+    try_read_headers(reader).expect("complete HTTP request headers")
+}
+
+#[test]
+fn try_read_headers_handles_early_eof_and_connection_reset() {
+    use std::io::BufReader;
+    use std::io::Cursor;
+    use std::io::Error;
+    use std::io::ErrorKind;
+    use std::io::Read;
+
+    struct ResetAfterPartial {
+        partial: &'static [u8],
+        sent: bool,
+    }
+
+    impl Read for ResetAfterPartial {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.sent {
+                self.sent = true;
+                let n = self.partial.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.partial[..n]);
+                return Ok(n);
+            }
+            Err(Error::new(ErrorKind::ConnectionReset, "peer reset"))
+        }
+    }
+
+    let complete = "PUT /part HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(
+        try_read_headers(&mut Cursor::new(complete.as_bytes())).as_deref(),
+        Some(complete)
+    );
+    assert_eq!(try_read_headers(&mut Cursor::new(b"".as_slice())), None);
+    assert_eq!(
+        try_read_headers(&mut Cursor::new(
+            b"PUT /part HTTP/1.1\r\nHost: localhost\r\n".as_slice()
+        )),
+        None
+    );
+    let mut immediate_reset = BufReader::new(ResetAfterPartial {
+        partial: b"",
+        sent: true,
+    });
+    assert_eq!(try_read_headers(&mut immediate_reset), None);
+    let mut partial_reset = BufReader::new(ResetAfterPartial {
+        partial: b"PUT /part HTTP/1.1\r\n",
+        sent: false,
+    });
+    assert_eq!(try_read_headers(&mut partial_reset), None);
 }
 
 fn fixture_s3(endpoint: String) -> OpenDalObjectStore {
