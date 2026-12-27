@@ -55,7 +55,7 @@ fn sql_copy_and_ctas_iceberg_cas_and_custom_summary() {
 
     // 1. COPY initial commit with EXPECTED_SNAPSHOT_ID NULL and dotted summary key.
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 1::BIGINT AS id UNION ALL SELECT 2::BIGINT) TO '{loc}' \
+        "COPY (SELECT 1::BIGINT AS id UNION ALL SELECT 2::BIGINT) TO '{loc}' WITH \
          (FORMAT ICEBERG, OVERWRITE TRUE, EXPECTED_SNAPSHOT_ID NULL, 'summary.watermark.src' '10')"
     ))
     .unwrap();
@@ -161,15 +161,17 @@ fn sql_rejects_invalid_cas_and_summary_options() {
     let mut ctx = SessionContext::new();
 
     for sql in [
-        format!("COPY (SELECT 1 AS id) TO '{pq_loc}' (FORMAT PARQUET, EXPECTED_SNAPSHOT_ID NULL)"),
-        format!("COPY (SELECT 1 AS id) TO '{pq_loc}' (FORMAT PARQUET, 'summary.k' 'v')"),
         format!(
-            "COPY (SELECT 1 AS id) TO '{ice_loc}' (FORMAT ICEBERG, 'summary.operation' 'overwrite')"
+            "COPY (SELECT 1 AS id) TO '{pq_loc}' WITH (FORMAT PARQUET, EXPECTED_SNAPSHOT_ID NULL)"
+        ),
+        format!("COPY (SELECT 1 AS id) TO '{pq_loc}' WITH (FORMAT PARQUET, 'summary.k' 'v')"),
+        format!(
+            "COPY (SELECT 1 AS id) TO '{ice_loc}' WITH (FORMAT ICEBERG, 'summary.operation' 'overwrite')"
         ),
         format!(
-            "COPY (SELECT 1 AS id) TO '{ice_loc}' (FORMAT ICEBERG, 'summary.total-records' '0')"
+            "COPY (SELECT 1 AS id) TO '{ice_loc}' WITH (FORMAT ICEBERG, 'summary.total-records' '0')"
         ),
-        format!("COPY (SELECT 1 AS id) TO '{ice_loc}' (FORMAT ICEBERG, 'summary.' 'v')"),
+        format!("COPY (SELECT 1 AS id) TO '{ice_loc}' WITH (FORMAT ICEBERG, 'summary.' 'v')"),
         format!(
             "CREATE TABLE empty_ice (id BIGINT) USING ICEBERG LOCATION '{ice_loc}' WITH ('summary.k' = 'v')"
         ),

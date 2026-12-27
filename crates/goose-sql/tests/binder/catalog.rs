@@ -12,54 +12,176 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::Schema;
 use goose_sql::ContextStatement;
+use goose_sql::SandboxSetting;
+use goose_sql::SandboxUpdate;
+use goose_sql::SchemaProvider;
+use goose_sql::SqlStatement;
 use goose_sql::context_statement_result_schema;
 use goose_sql::parse_context_sql;
+use goose_sql::sql_to_plan;
 use goose_sql::validate_read_only_sql;
 use goose_sql::validate_sql_syntax;
 
-#[test]
-fn show_catalogs_and_schemas() {
-    assert!(matches!(
-        parse_context_sql("SHOW CATALOGS").unwrap(),
-        Some(ContextStatement::ShowDatabases)
-    ));
-    for (sql, expected) in [
-        ("SHOW SCHEMAS", None),
-        ("SHOW SCHEMAS IN Sample", Some("sample")),
-        ("SHOW SCHEMAS FROM demo", Some("demo")),
-    ] {
-        let Some(ContextStatement::ShowSchemas { database }) = parse_context_sql(sql).unwrap()
-        else {
-            panic!("{sql}")
-        };
-        assert_eq!(database.as_deref(), expected);
-        validate_read_only_sql(sql).unwrap();
-    }
-    for rejected in [
-        "SHOW DATABASES",
-        "SHOW NAMESPACES",
-        "SHOW NAMESPACES FROM demo",
-        "SHOW SCHEMAS FROM",
-        "SHOW SCHEMAS IN a.b",
-        "OPTIMIZE DATABASE",
-        "OPTIMIZE DATABASE main",
-    ] {
-        assert!(validate_read_only_sql(rejected).is_err(), "{rejected}");
+struct SystemStubProvider;
+
+impl SchemaProvider for SystemStubProvider {
+    fn table_schema(&self, name: &str) -> Option<Schema> {
+        match name {
+            "lake.sales.orders" | "orders" => {
+                Some(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
+            }
+            _ => None,
+        }
     }
 }
 
 #[test]
-fn register_table_preserves_identifier_components_and_requires_write_access() {
-    let sql = r#"REGISTER TABLE Lake.sales."Events" USING ICEBERG LOCATION 's3://warehouse/data'"#;
-    let Some(ContextStatement::RegisterTable { name, location }) = parse_context_sql(sql).unwrap()
-    else {
-        panic!("expected REGISTER TABLE")
-    };
-    assert_eq!(name, ["lake", "sales", "Events"]);
-    assert_eq!(location, "s3://warehouse/data");
-    assert!(validate_read_only_sql(sql).is_err());
+fn show_statements_lower_to_system_queries_and_reject_removed_aliases() {
+    let provider = SystemStubProvider;
+    for (sql, expected_cols, expected_table) in [
+        (
+            "SHOW CATALOGS",
+            &["catalog_name", "catalog_type", "read_only"][..],
+            "system.catalogs",
+        ),
+        (
+            "SHOW SCHEMAS",
+            &["catalog_name", "schema_name"][..],
+            "system.schemas",
+        ),
+        (
+            "SHOW SCHEMAS IN Sample",
+            &["catalog_name", "schema_name"][..],
+            "system.schemas",
+        ),
+        (
+            "SHOW SCHEMAS FROM demo",
+            &["catalog_name", "schema_name"][..],
+            "system.schemas",
+        ),
+        (
+            "SHOW TABLES",
+            &["table_name", "schema_name"][..],
+            "system.tables",
+        ),
+        (
+            "SHOW TABLES FROM warehouse.analytics",
+            &["table_name", "schema_name"][..],
+            "system.tables",
+        ),
+        (
+            "SHOW VIEWS",
+            &["view_name", "schema_name"][..],
+            "system.views",
+        ),
+        (
+            "SHOW VIEWS IN warehouse.analytics",
+            &["view_name", "schema_name"][..],
+            "system.views",
+        ),
+        (
+            "SHOW PROPERTIES FROM lake.sales.orders",
+            &["key", "value"][..],
+            "system.table_properties",
+        ),
+        (
+            "SHOW SETTINGS",
+            &["name", "value", "default_value", "locked", "description"][..],
+            "system.settings",
+        ),
+    ] {
+        assert!(parse_context_sql(sql).unwrap().is_none(), "{sql}");
+        validate_read_only_sql(sql).unwrap();
+        let SqlStatement::Query(plan) = sql_to_plan(sql, &provider).unwrap() else {
+            panic!("expected query plan for {sql}");
+        };
+        let schema = plan.schema();
+        let cols: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(cols, expected_cols, "{sql}");
+        assert_eq!(plan.referenced_tables(), vec![expected_table], "{sql}");
+    }
+
+    for (rejected, hint) in [
+        ("SHOW DATABASES", "SHOW CATALOGS"),
+        ("SHOW COLUMNS FROM orders", "DESCRIBE"),
+        ("SHOW FIELDS IN orders", "DESCRIBE"),
+        ("SHOW SANDBOX", "SHOW SETTINGS"),
+        ("SHOW MAX_RECURSION_DEPTH", "SHOW SETTINGS"),
+        ("SHOW NAMESPACES", "SHOW SCHEMAS"),
+        ("SHOW NAMESPACES FROM demo", "SHOW SCHEMAS"),
+        ("SHOW SCHEMAS FROM", ""),
+        ("SHOW SCHEMAS IN a.b", ""),
+        ("OPTIMIZE DATABASE", "OPTIMIZE DATABASE is not supported"),
+        (
+            "OPTIMIZE DATABASE main",
+            "OPTIMIZE DATABASE is not supported",
+        ),
+    ] {
+        let err = validate_read_only_sql(rejected).unwrap_err();
+        assert!(err.message.contains(hint), "{rejected}: {err}");
+    }
+}
+
+#[test]
+fn register_table_accepts_optional_using_and_rejects_unsupported_formats() {
+    for sql in [
+        r#"REGISTER TABLE Lake.sales."Events" USING ICEBERG LOCATION 's3://warehouse/data'"#,
+        r#"REGISTER TABLE Lake.sales."Events" LOCATION 's3://warehouse/data'"#,
+    ] {
+        let Some(ContextStatement::RegisterTable { name, location }) =
+            parse_context_sql(sql).unwrap()
+        else {
+            panic!("expected REGISTER TABLE for {sql}")
+        };
+        assert_eq!(name, ["lake", "sales", "Events"]);
+        assert_eq!(location, "s3://warehouse/data");
+        assert!(validate_read_only_sql(sql).is_err());
+    }
+    let bad_fmt = parse_context_sql("REGISTER TABLE t USING parquet LOCATION 's3://b/t'")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_fmt.contains("REGISTER TABLE does not support format 'parquet'"),
+        "{bad_fmt}"
+    );
     assert!(parse_context_sql("REGISTER TABLE t USING ICEBERG LOCATION").is_err());
+}
+
+#[test]
+fn unified_set_and_reset_validate_against_session_settings_registry() {
+    assert!(matches!(
+        parse_context_sql("SET LOCAL max_recursion_depth TO 5000").unwrap(),
+        Some(ContextStatement::SetRecursionDepth(Some(5000)))
+    ));
+    assert!(matches!(
+        parse_context_sql("SET max_recursion_depth = DEFAULT").unwrap(),
+        Some(ContextStatement::SetRecursionDepth(None))
+    ));
+    assert!(matches!(
+        parse_context_sql("RESET max_recursion_depth").unwrap(),
+        Some(ContextStatement::SetRecursionDepth(None))
+    ));
+    assert!(matches!(
+        parse_context_sql("SET SESSION sandbox_max_scan_bytes = '64MiB'").unwrap(),
+        Some(ContextStatement::SetSandbox(SandboxUpdate::MaxScanBytes(n))) if n == 64 * 1024 * 1024
+    ));
+    assert!(matches!(
+        parse_context_sql("RESET sandbox_read_only").unwrap(),
+        Some(ContextStatement::SetSandbox(SandboxUpdate::Reset(
+            SandboxSetting::ReadOnly
+        )))
+    ));
+    let typo = parse_context_sql("SET max_recursion_depht = 10")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        typo.contains("Did you mean 'max_recursion_depth'?"),
+        "{typo}"
+    );
 }
 
 #[test]
@@ -105,13 +227,8 @@ fn workspace_changes_are_rejected_as_sql() {
         assert!(validate_sql_syntax(sql).is_err(), "{sql}");
     }
     assert!(
-        parse_context_sql("SHOW TABLES FROM warehouse.analytics")
-            .unwrap()
-            .is_some()
-    );
-    assert!(
         parse_context_sql(
-            "OPTIMIZE TABLE archive.analytics.events (sort_by (id, day), DRY_RUN true)"
+            "OPTIMIZE TABLE archive.analytics.events WITH (sort_by (id, day), DRY_RUN true)"
         )
         .unwrap()
         .is_some()
@@ -125,9 +242,11 @@ fn workspace_changes_are_rejected_as_sql() {
     assert!(validate_read_only_sql("SHOW SECRETS").is_err());
     assert!(validate_read_only_sql("ATTACH '/tmp/example'").is_err());
 
-    let show_dbs = parse_context_sql("SHOW CATALOGS").unwrap().unwrap();
-    assert!(show_dbs.allowed_read_only());
-    assert_eq!(context_statement_result_schema(&show_dbs).len(), 5);
+    let set_depth = parse_context_sql("SET max_recursion_depth = 100")
+        .unwrap()
+        .unwrap();
+    assert!(set_depth.allowed_read_only());
+    assert_eq!(context_statement_result_schema(&set_depth).len(), 5);
     let register = parse_context_sql("REGISTER TABLE t USING ICEBERG LOCATION 's3://bucket/t'")
         .unwrap()
         .unwrap();

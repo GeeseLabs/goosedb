@@ -266,7 +266,7 @@ fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
         4,
         "{details}"
     );
-    assert!(details.contains("\"name\":\"main\""), "{details}");
+    assert!(details.contains("\"catalog_name\":\"main\""), "{details}");
 }
 
 #[test]

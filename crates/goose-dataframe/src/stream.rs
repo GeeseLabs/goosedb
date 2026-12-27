@@ -273,7 +273,7 @@ impl SessionContext {
         memo: &mut goose_ir::memo::PlanMemo,
         schema_only: bool,
     ) -> exn::Result<(PhysicalPlan, SourceCatalog), DataFrameError> {
-        let catalog = self.catalog_for_plan_tables(&opt.referenced_tables(), schema_only)?;
+        let catalog = self.catalog_for_logical_plan(opt, schema_only)?;
         let planner = PhysicalPlanner::new_with_stats(self.config(), &catalog, Some(self));
         let (physical, _, _) = planner
             .plan_optional_sink_with_memo_and_trace(opt, sink, memo, 1, false, false)

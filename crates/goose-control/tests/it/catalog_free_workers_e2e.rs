@@ -971,7 +971,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
             s3_state_ref.clear_counts();
             let rep = ctrl_cmp
                 .execute_sql(
-                    "OPTIMIZE TABLE orders_compact (MIN_FILE_SIZE '1MiB', TARGET_FILE_SIZE '16MiB')",
+                    "OPTIMIZE TABLE orders_compact WITH (MIN_FILE_SIZE '1MiB', TARGET_FILE_SIZE '16MiB')",
                     Some(1),
                 )
                 .unwrap();
@@ -1363,11 +1363,11 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         "CREATE TABLE invalid USING GOOSE WITH (page_rows = 0) AS SELECT 1 AS id".to_owned(),
         "CREATE TABLE invalid USING GOOSE WITH (page_rows = 1048577) AS SELECT 1 AS id".to_owned(),
         format!(
-            "COPY (SELECT 1 AS id) TO '{}' (FORMAT PARQUET, PAGE_ROWS 4096)",
+            "COPY (SELECT 1 AS id) TO '{}' WITH (FORMAT PARQUET, PAGE_ROWS 4096)",
             work.join("invalid.parquet").display()
         ),
         format!(
-            "COPY (SELECT 1 AS id) TO '{}' (COMPRESSION 'zstd(23)')",
+            "COPY (SELECT 1 AS id) TO '{}' WITH (COMPRESSION 'zstd(23)')",
             output.display()
         ),
     ] {
@@ -1387,7 +1387,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', ROW_GROUP_ROWS 3, PAGE_ROWS 4)",
+                "COPY (SELECT id FROM derived) TO '{}' WITH ('encoding.id' = 'plain', COMPRESSION 'none', ROW_GROUP_ROWS 3, PAGE_ROWS 4)",
                 output.display()
             ),
             None,
@@ -1452,7 +1452,7 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
         ..Default::default()
     });
     control.execute_sql(&format!(
-        "CREATE ICEBERG TABLE policies(\"Id.x\" BIGINT ENCODING 'delta' COMPRESSION 'snappy', label VARCHAR ENCODING 'dictionary') LOCATION '{}' WITH (compression='none', profile='compact_archive', row_group_rows=256)",
+        "CREATE TABLE policies(\"Id.x\" BIGINT ENCODING 'delta' COMPRESSION 'snappy', label VARCHAR ENCODING 'dictionary') USING iceberg LOCATION '{}' WITH (compression='none', profile='compact_archive', row_group_rows=256)",
         table.display()), None).unwrap();
     let mut workers = Vec::new();
     for id in 0..2 {
@@ -1511,7 +1511,7 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
     let before = verify();
     let compact = control
         .execute_sql(
-            "OPTIMIZE TABLE policies (FORCE true, PROFILE balanced)",
+            "OPTIMIZE TABLE policies WITH (FORCE true, PROFILE balanced)",
             None,
         )
         .unwrap();
@@ -1529,7 +1529,7 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
     control
         .execute_sql(
             &format!(
-                "CREATE OR REPLACE ICEBERG TABLE policies (fresh BIGINT) LOCATION '{}'",
+                "CREATE OR REPLACE TABLE policies (fresh BIGINT) USING iceberg LOCATION '{}'",
                 table.display()
             ),
             None,
@@ -1651,7 +1651,7 @@ fn native_directory_copy_refreshes_registered_and_discovered_names() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+                "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT GOOSE, OVERWRITE true)",
                 work.join("events").display()
             ),
             None,
@@ -1691,7 +1691,7 @@ read_only=false"#,
     .unwrap();
     b.execute_sql(
         &format!(
-            "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
+            "COPY (SELECT 7 AS id) TO '{}' WITH (FORMAT GOOSE, OVERWRITE true)",
             work.join("events").display()
         ),
         None,

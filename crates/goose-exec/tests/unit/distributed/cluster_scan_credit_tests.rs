@@ -41,7 +41,7 @@ fn worker_shares_one_refill_and_refunds_on_clear() {
     // A repeated admission and a denied refill must preserve the unused balance.
     send_rpc(&addr, &open).unwrap();
     let charge = worker.state().inbox.scan_charge(id).unwrap();
-    assert_eq!(charge(8 << 20).unwrap_err().code, ErrorCode::InvalidSql);
+    assert_eq!(charge(8 << 20).unwrap_err().code, ErrorCode::QuotaExceeded);
     send_rpc(&addr, &WireMessage::ClearJob { job_id: id }).unwrap();
     assert_eq!(budget.charged_bytes(), Some(100 * 1024));
 }

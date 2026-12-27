@@ -153,10 +153,10 @@ impl ScanBudgetState {
                 (available >= minimum).then_some(used + available.min(desired))
             })
             .map_err(|_| {
-                IoError::invalid_sql(format!(
-                    "Decompressed scan exceeds max_scan_bytes {}",
-                    self.limit
-                ))
+                IoError::new(
+                    goose_ir::ErrorCode::QuotaExceeded,
+                    format!("Decompressed scan exceeds max_scan_bytes {}", self.limit),
+                )
             })?;
         Ok((self.limit - used).min(desired))
     }

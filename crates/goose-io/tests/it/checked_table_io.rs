@@ -151,7 +151,7 @@ fn streaming_files_metadata_table_streams_lazily_projects_and_charges_budget() {
     let err = files_src
         .read_morsel(&empty_proj_morsels[0], 16)
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
     drop(_guard);
 
     // Cancellation stops immediately before decoding the manifest.

@@ -25,6 +25,7 @@ mod runtime;
 mod sample_load;
 mod sandbox;
 mod scan_uri;
+mod system_schema;
 mod temporary;
 
 use std::collections::HashMap;
@@ -47,6 +48,10 @@ use goose_ir::SinkSpec;
 use goose_optimizer::Optimizer;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
+pub use information_schema::BuiltinMetadataSchema;
+pub(crate) use information_schema::builtin_metadata_readonly_error;
+pub use information_schema::builtin_metadata_schema;
+pub use information_schema::is_builtin_metadata_table;
 pub(crate) use information_schema::is_information_schema_table;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]

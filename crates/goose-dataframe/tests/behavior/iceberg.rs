@@ -44,7 +44,7 @@ fn explain_iceberg_before_first_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "CREATE ICEBERG TABLE readings(id BIGINT) LOCATION '{}'",
+        "CREATE TABLE readings(id BIGINT) USING iceberg LOCATION '{}'",
         dir.path().display()
     ))
     .unwrap();

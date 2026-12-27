@@ -451,7 +451,7 @@ fn four_way_execution_and_format_differential_correctness() {
         }
         if label == "typed_sort" {
             let dest = dir.join("typed-sort-spill");
-            let copy = format!("COPY ({sql}) TO '{}' (FORMAT PARQUET)", dest.display());
+            let copy = format!("COPY ({sql}) TO '{}' WITH (FORMAT PARQUET)", dest.display());
             let (_, spilled) = collect_typed(&ctx_tight_spill, &copy);
             assert!(
                 spilled > 0,
@@ -713,7 +713,7 @@ fn four_way_execution_and_format_differential_correctness() {
         let (mut h_mem, _) = collect_typed(&ctx_mem_1t, sql);
         h_mem.sort();
         let dest = dir.join(label);
-        let copy = format!("COPY ({sql}) TO '{}' (FORMAT PARQUET)", dest.display());
+        let copy = format!("COPY ({sql}) TO '{}' WITH (FORMAT PARQUET)", dest.display());
         let (_, h_spilled) = collect_typed(&ctx_tight_spill, &copy);
         let read = format!(
             "SELECT * FROM read_parquet('{}/**/*.parquet')",

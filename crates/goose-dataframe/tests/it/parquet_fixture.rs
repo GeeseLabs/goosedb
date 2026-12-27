@@ -133,7 +133,10 @@ pub fn write_spilled_rows(
     sql: &str,
     target: &Path,
 ) -> (Vec<RowVector>, ExecutionProfile) {
-    let copy = format!("COPY ({sql}) TO '{}' (FORMAT PARQUET)", target.display());
+    let copy = format!(
+        "COPY ({sql}) TO '{}' WITH (FORMAT PARQUET)",
+        target.display()
+    );
     let (_, profile) = run_sql_with_profile(ctx, &copy).unwrap();
     let read = format!(
         "SELECT * FROM read_parquet('{}/**/*.parquet')",

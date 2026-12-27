@@ -138,7 +138,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
         // COPY query result out to S3 Parquet and verify read-back.
         ctx.execute_etl_sql(&format!(
             "COPY (SELECT id, amount FROM lake.analytics.orders ORDER BY id) \
-             TO 's3://{BUCKET}/warehouse/exports/orders.parquet' (FORMAT PARQUET)"
+             TO 's3://{BUCKET}/warehouse/exports/orders.parquet' WITH (FORMAT PARQUET)"
         ))
         .unwrap();
         assert_eq!(
@@ -151,10 +151,11 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
             vec![vec![ScalarValue::Int64(4)]]
         );
 
-        // 5 Iceberg metadata tables + DESCRIBE.
+        // 5 Iceberg metadata table functions + current-catalog-relative lookup + dot-suffix hint.
         let snaps = query_rows(
             &mut ctx,
-            "SELECT snapshot_id, CAST(committed_at AS VARCHAR), operation FROM lake.analytics.orders.snapshots ORDER BY committed_at",
+            "SELECT snapshot_id, CAST(committed_at AS VARCHAR), operation \
+             FROM iceberg_snapshots('lake.analytics.orders') ORDER BY committed_at",
         );
         assert_eq!(snaps.len(), 2, "{snaps:?}");
         let ScalarValue::Int64(snap1) = snaps[0][0] else {
@@ -169,32 +170,55 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
         assert_eq!(snaps[0][2], ScalarValue::Utf8("append".into()));
 
         assert_eq!(
-            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.history"),
-            vec![vec![ScalarValue::Int64(2)]]
-        );
-        assert_eq!(
-            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.files"),
-            vec![vec![ScalarValue::Int64(2)]]
-        );
-        assert_eq!(
-            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.manifests"),
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*) FROM iceberg_history('lake.analytics.orders')"
+            ),
             vec![vec![ScalarValue::Int64(2)]]
         );
         assert_eq!(
             query_rows(
                 &mut ctx,
-                "SELECT SUM(record_count), SUM(file_count) FROM lake.analytics.orders.partitions"
+                "SELECT COUNT(*) FROM iceberg_files('lake.analytics.orders')"
+            ),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*) FROM iceberg_manifests('lake.analytics.orders')"
+            ),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT SUM(record_count), SUM(file_count) FROM iceberg_partitions('lake.analytics.orders')"
             ),
             vec![vec![ScalarValue::Int64(4), ScalarValue::Int64(2)]]
         );
-        assert!(!query_rows(&mut ctx, "DESCRIBE lake.analytics.orders.snapshots").is_empty());
+        ctx.execute_etl_sql("USE lake.analytics").unwrap();
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('orders')"),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        let desc_err = ctx
+            .execute_etl_sql("DESCRIBE lake.analytics.orders.snapshots")
+            .unwrap_err();
+        assert_eq!(desc_err.code, ErrorCode::TableNotFound);
+        assert!(
+            desc_err
+                .message
+                .contains("Use iceberg_snapshots('lake.analytics.orders')"),
+            "{desc_err}"
+        );
 
-        // Time travel: FOR VERSION AS OF and FOR TIMESTAMP AS OF.
+        // Time travel: AT (VERSION => ...) and AT (TIMESTAMP => ...).
         assert_eq!(
             query_rows(
                 &mut ctx,
                 &format!(
-                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders FOR VERSION AS OF {snap1}"
+                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders AT (VERSION => {snap1})"
                 )
             ),
             vec![vec![ScalarValue::Int64(2), ScalarValue::Int64(300)]]
@@ -203,7 +227,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
             query_rows(
                 &mut ctx,
                 &format!(
-                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders FOR TIMESTAMP AS OF '{snap1_ts}'"
+                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders AT (TIMESTAMP => '{snap1_ts}')"
                 )
             ),
             vec![vec![ScalarValue::Int64(2), ScalarValue::Int64(300)]]
@@ -234,7 +258,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
         // OPTIMIZE TABLE compacts 2 small files -> 1 file and commits via S3-CAS pointer.
         let opt_rows = query_rows(
             &mut ctx,
-            "OPTIMIZE TABLE lake.analytics.orders (TARGET_FILE_SIZE = '1MiB')",
+            "OPTIMIZE TABLE lake.analytics.orders WITH (TARGET_FILE_SIZE = '1MiB')",
         );
         assert_eq!(opt_rows.len(), 1);
         assert_eq!(opt_rows[0][2], ScalarValue::Int64(2)); // files_before
@@ -248,11 +272,17 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
             vec![vec![ScalarValue::Int64(4), ScalarValue::Int64(1000)]]
         );
         assert_eq!(
-            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.files"),
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*) FROM iceberg_files('lake.analytics.orders')"
+            ),
             vec![vec![ScalarValue::Int64(1)]]
         );
         assert_eq!(
-            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.snapshots"),
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*) FROM iceberg_snapshots('lake.analytics.orders')"
+            ),
             vec![vec![ScalarValue::Int64(3)]]
         );
 

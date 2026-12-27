@@ -20,10 +20,12 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_sql::IcebergMetadataTable;
 use goose_sql::ResolvedTableSource;
 use goose_sql::ScanFileFormat;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlError;
+use goose_sql::TABLE_FUNCTIONS;
 use goose_sql::TableFunctionSpec;
 use goose_sql::TimeTravel;
 use goose_sql::sql_to_plan;
@@ -183,7 +185,7 @@ fn iceberg_selectors_reach_the_provider() {
         ("read_iceberg('p')", None),
         ("read_iceberg('p', 0)", Some(TimeTravel::SnapshotId(0))),
         (
-            "iceberg_scan('p', snapshot => 9223372036854775807)",
+            "read_iceberg('p', snapshot => 9223372036854775807)",
             Some(TimeTravel::SnapshotId(i64::MAX)),
         ),
         (
@@ -191,7 +193,7 @@ fn iceberg_selectors_reach_the_provider() {
             Some(TimeTravel::Tag("v1".to_owned())),
         ),
         (
-            "read_iceberg('p') VERSION AS OF 4",
+            "read_iceberg('p') AT (VERSION => 4)",
             Some(TimeTravel::SnapshotId(4)),
         ),
     ] {
@@ -206,6 +208,40 @@ fn iceberg_selectors_reach_the_provider() {
             "{call}"
         );
     }
+    for (call, metadata_table) in [
+        (
+            "iceberg_snapshots('lake.core.orders')",
+            IcebergMetadataTable::Snapshots,
+        ),
+        ("iceberg_history('orders')", IcebergMetadataTable::History),
+        (
+            "iceberg_files('./warehouse/orders')",
+            IcebergMetadataTable::Files,
+        ),
+        (
+            "iceberg_manifests(target => 'lake.core.orders')",
+            IcebergMetadataTable::Manifests,
+        ),
+        (
+            "iceberg_partitions(path => 's3://bucket/orders')",
+            IcebergMetadataTable::Partitions,
+        ),
+    ] {
+        let expected_target = match metadata_table {
+            IcebergMetadataTable::Snapshots | IcebergMetadataTable::Manifests => "lake.core.orders",
+            IcebergMetadataTable::History => "orders",
+            IcebergMetadataTable::Files => "./warehouse/orders",
+            IcebergMetadataTable::Partitions => "s3://bucket/orders",
+        };
+        assert_eq!(
+            spec(&format!("SELECT * FROM {call}")),
+            TableFunctionSpec::IcebergMetadata {
+                table: expected_target.to_owned(),
+                metadata_table,
+            },
+            "{call}"
+        );
+    }
     assert_eq!(
         spec("SELECT * FROM iceberg_diff('p', NULL, 7)"),
         TableFunctionSpec::IcebergDiff {
@@ -214,6 +250,104 @@ fn iceberg_selectors_reach_the_provider() {
             to_snapshot_id: Some(7),
         }
     );
+    assert_eq!(
+        spec("SELECT * FROM iceberg_diff(target => 'p', from_version => 2, to_version => 9)"),
+        TableFunctionSpec::IcebergDiff {
+            location: "p".to_owned(),
+            from_snapshot_id: Some(2),
+            to_snapshot_id: Some(9),
+        }
+    );
+}
+
+#[test]
+fn table_functions_registry_ssot_and_removed_aliases() {
+    for entry in TABLE_FUNCTIONS {
+        let call = match entry.name {
+            "range" | "generate_series" => format!("{}(3)", entry.name),
+            "sample" => "sample('tpch', 'nation')".to_owned(),
+            "sample_datasets" => "sample_datasets()".to_owned(),
+            "sample_queries" => "sample_queries('tpch')".to_owned(),
+            "iceberg_diff" => "iceberg_diff('tbl', 1, 2)".to_owned(),
+            other => format!("{other}('tbl')"),
+        };
+        let _ = spec(&format!("SELECT * FROM {call}"));
+    }
+
+    for (removed, replacement) in [
+        ("iceberg_scan('p')", "read_iceberg"),
+        ("read_json('p')", "read_jsonl"),
+        ("read_ndjson('p')", "read_jsonl"),
+        ("iceberg_snapshot('p')", "iceberg_snapshots"),
+    ] {
+        let err = error(&format!("SELECT * FROM {removed}"));
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{removed}");
+        assert!(
+            err.message
+                .contains(&format!("Did you mean '{replacement}'?")),
+            "{removed}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn metadata_suffix_lookup_hints_and_time_travel_capability_errors() {
+    for (bad_ref, expected_hint) in [
+        (
+            "lake.core.orders.snapshots",
+            "Use iceberg_snapshots('lake.core.orders')",
+        ),
+        ("sales.files", "Use iceberg_files('sales')"),
+        ("sales.manifests", "Use iceberg_manifests('sales')"),
+        ("sales.history", "Use iceberg_history('sales')"),
+        ("sales.partitions", "Use iceberg_partitions('sales')"),
+        ("\"orders$snapshots\"", "Use iceberg_snapshots('orders')"),
+        (
+            "\"lake.core.orders$files\"",
+            "Use iceberg_files('lake.core.orders')",
+        ),
+        (
+            "'./warehouse/orders$manifests'",
+            "Use iceberg_manifests('./warehouse/orders')",
+        ),
+    ] {
+        let sql = format!("SELECT * FROM {bad_ref}");
+        let err = error(&sql);
+        assert_eq!(err.code, ErrorCode::TableNotFound, "{sql}");
+        assert!(
+            err.message.contains(expected_hint),
+            "{sql}: expected '{expected_hint}' in '{}'",
+            err.message
+        );
+    }
+
+    for (sql, expected_msg) in [
+        (
+            "SELECT * FROM read_parquet('p.parquet') AT (VERSION => 1)",
+            "Table 'read_parquet' (format 'parquet') does not support time travel (AT)",
+        ),
+        (
+            "SELECT * FROM read_jsonl('p.jsonl') AT (VERSION => 1)",
+            "Table 'read_jsonl' (format 'jsonl') does not support time travel (AT)",
+        ),
+        (
+            "SELECT * FROM iceberg_snapshots('orders') AT (VERSION => 1)",
+            "Table 'iceberg_snapshots' (format 'table_function') does not support time travel (AT)",
+        ),
+        (
+            "SELECT * FROM range(5) AT (VERSION => 1)",
+            "Table 'range' (format 'table_function') does not support time travel (AT)",
+        ),
+        (
+            "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT (VERSION => 1)",
+            "Table 'c' (format 'cte') does not support time travel (AT)",
+        ),
+    ] {
+        let err = error(sql);
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{sql}");
+        assert_eq!(err.message, expected_msg, "{sql}");
+    }
 }
 
 #[test]
@@ -259,6 +393,18 @@ fn file_function_diagnostics() {
         (
             "iceberg_diff('a', -1)",
             "iceberg_diff() option 'from_snapshot_id' must be >= 0 or NULL",
+        ),
+        (
+            "iceberg_snapshots()",
+            "iceberg_snapshots() requires at least one path or URI argument",
+        ),
+        (
+            "iceberg_snapshots('a', 'b')",
+            "iceberg_snapshots() received unexpected positional argument #2",
+        ),
+        (
+            "iceberg_snapshots('a', bogus => 'x')",
+            "iceberg_snapshots() does not support named argument 'bogus'",
         ),
         (
             "read_parqet('a')",

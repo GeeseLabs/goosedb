@@ -751,6 +751,14 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                     );
                     json!({"identifiers":[{"name":"events","namespace":["default"]}]}).to_string()
                 }
+                "/v1/namespaces/default/views" => {
+                    assert!(
+                        headers
+                            .get("authorization")
+                            .is_some_and(|s| s.strip_prefix("Bearer ") == Some(incoming.as_str()))
+                    );
+                    json!({"error":"unsupported"}).to_string()
+                }
                 "/v1/namespaces/default/tables/events" => {
                     assert!(
                         headers
@@ -765,6 +773,8 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             };
             let status = if path == "/sts-error" {
                 "403 Forbidden"
+            } else if path == "/v1/namespaces/default/views" {
+                "405 Method Not Allowed"
             } else {
                 "200 OK"
             };

@@ -836,7 +836,7 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
     rows(
         &session,
         &format!(
-            "COPY (SELECT 6 AS n) TO '{}' (FORMAT PARQUET)",
+            "COPY (SELECT 6 AS n) TO '{}' WITH (FORMAT PARQUET)",
             path.display()
         ),
     );
@@ -1217,7 +1217,7 @@ fn retain_last_requires_snapshot_expiration() {
         "ALL TRUE, EXPIRE_SNAPSHOTS FALSE, RETAIN_LAST 5",
     ] {
         let err = db
-            .query(&format!("OPTIMIZE t ({options})"), &[])
+            .query(&format!("OPTIMIZE t WITH ({options})"), &[])
             .err()
             .unwrap();
         assert_eq!(err.code, ErrorCode::InvalidSql);

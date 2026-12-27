@@ -22,7 +22,13 @@ use goose_ir::ScalarValue;
 fn show_sandbox_map(
     ctx: &mut SessionContext,
 ) -> std::collections::BTreeMap<String, (String, bool)> {
-    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql("SHOW sandbox").unwrap() else {
+    assert!(
+        ctx.execute_etl_sql("SHOW sandbox")
+            .unwrap_err()
+            .message
+            .contains("SHOW SETTINGS")
+    );
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql("SHOW SETTINGS").unwrap() else {
         panic!("expected rows");
     };
     let mut out = std::collections::BTreeMap::new();
@@ -34,7 +40,7 @@ fn show_sandbox_map(
             let ScalarValue::Utf8(v) = b.column(1).get_scalar(row) else {
                 panic!("expected setting value");
             };
-            let ScalarValue::Boolean(locked) = b.column(2).get_scalar(row) else {
+            let ScalarValue::Boolean(locked) = b.column(3).get_scalar(row) else {
                 panic!("expected locked bool");
             };
             out.insert(k, (v, locked));
@@ -262,7 +268,7 @@ fn sandbox_deny_local_blocks_preregistered_local_tables_views_and_iceberg_metada
         .unwrap();
     ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_ice")
         .unwrap();
-    ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_ice.snapshots")
+    ctx.execute_etl_sql("SELECT COUNT(*) FROM iceberg_snapshots('secret_ice')")
         .unwrap();
 
     // De-escalate and seal.
@@ -273,11 +279,10 @@ fn sandbox_deny_local_blocks_preregistered_local_tables_views_and_iceberg_metada
         "SELECT * FROM secret_csv",
         "SELECT * FROM secret_view",
         "SELECT * FROM secret_ice",
-        "SELECT * FROM secret_ice.snapshots",
+        "SELECT * FROM iceberg_snapshots('secret_ice')",
         "DESCRIBE secret_csv",
         "DESCRIBE secret_view",
         "DESCRIBE secret_ice",
-        "DESCRIBE secret_ice.snapshots",
     ] {
         let err = ctx.execute_etl_sql(sql).unwrap_err();
         assert_eq!(err.code, ErrorCode::AccessDenied, "{sql}: {err}");

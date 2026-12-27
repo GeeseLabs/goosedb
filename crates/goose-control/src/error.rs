@@ -256,16 +256,36 @@ pub struct ControlError {
     pub report: Option<Box<ErrorReport>>,
 }
 
+const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, or raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+
+fn default_control_hint(code: ErrorCode, message: &str) -> Option<String> {
+    if code == ErrorCode::QuotaExceeded && message.contains("max_scan_bytes") {
+        return Some(SCAN_BUDGET_CONTROL_HINT.to_owned());
+    }
+    if code == ErrorCode::TableNotFound
+        && let Some(idx) = message.find("Use iceberg_")
+    {
+        return Some(message[idx..].to_owned());
+    }
+    None
+}
+
 impl ControlError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let hint = default_control_hint(code, &message);
         Self {
             sql_location: None,
             code,
-            message: message.into(),
-            hint: None,
+            message,
+            hint,
             suggestions: Vec::new(),
             report: None,
         }
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

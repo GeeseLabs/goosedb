@@ -200,7 +200,7 @@ fn expire_and_gc(ctx: &mut SessionContext, tbl: &mut Oracle) {
     run_sql(
         ctx,
         &format!(
-            "OPTIMIZE {} (expire_snapshots = true, retain_last = 2, older_than = '0s', remove_orphans = true)",
+            "OPTIMIZE {} WITH (expire_snapshots = true, retain_last = 2, older_than = '0s', remove_orphans = true)",
             tbl.name
         ),
     );
@@ -351,7 +351,11 @@ fn iceberg_v3_lifecycle_200_step_state_machine_oracle() {
 
             // 7-12. OPTIMIZE, publish refs, CLONE via VERSION/BRANCH/TAG/head, diverge src & clone,
             // GC.
-            commit_and_record(&mut ctx, src, Some(&format!("OPTIMIZE {t} (DATA, FORCE)")));
+            commit_and_record(
+                &mut ctx,
+                src,
+                Some(&format!("OPTIMIZE {t} WITH (DATA, FORCE)")),
+            );
             let pinned = src.head;
             let tag = format!("v{turn}");
             publish_refs(&mut ctx, src, &tag);
@@ -437,7 +441,7 @@ fn iceberg_v3_clone_gc_and_occ_rebase_oracle() {
         );
     };
     insert_batch(&mut ctx, &mut src, 0);
-    commit_and_record(&mut ctx, &mut src, Some("OPTIMIZE src (DATA, FORCE)"));
+    commit_and_record(&mut ctx, &mut src, Some("OPTIMIZE src WITH (DATA, FORCE)"));
     clone_at(&mut ctx, &mut clone, &src, "", src.head);
     clone.live.remove(&1).unwrap();
     commit_and_record(&mut ctx, &mut clone, Some("DELETE FROM c1 WHERE id = 1"));
@@ -473,7 +477,7 @@ fn iceberg_v3_clone_gc_and_occ_rebase_oracle() {
     assert_eq!(err.code, ErrorCode::CasConflict, "{err}");
 
     // Aggressive GC on source must still keep files shared with c1 alive.
-    commit_and_record(&mut ctx, &mut src, Some("OPTIMIZE src (DATA, FORCE)"));
+    commit_and_record(&mut ctx, &mut src, Some("OPTIMIZE src WITH (DATA, FORCE)"));
     insert_batch(&mut ctx, &mut src, 100);
     expire_and_gc(&mut ctx, &mut src);
     ctx.register_iceberg("c1", &clone.path, None).unwrap();

@@ -154,15 +154,14 @@ def test_time_travel(catalog, goose):
         expected = as_goose(pyiceberg_rows(table, snapshot_id=entry.snapshot_id))
         history[entry.snapshot_id] = len(expected)
         for clause in (
-            f"FOR SYSTEM_VERSION AS OF {entry.snapshot_id}",
-            f"VERSION AS OF {entry.snapshot_id}",
-            f"FOR SYSTEM_TIME AS OF {_timestamp(entry.timestamp_ms)}",
+            f"AT (VERSION => {entry.snapshot_id})",
+            f"AT (TIMESTAMP => {_timestamp(entry.timestamp_ms)})",
         ):
             assert goose_rows(goose, f"SELECT * FROM {source} {clause}") == expected, clause
     # An overwrite commits a delete snapshot and then an append.
     assert list(history.values()) == [2, 4, 0, 1]
     with pytest.raises(pygoose.GooseError):
-        goose.sql(f"SELECT * FROM {source} FOR SYSTEM_VERSION AS OF 1").fetchall()
+        goose.sql(f"SELECT * FROM {source} AT (VERSION => 1)").fetchall()
 
 
 def _timestamp(milliseconds):
@@ -196,7 +195,7 @@ def test_schema_evolution(catalog, goose):
     assert result.fetchall() == [(None, 1, "a", 5, None), (1.5, 2, "b", 2**40, 7)]
     for predicate, ids in (("added IS NULL", [1]), ("after = 'a'", [1]), ("n > 5", [2]), ("reused = 7", [2])):
         assert goose.sql(f"SELECT id FROM {source} WHERE {predicate}").fetchall() == [(i,) for i in ids]
-    past = goose.sql(f"SELECT * FROM {source} FOR SYSTEM_VERSION AS OF {original}")
+    past = goose.sql(f"SELECT * FROM {source} AT (VERSION => {original})")
     assert past.columns == ("id", "before", "n", "reused")
     assert past.fetchall() == [(1, "a", 5, "x")]
 

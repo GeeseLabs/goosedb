@@ -79,7 +79,7 @@ impl SessionContext {
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         let _context = self.enter_context();
-        if super::is_information_schema_table(name) {
+        if super::is_builtin_metadata_table(name) {
             return Ok(None);
         }
         let is_scan_fn = name.starts_with("goose_scan://");
@@ -192,6 +192,11 @@ impl SessionContext {
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         let always_refresh = name.starts_with("goose_scan://iceberg_metadata?")
+            || name.starts_with("goose_scan://iceberg_snapshots?")
+            || name.starts_with("goose_scan://iceberg_history?")
+            || name.starts_with("goose_scan://iceberg_files?")
+            || name.starts_with("goose_scan://iceberg_manifests?")
+            || name.starts_with("goose_scan://iceberg_partitions?")
             || ((name.starts_with("goose_scan://iceberg_snapshot?")
                 || name.starts_with("goose_scan://iceberg?"))
                 && (name.contains("&branch=") || name.contains("&tag=")));
@@ -346,6 +351,13 @@ impl SessionContext {
         }
         if self.format_driver(kind).is_some() {
             let (location, options) = codec::parse_custom_scan_query(query)?;
+            if self
+                .catalog_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&location, None, Some(&location), true))
+            {
+                exn::bail!(goose_io::IoError::access_denied("Table access denied"));
+            }
             return self.open_data_format(canonical_name, kind, &location, &options);
         }
         let params = codec::parse_scan_uri_options(kind, query, canonical_name)?;
@@ -377,11 +389,27 @@ impl SessionContext {
         {
             return self.open_iceberg_time_travel_scan(canonical_name, &params.uri, selector);
         }
-        if kind == "iceberg_metadata" {
-            return self.open_iceberg_metadata_scan(canonical_name, &params);
+        if matches!(
+            kind,
+            "iceberg_metadata"
+                | "iceberg_snapshots"
+                | "iceberg_history"
+                | "iceberg_files"
+                | "iceberg_manifests"
+                | "iceberg_partitions"
+        ) {
+            return self.open_iceberg_metadata_scan(canonical_name, kind, &params);
         }
         if kind == "iceberg_diff" {
             return self.open_iceberg_diff_scan(canonical_name, &params);
+        }
+        if !stdin
+            && self
+                .catalog_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&params.uri, None, Some(&params.uri), true))
+        {
+            exn::bail!(goose_io::IoError::access_denied("Table access denied"));
         }
         let credentials = self.credentials_for_location(&params.uri)?;
         let format = BuiltinFileFormat::named(kind).ok_or_else(|| {

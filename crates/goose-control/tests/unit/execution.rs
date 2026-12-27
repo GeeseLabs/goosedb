@@ -33,7 +33,7 @@ fn native_registration_controls_both_sides_of_a_replacement() {
         control
             .execute_sql(
                 &format!(
-                    "COPY (SELECT {id} AS id) TO '{}' (FORMAT GOOSE)",
+                    "COPY (SELECT {id} AS id) TO '{}' WITH (FORMAT GOOSE)",
                     file_path.display()
                 ),
                 None,
@@ -48,7 +48,7 @@ fn native_registration_controls_both_sides_of_a_replacement() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT id + 1 AS id FROM customers) TO '{}' (FORMAT GOOSE, OVERWRITE TRUE)",
+                "COPY (SELECT id + 1 AS id FROM customers) TO '{}' WITH (FORMAT GOOSE, OVERWRITE TRUE)",
                 orders_path.display()
             ),
             None,

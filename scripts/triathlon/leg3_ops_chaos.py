@@ -425,7 +425,7 @@ def generate_parquet_dataset(goose_bin: pathlib.Path, dataset_dir: pathlib.Path,
             f"  CAST((x * 37) % 1000 AS BIGINT) AS v, "
             f"  CONCAT('payload-', CAST(x % 2048 AS VARCHAR), '-', REPEAT('x', 24)) AS tag "
             f"FROM range({start}, {end}) AS t(x)"
-            f") TO '{out_file.as_posix()}' (FORMAT PARQUET);"
+            f") TO '{out_file.as_posix()}' WITH (FORMAT PARQUET);"
         )
     script = "\n".join(stmts)
     res = subprocess.run(

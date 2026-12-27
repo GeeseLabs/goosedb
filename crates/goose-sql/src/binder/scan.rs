@@ -14,7 +14,6 @@
 
 mod table_factor;
 mod table_fn;
-
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -23,6 +22,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
+pub use table_fn::TABLE_FUNCTIONS;
+pub use table_fn::TableFunctionSignature;
 
 use super::declared_name;
 use crate::error::SqlError;
@@ -104,7 +105,7 @@ impl fmt::Display for ScanFileFormat {
     }
 }
 
-/// Virtual metadata table attached to an Iceberg table (e.g. `tbl.snapshots`).
+/// Iceberg metadata table kind exposed via `iceberg_<kind>(target)` table functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IcebergMetadataTable {
     Snapshots,
@@ -115,6 +116,14 @@ pub enum IcebergMetadataTable {
 }
 
 impl IcebergMetadataTable {
+    pub const ALL: [Self; 5] = [
+        Self::Snapshots,
+        Self::History,
+        Self::Files,
+        Self::Manifests,
+        Self::Partitions,
+    ];
+
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "snapshots" => Some(Self::Snapshots),
@@ -126,7 +135,18 @@ impl IcebergMetadataTable {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn from_table_function(name: &str) -> Option<Self> {
+        match name {
+            "iceberg_snapshots" => Some(Self::Snapshots),
+            "iceberg_history" => Some(Self::History),
+            "iceberg_files" => Some(Self::Files),
+            "iceberg_manifests" => Some(Self::Manifests),
+            "iceberg_partitions" => Some(Self::Partitions),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Snapshots => "snapshots",
             Self::History => "history",
@@ -134,6 +154,60 @@ impl IcebergMetadataTable {
             Self::Manifests => "manifests",
             Self::Partitions => "partitions",
         }
+    }
+
+    pub const fn table_function_name(self) -> &'static str {
+        match self {
+            Self::Snapshots => "iceberg_snapshots",
+            Self::History => "iceberg_history",
+            Self::Files => "iceberg_files",
+            Self::Manifests => "iceberg_manifests",
+            Self::Partitions => "iceberg_partitions",
+        }
+    }
+
+    /// Returns a hint such as `"Use iceberg_snapshots('<parent>')"` when a failed table lookup
+    /// ends in `.snapshots`/`.files`/`.manifests`/`.history`/`.partitions` or contains
+    /// `$snapshots`/`$files`/etc.
+    pub fn lookup_hint(name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        let unquoted = trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(trimmed);
+        let (raw_parent, kind) = if let Some((parent, tail)) = unquoted.rsplit_once('$') {
+            let suffix = tail
+                .split(['.', '/', '"', '\''])
+                .find(|seg| !seg.is_empty())?;
+            (parent, Self::parse(&suffix.to_ascii_lowercase())?)
+        } else if let Some((parent, suffix)) = unquoted.rsplit_once('.') {
+            let clean_suffix = suffix.trim().trim_matches('"').trim_matches('\'');
+            (parent, Self::parse(&clean_suffix.to_ascii_lowercase())?)
+        } else {
+            return None;
+        };
+        let parent = raw_parent.trim().trim_matches('"').trim_matches('\'');
+        if parent.is_empty() {
+            return None;
+        }
+        let escaped = parent.replace('\'', "''");
+        Some(format!("Use {}('{escaped}')", kind.table_function_name()))
+    }
+
+    /// Appends [`Self::lookup_hint`] to a missing-table diagnostic message when applicable.
+    pub fn attach_lookup_hint(mut message: String, name: &str) -> String {
+        if let Some(hint) = Self::lookup_hint(name)
+            && !message.contains(&hint)
+        {
+            if message.ends_with(['.', '?']) {
+                message.push(' ');
+            } else {
+                message.push_str(". ");
+            }
+            message.push_str(&hint);
+        }
+        message
     }
 }
 

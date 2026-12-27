@@ -118,7 +118,7 @@ fn single_table_goose_files_and_directory_datasets_round_trip() {
     let path = dir.join("events.goose");
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 1::BIGINT AS id, upper('one') AS label UNION ALL SELECT 2, 'two') TO '{}' (FORMAT GOOSE)",
+        "COPY (SELECT 1::BIGINT AS id, upper('one') AS label UNION ALL SELECT 2, 'two') TO '{}' WITH (FORMAT GOOSE)",
         path.display()
     ))
     .unwrap();
@@ -135,13 +135,13 @@ fn single_table_goose_files_and_directory_datasets_round_trip() {
     // Single `.goose` files reject overwrite=false when existing, and overwrite=true replaces.
     assert!(
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, OVERWRITE FALSE)",
+            "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' WITH (FORMAT GOOSE, OVERWRITE FALSE)",
             path.display()
         ))
         .is_err()
     );
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, OVERWRITE TRUE)",
+        "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' WITH (FORMAT GOOSE, OVERWRITE TRUE)",
         path.display()
     ))
     .unwrap();

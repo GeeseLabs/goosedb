@@ -272,7 +272,7 @@ fn check_evolution(lake: &Lake) {
         "ALTER TABLE lake.s.t ALTER COLUMN id TYPE BIGINT",
         "ALTER TABLE lake.s.t ALTER COLUMN id DROP NOT NULL",
         "ALTER TABLE lake.s.t ALTER COLUMN id COMMENT 'order id'",
-        "ALTER TABLE lake.s.t UNSET TBLPROPERTIES IF EXISTS ('missing')",
+        "ALTER TABLE lake.s.t UNSET PROPERTIES IF EXISTS ('missing')",
     ] {
         assert_eq!(lake.status(sql), unchanged, "{sql}");
     }
@@ -319,11 +319,11 @@ fn check_evolution(lake: &Lake) {
     );
 
     // Column settings follow a rename, and unusable settings are refused.
-    lake.ok("ALTER TABLE lake.s.t SET TBLPROPERTIES ('owner'='ops', 'goose.write.column.id.encoding'='delta')");
+    lake.ok("ALTER TABLE lake.s.t SET PROPERTIES ('owner'='ops', 'goose.write.column.id.encoding'='delta')");
     lake.ok("ALTER TABLE lake.s.t RENAME COLUMN id TO key");
-    lake.ok("ALTER TABLE lake.s.t UNSET TBLPROPERTIES ('owner')");
+    lake.ok("ALTER TABLE lake.s.t UNSET PROPERTIES ('owner')");
     lake.fails(
-        "ALTER TABLE lake.s.t UNSET TBLPROPERTIES ('owner')",
+        "ALTER TABLE lake.s.t UNSET PROPERTIES ('owner')",
         "does not exist",
     );
     lake.ok("INSERT INTO lake.s.t VALUES (7, NULL, NULL, NULL, NULL, NULL)");
@@ -371,12 +371,12 @@ fn check_refusals(lake: &Lake) {
             "ALTER COLUMN id SET NOT NULL",
             "SET NOT NULL is not supported",
         ),
-        ("SET TBLPROPERTIES ('format-version'='3')", "is reserved"),
+        ("SET PROPERTIES ('format-version'='3')", "is reserved"),
         (
-            "SET TBLPROPERTIES ('write.format.default'='orc')",
+            "SET PROPERTIES ('write.format.default'='orc')",
             "Unsupported Iceberg data file format",
         ),
-        ("SET TBLPROPERTIES ('goose.write.profile'='none')", ""),
+        ("SET PROPERTIES ('goose.write.profile'='none')", ""),
         ("ADD PARTITION FIELD day", "already exists"),
         ("ADD PARTITION FIELD day AS other", "already applies"),
         ("ADD PARTITION FIELD hour(day)", "does not support"),
@@ -567,9 +567,9 @@ fn check_guards(lake: &Lake) {
         .unwrap();
     for sql in [
         "ALTER TABLE lake.g.owned ADD COLUMN x INT",
-        "ALTER TABLE lake.g.owned UNSET TBLPROPERTIES ('goose.managed_by')",
+        "ALTER TABLE lake.g.owned UNSET PROPERTIES ('goose.managed_by')",
         "ALTER TABLE lake.g.owned RENAME TO taken",
-        "ALTER TABLE lake.g.mine SET TBLPROPERTIES ('goose.managed_by'='postberg')",
+        "ALTER TABLE lake.g.mine SET PROPERTIES ('goose.managed_by'='postberg')",
         "DROP SCHEMA lake.g CASCADE",
     ] {
         let error = lake.run(sql).unwrap_err();

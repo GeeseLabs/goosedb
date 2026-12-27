@@ -80,20 +80,38 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     ))
     .unwrap();
 
-    // 1. Empty Iceberg table: all 5 metadata tables return 0 rows cleanly and DESCRIBE works.
+    // 1. Empty Iceberg table: all 5 metadata table functions return 0 rows cleanly on both
+    //    registered catalog names and direct paths/URIs, with the expected output schemas.
     for meta in ["snapshots", "history", "files", "manifests", "partitions"] {
         assert_eq!(
-            single_i64(&mut ctx, &format!("SELECT COUNT(*) FROM sales.{meta}")),
+            single_i64(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM iceberg_{meta}('sales')")
+            ),
             0,
-            "empty table should have 0 rows in sales.{meta}"
+            "empty table should have 0 rows in iceberg_{meta}('sales')"
+        );
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM iceberg_{meta}('{loc}')")
+            ),
+            0,
+            "empty table should have 0 rows in iceberg_{meta}('{loc}')"
         );
     }
-    let desc_snap: Vec<String> = query_rows(&mut ctx, "DESCRIBE sales.snapshots")
-        .into_iter()
-        .map(|r| r[0].to_string())
-        .collect();
+    let SqlOutput::Rows {
+        schema: snap_schema,
+        ..
+    } = ctx
+        .execute_etl_sql("SELECT * FROM iceberg_snapshots('sales')")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    let snap_cols: Vec<String> = snap_schema.fields.iter().map(|f| f.name.clone()).collect();
     assert_eq!(
-        desc_snap,
+        snap_cols,
         vec![
             "committed_at",
             "snapshot_id",
@@ -103,6 +121,30 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
             "summary",
         ]
     );
+
+    // Undocumented dot-suffix and $-suffix identifiers fail lookup with explicit migration hints.
+    for (bad_sql, expected_hint) in [
+        (
+            "SELECT * FROM sales.snapshots",
+            "Use iceberg_snapshots('sales')",
+        ),
+        ("DESCRIBE sales.snapshots", "Use iceberg_snapshots('sales')"),
+        (
+            "SELECT * FROM \"sales$files\"",
+            "Use iceberg_files('sales')",
+        ),
+        (
+            "DESCRIBE \"sales$partitions\"",
+            "Use iceberg_partitions('sales')",
+        ),
+    ] {
+        let err = ctx.execute_etl_sql(bad_sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TableNotFound, "{bad_sql}: {err}");
+        assert!(
+            err.message.contains(expected_hint),
+            "{bad_sql}: expected '{expected_hint}' in '{err}'"
+        );
+    }
 
     // 2. Commit 3 snapshots across 2 partitions ('us' and 'eu') at distinct UTC timestamps so
     //    compaction has multiple files per partition to merge and committed_at is strictly ordered.
@@ -133,7 +175,7 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     let snaps = query_rows(
         &mut ctx,
         "SELECT snapshot_id, parent_id, operation, summary['operation'] \
-         FROM sales.snapshots ORDER BY committed_at, snapshot_id",
+         FROM iceberg_snapshots('sales') ORDER BY committed_at, snapshot_id",
     );
     assert_eq!(snaps.len(), 3);
     let ScalarValue::Int64(s1) = snaps[0][0] else {
@@ -155,7 +197,7 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     // `history`: 3 entries, all ancestors of current snapshot.
     let hist = query_rows(
         &mut ctx,
-        "SELECT snapshot_id, parent_id, is_current_ancestor FROM sales.history",
+        "SELECT snapshot_id, parent_id, is_current_ancestor FROM iceberg_history('sales')",
     );
     assert_eq!(hist.len(), 3);
     assert_eq!(hist[0][0], ScalarValue::Int64(s1));
@@ -166,21 +208,34 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     }
 
     // `files`: 4 live data files (2 in 'us', 2 in 'eu'), total 4 records, all content=0.
-    assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.files"), 4);
     assert_eq!(
-        single_i64(&mut ctx, "SELECT SUM(record_count) FROM sales.files"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('sales')"),
         4
     );
     assert_eq!(
         single_i64(
             &mut ctx,
-            "SELECT COUNT(*) FROM sales.files WHERE content = 0 AND file_size_in_bytes > 0"
+            &format!("SELECT COUNT(*) FROM iceberg_files('{loc}')")
+        ),
+        4
+    );
+    assert_eq!(
+        single_i64(
+            &mut ctx,
+            "SELECT SUM(record_count) FROM iceberg_files('sales')"
+        ),
+        4
+    );
+    assert_eq!(
+        single_i64(
+            &mut ctx,
+            "SELECT COUNT(*) FROM iceberg_files('sales') WHERE content = 0 AND file_size_in_bytes > 0"
         ),
         4
     );
 
     // `manifests`: 3 manifests before rewrite.
-    let manifests_before = single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.manifests");
+    let manifests_before = single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_manifests('sales')");
     assert_eq!(manifests_before, 3);
 
     // `partitions`: 2 partitions ('eu' and 'us'), each with 2 files and 2 records.
@@ -188,7 +243,7 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
         &mut ctx,
         "SELECT CAST(partition['region'] AS VARCHAR) AS reg, file_count, record_count, \
                 position_delete_file_count, equality_delete_file_count \
-         FROM sales.partitions ORDER BY reg",
+         FROM iceberg_partitions('sales') ORDER BY reg",
     );
     assert_eq!(parts_before.len(), 2);
     assert_eq!(parts_before[0][1], ScalarValue::Int32(2));
@@ -198,30 +253,36 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     assert_eq!(parts_before[1][1], ScalarValue::Int32(2));
     assert_eq!(parts_before[1][2], ScalarValue::Int64(2));
 
-    // 3. Cross-check OPTIMIZE TABLE (compaction) receipt against `snapshots`, `files`,
+    // 3. Cross-check OPTIMIZE TABLE WITH (compaction) receipt against `snapshots`, `files`,
     //    `partitions`.
     let opt_rows = query_rows(&mut ctx, "OPTIMIZE TABLE sales");
     assert_eq!(opt_rows.len(), 1);
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.snapshots"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('sales')"),
         4
     );
     assert_eq!(
         single_i64(
             &mut ctx,
-            "SELECT COUNT(*) FROM sales.snapshots WHERE operation = 'replace'"
+            "SELECT COUNT(*) FROM iceberg_snapshots('sales') WHERE operation = 'replace'"
         ),
         1
     );
     // Compaction merged 2 files/partition -> 1 file/partition (2 files total), preserving 4 rows.
-    assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.files"), 2);
     assert_eq!(
-        single_i64(&mut ctx, "SELECT SUM(record_count) FROM sales.files"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('sales')"),
+        2
+    );
+    assert_eq!(
+        single_i64(
+            &mut ctx,
+            "SELECT SUM(record_count) FROM iceberg_files('sales')"
+        ),
         4
     );
     let parts_after = query_rows(
         &mut ctx,
-        "SELECT file_count, record_count FROM sales.partitions",
+        "SELECT file_count, record_count FROM iceberg_partitions('sales')",
     );
     assert_eq!(parts_after.len(), 2);
     for row in parts_after {
@@ -230,34 +291,40 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     }
 
     // 4. Cross-check MANIFESTS rewrite receipt against `manifests`.
-    let rewrite_rows = query_rows(&mut ctx, "OPTIMIZE TABLE sales (MANIFESTS = TRUE)");
+    let rewrite_rows = query_rows(&mut ctx, "OPTIMIZE TABLE sales WITH (MANIFESTS = TRUE)");
     assert_eq!(rewrite_rows.len(), 1);
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.manifests"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_manifests('sales')"),
         1
     );
-    assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.files"), 2);
+    assert_eq!(
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('sales')"),
+        2
+    );
 
     // 5. Cross-check EXPIRE_SNAPSHOTS receipt against `snapshots` & `history`.
     let expire_rows = query_rows(
         &mut ctx,
-        "OPTIMIZE TABLE sales (EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
+        "OPTIMIZE TABLE sales WITH (EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
     );
     assert_eq!(expire_rows.len(), 1);
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.snapshots"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('sales')"),
         1
     );
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM sales.history"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_history('sales')"),
         1
     );
 
-    // 6. Metadata tables are strictly read-only.
+    // 6. Metadata suffix targets are not writable tables and hint the table function.
+    let ins_err = ctx
+        .execute_etl_sql("INSERT INTO sales.snapshots SELECT * FROM iceberg_snapshots('sales')")
+        .unwrap_err();
+    assert_eq!(ins_err.code, ErrorCode::TableNotFound);
     assert!(
-        ctx.execute_etl_sql("INSERT INTO sales.snapshots SELECT * FROM sales.snapshots")
-            .is_err(),
-        "INSERT into Iceberg metadata table must fail closed"
+        ins_err.message.contains("Use iceberg_snapshots('sales')"),
+        "{ins_err}"
     );
 }
 
@@ -292,17 +359,17 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         ]]
     );
 
-    // In relation position (`FROM events.snapshots`), resolves to the metadata table!
+    // Explicit metadata table function (`FROM iceberg_snapshots('events')`) resolves cleanly.
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM events.snapshots"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('events')"),
         1
     );
 
-    // Both column `e.snapshots` and metadata relation `events.snapshots` coexist in one query!
+    // Both column `e.snapshots` and `iceberg_snapshots('events')` coexist in one query!
     let joined = query_rows(
         &mut ctx,
         "SELECT e.snapshots, s.operation \
-         FROM events AS e CROSS JOIN events.snapshots AS s",
+         FROM events AS e CROSS JOIN iceberg_snapshots('events') AS s",
     );
     assert_eq!(
         joined,
@@ -312,15 +379,15 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         ]]
     );
 
-    // Unpartitioned non-empty table `.partitions`: 1 aggregate row with spec_id = 0, `{}`
-    // partition, zero delete counts, and non-null last_updated_snapshot_id.
+    // Unpartitioned non-empty table `iceberg_partitions('events')`: 1 aggregate row with
+    // spec_id = 0, `{}` partition, zero delete counts, and non-null last_updated_snapshot_id.
     let unpart_rows = query_rows(
         &mut ctx,
         "SELECT CAST(partition AS VARCHAR), spec_id, record_count, file_count, \
                 position_delete_record_count, position_delete_file_count, \
                 equality_delete_record_count, equality_delete_file_count, \
                 last_updated_snapshot_id \
-         FROM events.partitions",
+         FROM iceberg_partitions('events')",
     );
     assert_eq!(unpart_rows.len(), 1);
     assert_eq!(unpart_rows[0][0], ScalarValue::Utf8("{}".into()));
@@ -335,15 +402,17 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         panic!("expected non-null last_updated_snapshot_id");
     };
 
-    // Time travel on Iceberg metadata tables fails closed with InvalidSql (never silently ignored).
+    // Time travel on Iceberg metadata table functions fails closed with format-neutral InvalidSql.
     for bad_tt_meta in [
-        format!("SELECT * FROM events.files FOR VERSION AS OF {events_snap_id}"),
-        "SELECT * FROM events.snapshots FOR TIMESTAMP AS OF '2026-01-01T00:00:10Z'".to_owned(),
+        format!("SELECT * FROM iceberg_files('events') AT (VERSION => {events_snap_id})"),
+        "SELECT * FROM iceberg_snapshots('events') AT (TIMESTAMP => '2026-01-01T00:00:10Z')"
+            .to_owned(),
     ] {
-        assert_eq!(
-            ctx.execute_etl_sql(&bad_tt_meta).unwrap_err().code,
-            ErrorCode::InvalidSql,
-            "expected InvalidSql for {bad_tt_meta}"
+        let err = ctx.execute_etl_sql(&bad_tt_meta).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{bad_tt_meta}: {err}");
+        assert!(
+            err.message.contains("does not support time travel (AT)"),
+            "{bad_tt_meta}: {err}"
         );
     }
 
@@ -354,25 +423,27 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
     let ns_child_loc = ns_child_dir.to_string_lossy().replace('\'', "''");
 
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 10::BIGINT AS parent_col) TO '{ns_parent_loc}' (FORMAT ICEBERG, OVERWRITE TRUE); \
-         COPY (SELECT 42::BIGINT AS real_col UNION ALL SELECT 43::BIGINT) TO '{ns_child_loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
+        "COPY (SELECT 10::BIGINT AS parent_col) TO '{ns_parent_loc}' WITH (FORMAT ICEBERG, OVERWRITE TRUE); \
+         COPY (SELECT 42::BIGINT AS real_col UNION ALL SELECT 43::BIGINT) TO '{ns_child_loc}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
     ))
     .unwrap();
     ctx.register_iceberg("ns", &ns_parent_dir, None).unwrap();
     ctx.register_iceberg("ns.snapshots", &ns_child_dir, None)
         .unwrap();
 
-    // Exact match wins: `FROM ns.snapshots` reads the REAL table `ns.snapshots` (2 rows,
-    // `real_col`).
+    // Real table `ns.snapshots` reads and describes directly without magic suffix ambiguity.
     assert_eq!(
         single_i64(&mut ctx, "SELECT SUM(real_col) FROM ns.snapshots"),
         85
     );
-    let ns_snap_id = single_i64(&mut ctx, "SELECT snapshot_id FROM ns.snapshots.snapshots");
+    let ns_snap_id = single_i64(
+        &mut ctx,
+        "SELECT snapshot_id FROM iceberg_snapshots('ns.snapshots')",
+    );
     assert_eq!(
         single_i64(
             &mut ctx,
-            &format!("SELECT SUM(real_col) FROM ns.snapshots FOR VERSION AS OF {ns_snap_id}")
+            &format!("SELECT SUM(real_col) FROM ns.snapshots AT (VERSION => {ns_snap_id})")
         ),
         85
     );
@@ -381,23 +452,32 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         .map(|r| r[0].to_string())
         .collect();
     assert_eq!(desc_real, vec!["real_col"]);
-
-    // Trailing metadata suffix on the nested table (`ns.snapshots.snapshots`) resolves to its
-    // `snapshots` metadata relation!
     assert_eq!(
-        single_i64(&mut ctx, "SELECT COUNT(*) FROM ns.snapshots.snapshots"),
+        single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('ns')"),
         1
     );
-    let desc_meta: Vec<String> = query_rows(&mut ctx, "DESCRIBE ns.snapshots.snapshots")
-        .into_iter()
-        .map(|r| r[0].to_string())
-        .collect();
-    assert_eq!(desc_meta[0], "committed_at");
 
-    // Non-colliding metadata suffix on `ns` (`ns.files`) still resolves cleanly to `ns`'s files.
-    assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM ns.files"), 1);
+    // Trailing `.snapshots` on `ns.snapshots` or `ns.files` now fails lookup with a function hint.
+    for (bad_sql, hint) in [
+        (
+            "SELECT COUNT(*) FROM ns.snapshots.snapshots",
+            "Use iceberg_snapshots('ns.snapshots')",
+        ),
+        (
+            "DESCRIBE ns.snapshots.snapshots",
+            "Use iceberg_snapshots('ns.snapshots')",
+        ),
+        ("SELECT COUNT(*) FROM ns.files", "Use iceberg_files('ns')"),
+    ] {
+        let err = ctx.execute_etl_sql(bad_sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TableNotFound, "{bad_sql}: {err}");
+        assert!(err.message.contains(hint), "{bad_sql}: {err}");
+    }
 
-    // 3. Non-Iceberg table, CTE, and missing table fail closed cleanly.
+    // 3. Non-Iceberg table, CTE, and missing table:
+    //    - Dot-suffixes return TableNotFound with `Use iceberg_snapshots('<parent>')`.
+    //    - Explicit `iceberg_snapshots('mem_t')` and `mem_t AT (VERSION => 1)` return
+    //      format-neutral capability diagnostics.
     let mem_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let mem_batch = RowVector::new(
         std::sync::Arc::new(mem_schema.clone()),
@@ -406,29 +486,45 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
     .unwrap();
     ctx.register_memory("mem_t", mem_schema, vec![mem_batch]);
 
-    assert_eq!(
-        ctx.execute_etl_sql("SELECT * FROM mem_t.snapshots")
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSql
+    for (sql, hint) in [
+        (
+            "SELECT * FROM mem_t.snapshots",
+            "Use iceberg_snapshots('mem_t')",
+        ),
+        ("DESCRIBE mem_t.snapshots", "Use iceberg_snapshots('mem_t')"),
+        (
+            "WITH c AS (SELECT 1 AS id) SELECT * FROM c.snapshots",
+            "Use iceberg_snapshots('c')",
+        ),
+        (
+            "SELECT * FROM no_such_table.snapshots",
+            "Use iceberg_snapshots('no_such_table')",
+        ),
+    ] {
+        let err = ctx.execute_etl_sql(sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TableNotFound, "{sql}: {err}");
+        assert!(err.message.contains(hint), "{sql}: {err}");
+    }
+
+    let cap_err = ctx
+        .execute_etl_sql("SELECT * FROM iceberg_snapshots('mem_t')")
+        .unwrap_err();
+    assert_eq!(cap_err.code, ErrorCode::InvalidSql);
+    assert!(
+        cap_err
+            .message
+            .starts_with("Table 'mem_t' (format 'memory') does not support iceberg_snapshots()"),
+        "{cap_err}"
     );
-    assert_eq!(
-        ctx.execute_etl_sql("DESCRIBE mem_t.snapshots")
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSql
-    );
-    assert_eq!(
-        ctx.execute_etl_sql("WITH c AS (SELECT 1 AS id) SELECT * FROM c.snapshots")
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSql
-    );
-    assert_eq!(
-        ctx.execute_etl_sql("SELECT * FROM no_such_table.snapshots")
-            .unwrap_err()
-            .code,
-        ErrorCode::TableNotFound
+    let tt_err = ctx
+        .execute_etl_sql("SELECT * FROM mem_t AT (VERSION => 1)")
+        .unwrap_err();
+    assert_eq!(tt_err.code, ErrorCode::InvalidSql);
+    assert!(
+        tt_err
+            .message
+            .starts_with("Table 'mem_t' (format 'memory') does not support time travel (AT)"),
+        "{tt_err}"
     );
 }
 
@@ -489,7 +585,7 @@ fn iceberg_uuid_fixed_and_nanosecond_columns_work_in_sql() {
             "{filter}"
         );
     }
-    let bounds = query_rows(&mut ctx, "SELECT lower_bounds FROM events.files");
+    let bounds = query_rows(&mut ctx, "SELECT lower_bounds FROM iceberg_files('events')");
     assert_eq!(bounds.len(), 2);
     for row in bounds {
         let bounds = row[0].to_string();
@@ -514,7 +610,7 @@ fn optimize_incremental_replaces_preserve_appends_and_completed_batches() {
         ..Default::default()
     });
     ctx.execute_etl_sql(&format!(
-        "CREATE ICEBERG TABLE events(id BIGINT) LOCATION '{}'",
+        "CREATE TABLE events(id BIGINT) USING iceberg LOCATION '{}'",
         root.display()
     ))
     .unwrap();
@@ -523,8 +619,8 @@ fn optimize_incremental_replaces_preserve_appends_and_completed_batches() {
             .unwrap();
     }
     let optimize =
-        "OPTIMIZE events (FORCE, STRATEGY 'binpack', TARGET_FILE_SIZE '1B', BATCH_GROUPS 2)";
-    let replaces = "SELECT count(*) FROM events.snapshots WHERE operation = 'replace'";
+        "OPTIMIZE events WITH (FORCE, STRATEGY 'binpack', TARGET_FILE_SIZE '1B', BATCH_GROUPS 2)";
+    let replaces = "SELECT count(*) FROM iceberg_snapshots('events') WHERE operation = 'replace'";
     // Force the third LPT input to fail after publishing the first pair.
     let config = goose_io::DataCompactionConfig {
         target_file_size_bytes: 1,
@@ -572,7 +668,7 @@ fn optimize_cluster_ranges_and_curves() {
         ..Default::default()
     });
     ctx.execute_etl_sql(&format!(
-        "CREATE ICEBERG TABLE points(x BIGINT, y BIGINT) LOCATION '{}'",
+        "CREATE TABLE points(x BIGINT, y BIGINT) USING iceberg LOCATION '{}'",
         root.display()
     ))
     .unwrap();
@@ -582,9 +678,9 @@ fn optimize_cluster_ranges_and_curves() {
         ))
         .unwrap();
     }
-    let snapshots = "SELECT count(*) FROM points.snapshots";
+    let snapshots = "SELECT count(*) FROM iceberg_snapshots('points')";
     let before = single_i64(&mut ctx, snapshots);
-    ctx.execute_etl_sql("OPTIMIZE points (STRATEGY 'binpack', MIN_FILE_SIZE '1B')")
+    ctx.execute_etl_sql("OPTIMIZE points WITH (STRATEGY 'binpack', MIN_FILE_SIZE '1B')")
         .unwrap();
     assert_eq!(single_i64(&mut ctx, snapshots), before);
     let total_input_bytes: u64 = goose_io::IcebergTableSource::open("points", &root, None)
@@ -596,7 +692,7 @@ fn optimize_cluster_ranges_and_curves() {
         .sum();
     let split_target = total_input_bytes.div_ceil(2).max(1);
     let cluster = format!(
-        "OPTIMIZE points (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
+        "OPTIMIZE points WITH (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
     );
     ctx.execute_etl_sql(&cluster).unwrap();
     let table = goose_io::IcebergTableSource::open("points", &root, None).unwrap();
@@ -619,19 +715,19 @@ fn optimize_cluster_ranges_and_curves() {
         "{ranges:?}"
     );
     ctx.execute_etl_sql(&format!(
-        "OPTIMIZE points (CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
+        "OPTIMIZE points WITH (CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
     ))
     .unwrap();
     assert_eq!(single_i64(&mut ctx, snapshots), before + 1);
     for strategy in ["zorder", "hilbert"] {
-        ctx.execute_etl_sql(&format!("OPTIMIZE points (STRATEGY '{strategy}', CLUSTER_BY (x, y), FORCE, MAX_BATCH_BYTES '1GB')")).unwrap();
+        ctx.execute_etl_sql(&format!("OPTIMIZE points WITH (STRATEGY '{strategy}', CLUSTER_BY (x, y), FORCE, MAX_BATCH_BYTES '1GB')")).unwrap();
         assert_eq!(
             single_i64(&mut ctx, "SELECT count(DISTINCT x) FROM points"),
             16384
         );
     }
     assert!(
-        ctx.execute_etl_sql("OPTIMIZE points (STRATEGY 'zorder', CLUSTER BY (x,y,x,y,x))")
+        ctx.execute_etl_sql("OPTIMIZE points WITH (STRATEGY 'zorder', CLUSTER BY (x,y,x,y,x))")
             .is_err()
     );
 }

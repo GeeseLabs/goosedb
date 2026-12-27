@@ -491,7 +491,7 @@ read_only=false"#,
         if format == "iceberg" {
             let report = crate::common::run_job(
                 &get("/api/v1/jobs"),
-                &json!({"sql":format!("OPTIMIZE TABLE {name} (DRY_RUN true)")}),
+                &json!({"sql":format!("OPTIMIZE TABLE {name} WITH (DRY_RUN true)")}),
             )
             .await
             .unwrap();

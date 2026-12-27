@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -20,16 +21,102 @@ use goose_ir::Schema;
 
 use crate::SqlError;
 use crate::syntax::ast::CatalogCommand;
-use crate::syntax::ast::CatalogStatement;
 pub use crate::syntax::ast::ContextTarget;
 pub use crate::syntax::ast::OptimizeKind;
 use crate::syntax::ast::OptionValue;
-pub use crate::syntax::ast::SandboxSetting;
-pub use crate::syntax::ast::SandboxUpdate;
 
 pub type ContextOptions = BTreeMap<String, String>;
 
-pub type ContextStatement = CatalogStatement<ContextOptions, String, u64, SandboxUpdate>;
+/// A monotonic sandbox restriction named by a `sandbox_*` session setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxSetting {
+    ReadOnly,
+    DenyLocal,
+    MaxScanBytes,
+    MaxMemory,
+    TimeoutMs,
+    MaxRecursionDepth,
+    Lock,
+}
+
+impl SandboxSetting {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "sandbox_read_only",
+            Self::DenyLocal => "sandbox_deny_local",
+            Self::MaxScanBytes => "sandbox_max_scan_bytes",
+            Self::MaxMemory => "sandbox_max_memory",
+            Self::TimeoutMs => "sandbox_timeout_ms",
+            Self::MaxRecursionDepth => "sandbox_max_recursion_depth",
+            Self::Lock => "sandbox_lock",
+        }
+    }
+}
+
+/// A validated `SET sandbox_* = <value>` or `RESET sandbox_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxUpdate {
+    ReadOnly(bool),
+    DenyLocal(bool),
+    MaxScanBytes(u64),
+    MaxMemory(u64),
+    TimeoutMs(u64),
+    MaxRecursionDepth(u64),
+    Lock(bool),
+    Reset(SandboxSetting),
+}
+
+impl SandboxUpdate {
+    /// Returns the setting that this update changes.
+    pub const fn setting(self) -> SandboxSetting {
+        match self {
+            Self::ReadOnly(_) => SandboxSetting::ReadOnly,
+            Self::DenyLocal(_) => SandboxSetting::DenyLocal,
+            Self::MaxScanBytes(_) => SandboxSetting::MaxScanBytes,
+            Self::MaxMemory(_) => SandboxSetting::MaxMemory,
+            Self::TimeoutMs(_) => SandboxSetting::TimeoutMs,
+            Self::MaxRecursionDepth(_) => SandboxSetting::MaxRecursionDepth,
+            Self::Lock(_) => SandboxSetting::Lock,
+            Self::Reset(setting) => setting,
+        }
+    }
+}
+
+/// A bound session or catalog statement that does not produce a query plan.
+#[derive(Clone)]
+pub enum ContextStatement {
+    Use {
+        database: String,
+        namespace: Option<String>,
+    },
+    /// `SET max_recursion_depth = n`; `None` restores the default.
+    SetRecursionDepth(Option<u64>),
+    SetSandbox(SandboxUpdate),
+    RegisterTable {
+        name: Vec<String>,
+        location: String,
+    },
+    Optimize {
+        kind: OptimizeKind,
+        target: Option<ContextTarget<String>>,
+        options: ContextOptions,
+    },
+}
+
+impl ContextStatement {
+    pub fn allowed_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Use { .. } | Self::SetRecursionDepth(_) | Self::SetSandbox(_)
+        )
+    }
+}
+
+impl fmt::Debug for ContextStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContextStatement([redacted])")
+    }
+}
 
 pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
     let text = |name| Field::new(name, DataType::Utf8, false);
@@ -37,22 +124,9 @@ pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
     let size = |name| Field::new(name, DataType::Int64, false);
     Schema::new(match statement {
         ContextStatement::Use { .. } => vec![text("catalog"), text("schema")],
-        ContextStatement::SetRecursionDepth(_) | ContextStatement::ShowRecursionDepth => {
-            vec![Field::new("max_recursion_depth", DataType::UInt64, false)]
+        ContextStatement::SetRecursionDepth(_) | ContextStatement::SetSandbox(_) => {
+            return super::settings::settings_schema();
         }
-        ContextStatement::SetSandbox(_) | ContextStatement::ShowSandbox => {
-            vec![text("setting"), text("value"), flag("locked")]
-        }
-        ContextStatement::ShowDatabases => vec![
-            text("name"),
-            text("kind"),
-            text("source"),
-            flag("read_only"),
-            flag("is_default"),
-        ],
-        ContextStatement::ShowSchemas { .. } => vec![text("catalog_name"), text("schema_name")],
-        ContextStatement::ShowViewsFrom { .. } => vec![text("view_name"), text("schema_name")],
-        ContextStatement::ShowTablesFrom { .. } => vec![text("table_name"), text("schema_name")],
         ContextStatement::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
         ContextStatement::Optimize { .. } => vec![
             text("target"),
@@ -66,133 +140,15 @@ pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
     })
 }
 
-fn parse_sandbox_bool(setting: SandboxSetting, raw: &str) -> exn::Result<bool, SqlError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "on" | "1" => Ok(true),
-        "false" | "off" | "0" => Ok(false),
-        _ => exn::bail!(SqlError::new(
-            goose_ir::ErrorCode::InvalidRequest,
-            format!("Invalid {}: expected true or false", setting.as_str()),
-        )),
-    }
-}
-
-fn parse_sandbox_bytes(setting: SandboxSetting, raw: &str) -> exn::Result<u64, SqlError> {
-    let trimmed = raw.trim();
-    let digit_end = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let num_str = &trimmed[..digit_end];
-    let unit = trimmed[digit_end..].trim().to_ascii_lowercase();
-    let mult: u64 = match unit.as_str() {
-        "" | "b" => 1,
-        "k" | "kb" => 1_000,
-        "kib" => 1_024,
-        "m" | "mb" => 1_000_000,
-        "mib" => 1_024 * 1_024,
-        "g" | "gb" => 1_000_000_000,
-        "gib" => 1_024 * 1_024 * 1_024,
-        "t" | "tb" => 1_000_000_000_000,
-        "tib" => 1_024 * 1_024 * 1_024 * 1_024,
-        _ => {
-            exn::bail!(SqlError::new(
-                goose_ir::ErrorCode::InvalidRequest,
-                format!(
-                    "Invalid {}: expected a positive byte size (e.g. 1048576 or '100MiB')",
-                    setting.as_str()
-                ),
-            ));
-        }
-    };
-    let value = num_str
-        .parse::<u64>()
-        .ok()
-        .and_then(|v| v.checked_mul(mult))
-        .filter(|&v| v > 0)
-        .ok_or_else(|| {
-            SqlError::new(
-                goose_ir::ErrorCode::InvalidRequest,
-                format!(
-                    "Invalid {}: expected a positive byte size (e.g. 1048576 or '100MiB')",
-                    setting.as_str()
-                ),
-            )
-        })?;
-    Ok(value)
-}
-
-fn parse_sandbox_timeout_ms(raw: &str) -> exn::Result<u64, SqlError> {
-    let trimmed = raw.trim();
-    let digit_end = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let num_str = &trimmed[..digit_end];
-    let unit = trimmed[digit_end..].trim().to_ascii_lowercase();
-    let mult: u64 = match unit.as_str() {
-        "" | "ms" => 1,
-        "s" => 1_000,
-        "m" | "min" => 60_000,
-        "h" => 3_600_000,
-        _ => {
-            exn::bail!(SqlError::new(
-                goose_ir::ErrorCode::InvalidRequest,
-                "Invalid sandbox_timeout_ms: expected a positive duration (e.g. 5000 or '5s')",
-            ));
-        }
-    };
-    num_str
-        .parse::<u64>()
-        .ok()
-        .and_then(|v| v.checked_mul(mult))
-        .filter(|&v| v > 0)
-        .ok_or_else(|| {
-            SqlError::new(
-                goose_ir::ErrorCode::InvalidRequest,
-                "Invalid sandbox_timeout_ms: expected a positive duration (e.g. 5000 or '5s')",
-            )
-            .into()
-        })
-}
-
-fn bind_sandbox_update(
-    setting: SandboxSetting,
-    raw: Option<String>,
-) -> exn::Result<SandboxUpdate, SqlError> {
-    let Some(raw) = raw else {
-        return Ok(SandboxUpdate::Reset(setting));
-    };
-    Ok(match setting {
-        SandboxSetting::ReadOnly => SandboxUpdate::ReadOnly(parse_sandbox_bool(setting, &raw)?),
-        SandboxSetting::DenyLocal => SandboxUpdate::DenyLocal(parse_sandbox_bool(setting, &raw)?),
-        SandboxSetting::MaxScanBytes => {
-            SandboxUpdate::MaxScanBytes(parse_sandbox_bytes(setting, &raw)?)
-        }
-        SandboxSetting::MaxMemory => SandboxUpdate::MaxMemory(parse_sandbox_bytes(setting, &raw)?),
-        SandboxSetting::TimeoutMs => SandboxUpdate::TimeoutMs(parse_sandbox_timeout_ms(&raw)?),
-        SandboxSetting::MaxRecursionDepth => {
-            let depth = raw
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|&v| v > 0)
-                .ok_or_else(|| {
-                    SqlError::new(
-                        goose_ir::ErrorCode::InvalidRequest,
-                        "Invalid sandbox_max_recursion_depth: expected a positive integer",
-                    )
-                })?;
-            SandboxUpdate::MaxRecursionDepth(depth)
-        }
-        SandboxSetting::Lock => SandboxUpdate::Lock(parse_sandbox_bool(setting, &raw)?),
-    })
-}
-
 fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> {
     if id.value.is_empty() {
         exn::bail!(SqlError::invalid_sql("Session identifiers cannot be empty").with_span(id.span));
     }
     Ok(super::declared_name(&id))
 }
+
+/// Table formats that `REGISTER TABLE` can adopt from an existing metadata location.
+const REGISTERABLE_FORMATS: &[&str] = &["iceberg"];
 
 pub(crate) fn bind_catalog_command(
     command: CatalogCommand,
@@ -205,48 +161,35 @@ pub(crate) fn bind_catalog_command(
             database: catalog_name(database)?,
             namespace: namespace.map(catalog_name).transpose()?,
         },
-        CatalogCommand::SetRecursionDepth(value) => ContextStatement::SetRecursionDepth(
-            value
-                .map(|s| {
-                    s.parse().map_err(|_| {
-                        SqlError::new(
-                            goose_ir::ErrorCode::InvalidRequest,
-                            "Invalid max_recursion_depth: expected a nonnegative 64-bit integer",
-                        )
-                    })
-                })
-                .transpose()?,
-        ),
-        CatalogCommand::ShowRecursionDepth => ContextStatement::ShowRecursionDepth,
-        CatalogCommand::SetSandbox((setting, value)) => {
-            ContextStatement::SetSandbox(bind_sandbox_update(setting, value)?)
+        CatalogCommand::Set { name, value } => {
+            super::settings::bind_setting(&name.value, value.as_deref())
+                .map_err(|e| SqlError::at_span(e, name.span))?
         }
-        CatalogCommand::ShowSandbox => ContextStatement::ShowSandbox,
-        CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
-        CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
-            database: database.map(catalog_name).transpose()?,
-        },
-        CatalogCommand::ShowViewsFrom {
-            database,
-            namespace,
-        } => ContextStatement::ShowViewsFrom {
-            database: catalog_name(database)?,
-            namespace: namespace.map(catalog_name).transpose()?,
-        },
-        CatalogCommand::ShowTablesFrom {
-            database,
-            namespace,
-        } => ContextStatement::ShowTablesFrom {
-            database: catalog_name(database)?,
-            namespace: namespace.map(catalog_name).transpose()?,
-        },
-        CatalogCommand::RegisterTable { name, location } => ContextStatement::RegisterTable {
-            name: name
-                .into_iter()
-                .map(catalog_name)
-                .collect::<exn::Result<_, _>>()?,
+        CatalogCommand::RegisterTable {
+            name,
+            format,
             location,
-        },
+        } => {
+            if let Some(format) = format {
+                let requested = format.value.to_ascii_lowercase();
+                if !REGISTERABLE_FORMATS.contains(&requested.as_str()) {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "REGISTER TABLE does not support format '{requested}'; supported formats: {}",
+                            REGISTERABLE_FORMATS.join(", ")
+                        ))
+                        .with_span(format.span)
+                    );
+                }
+            }
+            ContextStatement::RegisterTable {
+                name: name
+                    .into_iter()
+                    .map(catalog_name)
+                    .collect::<exn::Result<_, _>>()?,
+                location,
+            }
+        }
         CatalogCommand::Optimize {
             kind,
             target,

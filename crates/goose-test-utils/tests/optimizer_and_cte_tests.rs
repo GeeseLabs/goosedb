@@ -1358,12 +1358,12 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         "ice_pinned".to_owned(),
         "ice_current".to_owned(),
     ] {
-        let sql = format!("SELECT count(*) FROM {relation} VERSION AS OF {snap_id}");
+        let sql = format!("SELECT count(*) FROM {relation} AT (VERSION => {snap_id})");
         assert_eq!(
             ctx.fixture_query(&sql).unwrap().collect().unwrap()[0].get_row(0),
             [ScalarValue::Int64(2)]
         );
-        let missing = format!("SELECT * FROM {relation} VERSION AS OF {}", i64::MAX);
+        let missing = format!("SELECT * FROM {relation} AT (VERSION => {})", i64::MAX);
         assert!(ctx.fixture_query(&missing).is_err());
     }
     assert!(

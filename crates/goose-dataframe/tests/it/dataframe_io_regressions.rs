@@ -27,7 +27,7 @@ fn relative_copy_and_timestamp_extrema_use_session_paths_and_micros() {
     let mut session = SessionContext::new().with_global_context(context);
     let name = format!("{}.goose", goose_io::new_run_id());
     session.execute_etl_sql(&format!(
-        "COPY (SELECT TIMESTAMP '1969-12-31 23:59:59.999999' AS ts UNION ALL SELECT TIMESTAMP '1970-01-01 00:00:00.000002') TO '{name}' (FORMAT GOOSE)"
+        "COPY (SELECT TIMESTAMP '1969-12-31 23:59:59.999999' AS ts UNION ALL SELECT TIMESTAMP '1970-01-01 00:00:00.000002') TO '{name}' WITH (FORMAT GOOSE)"
     )).unwrap();
     let path = dir.path().join(name);
     assert!(path.is_file());

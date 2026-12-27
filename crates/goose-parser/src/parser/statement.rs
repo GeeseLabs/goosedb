@@ -34,7 +34,6 @@ use super::query::query;
 use super::query_start;
 use super::relation;
 use super::storage;
-use super::word;
 use crate::ExplainFormat;
 use crate::ExplainOptions;
 use crate::ast::CreateConflict;
@@ -43,6 +42,7 @@ use crate::ast::MergeAction;
 use crate::ast::MergeClause;
 use crate::ast::ObjectName;
 use crate::ast::ParsedCreateView;
+use crate::ast::ShowStatement;
 use crate::ast::Statement;
 use crate::ast::UpdateAssignment;
 use crate::lexer::Kind;
@@ -373,15 +373,46 @@ fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let views = rule! {"VIEWS"}.map(|_| Statement::ShowViews);
-    let tables = rule! { "TABLES" }.map(|_| Statement::ShowTables);
-    let columns = rule! { ("COLUMNS" | "FIELDS") ~ ^("FROM" | "IN") ~ ^#name }
-        .map(|(_, _, n)| Statement::Describe(n));
-    let other =
-        rule! { #name ~ #word* }.map(|_| Statement::Unsupported("Unsupported SQL statement: SHOW"));
-    rule! { "SHOW" ~ ^(#views | #tables | #columns | #other) }
-        .map(|(_, s)| s)
-        .parse(i)
+    let scope = || {
+        rule! { ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }
+            .map(|(_, catalog, schema)| (Some(catalog), schema.map(|(_, schema)| schema)))
+    };
+    let catalogs = rule! { "CATALOGS" }.map(|_| ShowStatement::Catalogs);
+    let schemas = rule! { "SCHEMAS" ~ (("FROM" | "IN") ~ ^#ident)? }.map(|(_, catalog)| {
+        ShowStatement::Schemas {
+            catalog: catalog.map(|(_, catalog)| catalog),
+        }
+    });
+    let tables = rule! { "TABLES" ~ #scope()? }.map(|(_, scope)| {
+        let (catalog, schema) = scope.unwrap_or_default();
+        ShowStatement::Tables { catalog, schema }
+    });
+    let views = rule! { "VIEWS" ~ #scope()? }.map(|(_, scope)| {
+        let (catalog, schema) = scope.unwrap_or_default();
+        ShowStatement::Views { catalog, schema }
+    });
+    let properties = rule! { "PROPERTIES" ~ ^("FROM" | "IN") ~ ^#name }
+        .map(|(_, _, relation)| ShowStatement::Properties(relation));
+    let settings = rule! { "SETTINGS" }.map(|_| ShowStatement::Settings);
+    let (rest, _) = match_text("SHOW")(i)?;
+    match rule! { #catalogs | #schemas | #tables | #views | #properties | #settings }.parse(rest) {
+        Ok((rest, statement)) => return Ok((rest, Statement::Show(statement))),
+        Err(nom::Err::Error(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let message = match rest.peek() {
+        Some(t) if t.word("DATABASES") => "SHOW DATABASES is not supported; use SHOW CATALOGS",
+        Some(t) if t.word("COLUMNS") || t.word("FIELDS") => {
+            "SHOW COLUMNS is not supported; use DESCRIBE <relation>"
+        }
+        Some(t) if t.word("SANDBOX") => {
+            "SHOW SANDBOX is not supported; use SHOW SETTINGS or SELECT * FROM system.settings"
+        }
+        _ => {
+            "Unsupported SHOW statement; use SHOW CATALOGS, SHOW SCHEMAS, SHOW TABLES, SHOW VIEWS, SHOW PROPERTIES FROM <relation>, or SHOW SETTINGS (session settings are listed by SHOW SETTINGS and system.settings)"
+        }
+    };
+    Err(nom::Err::Failure(rest.error(message)))
 }
 
 fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {

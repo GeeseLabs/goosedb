@@ -383,9 +383,8 @@ impl ControlPlane {
         schema_only: bool,
     ) -> exn::Result<std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>, ControlError>
     {
-        let names = plan.referenced_tables();
         session
-            .catalog_for_plan_tables(&names, schema_only)
+            .catalog_for_logical_plan(plan, schema_only)
             .map_err(ControlError::from_dataframe)
     }
 

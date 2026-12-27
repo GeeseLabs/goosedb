@@ -259,7 +259,6 @@ pub struct ParsedCreate {
     pub partition_columns: Vec<ColumnDef>,
     pub storage_span: Option<SourceSpan>,
     pub options: Vec<SqlOption>,
-    pub iceberg: bool,
     pub column_overrides: Vec<ColumnOverride>,
     pub conflict: CreateConflict,
 }

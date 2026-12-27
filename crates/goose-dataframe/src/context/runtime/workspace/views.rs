@@ -94,7 +94,13 @@ pub(crate) fn resolve_remote_sources(
                         None
                     }
                     [_] => default_catalog,
-                    [cat, _] if cat == "information_schema" || cat == "sample" => None,
+                    [cat, _]
+                        if cat.eq_ignore_ascii_case("information_schema")
+                            || cat.eq_ignore_ascii_case("system")
+                            || cat == "sample" =>
+                    {
+                        None
+                    }
                     [cat, _] if !spec.catalogs.contains_key(cat) => default_catalog,
                     [cat, _] | [cat, _, _] => Some(cat.as_str()),
                     _ => None,

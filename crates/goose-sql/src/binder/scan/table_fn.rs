@@ -20,6 +20,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 
+use super::IcebergMetadataTable;
 use super::ScanFileFormat;
 use super::TableFunctionSpec;
 use super::TimeTravel;
@@ -37,6 +38,90 @@ use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::Value;
+
+/// One built-in table function and its accepted call shapes.
+#[derive(Clone, Copy, Debug)]
+pub struct TableFunctionSignature {
+    pub name: &'static str,
+    pub signatures: &'static str,
+}
+
+/// Every built-in table function. Binder dispatch, typo suggestions and `system.functions`
+/// all read this list.
+pub const TABLE_FUNCTIONS: &[TableFunctionSignature] = &[
+    TableFunctionSignature {
+        name: "read_parquet",
+        signatures: "read_parquet(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_csv",
+        signatures: "read_csv(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_tsv",
+        signatures: "read_tsv(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_jsonl",
+        signatures: "read_jsonl(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_avro",
+        signatures: "read_avro(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_goose",
+        signatures: "read_goose(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "read_iceberg",
+        signatures: "read_iceberg(path VARCHAR [, option => value ...])",
+    },
+    TableFunctionSignature {
+        name: "iceberg_snapshots",
+        signatures: "iceberg_snapshots(target VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "iceberg_history",
+        signatures: "iceberg_history(target VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "iceberg_files",
+        signatures: "iceberg_files(target VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "iceberg_manifests",
+        signatures: "iceberg_manifests(target VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "iceberg_partitions",
+        signatures: "iceberg_partitions(target VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "iceberg_diff",
+        signatures: "iceberg_diff(target VARCHAR, from_version BIGINT, to_version BIGINT)",
+    },
+    TableFunctionSignature {
+        name: "range",
+        signatures: "range(stop) | range(start, stop [, step])",
+    },
+    TableFunctionSignature {
+        name: "generate_series",
+        signatures: "generate_series(stop) | generate_series(start, stop [, step])",
+    },
+    TableFunctionSignature {
+        name: "sample",
+        signatures: "sample(dataset VARCHAR, table VARCHAR)",
+    },
+    TableFunctionSignature {
+        name: "sample_datasets",
+        signatures: "sample_datasets()",
+    },
+    TableFunctionSignature {
+        name: "sample_queries",
+        signatures: "sample_queries(dataset VARCHAR)",
+    },
+];
 
 impl SqlBinder<'_> {
     pub(super) fn bind_range_table_function(
@@ -263,6 +348,7 @@ fn text_option_string<'a>(
 
 enum TableFnTarget<'a> {
     File(ScanFileFormat),
+    IcebergMetadata(IcebergMetadataTable),
     IcebergDiff,
     Custom(&'a str),
 }
@@ -272,50 +358,41 @@ pub(super) fn bind_file_table_function(
     func_name: &str,
     args: &[ast::FunctionArg],
 ) -> exn::Result<TableFunctionSpec, SqlError> {
-    let target = match func_name {
-        "read_parquet" => TableFnTarget::File(ScanFileFormat::Parquet),
-        "read_goose" => TableFnTarget::File(ScanFileFormat::Goose),
-        "read_json" | "read_ndjson" | "read_jsonl" => TableFnTarget::File(ScanFileFormat::Jsonl),
-        "read_csv" => TableFnTarget::File(ScanFileFormat::Csv),
-        "read_tsv" => TableFnTarget::File(ScanFileFormat::Tsv),
-        "read_avro" => TableFnTarget::File(ScanFileFormat::Avro),
-        "iceberg_scan" | "read_iceberg" => TableFnTarget::File(ScanFileFormat::Iceberg),
-        "iceberg_diff" => TableFnTarget::IcebergDiff,
-        other => {
-            let driver = other.strip_prefix("read_").filter(|driver| {
-                SinkFormat::from_str_or_custom(driver)
-                    .is_ok_and(|format| format.custom_driver() == Some(*driver))
-                    && binder.provider.has_custom_format(driver)
-            });
-            let Some(driver) = driver else {
-                let suggestion = goose_parser::suggest_similar(
-                    other,
-                    [
-                        "read_parquet",
-                        "read_goose",
-                        "read_json",
-                        "read_ndjson",
-                        "read_jsonl",
-                        "read_csv",
-                        "read_tsv",
-                        "read_avro",
-                        "iceberg_scan",
-                        "read_iceberg",
-                        "iceberg_diff",
-                        "range",
-                        "generate_series",
-                        "sample",
-                        "sample_datasets",
-                        "sample_queries",
-                    ],
-                );
-                let mut message = format!("Unsupported table function '{other}'");
-                if let Some(name) = suggestion {
-                    message.push_str(&format!(". Did you mean '{name}'?"));
-                }
-                exn::bail!(SqlError::invalid_sql(message));
-            };
-            TableFnTarget::Custom(driver)
+    let target = if let Some(kind) = IcebergMetadataTable::from_table_function(func_name) {
+        TableFnTarget::IcebergMetadata(kind)
+    } else {
+        match func_name {
+            "read_parquet" => TableFnTarget::File(ScanFileFormat::Parquet),
+            "read_goose" => TableFnTarget::File(ScanFileFormat::Goose),
+            "read_jsonl" => TableFnTarget::File(ScanFileFormat::Jsonl),
+            "read_csv" => TableFnTarget::File(ScanFileFormat::Csv),
+            "read_tsv" => TableFnTarget::File(ScanFileFormat::Tsv),
+            "read_avro" => TableFnTarget::File(ScanFileFormat::Avro),
+            "read_iceberg" => TableFnTarget::File(ScanFileFormat::Iceberg),
+            "iceberg_diff" => TableFnTarget::IcebergDiff,
+            other => {
+                let driver = other.strip_prefix("read_").filter(|driver| {
+                    SinkFormat::from_str_or_custom(driver)
+                        .is_ok_and(|format| format.custom_driver() == Some(*driver))
+                        && binder.provider.has_custom_format(driver)
+                });
+                let Some(driver) = driver else {
+                    let suggestion = match other {
+                        "iceberg_scan" => Some("read_iceberg"),
+                        "read_json" | "read_ndjson" => Some("read_jsonl"),
+                        _ => goose_parser::suggest_similar(
+                            other,
+                            TABLE_FUNCTIONS.iter().map(|f| f.name),
+                        ),
+                    };
+                    let mut message = format!("Unsupported table function '{other}'");
+                    if let Some(name) = suggestion {
+                        message.push_str(&format!(". Did you mean '{name}'?"));
+                    }
+                    exn::bail!(SqlError::invalid_sql(message));
+                };
+                TableFnTarget::Custom(driver)
+            }
         }
     };
 
@@ -378,13 +455,24 @@ pub(super) fn bind_file_table_function(
             }
             .to_owned()
         };
+        let is_iceberg_target = matches!(
+            target,
+            TableFnTarget::IcebergMetadata(_) | TableFnTarget::IcebergDiff
+        );
         let key = match (is_custom, name.as_str()) {
             (false, "null") => "nullstr",
             (false, "types") => "columns",
             (false, "path" | "location") => "uri",
+            (false, "target") if is_iceberg_target => "uri",
             (false, "snapshot") => "snapshot_id",
             (false, "from_snapshot") => "from_snapshot_id",
             (false, "to_snapshot") => "to_snapshot_id",
+            (false, "from_version") if matches!(target, TableFnTarget::IcebergDiff) => {
+                "from_snapshot_id"
+            }
+            (false, "to_version") if matches!(target, TableFnTarget::IcebergDiff) => {
+                "to_snapshot_id"
+            }
             (_, key) => key,
         };
         if !seen.insert(key.to_owned()) {
@@ -403,6 +491,9 @@ pub(super) fn bind_file_table_function(
                     text_option_string(binder, expr, key)?.to_owned(),
                 );
             }
+            TableFnTarget::IcebergMetadata(_) => exn::bail!(SqlError::invalid_sql(format!(
+                "{func_name}() does not support named argument '{key}'"
+            ))),
             TableFnTarget::IcebergDiff => match key {
                 "from_snapshot_id" | "to_snapshot_id" => {
                     let null = match &expr.kind {
@@ -546,6 +637,10 @@ pub(super) fn bind_file_table_function(
     })?;
     match target {
         TableFnTarget::Custom(driver) => custom_format_spec(driver, &uri, custom_options),
+        TableFnTarget::IcebergMetadata(metadata_table) => Ok(TableFunctionSpec::IcebergMetadata {
+            table: uri,
+            metadata_table,
+        }),
         TableFnTarget::IcebergDiff => Ok(TableFunctionSpec::IcebergDiff {
             location: uri,
             from_snapshot_id,

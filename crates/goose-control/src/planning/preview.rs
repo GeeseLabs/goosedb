@@ -241,19 +241,11 @@ impl QueryPreview {
                     }
                     ContextStatement::Use { .. } => "Use",
                     ContextStatement::SetRecursionDepth(_) => "SetRecursionDepth",
-                    ContextStatement::ShowRecursionDepth => "ShowRecursionDepth",
                     ContextStatement::SetSandbox(_) => "SetSandbox",
-                    ContextStatement::ShowSandbox => "ShowSandbox",
-                    ContextStatement::ShowDatabases => "ShowDatabases",
-                    ContextStatement::ShowSchemas { .. } => "ShowSchemas",
-                    ContextStatement::ShowViewsFrom { .. } => "ShowViews",
-                    ContextStatement::ShowTablesFrom { .. } => "ShowTables",
                 }
             }
-            SqlStatement::ShowViews => "ShowViews",
             SqlStatement::CreateView { .. } => "CreateView",
             SqlStatement::DropView { .. } => "DropView",
-            SqlStatement::ShowTables => "ShowTables",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
             SqlStatement::CreateTable { .. } => "CreateTable",
             SqlStatement::CloneTable { .. } => "CloneTable",

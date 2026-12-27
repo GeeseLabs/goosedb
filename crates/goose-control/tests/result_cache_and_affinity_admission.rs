@@ -179,7 +179,7 @@ fn result_cache_hits_normalized_select_and_invalidates_memory_parquet_iceberg_an
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 1 AS v UNION ALL SELECT 2 AS v) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT 1 AS v UNION ALL SELECT 2 AS v) TO '{}' WITH (FORMAT PARQUET)",
                 pq_path.display()
             ),
             None,
@@ -205,7 +205,7 @@ fn result_cache_hits_normalized_select_and_invalidates_memory_parquet_iceberg_an
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 10 AS v UNION ALL SELECT 25 AS v UNION ALL SELECT 5 AS v) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT 10 AS v UNION ALL SELECT 25 AS v UNION ALL SELECT 5 AS v) TO '{}' WITH (FORMAT PARQUET)",
                 pq_path.display()
             ),
             None,
@@ -736,7 +736,7 @@ fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued(
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 10 AS v UNION ALL SELECT 20 AS v) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT 10 AS v UNION ALL SELECT 20 AS v) TO '{}' WITH (FORMAT PARQUET)",
                 v1_pq.display()
             ),
             None,
@@ -745,7 +745,7 @@ fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued(
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 999 AS v) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT 999 AS v) TO '{}' WITH (FORMAT PARQUET)",
                 v2_pq.display()
             ),
             None,
@@ -1042,17 +1042,17 @@ fn result_cache_distinguishes_pinned_and_time_travel_iceberg_snapshots() {
     );
     assert_eq!(control.result_cache_stats().hits, hits + 1);
 
-    // SQL time travel (VERSION AS OF) on two snapshots also produces distinct cached results.
+    // SQL time travel (AT (VERSION => ...)) on two snapshots also produces distinct cached results.
     let tt1 = control
         .execute_sql(
-            &format!("SELECT SUM(v) AS total FROM ic_tt VERSION AS OF {s1}"),
+            &format!("SELECT SUM(v) AS total FROM ic_tt AT (VERSION => {s1})"),
             Some(10),
         )
         .unwrap();
     assert_eq!(tt1.rows, vec![vec![json!(25)]]);
     let tt2 = control
         .execute_sql(
-            &format!("SELECT SUM(v) AS total FROM ic_tt VERSION AS OF {s2}"),
+            &format!("SELECT SUM(v) AS total FROM ic_tt AT (VERSION => {s2})"),
             Some(10),
         )
         .unwrap();
@@ -1200,7 +1200,7 @@ fn result_cache_bypasses_nondeterministic_subqueries_and_handles_directory_sourc
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 25 AS v) TO '{}' (FORMAT GOOSE)",
+                "COPY (SELECT 25 AS v) TO '{}' WITH (FORMAT GOOSE)",
                 g_part2.display()
             ),
             None,

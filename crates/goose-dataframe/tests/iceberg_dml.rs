@@ -265,7 +265,8 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
         vec![1, 100]
     );
 
-    // 8. Explicit time-travel subquery (`VERSION AS OF`) must NOT be rebound to latest snapshot!
+    // 8. Explicit time-travel subquery (`AT (VERSION => ...)`) must NOT be rebound to latest
+    //    snapshot!
     let tt_loc = dir.path().join("tt_events");
     let mut tt_ctx = SessionContext::new();
     tt_ctx
@@ -293,7 +294,7 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
         ddl_status(
             &mut tt_ctx,
             &format!(
-                "DELETE FROM tt_events WHERE id IN (SELECT id FROM tt_events VERSION AS OF {s1})"
+                "DELETE FROM tt_events WHERE id IN (SELECT id FROM tt_events AT (VERSION => {s1}))"
             )
         ),
         "Deleted 2 rows"

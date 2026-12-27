@@ -34,7 +34,14 @@ impl SessionContext {
         let if_not_exists = conflict == goose_sql::CreateConflict::Ignore;
         let resolved = self
             .resolve_iceberg_target(source, IcebergTargetMode::ReadClone)?
-            .ok_or_else(|| DataFrameError::table_not_found(self.missing_table_message(source)))?;
+            .ok_or_else(|| {
+                DataFrameError::table_not_found(
+                    goose_sql::IcebergMetadataTable::attach_lookup_hint(
+                        self.missing_table_message(source),
+                        source,
+                    ),
+                )
+            })?;
         let src_location = if resolved.catalog.is_some() {
             resolved.location.as_str()
         } else {
@@ -125,12 +132,58 @@ impl SessionContext {
             Err(err) => return Err(DataFrameError::from_io(err)),
         };
         self.storage_committed(location);
-        if options.iceberg_catalog.is_none() {
+        let live_rows = if options.iceberg_catalog.is_none() {
             self.refresh_iceberg_table(name, location, dst_creds, options.explicit_location)?;
-        }
-        Ok(format!(
-            "Cloned table '{name}' from '{source}' ({} rows)",
+            if report.cloned_delete_files == 0 {
+                report.cloned_rows
+            } else {
+                self.registered_source(name)
+                    .and_then(|src| {
+                        src.as_any()
+                            .downcast_ref::<goose_io::IcebergTableSource>()
+                            .and_then(|ice| {
+                                clone_snapshot_live_rows(
+                                    ice.snapshots(),
+                                    report.target_snapshot_id,
+                                    report.cloned_rows,
+                                )
+                            })
+                    })
+                    .unwrap_or(report.cloned_rows)
+            }
+        } else if report.cloned_delete_files == 0 {
             report.cloned_rows
+        } else if let Some(sid) = report.target_snapshot_id {
+            let meta_loc = if report.metadata_location.is_empty() {
+                location
+            } else {
+                report.metadata_location.as_str()
+            };
+            goose_io::IcebergTableSource::open_location(name, meta_loc, Some(sid), dst_creds)
+                .ok()
+                .and_then(|ice| {
+                    clone_snapshot_live_rows(ice.snapshots(), Some(sid), report.cloned_rows)
+                })
+                .unwrap_or(report.cloned_rows)
+        } else {
+            0
+        };
+        Ok(format!(
+            "Cloned table '{name}' from '{source}' ({live_rows} rows)"
         ))
     }
+}
+
+fn clone_snapshot_live_rows(
+    snapshots: &[goose_io::IcebergSnapshot],
+    target_snapshot_id: Option<i64>,
+    fallback_total: u64,
+) -> Option<u64> {
+    let sid = target_snapshot_id?;
+    let snap = snapshots.iter().find(|s| s.snapshot_id == sid)?;
+    let parse = |key: &str| snap.summary.get(key)?.parse::<u64>().ok();
+    let total = parse("total-records").unwrap_or(fallback_total);
+    let pos_del = parse("total-position-deletes").unwrap_or(0);
+    let eq_del = parse("total-equality-deletes").unwrap_or(0);
+    Some(total.saturating_sub(pos_del).saturating_sub(eq_del))
 }

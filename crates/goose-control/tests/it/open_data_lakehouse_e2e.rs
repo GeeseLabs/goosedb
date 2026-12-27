@@ -19,7 +19,7 @@
 //!    cleanup, `CTAS`, `CTAS IF NOT EXISTS`, remote `compact_iceberg_table`, `discover_location`,
 //!    and `DROP TABLE ... PURGE`.
 //! 2. Globbing (`*` / `**`), virtual Hive partition columns with zero data page reads on pruned
-//!    partitions, streaming multi-stripe CSV/JSONL scans, and one-line `COPY ... TO 's3://...'
+//!    partitions, streaming multi-stripe CSV/JSONL scans, and one-line `COPY ... TO 's3://...' WITH
 //!    (FORMAT ICEBERG)` ETL.
 
 use std::collections::HashMap;
@@ -72,7 +72,7 @@ fn embedded_coordinator_resolves_relative_copy_outputs_before_routing() {
         ..Default::default()
     });
     let plan = control
-        .explain_sql("COPY (SELECT 1 AS value) TO 'relative/out.parquet' (FORMAT PARQUET)")
+        .explain_sql("COPY (SELECT 1 AS value) TO 'relative/out.parquet' WITH (FORMAT PARQUET)")
         .unwrap();
     let absolute = std::path::absolute("relative/out.parquet").unwrap();
     assert!(
@@ -121,7 +121,7 @@ async fn anonymous_copy_preserves_remote_iceberg_storage() {
             (extra, extra, "PARQUET, OVERWRITE true", nested),
             (extra, extra, "PARQUET, OVERWRITE false", nested),
         ] {
-            let sql = format!("COPY (SELECT 99 AS id) TO '{target}' (FORMAT {options})");
+            let sql = format!("COPY (SELECT 99 AS id) TO '{target}' WITH (FORMAT {options})");
             let error = session(prefix).execute_etl_sql(&sql).unwrap_err();
             assert_eq!(error.code, expected, "{prefix}, {sql}: {error}");
             assert_eq!(s3.put_requests.load(Ordering::SeqCst), puts);
@@ -157,7 +157,7 @@ async fn anonymous_text_overwrite_preserves_nested_remote_tables() {
             s3.insert(&key, b"prior data".to_vec());
             let before = s3.objects.read().unwrap().clone();
             let sql = format!(
-                "COPY (SELECT 99 AS id) TO 's3://bucket/lake' (FORMAT {format}, OVERWRITE true)"
+                "COPY (SELECT 99 AS id) TO 's3://bucket/lake' WITH (FORMAT {format}, OVERWRITE true)"
             );
             let error = SessionContext::new()
                 .with_storage_credentials(s3_credentials(addr, "s3://bucket"))
@@ -232,7 +232,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
             )
             .unwrap();
 
-        // 2. SHOW TABLES + DESCRIBE + SHOW COLUMNS.
+        // 2. SHOW TABLES + DESCRIBE.
         let show = control.execute_sql("SHOW TABLES", Some(10)).unwrap();
         assert_eq!(show.total_rows, 1);
         assert_eq!(show.rows[0], vec![json!("events"), json!("default")]);
@@ -246,7 +246,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
         assert_eq!(desc.rows[2][3], json!(true)); // partition_key
 
         let show_cols = control
-            .execute_sql("SHOW COLUMNS FROM events", Some(10))
+            .execute_sql("DESCRIBE TABLE events", Some(10))
             .unwrap();
         assert_eq!(show_cols.rows, desc.rows);
 
@@ -317,7 +317,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
             )
             .unwrap();
         let compact_rep = control
-            .execute_sql("OPTIMIZE TABLE events (FORCE true)", Some(1))
+            .execute_sql("OPTIMIZE TABLE events WITH (FORCE true)", Some(1))
             .unwrap();
         assert_eq!(compact_rep.rows[0][1], json!("iceberg"));
         let after_compact = control
@@ -329,7 +329,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
         // 7. CTAS IF NOT EXISTS skips existing table; new CTAS creates a second Iceberg table.
         control
             .execute_sql(
-                "CREATE ICEBERG TABLE IF NOT EXISTS events AS SELECT 999 AS id",
+                "CREATE TABLE IF NOT EXISTS events USING iceberg AS SELECT 999 AS id",
                 Some(10),
             )
             .unwrap();
@@ -340,7 +340,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
 
         control
             .execute_sql(
-                "CREATE ICEBERG TABLE summary AS SELECT region, COUNT(*) AS cnt FROM events GROUP BY region",
+                "CREATE TABLE summary USING iceberg AS SELECT region, COUNT(*) AS cnt FROM events GROUP BY region",
                 Some(10),
             )
             .unwrap();
@@ -506,7 +506,7 @@ async fn glob_hive_partition_pruning_skips_data_and_csv_jsonl_etl() {
         control
             .execute_sql(
                 &format!(
-                    "COPY (SELECT id, amount, dt FROM '{jsonl_glob}') TO '{target_uri}' (FORMAT ICEBERG)"
+                    "COPY (SELECT id, amount, dt FROM '{jsonl_glob}') TO '{target_uri}' WITH (FORMAT ICEBERG)"
                 ),
                 Some(10),
             )

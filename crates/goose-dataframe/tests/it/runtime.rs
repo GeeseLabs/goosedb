@@ -168,7 +168,7 @@ read_only=false"#,
         ScalarValue::Int64(14)
     );
     reader
-        .fixture_output("OPTIMIZE TABLE events (REMOVE_ORPHANS, DRY_RUN)")
+        .fixture_output("OPTIMIZE TABLE events WITH (REMOVE_ORPHANS, DRY_RUN)")
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -352,14 +352,14 @@ fn optimizes_local_iceberg_data_from_sql() {
         ))
         .unwrap();
     let dry = session
-        .execute_etl_sql("OPTIMIZE TABLE events (DATA, FORCE, DRY_RUN)")
+        .execute_etl_sql("OPTIMIZE TABLE events WITH (DATA, FORCE, DRY_RUN)")
         .unwrap();
     let SqlOutput::Rows { batches, .. } = dry else {
         panic!("expected report");
     };
     assert_eq!(batches[0].column(2).get_scalar(0), ScalarValue::Int64(2));
     let done = session
-        .execute_etl_sql("OPTIMIZE TABLE events (DATA, FORCE, SORT_BY (id))")
+        .execute_etl_sql("OPTIMIZE TABLE events WITH (DATA, FORCE, SORT_BY (id))")
         .unwrap();
     let SqlOutput::Rows { batches, .. } = done else {
         panic!("expected report");
@@ -828,12 +828,27 @@ read_only=false"#,
     );
     ctx.execute_etl_sql("CREATE TEMP VIEW stable AS SELECT 99 AS n")
         .unwrap();
-    for sql in ["SHOW VIEWS", "SHOW VIEWS FROM lake.sales"] {
+    for (sql, expected_rows) in [
+        ("SHOW VIEWS", 1),
+        ("SHOW VIEWS FROM lake.sales", 1),
+        ("SHOW VIEWS FROM memory", 3),
+    ] {
         let SqlOutput::Rows { batches, .. } = ctx.fixture_output(sql).unwrap() else {
-            panic!("expected views")
+            panic!("expected views for {sql}")
         };
-        assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 4);
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows).sum::<usize>(),
+            expected_rows,
+            "{sql}"
+        );
     }
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT COUNT(*) FROM system.views")
+                .unwrap()
+        ),
+        ScalarValue::Int64(5)
+    );
     ctx.execute_etl_sql("DROP VIEW stable").unwrap();
     assert_eq!(
         scalar(ctx.fixture_output("SELECT n FROM stable").unwrap()),

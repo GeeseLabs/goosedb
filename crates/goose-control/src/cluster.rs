@@ -394,7 +394,9 @@ pub(crate) fn estimate_logical_scan_bytes_with_stats(
 ) -> u64 {
     let mut bytes = 0u64;
     let Ok(()) = plan.try_visit(&mut |node| {
-        if let LogicalPlan::TableScan(scan) = node {
+        if let LogicalPlan::TableScan(scan) = node
+            && !goose_dataframe::context::is_builtin_metadata_table(&scan.table_name)
+        {
             bytes = bytes.saturating_add(goose_exec::planner::estimate_scan_work_with_stats(
                 scan, catalog, stats,
             ));
@@ -410,7 +412,9 @@ pub fn estimate_physical_scan_bytes(
 ) -> u64 {
     let mut bytes = 0u64;
     plan.visit(&mut |node| {
-        if let PhysicalPlan::Scan { spec } = node {
+        if let PhysicalPlan::Scan { spec } = node
+            && !goose_dataframe::context::is_builtin_metadata_table(&spec.table_name)
+        {
             bytes = bytes.saturating_add(goose_exec::planner::estimate_scan_work(spec, catalog));
         }
     });

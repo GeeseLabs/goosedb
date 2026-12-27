@@ -30,8 +30,8 @@ pub(super) fn explain(ctx: &mut SessionContext, query: &str) -> String {
 
 pub fn create_readings(ctx: &mut SessionContext, location: &str) {
     ctx.execute_etl_sql(&format!(
-        "CREATE ICEBERG TABLE readings(id BIGINT NOT NULL ENCODING 'plain')
-         LOCATION '{location}' WITH (row_group_rows=1024);
+        "CREATE TABLE readings(id BIGINT NOT NULL ENCODING 'plain')
+         USING iceberg LOCATION '{location}' WITH (row_group_rows=1024);
          INSERT INTO readings SELECT id FROM range(4096) r(id);
          INSERT INTO readings SELECT id+4096 FROM range(4096) r(id);
          INSERT INTO readings SELECT id+8192 FROM range(4096) r(id)"
@@ -115,12 +115,15 @@ pub fn check_delete_compaction(ctx: &mut SessionContext, location: &str) {
     let before = live_bytes(table);
     let original = table.try_data_files().unwrap().to_vec();
     assert_eq!(table.try_delete_file_count().unwrap(), 1);
-    let dry = report(ctx, &format!("OPTIMIZE TABLE '{location}' (DATA, DRY_RUN)"));
+    let dry = report(
+        ctx,
+        &format!("OPTIMIZE TABLE '{location}' WITH (DATA, DRY_RUN)"),
+    );
     assert_eq!(
         dry[2..6],
         [Int64(3), Int64(3), Int64(before), Int64(before)]
     );
-    let done = report(ctx, "OPTIMIZE TABLE orders (DATA)");
+    let done = report(ctx, "OPTIMIZE TABLE orders WITH (DATA)");
     let table = source(ctx, "orders");
     let after = live_bytes(table);
     let unchanged = table
@@ -135,7 +138,7 @@ pub fn check_delete_compaction(ctx: &mut SessionContext, location: &str) {
         done[2..6],
         [Int64(3), Int64(2), Int64(before), Int64(after)]
     );
-    let noop = report(ctx, &format!("OPTIMIZE TABLE '{location}' (DATA)"));
+    let noop = report(ctx, &format!("OPTIMIZE TABLE '{location}' WITH (DATA)"));
     assert_eq!(noop[2..6], [Int64(2), Int64(2), Int64(after), Int64(after)]);
     assert_eq!(
         report(
@@ -150,7 +153,7 @@ pub fn check_delete_compaction(ctx: &mut SessionContext, location: &str) {
 pub fn check_codec(ctx: &mut SessionContext, location: &str) {
     use ScalarValue::Int64;
     ctx.execute_etl_sql(&format!(
-        "CREATE ICEBERG TABLE samples(n BIGINT NOT NULL ENCODING 'plain') LOCATION '{location}' WITH (row_group_rows=1024);
+        "CREATE TABLE samples(n BIGINT NOT NULL ENCODING 'plain') USING iceberg LOCATION '{location}' WITH (row_group_rows=1024);
          INSERT INTO samples SELECT id % 8 FROM range(8192) r(id)"
     )).unwrap();
     let sizes = |ctx: &SessionContext, codec: &str, rewritten: bool| {
@@ -192,7 +195,7 @@ pub fn check_codec(ctx: &mut SessionContext, location: &str) {
         (len as i64, compressed, lineage_bytes)
     };
     let initial = sizes(ctx, "ZSTD", false);
-    let default = report(ctx, "OPTIMIZE TABLE samples (DATA, FORCE)");
+    let default = report(ctx, "OPTIMIZE TABLE samples WITH (DATA, FORCE)");
     let balanced = sizes(ctx, "ZSTD", true);
     assert_eq!(
         default[2..6],
@@ -202,7 +205,7 @@ pub fn check_codec(ctx: &mut SessionContext, location: &str) {
     assert!(balanced.2 > 0 && balanced.0 >= initial.0 + balanced.2);
     let fast = report(
         ctx,
-        &format!("OPTIMIZE TABLE '{location}' (DATA, FORCE, PROFILE fast_query)"),
+        &format!("OPTIMIZE TABLE '{location}' WITH (DATA, FORCE, PROFILE fast_query)"),
     );
     let snappy = sizes(ctx, "SNAPPY", true);
     assert_eq!(

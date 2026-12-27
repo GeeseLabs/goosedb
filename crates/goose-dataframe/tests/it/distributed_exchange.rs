@@ -50,8 +50,8 @@ fn iceberg_join_merges_shared_and_worker_local_file_pruning() {
     let mut local = SessionContext::with_config(config.clone());
     local
         .execute_etl_sql(&format!(
-            "CREATE ICEBERG TABLE readings(id BIGINT NOT NULL ENCODING 'plain')
-             LOCATION '{}' WITH (row_group_rows=1024);
+            "CREATE TABLE readings(id BIGINT NOT NULL ENCODING 'plain')
+             USING iceberg LOCATION '{}' WITH (row_group_rows=1024);
              INSERT INTO readings SELECT id FROM range(4096) r(id);
              INSERT INTO readings SELECT id+4096 FROM range(4096) r(id);
              INSERT INTO readings SELECT id+8192 FROM range(4096) r(id)",

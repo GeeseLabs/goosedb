@@ -152,14 +152,14 @@ fn properties(options: Vec<SqlOption>) -> exn::Result<BTreeMap<String, String>, 
     let entries: BTreeMap<String, String> = parse_scalar_properties(
         options,
         "table",
-        PropertyNullHandling::Reject("Use UNSET TBLPROPERTIES to remove a table property"),
+        PropertyNullHandling::Reject("Use UNSET PROPERTIES to remove a table property"),
     )?
     .into_iter()
     .map(|(k, v)| (k, v.unwrap_or_default()))
     .collect();
     if entries.is_empty() {
         exn::bail!(SqlError::invalid_sql(
-            "SET TBLPROPERTIES requires at least one property"
+            "SET PROPERTIES requires at least one property"
         ));
     }
     Ok(entries)
@@ -179,7 +179,7 @@ fn property_keys(
     }
     if names.is_empty() {
         exn::bail!(SqlError::invalid_sql(
-            "UNSET TBLPROPERTIES requires at least one property"
+            "UNSET PROPERTIES requires at least one property"
         ));
     }
     Ok(names)

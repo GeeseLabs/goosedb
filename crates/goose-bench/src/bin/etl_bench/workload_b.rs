@@ -215,7 +215,7 @@ pub(super) fn run_workload_b(
         "COPY (SELECT l.lo_orderkey, l.lo_revenue, d.d_year \
                FROM lineorder l JOIN ddate d ON l.lo_orderdate = d.d_datekey \
                WHERE d.d_year = 1995 LIMIT 50000) \
-         TO '{}' (FORMAT ICEBERG, FORMAT_VERSION 2, PROFILE 'balanced', OVERWRITE TRUE)",
+         TO '{}' WITH (FORMAT ICEBERG, FORMAT_VERSION 2, PROFILE 'balanced', OVERWRITE TRUE)",
         ice_v2_dir.display()
     );
     let _ = ctx

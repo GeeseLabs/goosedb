@@ -123,48 +123,28 @@ fn lateral_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
         })
         .parse(i)
 }
+/// `AT (VERSION => v | TIMESTAMP => t | BRANCH => b | TAG => t)`; `=` may replace `=>`.
+/// The retired `[FOR] [SYSTEM_]{VERSION|TIME|TIMESTAMP|BRANCH|TAG} AS OF` spellings fail
+/// with a pointer to the canonical form.
 pub(super) fn table_version(i: Grammar<'_>) -> Parsed<'_, TableVersion> {
-    let version_keyword = || rule! {"VERSION" | "SYSTEM_VERSION"};
-    let timestamp_keyword = || rule! {"TIMESTAMP" | "SYSTEM_TIME"};
-    let for_version = rule! {"FOR" ~ #version_keyword() ~ ^"AS" ~ ^"OF" ~ ^#expr}
-        .map(|(_, _, _, _, expr)| TableVersion::Version(Box::new(expr)));
-    let for_timestamp = rule! {"FOR" ~ #timestamp_keyword() ~ ^"AS" ~ ^"OF" ~ ^#expr}
-        .map(|(_, _, _, _, expr)| TableVersion::Timestamp(Box::new(expr)));
-    let for_branch = rule! {"FOR" ~ "BRANCH" ~ ^"AS" ~ ^"OF" ~ ^#expr}
-        .map(|(_, _, _, _, expr)| TableVersion::Branch(Box::new(expr)));
-    let for_tag = rule! {"FOR" ~ "TAG" ~ ^"AS" ~ ^"OF" ~ ^#expr}
-        .map(|(_, _, _, _, expr)| TableVersion::Tag(Box::new(expr)));
-    let bare_version = rule! {#version_keyword() ~ "AS" ~ "OF" ~ ^#expr}
-        .map(|(_, _, _, expr)| TableVersion::Version(Box::new(expr)));
-    let bare_timestamp = rule! {#timestamp_keyword() ~ "AS" ~ "OF" ~ ^#expr}
-        .map(|(_, _, _, expr)| TableVersion::Timestamp(Box::new(expr)));
-    let bare_branch = rule! {"BRANCH" ~ "AS" ~ "OF" ~ ^#expr}
-        .map(|(_, _, _, expr)| TableVersion::Branch(Box::new(expr)));
-    let bare_tag = rule! {"TAG" ~ "AS" ~ "OF" ~ ^#expr}
-        .map(|(_, _, _, expr)| TableVersion::Tag(Box::new(expr)));
-    let at_version = rule! {#version_keyword() ~ ("=>" | "=") ~ ^#expr}
-        .map(|(_, _, expr)| TableVersion::Version(Box::new(expr)));
-    let at_timestamp = rule! {#timestamp_keyword() ~ ("=>" | "=") ~ ^#expr}
-        .map(|(_, _, expr)| TableVersion::Timestamp(Box::new(expr)));
-    let at_branch = rule! {"BRANCH" ~ ("=>" | "=") ~ ^#expr}
-        .map(|(_, _, expr)| TableVersion::Branch(Box::new(expr)));
-    let at_tag =
-        rule! {"TAG" ~ ("=>" | "=") ~ ^#expr}.map(|(_, _, expr)| TableVersion::Tag(Box::new(expr)));
-    let at_clause =
-        rule! {"AT" ~ "(" ~ (#at_version | #at_timestamp | #at_branch | #at_tag) ~ ^")"}
-            .map(|(_, _, v, _)| v);
-    rule! {
-        #at_clause
-        | #for_version
-        | #for_timestamp
-        | #for_branch
-        | #for_tag
-        | #bare_version
-        | #bare_timestamp
-        | #bare_branch
-        | #bare_tag
+    let keyword =
+        rule! {"VERSION" | "SYSTEM_VERSION" | "TIMESTAMP" | "SYSTEM_TIME" | "BRANCH" | "TAG"};
+    if rule! {"FOR"? ~ #keyword ~ "AS" ~ "OF"}.parse(i).is_ok() {
+        return Err(nom::Err::Failure(
+            i.error("Use AT (VERSION => ...) or AT (TIMESTAMP => ...)"),
+        ));
     }
-    .parse(i)
+    let version = rule! {"VERSION" ~ ("=>" | "=") ~ ^#expr}
+        .map(|(_, _, expr)| TableVersion::Version(Box::new(expr)));
+    let timestamp = rule! {"TIMESTAMP" ~ ("=>" | "=") ~ ^#expr}
+        .map(|(_, _, expr)| TableVersion::Timestamp(Box::new(expr)));
+    let branch = rule! {"BRANCH" ~ ("=>" | "=") ~ ^#expr}
+        .map(|(_, _, expr)| TableVersion::Branch(Box::new(expr)));
+    let tag =
+        rule! {"TAG" ~ ("=>" | "=") ~ ^#expr}.map(|(_, _, expr)| TableVersion::Tag(Box::new(expr)));
+    rule! {"AT" ~ "(" ~ (#version | #timestamp | #branch | #tag) ~ ^")"}
+        .map(|(_, _, v, _)| v)
+        .parse(i)
 }
 
 fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {

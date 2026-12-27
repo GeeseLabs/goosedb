@@ -73,7 +73,7 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
     // S3: overwrite with 2 rows (sum = 120)
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 2::BIGINT AS id, 20::BIGINT AS val UNION ALL SELECT 5::BIGINT, 100::BIGINT) \
-         TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
+         TO '{loc}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
     ))
     .unwrap();
     let s3 = current_snapshot_id(&tbl_dir);

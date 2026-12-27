@@ -143,7 +143,7 @@ async fn test_coordinator_workers_adaptive_routing_and_metrics_e2e() {
     let copy_plan = |path: &str| {
         control
             .explain_sql(&format!(
-                "COPY (SELECT o_id FROM orders) TO '{path}' (FORMAT GOOSE)"
+                "COPY (SELECT o_id FROM orders) TO '{path}' WITH (FORMAT GOOSE)"
             ))
             .unwrap()
             .recommended_routing
@@ -564,14 +564,14 @@ async fn test_etl_copy_ctas_insert_iceberg_v3_http_cluster() {
     let http_server = crate::common::TestHttpServer::start(control.clone()).await;
     let base = http_server.url();
 
-    // 1. COPY (...) TO '<dir>' (FORMAT PARQUET, PROFILE 'balanced') -> white-box encode_report in
-    //    JSON
+    // 1. COPY (...) TO '<dir>' WITH (FORMAT PARQUET, PROFILE 'balanced') -> white-box encode_report
+    //    in JSON
     let copy_dir = dir.join("copy_out");
     let copy_sql = format!(
         "COPY (SELECT o.o_id, o.o_amount, o.o_region, c.c_tier \
          FROM orders o JOIN customers c ON o.o_cust = c.c_id \
          WHERE o.o_region = 'US') \
-         TO '{}' (FORMAT PARQUET, PROFILE 'balanced')",
+         TO '{}' WITH (FORMAT PARQUET, PROFILE 'balanced')",
         copy_dir.to_string_lossy()
     );
     let copy_resp =
@@ -902,7 +902,7 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
         let path = dir.join("copy_out");
         let sql = if write {
             format!(
-                "COPY (SELECT o_id FROM orders) TO '{}' (FORMAT PARQUET)",
+                "COPY (SELECT o_id FROM orders) TO '{}' WITH (FORMAT PARQUET)",
                 path.display()
             )
         } else {

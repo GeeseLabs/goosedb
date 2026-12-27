@@ -150,7 +150,7 @@ def test_optimize(warehouse, version):
     for event in EVENTS:
         insert_events(warehouse, [event])
     before = warehouse.load("events")
-    warehouse.sql("OPTIMIZE TABLE lake.db.events (DATA, FORCE)")
+    warehouse.sql("OPTIMIZE TABLE lake.db.events WITH (DATA, FORCE)")
     after = warehouse.load("events")
     partitions = {tuple(task.file.partition) for task in before.scan().plan_files()}
     assert len(list(before.scan().plan_files())) == len(EVENTS)
@@ -160,7 +160,7 @@ def test_optimize(warehouse, version):
     assert interop.lineage(after.metadata) == [*interop.lineage(before.metadata), after.current_snapshot().snapshot_id]
     assert pyiceberg_rows(after, snapshot_id=before.current_snapshot().snapshot_id) == interop.ordered(EVENTS)
 
-    warehouse.sql("OPTIMIZE TABLE lake.db.events (MANIFESTS, EXPIRE_SNAPSHOTS, RETAIN_LAST 1, OLDER_THAN '0s')")
+    warehouse.sql("OPTIMIZE TABLE lake.db.events WITH (MANIFESTS, EXPIRE_SNAPSHOTS, RETAIN_LAST 1, OLDER_THAN '0s')")
     expired = warehouse.load("events")
     assert len(expired.metadata.snapshots) == 1
     assert pyiceberg_rows(expired) == interop.ordered(EVENTS)
@@ -184,7 +184,7 @@ def test_row_deletes_and_compaction(tmp_path, goose, version):
     assert len(expected) == len(EVENTS) - 3
     assert goose_rows(goose, f"SELECT * FROM '{root}'") == as_goose(expected)
 
-    goose.sql(f"OPTIMIZE TABLE '{root}' (DATA, FORCE)").fetchall()
+    goose.sql(f"OPTIMIZE TABLE '{root}' WITH (DATA, FORCE)").fetchall()
     compacted = interop.open_table(interop.latest_metadata(root))
     assert not any(task.delete_files for task in compacted.scan().plan_files())
     assert pyiceberg_rows(compacted) == expected

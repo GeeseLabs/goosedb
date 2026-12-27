@@ -204,7 +204,10 @@ fn sql_time_travel_at_syntax_branch_tag_and_zero_copy_clone() {
     assert_eq!(
         collect_rows(
             &mut ctx,
-            "SELECT id FROM src FOR BRANCH AS OF 'dev' ORDER BY id"
+            &format!(
+                "SELECT id FROM read_iceberg('{}') AT (BRANCH => 'dev') ORDER BY id",
+                src_dir.display()
+            )
         ),
         vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
     );
@@ -346,14 +349,16 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
     ctx.execute_etl_sql("CREATE TEMP TABLE mem_tbl AS SELECT 1 AS id")
         .unwrap();
 
-    assert_eq!(
-        ctx.execute_etl_sql(&format!(
+    let bad_clone_err = ctx
+        .execute_etl_sql(&format!(
             "CREATE TABLE bad_dst CLONE mem_tbl LOCATION '{}'",
             dst_dir.display()
         ))
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidSql
+        .unwrap_err();
+    assert_eq!(bad_clone_err.code, ErrorCode::InvalidSql);
+    assert_eq!(
+        bad_clone_err.message,
+        "Table 'mem_tbl' (format 'memory') does not support CLONE"
     );
     assert_eq!(
         ctx.execute_etl_sql("CREATE TEMP TABLE tmp_clone CLONE src")
@@ -571,11 +576,21 @@ fn clone_keeps_rows_and_lineage_after_source_gc() {
         .unwrap();
     ctx.execute_etl_sql("DELETE FROM src WHERE id = 1").unwrap();
     assert_eq!(count_files(&src.join("data")), 2); // Parquet and Puffin
-    ctx.execute_etl_sql(&format!(
-        "CREATE TABLE dst CLONE src LOCATION '{}'",
-        dst.display()
-    ))
-    .unwrap();
+    let clone_status = collect_rows(
+        &mut ctx,
+        &format!("CREATE TABLE dst CLONE src LOCATION '{}'", dst.display()),
+    );
+    assert_eq!(
+        clone_status,
+        vec![vec![ScalarValue::Utf8(
+            "Cloned table 'dst' from 'src' (9 rows)".into()
+        )]],
+        "CLONE receipt must report logical live rows after Puffin DV deletes"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT COUNT(*) FROM dst"),
+        vec![vec![ScalarValue::Int64(9)]]
+    );
     let read_clone = || {
         let mut reader = SessionContext::new();
         let table = goose_io::IcebergTableSource::open_location(
@@ -600,11 +615,12 @@ fn clone_keeps_rows_and_lineage_after_source_gc() {
 
     ctx.execute_etl_sql("UPDATE src SET id = 12 WHERE id = 2")
         .unwrap();
-    ctx.execute_etl_sql("OPTIMIZE src (DATA, FORCE)").unwrap();
+    ctx.execute_etl_sql("OPTIMIZE src WITH (DATA, FORCE)")
+        .unwrap();
     // Only an explicit override permits a zero orphan retention interval.
     ctx.set_write_origin(goose_ir::WriteOriginWire::Override);
     ctx.execute_etl_sql(
-        "OPTIMIZE src (expire_snapshots = true, retain_last = 1, \
+        "OPTIMIZE src WITH (expire_snapshots = true, retain_last = 1, \
          older_than = '0s', remove_orphans = true)",
     )
     .unwrap();
@@ -733,9 +749,10 @@ fn clone_retention_matches_reference_oracle_across_random_gc() {
                 }
             }
             _ => {
-                ctx.execute_etl_sql("OPTIMIZE src (DATA, FORCE)").unwrap();
+                ctx.execute_etl_sql("OPTIMIZE src WITH (DATA, FORCE)")
+                    .unwrap();
                 ctx.execute_etl_sql(
-                    "OPTIMIZE src (expire_snapshots = true, retain_last = 1, \
+                    "OPTIMIZE src WITH (expire_snapshots = true, retain_last = 1, \
                      older_than = '0s', remove_orphans = true)",
                 )
                 .unwrap();
@@ -752,5 +769,74 @@ fn clone_retention_matches_reference_oracle_across_random_gc() {
         if let Some(ref exp) = oracle_c2 {
             assert_eq!(&read_map(&mut ctx, "c2"), exp, "c2 mismatch at step {step}");
         }
+    }
+}
+
+#[test]
+fn clone_receipt_live_rows_match_count_star_with_deletes_and_updates() {
+    let tmp = table_root();
+    for (fmt_ver, suffix) in [(2, "v2"), (3, "v3")] {
+        let src = tmp.path().join(format!("src_{suffix}"));
+        let dst = tmp.path().join(format!("dst_{suffix}"));
+        let empty_dst = tmp.path().join(format!("empty_dst_{suffix}"));
+        let mut ctx = SessionContext::new();
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE src_{suffix} (id BIGINT NOT NULL, val BIGINT NOT NULL) \
+             USING iceberg LOCATION '{}' WITH (format_version = {fmt_ver})",
+            src.display()
+        ))
+        .unwrap();
+        ctx.execute_etl_sql(&format!(
+            "INSERT INTO src_{suffix} SELECT range, range * 10 FROM range(10)"
+        ))
+        .unwrap();
+        ctx.execute_etl_sql(&format!("DELETE FROM src_{suffix} WHERE id IN (1, 4, 7)"))
+            .unwrap();
+        ctx.execute_etl_sql(&format!("UPDATE src_{suffix} SET val = 999 WHERE id = 2"))
+            .unwrap();
+
+        let status = collect_rows(
+            &mut ctx,
+            &format!(
+                "CREATE TABLE dst_{suffix} CLONE src_{suffix} LOCATION '{}'",
+                dst.display()
+            ),
+        );
+        let expected_count =
+            match &collect_rows(&mut ctx, &format!("SELECT COUNT(*) FROM dst_{suffix}"))[0][0] {
+                ScalarValue::Int64(n) => *n,
+                other => panic!("expected Int64 count, got {other:?}"),
+            };
+        assert_eq!(expected_count, 7);
+        assert_eq!(
+            status,
+            vec![vec![ScalarValue::Utf8(format!(
+                "Cloned table 'dst_{suffix}' from 'src_{suffix}' ({expected_count} rows)"
+            ))]]
+        );
+
+        // Deleting all remaining rows reports 0 live rows cleanly without underflow.
+        ctx.execute_etl_sql(&format!("DELETE FROM src_{suffix}"))
+            .unwrap();
+        let zero_status = collect_rows(
+            &mut ctx,
+            &format!(
+                "CREATE TABLE empty_dst_{suffix} CLONE src_{suffix} LOCATION '{}'",
+                empty_dst.display()
+            ),
+        );
+        assert_eq!(
+            collect_rows(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM empty_dst_{suffix}")
+            ),
+            vec![vec![ScalarValue::Int64(0)]]
+        );
+        assert_eq!(
+            zero_status,
+            vec![vec![ScalarValue::Utf8(format!(
+                "Cloned table 'empty_dst_{suffix}' from 'src_{suffix}' (0 rows)"
+            ))]]
+        );
     }
 }

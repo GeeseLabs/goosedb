@@ -429,9 +429,7 @@ impl SessionContext {
             SqlStatement::Explain { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "EXPLAIN requires statement execution"
             )),
-            metadata @ (SqlStatement::ShowViews
-            | SqlStatement::ShowTables
-            | SqlStatement::DescribeTable { .. }) => {
+            metadata @ SqlStatement::DescribeTable { .. } => {
                 let (batches, schema) = self.metadata_batches(metadata, |_| None)?;
                 let rows = batches
                     .iter()
@@ -843,10 +841,7 @@ impl SessionContext {
             _ => None,
         };
         self.with_statement_config(state.as_deref(), sink, |config| {
-            let mut names = plan.base_tables();
-            names.sort_unstable();
-            names.dedup();
-            let catalog = self.catalog_for_plan_tables(&names, false)?;
+            let catalog = self.catalog_for_physical_plan(plan, false)?;
             self.execute_physical_with_catalog(config, plan, catalog)
         })
     }

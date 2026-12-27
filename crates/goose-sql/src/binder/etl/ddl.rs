@@ -238,7 +238,6 @@ impl SqlBinder<'_> {
             partition_columns,
             storage_span,
             options: raw_options,
-            iceberg,
             column_overrides,
             conflict,
             order_by,
@@ -263,17 +262,12 @@ impl SqlBinder<'_> {
                     .with_span(span)
             );
         }
-        let format = if iceberg {
-            SinkFormat::Iceberg
-        } else {
-            SinkFormat::Parquet
-        };
         let mode = if or_replace {
             SinkWriteMode::Overwrite
         } else {
             SinkWriteMode::ErrorIfExists
         };
-        let mut options = EtlOptionBuilder::new(format, iceberg, mode);
+        let mut options = EtlOptionBuilder::new(SinkFormat::Parquet, false, mode);
         // Resolve the target format before interpreting driver-specific options or Iceberg table
         // properties.
         let (raw_options, deferred): (Vec<_>, Vec<_>) = raw_options
@@ -311,7 +305,7 @@ impl SqlBinder<'_> {
                         .with_span(column.span)
                 );
             }
-            if iceberg || storage_span.is_some() {
+            if storage_span.is_some() {
                 exn::bail!(
                     SqlError::invalid_sql(
                         "TEMP tables do not support storage or partition options"
@@ -440,9 +434,10 @@ impl SqlBinder<'_> {
                 _,
             ) => {
                 if options.format != SinkFormat::Iceberg {
-                    exn::bail!(SqlError::invalid_sql(
-                        "CREATE TABLE ... CLONE requires an Iceberg destination table"
-                    ));
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Table '{table_name}' (format '{}') does not support CLONE",
+                        options.format.as_str()
+                    )));
                 }
                 if !options.partition_by.is_empty() || !partition_columns.is_empty() {
                     exn::bail!(SqlError::invalid_sql(

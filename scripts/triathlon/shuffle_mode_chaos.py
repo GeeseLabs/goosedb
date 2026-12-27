@@ -1344,7 +1344,7 @@ def generate_datasets_and_oracle(
             f"CAST(x % 8 AS BIGINT) AS region_id, "
             f"CAST((x * 37) % 1000 + 1 AS BIGINT) AS amount, "
             f"CONCAT(SHA256(CAST(x AS VARCHAR)), SHA256(CAST(x + 17 AS VARCHAR)), SHA256(CAST(x + 31 AS VARCHAR))) AS payload "
-            f"FROM range({s}, {e}) AS t(x)) TO '{out}' (FORMAT PARQUET);"
+            f"FROM range({s}, {e}) AS t(x)) TO '{out}' WITH (FORMAT PARQUET);"
         )
 
     # 8 customers files (~128 B/row incompressible)
@@ -1357,7 +1357,7 @@ def generate_datasets_and_oracle(
             f"CAST(x % 16 AS BIGINT) AS seg_id, "
             f"CAST(x % 4 AS BIGINT) AS tier, "
             f"CONCAT(SHA256(CAST(x + 101 AS VARCHAR)), SHA256(CAST(x + 211 AS VARCHAR))) AS name_pad "
-            f"FROM range({s}, {e}) AS t(x)) TO '{out}' (FORMAT PARQUET);"
+            f"FROM range({s}, {e}) AS t(x)) TO '{out}' WITH (FORMAT PARQUET);"
         )
 
     # 8 products files (~128 B/row incompressible)
@@ -1370,7 +1370,7 @@ def generate_datasets_and_oracle(
             f"CAST(x % 12 AS BIGINT) AS cat_id, "
             f"CAST((x * 19) % 500 + 10 AS BIGINT) AS price, "
             f"CONCAT(SHA256(CAST(x + 307 AS VARCHAR)), SHA256(CAST(x + 401 AS VARCHAR))) AS desc_pad "
-            f"FROM range({s}, {e}) AS t(x)) TO '{out}' (FORMAT PARQUET);"
+            f"FROM range({s}, {e}) AS t(x)) TO '{out}' WITH (FORMAT PARQUET);"
         )
 
     # 16 heavily skewed events files (50% rows on hot_key IN (0, 1, 2) + ~256 B incompressible payloads)
@@ -1387,7 +1387,7 @@ def generate_datasets_and_oracle(
             f"CAST((x * 53) % 10000 + 1 AS BIGINT) AS val, "
             f"CONCAT(SHA256(CAST(x + 503 AS VARCHAR)), SHA256(CAST(x + 607 AS VARCHAR)), "
             f"       SHA256(CAST(x + 709 AS VARCHAR)), SHA256(CAST(x + 811 AS VARCHAR))) AS pad "
-            f"FROM range({s}, {e}) AS t(x)) TO '{out}' (FORMAT PARQUET);"
+            f"FROM range({s}, {e}) AS t(x)) TO '{out}' WITH (FORMAT PARQUET);"
         )
 
     t0 = time.monotonic()

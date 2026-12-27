@@ -21,7 +21,7 @@ use super::declared_name;
 use super::scope::IdentRef;
 use super::scope::relation_candidates;
 use crate::SqlError;
-use crate::syntax::ast::CatalogStatement;
+use crate::syntax::ast::CatalogCommand;
 use crate::syntax::ast::ContextTarget;
 use crate::syntax::ast::CopySource;
 use crate::syntax::ast::CreateSource;
@@ -48,6 +48,7 @@ use crate::syntax::ast::ScopeClause;
 use crate::syntax::ast::ScopeGroupBy;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::SetExpr;
+use crate::syntax::ast::ShowStatement;
 use crate::syntax::ast::Statement;
 use crate::syntax::ast::Subscript;
 use crate::syntax::ast::TableFactor;
@@ -258,29 +259,24 @@ impl SourceCollector<'_> {
         match inner {
             Statement::Query(q) => self.query(q),
             Statement::Describe(name) => self.table(name),
-            Statement::ShowViews | Statement::ShowTables => {
-                self.sources.push(StatementSource::Catalog(None));
-                if let Some(rw) = &mut self.rewrite
-                    && let Some(default_db) = rw.ctx.default_db
-                {
-                    let pos = statement_end(raw_sql);
-                    rw.edits.push((
-                        pos,
-                        pos,
-                        format!(" FROM {}", quote_dotted_ident(default_db)),
-                    ));
+            Statement::Show(show) => match show {
+                ShowStatement::Catalogs | ShowStatement::Settings => {}
+                ShowStatement::Properties(name) => self.table(name),
+                ShowStatement::Schemas {
+                    catalog: Some(name),
                 }
-            }
-            Statement::Catalog(cmd) => match cmd.as_ref() {
-                CatalogStatement::ShowSchemas {
-                    database: Some(name),
+                | ShowStatement::Tables {
+                    catalog: Some(name),
+                    ..
                 }
-                | CatalogStatement::ShowViewsFrom { database: name, .. }
-                | CatalogStatement::ShowTablesFrom { database: name, .. } => {
+                | ShowStatement::Views {
+                    catalog: Some(name),
+                    ..
+                } => {
                     self.sources
                         .push(StatementSource::Catalog(Some(declared_name(name))));
                 }
-                CatalogStatement::ShowSchemas { database: None } => {
+                ShowStatement::Schemas { catalog: None } => {
                     self.sources.push(StatementSource::Catalog(None));
                     if let Some(rw) = &mut self.rewrite
                         && let Some(default_db) = rw.ctx.default_db
@@ -294,22 +290,43 @@ impl SourceCollector<'_> {
                         ));
                     }
                 }
-                CatalogStatement::RegisterTable { name, .. }
-                | CatalogStatement::Optimize {
+                ShowStatement::Tables { catalog: None, .. }
+                | ShowStatement::Views { catalog: None, .. } => {
+                    self.sources.push(StatementSource::Catalog(None));
+                    if let Some(rw) = &mut self.rewrite
+                        && let Some(default_db) = rw.ctx.default_db
+                    {
+                        let pos = statement_end(raw_sql);
+                        rw.edits.push((
+                            pos,
+                            pos,
+                            format!(" FROM {}", quote_dotted_ident(default_db)),
+                        ));
+                    }
+                }
+            },
+            Statement::Catalog(cmd) => match cmd.as_ref() {
+                CatalogCommand::RegisterTable { name, .. }
+                | CatalogCommand::Optimize {
                     target: Some(ContextTarget::Name(name)),
                     ..
                 } => {
                     read_only = false;
                     self.table_parts(name, false, false);
                 }
-                CatalogStatement::Optimize { target: None, .. } => {
+                CatalogCommand::Optimize { target: None, .. } => {
                     read_only = false;
                     if let Some(rw) = &mut self.rewrite {
                         rw.default_db_applied = false;
                     }
                 }
-                CatalogStatement::SetSandbox(_) | CatalogStatement::ShowSandbox => {}
-                _ => read_only = false,
+                CatalogCommand::Set { .. } => {}
+                CatalogCommand::Use { .. }
+                | CatalogCommand::Optimize {
+                    target: Some(_), ..
+                } => {
+                    read_only = false;
+                }
             },
             Statement::Exploratory(p) => {
                 self.query(p.0.input());
@@ -568,7 +585,8 @@ impl SourceCollector<'_> {
             && let Some(default_db) = rw.ctx.default_db
         {
             let first_name = declared_name(first);
-            if first_name != "information_schema"
+            if !first_name.eq_ignore_ascii_case("information_schema")
+                && !first_name.eq_ignore_ascii_case("system")
                 && first_name != "sample"
                 && !rw.ctx.known_catalogs.contains(&first_name)
             {

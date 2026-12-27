@@ -551,7 +551,7 @@ async fn result_formats_and_workspace_bound_retries() {
     );
     let marker = output_dir.path().join("script-preflight");
     let query = format!(
-        "COPY (SELECT 1 AS id) TO '{}' (FORMAT PARQUET); SELECT * FROM missing_preflight_input",
+        "COPY (SELECT 1 AS id) TO '{}' WITH (FORMAT PARQUET); SELECT * FROM missing_preflight_input",
         marker.with_extension("parquet").display()
     );
     let (_, rejected) = call(&base, "POST", "/api/v1/jobs", Some(json!({"sql":query}))).await;
@@ -559,7 +559,7 @@ async fn result_formats_and_workspace_bound_retries() {
     assert!(!marker.with_extension("parquet").exists());
     let output = marker.with_extension("goose");
     let sql = format!(
-        "COPY (SELECT 1 AS id) TO '{}' (FORMAT GOOSE); CREATE TEMP TABLE scratch AS SELECT 1 AS id",
+        "COPY (SELECT 1 AS id) TO '{}' WITH (FORMAT GOOSE); CREATE TEMP TABLE scratch AS SELECT 1 AS id",
         output.display()
     );
     let (_, rejected) = call(&base, "POST", "/api/v1/jobs", Some(json!({"sql":sql}))).await;
@@ -852,7 +852,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
         std::fs::write(dir.path().join(format!("{id}.jsonl")), &data).unwrap();
     }
     let query = format!(
-        "SELECT SUM(v) FROM read_json('{}/*.jsonl')",
+        "SELECT SUM(v) FROM read_jsonl('{}/*.jsonl')",
         dir.path().display()
     );
     let run = async |sql: String, max_scan_bytes| {
@@ -896,7 +896,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
     // snapshots that the remote terminal uses and follow its denominator through completion.
     let input = dir.path().display();
     let branch =
-        |id| format!("(SELECT v, COUNT(*) AS n FROM read_json('{input}/{id}.jsonl') GROUP BY v)");
+        |id| format!("(SELECT v, COUNT(*) AS n FROM read_jsonl('{input}/{id}.jsonl') GROUP BY v)");
     let sql = format!(
         "SELECT SUM(a.n + b.n + c.n) FROM {} a JOIN {} b ON a.v = b.v JOIN {} c ON c.v = b.v",
         branch(0),

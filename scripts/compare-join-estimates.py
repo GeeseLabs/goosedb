@@ -37,7 +37,7 @@ def bind(sql, tables, mode):
             source = f"read_parquet('{path}')"
         else:
             path = str(Path(table["metadata"]).resolve()).replace("'", "''")
-            source = f"iceberg_scan('{path}', snapshot_id = {int(table['snapshot'])})"
+            source = f"read_iceberg('{path}', snapshot_id = {int(table['snapshot'])})"
         bindings.append(f"{name} AS (SELECT * FROM {source})")
     # The fixture and the user's query have separate CTE scopes. This also
     # preserves leading comments, recursive WITH, and aliases shadowing a table.

@@ -371,12 +371,12 @@ fn copy_goose_requires_explicit_replacement_and_rejects_table() {
         );
         goose().args(["-c", &sql]).output().unwrap()
     };
-    stdout(copy(1, "(FORMAT GOOSE)"));
+    stdout(copy(1, "WITH (FORMAT GOOSE)"));
     let original = std::fs::read(&file).unwrap();
     for options in [
-        "(FORMAT GOOSE, TABLE 'b')",
-        "(TABLE 'b', FORMAT GOOSE, OVERWRITE true)",
-        "(FORMAT GOOSE)",
+        "WITH (FORMAT GOOSE, TABLE 'b')",
+        "WITH (TABLE 'b', FORMAT GOOSE, OVERWRITE true)",
+        "WITH (FORMAT GOOSE)",
         "",
     ] {
         let out = copy(2, options);
@@ -387,7 +387,7 @@ fn copy_goose_requires_explicit_replacement_and_rejects_table() {
         }
         assert_eq!(std::fs::read(&file).unwrap(), original);
     }
-    stdout(copy(2, "(FORMAT GOOSE, OVERWRITE true)"));
+    stdout(copy(2, "WITH (FORMAT GOOSE, OVERWRITE true)"));
     let sql = format!("SELECT id FROM read_goose('{}')", file.display());
     let rows = run(&["-c", &sql, "--format", "jsonl"]);
     assert_eq!(

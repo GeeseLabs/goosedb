@@ -218,7 +218,7 @@ read_only=true"#,
     ] {
         let error = session
             .execute_etl_sql(&format!(
-                "COPY (SELECT 1 AS a) TO '{location}' (FORMAT PARQUET)"
+                "COPY (SELECT 1 AS a) TO '{location}' WITH (FORMAT PARQUET)"
             ))
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql, "{location}: {error}");
@@ -229,7 +229,7 @@ read_only=true"#,
     }
     for location in ["s3://corp/rw/x.parquet", "s3://corp/ro-sibling/x.parquet"] {
         // Validate a real COPY without sending a write to the remote location.
-        let sql = format!("COPY (SELECT 1 AS a) TO '{location}' (FORMAT PARQUET)");
+        let sql = format!("COPY (SELECT 1 AS a) TO '{location}' WITH (FORMAT PARQUET)");
         let statement = goose_sql::sql_to_plan(&sql, &session).unwrap();
         session.validate_statement_location(&statement).unwrap();
     }

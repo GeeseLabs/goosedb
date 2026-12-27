@@ -1322,7 +1322,7 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         assert!(!msg.contains("CREATE TEMP TABLE"), "{table_sql}: {msg}");
     }
     let copy_mem = client
-        .query("COPY (SELECT 1) TO '/tmp/unused.parquet' (FORMAT MEMORY)")
+        .query("COPY (SELECT 1) TO '/tmp/unused.parquet' WITH (FORMAT MEMORY)")
         .await;
     assert_eq!(sqlstate(&copy_mem), "42601");
     let copy_mem_msg = copy_mem[0].field('M').unwrap();

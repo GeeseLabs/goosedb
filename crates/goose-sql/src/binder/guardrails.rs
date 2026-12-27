@@ -26,8 +26,7 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
     };
     let statement = crate::syntax::parse(sql).map_err(diagnostic)?;
     let allowed = match statement {
-        Statement::ShowViews
-        | Statement::ShowTables
+        Statement::Show(_)
         | Statement::Describe(_)
         | Statement::DescribeLocation(_)
         | Statement::Exploratory(_)

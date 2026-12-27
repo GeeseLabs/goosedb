@@ -122,7 +122,10 @@ fn copy_targets_infer_the_format_from_the_last_extension() {
             "{bad}: unexpected error: {err}"
         );
     }
-    let explicit = bind_sink("COPY (SELECT 1 AS a) TO 'out.tsv' (FORMAT csv)", &catalog);
+    let explicit = bind_sink(
+        "COPY (SELECT 1 AS a) TO 'out.tsv' WITH (FORMAT csv)",
+        &catalog,
+    );
     assert_eq!(explicit.format, SinkFormat::Csv);
 }
 
@@ -162,13 +165,13 @@ fn goose_sinks_reject_partitions_and_other_formats_reject_goose_targets() {
 fn partition_columns_resolve_once_with_identifier_case_rules() {
     let catalog = options_catalog();
     let spec = bind_sink(
-        r#"COPY part_tbl TO '/tmp/out' (FORMAT PARQUET, PARTITION_BY (region, REGION, "DAY", ts))"#,
+        r#"COPY part_tbl TO '/tmp/out' WITH (FORMAT PARQUET, PARTITION_BY (region, REGION, "DAY", ts))"#,
         &catalog,
     );
     assert_eq!(spec.partition_by, ["Region", "DAY", "ts"]);
 
     let err = sql_to_plan(
-        "COPY part_tbl TO '/tmp/out' (FORMAT PARQUET, PARTITION_BY (day))",
+        "COPY part_tbl TO '/tmp/out' WITH (FORMAT PARQUET, PARTITION_BY (day))",
         &catalog,
     )
     .unwrap_err();
@@ -176,7 +179,7 @@ fn partition_columns_resolve_once_with_identifier_case_rules() {
     assert_eq!(err.message, "Ambiguous PARTITION_BY column 'day'");
 
     let err = bind_invalid(
-        r#"COPY part_tbl TO '/tmp/out' (FORMAT PARQUET, PARTITION_BY ("region"))"#,
+        r#"COPY part_tbl TO '/tmp/out' WITH (FORMAT PARQUET, PARTITION_BY ("region"))"#,
         &catalog,
     );
     assert_eq!(
@@ -185,7 +188,7 @@ fn partition_columns_resolve_once_with_identifier_case_rules() {
     );
 
     let typo = bind_invalid(
-        "COPY part_tbl TO '/tmp/out' (FORMAT PARQUET, PARTITION_BY (regin))",
+        "COPY part_tbl TO '/tmp/out' WITH (FORMAT PARQUET, PARTITION_BY (regin))",
         &catalog,
     );
     assert!(typo.message.contains("Did you mean 'Region'?"), "{typo}");
@@ -195,7 +198,7 @@ fn partition_columns_resolve_once_with_identifier_case_rules() {
 fn scalar_options_validate_numbers_modes_and_names() {
     let catalog = options_catalog();
     let spec = bind_sink(
-        "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, \
+        "COPY plain_tbl TO '/tmp/out.goose' WITH (FORMAT GOOSE, \
          ROW_GROUP_ROWS 1024, row_group_size '4KiB', max_file_size '1MiB', \
          compression '  ZSTD ', overwrite = true)",
         &catalog,
@@ -215,7 +218,7 @@ fn scalar_options_validate_numbers_modes_and_names() {
         ("FALSE", SinkWriteMode::ErrorIfExists),
     ] {
         let spec = bind_sink(
-            &format!("COPY plain_tbl TO '/tmp/out.parquet' (OVERWRITE {raw})"),
+            &format!("COPY plain_tbl TO '/tmp/out.parquet' WITH (OVERWRITE {raw})"),
             &catalog,
         );
         assert_eq!(spec.write_mode, mode, "{raw}");
@@ -236,11 +239,11 @@ fn scalar_options_validate_numbers_modes_and_names() {
 
     for (sql, expected_prefix) in [
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (row_group_rows 0)",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (row_group_rows 0)",
             "Option 'row_group_rows' must be > 0",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (target_column_chunk_bytes '-5')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (target_column_chunk_bytes '-5')",
             "Invalid integer for option 'target_column_chunk_bytes': '-5'",
         ),
         (
@@ -252,31 +255,31 @@ fn scalar_options_validate_numbers_modes_and_names() {
             "Unsupported Iceberg write.format.default 'orc'; expected 'parquet' or 'goose'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (data_format 'goose')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (data_format 'goose')",
             "Option 'write.format.default' requires FORMAT ICEBERG",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (overwrite 'maybe')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (overwrite 'maybe')",
             "OVERWRITE expects true or false",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (write_mode 'overwrite')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (write_mode 'overwrite')",
             "Unsupported COPY option 'write_mode'; use 'overwrite'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (mode 'overwrite')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (mode 'overwrite')",
             "Unsupported COPY option 'mode'; use 'overwrite'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (max_file_bytes 1024)",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (max_file_bytes 1024)",
             "Unsupported COPY option 'max_file_bytes'; use 'max_file_size'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (target_row_group_bytes 4096)",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (target_row_group_bytes 4096)",
             "Unsupported COPY option 'target_row_group_bytes'; use 'row_group_size'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (stripe_rows 1024)",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (stripe_rows 1024)",
             "Unsupported COPY option 'stripe_rows'; use 'row_group_rows'",
         ),
         (
@@ -284,19 +287,19 @@ fn scalar_options_validate_numbers_modes_and_names() {
             "Unsupported CREATE TABLE option 'iceberg_version'; use 'format_version'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (encoding 'plain')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (encoding 'plain')",
             "Table-level 'encoding'",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (compression '   ')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (compression '   ')",
             "Option 'compression' cannot be empty",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, TABLE 'events')",
+            "COPY plain_tbl TO '/tmp/out.goose' WITH (FORMAT GOOSE, TABLE 'events')",
             "Single .goose files contain one table; TABLE option is unsupported. Write separate .goose files per table",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (profile 'bogus')",
+            "COPY plain_tbl TO '/tmp/out.parquet' WITH (profile 'bogus')",
             "Unsupported encoder profile 'bogus'",
         ),
     ] {
@@ -313,7 +316,7 @@ fn scalar_options_validate_numbers_modes_and_names() {
 fn column_options_parse_quoted_names_and_resolve_against_the_output() {
     let catalog = options_catalog();
     let spec = bind_sink(
-        r#"COPY col_tbl TO '/tmp/out.parquet' (
+        r#"COPY col_tbl TO '/tmp/out.parquet' WITH (
             'encoding."Mixed"' 'PLAIN ',
             COMPRESSION.id 'Snappy',
             'encoding."Say ""hi"""' 'rle'
@@ -329,23 +332,23 @@ fn column_options_parse_quoted_names_and_resolve_against_the_output() {
 
     for (sql, expected) in [
         (
-            r#"COPY col_tbl TO '/tmp/out.parquet' ('encoding."abc' 'plain')"#,
+            r#"COPY col_tbl TO '/tmp/out.parquet' WITH ('encoding."abc' 'plain')"#,
             "Unclosed quoted column option name",
         ),
         (
-            r#"COPY col_tbl TO '/tmp/out.parquet' ('encoding."a"b"' 'plain')"#,
+            r#"COPY col_tbl TO '/tmp/out.parquet' WITH ('encoding."a"b"' 'plain')"#,
             "Invalid quoted column option name",
         ),
         (
-            "COPY col_tbl TO '/tmp/out.parquet' (encoding.id '  ')",
+            "COPY col_tbl TO '/tmp/out.parquet' WITH (encoding.id '  ')",
             "Column option name and value must be nonempty",
         ),
         (
-            "COPY col_tbl TO '/tmp/out.parquet' (encoding.nope 'plain')",
+            "COPY col_tbl TO '/tmp/out.parquet' WITH (encoding.nope 'plain')",
             "Unknown column 'nope' in write options",
         ),
         (
-            "COPY col_tbl TO '/tmp/out.parquet' (encoding.id 'plain', encoding.ID 'rle')",
+            "COPY col_tbl TO '/tmp/out.parquet' WITH (encoding.id 'plain', encoding.ID 'rle')",
             "Duplicate column write option for 'ID'",
         ),
     ] {
@@ -354,13 +357,13 @@ fn column_options_parse_quoted_names_and_resolve_against_the_output() {
     }
 
     let typo = bind_invalid(
-        "COPY col_tbl TO '/tmp/out.parquet' (encoding.Mixd 'plain')",
+        "COPY col_tbl TO '/tmp/out.parquet' WITH (encoding.Mixd 'plain')",
         &catalog,
     );
     assert!(typo.message.contains("Did you mean 'Mixed'?"), "{typo}");
 
     let ambig = sql_to_plan(
-        "COPY col_tbl TO '/tmp/out.parquet' (encoding.mixed 'plain')",
+        "COPY col_tbl TO '/tmp/out.parquet' WITH (encoding.mixed 'plain')",
         &catalog,
     )
     .unwrap_err();
@@ -369,7 +372,7 @@ fn column_options_parse_quoted_names_and_resolve_against_the_output() {
 
     for (target, fmt) in [("/tmp/out.csv", "CSV"), ("/tmp/out.jsonl", "JSONL")] {
         let err = bind_invalid(
-            &format!("COPY col_tbl TO '{target}' (FORMAT {fmt}, compression.ID 'zstd')"),
+            &format!("COPY col_tbl TO '{target}' WITH (FORMAT {fmt}, compression.ID 'zstd')"),
             &catalog,
         );
         assert!(
@@ -384,18 +387,18 @@ fn column_options_parse_quoted_names_and_resolve_against_the_output() {
 fn unknown_options_fail_for_builtin_formats_and_pass_to_custom_drivers() {
     let catalog = options_catalog();
     let dup = bind_invalid(
-        "COPY plain_tbl TO '/tmp/out.parquet' (Marker 'x', MARKER 'y')",
+        "COPY plain_tbl TO '/tmp/out.parquet' WITH (Marker 'x', MARKER 'y')",
         &catalog,
     );
     assert_eq!(dup.message, "Duplicate COPY option 'marker'");
 
-    let sql = "COPY plain_tbl TO '/tmp/out.parquet' (Marker 'x')";
+    let sql = "COPY plain_tbl TO '/tmp/out.parquet' WITH (Marker 'x')";
     let err = bind_invalid(sql, &catalog);
     assert_eq!(err.message, "Unsupported COPY option 'marker'");
     assert!(err.span.is_some());
 
     let spec = bind_sink(
-        "COPY plain_tbl TO '/tmp/out.custom' (FORMAT columnar_test, Marker 'x', level '9')",
+        "COPY plain_tbl TO '/tmp/out.custom' WITH (FORMAT columnar_test, Marker 'x', level '9')",
         &catalog,
     );
     assert_eq!(

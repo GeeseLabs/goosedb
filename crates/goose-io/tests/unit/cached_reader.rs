@@ -276,7 +276,7 @@ async fn async_captures_caller_context_and_budget_before_poll() {
         let _budget = budget.enter();
         reader.read_all()
     };
-    assert_eq!(denied.await.unwrap_err().code, ErrorCode::InvalidSql);
+    assert_eq!(denied.await.unwrap_err().code, ErrorCode::QuotaExceeded);
     assert_eq!(store.heads.load(Ordering::Relaxed), 1);
     assert_eq!(store.gets.load(Ordering::Relaxed), 1);
 }
@@ -296,7 +296,7 @@ async fn current_thread_sync_bridge_inherits_runtime_context_and_budget() {
     assert_eq!(ambient.remaining(), Some(0));
     assert_eq!(
         reader.read_range_sync(0, 1).unwrap_err().code,
-        ErrorCode::InvalidSql
+        ErrorCode::QuotaExceeded
     );
     let explicit = ScanByteBudget::new(Some(3));
     let reader = reader.with_scan_byte_budget(explicit.clone());
@@ -415,7 +415,7 @@ fn stream_seeks_and_preserves_typed_budget_errors() {
             .downcast_ref::<IoError>()
             .unwrap()
             .code,
-        ErrorCode::InvalidSql
+        ErrorCode::QuotaExceeded
     );
     assert_eq!(store.gets.load(Ordering::Relaxed), 2);
     assert_eq!(reader.bytes_read(), 4);
@@ -458,7 +458,7 @@ fn unlimited_query_overrides_exhausted_captured_budget_and_refreshes_streams() {
                     assert_eq!(reader.read_range_sync(0, 1).unwrap(), "a");
                     assert_eq!(
                         reader.read_range_sync(0, 1).unwrap_err().code,
-                        ErrorCode::InvalidSql
+                        ErrorCode::QuotaExceeded
                     );
                 })
                 .join()
@@ -484,7 +484,7 @@ fn unlimited_query_overrides_exhausted_captured_budget_and_refreshes_streams() {
     });
     assert_eq!(
         reader.read_all_sync().unwrap_err().code,
-        ErrorCode::InvalidSql
+        ErrorCode::QuotaExceeded
     );
 }
 

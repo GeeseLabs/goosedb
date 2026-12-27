@@ -164,7 +164,7 @@ fn replaced_file_cannot_inherit_pinned_reader_results() {
         control
             .execute_sql(
                 &format!(
-                    "COPY (SELECT {id} AS id) TO '{}' (FORMAT GOOSE)",
+                    "COPY (SELECT {id} AS id) TO '{}' WITH (FORMAT GOOSE)",
                     file.display()
                 ),
                 None,
@@ -213,7 +213,7 @@ fn replaced_file_through_symlinked_dir_caches_and_invalidates() {
         control
             .execute_sql(
                 &format!(
-                    "COPY (SELECT {id} AS id) TO '{}' (FORMAT GOOSE)",
+                    "COPY (SELECT {id} AS id) TO '{}' WITH (FORMAT GOOSE)",
                     file.display()
                 ),
                 None,

@@ -1033,7 +1033,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         fixed_ctx(TS1_MS)
             .execute_etl_sql(&format!(
                 "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, OVERWRITE TRUE)"
+                 TO '{uri}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)"
             ))
             .unwrap();
         let s1 = goose_io::IcebergTableSource::open_location("m1", &uri, None, creds.clone())
@@ -1077,21 +1077,21 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         assert_eq!(
             query_pairs(
                 &mut ctx,
-                &format!("SELECT id, val FROM remote_events FOR VERSION AS OF {s1}")
+                &format!("SELECT id, val FROM remote_events AT (VERSION => {s1})")
             ),
             vec![(1, 10)]
         );
         assert_eq!(
             query_pairs(
                 &mut ctx,
-                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:10.000Z'"
+                "SELECT id, val FROM remote_events AT (TIMESTAMP => '2026-01-01T00:00:10.000Z')"
             ),
             vec![(1, 10)]
         );
         assert_eq!(
             query_pairs(
                 &mut ctx,
-                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:25.000Z'"
+                "SELECT id, val FROM remote_events AT (TIMESTAMP => '2026-01-01T00:00:25.000Z')"
             ),
             vec![(1, 10), (2, 20)]
         );
@@ -1099,7 +1099,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
             query_pairs(
                 &mut ctx,
                 &format!(
-                    "SELECT id, val FROM read_iceberg('{uri}') FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:20'"
+                    "SELECT id, val FROM read_iceberg('{uri}') AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:20')"
                 )
             ),
             vec![(1, 10), (2, 20)]
@@ -1107,13 +1107,13 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         assert_eq!(
             query_pairs(
                 &mut ctx,
-                &format!("SELECT id, val FROM read_iceberg('{uri}') FOR VERSION AS OF {s3}")
+                &format!("SELECT id, val FROM read_iceberg('{uri}') AT (VERSION => {s3})")
             ),
             vec![(1, 10), (2, 20), (3, 30)]
         );
         assert_eq!(
             ctx.execute_etl_sql(
-                "SELECT * FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:09.999Z'"
+                "SELECT * FROM remote_events AT (TIMESTAMP => '2026-01-01T00:00:09.999Z')"
             )
             .unwrap_err()
             .code,
@@ -1135,26 +1135,26 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
 
         assert!(
             ctx.execute_etl_sql(&format!(
-                "SELECT * FROM remote_events FOR VERSION AS OF {s1}"
+                "SELECT * FROM remote_events AT (VERSION => {s1})"
             ))
             .is_err()
         );
         assert!(
             ctx.execute_etl_sql(
-                "SELECT * FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:15Z'"
+                "SELECT * FROM remote_events AT (TIMESTAMP => '2026-01-01T00:00:15Z')"
             )
             .is_err()
         );
         assert!(
             ctx.execute_etl_sql(&format!(
-                "SELECT * FROM read_iceberg('{uri}') FOR TIMESTAMP AS OF '2026-01-01T00:00:20Z'"
+                "SELECT * FROM read_iceberg('{uri}') AT (TIMESTAMP => '2026-01-01T00:00:20Z')"
             ))
             .is_err()
         );
         assert_eq!(
             query_pairs(
                 &mut ctx,
-                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:30Z'"
+                "SELECT id, val FROM remote_events AT (TIMESTAMP => '2026-01-01T00:00:30Z')"
             ),
             vec![(1, 10), (2, 20), (3, 30)]
         );
@@ -1227,7 +1227,7 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
             .execute_etl_sql(&format!(
                 "COPY (SELECT 1::BIGINT AS id, 'us' AS region, 10::BIGINT AS val \
                        UNION ALL SELECT 2::BIGINT, 'eu', 20::BIGINT) \
-                 TO '{uri}' (FORMAT ICEBERG, OVERWRITE TRUE, PARTITION_BY (region))"
+                 TO '{uri}' WITH (FORMAT ICEBERG, OVERWRITE TRUE, PARTITION_BY (region))"
             ))
             .unwrap();
         {
@@ -1255,36 +1255,36 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
 
         // Verify all 5 metadata tables over remote S3.
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.snapshots"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('remote_sales')"),
             3
         );
         assert_eq!(
             single_i64(
                 &mut ctx,
-                "SELECT COUNT(*) FROM remote_sales.history WHERE is_current_ancestor"
+                "SELECT COUNT(*) FROM iceberg_history('remote_sales') WHERE is_current_ancestor"
             ),
             3
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.files"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('remote_sales')"),
             4
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT SUM(record_count) FROM remote_sales.files"),
+            single_i64(&mut ctx, "SELECT SUM(record_count) FROM iceberg_files('remote_sales')"),
             4
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.manifests"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_manifests('remote_sales')"),
             3
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.partitions"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_partitions('remote_sales')"),
             2
         );
         assert_eq!(
             single_i64(
                 &mut ctx,
-                "SELECT SUM(file_count) FROM remote_sales.partitions"
+                "SELECT SUM(file_count) FROM iceberg_partitions('remote_sales')"
             ),
             4
         );
@@ -1303,19 +1303,19 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
             .unwrap();
 
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.snapshots"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_snapshots('remote_sales')"),
             1
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.history"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_history('remote_sales')"),
             1
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.files"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_files('remote_sales')"),
             4
         );
         assert_eq!(
-            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.partitions"),
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM iceberg_partitions('remote_sales')"),
             2
         );
     })

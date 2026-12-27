@@ -252,13 +252,23 @@ fn recursion_depth_and_scalar_headers() {
     let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
     let sql = "SELECT (SELECT 1 a), (WITH RECURSIVE r(n) AS \
                (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<10001) SELECT SUM(n) FROM r)";
+    let expected_row = |val: &str| {
+        format!(
+            "max_recursion_depth {val} 10000 false Maximum iterations of a recursive CTE; 0 disables the cap"
+        )
+    };
     check(
         &mut ctx,
-        "SET LOCAL max_recursion_depth = 0; SHOW max_recursion_depth",
-        "0",
+        "SET LOCAL max_recursion_depth = 0; SELECT * FROM system.settings WHERE name = 'max_recursion_depth'",
+        &expected_row("0"),
     );
-    check(&mut ctx, "SET max_recursion_depth = 20000", "20000");
+    check(
+        &mut ctx,
+        "SET max_recursion_depth = 20000",
+        &expected_row("20000"),
+    );
     assert!(ctx.execute_etl_sql("SET max_recursion_depth = -1").is_err());
+    assert!(ctx.execute_etl_sql("SHOW max_recursion_depth").is_err());
     let goose_dataframe::internal::SqlOutput::Rows {
         schema, batches, ..
     } = ctx.execute_etl_sql(sql).unwrap()
@@ -270,8 +280,8 @@ fn recursion_depth_and_scalar_headers() {
     assert_eq!(render(&batches), "1 50015001");
     check(
         &mut ctx,
-        "RESET max_recursion_depth; SHOW max_recursion_depth",
-        "10000",
+        "RESET max_recursion_depth; SELECT * FROM system.settings WHERE name = 'max_recursion_depth'",
+        &expected_row("10000"),
     );
     let error = ctx.execute_etl_sql(sql).unwrap_err();
     assert!(error.message.contains("10000 iterations"));

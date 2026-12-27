@@ -150,6 +150,12 @@ impl Store {
     }
 }
 
+pub(in crate::context) struct CatalogViewProperties {
+    pub(in crate::context) schema_name: String,
+    pub(in crate::context) view_name: String,
+    pub(in crate::context) properties: BTreeMap<String, String>,
+}
+
 impl SessionContext {
     pub(in crate::context) fn check_owner(
         &self,
@@ -265,24 +271,40 @@ impl SessionContext {
         }
         Ok(names.into_iter().collect())
     }
-    pub(in crate::context) fn list_sql_views(
+    pub(in crate::context) fn catalog_view_properties(
         &self,
         db: &str,
-        ns: Option<&str>,
-    ) -> exn::Result<Vec<(String, String)>, DataFrameError> {
-        let mut names = self.catalog_views(db, ns)?;
-        if self.runtime.database() == Some(db)
-            && ns.is_none_or(|s| Some(s) == self.runtime.namespace())
-        {
-            for (name, _) in self.views().filter(|(name, _)| self.visible_table(name)) {
-                names.push((
-                    name.clone(),
-                    self.runtime.namespace().unwrap_or("default").into(),
-                ));
+    ) -> exn::Result<Vec<CatalogViewProperties>, DataFrameError> {
+        let mount = self
+            .runtime
+            .mounts
+            .resolve(db)
+            .ok_or_else(|| DataFrameError::table_not_found("Database is not attached"))?;
+        let entries = self.catalog_views(db, None)?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(store) = self.view_store(mount).map_err(DataFrameError::from_io)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (name, ns) in entries {
+            if ns.is_empty() {
+                continue;
+            }
+            let id = directory_table_id(Some(&ns), &name);
+            let Ok(Some((md, _))) = store.load(&id) else {
+                continue;
+            };
+            if !md.properties.is_empty() {
+                out.push(CatalogViewProperties {
+                    schema_name: ns.replace('\x1f', "."),
+                    view_name: name,
+                    properties: md.properties,
+                });
             }
         }
-        names.sort();
-        Ok(names)
+        Ok(out)
     }
     fn checked_view_plan(
         &self,
@@ -393,8 +415,7 @@ impl SessionContext {
     }
 
     fn bind_dynamic_view(&self, name: &str) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        if self.registered_source(name).is_some()
-            || crate::context::is_information_schema_table(name)
+        if self.registered_source(name).is_some() || crate::context::is_builtin_metadata_table(name)
         {
             return Ok(None);
         }
@@ -633,6 +654,9 @@ impl SessionContext {
             } => (name, temporary, if_exists, false, None),
             _ => unreachable!(),
         };
+        if let Some(message) = crate::context::builtin_metadata_readonly_error(&name) {
+            exn::bail!(DataFrameError::invalid_sql(message));
+        }
         let exists = || DataFrameError::invalid_sql(format!("Relation '{name}' already exists"));
         let missing = || DataFrameError::table_not_found(format!("View '{name}' does not exist"));
         let unchanged = format!("Skipped view '{name}'");
