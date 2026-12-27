@@ -122,6 +122,32 @@ impl Transcript {
         self.follow_bottom = true;
     }
 
+    pub(crate) fn push_intermediate(&mut self, body: TurnBody) {
+        if let Some(idx) = self
+            .turns
+            .iter()
+            .position(|turn| matches!(turn.body, TurnBody::Running))
+        {
+            self.turns[idx].body = body;
+            self.turns.insert(
+                idx + 1,
+                TranscriptTurn {
+                    input: String::new(),
+                    body: TurnBody::Running,
+                },
+            );
+            self.trim();
+            self.follow_bottom = true;
+            return;
+        }
+        self.turns.push(TranscriptTurn {
+            input: String::new(),
+            body,
+        });
+        self.trim();
+        self.follow_bottom = true;
+    }
+
     pub(crate) fn finish_running(&mut self, body: TurnBody) {
         if let Some(running) = self
             .turns

@@ -84,6 +84,148 @@ fn tui_returns_first_sql_error() {
     assert!(error.reported);
 }
 
+#[test]
+fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
+    use std::sync::Arc;
+
+    use goose_cli::test_utils::output::QueryOutput;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    let make_output = |col: &str, val: i64| -> Arc<QueryOutput> {
+        let schema = Arc::new(Schema::new(vec![Field::new(col, DataType::Int64, false)]));
+        let batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(val)]).unwrap()],
+        )
+        .unwrap();
+        Arc::new(QueryOutput {
+            query_id: String::new(),
+            wall_ms: 0.1,
+            schema: (*schema).clone(),
+            batches: vec![batch],
+            routing_mode: goose_control::RoutingMode::LocalScaleUp,
+            total_rows: 1,
+            bytes_scanned: 0,
+            pruned_files: 0,
+            file_counts_incomplete: false,
+            pruned_row_groups: 0,
+            plans: String::new(),
+            profile: None,
+            sink_summary: None,
+            explain_text: None,
+        })
+    };
+
+    let settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    let mut app = WorkbenchApp::new(
+        "local".into(),
+        "memory".into(),
+        vec!["memory".into()],
+        Default::default(),
+        settings,
+        None,
+    );
+
+    // Emit intermediate message + two intermediate tables + final table.
+    app.handle_backend_event(
+        BackendEvent::StatementMessage {
+            text: "Prepared sample".into(),
+        },
+        1,
+    );
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 111 AS a".into(),
+            output: make_output("a", 111),
+            table_pattern: None,
+            plan_only: false,
+        },
+        2,
+    );
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 222 AS b".into(),
+            output: make_output("b", 222),
+            table_pattern: None,
+            plan_only: false,
+        },
+        3,
+    );
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: "SELECT 333 AS c".into(),
+            output: make_output("c", 333),
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: "local".into(),
+            catalogs: vec!["memory".into()],
+        },
+        4,
+    );
+
+    // Render into a ratatui TestBackend and verify all 4 statement results appear in order.
+    let backend = ratatui::backend::TestBackend::new(80, 40);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    let p_msg = screen
+        .find("Prepared sample")
+        .expect("statement message must render");
+    let p_111 = screen.find("111").expect("first table must render");
+    let p_222 = screen.find("222").expect("second table must render");
+    let p_333 = screen.find("333").expect("final table must render");
+    assert!(
+        p_msg < p_111 && p_111 < p_222 && p_222 < p_333,
+        "outputs must render in statement order:\n{screen}"
+    );
+    assert!(!app.is_running(), "final QueryFinished must mark app ready");
+
+    // Mid-batch error preserves prior StatementOutput in transcript and grid.
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 444 AS kept".into(),
+            output: make_output("kept", 444),
+            table_pattern: None,
+            plan_only: false,
+        },
+        5,
+    );
+    app.handle_backend_event(
+        BackendEvent::SqlError(CliError::invalid_arg("boom_mid_batch").into()),
+        6,
+    );
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen2 = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            screen2.push_str(buf[(x, y)].symbol());
+        }
+        screen2.push('\n');
+    }
+    let p_444 = screen2.find("444").expect("pre-error table must render");
+    let p_err = screen2
+        .find("boom_mid_batch")
+        .expect("mid-batch error must render");
+    assert!(
+        p_444 < p_err,
+        "pre-error output must precede error:\n{screen2}"
+    );
+}
+
 async fn respond(server: &TcpListener, request: &str, body: &str) {
     let (mut socket, _) = server.accept().await.unwrap();
     let mut buf = Vec::new();

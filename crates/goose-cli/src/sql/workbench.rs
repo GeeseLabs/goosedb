@@ -38,15 +38,30 @@ use crate::tui::ai::ActiveAiChild;
 use crate::tui::ai::active_catalog_from_label;
 use crate::tui::ai::run_configured_ai_cmd;
 
-fn execute_workbench_sql(
-    connection: &mut Connection,
-    sql: &str,
+enum WorkerOutcome {
+    Intermediate(crate::tui::app::BackendEvent),
+    Finished(Connection, crate::tui::app::BackendEvent),
+}
+
+struct WorkbenchSqlOpts {
     explain: bool,
     table_pattern: Option<String>,
     plan_only: bool,
+}
+
+fn execute_workbench_sql(
+    connection: &mut Connection,
+    sql: &str,
+    opts: WorkbenchSqlOpts,
     cancel: &AtomicBool,
     progress_tx: &std::sync::mpsc::Sender<(goose_dataframe::ExecutionProgressSnapshot, u64)>,
+    emit: &mut dyn FnMut(crate::tui::app::BackendEvent),
 ) -> crate::tui::app::BackendEvent {
+    let WorkbenchSqlOpts {
+        explain,
+        table_pattern,
+        plan_only,
+    } = opts;
     let run_single = |conn: &mut Connection,
                       stmt: &str,
                       stmt_explain: bool|
@@ -113,10 +128,7 @@ fn execute_workbench_sql(
         }
     };
 
-    let mut messages = Vec::new();
-    let mut last_output: Option<QueryOutput> = None;
-    let mut catalog_dirty = false;
-
+    let mut items: Vec<(Option<std::ops::Range<usize>>, &str, bool)> = Vec::new();
     let offset = if crate::workspace::is_declaration(sql) {
         repl::lexer::declaration_prefix(sql, true)
     } else {
@@ -124,107 +136,129 @@ fn execute_workbench_sql(
     };
     if offset > 0 {
         let decl = sql[..offset].trim();
-        match run_single(connection, decl, false) {
-            Ok(Some((Some(out), _))) => {
-                catalog_dirty = true;
-                last_output = Some(out);
-            }
-            Ok(Some((None, msg))) => {
-                catalog_dirty = true;
-                if !msg.trim().is_empty() {
-                    messages.push(msg);
-                }
-            }
-            Ok(None) => {
-                catalog_dirty = true;
-            }
-            Err(err) => {
-                return crate::tui::app::BackendEvent::SqlError(err);
-            }
+        if !decl.is_empty() {
+            items.push((None, decl, true));
         }
     }
 
     let tail = &sql[offset..];
     if !tail.trim().is_empty() {
         let ranges = split_sql_statement_ranges(tail);
-        let stmts: Vec<(std::ops::Range<usize>, &str)> = if ranges.is_empty() {
+        if ranges.is_empty() {
             let trimmed = tail.trim();
             let cleaned = if repl::lexer::ends_with_expanded_terminator(trimmed) {
                 trimmed[..trimmed.len() - 2].trim_end()
             } else {
                 trimmed
             };
-            vec![(offset..sql.len(), cleaned)]
+            if !cleaned.is_empty() {
+                items.push((Some(offset..sql.len()), cleaned, false));
+            }
         } else {
-            ranges
-                .into_iter()
-                .map(|r| {
-                    let abs = r.start + offset..r.end + offset;
-                    let raw = sql[abs.clone()].trim();
-                    let cleaned = if repl::lexer::ends_with_expanded_terminator(raw) {
-                        raw[..raw.len() - 2].trim_end()
-                    } else {
-                        raw
-                    };
-                    (abs, cleaned)
-                })
-                .collect()
-        };
-
-        for (range, stmt) in stmts {
-            if stmt.is_empty() {
-                continue;
-            }
-            let maybe_ddl = repl::first_sql_word(stmt).is_some_and(|w| !is_read_only_sql_verb(w));
-            match run_single(connection, stmt, explain) {
-                Ok(Some((Some(out), _))) => {
-                    if maybe_ddl || out.sink_summary.is_some() {
-                        catalog_dirty = true;
-                    }
-                    last_output = Some(out);
+            for r in ranges {
+                let abs = r.start + offset..r.end + offset;
+                let raw = sql[abs.clone()].trim();
+                let cleaned = if repl::lexer::ends_with_expanded_terminator(raw) {
+                    raw[..raw.len() - 2].trim_end()
+                } else {
+                    raw
+                };
+                if !cleaned.is_empty() {
+                    items.push((Some(abs), cleaned, false));
                 }
-                Ok(Some((None, msg))) => {
+            }
+        }
+    }
+
+    let mut catalog_dirty = false;
+    let invalidate = |conn: &mut Connection| match conn {
+        Connection::Local { sql, .. } => sql.invalidate_catalog(),
+        Connection::Remote(cache) => cache.reset(),
+    };
+
+    for (idx, (range, stmt, is_decl)) in items.iter().enumerate() {
+        let is_last = idx + 1 == items.len();
+        let stmt_explain = if *is_decl { false } else { explain };
+        let maybe_ddl =
+            *is_decl || repl::first_sql_word(stmt).is_some_and(|w| !is_read_only_sql_verb(w));
+        match run_single(connection, stmt, stmt_explain) {
+            Ok(Some((Some(out), _))) => {
+                if maybe_ddl || out.sink_summary.is_some() {
                     catalog_dirty = true;
-                    if !msg.trim().is_empty() {
-                        messages.push(msg);
+                }
+                if is_last {
+                    if catalog_dirty {
+                        invalidate(connection);
                     }
+                    let snapshot = catalog_dirty.then(|| connection.catalog());
+                    return crate::tui::app::BackendEvent::QueryFinished {
+                        sql: (*stmt).to_owned(),
+                        output: Arc::new(out),
+                        table_pattern,
+                        plan_only,
+                        catalog: snapshot,
+                        connection_label: connection.label(),
+                        catalogs: connection_catalog_names(connection),
+                    };
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    let located = CliError::at_source(err, sql, range, "SQL");
-                    return crate::tui::app::BackendEvent::SqlError(located);
+                emit(crate::tui::app::BackendEvent::StatementOutput {
+                    sql: (*stmt).to_owned(),
+                    output: Arc::new(out),
+                    table_pattern: table_pattern.clone(),
+                    plan_only,
+                });
+            }
+            Ok(Some((None, msg))) => {
+                catalog_dirty = true;
+                if is_last {
+                    invalidate(connection);
+                    let snapshot = Some(connection.catalog());
+                    return crate::tui::app::BackendEvent::Message {
+                        text: msg,
+                        catalog: snapshot,
+                        connection_label: connection.label(),
+                        catalogs: connection_catalog_names(connection),
+                    };
                 }
+                if !msg.trim().is_empty() {
+                    emit(crate::tui::app::BackendEvent::StatementMessage { text: msg });
+                }
+            }
+            Ok(None) => {
+                if *is_decl {
+                    catalog_dirty = true;
+                }
+                if is_last {
+                    if catalog_dirty {
+                        invalidate(connection);
+                    }
+                    let snapshot = catalog_dirty.then(|| connection.catalog());
+                    return crate::tui::app::BackendEvent::Message {
+                        text: String::new(),
+                        catalog: snapshot,
+                        connection_label: connection.label(),
+                        catalogs: connection_catalog_names(connection),
+                    };
+                }
+            }
+            Err(err) => {
+                if catalog_dirty {
+                    invalidate(connection);
+                }
+                let located = match range {
+                    Some(r) => CliError::at_source(err, sql, r.clone(), "SQL"),
+                    None => err,
+                };
+                return crate::tui::app::BackendEvent::SqlError(located);
             }
         }
     }
 
-    if catalog_dirty {
-        match connection {
-            Connection::Local { sql, .. } => sql.invalidate_catalog(),
-            Connection::Remote(cache) => cache.reset(),
-        }
-    }
-    let snapshot = catalog_dirty.then(|| connection.catalog());
-    let connection_label = connection.label();
-    let catalogs = connection_catalog_names(connection);
-
-    if let Some(output) = last_output {
-        crate::tui::app::BackendEvent::QueryFinished {
-            sql: sql.to_owned(),
-            output: Arc::new(output),
-            table_pattern,
-            plan_only,
-            catalog: snapshot,
-            connection_label,
-            catalogs,
-        }
-    } else {
-        crate::tui::app::BackendEvent::Message {
-            text: messages.join("\n"),
-            catalog: snapshot,
-            connection_label,
-            catalogs,
-        }
+    crate::tui::app::BackendEvent::Message {
+        text: String::new(),
+        catalog: None,
+        connection_label: connection.label(),
+        catalogs: connection_catalog_names(connection),
     }
 }
 
@@ -237,7 +271,7 @@ struct ConnectionWorkbenchDriver {
     active_ai_child: ActiveAiChild,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<ManualResetEvent>,
-    done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
+    done_rx: Option<std::sync::mpsc::Receiver<WorkerOutcome>>,
     progress_rx:
         Option<std::sync::mpsc::Receiver<(goose_dataframe::ExecutionProgressSnapshot, u64)>>,
     pending: std::collections::VecDeque<crate::tui::app::BackendRequest>,
@@ -312,11 +346,16 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                 } => execute_workbench_sql(
                     &mut conn,
                     &sql,
-                    explain,
-                    table_pattern,
-                    plan_only,
+                    WorkbenchSqlOpts {
+                        explain,
+                        table_pattern,
+                        plan_only,
+                    },
                     &cancel,
                     &prog_tx,
+                    &mut |intermediate| {
+                        let _ = done_tx.send(WorkerOutcome::Intermediate(intermediate));
+                    },
                 ),
                 crate::tui::app::BackendRequest::Connect { args } => {
                     match Connection::open(
@@ -376,7 +415,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     },
                 },
             };
-            let _ = done_tx.send((conn, event));
+            let _ = done_tx.send(WorkerOutcome::Finished(conn, event));
         }));
     }
 
@@ -399,32 +438,44 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                 });
             }
         }
-        if let Some(rx) = &self.done_rx
-            && let Ok((conn, ev)) = rx.try_recv()
-        {
-            self.last_label = conn.label();
-            self.last_catalogs = connection_catalog_names(&conn);
-            if let crate::tui::app::BackendEvent::QueryFinished {
-                catalog: Some(ref s),
-                ..
+        if let Some(rx) = self.done_rx.take() {
+            let mut finished = false;
+            while let Ok(outcome) = rx.try_recv() {
+                match outcome {
+                    WorkerOutcome::Intermediate(ev) => events.push(ev),
+                    WorkerOutcome::Finished(conn, ev) => {
+                        self.last_label = conn.label();
+                        self.last_catalogs = connection_catalog_names(&conn);
+                        if let crate::tui::app::BackendEvent::QueryFinished {
+                            catalog: Some(ref s),
+                            ..
+                        }
+                        | crate::tui::app::BackendEvent::Message {
+                            catalog: Some(ref s),
+                            ..
+                        }
+                        | crate::tui::app::BackendEvent::CatalogRefreshed {
+                            snapshot: ref s,
+                            ..
+                        } = ev
+                        {
+                            self.last_snapshot = s.clone();
+                        }
+                        self.connection = Some(conn);
+                        self.active_local = None;
+                        self.progress_rx = None;
+                        events.push(ev);
+                        finished = true;
+                        break;
+                    }
+                }
             }
-            | crate::tui::app::BackendEvent::Message {
-                catalog: Some(ref s),
-                ..
-            }
-            | crate::tui::app::BackendEvent::CatalogRefreshed {
-                snapshot: ref s, ..
-            } = ev
-            {
-                self.last_snapshot = s.clone();
-            }
-            self.connection = Some(conn);
-            self.active_local = None;
-            self.done_rx = None;
-            self.progress_rx = None;
-            events.push(ev);
-            if let Some(next) = self.pending.pop_front() {
-                self.dispatch(next);
+            if finished {
+                if let Some(next) = self.pending.pop_front() {
+                    self.dispatch(next);
+                }
+            } else {
+                self.done_rx = Some(rx);
             }
         }
         events
