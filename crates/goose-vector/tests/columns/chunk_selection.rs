@@ -68,3 +68,64 @@ fn mixed_chunk_preserves_selection_dictionary_nulls_and_order() {
         );
     }
 }
+
+#[test]
+fn variant_concat_deduplicates_shared_arena_spans() {
+    let big_str = "x".repeat(65_536);
+    let mut vb = goose_ir::VariantBuilder::new();
+    vb.add_string(&big_str).unwrap();
+    let big_variant = vb.finish().unwrap();
+    let big_bytes = big_variant.as_bytes().len();
+
+    let mut small_vb = goose_ir::VariantBuilder::new();
+    small_vb.add_i64(42);
+    let small_variant = small_vb.finish().unwrap();
+
+    let small_flat = Vector::from_scalars(
+        &DataType::Variant,
+        &[ScalarValue::Variant(small_variant.clone())],
+    )
+    .unwrap();
+    let const_big = Vector::new_constant(ScalarValue::Variant(big_variant.clone()), 2_048);
+    let flat_big = Vector::Flat(const_big.to_flat());
+    let dict_big = Vector::from_dictionary(
+        AlignedBuffer::from_fn(2_048, |i| if i % 2 == 0 { 0 } else { 1 }),
+        Vector::from_scalars(
+            &DataType::Variant,
+            &[
+                ScalarValue::Variant(big_variant.clone()),
+                ScalarValue::Null(DataType::Variant),
+            ],
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let parts: [&Vector; 4] = [&small_flat, &const_big, &flat_big, &dict_big];
+    let merged = Vector::concat(&DataType::Variant, &parts).unwrap();
+    assert_eq!(merged.len(), 1 + 2_048 + 2_048 + 2_048);
+
+    let Vector::Flat(goose_vector::FlatVector::Variant { arena, .. }) = &merged else {
+        panic!("expected Flat Variant output");
+    };
+    // Three distinct source backing allocations each hold one 64 KiB copy at most (not 6144
+    // copies).
+    assert!(
+        arena.len() <= big_bytes * 3 + 64,
+        "expected deduplicated arena <= {} bytes, got {}",
+        big_bytes * 3 + 64,
+        arena.len()
+    );
+    assert_eq!(merged.get_scalar(0), ScalarValue::Variant(small_variant));
+    assert_eq!(
+        merged.get_scalar(1),
+        ScalarValue::Variant(big_variant.clone())
+    );
+    assert_eq!(
+        merged.get_scalar(2_049),
+        ScalarValue::Variant(big_variant.clone())
+    );
+    assert_eq!(merged.get_scalar(4_097), ScalarValue::Variant(big_variant));
+    assert!(merged.is_null(4_098));
+}

@@ -978,3 +978,93 @@ fn partition_evolution_drop_column_allows_rewrite_compaction_and_dml() {
     assert!(rep.committed);
     validate_table_with_spec(&tbl);
 }
+
+#[test]
+fn compaction_rebase_rejects_non_ancestor_snapshot_after_rollback() {
+    let dir = TestDir::new("iceberg_compact_rollback");
+    let tbl = dir.path().join("tbl");
+    let schema = Arc::new(Schema::new(vec![
+        Field::non_null("id", DataType::Int32),
+        Field::non_null("region", DataType::Utf8),
+        Field::non_null("amount", DataType::Float64),
+    ]));
+    // Snapshot 1: one file.
+    append_iceberg_batch(
+        &tbl,
+        &schema,
+        &make_sales_batch(&schema, 0, 6),
+        SinkWriteMode::Overwrite,
+        "rollback-run-1",
+    );
+    let meta1 = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl).unwrap();
+    let snap1 = meta1.current_snapshot_id.unwrap();
+
+    // Snapshot 2: append second batch so compaction plans 2 -> 1 against `snap2`.
+    append_iceberg_batch(
+        &tbl,
+        &schema,
+        &make_sales_batch(&schema, 6, 6),
+        SinkWriteMode::Append,
+        "rollback-run-2",
+    );
+
+    let cfg = DataCompactionConfig {
+        min_file_size_bytes: 1 << 20,
+        target_file_size_bytes: 1 << 20,
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&tbl, &cfg).unwrap();
+    assert!(!plan.groups.is_empty());
+    assert_ne!(plan.base_snapshot_id, snap1);
+    let run = CompactionRun::start(&tbl, true).unwrap().unwrap();
+    let outcomes: Vec<_> = plan
+        .groups
+        .iter()
+        .map(|group| {
+            execute_compaction_group(&CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
+                storage_credentials: vec![],
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: cfg.target_file_size_bytes,
+                sort_by: cfg.sort_by.clone(),
+                encoder: cfg.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().into(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+
+    // Simulate a rollback to `snap1` while `snap2` remains retained in `metadata.snapshots`.
+    let (latest_ver, latest_path) =
+        goose_io::iceberg::metadata::find_latest_metadata_file_with_version(&tbl.join("metadata"))
+            .unwrap();
+    let mut rolled_back: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&latest_path).unwrap()).unwrap();
+    rolled_back["current-snapshot-id"] = json!(snap1);
+    let next_ver = latest_ver + 1;
+    let next_meta = tbl
+        .join("metadata")
+        .join(format!("v{next_ver}.metadata.json"));
+    std::fs::write(
+        &next_meta,
+        serde_json::to_string_pretty(&rolled_back).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(tbl.join("metadata/version-hint.text"), next_ver.to_string()).unwrap();
+
+    let err = commit_data_compaction(&plan, outcomes).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+    assert!(
+        err.message.contains("not an ancestor"),
+        "expected non-ancestor conflict, got: {}",
+        err.message
+    );
+}

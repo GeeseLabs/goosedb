@@ -175,15 +175,45 @@ fn nullif_pair(
     }
 }
 
-/// Active rows on which same-type NULLIF preserves the left operand,
+/// Active rows on which NULLIF preserves the left operand,
 /// including its existing validity. A NULL right operand never matches.
 pub fn nullif_keep(
     left: &Vector,
     right: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<SelectivityVector, FunctionError> {
+    let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+    if goose_vector::eval_memory::is_active() {
+        let lt = left.data_type();
+        let rt = right.data_type();
+        let narrow_rhs_const = lt == DataType::Int32
+            && matches!(
+                right,
+                Vector::Constant(c) if matches!(c.value(), ScalarValue::Int64(x) if i32::try_from(*x).is_ok())
+            );
+        if lt != rt
+            && !narrow_rhs_const
+            && !lt.is_decimal_float_pair(&rt)
+            && !lt.is_wide_integer_float_pair(&rt)
+            && let Some(common) = DataType::super_type(&lt, &rt)
+            && !matches!(common, DataType::Decimal(..) | DataType::Null)
+        {
+            let masked = active.is_some_and(|s| !s.is_all_selected());
+            let mut bytes = 0usize;
+            if lt != common {
+                bytes = bytes.saturating_add(left.cast_workspace(&common, masked));
+            }
+            if rt != common {
+                bytes = bytes.saturating_add(right.cast_workspace(&common, masked));
+            }
+            scratch
+                .try_reserve_total(bytes)
+                .map_err(FunctionError::from_vector)?;
+        }
+    }
     let equal = eval_cmp_selection_with_active(left, BinaryOp::Eq, right, active)
         .map_err(FunctionError::from_vector)?;
+    drop(scratch);
     Ok(active
         .cloned()
         .unwrap_or_else(|| SelectivityVector::all(left.len()))
@@ -212,12 +242,23 @@ pub(super) fn eval_nullif(
     }
     // Reuse the left payload and clear exactly the rows where equality is true.
     // A NULL right operand must leave the left value intact.
-    if args[0].data_type() == target_dt
-        && args[1].data_type() == target_dt
-        && !matches!(target_dt, DataType::Null | DataType::Variant)
+    let left_dt = args[0].data_type();
+    let right_dt = args[1].data_type();
+    let null_right = matches!(args[1], Vector::Constant(c) if c.value().is_null());
+    let fast_cmp =
+        null_right || left_dt == right_dt || (left_dt.is_numeric() && right_dt.is_numeric());
+    if left_dt == target_dt
+        && target_dt != DataType::Null
+        && fast_cmp
         && args.iter().any(|v| !matches!(v, Vector::Constant(_)))
     {
-        let keep = nullif_keep(args[0], args[1], active)?;
+        let keep = if null_right {
+            active
+                .cloned()
+                .unwrap_or_else(|| SelectivityVector::all(len))
+        } else {
+            nullif_keep(args[0], args[1], active)?
+        };
         if keep.is_empty_selection() {
             return Ok(Vector::new_null(target_dt, len));
         }
@@ -227,6 +268,7 @@ pub(super) fn eval_nullif(
             let payload = match c.value() {
                 ScalarValue::Utf8(s) => s.len(),
                 ScalarValue::Binary(b) => b.len(),
+                ScalarValue::Variant(v) => v.as_bytes().len(),
                 _ => 0,
             };
             let broadcast = args[0].cast_workspace(&target_dt, !keep.is_all_selected());

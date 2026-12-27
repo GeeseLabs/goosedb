@@ -788,7 +788,7 @@ fn membership_pruning_preserves_cast_errors() {
 }
 
 #[test]
-fn empty_membership_preserves_null_probes() {
+fn empty_membership_is_never_null() {
     for negated in [false, true] {
         let membership = Expr::InList {
             expr: Box::new(col("k")),
@@ -797,7 +797,7 @@ fn empty_membership_preserves_null_probes() {
         };
         let distinct = goose_ir::binary(membership, BinaryOp::IsDistinctFrom, lit(negated));
         let interval = |nullable| DataRange::Int32(NullRange::new((1, 3), nullable));
-        assert!(!rejects(&distinct, interval(true)));
+        assert!(rejects(&distinct, interval(true)));
         assert!(rejects(&distinct, interval(false)));
     }
 }

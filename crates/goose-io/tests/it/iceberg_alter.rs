@@ -150,8 +150,8 @@ fn add_partition(column: &str, transform: PartitionTransform) -> TableChange {
     }
 }
 
-/// Files without field IDs find a renamed column under both names, and never find a dropped
-/// column under the name of its successor.
+/// Files without field IDs find a renamed column under both names, and historical mappings
+/// are preserved when a dropped or renamed column's old name is later reused by another field ID.
 #[test]
 fn name_mappings_follow_column_changes() {
     let table = Table::new(|metadata| {
@@ -165,6 +165,7 @@ fn name_mappings_follow_column_changes() {
     assert!(table.alter(rename("id", "key")).unwrap());
     assert!(table.alter(drop_column("ts")).unwrap());
     assert!(table.alter(add("ts")).unwrap());
+    assert!(table.alter(add("id")).unwrap());
     let metadata = table.metadata();
     let mapping = metadata["properties"][NAME_MAPPING].as_str().unwrap();
     assert_eq!(
@@ -172,8 +173,7 @@ fn name_mappings_follow_column_changes() {
         json!([
             {"field-id": 1, "names": ["id", "key"]},
             {"field-id": 2, "names": ["region"]},
-            {"field-id": 3, "names": []},
-            {"field-id": 4, "names": ["ts"]},
+            {"field-id": 3, "names": ["ts"]},
         ])
     );
     let ids: Vec<_> = metadata["schemas"]
@@ -182,7 +182,7 @@ fn name_mappings_follow_column_changes() {
         .iter()
         .map(|schema| schema["schema-id"].as_i64().unwrap())
         .collect();
-    assert_eq!(ids, [0, 1, 2, 3], "earlier schemas stay for time travel");
+    assert_eq!(ids, [0, 1, 2, 3, 4], "earlier schemas stay for time travel");
 }
 
 #[test]

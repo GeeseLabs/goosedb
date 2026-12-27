@@ -469,7 +469,8 @@ fn move_column_settings(meta: &mut IcebergTableMetadata, from: &str, to: Option<
 }
 
 /// Files without embedded field IDs resolve columns through the name mapping. Adds `name` for
-/// field `id` and keeps the earlier names, which older files still use.
+/// field `id` while preserving historical mappings owned by any other field ID so older
+/// field-id-less files never misbind or resurrect dropped/renamed column data.
 fn map_column_name(
     meta: &mut IcebergTableMetadata,
     id: i32,
@@ -482,17 +483,28 @@ fn map_column_name(
         || IoError::data_corruption(format!("Invalid Iceberg property '{NAME_MAPPING}'"));
     let mut mapping: Value = serde_json::from_str(raw).map_err(|_| malformed())?;
     let entries = mapping.as_array_mut().ok_or_else(malformed)?;
+    let claimed_by_other = entries.iter().any(|entry| {
+        entry["field-id"].as_i64() != Some(i64::from(id))
+            && entry
+                .get("names")
+                .and_then(Value::as_array)
+                .is_some_and(|names| names.iter().any(|known| known.as_str() == Some(name)))
+    });
+    if claimed_by_other {
+        return Ok(());
+    }
     let mut mapped = false;
     for entry in entries.iter_mut() {
-        let own = entry["field-id"].as_i64() == Some(i64::from(id));
+        if entry["field-id"].as_i64() != Some(i64::from(id)) {
+            continue;
+        }
         let Some(names) = entry.get_mut("names").and_then(Value::as_array_mut) else {
             continue;
         };
-        names.retain(|known| known.as_str() != Some(name));
-        if own {
+        if !names.iter().any(|known| known.as_str() == Some(name)) {
             names.push(name.into());
-            mapped = true;
         }
+        mapped = true;
     }
     if !mapped {
         entries.push(json!({"field-id": id, "names": [name]}));

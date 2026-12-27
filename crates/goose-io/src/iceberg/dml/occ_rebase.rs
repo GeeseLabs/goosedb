@@ -101,6 +101,7 @@ fn is_disjoint_dml_op(snap: &IcebergSnapshot) -> bool {
 pub(super) fn validate_dml_rebase_chain(
     metadata: &IcebergTableMetadata,
     base_snapshot_id: i64,
+    base_schema_id: Option<i32>,
     policy: DmlConflictPolicy,
 ) -> exn::Result<RebaseContext, IoError> {
     let Some(current_id) = metadata.current_snapshot_id else {
@@ -117,7 +118,8 @@ pub(super) fn validate_dml_rebase_chain(
             "Iceberg DML conflict: base snapshot {base_snapshot_id} is no longer retained (head {current_id})"
         )));
     };
-    if base_snap.schema_id != Some(metadata.current_schema_id) {
+    let expected_schema_id = base_schema_id.or(base_snap.schema_id);
+    if expected_schema_id != Some(metadata.current_schema_id) {
         exn::bail!(IoError::cas_conflict(format!(
             "Iceberg DML conflict: schema evolved since base snapshot {base_snapshot_id}"
         )));
@@ -150,7 +152,7 @@ pub(super) fn validate_dml_rebase_chain(
                 "Iceberg DML conflict: ancestor snapshot {snap_id} missing from metadata"
             )));
         };
-        if snap.schema_id != base_snap.schema_id {
+        if snap.schema_id != expected_schema_id {
             exn::bail!(IoError::cas_conflict(format!(
                 "Iceberg DML conflict: schema evolved in concurrent snapshot {snap_id}"
             )));

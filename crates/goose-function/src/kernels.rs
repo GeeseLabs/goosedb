@@ -442,7 +442,8 @@ fn eval_byte_length(
         return Vector::new_constant(ScalarValue::Int32(length), len).with_active_rows(active);
     }
     let Vector::Flat(flat) = vec else {
-        // Preserve the flat Int32 result while borrowing encoded input bytes.
+        // Preserve the flat Int32 result while avoiding repeated scans of shared dictionary
+        // entries.
         if vec.data_type() != DataType::Utf8 && !(octets && vec.data_type() == DataType::Binary) {
             return Err(expected().into());
         }
@@ -476,6 +477,80 @@ fn eval_byte_length(
                 values: out.freeze(),
                 nulls: valid.map(MutableBitmap::freeze),
             }));
+        }
+        if let Vector::Dictionary(d) = vec {
+            let dict_len = d.values.len();
+            if dict_len == 0 {
+                return Ok(Vector::new_null(DataType::Int32, len));
+            }
+            let active_rows = active.map_or(len, Bitmap::count_ones);
+            let mut scratch = EvalScratchGuard::default();
+            let scratch_bytes = dict_len
+                .saturating_mul(size_of::<i32>())
+                .saturating_add(dict_len.div_ceil(64) * size_of::<u64>());
+            if dict_len < active_rows && scratch.try_reserve_total(scratch_bytes).is_ok() {
+                let (outer_valid, used) = d.active_codes(active);
+                let inner_nulls = d.values.nulls();
+                let mut entry_lengths = vec![0i32; dict_len];
+                match d.values.as_ref() {
+                    FlatVector::Utf8 { views, .. } if octets => {
+                        for code in used.iter_set_bits() {
+                            if inner_nulls.is_none_or(|n| n.is_set(code)) {
+                                entry_lengths[code] =
+                                    i32::try_from(views[code].len).map_err(|_| overflow())?;
+                            }
+                        }
+                    }
+                    FlatVector::Binary { views, .. } if octets => {
+                        for code in used.iter_set_bits() {
+                            if inner_nulls.is_none_or(|n| n.is_set(code)) {
+                                entry_lengths[code] =
+                                    i32::try_from(views[code].0.len).map_err(|_| overflow())?;
+                            }
+                        }
+                    }
+                    FlatVector::Utf8 { views, buffers, .. } => {
+                        for code in used.iter_set_bits() {
+                            if inner_nulls.is_none_or(|n| n.is_set(code)) {
+                                entry_lengths[code] =
+                                    i32::try_from(char_count(views[code].as_bytes(buffers)))
+                                        .map_err(|_| overflow())?;
+                            }
+                        }
+                    }
+                    _ => return Err(expected().into()),
+                }
+                let mut out = MutableBuffer::with_capacity(len);
+                let indices = d.indices.as_slice();
+                let out_nulls = if let Some(inner) = inner_nulls {
+                    let mut valid = None;
+                    for (row, &code) in indices.iter().enumerate() {
+                        let idx = code as usize;
+                        if outer_valid.as_ref().is_none_or(|m| m.is_set(row)) && inner.is_set(idx) {
+                            out.push(entry_lengths[idx]);
+                        } else {
+                            out.push(0);
+                            valid
+                                .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                                .unset(row);
+                        }
+                    }
+                    valid.map(MutableBitmap::freeze)
+                } else {
+                    for (row, &code) in indices.iter().enumerate() {
+                        if outer_valid.as_ref().is_none_or(|m| m.is_set(row)) {
+                            out.push(entry_lengths[code as usize]);
+                        } else {
+                            out.push(0);
+                        }
+                    }
+                    outer_valid
+                };
+                return Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: out_nulls,
+                }));
+            }
         }
         let mut out = MutableBuffer::zeroed(len);
         let mut valid = None;

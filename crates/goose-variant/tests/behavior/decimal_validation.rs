@@ -38,3 +38,66 @@ fn invalid_decimal_keeps_object_pairs_balanced_until_finish() {
     builder.end_object().unwrap();
     assert!(builder.finish().is_err());
 }
+
+#[test]
+fn json_path_leaf_handles_fields_arrays_duplicates_and_syntax_errors() {
+    use goose_variant::PathSegment;
+    use goose_variant::json::json_path_leaf_with_scratch;
+
+    let mut scratch = String::new();
+    let doc = r#"{"a":{"b":1},"a":{"b":2,"items":[{"id":"x"},{"id":null}]},"extra":[1,2,3]}"#;
+
+    let leaf = json_path_leaf_with_scratch(
+        doc,
+        &[
+            PathSegment::Field("a".into()),
+            PathSegment::Field("b".into()),
+        ],
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(leaf, Some("2"));
+
+    let item = json_path_leaf_with_scratch(
+        doc,
+        &[
+            PathSegment::Field("a".into()),
+            PathSegment::Field("items".into()),
+            PathSegment::Index(1),
+            PathSegment::Field("id".into()),
+        ],
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(item, Some("null"));
+
+    // Duplicate ancestor key omitting the descendant clears earlier match (last-wins).
+    let cleared = json_path_leaf_with_scratch(
+        r#"{"a":{"b":1},"a":{"c":2}}"#,
+        &[
+            PathSegment::Field("a".into()),
+            PathSegment::Field("b".into()),
+        ],
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(cleared, None);
+
+    // Malformed sibling or trailing garbage still fails full JSON validation.
+    assert!(
+        json_path_leaf_with_scratch(
+            r#"{"a":1,"bad":}"#,
+            &[PathSegment::Field("a".into())],
+            &mut scratch,
+        )
+        .is_err()
+    );
+    assert!(
+        json_path_leaf_with_scratch(
+            r#"{"a":1,"overflow":1e999}"#,
+            &[PathSegment::Field("a".into())],
+            &mut scratch,
+        )
+        .is_err()
+    );
+}

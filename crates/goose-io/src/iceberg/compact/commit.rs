@@ -674,12 +674,39 @@ fn check_compaction_rebase(
     if metadata.current_schema_id != plan.base_schema_id {
         exn::bail!(conflict("the table schema changed"));
     }
-    let Some(base) = metadata
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.snapshot_id == plan.base_snapshot_id)
-    else {
-        exn::bail!(conflict("the planned snapshot expired"));
+    let Some(current_id) = metadata.current_snapshot_id else {
+        exn::bail!(conflict("the table has no current snapshot"));
+    };
+    let mut visited = HashSet::new();
+    let mut cursor = Some(current_id);
+    let mut base = None;
+    while let Some(snap_id) = cursor {
+        if !visited.insert(snap_id) {
+            exn::bail!(conflict("cyclic snapshot lineage"));
+        }
+        let Some(snap) = metadata.snapshots.iter().find(|s| s.snapshot_id == snap_id) else {
+            exn::bail!(conflict("an ancestor snapshot expired"));
+        };
+        if snap_id == plan.base_snapshot_id {
+            base = Some(snap);
+            break;
+        }
+        if snap.schema_id.is_some_and(|sid| sid != plan.base_schema_id) {
+            exn::bail!(conflict("the table schema changed"));
+        }
+        cursor = snap.parent_snapshot_id;
+    }
+    let Some(base) = base else {
+        let expired = !metadata
+            .snapshots
+            .iter()
+            .any(|snapshot| snapshot.snapshot_id == plan.base_snapshot_id);
+        let reason = if expired {
+            "the planned snapshot expired"
+        } else {
+            "the planned snapshot is not an ancestor of the current snapshot"
+        };
+        exn::bail!(conflict(reason));
     };
     let key = |path: &str| backend.file_key(&metadata.location, path);
     if metadata.current_snapshot_id == Some(base.snapshot_id) {

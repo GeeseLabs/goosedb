@@ -285,13 +285,18 @@ pub(crate) fn repack_sparse_variant_opt(
     }
     let arena_bytes = arena.as_slice();
     let mut builder = VariantVectorBuilder::with_capacity_and_bytes(s.len(), live_bytes);
-    for (i, slice) in s.iter().enumerate() {
+    let mut seen: goose_ir::hash::TableMap<(u32, u32), VariantSlice> =
+        goose_ir::hash::TableMap::default();
+    for (i, &slice) in s.iter().enumerate() {
         if nulls.is_some_and(|n| !n.is_set(i)) {
             builder.append_null();
+        } else if let Some(&dest) = seen.get(&(slice.offset, slice.len)) {
+            builder.try_append_slice(dest).ok()?;
         } else {
-            builder
-                .try_append_variant_bytes(slice.as_bytes(arena_bytes))
+            let dest = builder
+                .try_append_variant_bytes_slice(slice.as_bytes(arena_bytes))
                 .ok()?;
+            seen.insert((slice.offset, slice.len), dest);
         }
     }
     Some(builder.finish())

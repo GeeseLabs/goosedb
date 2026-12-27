@@ -4680,3 +4680,68 @@ fn concat_strict_chain_flattens_without_crossing_try() {
     assert_eq!(outer_concats.len(), 1);
     assert_eq!(outer_concats[0].inputs.len(), 2);
 }
+
+#[test]
+fn empty_in_list_is_never_null_across_literal_dynamic_filter_and_encodings() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let flat_col = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(1),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(2),
+        ],
+    )
+    .unwrap();
+    let dict_col = Vector::from_dictionary(
+        AlignedBuffer::from_slice(&[0, 1, 2, 1]),
+        Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2),
+            ],
+        )
+        .unwrap(),
+        Some(Bitmap::from_bools(&[true, true, false, true])),
+    )
+    .unwrap();
+    let const_null = Vector::new_null(DataType::Int64, 4);
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true, true]));
+
+    for negated in [false, true] {
+        let expr = Expr::InList {
+            expr: Box::new(col("k")),
+            list: vec![],
+            negated,
+        };
+        let compiled_fast = ExprCompiler::compile_one(&expr, &schema, None).unwrap();
+        let compiled_dyn =
+            ExprCompiler::compile_unspecialized(std::slice::from_ref(&expr), Arc::clone(&schema))
+                .unwrap();
+        let filter_fast = ExprCompiler::compile_filter(&expr, &schema, None).unwrap();
+
+        for vec in [&flat_col, &dict_col, &const_null] {
+            let batch = RowVector::new(Arc::clone(&schema), vec![vec.clone()]).unwrap();
+            for prog in [&compiled_fast, &compiled_dyn] {
+                let all = prog.eval_one(&batch, None).unwrap();
+                for r in 0..4 {
+                    assert_eq!(all.get_scalar(r), ScalarValue::Boolean(negated), "row {r}");
+                }
+                let masked = prog.eval_one(&batch, Some(&active)).unwrap();
+                assert_eq!(masked.get_scalar(0), ScalarValue::Boolean(negated));
+                assert!(masked.is_null(1));
+                assert_eq!(masked.get_scalar(2), ScalarValue::Boolean(negated));
+                assert_eq!(masked.get_scalar(3), ScalarValue::Boolean(negated));
+            }
+            let hits = filter_fast.eval_filter(&batch).unwrap();
+            if negated {
+                assert_eq!(hits.to_indices(), vec![0, 1, 2, 3]);
+            } else {
+                assert!(hits.is_empty_selection());
+            }
+        }
+    }
+}

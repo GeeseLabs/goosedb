@@ -128,6 +128,10 @@ pub enum DmlConflictPolicy {
 #[derive(Debug, Clone)]
 pub struct IcebergDmlRequest {
     pub base_snapshot_id: i64,
+    /// Optional schema ID observed when planning the DML. If set, any concurrent `ALTER TABLE`
+    /// that changed `metadata.current_schema_id` (even without advancing `current_snapshot_id`)
+    /// fails closed with `CasConflict`.
+    pub base_schema_id: Option<i32>,
     /// Optional partition spec ID observed when planning the DML (e.g. when staging
     /// `added_files`). If set, any change to `metadata.default_spec_id` fails closed with
     /// `CasConflict`.
@@ -145,6 +149,7 @@ impl IcebergDmlRequest {
     pub fn new(base_snapshot_id: i64) -> Self {
         Self {
             base_snapshot_id,
+            base_schema_id: None,
             base_spec_id: None,
             deleted_positions: BTreeMap::new(),
             added_files: Vec::new(),
@@ -482,6 +487,14 @@ fn commit_once(
     checkpoint()?;
     let mut loaded_table =
         backend.load_for_write("No Iceberg table found", &request.write_origin)?;
+    if let Some(expected_schema_id) = request.base_schema_id
+        && loaded_table.metadata.current_schema_id != expected_schema_id
+    {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg DML conflict: table schema evolved from {expected_schema_id} to {}",
+            loaded_table.metadata.current_schema_id
+        )));
+    }
     if let Some(expected_spec_id) = request.base_spec_id
         && loaded_table.metadata.default_spec_id != expected_spec_id
     {
@@ -503,6 +516,7 @@ fn commit_once(
         Some(validate_dml_rebase_chain(
             &loaded_table.metadata,
             request.base_snapshot_id,
+            request.base_schema_id,
             request.conflict_policy,
         )?)
     } else {

@@ -299,6 +299,11 @@ fn merge_candidates(
                 entry.sequence_number.get_or_insert(m.sequence_number);
                 entry.file_sequence_number.get_or_insert(m.sequence_number);
                 entry.status = 0;
+            } else if entry.status == 0 {
+                // Existing v1/legacy entries without an explicit sequence number must never
+                // inherit the rewritten manifest's sequence number.
+                entry.sequence_number.get_or_insert(0);
+                entry.file_sequence_number.get_or_insert(0);
             }
             existing.push(entry);
         }

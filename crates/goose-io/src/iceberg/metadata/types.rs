@@ -20,7 +20,10 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::VariantBuilder;
+use goose_ir::VariantBuilderExt;
 
+use super::IcebergField;
 use super::IcebergSchema;
 use crate::IoError;
 use crate::iceberg::stored_type::StoredType;
@@ -226,8 +229,261 @@ pub fn parse_iceberg_default_value(
     }
 }
 
+/// Parses an Iceberg v3 Appendix D single-value JSON default according to its full Iceberg
+/// schema type (handling `time`, stored primitives such as `uuid`/`fixed`/`timestamp_ns`, and
+/// nested `struct`/`list`/`map` schemas).
+pub(super) fn parse_iceberg_typed_default(
+    field_type: &serde_json::Value,
+    value: &serde_json::Value,
+) -> exn::Result<ScalarValue, IoError> {
+    if value.is_null() {
+        return Ok(ScalarValue::Null(iceberg_type_to_ir(field_type)?));
+    }
+    if let Some(type_str) = field_type.as_str() {
+        return parse_primitive_iceberg_default(type_str, value);
+    }
+    let mut vb = VariantBuilder::new();
+    encode_iceberg_default_to_variant(field_type, value, &mut vb)?;
+    Ok(ScalarValue::Variant(vb.finish().map_err(IoError::from)?))
+}
+
+fn parse_primitive_iceberg_default(
+    type_str: &str,
+    value: &serde_json::Value,
+) -> exn::Result<ScalarValue, IoError> {
+    if value.is_null() {
+        return Ok(ScalarValue::Null(iceberg_type_to_ir(
+            &serde_json::Value::String(type_str.to_owned()),
+        )?));
+    }
+    if type_str.eq_ignore_ascii_case("time") {
+        let invalid = || IoError::data_corruption(format!("Invalid Iceberg time default {value}"));
+        let micros = if let Some(text) = value.as_str() {
+            let (hms, frac) = match text.split_once('.') {
+                Some((hms, frac)) if !frac.is_empty() && frac.len() <= 6 => (hms, frac),
+                Some(_) => return Err(invalid().into()),
+                None => (text, ""),
+            };
+            let mut parts = hms.split(':');
+            let (Some(h), Some(m), Some(s), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(invalid().into());
+            };
+            if h.len() != 2
+                || m.len() != 2
+                || s.len() != 2
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(invalid().into());
+            }
+            let h: i8 = h.parse().map_err(|_| invalid())?;
+            let m: i8 = m.parse().map_err(|_| invalid())?;
+            let s: i8 = s.parse().map_err(|_| invalid())?;
+            let mut scale = 100_000i32;
+            let mut subsec_micros = 0i32;
+            for b in frac.bytes() {
+                subsec_micros += i32::from(b - b'0') * scale;
+                scale /= 10;
+            }
+            let time =
+                jiff::civil::Time::new(h, m, s, subsec_micros * 1_000).map_err(|_| invalid())?;
+            let secs = i64::from(time.hour()) * 3_600
+                + i64::from(time.minute()) * 60
+                + i64::from(time.second());
+            secs * 1_000_000 + i64::from(time.subsec_nanosecond() / 1_000)
+        } else {
+            value
+                .as_i64()
+                .filter(|v| (0..crate::iceberg::partition::MICROS_PER_DAY).contains(v))
+                .ok_or_else(invalid)?
+        };
+        return Ok(ScalarValue::Int64(micros));
+    }
+    if let Some(stored) = StoredType::parse(type_str) {
+        return parse_stored_default(stored, value);
+    }
+    parse_iceberg_default_value(
+        value,
+        &iceberg_type_to_ir(&serde_json::Value::String(type_str.to_owned()))?,
+    )
+}
+
+fn format_iceberg_map_key_default(
+    key_type: &serde_json::Value,
+    value: &serde_json::Value,
+) -> exn::Result<String, IoError> {
+    if value.is_null() {
+        exn::bail!(IoError::data_corruption(
+            "Iceberg map default key cannot be null"
+        ));
+    }
+    let Some(type_str) = key_type.as_str() else {
+        exn::bail!(IoError::data_corruption(format!(
+            "Unsupported non-primitive Iceberg map key type {key_type}"
+        )));
+    };
+    let scalar = parse_primitive_iceberg_default(type_str, value)?;
+    Ok(match scalar {
+        ScalarValue::Utf8(s) => s,
+        ScalarValue::Int32(v) => v.to_string(),
+        ScalarValue::Int64(v) => v.to_string(),
+        ScalarValue::Float32(v) => v.to_string(),
+        ScalarValue::Float64(v) => v.to_string(),
+        ScalarValue::Boolean(v) => v.to_string(),
+        ScalarValue::Date32(d) => goose_ir::format_date32(d),
+        ScalarValue::Decimal128(v, _, s) => goose_ir::decimal::format(v, s),
+        ScalarValue::TimestampMicros(us) => ScalarValue::TimestampMicros(us).to_string(),
+        ScalarValue::Binary(b) => ScalarValue::Binary(b).to_string(),
+        other => {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Iceberg map key default value {other:?}"
+            )));
+        }
+    })
+}
+
+fn encode_iceberg_default_to_variant(
+    field_type: &serde_json::Value,
+    value: &serde_json::Value,
+    vb: &mut VariantBuilder,
+) -> exn::Result<(), IoError> {
+    if value.is_null() {
+        vb.add_json_null();
+        return Ok(());
+    }
+    if let Some(type_str) = field_type.as_str() {
+        let scalar = parse_primitive_iceberg_default(type_str, value)?;
+        vb.add_scalar(&scalar).map_err(IoError::from)?;
+        return Ok(());
+    }
+    match field_type.get("type").and_then(serde_json::Value::as_str) {
+        Some("struct") => {
+            let obj = value.as_object().ok_or_else(|| {
+                IoError::data_corruption(format!("Invalid Iceberg struct default {value}"))
+            })?;
+            let fields: Vec<IcebergField> = serde_json::from_value(field_type["fields"].clone())
+                .map_err(|e| {
+                    IoError::data_corruption(format!("Invalid Iceberg struct schema: {e}"))
+                })?;
+            let valid_ids: std::collections::HashSet<i32> = fields.iter().map(|f| f.id).collect();
+            for key in obj.keys() {
+                let id = key.parse::<i32>().map_err(|_| {
+                    IoError::data_corruption(format!(
+                        "Iceberg struct default key '{key}' must be a stringified field-id"
+                    ))
+                })?;
+                if !valid_ids.contains(&id) {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Unknown field-id {id} in Iceberg struct default"
+                    )));
+                }
+            }
+            vb.begin_object();
+            for child in &fields {
+                let id_key = child.id.to_string();
+                if let Some(child_val) = obj.get(&id_key) {
+                    if child_val.is_null() && child.required {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Required Iceberg struct field '{}' (id {}) cannot be null in default",
+                            child.name, child.id
+                        )));
+                    }
+                    vb.add_string(&child.name).map_err(IoError::from)?;
+                    encode_iceberg_default_to_variant(&child.field_type, child_val, vb)?;
+                } else if let Some(default) = &child.initial_default {
+                    vb.add_string(&child.name).map_err(IoError::from)?;
+                    encode_iceberg_default_to_variant(&child.field_type, default, vb)?;
+                } else if !child.required {
+                    vb.add_string(&child.name).map_err(IoError::from)?;
+                    vb.add_json_null();
+                } else {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Missing required Iceberg struct field '{}' (id {}) in default",
+                        child.name, child.id
+                    )));
+                }
+            }
+            vb.end_object().map_err(IoError::from)?;
+            Ok(())
+        }
+        Some("list") => {
+            let items = value.as_array().ok_or_else(|| {
+                IoError::data_corruption(format!("Invalid Iceberg list default {value}"))
+            })?;
+            let elem_type = field_type.get("element").ok_or_else(|| {
+                IoError::data_corruption("Iceberg list type missing 'element' schema")
+            })?;
+            let elem_required = field_type
+                .get("element-required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            vb.begin_array();
+            for item in items {
+                if item.is_null() && elem_required {
+                    exn::bail!(IoError::data_corruption(
+                        "Required Iceberg list element cannot be null in default"
+                    ));
+                }
+                encode_iceberg_default_to_variant(elem_type, item, vb)?;
+            }
+            vb.end_array().map_err(IoError::from)?;
+            Ok(())
+        }
+        Some("map") => {
+            let obj = value.as_object().ok_or_else(|| {
+                IoError::data_corruption(format!("Invalid Iceberg map default {value}"))
+            })?;
+            if obj.len() != 2 || !obj.contains_key("keys") || !obj.contains_key("values") {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg map default must have exactly 'keys' and 'values' arrays: {value}"
+                )));
+            }
+            let keys = obj["keys"].as_array().ok_or_else(|| {
+                IoError::data_corruption("Iceberg map default 'keys' must be a JSON array")
+            })?;
+            let values = obj["values"].as_array().ok_or_else(|| {
+                IoError::data_corruption("Iceberg map default 'values' must be a JSON array")
+            })?;
+            if keys.len() != values.len() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg map default 'keys' ({}) and 'values' ({}) length mismatch",
+                    keys.len(),
+                    values.len()
+                )));
+            }
+            let key_type = field_type
+                .get("key")
+                .ok_or_else(|| IoError::data_corruption("Iceberg map type missing 'key' schema"))?;
+            let val_type = field_type.get("value").ok_or_else(|| {
+                IoError::data_corruption("Iceberg map type missing 'value' schema")
+            })?;
+            let val_required = field_type
+                .get("value-required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            vb.begin_object();
+            for (k_json, v_json) in keys.iter().zip(values.iter()) {
+                if v_json.is_null() && val_required {
+                    exn::bail!(IoError::data_corruption(
+                        "Required Iceberg map value cannot be null in default"
+                    ));
+                }
+                let key_str = format_iceberg_map_key_default(key_type, k_json)?;
+                vb.add_string(&key_str).map_err(IoError::from)?;
+                encode_iceberg_default_to_variant(val_type, v_json, vb)?;
+            }
+            vb.end_object().map_err(IoError::from)?;
+            Ok(())
+        }
+        _ => exn::bail!(IoError::data_corruption(format!(
+            "Unsupported complex Iceberg type {field_type}"
+        ))),
+    }
+}
+
 /// Parses the default of a type whose stored form differs from its execution type.
-pub(super) fn parse_stored_default(
+fn parse_stored_default(
     stored: StoredType,
     value: &serde_json::Value,
 ) -> exn::Result<ScalarValue, IoError> {
