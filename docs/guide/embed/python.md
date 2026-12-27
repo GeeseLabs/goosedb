@@ -19,11 +19,11 @@ For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environment
 
 For named compute connections and job recovery, [build from the same checkout as the coordinator](../local-to-cluster.md).
 
-## In-Process Queries, `Goosefile` & Concurrent Sessions
+## In-Process Queries, `Goosefile.toml` & Forked Sessions
 
-Open an in-memory database with an inline workspace or pass a `Goosefile` path to mount local and cloud data. Child sessions share the object cache and scheduler while keeping their own settings.
+Open an in-memory `Session` with a `Goosefile.toml` path, inline TOML text, or a Python `dict`. Call `.fork(...)` (alias `.session(...)`) to create isolated child sessions that share the underlying object cache and scheduler while keeping their own workspace overlays, temp tables, memory limits, and tenant labels.
 
-Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline text uses the working directory. A file follows the [workspace declaration rules](../../reference/workspace-dsl.md) even when applied to an open session.
+Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the `Goosefile.toml` directory. Inline text uses the working directory. A file follows the [workspace declaration rules](../../reference/workspace-dsl.md) even when applied to an open session.
 
 ```python
 import pygoose
@@ -32,7 +32,7 @@ import pygoose
 pygoose.sql("CALL sample_query('tpch', 6)").show()
 
 with pygoose.connect(
-    workspace='[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "interactive"',
+    workspace={"defaults": {"catalog": "sample.tpch"}},
     memory_limit_bytes=512 * 1024 * 1024,
     num_threads=4,
     scratch_dir="./goose-py",
@@ -54,18 +54,18 @@ with pygoose.connect(
     print(res.columns)  # tuple of column names
     print(res.to_pylist())
 
-    # Spawn a read-only session sharing db's object cache and thread pool
-    with db.session(read_only=True, tenant_id="dashboard") as reader:
+    # Fork a read-only child session sharing db's object cache and thread pool
+    with db.fork(read_only=True, tenant_id="dashboard") as reader:
         trades = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").fetchall()
 ```
 
-- **Zero disk writes by default**: Omitting `scratch_dir` keeps all execution in memory. Setting `scratch_dir` isolates `<scratch_dir>/spill` and `<scratch_dir>/cache` for that `Database` handle.
-- **Parameter & cursor support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for DB-API 2.0 methods (`execute`, `executemany`, `fetchone`, `fetchall`).
+- **Zero disk writes by default**: Omitting `scratch_dir` keeps all execution in memory. Setting `scratch_dir` isolates `<scratch_dir>/spill` and `<scratch_dir>/cache` for that connection.
+- **Parameter & DB-API 2.0 support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for PEP 249 methods (`execute`, `executemany`, `fetchone`, `fetchall`), and import `pygoose.dbapi` for PEP 249 constants and exception classes (`pygoose.GooseError` subclasses `pygoose.dbapi.DatabaseError`).
 - **Thread-safe control**: Another thread can poll `db.progress()` or call `db.cancel()` while a query is running.
 
 ## Lazy `Relation` Builder
 
-Build immutable relational pipelines in pure Python without writing raw string interpolation. `Relation` builders (`db.table`, `db.relation`, `db.read_parquet`, `db.read_csv`, `db.read_tsv`, `db.read_json`, `db.read_goose`, and their module-level `pygoose.*` equivalents) compile to parameterized GooseDB SQL across embedded `Database`, `Session`, `RemoteSession`, and `FlockSession` connections:
+Build immutable relational pipelines in pure Python without writing raw string interpolation. `Relation` builders (`db.table`, `db.read`, `db.relation`, plus module-level `pygoose.table` and `pygoose.read`) compile to parameterized GooseDB SQL across embedded, remote HTTP, and Flock `Session` connections:
 
 ```python
 import pygoose
@@ -92,10 +92,11 @@ with pygoose.connect() as db:
     )
     print(summary.sql())
     summary.show()
-    summary.write_parquet("./top_building_orders.parquet")
+    summary.write("./top_building_orders.parquet")
 ```
 
-- **Zero-copy Arrow export & sinks**: `Relation` implements `__arrow_c_stream__` (`pyarrow.table(summary)`, `polars.from_arrow(summary)`, `db.register("cached", summary)`), `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.summarize()`, `.explain()`, and direct file sinks (`.write_parquet()`, `.write_csv()`, `.write_jsonl()`, `.write_goose()`).
+- **Unified file reads and writes**: `pygoose.read(source, *, format=None, **options)` and `db.read(...)` infer format from path extensions (including `.gz` / `.zst`) or accept an explicit `format="parquet"|"csv"|"tsv"|"json"|"jsonl"|"goose"`. `Relation.write(target, *, format=None, overwrite=True, **options)` writes Parquet, CSV, JSONL, or `.goose` files directly via `COPY`.
+- **Zero-copy Arrow export**: `Relation` implements `__arrow_c_stream__` (`pyarrow.table(summary)`, `polars.from_arrow(summary)`, `db.register("cached", summary)`), `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.summarize()`, and `.explain()`.
 
 ## Run local and remote queries in one connection
 
@@ -131,7 +132,7 @@ Use `sql()` for streaming and `submit()` for retained results. A reference conta
 
 ## Arrow, Polars and pandas interoperability
 
-Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (deprecated alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
+Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
 
 ```python
 import polars as pl
@@ -192,10 +193,10 @@ with pygoose.connect(
     job.result().show()
 ```
 
-- **Per-query execution mode**: Override the workspace default on `cluster.sql(...)` or `cluster.submit(...)` with `stage_execution_mode="auto"`, `"interactive"` (low-latency pipelined execution), or `"batch"` (materialized stage boundaries with stage-level fault replay).
+- **Per-query execution mode**: Pass `stage_execution_mode="auto"`, `"interactive"` (low-latency pipelined execution), or `"batch"` (materialized stage boundaries with stage-level fault replay) on `cluster.sql(...)` or `cluster.submit(...)`.
 - **Remote `Job` telemetry & notebooks**: Displaying a remote `Job` in a Jupyter notebook renders an HTML summary table of its live state and timings. After `job.wait()`, inspect `job.elapsed_ms`, `job.queue_ms`, `job.wall_ms`, `job.bytes_scanned`, and `job.profile` (the JSON operator profile tree).
 - **Interrupt propagation**: Pressing `Ctrl-C` (`KeyboardInterrupt`) during `sql()` or `job.wait()` sends an asynchronous `DELETE /api/v1/jobs/{id}` cancellation to the coordinator.
 
 ## Complete API Reference
 
-See [Python API (`pygoose`)](../../reference/clients/python.md) for the complete specification of `connect`, `Database`, `Session`, `Relation` (`table`, `relation`, `read_*`), `RemoteSession`, `Flock`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.
+See [Python API (`pygoose`)](../../reference/clients/python.md) for the complete specification of `connect`, `Session`, `Relation` (`table`, `read`, `write`), `Flock`, `Job`, `QueryResult`, `GooseError`, and `pygoose.dbapi`.

@@ -114,6 +114,8 @@ def test_open_remote(connect):
     assert TOKEN not in repr(options) and options["token"]() == TOKEN
     connections_.release()
     assert connection.state == "closed"
+    with pytest.raises(pygoose.dbapi.InterfaceError, match="closed"):
+        connection.handle.cursor()
 
 
 def test_embedded_databases_are_shared(connect, tmp_path):

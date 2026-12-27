@@ -40,16 +40,18 @@ class ImportContractTest(unittest.TestCase):
             import sys
             sys.path.insert(0, %r)
             import pygoose
+            import pygoose.dbapi
             loaded = [m for m in ("http.client", "ssl", "email.parser") if m in sys.modules]
             print("loaded:" + ",".join(loaded))
-            print("names:" + ",".join(sorted(n for n in ("Flock", "RemoteSession") if hasattr(pygoose, n))))
-            print("has_job:" + str(hasattr(pygoose, "Job")))
+            print("present:" + ",".join(sorted(n for n in ("Job", "dbapi", "read", "Flock") if hasattr(pygoose, n))))
+            removed = ("Database", "RemoteSession", "DatabaseError", "read_parquet", "apilevel", "relation")
+            print("removed:" + ",".join(sorted(n for n in removed if hasattr(pygoose, n))))
         """ % str(SRC))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("loaded:", result.stdout)
-        self.assertEqual(result.stdout.strip().splitlines()[0], "loaded:")
-        self.assertIn("names:Flock,RemoteSession", result.stdout)
-        self.assertIn("has_job:False", result.stdout)
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "loaded:")
+        self.assertEqual(lines[1], "present:Flock,Job,dbapi,read")
+        self.assertEqual(lines[2], "removed:")
 
     def test_unloadable_library_fails_at_import_with_the_path(self):
         missing = Path("/nonexistent/does-not-exist.so")
@@ -75,6 +77,7 @@ class ImportContractTest(unittest.TestCase):
                 import sys
                 sys.path.insert(0, %r)
                 import pygoose
+                assert isinstance(pygoose.__version__, str) and pygoose.__version__
                 print("imported")
             """ % scratch)
         self.assertEqual(result.returncode, 0, result.stderr)

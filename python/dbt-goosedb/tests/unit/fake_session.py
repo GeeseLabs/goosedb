@@ -16,7 +16,7 @@
 
 from types import SimpleNamespace
 
-from pygoose import Cursor
+from pygoose.dbapi import Cursor
 
 WRITE = (("rows_written", "l"), ("files_written", "l"), ("bytes_written", "l"), ("target", "u"))
 
@@ -55,6 +55,8 @@ class Session:
 
     def session(self):
         return self
+
+    fork = session
 
     def cancel(self):
         self.cancelled += 1

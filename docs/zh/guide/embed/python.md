@@ -23,7 +23,7 @@ python3 -m pip install --pre pygoose
 
 ### 一次性查询、参数绑定与结果消费
 
-`pygoose.sql(...)` 直接在私有 `:memory:` 实例上执行查询并返回单遍流式 `QueryResult`。调用 `.show()`、`.format_table()` 或在 Jupyter Notebook 中直接渲染 HTML 表格时，已预览的批次会保留在流前缀中，不会消耗后续结果；之后仍可继续调用 `.fetchall()`、`.to_pylist()`、`.to_pydict()` 或零拷贝导出方法：
+`pygoose.sql(...)` 直接在私有 `:memory:` 会话上执行查询并返回单遍流式 `QueryResult`。调用 `.show()`、`.format_table()` 或在 Jupyter Notebook 中直接渲染 HTML 表格时，已预览的批次会保留在流前缀中，不会消耗后续结果；之后仍可继续调用 `.fetchall()`、`.to_pylist()`、`.to_pydict()` 或零拷贝导出方法：
 
 ```python
 from decimal import Decimal
@@ -34,7 +34,7 @@ res = pygoose.sql("CALL sample_query('tpch', 6)")
 res.show()
 print(res.to_pylist())
 
-# 命名参数（$name）与位置参数（?）均支持数值、Decimal、bytes、日期时间、UUID 与列表
+# 命名参数（$name）与位置参数（$1, $2, ...）均支持数值、Decimal、bytes、日期时间、UUID 与列表
 with pygoose.connect() as db:
     out = db.sql(
         """
@@ -50,11 +50,30 @@ with pygoose.connect() as db:
     print(out.to_pydict())
 ```
 
-如需兼容 Python DB-API 2.0（例如配合 `executemany()` 或传统数据库工具），可调用 `db.cursor()` 获取游标。
+如需兼容 Python DB-API 2.0（例如配合 `executemany()`、SQLAlchemy 或传统数据库工具），可调用 `db.cursor()` 获取游标，并从 `pygoose.dbapi` 导入 PEP 249 常量与异常层级（`pygoose.GooseError` 继承自 `pygoose.dbapi.DatabaseError`）。
+
+### 统一惰性 `Relation` 读写
+
+使用 `pygoose.table(name)`、`pygoose.read(source, *, format=None, **options)`（以及会话上的 `db.table`、`db.read`、`db.relation`）可以零依赖构建不可变的惰性查询，自动从路径后缀（含 `.gz`/`.zst`）推断或通过 `format=` 显式指定 Parquet、CSV、TSV、JSON/JSONL 或 `.goose` 格式，并通过 `.write(target, *, format=None, overwrite=True, **options)` 直接落盘：
+
+```python
+import pygoose
+
+top_orders = (
+    pygoose.table("sample.tpch.orders")
+    .filter("o_orderstatus = $status", params={"status": "F"})
+    .group_by("o_orderpriority")
+    .agg(orders="COUNT(*)", revenue="SUM(o_totalprice)")
+    .order_by("revenue DESC")
+    .limit(5)
+)
+top_orders.show()
+top_orders.write("./top_orders.parquet")
+```
 
 ### 与 Arrow、Polars 和 pandas 交换数据
 
-运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)`（已废弃别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
+运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)` 持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
 
 ```python
 import polars as pl
@@ -86,18 +105,18 @@ with pygoose.connect(read_only=True) as db:
 
 导入时，Arrow 字典编码列保留原始语义，嵌套 `List`/`Struct`/`Map` 自动映射为 GooseDB `Variant`，时间戳统一归一化为 UTC 微秒。
 
-## 显式 `Database` / `Session` 限额与 `apply_workspace`
+## `Session` 限额、派生会话与 `apply_workspace`
 
-向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 Goosefile 文本 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](../../reference/workspace-dsl.md)。
+向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 `Goosefile.toml` 所在目录为基准；直接传入内联 TOML 文本或 Python `dict` 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](../../reference/workspace-dsl.md)。
 
-在服务端或多线程宿主应用中，可通过 `Database`（或 `pygoose.connect(...)`）创建独立的嵌入式引擎实例，再通过 `db.session(...)` 派生多个写时复制（Copy-on-Write）并发会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
+在服务端或多线程宿主应用中，`pygoose.connect(...)` 返回嵌入式 `Session`，可通过 `db.fork(...)`（别名 `db.session(...)`）派生多个写时复制（Copy-on-Write）并发子会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
 
 ```python
 import pygoose
 
 with pygoose.connect(
     "./warehouse.goose",
-    workspace='[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "interactive"',
+    workspace={"defaults": {"catalog": "sample.tpch"}},
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,
     scratch_dir="./goose-scratch",   # 不传则保持零本地磁盘写入
@@ -106,11 +125,11 @@ with pygoose.connect(
     tenant_id="etl",
 ) as db:
     # 注意：apply_workspace 会整体替换当前会话的工作区（而非合并），
-    # 因此如需保留默认 catalog，请在同一份 TOML 中一并声明
-    db.apply_workspace('[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "batch"')
+    # 因此如需保留默认 catalog，请在同一份配置中一并声明
+    db.apply_workspace('[defaults]\ncatalog = "sample.tpch"')
 
     # 派生受限只读子会话：禁止 DDL/DML 写入并强制启用远端非受信工作区安全策略
-    with db.session(
+    with db.fork(
         read_only=True,
         memory_limit_bytes=256 * 1024 * 1024,
         tenant_id="dashboard",
@@ -120,7 +139,7 @@ with pygoose.connect(
 ```
 
 - **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
-- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Goosefile（`Goosefile`）](../../reference/workspace-dsl.md) 与 [缓存、内存预算与外部落盘](../caching-and-spill.md)。
+- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建会话时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Goosefile（`Goosefile`）](../../reference/workspace-dsl.md) 与 [缓存、内存预算与外部落盘](../caching-and-spill.md)。
 
 ## 同一个连接中切换计算位置
 
@@ -157,7 +176,7 @@ with connect() as db:
 
 ## 连接远端集群与 `Job` 剖析属性
 
-向 `pygoose.connect(...)` 传入 `http://` 或 `https://` 地址即可返回 `RemoteSession`（支持 `token`、`workspace`、`tenant_id`、`timeout`、`tls_ca_file` 与自定义 `ssl_context`）。同步调用 `db.sql(...)` 会直接流式拉取 Arrow IPC 结果；调用 `db.submit(...)` 则异步提交查询并返回 `Job` 句柄：
+向 `pygoose.connect(...)` 传入 `http://` 或 `https://` 地址即可返回远端 `Session`（支持 `token`、`workspace`、`tenant_id`、`timeout`、`tls_ca_file` 与自定义 `ssl_context`）。同步调用 `db.sql(...)` 会直接流式拉取 Arrow IPC 结果；调用 `db.submit(...)` 则异步提交查询并返回 `Job` 句柄：
 
 ```python
 import os
@@ -204,4 +223,4 @@ with pygoose.connect(
 | `job.progress()` / `job.wait(timeout=None)` | 立即拉取最新进度字典，或通过受限长轮询等待进入终态 |
 | `job.result()` / `job.cancel()` | 拉取 Arrow IPC `QueryResult` 结果流，或向 Coordinator 发送取消请求 |
 
-本地 `Database` 与 `Session` 同样支持 `db.submit(...)` 在后台线程异步运行查询，保持统一的 `wait()`、`progress()`、`cancel()` 与 `result()` 调用方式。完整符号签名与异常说明请参阅 [Python API 参考 (EN)](../../../reference/clients/python.md)。
+本地嵌入式 `Session` 同样支持 `db.submit(...)` 在后台线程异步运行查询，保持统一的 `wait()`、`progress()`、`cancel()` 与 `result()` 调用方式。完整符号签名与异常说明请参阅 [Python API 参考 (EN)](../../../reference/clients/python.md)。

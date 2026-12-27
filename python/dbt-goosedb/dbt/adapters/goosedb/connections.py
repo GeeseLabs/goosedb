@@ -185,7 +185,7 @@ class GooseDBHandle:
 
     def cursor(self) -> GooseDBCursor:
         if self.closed:
-            raise pygoose.InterfaceError("The GooseDB connection is closed")
+            raise pygoose.dbapi.InterfaceError("The GooseDB connection is closed")
         return GooseDBCursor(self._session.cursor())
 
     def cancel(self) -> None:
@@ -301,7 +301,7 @@ class GooseDBConnectionManager(SQLConnectionManager):
         except Exception as error:
             message = _message(error, self.profile.credentials.token)
             logger.debug(f"GooseDB error: {message}")
-            kind = DbtDatabaseError if isinstance(error, pygoose.Error) else DbtRuntimeError
+            kind = DbtDatabaseError if isinstance(error, pygoose.dbapi.Error) else DbtRuntimeError
             raise kind(message) from error
 
     @classmethod

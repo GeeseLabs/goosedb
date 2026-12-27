@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified Session, Job, GooseError, timeout, progress, and deprecation contracts."""
+"""Unified Session, Job, DB-API, workspace, GooseError, timeout, and progress contracts."""
 
 import os
 import sys
 import unittest
-import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,35 +25,106 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "python" / "src"))
 
 import pygoose as goose
-from pygoose._job import Job
+from pygoose import Job, dbapi
 from pygoose._local_job import LocalJob
 from pygoose._remote import RemoteJob, RemoteSession, _HttpError
 from pygoose.compute import FlockSession
 
 
 class UnifiedContractsTest(unittest.TestCase):
+    def test_dbapi_surface_isolated_from_top_level(self):
+        pep249_exceptions = (
+            "Warning",
+            "Error",
+            "InterfaceError",
+            "DatabaseError",
+            "DataError",
+            "OperationalError",
+            "IntegrityError",
+            "InternalError",
+            "ProgrammingError",
+            "NotSupportedError",
+        )
+        pep249_constants = ("apilevel", "threadsafety", "paramstyle")
+        for name in (*pep249_exceptions, *pep249_constants):
+            self.assertFalse(hasattr(goose, name), f"top-level pygoose should not expose {name}")
+            self.assertTrue(hasattr(dbapi, name), f"pygoose.dbapi must expose {name}")
+
+        self.assertEqual(dbapi.apilevel, "2.0")
+        self.assertEqual(dbapi.threadsafety, 1)
+        self.assertEqual(dbapi.paramstyle, "numeric_dollar")
+        self.assertTrue(issubclass(goose.GooseError, dbapi.DatabaseError))
+        self.assertTrue(issubclass(dbapi.DatabaseError, dbapi.Error))
+        self.assertTrue(issubclass(dbapi.InterfaceError, dbapi.Error))
+        self.assertTrue(issubclass(dbapi.ProgrammingError, dbapi.DatabaseError))
+        self.assertTrue(issubclass(dbapi.NotSupportedError, dbapi.DatabaseError))
+        self.assertIs(dbapi.GooseError, goose.GooseError)
+        self.assertEqual(dir(dbapi), sorted(dbapi.__all__))
+
+        # Catching dbapi.DatabaseError must catch GooseError.
+        try:
+            raise goose.GooseError("boom", code="invalid_sql")
+        except dbapi.DatabaseError as caught:
+            self.assertIsInstance(caught, goose.GooseError)
+            self.assertEqual(caught.code, "invalid_sql")
+
     def test_session_and_job_hierarchy(self):
         self.assertTrue(issubclass(RemoteSession, goose.Session))
         self.assertTrue(issubclass(FlockSession, goose.Session))
         self.assertTrue(issubclass(LocalJob, Job))
         self.assertTrue(issubclass(RemoteJob, Job))
 
-        remote = goose.connect("http://127.0.0.1:8080")
+        remote = goose.connect("http://127.0.0.1:8080", token="secret-token")
         self.addCleanup(remote.close)
         self.assertIsInstance(remote, goose.Session)
         self.assertIsInstance(remote, RemoteSession)
+        self.assertNotIn("secret-token", repr(remote))
+        self.assertFalse(hasattr(remote, "import_arrow_stream"))
+        forked_remote = remote.fork(read_only=True)
+        self.assertIsInstance(forked_remote, goose.Session)
+        self.assertTrue(forked_remote.read_only)
+        forked_remote.close()
 
         flock_session = goose.connect("flock://demo", compute={"demo": remote})
         self.addCleanup(flock_session.close)
         self.assertIsInstance(flock_session, goose.Session)
         self.assertIsInstance(flock_session, FlockSession)
+        self.assertIn("FlockSession", repr(flock_session))
         self.assertIsNone(flock_session.tenant_id)
-        with self.assertRaises(goose.NotSupportedError):
+        self.assertFalse(hasattr(flock_session, "import_arrow_stream"))
+        forked_flock = flock_session.fork(read_only=True)
+        self.assertIsInstance(forked_flock, goose.Session)
+        self.assertTrue(forked_flock.read_only)
+        forked_flock.close()
+        with self.assertRaises(dbapi.NotSupportedError):
             flock_session.apply_workspace({})
-        with self.assertRaises(goose.NotSupportedError):
+        with self.assertRaises(dbapi.NotSupportedError):
             flock_session.register("t", object())
-        with self.assertRaises(goose.NotSupportedError):
-            flock_session.import_arrow_stream("t", object())
+
+    def test_workspace_dict_validation_and_remote_handling(self):
+        remote = goose.connect(
+            "http://127.0.0.1:8080",
+            workspace={"defaults": {"catalog": "sample.tpch"}},
+        )
+        self.addCleanup(remote.close)
+        self.assertEqual(remote._workspace, {"defaults": {"catalog": "sample.tpch"}})
+
+        for bad in (
+            {"defaults": {"catalog": "a\x00b"}},
+            {"a\x00b": {}},
+            {"defaults": {"x": float("nan")}},
+            {"defaults": {"x": float("inf")}},
+            {"dsl": "[defaults]", "base_dir": "/tmp"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                goose.connect("http://127.0.0.1:8080", workspace=bad)
+        cyclic = {}
+        cyclic["self"] = cyclic
+        with self.assertRaisesRegex(ValueError, "Circular"):
+            goose.connect("http://127.0.0.1:8080", workspace=cyclic)
+        for bad_type in (123, ["defaults"], {"defaults": object()}, {1: "a"}, {None: {}}, {True: {}}, {"defaults": {1: "x"}}):
+            with self.subTest(bad_type=bad_type), self.assertRaises(TypeError):
+                goose.connect("http://127.0.0.1:8080", workspace=bad_type)
 
     def test_remote_error_envelope_fields_preserved(self):
         http_err = _HttpError(
@@ -72,6 +142,7 @@ class UnifiedContractsTest(unittest.TestCase):
             },
         )
         self.assertIsInstance(http_err, goose.GooseError)
+        self.assertIsInstance(http_err, dbapi.DatabaseError)
         self.assertEqual(http_err.code, "invalid_sql")
         self.assertEqual(http_err.category, "user")
         self.assertEqual(http_err.hint, "Did you mean 'bar'?")
@@ -127,8 +198,7 @@ class UnifiedContractsTest(unittest.TestCase):
     def test_progress_maps_u64_max_remaining_table_bytes_to_none(self):
         if goose._ffi.find_library_path() is None:
             self.skipTest("Native library not built")
-        with goose.connect() as db:
-            sess = db._default
+        with goose.connect() as sess:
             orig = sess._lib.goose_session_progress
 
             def fake_progress(handle, out_ptr):
@@ -137,38 +207,113 @@ class UnifiedContractsTest(unittest.TestCase):
                 return status
 
             with patch.object(sess._lib, "goose_session_progress", side_effect=fake_progress):
-                self.assertIsNone(db.progress()["remaining_table_bytes"])
+                self.assertIsNone(sess.progress()["remaining_table_bytes"])
 
-    def test_embedded_progress_timeout_wait_and_deprecation(self):
+    def test_embedded_session_fork_workspace_dict_timeout_and_register(self):
         if goose._ffi.find_library_path() is None:
             self.skipTest("Native library not built")
-        with goose.connect() as db:
-            self.assertIsInstance(db._default, goose.Session)
-            progress = db.progress()
+        # Direct dict workspace on connect() and apply_workspace().
+        with goose.connect(workspace={"defaults": {"catalog": "sample.tpch"}}) as sess:
+            self.assertIsInstance(sess, goose.Session)
+            self.assertFalse(hasattr(sess, "import_arrow_stream"))
+            self.assertEqual(sess.sql("SELECT COUNT(*) FROM region").fetchone(), (5,))
+
+            progress = sess.progress()
             self.assertNotEqual(progress["remaining_table_bytes"], (1 << 64) - 1)
 
             # Valid positive timeout succeeds on fast query.
-            self.assertEqual(db.sql("SELECT 42 AS n", timeout=5.0).fetchone(), (42,))
+            self.assertEqual(sess.sql("SELECT 42 AS n", timeout=5.0).fetchone(), (42,))
             for bad in (0, -0.5, float("nan"), float("inf")):
                 with self.assertRaises(ValueError):
-                    db.sql("SELECT 1", timeout=bad)
+                    sess.sql("SELECT 1", timeout=bad)
             with self.assertRaises(TypeError):
-                db.sql("SELECT 1", timeout=True)
+                sess.sql("SELECT 1", timeout=True)
 
             # LocalJob.wait() raises GooseError on failure (parity with RemoteJob.wait()).
-            failed_job = db.submit("SELECT * FROM definitely_missing_table")
-            with self.assertRaises(goose.GooseError) as err_ctx:
+            failed_job = sess.submit("SELECT * FROM definitely_missing_table")
+            self.assertIsInstance(failed_job, Job)
+            with self.assertRaises(dbapi.DatabaseError) as err_ctx:
                 failed_job.wait(5)
+            self.assertIsInstance(err_ctx.exception, goose.GooseError)
             self.assertEqual(failed_job.state, "FAILED")
             self.assertEqual(err_ctx.exception.job_id, failed_job.job_id)
             self.assertIsNotNone(err_ctx.exception.code)
 
-            # import_arrow_stream emits DeprecationWarning and delegates to register().
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always", DeprecationWarning)
-                db.import_arrow_stream("dep_tbl", goose.sql("SELECT 7 AS v"))
-            self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught))
-            self.assertEqual(db.sql("SELECT v FROM dep_tbl").fetchone(), (7,))
+            # register() replaces removed import_arrow_stream().
+            sess.register("reg_tbl", goose.sql("SELECT 7 AS v"))
+            self.assertEqual(sess.sql("SELECT v FROM reg_tbl").fetchone(), (7,))
+
+            # fork() and session() create isolated child sessions sharing the database.
+            with sess.fork(read_only=True) as child:
+                self.assertIsInstance(child, goose.Session)
+                self.assertTrue(child.read_only)
+                child.apply_workspace({"defaults": {"catalog": "sample.tpch"}})
+                self.assertEqual(child.sql("SELECT COUNT(*) FROM nation").fetchone(), (25,))
+                with self.assertRaises(goose.GooseError):
+                    child.sql("CREATE TEMP TABLE blocked AS SELECT 1")
+
+        # dbapi.connect() opens the same Session interface with PEP 249 cursor.
+        with dbapi.connect() as conn, conn.cursor() as cur:
+            self.assertIsInstance(conn, goose.Session)
+            cur.execute("SELECT $1 + 1", [41])
+            self.assertEqual(cur.fetchone(), (42,))
+
+    def test_concurrent_close_waits_for_borrow_before_releasing_database(self):
+        if goose._ffi.find_library_path() is None:
+            self.skipTest("Native library not built")
+        import threading
+
+        sess = goose.connect()
+        db = sess._db
+        close_order = []
+        orig_session_close = sess._close_native
+        orig_db_close = db._close_native
+        borrow_entered = threading.Event()
+        release_borrow = threading.Event()
+        first_close_waiting = threading.Event()
+
+        def tracked_session_close(handle):
+            close_order.append("session_close")
+            return orig_session_close(handle)
+
+        def tracked_db_close(handle):
+            close_order.append("db_close")
+            return orig_db_close(handle)
+
+        sess._close_native = tracked_session_close
+        db._close_native = tracked_db_close
+        orig_cancel = sess._cancel_native
+
+        def notify_waiting(handle):
+            first_close_waiting.set()
+            return orig_cancel(handle)
+
+        sess._cancel_native = notify_waiting
+
+        def hold_borrow():
+            with sess._borrow():
+                borrow_entered.set()
+                self.assertTrue(release_borrow.wait(5))
+
+        borrower = threading.Thread(target=hold_borrow)
+        borrower.start()
+        try:
+            self.assertTrue(borrow_entered.wait(5))
+            closer_a = threading.Thread(target=sess.close)
+            closer_a.start()
+            self.assertTrue(first_close_waiting.wait(5))
+            # Concurrent close() must return without prematurely closing the backing _Database.
+            sess.close()
+            self.assertEqual(close_order, [])
+            self.assertIsNotNone(db._handle)
+            release_borrow.set()
+            closer_a.join(5)
+            borrower.join(5)
+        finally:
+            release_borrow.set()
+            borrower.join(5)
+        self.assertEqual(close_order, ["session_close", "db_close"])
+        self.assertIsNone(db._handle)
 
 
 if __name__ == "__main__":

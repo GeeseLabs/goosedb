@@ -25,6 +25,7 @@ except ModuleNotFoundError as error:
     raise SkipTest("Install pytest and pygoose[sqlalchemy]") from error
 
 import pygoose
+from pygoose._remote import RemoteSession
 from pygoose.sqlalchemy import GooseDBDialect
 
 
@@ -39,6 +40,7 @@ from pygoose.sqlalchemy import GooseDBDialect
 def test_entry_points(url, uri, options):
     engine = sa.create_engine(url)
     assert isinstance(engine.dialect, GooseDBDialect)
+    assert engine.dialect.import_dbapi() is pygoose.dbapi
     assert engine.dialect.create_connect_args(engine.url) == ([uri], options)
 
 
@@ -83,7 +85,7 @@ def test_cursor_and_inspection():
         ],
     }
     engine = sa.create_engine("goosedb://db")
-    with patch.object(pygoose.RemoteSession, "sql", side_effect=lambda q, p: Result(results[q])) as sql:
+    with patch.object(RemoteSession, "sql", side_effect=lambda q, p: Result(results[q])) as sql:
         with engine.begin() as conn:
             assert conn.execute(sa.text("SELECT :a + :b"), {"b": 4, "a": 3}).scalar_one() == 7
             sql.assert_called_once_with("SELECT $1 + $2", (3, 4))
