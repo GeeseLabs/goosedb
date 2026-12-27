@@ -175,6 +175,7 @@ impl ControlPlane {
     pub(super) fn authorize_write_origin(
         &self,
         origin: &goose_ir::WriteOriginWire,
+        is_maintenance: bool,
     ) -> exn::Result<(), ControlError> {
         use goose_ir::WriteOriginWire;
         // Anonymous deployments also use the operator principal.
@@ -191,9 +192,12 @@ impl ControlPlane {
                         "Managed owner must be nonblank, at most 128 characters and contain no control characters"
                     ));
                 }
+                let authorized_scope = self.principal.scopes.contains("query:write")
+                    || (is_maintenance && self.principal.scopes.contains("query:maintain"));
                 if admin
+                    || (!authenticated && authorized_scope)
                     || (authenticated
-                        && self.principal.scopes.contains("query:write")
+                        && authorized_scope
                         && self
                             .principal
                             .roles
@@ -201,9 +205,12 @@ impl ControlPlane {
                 {
                     return Ok(());
                 }
-                exn::bail!(ControlError::access_denied(
+                let message = if is_maintenance {
+                    "Managed maintenance requires query:maintain or query:write and the matching managed-writer role"
+                } else {
                     "Managed writes require query:write and the matching managed-writer role"
-                ))
+                };
+                exn::bail!(ControlError::access_denied(message))
             }
             WriteOriginWire::Override if admin => Ok(()),
             WriteOriginWire::Override => exn::bail!(ControlError::access_denied(

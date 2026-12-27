@@ -90,7 +90,14 @@ impl ControlPlane {
         let control = self.clone();
         spawn_blocking(move || {
             let busy = || control.is_draining() || control.cluster.active_queries() > 0;
-            if busy() {
+            if busy()
+                || control.jobs.options.read_only
+                || control
+                    .catalog_context()
+                    .catalog
+                    .read_session()
+                    .is_read_only()
+            {
                 return;
             }
             let _budget = goose_vector::ScanByteBudget::current()
@@ -100,13 +107,55 @@ impl ControlPlane {
                 if busy() {
                     break;
                 }
-                if table.kind == TableKind::Iceberg
-                    && table.pinned_snapshot_id().is_none()
-                    && let Ok(report) = control.catalog_maintenance(&table.name)
-                    && report.compaction_recommended
-                    && !busy()
-                    && let Err(error) =
-                        control.optimize_table(&table.name, &OptimizeOptions::default())
+                if !matches!(table.kind, TableKind::Iceberg | TableKind::IcebergRest)
+                    || table.pinned_snapshot_id().is_some()
+                {
+                    continue;
+                }
+                let Ok(resolved) = control.resolve_catalog_table(&table.name) else {
+                    continue;
+                };
+                if resolved.read_only
+                    || resolved.mount_alias.as_deref().is_some_and(|alias| {
+                        control
+                            .operator_runtime()
+                            .mounts()
+                            .get(alias)
+                            .is_some_and(|mount| mount.read_only)
+                    })
+                {
+                    continue;
+                }
+                let managed_by = resolved
+                    .source
+                    .as_deref()
+                    .and_then(|source| {
+                        source
+                            .as_any()
+                            .downcast_ref::<goose_io::IcebergTableSource>()
+                    })
+                    .and_then(|ice| ice.property("goose.managed_by"))
+                    .map(str::trim)
+                    .filter(|owner| !owner.is_empty())
+                    .map(str::to_owned);
+                let Ok(report) = resolved.maintenance() else {
+                    continue;
+                };
+                if !report.compaction_recommended || busy() {
+                    continue;
+                }
+                let mut options = OptimizeOptions {
+                    data: true,
+                    manifests: false,
+                    expire_snapshots: false,
+                    remove_orphans: false,
+                    ..OptimizeOptions::default()
+                };
+                options.data_config.verify_rowset_equivalence = true;
+                if let Some(owner) = managed_by {
+                    options.data_config.write_origin = goose_ir::WriteOriginWire::Managed(owner);
+                }
+                if let Err(error) = control.optimize_table(&table.name, &options)
                     && !control.is_draining()
                 {
                     log::warn!("Auto-compact skipped for '{}': {error}", table.name);
@@ -176,9 +225,9 @@ impl ControlPlane {
             TableKind::Goose | TableKind::Iceberg | TableKind::IcebergRest
                 if table.record.kind != TableKind::Iceberg || table.record.namespace.is_some() =>
             {
-                let target = snapshot
-                    .catalog
-                    .read_session()
+                let mut resolve_session = snapshot.catalog.read_session().fork();
+                resolve_session.set_write_origin(options.data_config.write_origin.clone());
+                let target = resolve_session
                     .resolve_optimize_location(
                         goose_sql::OptimizeKind::Table,
                         Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
