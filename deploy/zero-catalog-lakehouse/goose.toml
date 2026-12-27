@@ -1,0 +1,33 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Multi-principal authentication for the zero-catalog lakehouse demo.
+# Digests match the default demo tokens in docker-compose.yml:
+# - gooseflow: GOOSE_FLOW_TOKEN (default "goose-lakehouse-flow-token")
+# - lakehouse-client: GOOSE_CLIENT_TOKEN (default "goose-lakehouse-client-token")
+# When rotating demo credentials, update these SHA-256 digests or point
+# GOOSE_SERVER_CONFIG_FILE to a custom goose.toml.
+
+[[auth.tokens]]
+roles = ["managed-writer:gooseflow"]
+scopes = ["query:read", "query:write", "query:maintain"]
+sha256 = "3d7757915a6a2406265c6608531f935def8d2c861652f2bee8a350f6f4dfe3a5"
+subject = "gooseflow"
+tenant = "gooseflow"
+
+[[auth.tokens]]
+scopes = ["query:read", "query:write"]
+sha256 = "89faa1f874a3f8065fe3707ac93f8afc9416662febd5b160230ed63ae48c4459"
+subject = "lakehouse-client"
+tenant = "default"

@@ -248,8 +248,20 @@ impl JobManager {
         control: &ControlPlane,
         req: &'a JobRequest,
     ) -> exn::Result<(goose_sql::BoundSql<'a>, Vec<bool>), ControlError> {
-        control.authorize_write_origin(&req.write_origin)?;
-        let bound = bind_params_mapped(&req.sql, &req.params)?;
+        let bound = bind_params_mapped(&req.sql, &req.params);
+        let is_maintenance = bound.as_ref().is_ok_and(|bound| {
+            let statements = bound.statements();
+            !statements.is_empty()
+                && statements.iter().all(|&(_, statement)| {
+                    goose_sql::validate_read_only_sql(statement).is_err()
+                        && matches!(
+                            goose_sql::parse_context_sql(statement),
+                            Ok(Some(goose_sql::ContextStatement::Optimize { .. }))
+                        )
+                })
+        });
+        control.authorize_write_origin(&req.write_origin, is_maintenance)?;
+        let bound = bound?;
         let statements = bound.statements();
         if statements.is_empty() {
             exn::bail!(ControlError::invalid_sql("SQL is empty"));

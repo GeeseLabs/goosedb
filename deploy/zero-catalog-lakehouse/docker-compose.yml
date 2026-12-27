@@ -96,10 +96,22 @@ services:
     depends_on: [postberg]
     environment:
       <<: *env
-      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
-    command: ["serve", "--workspace", "/etc/goose/Goosefile.toml", "--allow-local-paths", "--scratch-dir", "/scratch", "--http", "0.0.0.0:8080"]
+    command:
+      [
+        "serve",
+        "--config",
+        "/etc/goose/goose.toml",
+        "--workspace",
+        "/etc/goose/Goosefile.toml",
+        "--allow-local-paths",
+        "--scratch-dir",
+        "/scratch",
+        "--http",
+        "0.0.0.0:8080",
+      ]
     volumes:
       - *config
+      - "${GOOSE_SERVER_CONFIG_FILE:-./goose.toml}:/etc/goose/goose.toml:ro"
       - lakehouse-warehouse:/warehouse
       - goose-scratch:/scratch
     ports:
@@ -122,8 +134,9 @@ services:
     restart: on-failure
     environment:
       <<: *env
-      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
+      GOOSE_TOKEN: "${GOOSE_FLOW_TOKEN:-goose-lakehouse-flow-token}"
       GOOSE_CONNECT: http://goose:8080
+      GOOSE_ENDPOINT: http://goose:8080
     command: ["up", "/etc/gooseflow/models.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
     volumes:
       - *config
@@ -137,8 +150,9 @@ services:
     depends_on: [gooseflow]
     environment:
       <<: *env
-      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
+      GOOSE_TOKEN: "${GOOSE_FLOW_TOKEN:-goose-lakehouse-flow-token}"
       GOOSE_CONNECT: http://goose:8080
+      GOOSE_ENDPOINT: http://goose:8080
     command: ["up", "/etc/gooseflow/views.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
     volumes:
       - *config

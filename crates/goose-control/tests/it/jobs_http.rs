@@ -3342,7 +3342,7 @@ async fn notebook_describe_records_the_views_physical_sources() {
 async fn sql_views_managed_origin() {
     let anonymous = TestHttpServer::start(ControlPlane::new(Default::default())).await;
     for path in ["/api/v1/query", "/api/v1/jobs"] {
-        for origin in [json!({"managed":"team"}), json!("override")] {
+        for (origin, expected) in [(json!({"managed":"team"}), 200), (json!("override"), 403)] {
             let (status, page) = call(
                 &anonymous.url(),
                 "POST",
@@ -3350,7 +3350,7 @@ async fn sql_views_managed_origin() {
                 Some(json!({"sql":"SELECT 1","write_origin":origin})),
             )
             .await;
-            assert_eq!(status, 403, "{page}");
+            assert_eq!(status, expected, "{page}");
         }
     }
     assert_eq!(

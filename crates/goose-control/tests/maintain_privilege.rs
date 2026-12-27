@@ -41,6 +41,7 @@ use goose_io::auth::StaticTokens;
 use goose_io::policy::LocationGrant;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
+use goose_ir::WriteOriginWire;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -59,7 +60,17 @@ async fn submit_and_wait(
     control: &ControlPlane,
     sql: &str,
 ) -> exn::Result<goose_control::JobRecord, goose_control::ControlError> {
-    let mut job = control.jobs.submit(control.clone(), JobRequest::sql(sql))?;
+    submit_with_origin_and_wait(control, sql, WriteOriginWire::Adhoc).await
+}
+
+async fn submit_with_origin_and_wait(
+    control: &ControlPlane,
+    sql: &str,
+    write_origin: WriteOriginWire,
+) -> exn::Result<goose_control::JobRecord, goose_control::ControlError> {
+    let mut req = JobRequest::sql(sql);
+    req.write_origin = write_origin;
+    let mut job = control.jobs.submit(control.clone(), req)?;
     while !job.state.terminal() {
         job = control
             .jobs
@@ -68,6 +79,64 @@ async fn submit_and_wait(
             .expect("job should exist");
     }
     Ok(job)
+}
+
+async fn http_post_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: &str,
+    token: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let auth_header = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let status: u16 = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+fn seed_managed_iceberg_table(
+    warehouse: &std::path::Path,
+    catalog: &str,
+    namespace: &str,
+    table: &str,
+    owner: &str,
+    rows: &[(i32, &str)],
+) {
+    let mut ctx = SessionContext::new().with_location_policy(LocationPolicy::default());
+    ctx.set_write_origin(WriteOriginWire::Managed(owner.to_owned()));
+    let spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n[catalogs.{catalog}]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
+        warehouse.display()
+    ))
+    .unwrap();
+    ctx.apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE SCHEMA IF NOT EXISTS {catalog}.{namespace}"
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE {catalog}.{namespace}.{table} (id INT, tag VARCHAR) USING ICEBERG WITH ('goose.managed_by' = '{owner}')"
+    ))
+    .unwrap();
+    for (id, tag) in rows {
+        ctx.execute_etl_sql(&format!(
+            "INSERT INTO {catalog}.{namespace}.{table} VALUES ({id}, '{tag}')"
+        ))
+        .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -608,4 +677,561 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
     );
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintain_scope_with_managed_writer_role_compacts_owned_table_and_blocks_dml_and_foreign_owners()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let curated_wh = dir.path().join("curated");
+    let foreign_wh = dir.path().join("foreign");
+    std::fs::create_dir_all(&curated_wh).unwrap();
+    std::fs::create_dir_all(&foreign_wh).unwrap();
+
+    seed_managed_iceberg_table(
+        &curated_wh,
+        "curated",
+        "default",
+        "clean_orders",
+        "gooseflow",
+        &[(1, "a"), (2, "b")],
+    );
+    seed_managed_iceberg_table(
+        &foreign_wh,
+        "foreign",
+        "public",
+        "raw_orders",
+        "postberg",
+        &[(10, "p1"), (20, "p2")],
+    );
+
+    let mut tokens = StaticTokens::default();
+    tokens
+        .add(
+            "gf-maint-tok",
+            make_principal(
+                "gf-maint",
+                &["managed-writer:gooseflow"],
+                &["query:maintain"],
+            ),
+        )
+        .unwrap();
+    tokens
+        .add(
+            "gf-maint-read-tok",
+            make_principal(
+                "gf-maint-read",
+                &["managed-writer:gooseflow"],
+                &["query:read", "query:maintain"],
+            ),
+        )
+        .unwrap();
+    tokens
+        .add(
+            "maint-no-role-tok",
+            make_principal("maint-no-role", &[], &["query:maintain"]),
+        )
+        .unwrap();
+    tokens
+        .add(
+            "client-tok",
+            make_principal("lakehouse-client", &[], &["query:read", "query:write"]),
+        )
+        .unwrap();
+    tokens
+        .add("reader-tok", make_principal("reader", &[], &["query:read"]))
+        .unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 2,
+        allowed_local_roots: vec![dir.path().to_path_buf()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(100)),
+        JobOptions {
+            authenticator: Some(Authenticator::Static(tokens)),
+            ..JobOptions::default()
+        },
+    )
+    .unwrap();
+
+    let spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n\
+         [catalogs.curated]\n\
+         type = \"iceberg\"\n\
+         uri = '{}'\n\
+         read_only = false\n\
+         [catalogs.foreign]\n\
+         type = \"iceberg\"\n\
+         uri = '{}'\n\
+         read_only = false\n",
+        curated_wh.display(),
+        foreign_wh.display(),
+    ))
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+
+    let before = control
+        .catalog_maintenance("curated.default.clean_orders")
+        .unwrap();
+    assert_eq!(before.file_count, 2);
+    assert!(before.compaction_recommended);
+
+    let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let task = tokio::spawn(server.serve(guard.watch()));
+
+    // 1. `query:maintain` + `managed-writer:gooseflow` compacts the `gooseflow`-managed table on
+    //    `/api/v1/query` (with rowset equivalence verification forced because caller lacks
+    //    `query:write`).
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders","write_origin":{"managed":"gooseflow"}}"#,
+        Some("gf-maint-tok"),
+    )
+    .await;
+    assert_eq!(status, 200, "managed OPTIMIZE failed: {resp}");
+
+    let after = control
+        .catalog_maintenance("curated.default.clean_orders")
+        .unwrap();
+    assert_eq!(after.file_count, 1, "expected 2 small files compacted to 1");
+    assert_ne!(after.current_snapshot_id, before.current_snapshot_id);
+
+    // Also verify snapshot expiration works under `query:maintain` + `managed-writer:gooseflow`.
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders (DATA = FALSE, EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')","write_origin":{"managed":"gooseflow"}}"#,
+        Some("gf-maint-tok"),
+    )
+    .await;
+    assert_eq!(status, 200, "managed EXPIRE SNAPSHOTS failed: {resp}");
+
+    // 2. Logical DML, DDL, and mixed OPTIMIZE+DML scripts remain 403 for `query:maintain`-only.
+    for denied_sql in [
+        "INSERT INTO curated.default.clean_orders VALUES (3, 'c')",
+        "DELETE FROM curated.default.clean_orders WHERE id = 1",
+        "CREATE TABLE curated.default.pwn (id INT)",
+        "CREATE VIEW curated.default.v AS SELECT 1",
+        "DROP TABLE curated.default.clean_orders",
+        "OPTIMIZE TABLE curated.default.clean_orders; INSERT INTO curated.default.clean_orders VALUES (4, 'd')",
+    ] {
+        let body = serde_json::json!({
+            "sql": denied_sql,
+            "write_origin": {"managed": "gooseflow"},
+        })
+        .to_string();
+        for path in ["/api/v1/query", "/api/v1/jobs"] {
+            let (status, resp) = http_post_json(addr, path, &body, Some("gf-maint-tok")).await;
+            assert_eq!(
+                status, 403,
+                "expected 403 on {path} for {denied_sql}, got {resp}"
+            );
+        }
+    }
+
+    // 3. Statement-kind defense-in-depth: a principal with `query:read` + `query:maintain` +
+    //    `managed-writer:gooseflow` (no `query:write`) is rejected with 403 when sending
+    //    `Managed("gooseflow")` on non-maintenance SQL (SELECT or CREATE VIEW), while OPTIMIZE
+    //    succeeds.
+    for denied_sql in ["SELECT 1", "CREATE VIEW curated.default.v AS SELECT 1"] {
+        let body = serde_json::json!({
+            "sql": denied_sql,
+            "write_origin": {"managed": "gooseflow"},
+        })
+        .to_string();
+        let (status, resp) =
+            http_post_json(addr, "/api/v1/jobs", &body, Some("gf-maint-read-tok")).await;
+        assert_eq!(
+            status, 403,
+            "non-maintenance Managed request without query:write must be 403 for {denied_sql}: {resp}"
+        );
+    }
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders","write_origin":{"managed":"gooseflow"}}"#,
+        Some("gf-maint-read-tok"),
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+
+    // 4. Foreign-owner protection: `gooseflow` maintainer cannot compact a `postberg`-managed table
+    //    (even on a writable catalog) with `Managed("gooseflow")`, `Managed("postberg")`, or
+    //    `"override"`, and a maintainer without `managed-writer:gooseflow` is rejected on
+    //    `clean_orders`.
+    for (token, origin, target_table) in [
+        (
+            "gf-maint-tok",
+            serde_json::json!({"managed": "gooseflow"}),
+            "foreign.public.raw_orders",
+        ),
+        (
+            "gf-maint-tok",
+            serde_json::json!({"managed": "postberg"}),
+            "foreign.public.raw_orders",
+        ),
+        (
+            "gf-maint-tok",
+            serde_json::json!("override"),
+            "curated.default.clean_orders",
+        ),
+        (
+            "maint-no-role-tok",
+            serde_json::json!({"managed": "gooseflow"}),
+            "curated.default.clean_orders",
+        ),
+        (
+            "maint-no-role-tok",
+            serde_json::json!("adhoc"),
+            "curated.default.clean_orders",
+        ),
+    ] {
+        let body = serde_json::json!({
+            "sql": format!("OPTIMIZE TABLE {target_table}"),
+            "write_origin": origin,
+        })
+        .to_string();
+        let (status, resp) = http_post_json(addr, "/api/v1/query", &body, Some(token)).await;
+        assert_eq!(
+            status, 403,
+            "expected 403 for token={token} origin={origin} table={target_table}: {resp}"
+        );
+    }
+
+    // 5. Least-privilege ad-hoc client (`query:read` + `query:write`, no `managed-writer:*`, no
+    //    `cluster:admin`) gets 403 on `clean_orders` even when spoofing `write_origin`.
+    for path in ["/api/v1/query", "/api/v1/jobs"] {
+        for spoofed in [
+            serde_json::json!({"managed": "gooseflow"}),
+            serde_json::json!("override"),
+        ] {
+            let body = serde_json::json!({
+                "sql": "INSERT INTO curated.default.clean_orders VALUES (99, 'spoof')",
+                "write_origin": spoofed,
+            })
+            .to_string();
+            let (status, resp) = http_post_json(addr, path, &body, Some("client-tok")).await;
+            assert_eq!(status, 403, "spoofed origin must be 403 on {path}: {resp}");
+        }
+    }
+
+    // 6. Verify rows remain intact after compaction and denied attacks.
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"SELECT id, tag FROM curated.default.clean_orders ORDER BY id"}"#,
+        Some("reader-tok"),
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+    let body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["rows"], serde_json::json!([[1, "a"], [2, "b"]]));
+
+    let foreign_after = control
+        .catalog_maintenance("foreign.public.raw_orders")
+        .unwrap();
+    assert_eq!(foreign_after.file_count, 2);
+
+    shutdown.request_shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_compact_if_idle_compacts_writable_managed_table_and_skips_read_only_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw_wh = dir.path().join("raw");
+    let curated_wh = dir.path().join("curated");
+    std::fs::create_dir_all(&raw_wh).unwrap();
+    std::fs::create_dir_all(&curated_wh).unwrap();
+
+    seed_managed_iceberg_table(
+        &raw_wh,
+        "raw",
+        "public",
+        "orders",
+        "postberg",
+        &[(100, "r1"), (101, "r2")],
+    );
+    seed_managed_iceberg_table(
+        &curated_wh,
+        "curated",
+        "default",
+        "clean_orders",
+        "gooseflow",
+        &[(1, "a"), (2, "b")],
+    );
+
+    let spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n\
+         [catalogs.raw]\n\
+         type = \"iceberg\"\n\
+         uri = '{}'\n\
+         read_only = true\n\
+         [catalogs.curated]\n\
+         type = \"iceberg\"\n\
+         uri = '{}'\n\
+         read_only = false\n",
+        raw_wh.display(),
+        curated_wh.display(),
+    ))
+    .unwrap();
+
+    // 1. Read-only server never auto-compacts even writable catalogs.
+    let ro_control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 2,
+        allowed_local_roots: vec![dir.path().to_path_buf()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(16)),
+        JobOptions {
+            read_only: true,
+            ..JobOptions::default()
+        },
+    )
+    .unwrap();
+    ro_control.reload_workspace(None, Some(&spec)).unwrap();
+    ro_control.auto_compact_if_idle().await.unwrap();
+    assert_eq!(
+        ro_control
+            .catalog_maintenance("curated.default.clean_orders")
+            .unwrap()
+            .file_count,
+        2
+    );
+
+    // 2. Writable coordinator auto-compacts `curated.default.clean_orders` (`goose.managed_by =
+    //    gooseflow`) with rowset equivalence and without expiring snapshots, while skipping
+    //    `read_only = true` `raw.public.orders` (`goose.managed_by = postberg`).
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 2,
+        allowed_local_roots: vec![dir.path().to_path_buf()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+
+    let raw_before = control.catalog_maintenance("raw.public.orders").unwrap();
+    let curated_before = control
+        .catalog_maintenance("curated.default.clean_orders")
+        .unwrap();
+    assert_eq!(raw_before.file_count, 2);
+    assert!(raw_before.compaction_recommended);
+    assert_eq!(curated_before.file_count, 2);
+    assert!(curated_before.compaction_recommended);
+
+    control.auto_compact_if_idle().await.unwrap();
+
+    let raw_after = control.catalog_maintenance("raw.public.orders").unwrap();
+    let curated_after = control
+        .catalog_maintenance("curated.default.clean_orders")
+        .unwrap();
+
+    // `raw` (read_only = true, postberg-owned) must remain untouched.
+    assert_eq!(
+        raw_after.current_snapshot_id,
+        raw_before.current_snapshot_id
+    );
+    assert_eq!(raw_after.file_count, 2);
+    assert_eq!(raw_after.snapshots.len(), raw_before.snapshots.len());
+
+    // `curated` (writable, gooseflow-owned) must be physically compacted while keeping all prior
+    // snapshots intact (`expire_snapshots = false`, `remove_orphans = false`).
+    assert_ne!(
+        curated_after.current_snapshot_id,
+        curated_before.current_snapshot_id
+    );
+    assert_eq!(curated_after.file_count, 1);
+    assert_eq!(
+        curated_after.snapshots.len(),
+        curated_before.snapshots.len() + 1
+    );
+
+    // Confirm exact rows and preserved `goose.managed_by = gooseflow` fence after auto-compaction.
+    let rows = control
+        .session_overlay()
+        .execute_sql(
+            "SELECT id, tag FROM curated.default.clean_orders ORDER BY id",
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![serde_json::json!(1), serde_json::json!("a")],
+            vec![serde_json::json!(2), serde_json::json!("b")],
+        ]
+    );
+    let adhoc_err = submit_with_origin_and_wait(
+        &control,
+        "INSERT INTO curated.default.clean_orders VALUES (3, 'c')",
+        WriteOriginWire::Adhoc,
+    )
+    .await
+    .unwrap();
+    assert_eq!(adhoc_err.state, JobState::Failed);
+    assert_eq!(adhoc_err.error_code.as_deref(), Some("access_denied"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_local_server_allows_managed_owner_while_blocking_adhoc_and_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let curated_wh = dir.path().join("curated");
+    std::fs::create_dir_all(&curated_wh).unwrap();
+
+    seed_managed_iceberg_table(
+        &curated_wh,
+        "curated",
+        "default",
+        "clean_orders",
+        "gooseflow",
+        &[(1, "a")],
+    );
+    seed_managed_iceberg_table(
+        &curated_wh,
+        "curated",
+        "default",
+        "raw_orders",
+        "postberg",
+        &[(10, "p1")],
+    );
+
+    // Zero tokens / JWT configured (`requires_auth() == false`): explicit local dev server.
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 2,
+        allowed_local_roots: vec![dir.path().to_path_buf()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(64)), JobOptions::default())
+    .unwrap();
+    assert!(!control.auth_state_for_test().requires_auth());
+
+    let spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n[catalogs.curated]\ntype = \"iceberg\"\nuri = '{}'\nread_only = false\n",
+        curated_wh.display(),
+    ))
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+
+    let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let task = tokio::spawn(server.serve(guard.watch()));
+
+    // 1. Matching `Managed("gooseflow")` write and OPTIMIZE succeed without auth ceremony on both
+    //    `/api/v1/query` and `/api/v1/jobs`.
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"INSERT INTO curated.default.clean_orders VALUES (2, 'b')","write_origin":{"managed":"gooseflow"}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "local Managed INSERT on /query failed: {resp}");
+
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/jobs",
+        r#"{"sql":"INSERT INTO curated.default.clean_orders VALUES (3, 'c')","write_origin":{"managed":"gooseflow"},"wait_ms":10000}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "local Managed INSERT on /jobs failed: {resp}");
+    let job_body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let job_json: serde_json::Value = serde_json::from_str(job_body).unwrap();
+    assert_eq!(job_json["state"], "SUCCEEDED", "{resp}");
+
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"OPTIMIZE TABLE curated.default.clean_orders","write_origin":{"managed":"gooseflow"}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "local Managed OPTIMIZE failed: {resp}");
+
+    // 2. Ad-hoc writes (omitted or explicit `"adhoc"`) still get 403 on `gooseflow`-owned tables.
+    for body in [
+        r#"{"sql":"INSERT INTO curated.default.clean_orders VALUES (99, 'adhoc')"}"#,
+        r#"{"sql":"INSERT INTO curated.default.clean_orders VALUES (99, 'adhoc')","write_origin":"adhoc"}"#,
+        r#"{"sql":"DROP TABLE curated.default.clean_orders"}"#,
+    ] {
+        let (status, resp) = http_post_json(addr, "/api/v1/query", body, None).await;
+        assert_eq!(
+            status, 403,
+            "Adhoc mutation on gooseflow table must be 403: {resp}"
+        );
+    }
+
+    // 3. Mismatched owner (`Managed("gooseflow")` against `postberg`-owned table) stays 403.
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"INSERT INTO curated.default.raw_orders VALUES (20, 'wrong')","write_origin":{"managed":"gooseflow"}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "mismatched Managed owner on local server must be 403: {resp}"
+    );
+
+    // 4. `"override"` still requires authenticated `cluster:admin` (403 on unauthenticated server).
+    for path in ["/api/v1/query", "/api/v1/jobs"] {
+        let (status, resp) = http_post_json(
+            addr,
+            path,
+            r#"{"sql":"INSERT INTO curated.default.clean_orders VALUES (88, 'override')","write_origin":"override"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "unauthenticated override must be 403 on {path}: {resp}"
+        );
+    }
+
+    // 5. Invalid owner name still returns 400.
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"SELECT 1","write_origin":{"managed":"   "}}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "blank managed owner must be 400: {resp}");
+
+    // Confirm exact rows landed (only rows 1, 2, 3).
+    let (status, resp) = http_post_json(
+        addr,
+        "/api/v1/query",
+        r#"{"sql":"SELECT id, tag FROM curated.default.clean_orders ORDER BY id"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+    let body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        parsed["rows"],
+        serde_json::json!([[1, "a"], [2, "b"], [3, "c"]])
+    );
+
+    shutdown.request_shutdown();
+    let _ = task.await;
 }

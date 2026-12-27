@@ -64,8 +64,13 @@ docker compose down
 ```
 
 Use the default credentials only in an isolated demo. The host bindings
-default to loopback. Override `PG_PASSWORD`, `GOOSE_CLIENT_TOKEN`,
-`S3_ACCESS_KEY` and `S3_SECRET_KEY` before first startup.
+default to loopback. GooseDB loads scoped principals from `goose.toml`
+(`gooseflow` with `managed-writer:gooseflow` and `lakehouse-client` with
+ad-hoc read/write only, neither holding `cluster:admin`). Override
+`PG_PASSWORD`, `GOOSE_FLOW_TOKEN`, `GOOSE_CLIENT_TOKEN` (updating the
+corresponding `sha256` digests in `goose.toml` or setting
+`GOOSE_SERVER_CONFIG_FILE`), `S3_ACCESS_KEY` and `S3_SECRET_KEY` before
+first startup.
 `docker compose down` retains data. Only add `-v` to discard the selected
 project's data. When restarting an existing remote S3 (`GOOSE_PROFILE=prod`)
 deployment with retained volumes, bump `[advanced].writer_epoch` in
@@ -88,6 +93,6 @@ ports, uses fresh volumes and removes only those projects and volumes on exit.
 
 1. Check both raw pointers, both curated pointers, the view and ordered results on both backends.
 2. Add a discount column and then widen the amount column. Verify field IDs, a value beyond the 32-bit range, full refresh and subsequent incremental refresh.
-3. Require HTTP 403 for ad hoc inserts and drops on raw and managed tables and for an S3 alias write into the protected raw prefix.
+3. Require HTTP 403 for ad hoc inserts and drops on raw and managed tables (including spoofed `write_origin` values `{"managed": "gooseflow"}` and `"override"` on `/api/v1/query` and `/api/v1/jobs`) and for an S3 alias write into the protected raw prefix.
 4. Stop the table watcher and synchronize two fresh controllers at job submission. Check their shared key, expected snapshot and exact counts and sums.
 5. Replace one successful submission response with HTTP 503 after forwarding the job. Run a fresh tick and check that another tick leaves the snapshot unchanged. This tests a lost acknowledgement, not a storage outage.
