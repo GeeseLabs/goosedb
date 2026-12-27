@@ -240,7 +240,7 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
     assert_eq!(import.rows[0][2], json!("iceberg"));
     assert_eq!(import.rows[1][1], json!(120_000));
     assert!(warehouse.join("lineitem/metadata").is_dir());
-    let (lineitem, _) = control.describe_catalog_table("lineitem").unwrap();
+    let lineitem = control.catalog.get_table("lineitem").unwrap();
     assert_eq!(lineitem.kind, TableKind::Iceberg);
     assert_eq!(lineitem.estimated_rows, Some(120_000));
 
@@ -252,7 +252,7 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
         .unwrap();
     assert_eq!(import.rows[0][4], json!("loaded"));
     assert_eq!(import.rows[0][1], json!(500));
-    let (users, _) = control.describe_catalog_table("users").unwrap();
+    let users = control.catalog.get_table("users").unwrap();
     assert_eq!(users.kind, TableKind::Temp);
 
     let location = dir.join("qualified.goose");
@@ -285,14 +285,21 @@ sf=0.01"#,
         "demo_market.main.instruments",
         "demo_market.default.instruments",
     ] {
-        let (record, _) = control.describe_catalog_table(name).unwrap();
-        assert_eq!(record.kind, TableKind::Sample);
-        assert_eq!(record.location, "sample://market?sf=0.01&seed=42");
-        assert!(record.paths.is_empty());
+        let desc = control
+            .execute_sql(&format!("DESCRIBE {name}"), Some(10))
+            .unwrap();
+        assert!(!desc.rows.is_empty());
     }
+    let sys_tbl = control
+        .execute_sql(
+            "SELECT format, read_only FROM system.tables WHERE catalog_name = 'demo_market' AND table_name = 'instruments'",
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(sys_tbl.rows, vec![vec![json!("sample"), json!(true)]]);
     assert!(
         control
-            .describe_catalog_table("demo_market.other.instruments")
+            .execute_sql("DESCRIBE demo_market.other.instruments", None)
             .is_err()
     );
     let error = control
@@ -328,7 +335,7 @@ fn sample_coordinator_load_after_detaching_virtual_warehouse_uses_temp() {
         )
         .unwrap();
     assert_eq!(import.rows[0][4], json!("loaded"));
-    let (region, _) = session.describe_catalog_table("region").unwrap();
+    let region = session.catalog.get_table("region").unwrap();
     assert_eq!(region.kind, TableKind::Temp);
     assert_eq!(region.estimated_rows, Some(5));
 }
@@ -362,7 +369,8 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
         "{error}"
     );
     assert!(!dir.join("region").exists());
-    assert!(control.describe_catalog_table("region").is_err());
+    assert!(control.catalog.get_table("region").is_none());
+    assert!(control.execute_sql("DESCRIBE region", None).is_err());
 
     let report = control
         .execute_sql(

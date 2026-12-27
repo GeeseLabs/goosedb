@@ -7,21 +7,36 @@ import {
   summarizeRowsToJobColumnStats,
   type BuiltResultQuery,
 } from "./lib/resultQuery.ts";
+import {
+  buildIcebergFilesSummarySql,
+  buildIcebergSnapshotsSql,
+  buildSystemColumnsSql,
+  buildTablePropertiesSql,
+  CATALOG_DISCOVERY_SQL,
+  parseCatalogDiscoveryRows,
+  parseIcebergFilesSummaryRows,
+  parseIcebergSnapshotsRows,
+  parseSystemColumnsRows,
+  parseTablePropertiesRows,
+  type IcebergStorageSummary,
+  type TablePropertyRow,
+} from "./lib/tableSummary.ts";
 import type {
   CatalogView,
   ClusterReloadResponse,
   ClusterResponse,
+  DryRunQueryResponse,
   FieldDto,
   HealthResponse,
   JobColumnStatsResponse,
   JobRecord,
   JobsListResponse,
+  QueryResponse,
   ResultChunkResponse,
   ResultFilterSpec,
   ResultViewQuery,
   StageExecutionMode,
   SqlLocation,
-  TableMaintenanceReport,
   WorkerEntry,
   WorkerSlotsResponse,
 } from "./types";
@@ -295,11 +310,188 @@ export const api = {
       signal,
     });
   },
-  tables(signal?: AbortSignal): Promise<CatalogView> {
-    return requestJson("/api/v1/tables", { signal });
+  async query(
+    body: {
+      sql: string;
+      workspace?: string;
+      max_rows?: number;
+      wait_ms?: number;
+      ephemeral?: boolean;
+      params?: Record<string, unknown>;
+    },
+    signal?: AbortSignal,
+    collectLimit = 25_000,
+  ): Promise<QueryResponse> {
+    const res = await fetch("/api/v1/query", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json", Accept: "application/json" }),
+      body: JSON.stringify(body),
+      signal,
+    });
+    const text = await res.text();
+    if (res.status === 401) {
+      onUnauthorizedHandler?.();
+    }
+    if (!res.ok) throw errorFromResponse(res.status, text);
+    const parsed = parseJsonObject(text);
+    if (parsed === null && text.trim()) {
+      throw new ApiError(res.status, `Expected a JSON response from /api/v1/query (HTTP ${res.status})`);
+    }
+    const payload = (parsed ?? {}) as Partial<QueryResponse>;
+    const jobId = String(payload.job_id ?? "");
+    if (res.status === 202 || (payload.state && !isTerminalJobState(payload.state))) {
+      let job = await api.pollJob(jobId, 500, signal);
+      while (!isTerminalJobState(job.state)) {
+        if (signal?.aborted) {
+          void api.cancelJob(job.job_id).catch(() => {});
+          throw new DOMException("Aborted", "AbortError");
+        }
+        job = await api.pollJob(job.job_id, 500, signal);
+      }
+      if (job.state.toUpperCase() === "FAILED") {
+        const code = job.error_code ?? undefined;
+        throw new ApiError(400, job.error || "Query failed", code, job.sql_location ?? undefined);
+      }
+      if (job.state.toUpperCase() === "CANCELLED") {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const targetRows = Math.min(job.total_rows || 0, collectLimit);
+      const rows: unknown[][] = [];
+      while (rows.length < targetRows) {
+        const page = await api.jobResultRows(
+          job.job_id,
+          rows.length,
+          Math.min(2048, targetRows - rows.length),
+          signal,
+        );
+        if (!page.rows || page.rows.length === 0) break;
+        rows.push(...page.rows);
+      }
+      return {
+        job_id: job.job_id,
+        state: job.state,
+        columns: (job.schema ?? []).map((f) => f.name),
+        types: (job.schema ?? []).map((f) => f.data_type),
+        rows,
+        truncated: (job.total_rows || 0) > rows.length,
+      };
+    }
+
+    const rows = Array.isArray(payload.rows) ? [...payload.rows] : [];
+    const totalRows = payload.stats?.total_rows ?? rows.length;
+    const targetRows = Math.min(totalRows, collectLimit);
+    if (payload.truncated && jobId) {
+      while (rows.length < targetRows) {
+        const page = await api.jobResultRows(
+          jobId,
+          rows.length,
+          Math.min(2048, targetRows - rows.length),
+          signal,
+        );
+        if (!page.rows || page.rows.length === 0) break;
+        rows.push(...page.rows);
+      }
+    }
+    return {
+      job_id: jobId,
+      state: payload.state ?? "SUCCEEDED",
+      columns: Array.isArray(payload.columns) ? payload.columns : [],
+      types: Array.isArray(payload.types) ? payload.types : [],
+      stats: payload.stats,
+      rows,
+      truncated: totalRows > rows.length,
+    };
   },
-  tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
-    return requestJson(`/api/v1/tables/${encodeURIComponent(name)}`, { signal });
+  dryRunQuery(sql: string, workspace?: string, signal?: AbortSignal): Promise<DryRunQueryResponse> {
+    const trimmedWs = workspace?.trim();
+    return requestJson("/api/v1/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        sql,
+        dry_run: true,
+        ...(trimmedWs ? { workspace: trimmedWs } : {}),
+      }),
+      signal,
+    });
+  },
+  async catalog(signal?: AbortSignal): Promise<CatalogView> {
+    const res = await api.query(
+      {
+        sql: CATALOG_DISCOVERY_SQL,
+        ephemeral: true,
+        max_rows: 4096,
+      },
+      signal,
+    );
+    return parseCatalogDiscoveryRows(res.columns, res.rows);
+  },
+  async tableColumns(
+    catalogName: string,
+    schemaName: string,
+    tableName: string,
+    workspace?: string,
+    signal?: AbortSignal,
+  ): Promise<FieldDto[]> {
+    const trimmedWs = workspace?.trim();
+    const res = await api.query(
+      {
+        sql: buildSystemColumnsSql(catalogName, schemaName, tableName),
+        ephemeral: true,
+        ...(trimmedWs ? { workspace: trimmedWs } : {}),
+      },
+      signal,
+    );
+    return parseSystemColumnsRows(res.columns, res.rows);
+  },
+  async tableProperties(
+    catalogName: string,
+    schemaName: string,
+    tableName: string,
+    workspace?: string,
+    signal?: AbortSignal,
+  ): Promise<TablePropertyRow[]> {
+    const trimmedWs = workspace?.trim();
+    const res = await api.query(
+      {
+        sql: buildTablePropertiesSql(catalogName, schemaName, tableName),
+        ephemeral: true,
+        ...(trimmedWs ? { workspace: trimmedWs } : {}),
+      },
+      signal,
+    );
+    return parseTablePropertiesRows(res.columns, res.rows);
+  },
+  async icebergStorageSummary(
+    fq: string,
+    workspace?: string,
+    signal?: AbortSignal,
+  ): Promise<IcebergStorageSummary> {
+    const trimmedWs = workspace?.trim();
+    const [snapsRes, filesRes] = await Promise.all([
+      api.query(
+        {
+          sql: buildIcebergSnapshotsSql(fq, 12),
+          ephemeral: true,
+          ...(trimmedWs ? { workspace: trimmedWs } : {}),
+        },
+        signal,
+      ),
+      api.query(
+        {
+          sql: buildIcebergFilesSummarySql(fq),
+          ephemeral: true,
+          ...(trimmedWs ? { workspace: trimmedWs } : {}),
+        },
+        signal,
+      ),
+    ]);
+    const filesSummary = parseIcebergFilesSummaryRows(filesRes.columns, filesRes.rows);
+    const snapshots = parseIcebergSnapshotsRows(snapsRes.columns, snapsRes.rows);
+    return {
+      ...filesSummary,
+      snapshots,
+    };
   },
   jobs(limit = 1000, signal?: AbortSignal, cursor?: string): Promise<JobsListResponse> {
     return requestJson(`/api/v1/jobs?limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`, { signal });
@@ -492,7 +684,7 @@ export async function pollConsole(signal: AbortSignal) {
   const [health, ready, tables, jobs, cluster] = await Promise.all([
     poll(api.healthz(signal)),
     poll(api.readyz(signal)),
-    poll(api.tables(signal)),
+    poll(api.catalog(signal)),
     poll(api.jobs(200, signal)),
     poll(api.cluster(signal)),
   ]);

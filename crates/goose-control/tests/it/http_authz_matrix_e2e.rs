@@ -71,8 +71,6 @@ async fn route_scope_allowlist() {
             ("DELETE", "/api/v1/jobs/{}", jobs, 200, ""),
             ("POST", "/api/v1/uploads?format=csv", &write, 201, "id\n1\n"),
             ("DELETE", "/api/v1/uploads/{}", &write, 204, ""),
-            ("GET", "/api/v1/tables", &[READ], 200, ""),
-            ("GET", "/api/v1/tables/{}", &[READ], 200, ""),
             ("GET", "/api/v1/cluster", &[ADMIN], 200, ""),
             ("POST", "/api/v1/cluster/reload", &[ADMIN], 409, ""),
             ("GET", "/api/v1/workers/{}", &[ADMIN], 404, ""),
@@ -113,11 +111,15 @@ async fn route_scope_allowlist() {
                 404,
                 "{}",
             ),
+            ("GET", "/api/v1/tables", &[], 404, ""),
+            ("GET", "/api/v1/tables/sample.tpch.region", &[], 404, ""),
             ("GET", "/api/v1/nonexistent", &[], 404, ""),
         ];
         let covered: BTreeSet<_> = cases
             .iter()
-            .filter(|(method, path, ..)| *method != "OPTIONS" && *path != "/api/v1/nonexistent")
+            .filter(|(method, _, allow, status, _)| {
+                *method != "OPTIONS" && !(*status == 404 && allow.is_empty())
+            })
             .map(|&(method, path, ..)| (method, path.split('?').next().unwrap()))
             .collect();
         assert_eq!(covered.len(), routes_for_test().count());
@@ -171,8 +173,6 @@ async fn route_scope_allowlist() {
                 job.as_str()
             } else if pattern.starts_with("/api/v1/uploads/") {
                 &upload
-            } else if pattern.starts_with("/api/v1/tables/") {
-                "sample.tpch.region"
             } else {
                 "missing"
             };
@@ -182,7 +182,7 @@ async fn route_scope_allowlist() {
                     status
                 } else if key.is_none() || scope == "worker" || allow == worker {
                     401
-                } else if path == "/api/v1/nonexistent" {
+                } else if status == 404 && allow.is_empty() {
                     404
                 } else {
                     403
@@ -220,7 +220,7 @@ async fn route_scope_allowlist() {
                             .as_str()
                             .unwrap()
                             .starts_with("Route not found"),
-                        path == "/api/v1/nonexistent",
+                        status == 404 && allow.is_empty(),
                         "{method} {path}"
                     );
                 }
@@ -263,17 +263,29 @@ async fn metadata_permission_does_not_grant_sampling() {
     let control =
         ControlPlane::new(Default::default()).with_table_authorizer(Arc::new(MetadataOnly));
     let server = TestHttpServer::start(control).await;
-    let table = format!("{}/api/v1/tables/telemetry.events", server.url());
-    let description = http_request("GET", &table, None, &[]).await.unwrap();
+    let retired = http_request(
+        "GET",
+        &format!("{}/api/v1/tables/telemetry.events", server.url()),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(retired.status, 404);
+    let description = http_request(
+        "POST",
+        &format!("{}/api/v1/query", server.url()),
+        Some(
+            br#"{"sql":"SELECT column_name, data_type FROM system.columns WHERE catalog_name = 'sample' AND schema_name = 'telemetry' AND table_name = 'events'","ephemeral":true}"#,
+        ),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
     assert_eq!(description.status, 200);
     let metadata: Value = serde_json::from_slice(&description.body).unwrap();
-    let columns = metadata["columns"].as_array().unwrap();
-    assert!(columns.iter().any(|c| c["data_type"] == "VARIANT"));
-    assert!(columns.iter().all(|c| c.get("observed_paths").is_none()));
-    let sample = http_request("GET", &format!("{table}/sample"), None, &[])
-        .await
-        .unwrap();
-    assert_eq!(sample.status, 404);
+    let rows = metadata["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r[1] == "VARIANT"));
     let query = http_request(
         "POST",
         &format!("{}/api/v1/query", server.url()),

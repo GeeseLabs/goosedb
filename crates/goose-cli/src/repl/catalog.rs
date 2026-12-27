@@ -26,6 +26,62 @@ use super::complete::plural;
 use super::complete::starts;
 use super::ident::split_dotted_first;
 
+pub const REMOTE_DISCOVERY_SQL: &str = "\
+SELECT 'catalog' AS kind, catalog_name, '' AS schema_name, '' AS table_name, '' AS column_name, catalog_type AS detail, CAST(0 AS BIGINT) AS ord FROM system.catalogs \
+UNION ALL \
+SELECT 'schema' AS kind, catalog_name, schema_name, '' AS table_name, '' AS column_name, '' AS detail, CAST(0 AS BIGINT) AS ord FROM system.schemas \
+UNION ALL \
+SELECT 'table' AS kind, catalog_name, schema_name, table_name, '' AS column_name, format AS detail, CAST(0 AS BIGINT) AS ord FROM system.tables \
+UNION ALL \
+SELECT 'column' AS kind, catalog_name, schema_name, table_name, column_name, data_type AS detail, ordinal_position AS ord FROM system.columns \
+ORDER BY 1, 2, 3, 4, 7";
+
+fn ident(part: &str) -> String {
+    if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        part.to_owned()
+    } else {
+        format!("\"{}\"", part.replace('"', "\"\""))
+    }
+}
+
+fn format_remote_table_name(
+    catalog_name: &str,
+    catalog_type: Option<&str>,
+    schema_name: &str,
+    table_name: &str,
+) -> (String, String) {
+    let leaf = ident(table_name);
+    if catalog_name.eq_ignore_ascii_case("memory")
+        && (schema_name.is_empty() || schema_name.eq_ignore_ascii_case("default"))
+    {
+        return (leaf.clone(), leaf);
+    }
+    if (schema_name.is_empty() || schema_name.eq_ignore_ascii_case("default"))
+        && !matches!(catalog_type, Some("iceberg" | "iceberg_rest"))
+    {
+        return (format!("{}.{leaf}", ident(catalog_name)), leaf);
+    }
+    if matches!(catalog_type, Some("iceberg" | "iceberg_rest")) {
+        let raw_ns = if schema_name.is_empty() {
+            "default".to_owned()
+        } else {
+            schema_name.replace('.', "\x1f")
+        };
+        return (
+            format!("{}.{}.{leaf}", ident(catalog_name), ident(&raw_ns)),
+            leaf,
+        );
+    }
+    let ns = schema_name
+        .split('.')
+        .map(ident)
+        .collect::<Vec<_>>()
+        .join(".");
+    (format!("{}.{ns}.{leaf}", ident(catalog_name)), leaf)
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct CatalogSnapshot {
     pub(crate) databases: Vec<String>,
@@ -37,20 +93,11 @@ pub struct CatalogSnapshot {
 }
 
 impl CatalogSnapshot {
-    pub(crate) fn catalogs(&self) -> &[String] {
+    pub fn catalogs(&self) -> &[String] {
         &self.databases
     }
 
     pub fn local(session: &goose_dataframe::Session) -> Self {
-        fn ident(part: &str) -> String {
-            if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                part.to_owned()
-            } else {
-                format!("\"{}\"", part.replace('"', "\"\""))
-            }
-        }
         let metadata = session.catalog_metadata();
         let mut short_names = BTreeMap::new();
         let mut entries = Vec::with_capacity(metadata.tables.len());
@@ -83,53 +130,75 @@ impl CatalogSnapshot {
         snapshot
     }
 
-    pub fn remote(view: &Value) -> Self {
-        let databases = view["catalogs"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut tables: BTreeMap<_, _> = BTreeMap::new();
-        let mut typed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for entry in view["tables"].as_array().into_iter().flatten() {
-            let Some(name) = entry["name"].as_str().map(str::to_owned) else {
+    pub fn remote(response: &Value) -> Self {
+        let rows = response["rows"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut catalog_types: BTreeMap<String, String> = BTreeMap::new();
+        let mut databases_set: BTreeSet<String> = BTreeSet::new();
+        for row in rows {
+            let Some(kind) = row.get(0).and_then(Value::as_str) else {
                 continue;
             };
-            let mut cols = Vec::new();
-            let mut col_types = Vec::new();
-            for field in entry["schema_fields"].as_array().into_iter().flatten() {
-                if let Some(fname) = field["name"].as_str() {
-                    cols.push(fname.to_owned());
-                    let dtype = field["data_type"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    col_types.push((fname.to_owned(), dtype));
+            let Some(catalog) = row.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let detail = row.get(5).and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "catalog" => {
+                    catalog_types.insert(catalog.to_owned(), detail.to_owned());
+                    if !catalog.eq_ignore_ascii_case("memory")
+                        && !detail.eq_ignore_ascii_case("memory")
+                    {
+                        databases_set.insert(catalog.to_owned());
+                    }
                 }
-            }
-            typed.insert(name.clone(), col_types);
-            tables.insert(name, cols);
-        }
-        let mut short_names = BTreeMap::new();
-        for name in view["catalogs"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, members)| members.as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(name.to_owned())
-            {
-                entry.insert(Vec::new());
-                short_names.insert(
-                    name.to_owned(),
-                    name.rsplit('.').next().unwrap_or(name).to_owned(),
-                );
+                "schema" if !catalog.eq_ignore_ascii_case("memory") => {
+                    databases_set.insert(catalog.to_owned());
+                }
+                _ => {}
             }
         }
-        let mut snapshot = Self::new(databases, tables);
+
+        let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut typed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut short_names: BTreeMap<String, String> = BTreeMap::new();
+        for row in rows {
+            let Some(kind) = row.get(0).and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(kind, "table" | "column") {
+                continue;
+            }
+            let Some(catalog) = row.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let schema = row.get(2).and_then(Value::as_str).unwrap_or("");
+            let Some(table) = row.get(3).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !catalog.eq_ignore_ascii_case("memory") {
+                databases_set.insert(catalog.to_owned());
+            }
+            let cat_type = catalog_types.get(catalog).map(String::as_str);
+            let (fq, leaf) = format_remote_table_name(catalog, cat_type, schema, table);
+            if kind == "table" {
+                tables.entry(fq.clone()).or_default();
+                typed.entry(fq.clone()).or_default();
+                short_names.insert(fq, leaf);
+            } else if let Some(col) = row.get(4).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let dtype = row
+                    .get(5)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                short_names.entry(fq.clone()).or_insert(leaf);
+                tables.entry(fq.clone()).or_default().push(col.to_owned());
+                typed.entry(fq).or_default().push((col.to_owned(), dtype));
+            }
+        }
+        let mut snapshot = Self::new(databases_set.into_iter().collect(), tables);
         snapshot.column_types_by_table = typed;
         snapshot.short_names = short_names;
         snapshot

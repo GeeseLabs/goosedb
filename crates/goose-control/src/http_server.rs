@@ -15,11 +15,6 @@
 mod admin;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
-pub mod discovery;
-#[cfg(not(feature = "test-utils"))]
-mod discovery;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod jobs;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod jobs;

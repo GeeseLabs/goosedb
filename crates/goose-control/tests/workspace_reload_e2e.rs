@@ -208,10 +208,33 @@ async fn read_only_allows_declarative_cluster_reload_and_enforces_admin_scope() 
     assert_eq!(summary["reloaded"], true);
     assert_eq!(summary["mounts"], 2);
 
-    let (status, _, tables_body) = send_http(addr, "GET", "/api/v1/tables", &admin, None).await;
-    assert_eq!(status, 200);
-    let tables: Value = serde_json::from_str(&tables_body).unwrap();
-    assert!(tables["catalogs"]["beta"].is_array());
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/tables", &admin, None)
+            .await
+            .0,
+        404
+    );
+    let reader = [
+        ("Authorization", "Bearer reader-tok"),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, _, cats_body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &reader,
+        Some(br#"{"sql":"SELECT catalog_name FROM system.catalogs","ephemeral":true}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "{cats_body}");
+    let cats: Value = serde_json::from_str(&cats_body).unwrap();
+    assert!(
+        cats["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[0] == "beta")
+    );
 
     shutdown.request_shutdown();
     let _ = task.await;
@@ -361,10 +384,27 @@ async fn s3_workspace_conditional_load_and_declarative_reload() {
         404
     );
 
-    let (status, _, tables_body) = send_http(addr, "GET", "/api/v1/tables", &[], None).await;
-    assert_eq!(status, 200);
-    let tables: Value = serde_json::from_str(&tables_body).unwrap();
-    assert!(tables["catalogs"]["beta"].is_array());
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/tables", &[], None).await.0,
+        404
+    );
+    let (status, _, cats_body) = send_http(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        Some(br#"{"sql":"SELECT catalog_name FROM system.catalogs","ephemeral":true}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "{cats_body}");
+    let cats: Value = serde_json::from_str(&cats_body).unwrap();
+    assert!(
+        cats["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[0] == "beta")
+    );
     assert_eq!(json!(summary["reloaded"]), json!(true));
 
     shutdown.request_shutdown();

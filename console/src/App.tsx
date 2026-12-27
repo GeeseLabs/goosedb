@@ -90,7 +90,13 @@ function readInitialTabs(): SqlWorksheetTab[] {
   } catch {
     // Ignore.
   }
-  return [{ id: "tab-1", title: "Query 1", sql: "CALL sample_query('tpch', 6);" }];
+  return [
+    {
+      id: "tab-1",
+      title: "Query 1",
+      sql: "SELECT i.sector, COUNT(*) AS trades, ROUND(SUM(t.price * t.qty), 2) AS notional\nFROM sample.market.trades AS t\nJOIN sample.market.instruments AS i ON t.symbol = i.symbol\nGROUP BY i.sector\nORDER BY notional DESC\nLIMIT 25;",
+    },
+  ];
 }
 
 export function App() {

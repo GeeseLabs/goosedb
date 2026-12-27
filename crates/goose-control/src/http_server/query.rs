@@ -63,9 +63,7 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
             "service": "GooseDB", "version": env!("CARGO_PKG_VERSION"), "dialect": "goose",
             "read_only": options.read_only, "dry_run": true,
             "endpoints": {
-                "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs",
-                "tables": "GET /api/v1/tables",
-                "describe": "GET /api/v1/tables/{name}"
+                "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs"
             },
             "limits": {
                 "timeout_ms": options.default_timeout_ms, "max_scan_bytes": options.default_max_scan_bytes,

@@ -78,17 +78,27 @@ async fn test_http_api_and_embedded_console_e2e() {
     let h_json: Value = serde_json::from_slice(&health.body).unwrap();
     assert_eq!(h_json, json!({"status":"ok", "draining":false}));
 
-    // 4. List tables
-    let tbls = http_request("GET", &format!("{base}/api/v1/tables"), None, &[])
+    // 4. List tables via system.tables (retired /api/v1/tables returns 404)
+    let retired_tbls = http_request("GET", &format!("{base}/api/v1/tables"), None, &[])
         .await
         .unwrap();
+    assert_eq!(retired_tbls.status, 404);
+    let tbls = http_request(
+        "POST",
+        &format!("{base}/api/v1/query"),
+        Some(br#"{"sql":"SELECT catalog_name, schema_name, table_name FROM system.tables ORDER BY 1, 2, 3","ephemeral":true}"#),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
     assert_eq!(tbls.status, 200);
     let tbls_json: Value = serde_json::from_slice(&tbls.body).unwrap();
-    assert_eq!(tbls_json["tables"].as_array().unwrap().len(), 2);
+    let rows = tbls_json["rows"].as_array().unwrap();
     assert_eq!(
-        tbls_json["catalogs"]["sample"],
-        json!(bare.catalogs["sample"])
+        rows.iter().filter(|r| r[0] == "sample").count(),
+        bare.catalogs["sample"].len()
     );
+    assert_eq!(rows.iter().filter(|r| r[0] != "sample").count(), 2);
 
     // 5. Dry-run EXPLAIN
     let sql = "SELECT c.c_tier, COUNT(*) AS cnt, SUM(o.o_amount) AS total_amt \
@@ -234,7 +244,7 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
     );
 
     for retired in [
-        "/api/v1/query",
+        "/api/v1/tables",
         "/api/v1/functions",
         "/api/v1/notebooks",
         "/api/v1/workspace",
@@ -306,7 +316,7 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "/api/v1/cluster",
         "/api/v1/cluster/reload",
         "/api/v1/jobs",
-        "/api/v1/tables",
+        "/api/v1/query",
         "btn-cancel-sql",
         "export-jsonl",
         "export-csv",
@@ -321,7 +331,7 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "l2_hits",
         "l2_misses",
         "read_goose('/data/app.goose', 'events')",
-        "information_schema.tables ORDER BY 1, 2, 3",
+        "FROM system.tables",
         "data-template",
         "fragment_attempts",
         "scan_timing",
@@ -352,7 +362,12 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "Console worker actions must use the client-admin API"
     );
 
-    for retired_ep in ["/api/v1/pgo", "/api/v1/telemetry/summary"] {
+    for retired_ep in [
+        "/api/v1/tables",
+        "/api/v1/tables/orders",
+        "/api/v1/pgo",
+        "/api/v1/telemetry/summary",
+    ] {
         let retired = http_request("GET", &format!("{base}{retired_ep}"), None, &[])
             .await
             .unwrap();
@@ -367,7 +382,6 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "/healthz",
         "/readyz",
         "/api/v1/cluster",
-        "/api/v1/tables",
         "/api/v1/jobs?limit=10",
     ] {
         let r = http_request("GET", &format!("{base}{ep}"), None, &[])

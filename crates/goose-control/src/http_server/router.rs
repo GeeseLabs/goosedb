@@ -22,7 +22,6 @@ use super::HttpOut;
 use super::ParsedHttpRequest;
 use super::WORKER_PREFIX;
 use super::admin;
-use super::discovery;
 use super::jobs;
 use super::query;
 use super::uploads;
@@ -44,7 +43,6 @@ enum Route {
     Submit,
     Jobs,
     Upload,
-    Discovery,
     Admin,
     Worker,
 }
@@ -66,8 +64,6 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/api/v1/jobs/{}/results", Route::Jobs),
     ("POST", uploads::PATH, Route::Upload),
     ("DELETE", "/api/v1/uploads/{}", Route::Upload),
-    ("GET", "/api/v1/tables", Route::Discovery),
-    ("GET", "/api/v1/tables/{}", Route::Discovery),
     ("GET", "/api/v1/cluster", Route::Admin),
     ("POST", "/api/v1/cluster/reload", Route::Admin),
     ("GET", "/api/v1/workers/{}", Route::Admin),
@@ -114,7 +110,6 @@ impl Route {
             ]),
             Self::Metrics => Some(&["metrics:read", "cluster:admin"]),
             Self::Query | Self::Submit => Some(&["query:read", "query:maintain", "query:write"]),
-            Self::Discovery => Some(&["query:read"]),
             Self::Upload if read_only => Some(&[]),
             Self::Upload => Some(&["query:write"]),
             Self::Admin => Some(&["cluster:admin"]),
@@ -486,9 +481,6 @@ async fn route_authorized_request(
             return req
                 .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"));
         }
-        if !admin && (req.path == "/api/v1/tables" || req.path.starts_with("/api/v1/tables/")) {
-            return req.api_error(&ControlError::access_denied("Requires cluster:admin"));
-        }
         return unknown_route(&req);
     };
     if let Some(scopes) = route.scopes(options.read_only)
@@ -589,40 +581,31 @@ async fn route_authorized_request(
         scoped.principal = std::sync::Arc::new(principal);
         scoped
     };
-    let response = if route == Route::Discovery {
-        let Some(discovery) = discovery::Route::parse(&req) else {
-            return unknown_route(&req);
-        };
-        discovery.respond(&req, request_control()).await
-    } else {
-        match (req.method.as_str(), req.path.as_str()) {
-            _ if route == Route::Upload => uploads::route(&req, request_control(), upload).await,
-            _ if route == Route::Query => {
-                query::run(&req, &request_control(), tenant.clone(), started_ns).await
-            }
-            _ if matches!(route, Route::Submit | Route::Jobs) => {
-                let scoped = request_control();
-                jobs::route(
-                    &req,
-                    &scoped,
-                    tenant.clone(),
-                    if admin {
-                        explicit_tenant
-                    } else {
-                        Some(tenant.id())
-                    },
-                )
-                .await
-            }
-            ("POST", "/api/v1/cluster/reload") => admin::cluster_reload(&req, control).await,
-            ("GET", "/api/v1/cluster") => admin::cluster_status(control),
-            ("POST", "/api/v1/internal/worker/register") => {
-                admin::register_worker(&req, control).await
-            }
-            ("POST", "/api/v1/internal/worker/heartbeat") => admin::worker_heartbeat(&req, control),
-            ("POST", path) if internal => admin::worker_drain_or_undrain(path, &req, control),
-            _ => unknown_route(&req),
+    let response = match (req.method.as_str(), req.path.as_str()) {
+        _ if route == Route::Upload => uploads::route(&req, request_control(), upload).await,
+        _ if route == Route::Query => {
+            query::run(&req, &request_control(), tenant.clone(), started_ns).await
         }
+        _ if matches!(route, Route::Submit | Route::Jobs) => {
+            let scoped = request_control();
+            jobs::route(
+                &req,
+                &scoped,
+                tenant.clone(),
+                if admin {
+                    explicit_tenant
+                } else {
+                    Some(tenant.id())
+                },
+            )
+            .await
+        }
+        ("POST", "/api/v1/cluster/reload") => admin::cluster_reload(&req, control).await,
+        ("GET", "/api/v1/cluster") => admin::cluster_status(control),
+        ("POST", "/api/v1/internal/worker/register") => admin::register_worker(&req, control).await,
+        ("POST", "/api/v1/internal/worker/heartbeat") => admin::worker_heartbeat(&req, control),
+        ("POST", path) if internal => admin::worker_drain_or_undrain(path, &req, control),
+        _ => unknown_route(&req),
     };
     if matches!(response.status, 401 | 403) {
         let reason = if response.status == 401 {

@@ -502,33 +502,73 @@ read_only=false"#
     assert_eq!(q_json["rows"][0][0], 48);
     assert_eq!(q_json["pruned_files"], 1);
 
-    let tables = http_request("GET", &format!("{base}/api/v1/tables"), None, &[])
+    let retired_tables = http_request("GET", &format!("{base}/api/v1/tables"), None, &[])
         .await
         .unwrap();
-    assert_eq!(tables.status, 200);
-    clean(std::str::from_utf8(&tables.body).unwrap());
-    clean(&format!("{:?}", discovered.tables));
-    worker.stop();
+    assert_eq!(retired_tables.status, 404);
 
-    // Check maintenance diagnostics endpoint
-    let maint = http_request(
-        "GET",
-        &format!("{base}/api/v1/tables/remote.analytics%1Fevents_db.events"),
-        None,
-        &[],
+    let sys_tables = http_request(
+        "POST",
+        &format!("{base}/api/v1/query"),
+        Some(br#"{"sql":"SELECT catalog_name, schema_name, table_name, format FROM system.tables","ephemeral":true}"#),
+        &[("Content-Type", "application/json")],
     )
     .await
     .unwrap();
-    assert_eq!(maint.status, 200);
-    let m_json: Value = serde_json::from_slice(&maint.body).unwrap();
-    assert_eq!(m_json["table_name"], "remote.analytics.events_db.events");
-    assert_eq!(m_json["format"], "iceberg_rest");
-    assert_eq!(m_json["file_count"], 2);
-    assert_eq!(m_json["small_file_count"], 2);
-    assert_eq!(m_json["delete_file_count"], 1);
-    assert_eq!(m_json["compaction_recommended"], true);
-    assert!(m_json["current_snapshot_id"].as_i64().is_some());
-    assert!(!m_json["snapshots"].as_array().unwrap().is_empty());
+    assert_eq!(sys_tables.status, 200);
+    clean(std::str::from_utf8(&sys_tables.body).unwrap());
+    clean(&format!("{:?}", discovered.tables));
+    worker.stop();
+
+    // Check Iceberg files & snapshots via SQL metadata functions (no /api/v1/tables/{name} REST
+    // endpoint).
+    let files_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/query"),
+        Some(
+            serde_json::to_vec(&json!({
+                "sql": "SELECT COUNT(*) FILTER (WHERE content = 0), COUNT(*) FILTER (WHERE content <> 0) FROM iceberg_files('remote.analytics\x1fevents_db.events')",
+                "ephemeral": true
+            }))
+            .unwrap()
+            .as_slice(),
+        ),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        files_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&files_resp.body)
+    );
+    let f_json: Value = serde_json::from_slice(&files_resp.body).unwrap();
+    assert_eq!(f_json["rows"], json!([[2, 1]]));
+
+    let snaps_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/query"),
+        Some(
+            serde_json::to_vec(&json!({
+                "sql": "SELECT snapshot_id FROM iceberg_snapshots('remote.analytics\x1fevents_db.events') ORDER BY committed_at DESC",
+                "ephemeral": true
+            }))
+            .unwrap()
+            .as_slice(),
+        ),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        snaps_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&snaps_resp.body)
+    );
+    let s_json: Value = serde_json::from_slice(&snaps_resp.body).unwrap();
+    assert!(!s_json["rows"].as_array().unwrap().is_empty());
 
     http_server.stop().await;
 }
@@ -686,19 +726,26 @@ async fn test_etl_copy_ctas_insert_iceberg_v3_http_cluster() {
         .cluster
         .set_scale_out_threshold_bytes(16 * 1024 * 1024);
 
-    // Maintenance report reflects Iceberg format_version = 3 and 2 snapshots!
-    let maint = http_request(
-        "GET",
-        &format!("{base}/api/v1/tables/enriched_ice"),
-        None,
-        &[],
+    // Catalog record & iceberg_snapshots reflect Iceberg format_version = 3 and 2 snapshots!
+    assert_eq!(
+        control
+            .catalog
+            .get_table("enriched_ice")
+            .unwrap()
+            .format_version,
+        Some(3)
+    );
+    let snaps = http_request(
+        "POST",
+        &format!("{base}/api/v1/query"),
+        Some(br#"{"sql":"SELECT snapshot_id FROM iceberg_snapshots('enriched_ice')","ephemeral":true}"#),
+        &[("Content-Type", "application/json")],
     )
     .await
     .unwrap();
-    assert_eq!(maint.status, 200);
-    let m_json: Value = serde_json::from_slice(&maint.body).unwrap();
-    assert_eq!(m_json["format_version"], 3);
-    assert_eq!(m_json["snapshots"].as_array().unwrap().len(), 2);
+    assert_eq!(snaps.status, 200);
+    let s_json: Value = serde_json::from_slice(&snaps.body).unwrap();
+    assert_eq!(s_json["rows"].as_array().unwrap().len(), 2);
 
     // 3. CTAS Parquet with Hive PARTITION BY + INSERT OVERWRITE
     let part_dir = dir.join("orders_part");
@@ -1149,12 +1196,19 @@ fn unified_catalog_and_prepare_sql_fast_path() {
         .register_parquet("orders", vec![orders.clone()])
         .unwrap();
 
-    // 1. Unified catalog: maintenance_report downcasts ParquetTableSource via TableSource::as_any()
-    //    and SessionContext::sink_target stays consistent with ControlCatalog.
-    let report = control.catalog.maintenance_report("orders").unwrap();
-    assert_eq!(report.format, "parquet");
-    assert_eq!(report.file_count, 1);
-    assert_eq!(report.total_rows, 600);
+    // 1. Unified catalog: ControlCatalog registration exposes Parquet metadata & system.tables
+    //    format, and SessionContext::sink_target stays consistent with ControlCatalog.
+    let record = control.catalog.get_table("orders").unwrap();
+    assert_eq!(record.kind, goose_control::TableKind::Parquet);
+    assert_eq!(record.paths.len(), 1);
+    assert_eq!(record.estimated_rows, Some(600));
+    let sys_fmt = control
+        .execute_sql(
+            "SELECT format FROM system.tables WHERE table_name = 'orders'",
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(sys_fmt.rows, vec![vec![json!("parquet")]]);
     {
         use goose_sql::SchemaProvider;
         let session = control.catalog.read_session();

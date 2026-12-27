@@ -97,59 +97,65 @@ export interface FieldDto {
   nullable: boolean;
 }
 
+export interface CatalogEntry {
+  catalog_name: string;
+  catalog_type: string;
+  read_only: boolean;
+}
+
+export interface SchemaEntry {
+  catalog_name: string;
+  schema_name: string;
+}
+
 export interface TableRecord {
   name: string;
+  catalog_name: string;
+  schema_name: string;
+  table_name: string;
+  table_type: string;
+  format: string;
   kind: string;
-  location: string | null;
-  paths: string[];
-  partition_by: string[];
-  namespace: string | null;
-  snapshot_id: number | null;
-  format_version?: number | null;
-  estimated_rows: number | null;
-  estimated_bytes: number | null;
+  read_only: boolean;
   schema_fields: FieldDto[];
 }
 
 export interface CatalogView {
+  catalogs: CatalogEntry[];
+  schemas: SchemaEntry[];
   tables: TableRecord[];
-  catalogs: Record<string, string[]>;
 }
 
-export interface IcebergSnapshotDto {
-  snapshot_id: number;
-  timestamp_ms: number;
-  operation?: string | null;
-  summary?: Record<string, string>;
+export interface QueryResponse {
+  job_id: string;
+  state: string;
+  columns: string[];
+  types: string[];
+  stats?: {
+    elapsed_ms: number;
+    rows_scanned: number;
+    bytes_scanned: number;
+    total_rows: number;
+    result_cache_hit?: boolean;
+  };
+  rows: unknown[][];
+  truncated: boolean;
+  next?: {
+    method: string;
+    url: string;
+    wait_ms?: number;
+    headers?: Record<string, string>;
+  };
 }
 
-export interface FileDiagnosticDto {
-  path: string;
-  size_bytes: number;
-  row_count?: number | null;
-  row_group_count?: number | null;
-}
-
-export interface TableMaintenanceReport {
-  table: TableRecord;
-  table_name: string;
-  format: string;
-  format_version?: number | null;
-  location: string;
-  file_count: number;
-  total_bytes: number;
-  total_rows: number;
-  total_row_groups: number;
-  avg_file_size_bytes: number;
-  avg_row_group_rows: number;
-  small_file_count: number;
-  small_file_threshold_bytes: number;
-  delete_file_count: number;
-  compaction_recommended: boolean;
-  compaction_reason: string;
-  current_snapshot_id?: number | null;
-  snapshots: IcebergSnapshotDto[];
-  files: FileDiagnosticDto[];
+export interface DryRunQueryResponse {
+  dry_run: true;
+  schema: { name: string; type: string }[];
+  read_only: boolean;
+  estimated_scan_bytes: number | null;
+  estimated_rows: number | null;
+  plan_summary: string;
+  default_stage_execution_mode?: string;
 }
 
 export interface ScanTimingDto {

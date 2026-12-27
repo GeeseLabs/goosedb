@@ -48,10 +48,20 @@ fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
             server_attempts.fetch_add(1, Ordering::SeqCst);
             let ok = server_respond_ok.load(Ordering::SeqCst);
             tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf).await;
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    head.starts_with("POST /api/v1/query "),
+                    "expected ephemeral POST /api/v1/query, got: {head}"
+                );
                 if ok {
-                    let body = r#"{"catalogs":{"c1":{}},"tables":[{"name":"c1.orders","schema_fields":[{"name":"id"}]}]}"#;
+                    assert!(head.contains("\"ephemeral\":true"), "{head}");
+                    assert!(head.contains("system.catalogs"), "{head}");
+                    assert!(head.contains("system.schemas"), "{head}");
+                    assert!(head.contains("system.tables"), "{head}");
+                    assert!(head.contains("system.columns"), "{head}");
+                    let body = r#"{"job_id":"job_cat_1","state":"SUCCEEDED","columns":["kind","catalog_name","schema_name","table_name","column_name","detail","ord"],"types":["VARCHAR","VARCHAR","VARCHAR","VARCHAR","VARCHAR","VARCHAR","BIGINT"],"rows":[["catalog","c1","","","","directory",0],["schema","c1","default","","","",0],["table","c1","default","orders","","parquet",0],["column","c1","default","orders","id","BIGINT",1]],"truncated":false}"#;
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -100,6 +110,7 @@ fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
         let _ctx = t2.enter();
         let snap = cache.snapshot();
         assert_eq!(snap.tables, ["c1.orders"]);
+        assert_eq!(snap.columns_by_table["c1.orders"], ["id"]);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         // Subsequent calls hit the warm cache without issuing a request.
         assert_eq!(cache.snapshot().tables, ["c1.orders"]);

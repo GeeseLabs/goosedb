@@ -35,6 +35,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub(crate) use catalog::CatalogSnapshot;
+pub(crate) use catalog::REMOTE_DISCOVERY_SQL;
 use goose_control::split_sql_prefix;
 use goose_control::split_sql_statement_ranges;
 pub(crate) use history::path as history_path;

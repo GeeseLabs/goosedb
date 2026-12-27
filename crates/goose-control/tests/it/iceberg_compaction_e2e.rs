@@ -297,11 +297,27 @@ async fn local_iceberg_workspace_allows_queries_and_table_inspection() {
                 assert_eq!(body["rows"], json!([[42]]));
             }
         }
-        let url = format!("{}/api/v1/tables/lake.sales.events", server.url());
-        let report = http_request("GET", &url, None, &[]).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
-        assert_eq!(report.status, 200, "{body}");
-        assert_eq!(body["format"], "iceberg");
+        let retired = http_request(
+            "GET",
+            &format!("{}/api/v1/tables/lake.sales.events", server.url()),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(retired.status, 404);
+        let fmt_resp = goose_control::http_post_json(
+            &query,
+            &json!({
+                "sql": "SELECT format FROM system.tables WHERE catalog_name = 'lake' AND schema_name = 'sales' AND table_name = 'events'",
+                "ephemeral": true
+            }),
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&fmt_resp.body).unwrap();
+        assert_eq!(fmt_resp.status, 200, "{body}");
+        assert_eq!(body["rows"], json!([["iceberg"]]));
         server.stop().await;
     }
 }
