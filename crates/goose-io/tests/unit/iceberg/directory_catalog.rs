@@ -310,6 +310,121 @@ fn independent_processes_compare_the_same_revision() {
     store.delete(key).unwrap();
     assert!(store.get_with_etag(key).unwrap().is_none());
 }
+
+#[test]
+fn concurrent_readers_and_cas_writers_never_fail_persist() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let store = LocalFsCasStore::new(root.to_str().unwrap(), Default::default()).unwrap();
+    let path = root.join("pointer");
+    let key = path.to_str().unwrap();
+    let ConditionalWrite::Written { etag: initial } =
+        store.put_if_not_exists(key, b"rev-0").unwrap()
+    else {
+        panic!("initial write must succeed");
+    };
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Hammer lockless readers while writers repeatedly replace the same pointer file,
+        // exercising transient sharing/access-denied retry paths on Windows cleanly.
+        for _ in 0..2 {
+            let root_str = root.to_str().unwrap().to_owned();
+            let key_str = key.to_owned();
+            let done_ref = &done;
+            s.spawn(move || {
+                let reader = LocalFsCasStore::new(&root_str, Default::default()).unwrap();
+                while !done_ref.load(Ordering::Acquire) {
+                    let obj = reader.get_with_etag(&key_str).unwrap().unwrap();
+                    assert!(obj.bytes.starts_with(b"rev-"));
+                }
+            });
+        }
+        let mut etag = initial;
+        for rev in 1..=32u32 {
+            let payload = format!("rev-{rev}");
+            let ConditionalWrite::Written { etag: next } =
+                store.put_if_match(key, &etag, payload.as_bytes()).unwrap()
+            else {
+                panic!("sequential CAS update rev-{rev} must succeed");
+            };
+            etag = next;
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert_eq!(store.get_with_etag(key).unwrap().unwrap().bytes, b"rev-32");
+}
+
+#[test]
+fn windows_transient_retry_recovers_and_preserves_state() {
+    use std::io::ErrorKind;
+
+    use goose_io::iceberg::s3_cas_catalog::is_transient_windows_fs_error;
+    use goose_io::iceberg::s3_cas_catalog::retry_windows_transient_op;
+
+    let mut sleeps = 0usize;
+    let result = retry_windows_transient_op(
+        0usize,
+        |attempt| match attempt {
+            0 => Err((
+                attempt + 1,
+                std::io::Error::new(ErrorKind::PermissionDenied, "access denied"),
+            )),
+            1 => Err((attempt + 1, std::io::Error::from_raw_os_error(5))),
+            2 => Err((attempt + 1, std::io::Error::from_raw_os_error(32))),
+            n => Ok(n),
+        },
+        is_transient_windows_fs_error,
+        |_| sleeps += 1,
+    )
+    .unwrap();
+    assert_eq!(result, 3);
+    assert_eq!(sleeps, 3);
+}
+
+#[test]
+fn windows_transient_retry_fails_immediately_and_caps_attempts() {
+    use std::io::ErrorKind;
+
+    use goose_io::iceberg::s3_cas_catalog::WINDOWS_FS_RETRY_DELAYS_MS;
+    use goose_io::iceberg::s3_cas_catalog::is_transient_windows_fs_error;
+    use goose_io::iceberg::s3_cas_catalog::retry_windows_transient_op;
+
+    let mut sleeps = 0usize;
+    let err = retry_windows_transient_op(
+        (),
+        |()| -> Result<(), ((), std::io::Error)> {
+            Err(((), std::io::Error::new(ErrorKind::AlreadyExists, "exists")))
+        },
+        is_transient_windows_fs_error,
+        |_| sleeps += 1,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(sleeps, 0);
+
+    let mut attempts = 0usize;
+    let err = retry_windows_transient_op(
+        (),
+        |()| -> Result<(), ((), std::io::Error)> {
+            attempts += 1;
+            Err((
+                (),
+                std::io::Error::new(ErrorKind::PermissionDenied, "still locked"),
+            ))
+        },
+        is_transient_windows_fs_error,
+        |_| sleeps += 1,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(sleeps, WINDOWS_FS_RETRY_DELAYS_MS.len());
+    assert_eq!(attempts, WINDOWS_FS_RETRY_DELAYS_MS.len() + 1);
+}
+
 #[test]
 fn abandoned_stage_does_not_replace_pointer_or_appear_in_listing() {
     const CHILD: &str = "GOOSE_TEST_CRASH_BEFORE_RENAME";

@@ -399,8 +399,128 @@ fn etag(bytes: &[u8]) -> String {
         })
 }
 
+/// Retries transient Windows file-sharing/access denials (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32) that occur when another process, concurrent reader, or file
+/// scanner briefly holds a handle during atomic `MoveFileExW` replacement, deletion, or reads.
+#[cfg(any(windows, feature = "test-utils"))]
+pub fn is_transient_windows_fs_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(any(windows, feature = "test-utils"))]
+pub const WINDOWS_FS_RETRY_DELAYS_MS: &[u64] = &[
+    1, 2, 4, 8, 12, 16, 20, 25, 25, 25, 25, 25, 25, 50, 50, 50, 50, 50, 50, 50,
+];
+
+#[cfg(any(windows, feature = "test-utils"))]
+pub fn retry_windows_transient_op<T, E, State>(
+    mut state: State,
+    mut op: impl FnMut(State) -> Result<T, (State, E)>,
+    is_transient: impl Fn(&E) -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<T, E> {
+    for &delay_ms in WINDOWS_FS_RETRY_DELAYS_MS {
+        match op(state) {
+            Ok(val) => return Ok(val),
+            Err((next, err)) if is_transient(&err) => {
+                state = next;
+                sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err((_, err)) => return Err(err),
+        }
+    }
+    op(state).map_err(|(_, err)| err)
+}
+
+#[cfg(windows)]
+fn windows_retry_sleep(delay: std::time::Duration) {
+    std::thread::sleep(delay);
+}
+
+fn persist_temp_file(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        if replace {
+            tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+        } else {
+            tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
+        }
+    }
+    #[cfg(windows)]
+    {
+        retry_windows_transient_op(
+            tmp,
+            |current| {
+                let res = if replace {
+                    current.persist(path)
+                } else {
+                    current.persist_noclobber(path)
+                };
+                match res {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err((e.file, e.error)),
+                }
+            },
+            is_transient_windows_fs_error,
+            windows_retry_sleep,
+        )
+    }
+}
+
+fn read_bytes_resilient(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+    #[cfg(windows)]
+    {
+        retry_windows_transient_op(
+            (),
+            |()| fs::read(path).map_err(|e| ((), e)),
+            is_transient_windows_fs_error,
+            windows_retry_sleep,
+        )
+    }
+}
+
+fn remove_file_resilient(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        retry_windows_transient_op(
+            (),
+            |()| fs::remove_file(path).map_err(|e| ((), e)),
+            is_transient_windows_fs_error,
+            windows_retry_sleep,
+        )
+    }
+}
+
+fn metadata_resilient(path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(not(windows))]
+    {
+        fs::metadata(path)
+    }
+    #[cfg(windows)]
+    {
+        retry_windows_transient_op(
+            (),
+            |()| fs::metadata(path).map_err(|e| ((), e)),
+            is_transient_windows_fs_error,
+            windows_retry_sleep,
+        )
+    }
+}
+
 fn read(path: &Path) -> anyhow::Result<Option<VersionedObject>> {
-    match fs::read(path) {
+    match read_bytes_resilient(path) {
         Ok(bytes) => Ok(Some(VersionedObject {
             etag: etag(&bytes),
             bytes,
@@ -525,16 +645,20 @@ impl LocalFsCasStore {
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             if expected.is_some() {
-                tmp.persist(&path)?;
-            } else if let Err(e) = tmp.persist_noclobber(&path) {
-                if e.error.kind() == ErrorKind::AlreadyExists {
+                persist_temp_file(tmp, &path, true).with_context(|| {
+                    format!("failed to persist temporary file to {}", path.display())
+                })?;
+            } else if let Err(e) = persist_temp_file(tmp, &path, false) {
+                if e.kind() == ErrorKind::AlreadyExists {
                     return Ok(ConditionalWrite::PreconditionFailed);
                 }
-                return Err(e.into());
+                return Err(e).with_context(|| {
+                    format!("failed to persist temporary file to {}", path.display())
+                });
             }
             etag(bytes)
         } else if let Some(obj) = current {
-            fs::remove_file(&path)?;
+            remove_file_resilient(&path)?;
             obj.etag
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
@@ -551,7 +675,7 @@ impl ObjectIO for LocalFsCasStore {
 
     fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
         let path = self.path(key)?;
-        fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
+        read_bytes_resilient(&path).with_context(|| format!("Failed to read {}", path.display()))
     }
 
     fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -595,7 +719,7 @@ impl ObjectIO for LocalFsCasStore {
 impl CasObjectStore for LocalFsCasStore {
     fn exists(&self, key: &str) -> Result<bool, S3CasError> {
         let path = self.path(key).map_err(S3CasError::from)?;
-        match fs::metadata(&path) {
+        match metadata_resilient(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(S3CasError::Operation(e.to_string())),

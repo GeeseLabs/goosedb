@@ -389,6 +389,12 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
     ),
     ("crates/goose-io/src/iceberg/rest_client.rs", 2, 0, 0),
+    (
+        "crates/goose-io/src/iceberg/s3_cas_catalog/store.rs",
+        1,
+        0,
+        0,
+    ),
     ("crates/goose-io/src/object_store.rs", 2, 0, 3),
     ("crates/goose-io/src/object_store/local.rs", 2, 0, 0),
     ("crates/goose-io/src/object_store/meta_pipeline.rs", 0, 0, 2),
