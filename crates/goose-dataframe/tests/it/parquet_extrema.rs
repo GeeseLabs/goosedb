@@ -12,23 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Ungrouped MIN/MAX over Parquet answered from footer statistics.
+//! Ungrouped MIN/MAX over Parquet files with NULLs, NaN, signed extremes and no rows.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 use goose_dataframe::SessionContext;
-use goose_exec::ExecutionProfile;
-use goose_exec::ExecutionProfileNode;
-use goose_io::BoxFuture;
-use goose_io::IoError;
-use goose_io::LocalFileStore;
-use goose_io::LocalPathPolicy;
-use goose_io::ObjectStore;
-use goose_io::ObjectStoreScanOptions;
-use goose_io::ParquetTableSource;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -110,39 +98,16 @@ fn session(dir: &TestDir) -> SessionContext {
     ctx
 }
 
-fn collect_witnesses<'a>(node: &'a ExecutionProfileNode, out: &mut Vec<&'a ExecutionProfileNode>) {
-    if node.operator.contains("[extrema from metadata]") {
-        out.push(node);
-    }
-    for child in &node.children {
-        collect_witnesses(child, out);
-    }
-}
-
-fn witnesses(profile: &ExecutionProfile) -> usize {
-    let mut out = Vec::new();
-    collect_witnesses(profile.root.as_ref().unwrap(), &mut out);
-    out.len()
-}
-
-fn bytes_scanned(profile: &ExecutionProfile) -> u64 {
-    profile
-        .root
-        .as_ref()
-        .unwrap()
-        .sum_metric(|n| n.metrics.bytes_scanned)
-}
-
-fn query(ctx: &SessionContext, sql: &str) -> (Vec<Vec<ScalarValue>>, ExecutionProfile) {
-    let (batches, profile) = run_sql_with_profile(ctx, sql).unwrap();
-    (collect_rows(&batches), profile)
+fn query(ctx: &SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
+    let (batches, _) = run_sql_with_profile(ctx, sql).unwrap();
+    collect_rows(&batches)
 }
 
 #[test]
-fn parquet_min_max_reads_no_data_page() {
+fn parquet_min_max_spans_files_nulls_and_signed_extremes() {
     let dir = TestDir::new("parquet-extrema");
     let ctx = session(&dir);
-    let (rows, profile) = query(
+    let rows = query(
         &ctx,
         "SELECT min(seq), max(seq), min(day), max(day), max(ts), min(late), max(late), \
          min(blank), max(blank) FROM logs",
@@ -162,20 +127,16 @@ fn parquet_min_max_reads_no_data_page() {
             ScalarValue::Null(DataType::Int64),
         ]]
     );
-    assert_eq!(witnesses(&profile), 1);
-    assert_eq!(bytes_scanned(&profile), 0);
 
-    let (rows, profile) = query(&ctx, "SELECT min(seq), max(seq) FROM empty");
+    let rows = query(&ctx, "SELECT min(seq), max(seq) FROM empty");
     assert_eq!(rows, [vec![ScalarValue::Null(DataType::Int64); 2]]);
-    assert_eq!(witnesses(&profile), 1);
-    assert_eq!(bytes_scanned(&profile), 0);
 }
 
 #[test]
-fn parquet_scalar_subquery_max_reads_no_data_page_for_the_subquery() {
+fn parquet_scalar_subquery_max_selects_its_row() {
     let dir = TestDir::new("parquet-extrema-dmax");
     let ctx = session(&dir);
-    let (rows, profile) = query(
+    let rows = query(
         &ctx,
         "SELECT seq, day FROM logs WHERE seq = (SELECT max(seq) FROM logs)",
     );
@@ -186,11 +147,10 @@ fn parquet_scalar_subquery_max_reads_no_data_page_for_the_subquery() {
             ScalarValue::Date32(3_000)
         ]]
     );
-    assert_eq!(witnesses(&profile), 1);
 }
 
 #[test]
-fn parquet_min_max_scans_without_a_complete_proof() {
+fn parquet_min_max_honors_filters_distinct_and_nan() {
     let dir = TestDir::new("parquet-extrema-fallback");
     let ctx = session(&dir);
     for (sql, expected) in [
@@ -208,94 +168,12 @@ fn parquet_min_max_scans_without_a_complete_proof() {
         ),
         ("SELECT min(ratio) FROM logs", ScalarValue::Float64(0.0)),
     ] {
-        let (rows, profile) = query(&ctx, sql);
+        let rows = query(&ctx, sql);
         assert_eq!(rows, [vec![expected]], "{sql}");
-        assert_eq!(witnesses(&profile), 0, "{sql}");
-        assert!(bytes_scanned(&profile) > 0, "{sql}");
     }
     // NaN sorts above every number, yet floating statistics omit it.
-    let (rows, profile) = query(&ctx, "SELECT max(ratio) FROM logs");
+    let rows = query(&ctx, "SELECT max(ratio) FROM logs");
     assert!(
         matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [ScalarValue::Float64(v)] if v.is_nan()))
     );
-    assert_eq!(witnesses(&profile), 0);
-}
-
-/// Local files behind an object store that counts reads of the data region.
-struct CountingStore {
-    inner: LocalFileStore,
-    data_end: u64,
-    data_reads: AtomicUsize,
-}
-
-impl ObjectStore for CountingStore {
-    fn schedules_reads(&self) -> bool {
-        true
-    }
-
-    fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
-        self.inner.file_len(key)
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        len: usize,
-    ) -> BoxFuture<'a, exn::Result<goose_io::object_store::Bytes, IoError>> {
-        if start < self.data_end {
-            self.data_reads.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.get_range(key, start, len)
-    }
-}
-
-/// Moves the footer 64 KiB past the data pages, so the footer read on open cannot
-/// also fetch them. Returns where the data region ends.
-fn pad_footer(path: &std::path::Path) -> u64 {
-    let mut bytes = std::fs::read(path).unwrap();
-    let end = bytes.len();
-    let metadata_len = u32::from_le_bytes(bytes[end - 8..end - 4].try_into().unwrap()) as usize;
-    let footer = bytes.split_off(end - metadata_len - 8);
-    let data_end = bytes.len() as u64;
-    bytes.resize(bytes.len() + 64 * 1024, 0);
-    bytes.extend(footer);
-    std::fs::write(path, bytes).unwrap();
-    data_end
-}
-
-#[test]
-fn parquet_min_max_from_an_object_store_reads_only_the_footer() {
-    let dir = TestDir::new("parquet-extrema-store");
-    let path = write_logs(&dir).swap_remove(0);
-    let store = Arc::new(CountingStore {
-        inner: LocalFileStore::with_policy(LocalPathPolicy::default()),
-        data_end: pad_footer(&path),
-        data_reads: AtomicUsize::new(0),
-    });
-    let source = ParquetTableSource::open_with_object_store(
-        "logs",
-        vec![path],
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-        ObjectStoreScanOptions::default(),
-    )
-    .unwrap();
-    let mut ctx = SessionContext::new();
-    ctx.register_table("logs", Arc::new(source));
-
-    let (rows, profile) = query(&ctx, "SELECT min(seq), max(day) FROM logs");
-    assert_eq!(
-        rows,
-        [vec![
-            ScalarValue::Int64(i64::MIN),
-            ScalarValue::Date32(i32::try_from(ROWS_PER_FILE).unwrap() - 6_001),
-        ]]
-    );
-    assert_eq!(witnesses(&profile), 1);
-    assert_eq!(store.data_reads.load(Ordering::Relaxed), 0);
-
-    // The same store does fetch data pages for a scan.
-    let (_, profile) = query(&ctx, "SELECT sum(seq) FROM logs WHERE seq > 0");
-    assert_eq!(witnesses(&profile), 0);
-    assert!(store.data_reads.load(Ordering::Relaxed) > 0);
 }

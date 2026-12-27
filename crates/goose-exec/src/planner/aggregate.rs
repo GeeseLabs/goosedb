@@ -427,10 +427,10 @@ impl PhysicalPlanner<'_> {
                 // Single-node multi-distinct / mixed-distinct aggregates otherwise fall back
                 // to unspillable single-stage per-group hash sets. Expand decomposition lets
                 // them run in parallel with spillable hash deduplication on high-cardinality
-                // or memory-bounded inputs. Heavy sketch/collection plain aggregates (such as
-                // HLL or T-Digest) stay on the single-stage path because Stage 2 groups by
-                // `(group_keys, gid, distinct_val)` and would multiply per-group sketch state
-                // by distinct-value cardinality.
+                // or memory-bounded inputs. An unknown NDV counts as one key per row. Heavy
+                // sketch/collection plain aggregates (such as HLL or T-Digest) stay on the
+                // single-stage path because Stage 2 groups by `(group_keys, gid, distinct_val)` and
+                // would multiply per-group sketch state by distinct-value cardinality.
                 let input_size = sizes.size(input);
                 let max_distinct_ndv = spec
                     .distinct_exprs
@@ -441,8 +441,7 @@ impl PhysicalPlanner<'_> {
                             .map_or(input_size.est_rows, |n| n as f64)
                     })
                     .fold(0.0_f64, f64::max);
-                let high_card = max_distinct_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS
-                    || input_size.est_rows >= UNGROUPED_PAIR_COUNT_MIN_KEYS;
+                let high_card = max_distinct_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS;
                 let tight_mem = self.config.memory_limit_bytes.is_some_and(|limit| {
                     input_size
                         .est_bytes

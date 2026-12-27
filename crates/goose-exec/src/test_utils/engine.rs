@@ -30,9 +30,6 @@ pub mod grouping {
             pub use crate::engine::grouping::dictionary::rollup::*;
         }
     }
-    pub mod extrema {
-        pub use crate::engine::grouping::extrema::*;
-    }
     pub mod partial {
         pub use crate::engine::grouping::partial::*;
     }
@@ -42,8 +39,8 @@ pub mod grouping {
     pub mod standard {
         pub use crate::engine::grouping::standard::*;
     }
-    pub mod unique {
-        pub use crate::engine::grouping::unique::*;
+    pub mod unique_bypass {
+        pub use crate::engine::grouping::unique_bypass::*;
     }
 }
 pub mod pipeline {

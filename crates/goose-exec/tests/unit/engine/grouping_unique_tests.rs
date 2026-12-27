@@ -24,7 +24,7 @@ use goose_vector::SelectivityVector;
 use super::*;
 
 #[test]
-fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {
+fn unique_group_step_finalizes_only_selected_rows_and_nulls() {
     let config = goose_exec::ExecutionConfig::default();
     let catalog = std::collections::HashMap::new();
     let ctx = ExecutionContext::local(&config, &catalog);
@@ -40,14 +40,6 @@ fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {
         )
         .unwrap()
     };
-    let check = |batches| {
-        Candidate::Check {
-            key: 0,
-            project: None,
-        }
-        .proven(&BatchStream::from_references(batches), &ctx)
-        .unwrap()
-    };
     let palette = batch(&[Some(i64::MAX), Some(i64::MIN)]);
     let keys = Vector::Dictionary(goose_vector::DictionaryVector {
         values: Arc::new(palette.column(0).to_flat()),
@@ -59,9 +51,6 @@ fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {
         .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
             true, true, false,
         ])));
-    assert!(check(vec![live.clone(), batch(&[Some(i64::MAX)])]));
-    assert!(!check(vec![live.clone(), batch(&[Some(i64::MIN)])]));
-    assert!(!check(vec![live.clone(), batch(&[None])]));
     let metrics = Arc::new(OperatorMetrics::default());
     let child = ExecutionProfileNode {
         kind: Kind::Project,
@@ -87,7 +76,6 @@ fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {
     );
     let step = StreamStep::UniqueGroup {
         agg: Arc::new(agg),
-        project: None,
         kind: Kind::HashAgg(AggProfile::Final),
         name: "HashAggExec (unique-passthrough)".into(),
     };
@@ -105,34 +93,6 @@ fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {
         ),
         (2, 2)
     );
-    assert!(!check(vec![
-        batch(&[Some(3), Some(5)]),
-        batch(&[Some(4), Some(3)])
-    ]));
-}
-
-#[test]
-fn optional_key_proof_falls_back_under_memory_pressure() {
-    let config = goose_exec::ExecutionConfig::default();
-    let catalog = std::collections::HashMap::new();
-    let mut ctx = ExecutionContext::local(&config, &catalog);
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let candidate = Candidate::Check {
-        key: 0,
-        project: None,
-    };
-    // Two i64 keys need 16 bytes. An additional word would permit the bitmap.
-    for (limit, values, expected) in [(15, [1, 2], false), (16, [2, 1], true), (16, [2, 2], false)]
-    {
-        let pool = goose_exec::memory_pool::MemoryPool::new(limit);
-        ctx.memory_pool = Some(pool.clone());
-        let col = Vector::from_scalars(&DataType::Int64, &values.map(ScalarValue::Int64)).unwrap();
-        let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
-        let stream = BatchStream::from_references(vec![batch]);
-        assert_eq!(candidate.proven(&stream, &ctx).unwrap(), expected);
-        assert_eq!(pool.reserved_bytes(), 0);
-        assert_eq!(stream.num_rows(), 2);
-    }
 }
 
 #[test]

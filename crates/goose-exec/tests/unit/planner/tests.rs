@@ -14,6 +14,7 @@
 
 use LogicalPlan as L;
 use goose_exec::Coordinator;
+use goose_exec::FastPath;
 use goose_exec::config::ExecutionMode;
 use goose_exec::test_utils::ext::*;
 use goose_io::IoMorsel;
@@ -3263,6 +3264,55 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
             && grp_tree.contains("HashAggExec (Final):"),
         "expected grouped three-stage distributed distinct plan:\n{grp_tree}"
     );
+}
+
+#[test]
+fn single_node_multi_distinct_expands_only_for_many_keys_or_tight_memory() {
+    let plan_selects_expand = |ndvs: Vec<(&'static str, u64)>, limit: Option<usize>| {
+        let table_schema = fields(&["a", "b"]);
+        let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+            "t".to_string(),
+            Arc::new(MockTable {
+                name: "t",
+                schema: table_schema.clone(),
+                rows: 1_000_000,
+                bytes: 16_000_000,
+                ndvs,
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        )]);
+        let agg = L::Aggregate {
+            input: Box::new(L::TableScan(TableScanSpec::new("t", table_schema))),
+            group_exprs: vec![],
+            aggr_exprs: vec![
+                goose_ir::count_distinct(col("a")),
+                goose_ir::count_distinct(col("b")),
+            ],
+            grouping_sets: vec![],
+            default_groups: vec![],
+            schema: fields(&["na", "nb"]),
+        };
+        let cfg = ExecutionConfig::default().with_memory_limit_bytes(limit);
+        let plan = PhysicalPlanner::new(&cfg, &catalog)
+            .plan(&bind_test_plan(agg))
+            .unwrap();
+        let selected = cfg
+            .fast_paths
+            .selections()
+            .count(FastPath::AggDistributedDistinct)
+            > 0;
+        assert_eq!(plan.display_tree().contains("Expand"), selected);
+        selected
+    };
+    let low = || vec![("a", 200), ("b", 200)];
+    let ample = Some(16 << 30);
+    for limit in [None, ample] {
+        assert!(!plan_selects_expand(low(), limit));
+        assert!(plan_selects_expand(vec![("a", 200), ("b", 100_000)], limit));
+        // An unknown NDV may be as large as the input.
+        assert!(plan_selects_expand(vec![("a", 200)], limit));
+    }
+    assert!(plan_selects_expand(low(), Some(32 << 20)));
 }
 
 #[test]

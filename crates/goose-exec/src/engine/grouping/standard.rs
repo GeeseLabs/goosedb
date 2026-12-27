@@ -25,6 +25,9 @@ use goose_vector::RowVector;
 use parking_lot::Mutex;
 
 use super::bare_column_index;
+use super::lineage::Hop;
+use super::lineage::slots;
+use super::lineage::trace;
 use crate::engine::ExecutionContext;
 use crate::engine::ProfileStart;
 use crate::engine::pipeline::PipelineSinkKind;
@@ -165,147 +168,71 @@ pub fn configure_parallel_groups_with_domain(
     );
 }
 
-/// Traces a bare single-column integral group key backward through strictly domain-preserving
-/// pipeline steps (and join probe sides) to a base `TableSource`, returning the certified upper
-/// bound `(max - min + 1) + 1(NULL)` on distinct groups from `TableSource::integer_bounds`.
+/// Certified upper bound `(max - min + 1) + 1(NULL)` on the distinct groups of one bare
+/// integral group key, from the `TableSource::integer_bounds` of the column it reads.
 pub fn certified_single_int_group_domain(
     source: &PipelineSource<'_>,
     steps: &[StreamStep],
     eff_input_schema: &Schema,
     group_exprs: &[Expr],
 ) -> Option<usize> {
-    if group_exprs.len() != 1 {
+    let [group] = group_exprs else { return None };
+    let slot = bare_column_index(group, eff_input_schema)?;
+    if matches!(
+        eff_input_schema.field(slot).data_type,
+        DataType::Date32 | DataType::TimestampMicros
+    ) {
         return None;
     }
-    let PipelineSource::Table {
-        source: table_source,
-        output_schema,
-        ..
-    } = source
-    else {
-        return None;
-    };
-    let final_slot = bare_column_index(&group_exprs[0], eff_input_schema)?;
-    let mut schemas = Vec::with_capacity(steps.len() + 1);
-    schemas.push(output_schema.as_ref().clone());
-    for step in steps {
-        let next = match step {
-            StreamStep::RuntimeFilter { .. }
-            | StreamStep::Filter { .. }
-            | StreamStep::UnionSemiFilter { .. }
-            | StreamStep::NotIn(_)
-            | StreamStep::CandidateJoin(_) => schemas.last().unwrap().clone(),
-            StreamStep::Project { op, .. } => op.output_schema.as_ref().clone(),
-            StreamStep::ElidedJoinProject { output_schema, .. } => output_schema.as_ref().clone(),
-            StreamStep::HashJoinProbe {
-                table,
-                output_schema,
-                ..
-            } if matches!(
-                table.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::Right
-                    | JoinType::Full
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-            ) =>
-            {
-                output_schema.as_ref().clone()
-            }
-            _ => return None,
-        };
-        schemas.push(next);
-    }
-    if schemas.last().unwrap().len() != eff_input_schema.len() {
-        return None;
-    }
-    let mut slot = final_slot;
-    for idx in (0..steps.len()).rev() {
-        let prev_schema = &schemas[idx];
-        slot = match &steps[idx] {
-            StreamStep::RuntimeFilter { .. }
-            | StreamStep::Filter { .. }
-            | StreamStep::UnionSemiFilter { .. }
-            | StreamStep::NotIn(_)
-            | StreamStep::CandidateJoin(_) => slot,
-            StreamStep::Project { op, .. } => bare_column_index(op.exprs.get(slot)?, prev_schema)?,
-            StreamStep::ElidedJoinProject { left_indices, .. } => match left_indices {
-                Some(indices) => *indices.get(slot)?,
-                None => slot,
-            },
-            StreamStep::HashJoinProbe {
-                probe_schema,
-                output_projection,
-                ..
-            } => {
-                crate::planner::properties::join_input_slots(
-                    slot,
-                    probe_schema.len(),
-                    output_projection.as_ref(),
-                )
-                .0?
-            }
-            _ => return None,
-        };
-    }
-    let base_field = output_schema.field(slot);
-    if base_field.data_type != eff_input_schema.field(final_slot).data_type
-        || !matches!(
-            base_field.data_type,
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        )
-    {
-        return None;
-    }
-    let (lo, hi) = table_source.integer_bounds(&base_field.name)?;
-    if hi < lo {
-        return None;
-    }
+    let bounds = certified_multi_int_group_bounds(source, steps, eff_input_schema, group_exprs);
+    let (lo, hi) = bounds.first().copied().flatten()?;
     // Non-null span `(hi - lo + 1)` plus `+ 1` for NULL (nullable scan or outer-join NULL pad).
     let max_groups = hi.checked_sub(lo)?.checked_add(2)?;
     usize::try_from(max_groups).ok()
 }
 
-/// Traces each bare group key column in `group_exprs` backward through strictly domain-preserving
-/// pipeline steps to a base `TableSource`, returning optional `(min, max)` integer bounds for
-/// multi-column perfect-hash domain sizing.
+/// Traces each bare group key column in `group_exprs` through strictly domain-preserving
+/// pipeline steps (and join probe sides) from a base `TableSource`, returning optional
+/// `(min, max)` integer bounds for multi-column perfect-hash domain sizing.
 pub fn certified_multi_int_group_bounds(
     source: &PipelineSource<'_>,
     steps: &[StreamStep],
     eff_input_schema: &Schema,
     group_exprs: &[Expr],
 ) -> Vec<Option<(i128, i128)>> {
-    let mut out = vec![None; group_exprs.len()];
+    let uncertified = || vec![None; group_exprs.len()];
     let PipelineSource::Table {
         source: table_source,
-        output_schema,
+        output_schema: scan_schema,
         ..
     } = source
     else {
-        return out;
+        return uncertified();
     };
-    let mut schemas = Vec::with_capacity(steps.len() + 1);
-    schemas.push(output_schema.as_ref().clone());
-    for step in steps {
-        let next = match step {
+    let traced = trace(steps, scan_schema, slots(scan_schema), |step, _, _| {
+        Some(match step {
             StreamStep::RuntimeFilter { .. }
             | StreamStep::Filter { .. }
-            | StreamStep::UnionSemiFilter { .. }
             | StreamStep::NotIn(_)
-            | StreamStep::CandidateJoin(_) => schemas.last().unwrap().clone(),
-            StreamStep::Project { op, .. } => op.output_schema.as_ref().clone(),
-            StreamStep::ElidedJoinProject { output_schema, .. } => output_schema.as_ref().clone(),
+            | StreamStep::CandidateJoin(_) => Hop::Keep,
+            StreamStep::Project { op, .. } => Hop::Project {
+                exprs: &op.exprs,
+                output: &op.output_schema,
+                allow_computed: true,
+            },
+            StreamStep::ElidedJoinProject {
+                left_indices,
+                output_schema,
+                ..
+            } => Hop::Select {
+                slots: left_indices.as_deref(),
+                output: output_schema,
+            },
             StreamStep::HashJoinProbe {
                 table,
+                probe_schema,
                 output_schema,
+                output_projection,
                 ..
             } if matches!(
                 table.join_type,
@@ -317,82 +244,47 @@ pub fn certified_multi_int_group_bounds(
                     | JoinType::LeftAnti
             ) =>
             {
-                output_schema.as_ref().clone()
-            }
-            _ => return out,
-        };
-        schemas.push(next);
-    }
-    if schemas.last().unwrap().len() != eff_input_schema.len() {
-        return out;
-    }
-    for (gi, expr) in group_exprs.iter().enumerate() {
-        let Some(final_slot) = bare_column_index(expr, eff_input_schema) else {
-            continue;
-        };
-        let mut slot = Some(final_slot);
-        for idx in (0..steps.len()).rev() {
-            let Some(cur_slot) = slot else {
-                break;
-            };
-            let prev_schema = &schemas[idx];
-            slot = match &steps[idx] {
-                StreamStep::RuntimeFilter { .. }
-                | StreamStep::Filter { .. }
-                | StreamStep::UnionSemiFilter { .. }
-                | StreamStep::NotIn(_)
-                | StreamStep::CandidateJoin(_) => Some(cur_slot),
-                StreamStep::Project { op, .. } => op
-                    .exprs
-                    .get(cur_slot)
-                    .and_then(|e| bare_column_index(e, prev_schema)),
-                StreamStep::ElidedJoinProject { left_indices, .. } => match left_indices {
-                    Some(indices) => indices.get(cur_slot).copied(),
-                    None => Some(cur_slot),
-                },
-                StreamStep::HashJoinProbe {
-                    probe_schema,
-                    output_projection,
-                    ..
-                } => {
-                    crate::planner::properties::join_input_slots(
-                        cur_slot,
-                        probe_schema.len(),
-                        output_projection.as_ref(),
-                    )
-                    .0
+                Hop::Probe {
+                    probe: probe_schema,
+                    projection: output_projection.as_ref(),
+                    output: output_schema,
+                    build: Vec::new(),
                 }
-                _ => None,
-            };
-        }
-        let Some(base_slot) = slot else {
-            continue;
-        };
-        let base_field = output_schema.field(base_slot);
-        if base_field.data_type != eff_input_schema.field(final_slot).data_type
-            || !matches!(
-                base_field.data_type,
-                DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Date32
-                    | DataType::TimestampMicros
-            )
-        {
-            continue;
-        }
-        if let Some((lo, hi)) = table_source.integer_bounds(&base_field.name)
-            && hi >= lo
-        {
-            out[gi] = Some((lo, hi));
-        }
-    }
-    out
+            }
+            _ => return None,
+        })
+    });
+    let Some((_, columns)) = traced.filter(|(schema, _)| schema.len() == eff_input_schema.len())
+    else {
+        return uncertified();
+    };
+    group_exprs
+        .iter()
+        .map(|expr| {
+            let slot = bare_column_index(expr, eff_input_schema)?;
+            let base = scan_schema.field(columns.get(slot).copied().flatten()?);
+            if base.data_type != eff_input_schema.field(slot).data_type
+                || !matches!(
+                    base.data_type,
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Date32
+                        | DataType::TimestampMicros
+                )
+            {
+                return None;
+            }
+            table_source
+                .integer_bounds(&base.name)
+                .filter(|(lo, hi)| hi >= lo)
+        })
+        .collect()
 }
 
 fn aggregate_spill_coordinator(

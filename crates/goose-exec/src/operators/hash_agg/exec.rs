@@ -794,55 +794,6 @@ impl HashAggExec {
             .map_err(ExecError::from_vector)
     }
 
-    /// Returns true if this `HashAggMode::Partial` operator can bypass partial hash-table
-    /// aggregation by projecting each input row 1:1 into its partial-state columns.
-    pub fn can_bypass_partial(&self) -> bool {
-        if self.mode != HashAggMode::Partial
-            || self.group_exprs.is_empty()
-            || self.positional_groups
-        {
-            return false;
-        }
-        let expected_cols = self.group_exprs.len()
-            + self
-                .agg_specs
-                .iter()
-                .map(|s| s.partial_col_count())
-                .sum::<usize>();
-        expected_cols == self.output_schema.len()
-            && self.agg_specs.iter().all(|s| s.can_project_raw_partial())
-    }
-
-    /// Projects one raw input batch 1:1 into `HashAggMode::Partial` output batches without
-    /// building or probing a partial hash table. `decode_group` lets callers restore
-    /// dictionary-encoded join build keys as zero-copy `Vector::Dictionary` columns.
-    pub fn project_raw_to_partial(
-        &self,
-        batch: &RowVector,
-        output_schema: &Arc<Schema>,
-        decode_group: impl Fn(usize, Vector) -> exn::Result<Vector, ExecError>,
-    ) -> exn::Result<RowVector, ExecError> {
-        let compact;
-        let src = if batch.selection.is_some() {
-            compact = batch.compact();
-            &compact
-        } else {
-            batch
-        };
-        if src.num_rows == 0 {
-            return Ok(RowVector::empty(Arc::clone(output_schema)));
-        }
-        let mut cols = Vec::with_capacity(output_schema.len());
-        for (i, v) in self.eval_group_exprs(src)?.into_iter().enumerate() {
-            cols.push(decode_group(i, v)?);
-        }
-        for spec in self.agg_specs.iter() {
-            cols.extend(spec.project_raw_partial_columns(src)?);
-        }
-        RowVector::new_with_rows(Arc::clone(output_schema), cols, src.num_rows)
-            .map_err(ExecError::from_vector)
-    }
-
     /// Enables lock-free two-phase radix-partitioned aggregation (256 partitions) for
     /// multi-driver in-memory runs whose arguments are ordinary (non-conditional, non-distinct).
     pub fn enable_shared_partitions(

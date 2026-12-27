@@ -115,29 +115,14 @@ impl PipelineSource<'_> {
 pub enum StreamStep {
     UniqueGroup {
         agg: Arc<HashAggExec>,
-        project: Option<ProjectOp>,
         kind: Kind,
         name: String,
     },
-    PartialPassthrough {
-        agg: Arc<HashAggExec>,
-        dictionaries: Arc<Vec<super::grouping::dictionary::GroupDictionary>>,
-        output_schema: Arc<Schema>,
-        kind: Kind,
-        name: String,
-    },
-
     Expand(ExpandOp),
     Unnest(Box<UnnestOp>),
     RuntimeFilter {
         filters: Arc<Vec<RuntimeFilter>>,
         col_slots: Vec<Option<usize>>,
-        metrics: Arc<OperatorMetrics>,
-        name: String,
-    },
-    UnionSemiFilter {
-        tables: Vec<Arc<HashJoinTable>>,
-        key_slots: Vec<usize>,
         metrics: Arc<OperatorMetrics>,
         name: String,
     },
@@ -189,11 +174,9 @@ impl StreamStep {
     fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
         match self {
             Self::UniqueGroup { agg, .. } => ("UniqueGroup", &agg.metrics),
-            Self::PartialPassthrough { agg, .. } => ("PartialPassthrough", &agg.metrics),
             Self::Expand(op) => ("Expand", &op.metrics),
             Self::Unnest(op) => ("Unnest", &op.metrics),
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
-            Self::UnionSemiFilter { metrics, .. } => ("UnionSemiFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
             Self::FusedFilterProject(op) => ("FusedFilterProject", op.metrics()),
@@ -224,7 +207,6 @@ pub enum DriverSink<'a> {
     ),
     Witness(&'a super::witness::CandidateIndex),
     Collect(SpillableBatchBuffer),
-    CollectVec(&'a mut Vec<RowVector>),
     WindowInput(
         SpillableBatchBuffer,
         Arc<OperatorMetrics>,
@@ -509,34 +491,11 @@ pub(super) fn apply_steps_and_feed_with_fanout(
             step.profile_label().1.add_bytes_in(bytes);
         }
         match step {
-            StreamStep::UniqueGroup { agg, project, .. } => {
+            StreamStep::UniqueGroup { agg, .. } => {
                 let started = Instant::now();
                 agg.metrics.add_rows_in(batch.active_rows() as u64);
                 agg.metrics.add_batches_in(1);
-                batch = match project {
-                    Some(op) => op.process(batch)?,
-                    None => agg.finalize_unique_partial_batch(&batch)?,
-                };
-                agg.metrics.add_rows_out(batch.active_rows() as u64);
-                agg.metrics.add_batches_out(1);
-                agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
-            }
-            StreamStep::PartialPassthrough {
-                agg,
-                dictionaries,
-                output_schema,
-                ..
-            } => {
-                let started = Instant::now();
-                agg.metrics.add_rows_in(batch.active_rows() as u64);
-                agg.metrics.add_batches_in(1);
-                batch = agg.project_raw_to_partial(&batch, output_schema, |slot, col| {
-                    if let Some(dict) = dictionaries.iter().find(|d| d.group_slot == slot) {
-                        crate::operators::hash_agg::decode_dict_column(&col, dict.labels())
-                    } else {
-                        Ok(col)
-                    }
-                })?;
+                batch = agg.finalize_unique_partial_batch(&batch)?;
                 agg.metrics.add_rows_out(batch.active_rows() as u64);
                 agg.metrics.add_batches_out(1);
                 agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
@@ -609,63 +568,6 @@ pub(super) fn apply_steps_and_feed_with_fanout(
                 } else {
                     metrics.add_rows_out(in_rows);
                 }
-                metrics.add_batches_out(1);
-                metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            }
-            StreamStep::UnionSemiFilter {
-                tables,
-                key_slots,
-                metrics,
-                ..
-            } => {
-                let t0 = Instant::now();
-                let in_rows = batch.active_rows() as u64;
-                metrics.add_rows_in(in_rows);
-                metrics.add_batches_in(1);
-                if batch.num_rows == 0 || in_rows == 0 {
-                    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-                    return Ok(());
-                }
-                let mut flat_keys = Vec::with_capacity(key_slots.len());
-                for &slot in key_slots {
-                    flat_keys.push(batch.columns[slot].to_flat());
-                }
-                let mut keep = vec![false; batch.num_rows];
-                let scratch = &mut join_scratches[idx];
-                for table in tables {
-                    table.mark_matching_rows(
-                        &flat_keys,
-                        batch.num_rows,
-                        batch.selection.as_ref(),
-                        &mut keep,
-                        scratch,
-                    );
-                }
-                let selection = if batch.num_rows <= goose_vector::MAX_U16_SELECTION_LEN {
-                    let mut indices = goose_vector::MutableBuffer::<u16>::new();
-                    for (row, &k) in keep.iter().enumerate() {
-                        if k {
-                            indices.push(row as u16);
-                        }
-                    }
-                    goose_vector::SelectivityVector::from_u16_indices(
-                        batch.num_rows,
-                        indices.freeze(),
-                    )
-                } else {
-                    let mut bitmap = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
-                    for &k in &keep {
-                        bitmap.push(k);
-                    }
-                    goose_vector::SelectivityVector::from_bitmap(bitmap.freeze())
-                };
-                let kept = selection.active_count();
-                if kept == 0 {
-                    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-                    return Ok(());
-                }
-                batch = batch.with_selection(selection);
-                metrics.add_rows_out(kept as u64);
                 metrics.add_batches_out(1);
                 metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             }
@@ -918,7 +820,7 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::Stream(_) => "ExchangeSend",
             DriverSink::Pull(_) | DriverSink::GracePull(..) => "Result",
             DriverSink::Witness(_) => "JoinWitness",
-            DriverSink::Collect(_) | DriverSink::CollectVec(_) => "Collect",
+            DriverSink::Collect(_) => "Collect",
             DriverSink::WindowInput(..) => "WindowInput",
             DriverSink::HashAgg(_) => "AggregateDispatch",
             DriverSink::FusedPrimitives(_) => "FusedPrimitivesAgg",
@@ -974,11 +876,6 @@ pub(super) fn feed_sink_with_bytes(
         }
         DriverSink::Witness(index) => index.observe(&batch)?,
         DriverSink::Collect(buffer) => buffer.push_with_charge(batch.compact(), donor)?,
-        DriverSink::CollectVec(out) => {
-            if batch.active_rows() > 0 {
-                out.push(batch.compact());
-            }
-        }
         DriverSink::WindowInput(buffer, metrics, prefix) => {
             metrics.add_rows_in(batch.active_rows() as u64);
             metrics.add_batches_in(1);
@@ -1070,12 +967,7 @@ pub(super) fn step_profile_node(
     child: ExecutionProfileNode,
 ) -> ExecutionProfileNode {
     match step {
-        StreamStep::UniqueGroup {
-            agg, kind, name, ..
-        }
-        | StreamStep::PartialPassthrough {
-            agg, kind, name, ..
-        } => ExecutionProfileNode {
+        StreamStep::UniqueGroup { agg, kind, name } => ExecutionProfileNode {
             kind: kind.clone(),
             rf_meta: Default::default(),
             operator: name.clone(),
@@ -1090,13 +982,6 @@ pub(super) fn step_profile_node(
         } => ExecutionProfileNode {
             kind: Kind::RuntimeFilter,
             rf_meta: RfMeta::applied(filters),
-            operator: name.clone(),
-            metrics: metrics.snapshot(),
-            children: vec![child],
-        },
-        StreamStep::UnionSemiFilter { metrics, name, .. } => ExecutionProfileNode {
-            kind: Kind::RuntimeFilter,
-            rf_meta: Default::default(),
             operator: name.clone(),
             metrics: metrics.snapshot(),
             children: vec![child],

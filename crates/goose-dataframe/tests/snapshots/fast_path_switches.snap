@@ -275,7 +275,7 @@ GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
 ORDER BY o_totalprice DESC, o_orderdate
 LIMIT 100
 ---- fast paths, 1 driver
-agg-deferred-keys,join-direct-lookup,join-direct-probe
+agg-deferred-keys,agg-run-collapse,join-direct-lookup,join-direct-probe
 == Q19
 SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
 FROM lineitem, part

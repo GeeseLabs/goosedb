@@ -1091,6 +1091,7 @@ impl HashJoinTable {
 
     /// Marks `keep[row] = true` for every active row (still `false` in `keep`) whose
     /// `flat_keys` match at least one row in this join table's index.
+    #[cfg(feature = "test-utils")]
     pub fn mark_matching_rows(
         &self,
         flat_keys: &[FlatVector],

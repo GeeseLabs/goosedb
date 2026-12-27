@@ -53,7 +53,6 @@ pub(in crate::engine) use self::cross_fanout::CrossJoinFanout;
 use self::decompose::decompose_for_sink;
 pub(super) use self::decompose::decompose_pipeline;
 pub(super) use self::join_build::join_materialized_probe;
-pub(super) use self::join_filters::UnionSemiFilterSpec;
 pub(super) use self::sink::topn_state;
 pub(super) use self::source::ScanTopN;
 pub(super) use self::stage::run_decomposed_pipeline;

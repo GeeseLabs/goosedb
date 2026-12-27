@@ -1200,7 +1200,10 @@ impl HashAggExec {
         };
         let collapsed_key_slot: [Vector; 1];
         let mut values_in = values_in;
-        let (eff_keys, eff_active_indices, eff_active_n, eff_num_rows) = if !final_stage
+        let (eff_keys, eff_active_indices, eff_active_n, eff_num_rows) = if self
+            .fast_paths
+            .enabled(FastPath::AggRunCollapse)
+            && !final_stage
             && num_keys == 1
             && matches!(state, DriverAggState::I64(_) | DriverAggState::Radix(_))
             && super::super::table::integral_group_key(&self.key_types[0])
@@ -1212,6 +1215,7 @@ impl HashAggExec {
                 &active_indices,
                 active_n,
             ) {
+            self.fast_paths.record(FastPath::AggRunCollapse);
             let rank_args = *rank_args;
             values_in = IngestValues::Raw {
                 args: cargs,

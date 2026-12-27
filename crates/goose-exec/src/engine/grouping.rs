@@ -19,20 +19,16 @@
 //! - [`standard`] runs the hash grouping path, including spill and parallel group sizing.
 //! - [`unique_bypass`] skips final hashing when the input group key is proven unique.
 //! - [`deferred_keys`] defers functionally dependent join keys until after grouping.
-//! - [`extrema`] answers an ungrouped MIN/MAX from endpoints the scanned table proves.
-//! - [`semi_filter`] inserts a group-key semi-filter when it cannot hide an error.
+//! - [`lineage`] traces columns from the input's source to the group keys.
 
 pub(crate) mod deferred_keys;
 pub(crate) mod dictionary;
 mod execute;
-pub(crate) mod extrema;
+mod lineage;
 pub(crate) mod partial;
-mod semi_filter;
 pub(crate) mod sink;
 pub(crate) mod standard;
-
-pub(crate) mod unique;
-mod unique_bypass;
+pub(crate) mod unique_bypass;
 
 use std::collections::HashSet;
 
