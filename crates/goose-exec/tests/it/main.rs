@@ -24,6 +24,7 @@ mod distributed_spill_hardening;
 mod eager;
 mod exec_perf_regressions;
 mod filter_sample;
+mod grouping_admission;
 mod hash_agg_edge_cases;
 mod heterogeneous_workers;
 mod memory_pool;

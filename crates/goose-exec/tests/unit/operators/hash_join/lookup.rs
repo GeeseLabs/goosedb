@@ -559,3 +559,73 @@ fn cross_width_integer_keys_use_direct_hash_probe_without_fallback() {
         vec![vec![], vec![0], vec![1], vec![2], vec![3], vec![]]
     );
 }
+
+#[test]
+fn salted_layouts_size_their_table_and_sharded_workspace() {
+    use goose_exec::FastPath;
+    let rows = 200_000_usize;
+    let ints = |step: i64| {
+        let values: Vec<i64> = (0..rows as i64).map(|i| i * step).collect();
+        FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&values),
+            nulls: None,
+        }
+    };
+    let floats = FlatVector::Float64 {
+        values: AlignedBuffer::from_slice(&(0..rows).map(|i| i as f64).collect::<Vec<_>>()),
+        nulls: None,
+    };
+    let wide = i64::MAX / rows as i64;
+    // The 2^18 directory slots split into eight shards across four workers.
+    let (workers, shards) = (4, 8);
+    let mut retained_by_layout = Vec::new();
+    for (keys, item_bytes, packed) in [
+        (vec![ints(1_000_003)], 20, 0),
+        (vec![ints(1), ints(1)], 20, 1),
+        (vec![ints(wide), ints(wide)], 28, 1),
+        (vec![floats], 20, 0),
+    ] {
+        for admit in [true, false] {
+            let fast_paths = goose_exec::FastPathSwitches::default();
+            let mut requests = Vec::new();
+            let lookup = Lookup::build_reserved(
+                keys.clone(),
+                rows,
+                workers,
+                0,
+                &[],
+                |bytes| {
+                    requests.push(bytes);
+                    if admit || requests.len() != 2 {
+                        return Ok(());
+                    }
+                    Err(exn::Exn::new(goose_exec::ExecError::memory_limit_exceeded(
+                        "no scatter workspace",
+                    )))
+                },
+                &fast_paths,
+            )
+            .unwrap();
+            assert!(!lookup.is_direct_int());
+            let retained = requests[0];
+            let workspace = (rows + workers * shards * 64) * item_bytes
+                + workers * (shards + 1) * 4 * size_of::<usize>();
+            assert_eq!(requests[1], retained + workspace);
+            assert_eq!(requests.len(), if admit { 3 } else { 2 });
+            let selections = fast_paths.selections();
+            assert_eq!(
+                selections.count(FastPath::JoinShardedBuild),
+                u64::from(admit)
+            );
+            assert_eq!(selections.count(FastPath::JoinPackedKeys), packed);
+            if admit {
+                retained_by_layout.push(retained);
+            }
+        }
+    }
+    // Two-key layouts hold identical key columns; only the entry width differs.
+    assert_eq!(
+        retained_by_layout[2] - retained_by_layout[1],
+        rows * (20 - 12)
+    );
+}

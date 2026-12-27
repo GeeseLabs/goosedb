@@ -31,9 +31,11 @@ use goose_vector::ScanAggStateKind;
 use super::GroupingOutput;
 use super::GroupingRequest;
 use super::bare_column_index;
+use super::deferred_keys::DeferredFdRecovery;
 use super::deferred_keys::rank_before_recovery;
 use super::deferred_keys::reconstruct_deferred_fd_batches;
 use super::deferred_keys::try_defer_unique_join_group_keys;
+use super::dictionary::GroupDictionary;
 use super::semi_filter::try_insert_group_semi_filter;
 use super::standard::certified_multi_int_group_bounds;
 use super::standard::certified_single_int_group_domain;
@@ -46,6 +48,7 @@ use super::unique_bypass::check_unique_final_agg_pipeline;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::UnionSemiFilterSpec;
@@ -157,8 +160,205 @@ pub(super) struct GroupingOptions<'a> {
     pub(super) output_steps: &'a [StreamStep],
     pub(super) rank: Option<(usize, &'a [SortExpr])>,
     pub(super) semi_filter: Option<UnionSemiFilterSpec>,
-    pub(super) keep_dictionaries: Option<&'a mut Vec<super::dictionary::GroupDictionary>>,
+    pub(super) keep_dictionaries: Option<&'a mut Vec<GroupDictionary>>,
     pub(super) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
+}
+
+/// Streaming O(1)-memory ordered aggregation applies when upstream already delivers
+/// rows ordered on the GROUP BY keys (or any permutation prefix). Group count alone
+/// cannot bound variable payloads or growing aggregate states, so under a memory
+/// budget those keep the spillable hash path.
+fn can_use_streaming_ordered_agg(
+    req: &GroupingRequest<'_, '_>,
+    filters: &[goose_vector::RuntimeFilter],
+    has_keep_dictionaries: bool,
+    has_shuffle_stream: bool,
+    ctx: &ExecutionContext<'_>,
+) -> bool {
+    filters.is_empty()
+        && req.default_groups.is_empty()
+        && req.positional_input.is_none()
+        && !has_keep_dictionaries
+        && !has_shuffle_stream
+        && matches!(
+            req.mode,
+            HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
+        )
+        && req.input.ordered_for_group_by(&req.group_exprs)
+        && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_bounded())
+            || (!req.schema.has_variable_width_fields()
+                && req.aggr_exprs.iter().all(|e| {
+                    matches!(e, Expr::Aggregate { func, distinct: false, .. }
+                        if !func.is_extended())
+                })))
+}
+
+/// Returns the name of the pass-through step that finishes a final aggregate when its
+/// input is proven unique and `AggUniqueFinal` selects it.
+fn try_finish_unique_final_agg(
+    bypass: &FinalAggUniqueBypass,
+    operator: &str,
+    pruned_cols: Option<usize>,
+    fast_paths: &FastPathSwitches,
+) -> Option<String> {
+    let pruned = pruned_cols.map_or_else(String::new, |n| format!(", pruned_cols={n}"));
+    match bypass {
+        FinalAggUniqueBypass::Direct if fast_paths.select(FastPath::AggUniqueFinal) => {
+            Some(format!("{operator} (unique-passthrough{pruned})"))
+        }
+        FinalAggUniqueBypass::BuildColProved { cols, check_ms }
+            if fast_paths.select(FastPath::AggUniqueFinal) =>
+        {
+            let col_desc: Vec<_> = cols.iter().map(|(c, _)| c.as_str()).collect();
+            let col_desc = col_desc.join("+");
+            let build_rows = cols.first().map_or(0, |(_, n)| *n);
+            Some(format!(
+                "{operator} [unique_bypass=proved, col={col_desc}, build_rows={build_rows}, check_ms={check_ms:.2}{pruned}]"
+            ))
+        }
+        FinalAggUniqueBypass::Direct
+        | FinalAggUniqueBypass::BuildColProved { .. }
+        | FinalAggUniqueBypass::BuildColFallback { .. }
+        | FinalAggUniqueBypass::NotEligible => None,
+    }
+}
+
+fn unique_group_step(agg: HashAggExec, kind: Kind, name: String) -> StreamStep {
+    StreamStep::UniqueGroup {
+        agg: Arc::new(agg),
+        project: None,
+        kind,
+        name,
+    }
+}
+
+/// Physical group keys and schemas once the key encoding is chosen: the binder's
+/// positional input, deferred functionally dependent keys, or dictionary codes.
+struct KeyEncodingPlan {
+    group_exprs: Vec<Expr>,
+    input_schema: Schema,
+    output_schema: Schema,
+    deferred_fd: Option<DeferredFdRecovery>,
+    dictionaries: Vec<GroupDictionary>,
+}
+
+impl KeyEncodingPlan {
+    /// Takes the group keys out of `req`.
+    fn prepare(
+        req: &mut GroupingRequest<'_, '_>,
+        source: &PipelineSource<'_>,
+        steps: &mut Vec<StreamStep>,
+        rank_slots: &[usize],
+        ctx: &ExecutionContext<'_>,
+    ) -> Self {
+        let fast_paths = &ctx.config.fast_paths;
+        let mut deferred_fd = None;
+        let mut dictionaries = Vec::new();
+        let (group_exprs, input_schema, output_schema) =
+            if let Some(positional) = req.positional_input {
+                let group_exprs = std::mem::take(&mut req.group_exprs);
+                (group_exprs, positional.clone(), req.schema.clone())
+            } else if let Some((group_exprs, input_schema, output_schema, fd)) =
+                fast_paths.attempt(FastPath::AggDeferredKeys, || {
+                    let retention_limit = ctx
+                        .memory_pool
+                        .as_ref()
+                        .map_or(usize::MAX, |p| p.limit_bytes() / 3);
+                    try_defer_unique_join_group_keys(steps, req, rank_slots, retention_limit)
+                })
+            {
+                deferred_fd = Some(fd);
+                (group_exprs, input_schema, output_schema)
+            } else {
+                let materialized_rows = match source {
+                    PipelineSource::Materialized { batches, .. } => Some(batches.num_rows()),
+                    _ => None,
+                };
+                dictionaries = fast_paths
+                    .attempt(FastPath::AggGroupDictionary, || {
+                        Some(super::dictionary::prepare(
+                            steps,
+                            materialized_rows,
+                            req,
+                            ctx,
+                        ))
+                        .filter(|encoded| !encoded.is_empty())
+                    })
+                    .unwrap_or_default();
+                let mut input = req.input.schema();
+                let mut output = req.schema.clone();
+                let mut groups = std::mem::take(&mut req.group_exprs);
+                for encoded in &dictionaries {
+                    input.fields[encoded.input_slot].data_type = encoded.code_type.clone();
+                    output.fields[encoded.group_slot].data_type = encoded.code_type.clone();
+                    groups[encoded.group_slot] = goose_ir::col_ref(input.field(encoded.input_slot));
+                }
+                (groups, input, output)
+            };
+        Self {
+            group_exprs,
+            input_schema,
+            output_schema,
+            deferred_fd,
+            dictionaries,
+        }
+    }
+}
+
+/// Upgrades a bare scan feeding the aggregate with at most one of two paths: the whole
+/// global aggregate moves into the scan, or its decimal inputs are decoded narrow.
+/// Returns true when the scan now emits the partial states this operator would.
+fn try_push_scan_aggregates_or_narrow_decimals(
+    source: &mut PipelineSource<'_>,
+    agg_exec: &mut HashAggExec,
+    input_schema: &Schema,
+    aggr_exprs: &[Expr],
+    allow_pushdown: bool,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<bool, ExecError> {
+    let fast_paths = &ctx.config.fast_paths;
+    if allow_pushdown
+        && fast_paths.enabled(FastPath::AggScanPushdown)
+        && let Some((scan_aggs, partial_schema)) =
+            compile_pushed_scan_aggregates(agg_exec, input_schema)
+        && let PipelineSource::Table {
+            morsels: goose_vector::ScanMorsels::Fixed(morsels),
+            output_schema,
+            ..
+        } = source
+        && !morsels.is_empty()
+        && let Some(upgraded) = morsels
+            .iter()
+            .map(|m| m.with_pushed_aggregates(&scan_aggs, Arc::clone(&partial_schema)))
+            .collect::<Option<Vec<_>>>()
+    {
+        fast_paths.record(FastPath::AggScanPushdown);
+        *morsels = upgraded;
+        *output_schema = Arc::clone(&partial_schema);
+        if agg_exec.mode != HashAggMode::Single {
+            return Ok(true);
+        }
+        *agg_exec = HashAggExec::new(
+            Vec::new(),
+            aggr_exprs,
+            &partial_schema,
+            HashAggMode::Final,
+            Arc::clone(&agg_exec.output_schema),
+            ctx.config.aggregate_partitions(),
+            Arc::clone(metrics),
+        )?
+        .with_memory_pool(ctx.memory_pool.as_ref())
+        .with_fast_paths(fast_paths);
+        return Ok(false);
+    }
+    if matches!(agg_exec.mode, HashAggMode::Single | HashAggMode::Partial)
+        && fast_paths.enabled(FastPath::AggNarrowDecimalScan)
+        && try_enable_narrow_decimal_scan(source, agg_exec, input_schema)
+    {
+        fast_paths.record(FastPath::AggNarrowDecimalScan);
+    }
+    Ok(false)
 }
 
 pub(in crate::engine) fn execute_grouping_filtered<'plan>(
@@ -183,7 +383,7 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
 }
 
 pub(super) fn execute_grouping_filtered_inner<'plan>(
-    req: GroupingRequest<'plan, '_>,
+    mut req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
     opts: GroupingOptions<'_>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
@@ -208,28 +408,15 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     }
     let _flow_op = crate::flow::enter_op(&metrics);
 
-    // Streaming O(1)-memory OrderedAgg when upstream already delivers rows ordered on GROUP BY
-    // keys (or any permutation prefix): zero hash table, zero spill. Outlined (`#[inline(never)]`)
-    // so its locals never bloat recursive debug stack frames when OrderedAgg is not taken.
-    if filters.is_empty()
-        && req.default_groups.is_empty()
-        && req.positional_input.is_none()
-        && keep_dictionaries.is_none()
-        && shuffle_stream.is_none()
-        && matches!(
-            req.mode,
-            HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
-        )
-        && req.input.ordered_for_group_by(&req.group_exprs)
-        // Group count alone cannot bound variable payloads or growing aggregate
-        // states. Under a budget use the spillable grouping path for those.
-        && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_bounded())
-            || (!req.schema.has_variable_width_fields()
-                && req.aggr_exprs.iter().all(|e| {
-                    matches!(e, goose_ir::Expr::Aggregate { func, distinct: false, .. }
-                        if !func.is_extended())
-                })))
-    {
+    // Outlined (`#[inline(never)]`) so its locals never bloat recursive debug stack
+    // frames when OrderedAgg is not taken.
+    if can_use_streaming_ordered_agg(
+        &req,
+        &filters,
+        keep_dictionaries.is_some(),
+        shuffle_stream.is_some(),
+        ctx,
+    ) {
         return execute_ordered_agg_branch(req, agg_kind, metrics, ctx);
     }
 
@@ -259,58 +446,24 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             ) {
                 let (pruned_source, mut pruned_steps) =
                     decompose_pipeline(&pruned_input, ctx, filters.clone())?;
-                match check_unique_final_agg_pipeline(
+                let bypass = check_unique_final_agg_pipeline(
                     &pruned_input,
                     &pruned_source,
                     &pruned_steps,
                     exec.group_exprs.len(),
                     ctx,
-                )? {
-                    FinalAggUniqueBypass::Direct
-                        if ctx.config.fast_paths.select(FastPath::AggUniqueFinal) =>
-                    {
-                        if let Some(owned) = into_owned_pipeline_source(pruned_source) {
-                            pruned_steps.push(StreamStep::UniqueGroup {
-                                agg: Arc::new(exec),
-                                project: None,
-                                kind: agg_kind,
-                                name: format!(
-                                    "{} (unique-passthrough, pruned_cols={saved_cols})",
-                                    req.operator
-                                ),
-                            });
-                            return Ok(GroupingOutput::Pipeline(owned, pruned_steps));
-                        }
-                    }
-                    FinalAggUniqueBypass::BuildColProved { cols, check_ms }
-                        if ctx.config.fast_paths.select(FastPath::AggUniqueFinal) =>
-                    {
-                        if let Some(owned) = into_owned_pipeline_source(pruned_source) {
-                            let col_desc = cols
-                                .iter()
-                                .map(|(c, _)| c.as_str())
-                                .collect::<Vec<_>>()
-                                .join("+");
-                            let build_rows = cols.first().map_or(0, |(_, n)| *n);
-                            pruned_steps.push(StreamStep::UniqueGroup {
-                                agg: Arc::new(exec),
-                                project: None,
-                                kind: agg_kind,
-                                name: format!(
-                                    "{} [unique_bypass=proved, col={col_desc}, build_rows={build_rows}, check_ms={check_ms:.2}, pruned_cols={saved_cols}]",
-                                    req.operator
-                                ),
-                            });
-                            return Ok(GroupingOutput::Pipeline(owned, pruned_steps));
-                        }
-                    }
-                    FinalAggUniqueBypass::Direct
-                    | FinalAggUniqueBypass::BuildColProved { .. }
-                    | FinalAggUniqueBypass::BuildColFallback { .. }
-                    | FinalAggUniqueBypass::NotEligible => {
-                        // Fall through cleanly to the unpruned input so all original group
-                        // keys remain intact for final aggregation (or an alternative key).
-                    }
+                )?;
+                // Otherwise fall through to the unpruned input so all original group
+                // keys remain for final aggregation (or an alternative key).
+                if let Some(name) = try_finish_unique_final_agg(
+                    &bypass,
+                    &req.operator,
+                    Some(saved_cols),
+                    &ctx.config.fast_paths,
+                ) && let Some(owned) = into_owned_pipeline_source(pruned_source)
+                {
+                    pruned_steps.push(unique_group_step(exec, agg_kind, name));
+                    return Ok(GroupingOutput::Pipeline(owned, pruned_steps));
                 }
             }
             Some(exec)
@@ -350,109 +503,38 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     });
     let mut unique_bypass_fallback: Option<String> = None;
     if let Some(probe_exec) = probe_exec {
-        match check_unique_final_agg_pipeline(
+        let bypass = check_unique_final_agg_pipeline(
             req.input,
             &source,
             &steps,
             probe_exec.group_exprs.len(),
             ctx,
-        )? {
-            FinalAggUniqueBypass::Direct
-                if ctx.config.fast_paths.select(FastPath::AggUniqueFinal) =>
-            {
-                steps.push(StreamStep::UniqueGroup {
-                    agg: Arc::new(probe_exec),
-                    project: None,
-                    kind: agg_kind,
-                    name: format!("{} (unique-passthrough)", req.operator),
-                });
-                return Ok(GroupingOutput::Pipeline(source, steps));
-            }
-            FinalAggUniqueBypass::BuildColProved { cols, check_ms }
-                if ctx.config.fast_paths.select(FastPath::AggUniqueFinal) =>
-            {
-                let col_desc = cols
-                    .iter()
-                    .map(|(c, _)| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                let build_rows = cols.first().map_or(0, |(_, n)| *n);
-                steps.push(StreamStep::UniqueGroup {
-                    agg: Arc::new(probe_exec),
-                    project: None,
-                    kind: agg_kind,
-                    name: format!(
-                        "{} [unique_bypass=proved, col={col_desc}, build_rows={build_rows}, check_ms={check_ms:.2}]",
-                        req.operator
-                    ),
-                });
-                return Ok(GroupingOutput::Pipeline(source, steps));
-            }
-            FinalAggUniqueBypass::BuildColFallback { reason, check_ms } => {
-                unique_bypass_fallback = Some(format!(
-                    "unique_bypass=fallback({reason}), check_ms={check_ms:.2}"
-                ));
-            }
-            FinalAggUniqueBypass::Direct
-            | FinalAggUniqueBypass::BuildColProved { .. }
-            | FinalAggUniqueBypass::NotEligible => {}
+        )?;
+        if let Some(name) =
+            try_finish_unique_final_agg(&bypass, &req.operator, None, &ctx.config.fast_paths)
+        {
+            steps.push(unique_group_step(probe_exec, agg_kind, name));
+            return Ok(GroupingOutput::Pipeline(source, steps));
+        }
+        if let FinalAggUniqueBypass::BuildColFallback { reason, check_ms } = bypass {
+            unique_bypass_fallback = Some(format!(
+                "unique_bypass=fallback({reason}), check_ms={check_ms:.2}"
+            ));
         }
     }
-    let mut dictionaries = Vec::new();
-    let (eff_group_exprs, eff_input_schema, eff_agg_schema, deferred_fd) = if let Some(positional) =
-        req.positional_input
-    {
-        (
-            req.group_exprs,
-            positional.clone(),
-            req.schema.clone(),
-            None,
-        )
-    } else {
-        match ctx
-            .config
-            .fast_paths
-            .attempt(FastPath::AggDeferredKeys, || {
-                try_defer_unique_join_group_keys(
-                    &mut steps,
-                    &req,
-                    rank.as_ref().map_or(&[], |(_, _, slots)| slots.as_slice()),
-                    ctx.memory_pool
-                        .as_ref()
-                        .map_or(usize::MAX, |p| p.limit_bytes() / 3),
-                )
-            }) {
-            Some((g, in_s, out_s, fd)) => (g, in_s, out_s, Some(fd)),
-            None => {
-                let mut input = req.input.schema();
-                let mut output = req.schema.clone();
-                let materialized_source_rows = match &source {
-                    PipelineSource::Materialized { batches, .. } => Some(batches.num_rows()),
-                    _ => None,
-                };
-                dictionaries = ctx
-                    .config
-                    .fast_paths
-                    .attempt(FastPath::AggGroupDictionary, || {
-                        Some(super::dictionary::prepare(
-                            &mut steps,
-                            materialized_source_rows,
-                            &req,
-                            ctx,
-                        ))
-                        .filter(|encoded| !encoded.is_empty())
-                    })
-                    .unwrap_or_default();
-                let mut groups = req.group_exprs;
-                for encoded in &dictionaries {
-                    input.fields[encoded.input_slot].data_type = encoded.code_type.clone();
-                    output.fields[encoded.group_slot].data_type = encoded.code_type.clone();
-                    groups[encoded.group_slot] = goose_ir::col_ref(input.field(encoded.input_slot));
-                }
-                (groups, input, output, None)
-            }
-        }
-    };
+    let KeyEncodingPlan {
+        group_exprs: eff_group_exprs,
+        input_schema: eff_input_schema,
+        output_schema: eff_agg_schema,
+        deferred_fd,
+        mut dictionaries,
+    } = KeyEncodingPlan::prepare(
+        &mut req,
+        &source,
+        &mut steps,
+        rank.as_ref().map_or(&[], |(_, _, slots)| slots.as_slice()),
+        ctx,
+    );
     // A global result belongs to the Single exchange's first worker. A UNION
     // stage can also run this branch on workers with no input for that exchange.
     let nonowner_global = eff_group_exprs.is_empty()
@@ -551,7 +633,8 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         steps.push(passthrough);
         return Ok(GroupingOutput::Pipeline(source, steps));
     }
-    let certified_max_groups = if dictionaries.is_empty() && deferred_fd.is_none() {
+    let unencoded_keys = dictionaries.is_empty() && deferred_fd.is_none();
+    let certified_max_groups = if unencoded_keys {
         certified_single_int_group_domain(
             &source,
             &steps,
@@ -561,8 +644,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     } else {
         None
     };
-    let static_perfect_enabled = if dictionaries.is_empty()
-        && deferred_fd.is_none()
+    let static_perfect_enabled = if unencoded_keys
         && agg_exec_inner.group_exprs.len() >= 2
         && !agg_exec_inner.needs_raw_spill()
         && matches!(
@@ -585,66 +667,21 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         && ctx.spill_runtime.is_some()
         && ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded());
 
-    let mut pushed_partial_passthru = false;
-    if steps.is_empty()
+    let pushed_partial_passthru = steps.is_empty()
         && !use_raw_spill
         && !agg_exec_inner.positional_groups
-        && req.default_groups.is_empty()
-        && deferred_fd.is_none()
-        && dictionaries.is_empty()
-        && !nonowner_global
-        && ctx.config.fast_paths.enabled(FastPath::AggScanPushdown)
-        && let Some((scan_aggs, partial_schema)) =
-            compile_pushed_scan_aggregates(&agg_exec_inner, &eff_input_schema)
-        && let PipelineSource::Table {
-            morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
-            ref mut output_schema,
-            ..
-        } = source
-        && !morsels.is_empty()
-    {
-        let upgraded: Option<Vec<_>> = morsels
-            .iter()
-            .map(|m| m.with_pushed_aggregates(&scan_aggs, Arc::clone(&partial_schema)))
-            .collect();
-        if let Some(new_morsels) = upgraded {
-            ctx.config.fast_paths.record(FastPath::AggScanPushdown);
-            *morsels = new_morsels;
-            *output_schema = Arc::clone(&partial_schema);
-            if agg_exec_inner.mode == HashAggMode::Single {
-                agg_exec_inner = HashAggExec::new(
-                    Vec::new(),
-                    req.aggr_exprs,
-                    &partial_schema,
-                    HashAggMode::Final,
-                    Arc::clone(&agg_exec_inner.output_schema),
-                    ctx.config.aggregate_partitions(),
-                    Arc::clone(&metrics),
-                )?
-                .with_memory_pool(ctx.memory_pool.as_ref())
-                .with_fast_paths(&ctx.config.fast_paths);
-            } else {
-                pushed_partial_passthru = true;
-            }
-        }
-    }
-
-    if !pushed_partial_passthru
-        && steps.is_empty()
-        && !use_raw_spill
-        && !agg_exec_inner.positional_groups
-        && matches!(
-            agg_exec_inner.mode,
-            HashAggMode::Single | HashAggMode::Partial
-        )
-        && ctx
-            .config
-            .fast_paths
-            .enabled(FastPath::AggNarrowDecimalScan)
-        && try_enable_narrow_decimal_scan(&mut source, &agg_exec_inner, &eff_input_schema)
-    {
-        ctx.config.fast_paths.record(FastPath::AggNarrowDecimalScan);
-    }
+        && try_push_scan_aggregates_or_narrow_decimals(
+            &mut source,
+            &mut agg_exec_inner,
+            &eff_input_schema,
+            req.aggr_exprs,
+            req.default_groups.is_empty()
+                && deferred_fd.is_none()
+                && dictionaries.is_empty()
+                && !nonowner_global,
+            &metrics,
+            ctx,
+        )?;
 
     let (source_profile, mut out_batches, agg_exec) = if pushed_partial_passthru {
         let collected =
@@ -886,9 +923,6 @@ fn try_enable_narrow_decimal_scan(
     else {
         return false;
     };
-    if morsels.is_empty() {
-        return false;
-    }
     let mut group_keys = std::collections::HashSet::new();
     for g in &agg_exec.group_exprs {
         g.referenced_ids_in(input_schema, &mut group_keys);
@@ -941,26 +975,16 @@ fn compile_pushed_scan_aggregates(
         if !(0..=(*ip as i8)).contains(is) {
             return None;
         }
-        let (slot, lit, adj_op) = match (left.as_ref(), right.as_ref()) {
-            (Expr::Literal(k), col_e) => (
-                bare_column_index(col_e, input_schema)?,
-                k,
-                if *op == BinaryOp::Add {
-                    ScanAggAdjOp::Add
-                } else {
-                    ScanAggAdjOp::ConstSub
-                },
-            ),
-            (col_e, Expr::Literal(k)) => (
-                bare_column_index(col_e, input_schema)?,
-                k,
-                if *op == BinaryOp::Add {
-                    ScanAggAdjOp::Add
-                } else {
-                    ScanAggAdjOp::SubConst
-                },
-            ),
+        let (col, lit, sub_op) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Literal(k), col) => (col, k, ScanAggAdjOp::ConstSub),
+            (col, Expr::Literal(k)) => (col, k, ScanAggAdjOp::SubConst),
             _ => return None,
+        };
+        let slot = bare_column_index(col, input_schema)?;
+        let adj_op = if *op == BinaryOp::Add {
+            ScanAggAdjOp::Add
+        } else {
+            sub_op
         };
         let (_, col_s) = input_schema.field(slot).data_type.narrow_decimal_spec()?;
         if col_s != *is {
@@ -1041,26 +1065,15 @@ fn compile_pushed_scan_aggregates(
                 )
             }
             AggFunc::Sum => {
-                let state_kind = match p_fields.as_slice() {
-                    [f0, f1]
-                        if f0.data_type == DataType::Int64 && f1.data_type == DataType::Int64 =>
-                    {
-                        ScanAggStateKind::SignedIntSum2
-                    }
-                    [f0, f1, f2]
-                        if f0.data_type == DataType::Int64
-                            && matches!(f1.data_type, DataType::Decimal(38, _))
-                            && f2.data_type == DataType::Decimal(38, 0) =>
-                    {
-                        let DataType::Decimal(38, scale) = f1.data_type else {
-                            return None;
-                        };
-                        ScanAggStateKind::WideDecimalSum3 { scale }
-                    }
-                    [f0] if matches!(f0.data_type, DataType::Decimal(..)) => {
-                        let DataType::Decimal(precision, scale) = f0.data_type else {
-                            return None;
-                        };
+                let types: Vec<_> = p_fields.iter().map(|f| &f.data_type).collect();
+                let state_kind = match types.as_slice() {
+                    [DataType::Int64, DataType::Int64] => ScanAggStateKind::SignedIntSum2,
+                    [
+                        DataType::Int64,
+                        DataType::Decimal(38, scale),
+                        DataType::Decimal(38, 0),
+                    ] => ScanAggStateKind::WideDecimalSum3 { scale: *scale },
+                    &[&DataType::Decimal(precision, scale)] => {
                         ScanAggStateKind::DecimalSum1 { precision, scale }
                     }
                     _ => return None,
@@ -1104,46 +1117,35 @@ fn compile_pushed_scan_aggregates(
                     if out_scale != *prod_scale {
                         return None;
                     }
-                    if let (Some(ls), Some(rs)) = (
+                    let scale = |slot: usize| {
+                        input_schema
+                            .field(slot)
+                            .data_type
+                            .narrow_decimal_spec()
+                            .map(|(_, s)| s)
+                    };
+                    // Either both factors are columns, or one is literal-adjusted.
+                    let (ls, rs, s2, right_adj) = match (
                         bare_column_index(left, input_schema),
                         bare_column_index(right, input_schema),
                     ) {
-                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
-                        let (_, s2) = input_schema.field(rs).data_type.narrow_decimal_spec()?;
-                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
-                            return None;
+                        (Some(ls), Some(rs)) => (ls, rs, scale(rs)?, None),
+                        (Some(ls), None) => {
+                            let (rs, s2, adj_op, k) = parse_adj(right)?;
+                            (ls, rs, s2, Some((adj_op, k)))
                         }
-                        ScanAggOp::SumAdjustedProduct {
-                            left_slot: ls,
-                            right_slot: rs,
-                            right_adj: None,
+                        (None, column) => {
+                            let (rs, s2, adj_op, k) = parse_adj(left)?;
+                            (column?, rs, s2, Some((adj_op, k)))
                         }
-                    } else if let (Some(ls), Some((rs, s2, adj_op, k_i64))) =
-                        (bare_column_index(left, input_schema), parse_adj(right))
-                    {
-                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
-                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
-                            return None;
-                        }
-                        ScanAggOp::SumAdjustedProduct {
-                            left_slot: ls,
-                            right_slot: rs,
-                            right_adj: Some((adj_op, k_i64)),
-                        }
-                    } else if let (Some((rs, s2, adj_op, k_i64)), Some(ls)) =
-                        (parse_adj(left), bare_column_index(right, input_schema))
-                    {
-                        let (_, s1) = input_schema.field(ls).data_type.narrow_decimal_spec()?;
-                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
-                            return None;
-                        }
-                        ScanAggOp::SumAdjustedProduct {
-                            left_slot: ls,
-                            right_slot: rs,
-                            right_adj: Some((adj_op, k_i64)),
-                        }
-                    } else {
+                    };
+                    if i16::from(scale(ls)?) + i16::from(s2) != i16::from(*prod_scale) {
                         return None;
+                    }
+                    ScanAggOp::SumAdjustedProduct {
+                        left_slot: ls,
+                        right_slot: rs,
+                        right_adj,
                     }
                 } else {
                     return None;
