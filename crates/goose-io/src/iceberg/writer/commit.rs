@@ -27,7 +27,11 @@ use super::IcebergStagedFile;
 use super::IcebergTableWriter;
 use super::prepare::CommitStorageTarget;
 use super::prepare::CommitWriteSpec;
+use super::prepare::check_write_origin;
+use super::prepare::find_idempotent_snapshot;
+use super::prepare::idempotent_commit_result;
 use super::prepare::prepare_commit_state;
+use super::prepare::validate_bound_table;
 use super::publish::CommitArtifacts;
 use super::publish::current_timestamp_ms;
 use super::publish::load_existing_metadata_version;
@@ -148,6 +152,20 @@ impl IcebergTableWriter {
                 .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name)),
         };
         crate::iceberg::metadata::validate_iceberg_write_options(options, schema, fallback_fmt)?;
+        if let Some(idempotency_key) = options.iceberg_idempotency_key()
+            && let Some((existing_ver, _, existing_meta)) = &existing_uri
+        {
+            check_write_origin(Some(existing_meta), &table_uri, options)?;
+            validate_bound_table(Some(existing_meta), options)?;
+            if let Some(existing_snap) = find_idempotent_snapshot(existing_meta, idempotency_key) {
+                cleanup_uncommitted_local_staged(table_dir, staged_files);
+                return Ok(idempotent_commit_result(
+                    *existing_ver,
+                    existing_meta,
+                    existing_snap,
+                ));
+            }
+        }
         if error_if_exists && existing_uri.is_some() {
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
                 "Iceberg table already exists at {}",
@@ -301,5 +319,25 @@ pub(super) fn validate_format_version(v: u8) -> exn::Result<(), IoError> {
         Err(exn::Exn::new(IoError::invalid_sql(format!(
             "Unsupported Iceberg format_version {v} (supported: 2, 3)"
         ))))
+    }
+}
+
+fn cleanup_uncommitted_local_staged(table_dir: &Path, staged_files: &[IcebergStagedFile]) {
+    let committed_data_dir = table_dir
+        .join("data")
+        .canonicalize()
+        .unwrap_or_else(|_| table_dir.join("data"));
+    for sf in staged_files {
+        if sf.staged_path.as_os_str().is_empty() {
+            continue;
+        }
+        let canonical = sf
+            .staged_path
+            .canonicalize()
+            .unwrap_or_else(|_| sf.staged_path.clone());
+        if canonical.starts_with(&committed_data_dir) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&sf.staged_path);
     }
 }

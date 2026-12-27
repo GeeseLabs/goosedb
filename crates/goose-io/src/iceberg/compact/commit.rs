@@ -553,7 +553,7 @@ fn commit_data_compaction_once(
         Some(prev_snap.snapshot_id),
     )?;
 
-    let mut summary = HashMap::new();
+    let mut summary = carry_forward_custom_summary(&prev_snap.summary);
     let operation = "replace";
     validate_maintain_commit_operation(operation)?;
     summary.insert("operation".to_string(), operation.to_string());
@@ -1092,13 +1092,58 @@ fn rewrite_manifests_once(
     )?;
 
     let manifests_after = manifest_list_entries.len();
-    let mut summary = prev_snap.summary.clone();
+    let total_records: i64 = existing_data
+        .iter()
+        .map(|d| d.entry.data_file.record_count)
+        .sum();
+    let total_pos_deletes: i64 = existing_deletes
+        .iter()
+        .filter(|d| d.entry.data_file.content == 1)
+        .map(|d| d.entry.data_file.record_count)
+        .sum();
+    let total_eq_deletes: i64 = existing_deletes
+        .iter()
+        .filter(|d| d.entry.data_file.content == 2)
+        .map(|d| d.entry.data_file.record_count)
+        .sum();
+    let computed_files_size = existing_data
+        .iter()
+        .all(|d| d.entry.data_file.file_size_in_bytes > 0)
+        .then(|| {
+            existing_data.iter().try_fold(0_i64, |acc, d| {
+                acc.checked_add(d.entry.data_file.file_size_in_bytes)
+            })
+        })
+        .flatten();
+    let mut summary = carry_forward_custom_summary(&prev_snap.summary);
     summary.insert("operation".to_string(), "replace".to_string());
     summary.insert(
         "manifests-replaced".to_string(),
         manifests_before.to_string(),
     );
     summary.insert("manifests-created".to_string(), manifests_after.to_string());
+    summary.insert(
+        "total-data-files".to_string(),
+        existing_data.len().to_string(),
+    );
+    summary.insert("total-records".to_string(), total_records.to_string());
+    if let Some(size) = computed_files_size {
+        summary.insert("total-files-size".to_string(), size.to_string());
+    } else if let Some(prev_size) = prev_snap.summary.get("total-files-size") {
+        summary.insert("total-files-size".to_string(), prev_size.clone());
+    }
+    summary.insert(
+        "total-delete-files".to_string(),
+        existing_deletes.len().to_string(),
+    );
+    summary.insert(
+        "total-position-deletes".to_string(),
+        total_pos_deletes.to_string(),
+    );
+    summary.insert(
+        "total-equality-deletes".to_string(),
+        total_eq_deletes.to_string(),
+    );
 
     metadata.last_sequence_number = ids.next_seq;
     metadata.last_updated_ms = ids.now_ms;
@@ -1134,4 +1179,17 @@ fn rewrite_manifests_once(
         delete_files_tracked: existing_deletes.len(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }))
+}
+
+/// Copies non-reserved custom snapshot summary entries (such as `gooseflow.*` watermarks) from
+/// `prev` onto a physical `replace` maintenance snapshot while excluding standard Iceberg metrics
+/// that are freshly computed for the replacement snapshot.
+fn carry_forward_custom_summary(prev: &HashMap<String, String>) -> HashMap<String, String> {
+    prev.iter()
+        .filter(|(key, _)| {
+            !goose_ir::SinkOptions::is_reserved_iceberg_summary_key(key)
+                && !key.starts_with("partitions.")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }

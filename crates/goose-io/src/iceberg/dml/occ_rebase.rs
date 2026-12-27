@@ -82,7 +82,7 @@ fn is_pure_append(snap: &IcebergSnapshot) -> bool {
             .all(|key| summary_zero(snap, key))
 }
 
-fn is_pure_replace(snap: &IcebergSnapshot) -> bool {
+pub(crate) fn is_pure_replace(snap: &IcebergSnapshot) -> bool {
     snap.summary.get("operation").map(String::as_str) == Some("replace")
         && REPLACE_FORBIDDEN_ADDED_DELETE_KEYS
             .iter()

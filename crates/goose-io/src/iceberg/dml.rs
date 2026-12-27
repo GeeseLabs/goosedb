@@ -18,7 +18,7 @@
 //! full-file drops) in a single snapshot anchored to `base_snapshot_id`.
 
 mod cow;
-mod occ_rebase;
+pub(crate) mod occ_rebase;
 mod staged;
 
 use std::collections::BTreeMap;

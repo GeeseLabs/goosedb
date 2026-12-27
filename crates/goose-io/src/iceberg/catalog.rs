@@ -14,6 +14,7 @@
 
 //! Publication of table writes and maintenance actions through the catalog they are bound to.
 
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
@@ -30,6 +31,26 @@ use super::writer::serialize_iceberg_metadata_json;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 
+/// Rebase rules applied when opening a bound catalog table whose pointer advanced since bind time.
+#[derive(Clone, Copy)]
+pub(crate) struct CatalogRebasePolicy<'a> {
+    /// Allow rebasing onto any newer revision with the same table identity, schema, and partition
+    /// spec (used by unpinned `Append` writes).
+    pub(crate) same_layout: bool,
+    /// Optional optimistic CAS precondition allowing pure physical `replace` compaction chains.
+    pub(crate) expected_snapshot: IcebergSnapshotPrecondition,
+    /// Optional `goose.idempotency_key` allowing an already-landed commit to resolve idempotently.
+    pub(crate) idempotency_key: Option<&'a str>,
+}
+
+impl CatalogRebasePolicy<'_> {
+    pub(crate) const STRICT: Self = Self {
+        same_layout: false,
+        expected_snapshot: IcebergSnapshotPrecondition::Unchecked,
+        idempotency_key: None,
+    };
+}
+
 pub(crate) enum CatalogCommit {
     S3Cas(S3CasCommit),
     Rest(RestCommit),
@@ -42,23 +63,22 @@ impl CatalogCommit {
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::open_with(target, location, credentials, false)
+        Self::open_with_policy(target, location, credentials, CatalogRebasePolicy::STRICT)
     }
 
-    /// Like [`Self::open`], but lets a write that `rebase`s start from a newer revision of the
-    /// same table.
-    pub(crate) fn open_with(
+    /// Like [`Self::open`], governed by `policy` when the catalog pointer moved since binding.
+    pub(crate) fn open_with_policy(
         target: &IcebergCatalogWrite,
         location: &str,
         credentials: &StorageCredentials,
-        rebase: bool,
+        policy: CatalogRebasePolicy<'_>,
     ) -> exn::Result<Self, IoError> {
         match target.kind {
             IcebergCatalogKind::Rest => {
-                RestCommit::open(target, location, credentials, rebase).map(Self::Rest)
+                RestCommit::open(target, location, credentials, policy).map(Self::Rest)
             }
             IcebergCatalogKind::Directory | IcebergCatalogKind::S3Cas => {
-                S3CasCommit::open(target, location, credentials, rebase).map(Self::S3Cas)
+                S3CasCommit::open(target, location, credentials, policy).map(Self::S3Cas)
             }
         }
     }
@@ -71,9 +91,16 @@ impl CatalogCommit {
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         match target.kind {
-            IcebergCatalogKind::Rest => {
-                RestCommit::open(target, location, credentials, true).map(Self::Rest)
-            }
+            IcebergCatalogKind::Rest => RestCommit::open(
+                target,
+                location,
+                credentials,
+                CatalogRebasePolicy {
+                    same_layout: true,
+                    ..CatalogRebasePolicy::STRICT
+                },
+            )
+            .map(Self::Rest),
             IcebergCatalogKind::Directory | IcebergCatalogKind::S3Cas => {
                 S3CasCommit::open_altered(target, location, credentials).map(Self::S3Cas)
             }

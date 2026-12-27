@@ -14,12 +14,17 @@
 
 {{- $name := include "goosedb.name" . }}
 {{- $file := .Values.goosefile }}
+{{- $replicas := int .Values.coordinator.replicas }}
+{{- if or (lt $replicas 0) (gt $replicas 1) }}
+{{- fail (printf "coordinator.replicas must be 0 or 1 (got %v): each GooseDB flock runs at most one active coordinator for single-node job/upload coordination; scale compute horizontally via worker.replicas (or keda)" .Values.coordinator.replicas) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}-coordinator
 spec:
-  replicas: {{ .Values.coordinator.replicas }}
+  replicas: {{ $replicas }}
+  # Recreate prevents two coordinators from running concurrently during rollouts.
   strategy: {type: Recreate}
   selector:
     matchLabels: {app: {{ $name }}-coordinator}

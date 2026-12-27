@@ -48,6 +48,7 @@ pub use self::batch::BatchTableWriteOptions;
 pub(crate) use self::prepare::new_table_uuid;
 pub(crate) use self::prepare::preflight_existing_overwrite;
 pub(crate) use self::prepare::preflight_expected_snapshot_id;
+pub(crate) use self::prepare::preflight_idempotent_replay;
 pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::publish::current_timestamp_ms;
 pub(crate) use self::publish::load_existing_metadata_version;

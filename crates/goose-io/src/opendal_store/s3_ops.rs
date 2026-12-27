@@ -15,15 +15,18 @@
 //! High-level object listing, conditional writes, deletion, and S3 multipart cleanup
 //! for [`super::OpenDalObjectStore`].
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures_core::Stream as _;
 use goose_ir::ErrorCode;
 use opendal::Operator;
+use parking_lot::Mutex;
 use reqsign_core::SignRequest;
 
 use super::DEFAULT_OP_TIMEOUT;
@@ -50,6 +53,37 @@ use crate::credentials::ScopedGrant;
 use crate::object_store::ObjectStore;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
+
+/// Bounded in-process cache size for S3 conditional-write probe outcomes.
+const MAX_S3_CAS_PROBE_CACHE_ENTRIES: usize = 1024;
+const PROBE_INVALID_ETAG: &str = "\"goose-invalid-etag-probe\"";
+const PROBE_INVALID_ETAG_ALT: &str = "\"goose-invalid-etag-probe-alt\"";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct S3CasProbeKey {
+    endpoint: String,
+    bucket: String,
+    catalog_root: String,
+}
+
+#[derive(Debug, Clone)]
+enum S3CasProbeOutcome {
+    Supported,
+    Unsupported(String),
+}
+
+fn s3_cas_probe_cache() -> &'static Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>> {
+    static CACHE: OnceLock<Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_s3_cas_probe_outcome(key: S3CasProbeKey, outcome: S3CasProbeOutcome) {
+    let mut cache = s3_cas_probe_cache().lock();
+    if cache.len() >= MAX_S3_CAS_PROBE_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, outcome);
+}
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
@@ -764,6 +798,178 @@ impl OpenDalObjectStore {
     ) -> exn::Result<Option<String>, IoError> {
         self.conditional_write_returning_etag(key, Some(expected_etag), data)
             .await
+    }
+
+    /// Actively verifies that the S3-compatible store backing `catalog_root` enforces conditional
+    /// `If-Match` (and `If-None-Match: *`) write preconditions rather than silently ignoring them
+    /// and returning `200 OK`.
+    ///
+    /// Results are cached in-process per `(endpoint, bucket, catalog_root)` so only the first
+    /// writable S3 CAS catalog mutation incurs the probe round trips. Transient network or auth
+    /// errors are never cached.
+    pub async fn verify_s3_conditional_write_support(
+        &self,
+        catalog_root: &str,
+    ) -> exn::Result<(), IoError> {
+        let parsed = parse_location(catalog_root.trim_end_matches('/'))?;
+        let ParsedScheme::S3 { bucket } = parsed.scheme else {
+            exn::bail!(IoError::invalid_sql(format!(
+                "S3 conditional write verification requires an s3:// catalog root, got '{}'",
+                redact_uri(catalog_root)
+            )));
+        };
+        let normalized_root = if parsed.rel_key.is_empty() {
+            parsed.base_uri.clone()
+        } else {
+            format!(
+                "{}/{}",
+                parsed.base_uri,
+                parsed.rel_key.trim_end_matches('/')
+            )
+        };
+        let resolved_cred = self
+            .credentials
+            .lookup_enclosing_async(&normalized_root)
+            .await?;
+        let grant = resolved_cred.as_deref().map(|(g, _)| g);
+        let endpoint = grant_prop(grant, &["s3.endpoint"])
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_owned();
+        let cache_key = S3CasProbeKey {
+            endpoint,
+            bucket,
+            catalog_root: normalized_root.clone(),
+        };
+        if let Some(cached) = s3_cas_probe_cache().lock().get(&cache_key).cloned() {
+            return match cached {
+                S3CasProbeOutcome::Supported => Ok(()),
+                S3CasProbeOutcome::Unsupported(msg) => Err(IoError::invalid_sql(msg).into()),
+            };
+        }
+
+        let probe_key = format!(
+            "{normalized_root}/_catalog/.goose_cas_probe_{}",
+            crate::iceberg::writer::new_table_uuid()
+        );
+        self.check_mutation_path(&probe_key)?;
+        let (op, _, _) = self
+            .open_dal_target_async(&probe_key, true, || {
+                "Conditional S3 CAS writes require a writable S3 object store URL".to_owned()
+            })
+            .await?;
+        let cap = op.info().capability();
+        if !cap.write_with_if_not_exists || !cap.write_with_if_match {
+            let msg = format!(
+                "Object store at '{}' does not advertise conditional If-Match/If-None-Match writes; \
+                 refusing writable zero-catalog S3 CAS",
+                redact_uri(&normalized_root)
+            );
+            cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
+            exn::bail!(IoError::invalid_sql(msg));
+        }
+
+        let created_etag = match self
+            .write_if_not_exists_returning_etag(&probe_key, b"goose-cas-probe".to_vec())
+            .await
+        {
+            Ok(Some(etag)) => etag,
+            Ok(None) => {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Object store at '{}' rejected fresh conditional probe object creation; \
+                     refusing writable zero-catalog S3 CAS",
+                    redact_uri(&normalized_root)
+                )));
+            }
+            Err(err) => {
+                if matches!(err.code, ErrorCode::Transport | ErrorCode::Cancelled) {
+                    self.cleanup_s3_cas_probe_key(&probe_key).await;
+                }
+                return Err(err);
+            }
+        };
+
+        let bogus_etag = if normalize_etag(&created_etag) == normalize_etag(PROBE_INVALID_ETAG) {
+            PROBE_INVALID_ETAG_ALT
+        } else {
+            PROBE_INVALID_ETAG
+        };
+        let if_match_probe = self
+            .write_if_match_returning_etag(
+                &probe_key,
+                bogus_etag,
+                b"goose-cas-probe-if-match".to_vec(),
+            )
+            .await;
+        let if_none_match_probe = if matches!(if_match_probe, Ok(None)) {
+            Some(
+                self.write_if_not_exists_returning_etag(
+                    &probe_key,
+                    b"goose-cas-probe-if-none-match".to_vec(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+
+        // Always remove the temporary probe object before returning, regardless of probe outcome.
+        self.cleanup_s3_cas_probe_key(&probe_key).await;
+
+        match if_match_probe {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                let msg = format!(
+                    "Object store at '{}' ignored conditional If-Match write precondition \
+                     (returned 200 OK for mismatched ETag); refusing writable zero-catalog \
+                     S3 CAS to prevent silent lost updates",
+                    redact_uri(&normalized_root)
+                );
+                cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Unsupported(msg.clone()));
+                exn::bail!(IoError::invalid_sql(msg));
+            }
+            Err(err) => return Err(err),
+        }
+
+        if let Some(probe) = if_none_match_probe {
+            match probe {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    let msg = format!(
+                        "Object store at '{}' ignored conditional If-None-Match write precondition \
+                         (returned 200 OK for existing object); refusing writable zero-catalog \
+                         S3 CAS to prevent silent overwrites",
+                        redact_uri(&normalized_root)
+                    );
+                    cache_s3_cas_probe_outcome(
+                        cache_key,
+                        S3CasProbeOutcome::Unsupported(msg.clone()),
+                    );
+                    exn::bail!(IoError::invalid_sql(msg));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        cache_s3_cas_probe_outcome(cache_key, S3CasProbeOutcome::Supported);
+        Ok(())
+    }
+
+    async fn cleanup_s3_cas_probe_key(&self, probe_key: &str) {
+        let res = crate::object_store::scope_io(
+            goose_vector::QueryDeadline::after_ms(Some(5_000)),
+            self.delete_object(probe_key),
+        )
+        .await;
+        if let Err(err) = res
+            && err.code != ErrorCode::TableNotFound
+        {
+            log::warn!(
+                "Failed to remove temporary S3 CAS probe object '{}': {}",
+                redact_uri(probe_key),
+                err
+            );
+        }
     }
 
     /// Deletes a single object at `key`.

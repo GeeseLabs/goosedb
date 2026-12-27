@@ -50,28 +50,38 @@ pub(super) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
 }
 
 pub(super) struct OpenDalCasStore {
+    warehouse: String,
     store: OpenDalObjectStore,
     credentials: StorageCredentials,
     maintain_only: bool,
 }
 
 impl OpenDalCasStore {
-    pub(super) fn new(credentials: StorageCredentials) -> Self {
+    pub(super) fn new(warehouse: String, credentials: StorageCredentials) -> Self {
         let store = OpenDalObjectStore::with_credentials(credentials.clone());
         Self {
+            warehouse,
             store,
             credentials,
             maintain_only: false,
         }
     }
 
-    pub(super) fn new_for_maintain(credentials: StorageCredentials) -> Self {
+    pub(super) fn new_for_maintain(warehouse: String, credentials: StorageCredentials) -> Self {
         let store = OpenDalObjectStore::with_credentials_for_maintain(credentials.clone());
         Self {
+            warehouse,
             store,
             credentials,
             maintain_only: true,
         }
+    }
+
+    fn verify_cas_support(&self) -> anyhow::Result<()> {
+        let store = self.store.clone();
+        let warehouse = self.warehouse.clone();
+        run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
+            .map_err(io_to_anyhow)
     }
 
     /// Decides a conditional write that did not report success. The client repeats a request
@@ -225,6 +235,7 @@ impl ObjectIO for OpenDalCasStore {
         } else {
             policy.check_write_path(path).map_err(io_to_anyhow)?;
         }
+        self.verify_cas_support()?;
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
@@ -266,6 +277,7 @@ impl CasObjectStore for OpenDalCasStore {
 
     fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
+        self.verify_cas_support()?;
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
@@ -284,6 +296,7 @@ impl CasObjectStore for OpenDalCasStore {
         bytes: &[u8],
     ) -> anyhow::Result<ConditionalWrite> {
         self.validate_object_path(path)?;
+        self.verify_cas_support()?;
         let store = self.store.clone();
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
