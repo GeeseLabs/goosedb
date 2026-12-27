@@ -267,19 +267,22 @@ impl EtlOptionBuilder {
             };
             return self.column_option(ident, setting, raw, span);
         }
-        if let Some((prefix, summary_key)) = key.split_once('.')
-            && prefix.eq_ignore_ascii_case("summary")
+        if let Some((prefix, prop_key)) = key.split_once('.')
+            && (prefix.eq_ignore_ascii_case("commit") || prefix.eq_ignore_ascii_case("summary"))
         {
-            SinkOptions::validate_iceberg_summary_entry(summary_key, raw)
-                .map_err(SqlError::from)?;
+            SinkOptions::validate_commit_property_entry(prop_key, raw).map_err(SqlError::from)?;
+            if prop_key == SinkOptions::IDEMPOTENCY_KEY {
+                self.options.idempotency_key = Some(raw.into());
+            }
             if self
                 .options
-                .iceberg_summary_properties
-                .insert(summary_key.to_owned(), raw.to_owned())
+                .commit_properties
+                .insert(prop_key.to_owned(), raw.to_owned())
                 .is_some()
             {
                 exn::bail!(SqlError::invalid_sql(format!(
-                    "Duplicate {ctx_name} snapshot summary option 'summary.{summary_key}'"
+                    "Duplicate {ctx_name} commit property option '{}.{prop_key}'",
+                    prefix.to_ascii_lowercase()
                 )));
             }
             return Ok(());
@@ -373,12 +376,12 @@ impl EtlOptionBuilder {
                     .format_options
                     .insert("write.format.default".to_owned(), v);
             }
-            "expected_snapshot_id" => {
+            "expected_version" | "expected_snapshot_id" => {
                 let trimmed = raw.trim();
                 let expected = if trimmed.eq_ignore_ascii_case("null")
                     || (ctx_name != "INSERT" && trimmed.eq_ignore_ascii_case("none"))
                 {
-                    goose_ir::IcebergSnapshotPrecondition::RequireEmpty
+                    goose_ir::CommitPrecondition::RequireEmpty
                 } else {
                     let id = trimmed.parse::<i64>().map_err(|e| {
                         SqlError::invalid_sql(format!(
@@ -390,9 +393,9 @@ impl EtlOptionBuilder {
                             "Option '{key}' must be >= 0 or NULL"
                         )));
                     }
-                    goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(id)
+                    goose_ir::CommitPrecondition::RequireVersion(id)
                 };
-                self.options.iceberg_expected_snapshot = expected;
+                self.options.expected_version = expected;
             }
             "delimiter" | "header" | "quote" => {
                 self.options.format_options.insert(folded, raw.to_owned());
@@ -413,6 +416,14 @@ impl EtlOptionBuilder {
     }
 
     pub(super) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
+        self.finish_format_options_for_table(None, context)
+    }
+
+    pub(super) fn finish_format_options_for_table(
+        &mut self,
+        table_name: Option<&str>,
+        context: &str,
+    ) -> exn::Result<(), SqlError> {
         if self.format.custom_driver().is_some() {
             self.options.format_options.extend(
                 std::mem::take(&mut self.unknown_options)
@@ -443,7 +454,7 @@ impl EtlOptionBuilder {
             }
         }
         self.options
-            .validate_format_options(&self.format)
+            .validate_format_options_for_table(table_name, &self.format)
             .map_err(SqlError::from)?;
         Ok(())
     }
@@ -453,9 +464,11 @@ impl EtlOptionBuilder {
         if key == "write.format.default" && is_null_option(&prop.value) {
             return false;
         }
+        let folded = key.to_ascii_lowercase();
         option_slot(&key).is_some()
             || removed_legacy_option_replacement(&key).is_some()
-            || key.to_ascii_lowercase().starts_with("summary.")
+            || folded.starts_with("commit.")
+            || folded.starts_with("summary.")
             || key
                 .split_once('.')
                 .is_some_and(|(prefix, _)| column_setting(prefix).is_some())
@@ -464,12 +477,12 @@ impl EtlOptionBuilder {
     pub(super) fn table_properties(&mut self, props: Vec<SqlOption>) -> exn::Result<(), SqlError> {
         let parsed = parse_scalar_properties(props, "table", PropertyNullHandling::Remove)?;
         for (key, value) in parsed {
-            if self.options.iceberg_table_properties.contains_key(&key) {
+            if self.options.table_properties.contains_key(&key) {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "Duplicate table property '{key}'"
                 )));
             }
-            self.options.iceberg_table_properties.insert(key, value);
+            self.options.table_properties.insert(key, value);
         }
         Ok(())
     }
@@ -683,7 +696,7 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "compression" => "compression",
         "format_version" => "format_version",
         "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
-        "expected_snapshot_id" => "expected_snapshot_id",
+        "expected_version" | "expected_snapshot_id" => "expected_version",
         "partition_by" | "partition" => "partition_by",
         "delimiter" => "delimiter",
         "header" => "header",

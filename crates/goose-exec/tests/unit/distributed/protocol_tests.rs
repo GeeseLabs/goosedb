@@ -181,10 +181,10 @@ fn iceberg_partition_layout_round_trips_in_worker_plans() {
             partition_field_name: "slot".into(),
             transform: goose_ir::PartitionTransform::Bucket(31),
         });
-    spec.options.iceberg_base_spec = Some(goose_ir::IcebergBaseSpec {
+    spec.options.iceberg_base_spec = Some(Box::new(goose_ir::IcebergBaseSpec {
         spec_id: 42,
         table_uuid: "table-uuid".into(),
-    });
+    }));
     spec.options.iceberg_temporal_columns = [
         ("t".into(), IcebergTemporalType::Time),
         ("ts".into(), IcebergTemporalType::Timestamptz),

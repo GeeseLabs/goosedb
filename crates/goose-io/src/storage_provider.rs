@@ -320,7 +320,7 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn sink_credentials_wire(&self, spec: &SinkSpec) -> exn::Result<Vec<WireGrantEntry>, IoError> {
-        if spec.options.iceberg_catalog.is_some() {
+        if spec.options.iceberg_catalog.is_some() || spec.options.cas_generic_catalog.is_some() {
             if !crate::is_remote_uri(&spec.target_path) {
                 return Ok(Vec::new());
             }

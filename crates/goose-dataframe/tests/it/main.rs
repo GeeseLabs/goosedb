@@ -22,6 +22,7 @@ mod approx_quantile;
 mod arithmetic_equijoin;
 mod arrow_c_ffi;
 mod binder_and_typed_params;
+mod cas_catalog_governance;
 mod context;
 mod cooperative_scan;
 mod cross_join_fanout;

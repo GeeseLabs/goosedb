@@ -124,21 +124,52 @@ impl SessionContext {
                     credentials.clone(),
                 )?;
                 let identifier = directory_table_id(namespace, table);
-                let location = if let Some(loaded) =
-                    catalog.load_table(&identifier.namespace, &identifier.name)?
-                {
-                    loaded.pointer.metadata_location
-                } else if let Some(path) =
-                    catalog.discover(&identifier.namespace, &identifier.name)?
-                {
-                    path
-                } else {
-                    return Ok(None);
-                };
-                check(&location)?;
-                let source =
-                    IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
-                (Arc::new(source), location, credentials)
+                match catalog.load_table_entry(&identifier.namespace, &identifier.name)? {
+                    Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(loaded)) => {
+                        let location = loaded.pointer.metadata_location;
+                        check(&location)?;
+                        let source = IcebergTableSource::open_location(
+                            name,
+                            &location,
+                            None,
+                            credentials.clone(),
+                        )?;
+                        (Arc::new(source), location, credentials)
+                    }
+                    Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(loaded)) => {
+                        let location = loaded.pointer.location;
+                        check(&location)?;
+                        let table_creds = if location_within_directory(&mount.source, &location) {
+                            self.mount_credentials(mount, &location)?
+                        } else {
+                            self.credentials_for_location(&location)?
+                        };
+                        let source = goose_io::open_with_format(
+                            name,
+                            &location,
+                            &loaded.pointer.format,
+                            &Default::default(),
+                            table_creds.clone(),
+                            &self.format_registry,
+                        )?;
+                        (source, location, table_creds)
+                    }
+                    None => {
+                        let Some(location) =
+                            catalog.discover(&identifier.namespace, &identifier.name)?
+                        else {
+                            return Ok(None);
+                        };
+                        check(&location)?;
+                        let source = IcebergTableSource::open_location(
+                            name,
+                            &location,
+                            None,
+                            credentials.clone(),
+                        )?;
+                        (Arc::new(source), location, credentials)
+                    }
+                }
             }
             MountKind::IcebergRest => {
                 let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;

@@ -603,7 +603,7 @@ fn iceberg_properties_survive_ctas_and_reject_duplicates() {
     .unwrap();
     let (_, spec) = sink(&stmt);
     assert_eq!(
-        spec.options.iceberg_table_properties["goose.managed_by"].as_deref(),
+        spec.options.table_properties["goose.managed_by"].as_deref(),
         Some("team")
     );
     for sql in [
@@ -1842,10 +1842,21 @@ fn insert_with_options_and_cte() {
     let stmt=sql_to_plan("INSERT INTO customer WITH ('expected_snapshot_id'='0','summary.run'='ok') SELECT 1::BIGINT,'x'",&catalog).unwrap();
     let (_, spec) = sink(&stmt);
     assert_eq!(
-        spec.options.iceberg_expected_snapshot,
-        goose_ir::IcebergSnapshotPrecondition::RequireEmpty
+        spec.options.expected_version,
+        goose_ir::CommitPrecondition::RequireEmpty
     );
-    assert_eq!(spec.options.iceberg_summary_properties["run"], "ok");
+    assert_eq!(spec.options.commit_properties["run"], "ok");
+    let neutral_stmt = sql_to_plan(
+        "INSERT INTO customer WITH ('expected_version'='5','commit.run'='ok2') SELECT 1::BIGINT,'x'",
+        &catalog,
+    )
+    .unwrap();
+    let (_, neutral_spec) = sink(&neutral_stmt);
+    assert_eq!(
+        neutral_spec.options.expected_version,
+        goose_ir::CommitPrecondition::RequireVersion(5)
+    );
+    assert_eq!(neutral_spec.options.commit_properties["run"], "ok2");
     sql_to_plan(
         "INSERT INTO customer WITH src AS (SELECT * FROM customer) SELECT * FROM src",
         &catalog,

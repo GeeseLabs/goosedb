@@ -862,12 +862,12 @@ impl SessionContext {
             };
             let (mut opts, partition_by) = empty_table_write_config.unwrap_or_default();
             opts.write_origin = self.write_origin.clone();
-            if opts.iceberg_idempotency_key().is_none()
-                && let Some(key) = self.iceberg_idempotency_key.as_deref()
+            if opts.idempotency_key().is_none()
+                && let Some(key) = self.commit_idempotency_key.as_deref()
             {
-                opts = opts.with_iceberg_idempotency_key(key);
+                opts = opts.with_idempotency_key(key);
             }
-            opts.iceberg_expected_snapshot = goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
+            opts.expected_version = goose_ir::CommitPrecondition::RequireEmpty;
             opts.iceberg_catalog = target.catalog_write.clone().map(Box::new);
             IcebergTableWriter::commit_parquet_files_location_with_options(
                 &target.location,

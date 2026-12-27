@@ -116,7 +116,7 @@ impl SessionContext {
     ) -> exn::Result<(), DataFrameError> {
         self.ensure_writable()?;
         spec.options
-            .validate_format_options(&spec.format)
+            .validate_format_options_for_table(spec.table_name.as_deref(), &spec.format)
             .map_err(DataFrameError::from)?;
         if spec.format == SinkFormat::Memory {
             return Ok(());

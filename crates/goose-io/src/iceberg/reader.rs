@@ -301,10 +301,10 @@ impl IcebergTableSource {
         };
         let mut options = super::metadata::read_write_options(&self.properties)?;
         options.iceberg_temporal_columns = super::metadata::temporal_columns(&self.ice_fields);
-        options.iceberg_base_spec = Some(goose_ir::IcebergBaseSpec {
+        options.iceberg_base_spec = Some(Box::new(goose_ir::IcebergBaseSpec {
             spec_id: spec.spec_id,
             table_uuid: uuid.clone(),
-        });
+        }));
         if !self.plain_identity_spec(spec) {
             options.iceberg_partitions = fields;
         }

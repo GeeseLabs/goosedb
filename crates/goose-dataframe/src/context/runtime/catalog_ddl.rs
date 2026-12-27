@@ -325,21 +325,35 @@ impl SessionContext {
         let mut tables = Vec::with_capacity(contents.tables.len());
         for table in &contents.tables {
             let found = match store {
-                Store::Cas(catalog) => catalog.load_table(&levels, table)?.map(|loaded| {
-                    let json = loaded.metadata.json();
-                    let location = json["location"].as_str().unwrap_or_default();
-                    let owner = json["properties"][MANAGED_BY].as_str();
-                    (location.to_owned(), owner.map(str::to_owned))
-                }),
+                Store::Cas(catalog) => {
+                    catalog
+                        .load_table_entry(&levels, table)?
+                        .map(|entry| match entry {
+                            goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
+                                loaded,
+                            ) => {
+                                let json = loaded.metadata.json();
+                                let location = json["location"].as_str().unwrap_or_default();
+                                let owner = json["properties"][MANAGED_BY].as_str();
+                                (location.to_owned(), owner.map(str::to_owned), true)
+                            }
+                            goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(
+                                loaded,
+                            ) => {
+                                let owner = loaded.pointer.properties.get(MANAGED_BY).cloned();
+                                (loaded.pointer.location, owner, false)
+                            }
+                        })
+                }
                 Store::Rest(client) => rest(client, table).load()?.map(|mut loaded| {
                     let owner = loaded.metadata.properties.remove(MANAGED_BY);
-                    (loaded.metadata.location, owner)
+                    (loaded.metadata.location, owner, true)
                 }),
             };
             // A table that disappeared meanwhile needs no further action.
-            if let Some((location, owner)) = found {
+            if let Some((location, owner, is_iceberg)) = found {
                 self.check_owner(&format!("{label}.{table}"), owner.as_deref())?;
-                tables.push((table, location));
+                tables.push((table, location, is_iceberg));
             }
         }
         let mut views = Vec::with_capacity(contents.views.len());
@@ -357,10 +371,24 @@ impl SessionContext {
         for (id, tag) in views {
             store.clone().remove(id, tag, &self.write_origin)?;
         }
-        for (table, location) in tables {
+        for (table, location, is_iceberg) in tables {
             match store {
                 Store::Cas(catalog) => {
-                    catalog.drop_table_with_origin(&levels, table, false, &self.write_origin)?;
+                    if is_iceberg {
+                        catalog.drop_table_with_origin(
+                            &levels,
+                            table,
+                            false,
+                            &self.write_origin,
+                        )?;
+                    } else {
+                        catalog.drop_generic_table_with_origin(
+                            &levels,
+                            table,
+                            false,
+                            &self.write_origin,
+                        )?;
+                    }
                 }
                 Store::Rest(client) => {
                     // This catalog cannot drop a table and keep its data.
@@ -446,11 +474,28 @@ impl SessionContext {
             let found = self
                 .catalog_table(mount, namespace, table)
                 .map_err(DataFrameError::from_io)?;
-            let Some(found) = found else {
-                return Err(self.missing_catalog_table(name, mount, namespace, table));
-            };
-            options.iceberg_catalog = Some(Box::new(found.binding));
-            found.location
+            match found {
+                Some(found) => {
+                    options.iceberg_catalog = Some(Box::new(found.binding));
+                    found.location
+                }
+                None if mount.kind == MountKind::Iceberg => {
+                    let credentials = self
+                        .mount_credentials(mount, &mount.source)
+                        .map_err(DataFrameError::from_io)?;
+                    let catalog = S3CasCatalogAdapter::open(&mount.source, credentials)
+                        .map_err(DataFrameError::from_io)?;
+                    let id = directory_table_id(namespace, table);
+                    let Some(loaded) = catalog
+                        .load_generic_table(&id.namespace, &id.name)
+                        .map_err(DataFrameError::from_io)?
+                    else {
+                        return Err(self.missing_catalog_table(name, mount, namespace, table));
+                    };
+                    return self.alter_generic_cas_table(name, &catalog, loaded, change);
+                }
+                None => return Err(self.missing_catalog_table(name, mount, namespace, table)),
+            }
         } else {
             let target = goose_sql::SchemaProvider::resolve_write_target(self, name)
                 .map_err(DataFrameError::from_sql)?;
@@ -511,26 +556,51 @@ impl SessionContext {
         let found = self
             .catalog_table(mount, namespace, table)
             .map_err(DataFrameError::from_io)?;
-        let Some(found) = found else {
-            return Err(self.missing_catalog_table(name, mount, namespace, table));
-        };
         let label = format!("{}.{}.{leaf}", mount.alias, levels.join("."));
-        let renamed = match self.schema_store(mount)? {
-            Store::Cas(catalog) => catalog
-                .rename_table_with_origin(
-                    &found.binding.namespace,
-                    &found.binding.name,
-                    &levels,
-                    &leaf,
-                    &self.write_origin,
-                )
-                .map(drop),
-            Store::Rest(client) => {
-                let IcebergCatalogWrite {
-                    namespace, name, ..
-                } = found.binding;
-                RestTable::new(*client, namespace, name).rename(levels, leaf)
+        let (old_location, renamed) = match found {
+            Some(found) => {
+                let res = match self.schema_store(mount)? {
+                    Store::Cas(catalog) => catalog
+                        .rename_table_with_origin(
+                            &found.binding.namespace,
+                            &found.binding.name,
+                            &levels,
+                            &leaf,
+                            &self.write_origin,
+                        )
+                        .map(drop),
+                    Store::Rest(client) => {
+                        let IcebergCatalogWrite {
+                            namespace, name, ..
+                        } = found.binding;
+                        RestTable::new(*client, namespace, name).rename(levels, leaf)
+                    }
+                };
+                (found.location, res)
             }
+            None if mount.kind == MountKind::Iceberg => {
+                let Store::Cas(catalog) = self.schema_store(mount)? else {
+                    unreachable!("CAS mount resolves to Store::Cas");
+                };
+                let id = directory_table_id(namespace, table);
+                let Some(loaded) = catalog
+                    .load_generic_table(&id.namespace, &id.name)
+                    .map_err(DataFrameError::from_io)?
+                else {
+                    return Err(self.missing_catalog_table(name, mount, namespace, table));
+                };
+                let res = catalog
+                    .rename_generic_table_with_origin(
+                        &id.namespace,
+                        &id.name,
+                        &levels,
+                        &leaf,
+                        &self.write_origin,
+                    )
+                    .map(drop);
+                (loaded.pointer.location, res)
+            }
+            None => return Err(self.missing_catalog_table(name, mount, namespace, table)),
         };
         renamed.map_err(|error| {
             let message = match error.code {
@@ -545,10 +615,77 @@ impl SessionContext {
             let code = error.code;
             error.raise(DataFrameError::new(code, message))
         })?;
-        self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &found.location));
+        self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &old_location));
         self.clear_adhoc_sources();
-        self.storage_committed(&found.location);
+        self.storage_committed(&old_location);
         Ok(format!("Renamed table '{name}' to '{label}'"))
+    }
+
+    fn alter_generic_cas_table(
+        &mut self,
+        name: &str,
+        catalog: &S3CasCatalogAdapter,
+        loaded: goose_io::iceberg::s3_cas_catalog::LoadedGenericTable,
+        change: &TableChange,
+    ) -> exn::Result<String, DataFrameError> {
+        goose_io::governance::check_managed_write(
+            name,
+            &loaded.pointer.properties,
+            &self.write_origin,
+        )
+        .map_err(DataFrameError::from_io)?;
+        let (updates, removals, changed) = match change {
+            TableChange::SetProperties(entries) => {
+                let mut changed = false;
+                for (key, value) in entries {
+                    if key.is_empty() {
+                        exn::bail!(DataFrameError::invalid_sql(
+                            "Table property names cannot be empty"
+                        ));
+                    }
+                    changed |= loaded.pointer.properties.get(key) != Some(value);
+                }
+                (entries.clone(), Vec::new(), changed)
+            }
+            TableChange::UnsetProperties { keys, if_exists } => {
+                let mut changed = false;
+                for key in keys {
+                    if key.is_empty() {
+                        exn::bail!(DataFrameError::invalid_sql(
+                            "Table property names cannot be empty"
+                        ));
+                    }
+                    if loaded.pointer.properties.contains_key(key) {
+                        changed = true;
+                    } else if !*if_exists {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Table property '{key}' does not exist"
+                        )));
+                    }
+                }
+                (BTreeMap::new(), keys.clone(), changed)
+            }
+            _ => exn::bail!(DataFrameError::invalid_sql(format!(
+                "ALTER TABLE schema or partition changes require an Iceberg table; '{name}' has format '{}'",
+                loaded.pointer.format
+            ))),
+        };
+        if !changed {
+            return Ok(format!("Table '{name}' is unchanged"));
+        }
+        catalog
+            .update_generic_table_properties_with_origin(
+                loaded.ident.namespace.levels(),
+                &loaded.ident.name,
+                Some(&loaded.etag),
+                updates,
+                &removals,
+                &self.write_origin,
+            )
+            .map_err(DataFrameError::from_io)?;
+        self.clear_adhoc_sources();
+        self.storage_committed(&loaded.pointer.location);
+        Ok(format!("Altered table '{name}'"))
     }
 
     /// The qualified name `ALTER TABLE name RENAME TO new_name` gives a table, for access
@@ -630,7 +767,8 @@ impl SessionContext {
         let rest = self
             .rest_table(mount, namespace, table)
             .map_err(DataFrameError::from_io)?;
-        let summary = std::mem::take(&mut spec.options.iceberg_summary_properties);
+        let commit_props = std::mem::take(&mut spec.options.commit_properties);
+        let idempotency_key = spec.options.idempotency_key.take();
         let create = |credentials| {
             goose_io::IcebergTableWriter::create_empty_table_with_options(
                 "",
@@ -658,8 +796,9 @@ impl SessionContext {
                 DataFrameError::table_not_found(format!("Table '{name}' was dropped meanwhile"))
             })?;
         let requested = std::mem::replace(&mut spec.options, target.options);
-        spec.options.iceberg_summary_properties = summary;
-        spec.options.iceberg_expected_snapshot = requested.iceberg_expected_snapshot;
+        spec.options.commit_properties = commit_props;
+        spec.options.idempotency_key = idempotency_key;
+        spec.options.expected_version = requested.expected_version;
         spec.options.write_origin = requested.write_origin;
         spec.options.sort_order = requested.sort_order;
         spec.target_path = target.path;

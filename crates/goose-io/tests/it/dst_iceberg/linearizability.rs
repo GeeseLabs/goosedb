@@ -220,10 +220,10 @@ impl GoldenState {
                         .insert(c.name.clone(), IcebergTemporalType::Timestamp);
                 }
             }
-            opts.iceberg_base_spec = Some(IcebergBaseSpec {
+            opts.iceberg_base_spec = Some(Box::new(IcebergBaseSpec {
                 spec_id,
                 table_uuid: self.table_uuid.clone().into_boxed_str(),
-            });
+            }));
         }
         opts
     }

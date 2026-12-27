@@ -126,22 +126,33 @@ pub struct SinkConfig {
     pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
     #[serde(
         default,
-        skip_serializing_if = "goose_ir::IcebergSnapshotPrecondition::is_unchecked",
-        with = "wire::expected_snapshot"
+        alias = "iceberg_expected_snapshot",
+        skip_serializing_if = "goose_ir::CommitPrecondition::is_unchecked",
+        with = "wire::expected_version"
     )]
-    pub iceberg_expected_snapshot: goose_ir::IcebergSnapshotPrecondition,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub iceberg_summary_properties: BTreeMap<String, String>,
-    /// Writer identity checked against the ownership of an existing Iceberg table.
+    pub expected_version: goose_ir::CommitPrecondition,
+    #[serde(
+        default,
+        alias = "iceberg_summary_properties",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub commit_properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Writer identity checked against `goose.managed_by` ownership on existing or created tables.
     #[serde(
         default,
         skip_serializing_if = "goose_ir::WriteOriginWire::is_adhoc",
-        with = "crate::iceberg::ownership::WriteOriginDef"
+        with = "crate::governance::WriteOriginDef"
     )]
     pub write_origin: goose_ir::WriteOriginWire,
-    /// Properties applied when creating or replacing an Iceberg table.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub iceberg_table_properties: BTreeMap<String, Option<String>>,
+    /// Properties applied when creating or replacing a catalog table.
+    #[serde(
+        default,
+        alias = "iceberg_table_properties",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub table_properties: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort_order: Vec<SortFieldWire>,
     pub max_file_size_bytes: u64,
@@ -158,6 +169,12 @@ pub struct SinkConfig {
         with = "wire::iceberg_catalog_serde"
     )]
     pub iceberg_catalog: Option<goose_ir::plan::IcebergCatalogWrite>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::cas_generic_catalog_serde"
+    )]
+    pub cas_generic_catalog: Option<goose_ir::CasGenericCatalogWrite>,
     /// Apache Iceberg table format version (default `3`, also supports `2`).
     #[serde(default = "default_format_version")]
     pub format_version: u8,
@@ -182,15 +199,17 @@ impl SinkConfig {
             iceberg_partitions: Vec::new(),
             iceberg_base_spec: None,
             iceberg_temporal_columns: BTreeMap::new(),
-            iceberg_expected_snapshot: goose_ir::IcebergSnapshotPrecondition::Unchecked,
-            iceberg_summary_properties: BTreeMap::new(),
+            expected_version: goose_ir::CommitPrecondition::Unchecked,
+            commit_properties: BTreeMap::new(),
+            idempotency_key: None,
             write_origin: goose_ir::WriteOriginWire::Adhoc,
-            iceberg_table_properties: BTreeMap::new(),
+            table_properties: BTreeMap::new(),
             sort_order: Vec::new(),
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
             iceberg_catalog: None,
+            cas_generic_catalog: None,
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
             credentials: StorageCredentials::default(),
             custom_options: BTreeMap::new(),
@@ -212,22 +231,20 @@ impl SinkConfig {
         options
             .iceberg_partitions
             .clone_from(&self.iceberg_partitions);
-        options
-            .iceberg_base_spec
-            .clone_from(&self.iceberg_base_spec);
+        options.iceberg_base_spec = self.iceberg_base_spec.clone().map(Box::new);
         options
             .iceberg_temporal_columns
             .clone_from(&self.iceberg_temporal_columns);
-        options.iceberg_expected_snapshot = self.iceberg_expected_snapshot;
+        options.expected_version = self.expected_version;
         options
-            .iceberg_summary_properties
-            .clone_from(&self.iceberg_summary_properties);
+            .commit_properties
+            .clone_from(&self.commit_properties);
+        options.idempotency_key = self.idempotency_key.as_deref().map(Into::into);
         options.sort_order = self.sort_order.iter().map(|k| k.0.clone()).collect();
         options.write_origin.clone_from(&self.write_origin);
-        options
-            .iceberg_table_properties
-            .clone_from(&self.iceberg_table_properties);
+        options.table_properties.clone_from(&self.table_properties);
         options.iceberg_catalog = self.iceberg_catalog.clone().map(Box::new);
+        options.cas_generic_catalog = self.cas_generic_catalog.clone().map(Box::new);
         if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
             options
                 .format_options
@@ -247,24 +264,31 @@ impl SinkConfig {
         self
     }
 
-    /// Requires the Iceberg table's current snapshot to satisfy `precondition` atomically at
-    /// commit.
-    pub fn with_iceberg_expected_snapshot(
-        mut self,
-        precondition: goose_ir::IcebergSnapshotPrecondition,
-    ) -> Self {
-        self.iceberg_expected_snapshot = precondition;
+    /// Requires the table's current version to satisfy `precondition` atomically at commit.
+    pub fn with_expected_version(mut self, precondition: goose_ir::CommitPrecondition) -> Self {
+        self.expected_version = precondition;
         self
     }
 
-    /// Adds a custom key/value property to the committed Iceberg `snapshot.summary`.
-    pub fn with_iceberg_summary_property(
+    /// Adds a custom key/value property to the commit metadata (such as Iceberg
+    /// `snapshot.summary`).
+    pub fn with_commit_property(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.iceberg_summary_properties
-            .insert(key.into(), value.into());
+        let key = key.into();
+        let value = value.into();
+        if key == crate::governance::IDEMPOTENCY_KEY {
+            self.idempotency_key = Some(value.clone());
+        }
+        self.commit_properties.insert(key, value);
+        self
+    }
+
+    /// Sets the storage-level commit idempotency token (`goose.idempotency_key`).
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
         self
     }
 
@@ -282,16 +306,13 @@ impl SinkConfig {
     }
 
     pub(super) fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
+        let governance_opts = self.iceberg_write_options();
+        governance_opts
+            .validate_format_options_for_table(self.table_name.as_deref(), &self.format)
+            .map_err(|e| IoError::invalid_sql(e.to_string()))?;
         match self.format {
             SinkFormat::Goose => self.goose_write_options().validate_for_schema(schema),
             SinkFormat::Iceberg => {
-                let ice_opts = self.iceberg_write_options();
-                ice_opts
-                    .validate_iceberg_expected_snapshot()
-                    .map_err(|e| IoError::invalid_sql(e.to_string()))?;
-                ice_opts
-                    .validate_iceberg_summary_properties()
-                    .map_err(|e| IoError::invalid_sql(e.to_string()))?;
                 match self.requested_iceberg_data_format()? {
                     Some(IcebergDataFormat::Goose) => {
                         self.goose_write_options().validate_for_schema(schema)
@@ -577,20 +598,20 @@ pub fn staging_dir_for_location(location: &str, run_id: &str) -> PathBuf {
 /// Converts a pure-IR [`SinkSpec`] into a [`SinkConfig`].
 pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
     let mut cfg = SinkConfig::new(sink_target(&spec.target_path));
+    cfg.expected_version = spec.options.expected_version;
+    cfg.commit_properties
+        .clone_from(&spec.options.commit_properties);
+    cfg.idempotency_key = spec.options.idempotency_key.as_deref().map(str::to_owned);
+    cfg.write_origin.clone_from(&spec.options.write_origin);
+    cfg.table_properties
+        .clone_from(&spec.options.table_properties);
     match &spec.format {
         SinkFormat::Iceberg => {
             cfg.iceberg_partitions
                 .clone_from(&spec.options.iceberg_partitions);
-            cfg.iceberg_base_spec
-                .clone_from(&spec.options.iceberg_base_spec);
+            cfg.iceberg_base_spec = spec.options.iceberg_base_spec.as_deref().cloned();
             cfg.iceberg_temporal_columns
                 .clone_from(&spec.options.iceberg_temporal_columns);
-            cfg.iceberg_expected_snapshot = spec.options.iceberg_expected_snapshot;
-            cfg.iceberg_summary_properties
-                .clone_from(&spec.options.iceberg_summary_properties);
-            cfg.write_origin.clone_from(&spec.options.write_origin);
-            cfg.iceberg_table_properties
-                .clone_from(&spec.options.iceberg_table_properties);
             cfg.custom_options.clone_from(&spec.options.format_options);
         }
         SinkFormat::Csv | SinkFormat::Custom(_) => {
@@ -603,9 +624,11 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
     cfg.table_name = spec
         .options
         .goose_table
-        .clone()
+        .as_deref()
+        .map(str::to_owned)
         .or_else(|| spec.table_name.clone());
     cfg.iceberg_catalog = spec.options.iceberg_catalog.as_deref().cloned();
+    cfg.cas_generic_catalog = spec.options.cas_generic_catalog.as_deref().cloned();
     cfg.partition_by = spec.partition_by.clone();
     if let Some(max_bytes) = spec.options.max_file_size_bytes {
         cfg.max_file_size_bytes = max_bytes;
@@ -800,6 +823,13 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
             config.part_file_extension()
         )));
     }
+    if let Some(cas) = &config.cas_generic_catalog {
+        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &cas.warehouse,
+            config.credentials.clone(),
+        )?;
+        catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
+    }
     if !is_remote_uri(&target_loc) {
         return Ok(());
     }
@@ -832,7 +862,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     redact_uri(trimmed)
                 ))));
             }
-            if config.iceberg_expected_snapshot.is_checked() {
+            if config.expected_version.is_checked() {
                 crate::iceberg::writer::preflight_expected_snapshot_id(
                     trimmed,
                     &store,
@@ -1021,6 +1051,13 @@ pub fn commit_sink(
     if !config.is_custom() {
         config.validate_write_options(schema)?;
     }
+    if let Some(cas) = &config.cas_generic_catalog {
+        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &cas.warehouse,
+            config.credentials.clone(),
+        )?;
+        catalog.preflight_generic_sink(cas, &config.table_properties, &config.write_origin)?;
+    }
     if remote {
         cleanup.remote_abort = Some(config);
         config.validate_dataset_target(&target_loc)?;
@@ -1040,6 +1077,19 @@ pub fn commit_sink(
         let _lock = lock::lock_dataset_target(&local)?;
         commit_sink_inner(&local, &target_loc, schema, outcomes)?
     };
+    if let Some(cas) = &config.cas_generic_catalog {
+        let catalog = crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &cas.warehouse,
+            config.credentials.clone(),
+        )?;
+        catalog.publish_generic_sink(
+            cas,
+            config.format.as_str(),
+            &target_loc,
+            &config.table_properties,
+            &config.write_origin,
+        )?;
+    }
     if remote {
         committed_uris.extend(
             summary

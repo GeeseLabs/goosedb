@@ -247,12 +247,12 @@ impl SessionContext {
         &self.write_origin
     }
 
-    pub fn set_iceberg_idempotency_key(&mut self, key: Option<String>) {
-        self.iceberg_idempotency_key = key;
+    pub fn set_commit_idempotency_key(&mut self, key: Option<String>) {
+        self.commit_idempotency_key = key;
     }
 
-    pub fn iceberg_idempotency_key(&self) -> Option<&str> {
-        self.iceberg_idempotency_key.as_deref()
+    pub fn commit_idempotency_key(&self) -> Option<&str> {
+        self.commit_idempotency_key.as_deref()
     }
 
     pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
@@ -260,18 +260,17 @@ impl SessionContext {
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
-            } if spec.format == goose_ir::SinkFormat::Iceberg => {
+            } if spec.format != goose_ir::SinkFormat::Memory => {
                 spec.options.write_origin = self.write_origin.clone();
-                if spec.options.iceberg_idempotency_key().is_none()
-                    && let Some(key) = self.iceberg_idempotency_key.as_deref()
+                if spec.options.idempotency_key().is_none()
+                    && let Some(key) = self.commit_idempotency_key.as_deref()
                 {
-                    spec.options =
-                        std::mem::take(&mut spec.options).with_iceberg_idempotency_key(key);
+                    spec.options = std::mem::take(&mut spec.options).with_idempotency_key(key);
                 }
             }
             SqlStatement::CreateTable {
                 options,
-                format: goose_ir::SinkFormat::Iceberg,
+                temporary: false,
                 ..
             }
             | SqlStatement::CloneTable { options, .. } => {

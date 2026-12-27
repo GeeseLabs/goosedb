@@ -166,7 +166,7 @@ impl SessionContext {
             .map(|o| (MANAGED_BY.into(), o.to_owned()))
             .into_iter()
             .collect();
-        goose_io::iceberg::ownership::check_table_write(name, &properties, &self.write_origin)
+        goose_io::governance::check_managed_write(name, &properties, &self.write_origin)
     }
 
     /// Checks that a catalog table is not a view and may be changed by this session. With

@@ -937,41 +937,37 @@ impl SqlBinder<'_> {
         let table_name = self.resolve_table_reference(name)?;
         let mut target = self.resolve_insert_target(&table_name)?;
         if !options.is_empty() {
-            if target.format != SinkFormat::Iceberg {
-                exn::bail!(SqlError::invalid_sql(
-                    "INSERT options require an Iceberg table"
-                ));
-            }
             for option in &options {
                 let key = option.key_text().to_ascii_lowercase();
-                if key != "expected_snapshot_id"
-                    && !(key.starts_with("summary.")
-                        && matches!(option.value, OptionValue::Scalar(OptionAtom::String(..))))
-                {
+                let is_commit_prop = (key.starts_with("commit.") || key.starts_with("summary."))
+                    && matches!(option.value, OptionValue::Scalar(OptionAtom::String(..)));
+                if key != "expected_version" && key != "expected_snapshot_id" && !is_commit_prop {
                     exn::bail!(SqlError::invalid_sql(format!(
                         "Invalid INSERT option '{key}'"
                     )));
                 }
             }
             let mut parsed =
-                EtlOptionBuilder::new(SinkFormat::Iceberg, true, SinkWriteMode::Append);
+                EtlOptionBuilder::new(target.format.clone(), true, SinkWriteMode::Append);
             parsed.apply(options, "INSERT")?;
-            parsed.finish_format_options("INSERT")?;
-            match parsed.options.iceberg_expected_snapshot {
-                goose_ir::IcebergSnapshotPrecondition::Unchecked => {}
-                goose_ir::IcebergSnapshotPrecondition::RequireEmpty
-                | goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(0) => {
-                    target.options.iceberg_expected_snapshot =
-                        goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
+            parsed.finish_format_options_for_table(Some(&table_name), "INSERT")?;
+            match parsed.options.expected_version {
+                goose_ir::CommitPrecondition::Unchecked => {}
+                goose_ir::CommitPrecondition::RequireEmpty
+                | goose_ir::CommitPrecondition::RequireVersion(0) => {
+                    target.options.expected_version = goose_ir::CommitPrecondition::RequireEmpty;
                 }
-                precondition @ goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(_) => {
-                    target.options.iceberg_expected_snapshot = precondition;
+                precondition @ goose_ir::CommitPrecondition::RequireVersion(_) => {
+                    target.options.expected_version = precondition;
                 }
+            }
+            if let Some(key) = parsed.options.idempotency_key {
+                target.options.idempotency_key = Some(key);
             }
             target
                 .options
-                .iceberg_summary_properties
-                .extend(parsed.options.iceberg_summary_properties);
+                .commit_properties
+                .extend(parsed.options.commit_properties);
         }
         let csv_hint = if is_passthrough_select_star(source)
             && let Some(target_schema) = self.provider.table_schema_checked(&table_name)?

@@ -75,7 +75,7 @@ mod sink_options_tests {
     fn write_origin_and_table_properties_cross_the_wire() {
         let defaults = SinkOptions::default();
         assert!(defaults.write_origin.is_adhoc());
-        assert!(defaults.iceberg_table_properties.is_empty());
+        assert!(defaults.table_properties.is_empty());
         assert_eq!(round_trip(&defaults), defaults);
 
         for origin in [
@@ -84,14 +84,12 @@ mod sink_options_tests {
         ] {
             let mut options = SinkOptions::new()
                 .with_write_origin(origin.clone())
-                .with_iceberg_table_property("goose.managed_by", "team")
-                .with_iceberg_table_properties(BTreeMap::from([(
-                    "owner".to_owned(),
-                    "ops".to_owned(),
-                )]));
-            options
-                .iceberg_table_properties
-                .insert("retired".into(), None);
+                .with_table_property("goose.managed_by", "team")
+                .with_table_properties(BTreeMap::from([("owner".to_owned(), "ops".to_owned())]))
+                .with_expected_version(goose_ir::CommitPrecondition::RequireVersion(7))
+                .with_commit_property("watermark", "42")
+                .with_idempotency_key("idem-7");
+            options.table_properties.insert("retired".into(), None);
             options.sort_order.push(goose_ir::SinkSortField {
                 name: "id".into(),
                 asc: false,
@@ -100,9 +98,21 @@ mod sink_options_tests {
             let decoded = round_trip(&options);
             assert_eq!(decoded.sort_order, options.sort_order);
             assert_eq!(decoded.write_origin, origin);
+            assert_eq!(
+                decoded.expected_version,
+                goose_ir::CommitPrecondition::RequireVersion(7)
+            );
+            assert_eq!(decoded.idempotency_key(), Some("idem-7"));
+            assert_eq!(
+                decoded
+                    .commit_properties
+                    .get("watermark")
+                    .map(String::as_str),
+                Some("42")
+            );
 
             assert_eq!(
-                decoded.iceberg_table_properties,
+                decoded.table_properties,
                 BTreeMap::from([
                     ("goose.managed_by".to_owned(), Some("team".to_owned())),
                     ("owner".to_owned(), Some("ops".to_owned())),

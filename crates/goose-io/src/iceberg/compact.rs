@@ -141,7 +141,7 @@ pub struct DataCompactionConfig {
     #[serde(
         default,
         skip_serializing_if = "WriteOriginWire::is_adhoc",
-        with = "crate::iceberg::ownership::WriteOriginDef"
+        with = "crate::governance::WriteOriginDef"
     )]
     pub write_origin: WriteOriginWire,
     /// When true, the commit layer cryptographically verifies order-independent logical rowset

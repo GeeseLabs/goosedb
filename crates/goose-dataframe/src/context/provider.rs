@@ -115,25 +115,85 @@ impl SessionContext {
         };
         match mount.kind {
             MountKind::Iceberg | MountKind::IcebergRest if !mount.read_only => {
-                let Some(table) = self.catalog_table(mount, namespace, table)? else {
-                    return Ok(SinkResolution::Absent);
-                };
-                let source = goose_io::IcebergTableSource::open_location(
-                    name,
-                    &table.metadata_location,
-                    None,
-                    table.credentials,
-                )?;
-                let mut options = source.write_options()?;
-                options.iceberg_catalog = Some(Box::new(table.binding));
-                Ok(SinkResolution::ExistingWritable(Box::new(
-                    SinkTableTarget {
-                        path: source.table_location().to_owned(),
-                        format: SinkFormat::Iceberg,
-                        partition_by: source.partition_columns(),
-                        options,
-                    },
-                )))
+                if let Some(table) = self.catalog_table(mount, namespace, table)? {
+                    let source = goose_io::IcebergTableSource::open_location(
+                        name,
+                        &table.metadata_location,
+                        None,
+                        table.credentials,
+                    )?;
+                    let mut options = source.write_options()?;
+                    options.iceberg_catalog = Some(Box::new(table.binding));
+                    return Ok(SinkResolution::ExistingWritable(Box::new(
+                        SinkTableTarget {
+                            path: source.table_location().to_owned(),
+                            format: SinkFormat::Iceberg,
+                            partition_by: source.partition_columns(),
+                            options,
+                        },
+                    )));
+                }
+                if mount.kind == MountKind::Iceberg {
+                    let credentials = self.mount_credentials(mount, &mount.source)?;
+                    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                        &mount.source,
+                        credentials,
+                    )?;
+                    let id = runtime::directory_table_id(namespace, table);
+                    if let Some(loaded) = catalog.load_generic_table(&id.namespace, &id.name)? {
+                        let format = SinkFormat::from_str_or_custom(&loaded.pointer.format)
+                            .map_err(|e| goose_io::IoError::invalid_sql(e.to_string()))?;
+                        let loc = loaded.pointer.location.clone();
+                        let table_creds = if runtime::location_within_directory(&mount.source, &loc)
+                        {
+                            self.mount_credentials(mount, &loc)?
+                        } else {
+                            self.credentials_for_location(&loc)?
+                        };
+                        let source = goose_io::open_with_format(
+                            name,
+                            &loc,
+                            &loaded.pointer.format,
+                            &Default::default(),
+                            table_creds,
+                            &self.format_registry,
+                        )?;
+                        let partition_by = source
+                            .as_any()
+                            .downcast_ref::<goose_io::ParquetTableSource>()
+                            .map(goose_io::ParquetTableSource::partition_columns)
+                            .unwrap_or_default();
+                        let mut options = if let Some(gs) =
+                            source.as_any().downcast_ref::<goose_io::GooseTableSource>()
+                        {
+                            gs.write_options().to_sink_options()
+                        } else {
+                            Default::default()
+                        };
+                        options.cas_generic_catalog =
+                            Some(Box::new(goose_ir::CasGenericCatalogWrite {
+                                warehouse: catalog.warehouse().to_owned(),
+                                namespace: id.namespace,
+                                name: id.name,
+                                base: Some(goose_ir::CasGenericCatalogBase {
+                                    etag: loaded.etag,
+                                    table_uuid: loaded.pointer.table_uuid,
+                                    format: loaded.pointer.format,
+                                    properties: loaded.pointer.properties,
+                                }),
+                                is_dml_write: true,
+                            }));
+                        return Ok(SinkResolution::ExistingWritable(Box::new(
+                            SinkTableTarget {
+                                path: loc,
+                                format,
+                                partition_by,
+                                options,
+                            },
+                        )));
+                    }
+                }
+                Ok(SinkResolution::Absent)
             }
             MountKind::Directory if !mount.read_only => {
                 let Some(resolved) =
@@ -487,17 +547,25 @@ impl SchemaProvider for SessionContext {
         if !mount.is_iceberg_catalog() {
             return Ok(None);
         }
-        if mount.read_only || *format != SinkFormat::Iceberg {
-            exn::bail!(goose_sql::SqlError::invalid_sql(
-                "A writable Iceberg mount and the Iceberg format are required"
-            ));
-        }
         if mount.kind == goose_io::mounts::MountKind::IcebergRest {
+            if mount.read_only || *format != SinkFormat::Iceberg {
+                exn::bail!(goose_sql::SqlError::invalid_sql(
+                    "A writable Iceberg REST mount and the Iceberg format are required"
+                ));
+            }
             return self
                 .rest_table(mount, namespace, table)
                 .and_then(|rest| rest.bind_create(location, replace))
                 .map(Some)
                 .map_err(io_to_sql);
+        }
+        if mount.read_only {
+            exn::bail!(goose_sql::SqlError::invalid_sql(
+                "A writable catalog mount is required"
+            ));
+        }
+        if *format != SinkFormat::Iceberg {
+            return Ok(None);
         }
         let credentials = self
             .mount_credentials(mount, &mount.source)
@@ -512,6 +580,48 @@ impl SchemaProvider for SessionContext {
             .bind_write(&id.namespace, &id.name, location, replace)
             .map(Some)
             .map_err(io_to_sql)
+    }
+
+    fn cas_generic_catalog_for_create(
+        &self,
+        name: &str,
+        location: &str,
+        format: &SinkFormat,
+        replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::CasGenericCatalogWrite>, goose_sql::SqlError> {
+        let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
+            return Ok(None);
+        };
+        if mount.kind != goose_io::mounts::MountKind::Iceberg
+            || matches!(format, SinkFormat::Iceberg | SinkFormat::Memory)
+        {
+            return Ok(None);
+        }
+        if mount.read_only {
+            exn::bail!(goose_sql::SqlError::invalid_sql(
+                "A writable catalog mount is required"
+            ));
+        }
+        let credentials = self
+            .mount_credentials(mount, &mount.source)
+            .map_err(io_to_sql)?;
+        let id = runtime::directory_table_id(namespace, table);
+        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &mount.source,
+            credentials,
+        )
+        .map_err(io_to_sql)?;
+        catalog
+            .bind_generic_write(&id.namespace, &id.name, location, format.as_str(), replace)
+            .map(Some)
+            .map_err(io_to_sql)
+    }
+
+    fn supports_catalog_table_properties(&self, name: &str) -> bool {
+        self.runtime_mount_for_table(name)
+            .is_some_and(|(mount, _, _)| {
+                !mount.read_only && mount.kind == goose_io::mounts::MountKind::Iceberg
+            })
     }
 
     fn default_table_location(&self, name: &str) -> Option<String> {

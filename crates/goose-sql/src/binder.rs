@@ -368,6 +368,23 @@ pub trait SchemaProvider {
         Ok(None)
     }
 
+    /// Pins the publication authority for a non-Iceberg generic format table in a writable CAS
+    /// catalog (`_catalog/tables/<ns>/<table>.json`).
+    fn cas_generic_catalog_for_create(
+        &self,
+        _name: &str,
+        _location: &str,
+        _format: &SinkFormat,
+        _replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::CasGenericCatalogWrite>, SqlError> {
+        Ok(None)
+    }
+
+    /// Whether the target catalog stores format-neutral table properties for non-Iceberg formats.
+    fn supports_catalog_table_properties(&self, _name: &str) -> bool {
+        false
+    }
+
     fn default_table_location(&self, _name: &str) -> Option<String> {
         None
     }

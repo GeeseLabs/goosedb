@@ -295,7 +295,7 @@ pub enum CatalogSpec {
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<WorkspaceLimits>,
     },
-    #[serde(alias = "iceberg-s3", alias = "iceberg_s3")]
+    #[serde(alias = "cas", alias = "iceberg-s3", alias = "iceberg_s3")]
     Iceberg {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,

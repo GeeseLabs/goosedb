@@ -24,7 +24,7 @@ use goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY;
 use goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
 use goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
 use goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
-use goose_ir::IcebergSnapshotPrecondition;
+use goose_ir::CommitPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_ir::WriteOriginWire;
@@ -179,7 +179,7 @@ pub(super) fn apply_new_table_properties(
     location: &str,
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
-    for (key, value) in &options.iceberg_table_properties {
+    for (key, value) in &options.table_properties {
         let value = value
             .as_ref()
             .ok_or_else(|| IoError::invalid_sql("Cannot remove properties from a new table"))?;
@@ -205,7 +205,7 @@ pub(super) fn replace_properties(
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
     metadata.set_write_options(options);
-    for (key, value) in &options.iceberg_table_properties {
+    for (key, value) in &options.table_properties {
         if let Some(value) = value {
             metadata.properties.insert(key.clone(), value.clone());
         } else {
@@ -590,8 +590,8 @@ pub(crate) fn preflight_existing_overwrite(
             credentials,
             CatalogRebasePolicy {
                 same_layout: false,
-                expected_snapshot: options.iceberg_expected_snapshot,
-                idempotency_key: options.iceberg_idempotency_key(),
+                expected_snapshot: options.expected_version,
+                idempotency_key: options.idempotency_key(),
             },
         )?
         .existing()?
@@ -775,9 +775,9 @@ pub(crate) fn is_pure_replace_chain(metadata: &IcebergTableMetadata, expected_id
 /// `current_schema_id`).
 pub(crate) fn validate_expected_snapshot_id(
     metadata: Option<&IcebergTableMetadata>,
-    expected: IcebergSnapshotPrecondition,
+    expected: CommitPrecondition,
 ) -> exn::Result<(), IoError> {
-    let Some(expected_id) = expected.expected_snapshot() else {
+    let Some(expected_id) = expected.expected_version() else {
         return Ok(());
     };
     let actual_id = metadata.and_then(|meta| meta.current_snapshot_id.filter(|&id| id >= 0));
@@ -795,13 +795,13 @@ pub(crate) fn validate_expected_snapshot_id(
 }
 
 /// Validates write origin and table binding for an existing table and returns `true` if
-/// `options.iceberg_idempotency_key()` already matches a snapshot in recent table history.
+/// `options.idempotency_key()` already matches a snapshot in recent table history.
 pub(crate) fn preflight_idempotent_replay(
     metadata: &IcebergTableMetadata,
     location: &str,
     options: &SinkOptions,
 ) -> exn::Result<bool, IoError> {
-    let Some(idempotency_key) = options.iceberg_idempotency_key() else {
+    let Some(idempotency_key) = options.idempotency_key() else {
         return Ok(false);
     };
     check_write_origin(Some(metadata), location, options)?;
@@ -827,7 +827,7 @@ pub(crate) fn advanced_by_pure_replace(
         && is_pure_replace_chain(metadata, expected_id)
 }
 
-/// Checks `options.iceberg_expected_snapshot` against a remote Iceberg location before
+/// Checks `options.expected_version` against a remote Iceberg location before
 /// distributed workers stage or upload objects.
 pub(crate) fn preflight_expected_snapshot_id(
     location: &str,
@@ -835,7 +835,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     options: &SinkOptions,
     credentials: &StorageCredentials,
 ) -> exn::Result<(), IoError> {
-    if options.iceberg_expected_snapshot.is_unchecked() {
+    if options.expected_version.is_unchecked() {
         return Ok(());
     }
     let existing = match options.iceberg_catalog.as_deref() {
@@ -845,8 +845,8 @@ pub(crate) fn preflight_expected_snapshot_id(
             credentials,
             CatalogRebasePolicy {
                 same_layout: false,
-                expected_snapshot: options.iceberg_expected_snapshot,
-                idempotency_key: options.iceberg_idempotency_key(),
+                expected_snapshot: options.expected_version,
+                idempotency_key: options.idempotency_key(),
             },
         )?
         .existing()?,
@@ -859,7 +859,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     }
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        options.iceberg_expected_snapshot,
+        options.expected_version,
     )
 }
 
@@ -890,7 +890,7 @@ pub(super) fn prepare_commit_state(
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), options)?;
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        options.iceberg_expected_snapshot,
+        options.expected_version,
     )?;
     let requested_format_version = options.effective_iceberg_format_version();
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;

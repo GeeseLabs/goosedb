@@ -44,12 +44,7 @@ use crate::result_cache;
 
 impl ControlPlane {
     pub fn new(cfg: ControlPlaneConfig) -> Self {
-        let effective_shuffle_uri = cfg.shuffle_uri.clone().or_else(|| {
-            cfg.warehouse_location
-                .as_deref()
-                .filter(|loc| goose_io::is_remote_uri(loc))
-                .map(|loc| format!("{}/_goose_shuffle", loc.trim_end_matches('/')))
-        });
+        let effective_shuffle_uri = cfg.shuffle_uri.clone().filter(|uri| !uri.trim().is_empty());
         let mut exec_cfg = ExecutionConfig::default()
             .with_num_drivers(cfg.num_threads.max(1))
             .with_memory_limit_bytes(cfg.memory_limit_bytes);
@@ -350,8 +345,17 @@ impl ControlPlane {
         if !needs_remote_shuffle {
             return Ok(());
         }
-        let Some(root) = config.shuffle_uri.as_deref() else {
-            return Ok(());
+        let Some(root) = config
+            .shuffle_uri
+            .as_deref()
+            .filter(|uri| !uri.trim().is_empty())
+        else {
+            let message = if tunnel_multi {
+                "Multi-worker tunnel execution requires object-store shuffle, but --shuffle-uri is not configured; set --shuffle-uri <s3://...> (GOOSE_SHUFFLE_URI / [server].shuffle_uri) or use direct-tcp workers"
+            } else {
+                "Object-store shuffle (--shuffle-mode object-store) requires an explicit --shuffle-uri <s3://...> (GOOSE_SHUFFLE_URI / [server].shuffle_uri), or use --shuffle-mode direct-tcp"
+            };
+            exn::bail!(ControlError::invalid_sql(message));
         };
         if !goose_io::is_remote_uri(root) {
             exn::bail!(ControlError::invalid_sql(

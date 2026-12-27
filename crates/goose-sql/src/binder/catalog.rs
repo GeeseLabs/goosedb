@@ -94,6 +94,7 @@ pub enum ContextStatement {
     SetSandbox(SandboxUpdate),
     RegisterTable {
         name: Vec<String>,
+        format: Option<String>,
         location: String,
     },
     Optimize {
@@ -147,8 +148,8 @@ fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> 
     Ok(super::declared_name(&id))
 }
 
-/// Table formats that `REGISTER TABLE` can adopt from an existing metadata location.
-const REGISTERABLE_FORMATS: &[&str] = &["iceberg"];
+/// Table formats that `REGISTER TABLE` can adopt into a writable CAS catalog.
+const REGISTERABLE_FORMATS: &[&str] = &["iceberg", "parquet", "goose", "csv", "jsonl"];
 
 pub(crate) fn bind_catalog_command(
     command: CatalogCommand,
@@ -170,23 +171,32 @@ pub(crate) fn bind_catalog_command(
             format,
             location,
         } => {
-            if let Some(format) = format {
-                let requested = format.value.to_ascii_lowercase();
-                if !REGISTERABLE_FORMATS.contains(&requested.as_str()) {
-                    exn::bail!(
-                        SqlError::invalid_sql(format!(
-                            "REGISTER TABLE does not support format '{requested}'; supported formats: {}",
-                            REGISTERABLE_FORMATS.join(", ")
-                        ))
-                        .with_span(format.span)
-                    );
+            let resolved_format = match format {
+                Some(format) => {
+                    let requested = format.value.to_ascii_lowercase();
+                    let normalized = match requested.as_str() {
+                        "ndjson" => "jsonl",
+                        other => other,
+                    };
+                    if !REGISTERABLE_FORMATS.contains(&normalized) {
+                        exn::bail!(
+                            SqlError::invalid_sql(format!(
+                                "REGISTER TABLE does not support format '{requested}'; supported formats: {}",
+                                REGISTERABLE_FORMATS.join(", ")
+                            ))
+                            .with_span(format.span)
+                        );
+                    }
+                    Some(normalized.to_owned())
                 }
-            }
+                None => None,
+            };
             ContextStatement::RegisterTable {
                 name: name
                     .into_iter()
                     .map(catalog_name)
                     .collect::<exn::Result<_, _>>()?,
+                format: resolved_format,
                 location,
             }
         }

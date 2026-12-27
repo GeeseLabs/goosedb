@@ -1843,7 +1843,7 @@ fn metadata_log_respects_previous_versions_max() {
     let table = root.path().join("tbl");
     let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     let mut opts = goose_ir::SinkOptions::default().with_format_version(3);
-    opts.iceberg_table_properties.insert(
+    opts.table_properties.insert(
         "write.metadata.previous-versions-max".into(),
         Some("2".into()),
     );

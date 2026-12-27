@@ -264,7 +264,8 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
     assert!(!bad_txt.status.success());
     let bad_stderr = String::from_utf8(bad_txt.stderr).unwrap();
     assert!(
-        bad_stderr.contains("\"iceberg\"")
+        bad_stderr.contains("\"cas\"")
+            && bad_stderr.contains("\"iceberg\"")
             && bad_stderr.contains("\"iceberg_rest\"")
             && bad_stderr.contains("\"remote\"")
             && bad_stderr.contains("omit `type`"),

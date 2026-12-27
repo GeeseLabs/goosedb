@@ -144,7 +144,7 @@ pub(super) fn build_commit_summary(
     };
     health.write_to_summary(&mut summary);
     for (key, value) in custom_summary {
-        SinkOptions::validate_iceberg_summary_entry(key, value)
+        SinkOptions::validate_commit_property_entry(key, value)
             .map_err(|e| IoError::invalid_sql(e.to_string()))?;
         if summary.contains_key(key) {
             exn::bail!(IoError::invalid_sql(format!(

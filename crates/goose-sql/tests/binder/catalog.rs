@@ -128,24 +128,50 @@ fn show_statements_lower_to_system_queries_and_reject_removed_aliases() {
 
 #[test]
 fn register_table_accepts_optional_using_and_rejects_unsupported_formats() {
-    for sql in [
-        r#"REGISTER TABLE Lake.sales."Events" USING ICEBERG LOCATION 's3://warehouse/data'"#,
-        r#"REGISTER TABLE Lake.sales."Events" LOCATION 's3://warehouse/data'"#,
+    for (sql, expected_fmt) in [
+        (
+            r#"REGISTER TABLE Lake.sales."Events" USING ICEBERG LOCATION 's3://warehouse/data'"#,
+            Some("iceberg"),
+        ),
+        (
+            r#"REGISTER TABLE Lake.sales."Events" USING PARQUET LOCATION 's3://warehouse/data'"#,
+            Some("parquet"),
+        ),
+        (
+            r#"REGISTER TABLE Lake.sales."Events" USING GOOSE LOCATION 's3://warehouse/data'"#,
+            Some("goose"),
+        ),
+        (
+            r#"REGISTER TABLE Lake.sales."Events" USING CSV LOCATION 's3://warehouse/data'"#,
+            Some("csv"),
+        ),
+        (
+            r#"REGISTER TABLE Lake.sales."Events" USING JSONL LOCATION 's3://warehouse/data'"#,
+            Some("jsonl"),
+        ),
+        (
+            r#"REGISTER TABLE Lake.sales."Events" LOCATION 's3://warehouse/data'"#,
+            None,
+        ),
     ] {
-        let Some(ContextStatement::RegisterTable { name, location }) =
-            parse_context_sql(sql).unwrap()
+        let Some(ContextStatement::RegisterTable {
+            name,
+            format,
+            location,
+        }) = parse_context_sql(sql).unwrap()
         else {
             panic!("expected REGISTER TABLE for {sql}")
         };
         assert_eq!(name, ["lake", "sales", "Events"]);
+        assert_eq!(format.as_deref(), expected_fmt);
         assert_eq!(location, "s3://warehouse/data");
         assert!(validate_read_only_sql(sql).is_err());
     }
-    let bad_fmt = parse_context_sql("REGISTER TABLE t USING parquet LOCATION 's3://b/t'")
+    let bad_fmt = parse_context_sql("REGISTER TABLE t USING memory LOCATION 's3://b/t'")
         .unwrap_err()
         .to_string();
     assert!(
-        bad_fmt.contains("REGISTER TABLE does not support format 'parquet'"),
+        bad_fmt.contains("REGISTER TABLE does not support format 'memory'"),
         "{bad_fmt}"
     );
     assert!(parse_context_sql("REGISTER TABLE t USING ICEBERG LOCATION").is_err());

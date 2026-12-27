@@ -424,7 +424,18 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
     assert_eq!(rows.as_array().unwrap().len(), 8);
     assert_eq!(rows[7], json!([8, 80]));
 
-    // 4. Verify ZERO staging/compaction/result files were created in std::env::temp_dir().
+    // 4. Verify ZERO staging/compaction/result files were created in std::env::temp_dir() and ZERO
+    //    implicit `<warehouse>/_goose_shuffle` objects were ever written.
+    assert_eq!(
+        s3_state.count_puts_with_prefix("ro-warehouse/_goose_shuffle"),
+        0,
+        "remote warehouse with shuffle_uri=None must never write to <warehouse>/_goose_shuffle"
+    );
+    assert!(
+        s3_state
+            .keys_with_prefix("ro-warehouse/_goose_shuffle")
+            .is_empty()
+    );
     let after_tmp = snapshot_goose_temp_entries();
     let created_tmp: Vec<_> = after_tmp.difference(&before_tmp).cloned().collect();
     assert!(
@@ -474,10 +485,10 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
         warehouse_location: Some(format!("s3://{BUCKET}/warehouse")),
         default_storage_credentials: creds.clone(),
         memory_limit_bytes: None,
-        // Keep Auto so multi-worker tunnel execution must automatically choose ObjectStore shuffle
-        // using the warehouse-derived `<warehouse>/_goose_shuffle` URI.
+        // Keep Auto with an explicit shuffle_uri so multi-worker tunnel execution chooses
+        // ObjectStore shuffle under the explicit URI and never under `<warehouse>/_goose_shuffle`.
         shuffle_mode: ShuffleMode::Auto,
-        shuffle_uri: None,
+        shuffle_uri: Some(format!("s3://{BUCKET}/explicit_tunnel_shuffle")),
         ..Default::default()
     })
     .with_job_store(
@@ -612,6 +623,15 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
             vec![json!("silver"), json!(200)],
         ]
     );
+    assert_eq!(
+        s3_state.count_puts_with_prefix("warehouse/_goose_shuffle"),
+        0,
+        "remote warehouse must never receive implicit _goose_shuffle writes"
+    );
+    assert!(
+        s3_state.count_puts_with_prefix("explicit_tunnel_shuffle/job_") > 0,
+        "expected tunnel shuffle PUTs under explicit shuffle_uri"
+    );
 
     // 4. Verify bidirectional scan-byte budget accounting (Worker -> Coordinator ChargeScanBytes
     //    over the exact same outbound WebSocket channel, with no coordinator TCP credit listener).
@@ -726,6 +746,50 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     .unwrap_err();
     assert_eq!(local_err.code, goose_ir::ErrorCode::InvalidSql);
     assert!(local_err.message.contains("remote object-store URI"));
+
+    // 7. Remote warehouse without explicit shuffle_uri never falls back to
+    //    `<warehouse>/_goose_shuffle`.
+    assert_eq!(
+        s3_state.count_puts_with_prefix("warehouse/_goose_shuffle"),
+        0,
+        "explicit shuffle_uri tunnel cluster must never touch warehouse/_goose_shuffle"
+    );
+    let missing_shuffle = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        scale_out_threshold_bytes: 0,
+        warehouse_location: Some(format!("s3://{BUCKET}/warehouse")),
+        default_storage_credentials: creds.clone(),
+        shuffle_mode: ShuffleMode::ObjectStore,
+        shuffle_uri: None,
+        ..Default::default()
+    });
+    let mut missing_w = common::registered_worker(&missing_shuffle, "w-no-shuffle-uri", None);
+    missing_shuffle
+        .catalog
+        .register_parquet_locations(
+            "sales",
+            vec![format!("s3://{BUCKET}/datasets/sales/part_0.parquet")],
+            creds.clone(),
+        )
+        .unwrap();
+    let missing_err = tokio::task::spawn_blocking(move || {
+        missing_shuffle.execute_sql("SELECT COUNT(*) FROM sales", None)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    missing_w.stop();
+    assert_eq!(missing_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        missing_err.message.contains("--shuffle-uri") && missing_err.message.contains("direct-tcp"),
+        "expected actionable --shuffle-uri error, got: {}",
+        missing_err.message
+    );
+    assert_eq!(
+        s3_state.count_puts_with_prefix("warehouse/_goose_shuffle"),
+        0,
+        "missing shuffle_uri must never fall back to warehouse/_goose_shuffle"
+    );
 
     ch1.close().await;
     tokio::task::spawn_blocking(move || {

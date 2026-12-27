@@ -355,26 +355,29 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
     let has_iceberg_extra = !opts.iceberg_partitions.is_empty()
         || opts.iceberg_base_spec.is_some()
         || !opts.iceberg_temporal_columns.is_empty()
-        || opts.iceberg_expected_snapshot.is_checked()
-        || !opts.iceberg_summary_properties.is_empty()
-        || !opts.sort_order.is_empty()
-        || !opts.iceberg_table_properties.is_empty()
-        || !opts.write_origin.is_adhoc();
+        || opts.expected_version.is_checked()
+        || !opts.commit_properties.is_empty()
+        || !opts.sort_order.is_empty();
     if has_iceberg_extra && spec.format != SinkFormat::Iceberg {
         exn::bail!(DistributedError::data_corruption(
             "Iceberg options require an Iceberg sink"
         ));
     }
     if spec.write_mode != goose_ir::SinkWriteMode::Overwrite
-        && opts.iceberg_table_properties.values().any(Option::is_none)
+        && opts.table_properties.values().any(Option::is_none)
     {
         exn::bail!(DistributedError::data_corruption(
             "Property removal requires overwrite"
         ));
     }
-    opts.validate_iceberg_expected_snapshot()
+    if opts.table_properties.len() > 1024 {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid sink table property count"
+        ));
+    }
+    opts.validate_expected_version()
         .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-    opts.validate_iceberg_summary_properties()
+    opts.validate_commit_properties()
         .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
     for part in &opts.iceberg_partitions {
         if let PartitionTransform::Bucket(w) | PartitionTransform::Truncate(w) = part.transform
@@ -387,7 +390,15 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
     }
     if opts.iceberg_catalog.is_some() && spec.format != SinkFormat::Iceberg {
         exn::bail!(DistributedError::data_corruption(
-            "Catalog publication requires an Iceberg sink"
+            "Iceberg catalog publication requires an Iceberg sink"
+        ));
+    }
+    if opts.cas_generic_catalog.is_some()
+        && (matches!(spec.format, SinkFormat::Iceberg | SinkFormat::Memory)
+            || opts.iceberg_catalog.is_some())
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Generic CAS catalog publication requires a non-Iceberg persistent sink"
         ));
     }
     if opts.goose_table.is_some() && spec.format != SinkFormat::Goose {

@@ -207,30 +207,93 @@ pub(super) mod base_spec {
     }
 }
 
-pub(super) mod expected_snapshot {
+pub(super) mod cas_generic_catalog_serde {
+    use std::collections::BTreeMap;
+
     #[derive(serde::Serialize, serde::Deserialize)]
-    struct Wrapper {
-        snapshot_id: Option<i64>,
+    #[serde(remote = "goose_ir::CasGenericCatalogBase")]
+    struct CasGenericCatalogBaseDef {
+        etag: String,
+        table_uuid: String,
+        format: String,
+        #[serde(default)]
+        properties: BTreeMap<String, String>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(transparent)]
+    struct BaseWire(#[serde(with = "CasGenericCatalogBaseDef")] goose_ir::CasGenericCatalogBase);
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct CasGenericCatalogWriteWire {
+        warehouse: String,
+        namespace: Vec<String>,
+        name: String,
+        base: Option<BaseWire>,
+        #[serde(default)]
+        is_dml_write: bool,
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(
-        value: &goose_ir::IcebergSnapshotPrecondition,
+        value: &Option<goose_ir::CasGenericCatalogWrite>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match value.expected_snapshot() {
+        match value {
             None => serializer.serialize_none(),
-            Some(snapshot_id) => serde::Serialize::serialize(&Wrapper { snapshot_id }, serializer),
+            Some(write) => serde::Serialize::serialize(
+                &CasGenericCatalogWriteWire {
+                    warehouse: write.warehouse.clone(),
+                    namespace: write.namespace.clone(),
+                    name: write.name.clone(),
+                    base: write.base.clone().map(BaseWire),
+                    is_dml_write: write.is_dml_write,
+                },
+                serializer,
+            ),
         }
     }
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<goose_ir::IcebergSnapshotPrecondition, D::Error> {
+    ) -> Result<Option<goose_ir::CasGenericCatalogWrite>, D::Error> {
+        <Option<CasGenericCatalogWriteWire> as serde::Deserialize>::deserialize(deserializer).map(
+            |opt| {
+                opt.map(|w| goose_ir::CasGenericCatalogWrite {
+                    warehouse: w.warehouse,
+                    namespace: w.namespace,
+                    name: w.name,
+                    base: w.base.map(|b| b.0),
+                    is_dml_write: w.is_dml_write,
+                })
+            },
+        )
+    }
+}
+
+pub(super) mod expected_version {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Wrapper {
+        #[serde(alias = "snapshot_id")]
+        version: Option<i64>,
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &goose_ir::CommitPrecondition,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value.expected_version() {
+            None => serializer.serialize_none(),
+            Some(version) => serde::Serialize::serialize(&Wrapper { version }, serializer),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<goose_ir::CommitPrecondition, D::Error> {
         <Option<Wrapper> as serde::Deserialize>::deserialize(deserializer).map(|opt| {
-            opt.map_or(
-                goose_ir::IcebergSnapshotPrecondition::Unchecked,
-                |wrapper| goose_ir::IcebergSnapshotPrecondition::from_expected(wrapper.snapshot_id),
-            )
+            opt.map_or(goose_ir::CommitPrecondition::Unchecked, |wrapper| {
+                goose_ir::CommitPrecondition::from_expected(wrapper.version)
+            })
         })
     }
 }

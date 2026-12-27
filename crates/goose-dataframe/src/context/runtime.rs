@@ -249,6 +249,24 @@ impl SessionContext {
             }
             if matches!(mount.kind, MountKind::Iceberg) {
                 if !location_within_directory(&mount.source, location) {
+                    let id = directory_table_id(namespace, table);
+                    let registered_external = self
+                        .mount_credentials(mount, &mount.source)
+                        .and_then(|creds| {
+                            goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                                &mount.source,
+                                creds,
+                            )
+                        })
+                        .and_then(|cat| cat.load_generic_table(&id.namespace, &id.name))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|loaded| {
+                            goose_io::same_storage_location(&loaded.pointer.location, location)
+                        });
+                    if registered_external {
+                        return self.credentials_for_location(location);
+                    }
                     exn::bail!(IoError::access_denied(
                         "Table location is outside its Iceberg mount"
                     ));
@@ -564,15 +582,50 @@ impl SessionContext {
                     "Catalog '{database}' does not exist{hint}"
                 )));
             }
-            ContextStatement::RegisterTable { name, location } => {
+            ContextStatement::RegisterTable {
+                name,
+                format,
+                location,
+            } => {
                 let (table_name, table_uuid) = match self.plan_registration(&name)? {
                     CatalogRegistrationPlan::S3Cas(catalog, ns, tbl) => {
-                        let committed = catalog
-                            .register_table(&ns, &tbl, &location)
-                            .map_err(DataFrameError::from_io)?;
-                        (committed.ident.name, committed.pointer.table_uuid)
+                        let effective_format = match format.as_deref() {
+                            Some(fmt) => fmt,
+                            None => match goose_ir::SinkFormat::infer_from_path(&location) {
+                                Some(goose_ir::SinkFormat::Parquet) => "parquet",
+                                Some(goose_ir::SinkFormat::Goose) => "goose",
+                                Some(goose_ir::SinkFormat::Csv) => "csv",
+                                Some(goose_ir::SinkFormat::Jsonl) => "jsonl",
+                                _ => "iceberg",
+                            },
+                        };
+                        if effective_format == "iceberg" {
+                            let committed = catalog
+                                .register_table(&ns, &tbl, &location)
+                                .map_err(DataFrameError::from_io)?;
+                            (committed.ident.name, committed.pointer.table_uuid)
+                        } else {
+                            let loc_creds = self
+                                .credentials_for_location(&location)
+                                .map_err(DataFrameError::from_io)?;
+                            let registered = catalog
+                                .register_generic_table(
+                                    &ns,
+                                    &tbl,
+                                    goose_io::iceberg::s3_cas_catalog::GenericTableRegistration {
+                                        format: effective_format,
+                                        location: &location,
+                                        credentials: loc_creds,
+                                        origin: &self.write_origin,
+                                    },
+                                    &self.format_registry,
+                                )
+                                .map_err(DataFrameError::from_io)?;
+                            (registered.ident.name, registered.pointer.table_uuid)
+                        }
                     }
                 };
+                self.clear_adhoc_sources();
                 context_rows(
                     schema,
                     vec![vec![

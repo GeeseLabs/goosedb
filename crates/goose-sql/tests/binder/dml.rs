@@ -371,7 +371,11 @@ fn insert_diagnostics() {
         ),
         (
             "INSERT INTO files WITH (expected_snapshot_id = 1) VALUES (1)",
-            "INSERT options require an Iceberg table",
+            "Table 'files' (format 'parquet') does not support expected_version commit preconditions",
+        ),
+        (
+            "INSERT INTO files WITH (expected_version = 1) VALUES (1)",
+            "Table 'files' (format 'parquet') does not support expected_version commit preconditions",
         ),
         (
             "INSERT INTO s WITH (compression = 'zstd') VALUES (1, 'x')",
@@ -381,6 +385,18 @@ fn insert_diagnostics() {
             "INSERT INTO s WITH (expected_snapshot_id = '-1') VALUES (1, 'x')",
             "Option 'expected_snapshot_id' must be >= 0 or NULL",
         ),
+        (
+            "INSERT INTO s WITH (expected_version = '-1') VALUES (1, 'x')",
+            "Option 'expected_version' must be >= 0 or NULL",
+        ),
+        (
+            "INSERT INTO s WITH (expected_version = 1, expected_snapshot_id = 1) VALUES (1, 'x')",
+            "Duplicate INSERT option 'expected_snapshot_id'",
+        ),
+        (
+            "INSERT INTO s WITH ('commit.run' = 'a', 'summary.run' = 'b') VALUES (1, 'x')",
+            "Duplicate INSERT commit property option 'summary.run'",
+        ),
     ] {
         assert_eq!(error(sql).message, message, "{sql}");
     }
@@ -388,17 +404,24 @@ fn insert_diagnostics() {
 
 #[test]
 fn insert_snapshot_precondition_treats_zero_and_null_as_empty() {
-    use goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
-    use goose_ir::IcebergSnapshotPrecondition::RequireSnapshot;
-    for (value, expected) in [
-        ("0", RequireEmpty),
-        ("NULL", RequireEmpty),
-        ("9223372036854775807", RequireSnapshot(i64::MAX)),
-    ] {
-        let sql = format!("INSERT INTO s WITH (expected_snapshot_id = {value}) VALUES (1, 'x')");
-        let SqlStatement::Sink { spec, .. } = statement(&sql) else {
-            panic!("{sql}: expected a sink");
-        };
-        assert_eq!(spec.options.iceberg_expected_snapshot, expected, "{sql}");
+    use goose_ir::CommitPrecondition::RequireEmpty;
+    use goose_ir::CommitPrecondition::RequireVersion;
+    for key in ["expected_version", "expected_snapshot_id"] {
+        for (value, expected) in [
+            ("0", RequireEmpty),
+            ("NULL", RequireEmpty),
+            ("9223372036854775807", RequireVersion(i64::MAX)),
+        ] {
+            let sql =
+                format!("INSERT INTO s WITH ({key} = {value}, 'commit.k' = 'v') VALUES (1, 'x')");
+            let SqlStatement::Sink { spec, .. } = statement(&sql) else {
+                panic!("{sql}: expected a sink");
+            };
+            assert_eq!(spec.options.expected_version, expected, "{sql}");
+            assert_eq!(
+                spec.options.commit_properties.get("k").map(String::as_str),
+                Some("v")
+            );
+        }
     }
 }
