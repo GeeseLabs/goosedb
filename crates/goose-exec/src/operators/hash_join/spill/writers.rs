@@ -125,12 +125,12 @@ impl StagedSpillPartition {
     }
 
     /// Staging is opportunistic: it borrows up to `limit / 8` across all partitions
-    /// while leaving at least a sixteenth of the query pool free, so radix slices coalesce
-    /// into full frames during spills without crowding out operator state.
+    /// while leaving a quarter of the query pool free, so a join under pressure
+    /// falls back to writing each partition slice directly.
     fn has_staging_headroom(&self, bytes: usize) -> bool {
         self.reservation.pool().is_none_or(|pool| {
             !pool.is_bounded()
-                || pool.available_bytes().saturating_sub(bytes) >= pool.limit_bytes() / 16
+                || pool.available_bytes().saturating_sub(bytes) >= pool.limit_bytes() / 4
         })
     }
 
@@ -257,18 +257,6 @@ impl GracePartitionWriters {
 
     pub fn min_slice_scratch(&self) -> usize {
         partition_scratch(1, self.writers.len()).saturating_add(size_of::<u32>())
-    }
-
-    /// Preferred pre-reserved radix scatter scratch covering up to `STAGE_ROWS` rows so
-    /// tight-pool spill transitions never collapse to 1-row slices.
-    pub fn preferred_slice_scratch(&self) -> usize {
-        let min = self.min_slice_scratch();
-        let desired =
-            partition_scratch(STAGE_ROWS, self.writers.len()).saturating_add(size_of::<u32>());
-        match self.pool.as_deref().filter(|p| p.is_bounded()) {
-            Some(pool) => desired.min(pool.limit_bytes() / 64).max(min),
-            None => desired.max(min),
-        }
     }
 
     #[cfg(feature = "test-utils")]
@@ -811,7 +799,7 @@ impl GraceBuildCollector {
                 );
                 let keep =
                     if batches.is_empty() && reservation.pool().is_some_and(|p| p.is_bounded()) {
-                        self.writers.preferred_slice_scratch()
+                        self.writers.min_slice_scratch()
                     } else {
                         0
                     };

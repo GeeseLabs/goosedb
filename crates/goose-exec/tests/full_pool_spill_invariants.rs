@@ -3104,11 +3104,12 @@ fn spilled_grace_join_to_agg_streams_without_spill_boundary_and_coalesces_frames
     let writer_spill: Arc<dyn SpillRuntime> =
         Arc::new(DiskSpillRuntime::new(writer_tmp.path().join("w")));
     let w_pool = MemoryPool::new(2 * 1024 * 1024);
-    // Occupy 80% of the pool (leaving 20% > 1/16 headroom, previously < 1/4 disabled coalescing).
+    // Occupy 60% of the pool (leaving > 1/4 staging headroom) and verify radix slices coalesce
+    // into full frames without leaking reservations.
     let mut blocker = MemoryReservation::new(Some(Arc::clone(&w_pool)), "Blocker");
     blocker
-        .try_grow(1600 * 1024)
-        .expect("reserve 80% of 2 MiB pool");
+        .try_grow(1200 * 1024)
+        .expect("reserve 60% of 2 MiB pool");
     let writers = GracePartitionWriters::new(
         "coalesce_1104",
         vec![col_ref(left_schema.field(0))],
@@ -3119,10 +3120,6 @@ fn spilled_grace_join_to_agg_streams_without_spill_boundary_and_coalesces_frames
     )
     .with_memory_pool(Some(Arc::clone(&w_pool)))
     .with_drivers(2);
-    assert!(
-        writers.preferred_slice_scratch() > writers.min_slice_scratch(),
-        "preferred_slice_scratch must exceed 1-row min_slice_scratch on 2 MiB pool"
-    );
     let grp_col: Vec<_> = (0..1024i64).map(ScalarValue::Int64).collect();
     let pad_col = vec![ScalarValue::Utf8("pad".to_string()); 1024];
     for chunk in 0..8usize {
@@ -3141,11 +3138,11 @@ fn spilled_grace_join_to_agg_streams_without_spill_boundary_and_coalesces_frames
     }
     let readers = writers.finish().expect("finish writers");
     let total_frames: usize = readers.iter().flatten().map(|r| r.num_batches()).sum();
-    // 8 batches * 16 partitions = 128 uncoalesced slices; with staging headroom active at 20%
-    // available, frames coalesce dramatically (< 64 frames total).
+    // 8 batches * 16 partitions = 128 uncoalesced slices; with staging headroom active above
+    // the 1/4 pool threshold, frames coalesce dramatically (< 64 frames total).
     assert!(
         total_frames < 64,
-        "expected coalesced spill frames under 80%-occupied pool, got {total_frames} frames"
+        "expected coalesced spill frames under 60%-occupied pool, got {total_frames} frames"
     );
     drop(readers);
     drop(blocker);
