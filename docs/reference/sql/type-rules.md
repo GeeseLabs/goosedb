@@ -1,50 +1,70 @@
-# SQL Type Rules
+---
+title: Type Coercion Rules
+description: Deterministic bind-time SQL type coercion, variadic common-type widening, DIV versus true division, overload resolution, and three-valued NOT IN semantics in GooseDB.
+---
 
-GooseDB resolves common types, division operators, function overloads, and three-valued subquery predicates deterministically at bind time. These rules guarantee identical output schemas and overflow checks regardless of input argument order or execution topology.
+# Type Coercion Rules
 
-## Implicit widening and variadic common types
+GooseDB resolves common types, division operators, function overloads, and three-valued subquery predicates deterministically at bind time. Output types and overflow checks never depend on operand order or execution worker topology.
 
-GooseDB binds a common type for the comparison inputs and result arms of `CASE`, the arguments of `COALESCE`, the operands of an `IN` list, each column of `VALUES`, and each output column of a set operation. Binding uses the original inputs together. Reordering them gives the same result type. An explicitly nested scalar expression contributes its bound result type. A chain of `UNION`, `INTERSECT`, or `EXCEPT` uses the same output types throughout and retains each operator's precedence, parentheses, and `ALL` or `DISTINCT` semantics.
+## Implicit Widening & Variadic Common Types
 
-| Input types | Result |
+GooseDB computes a single order-independent common type across all inputs of `CASE` (comparison operands and `THEN`/`ELSE` arms), `COALESCE`, `GREATEST`, `LEAST`, `IN (...)` value lists, each column of `VALUES`, and each column of `UNION`, `INTERSECT`, or `EXCEPT` chains. Binding evaluates the flat set of leaf inputs together, while explicitly parenthesized/nested subexpressions contribute their own already-bound result type.
+
+| Input Types | Bound Common Type |
 | --- | --- |
-| Integers | The smallest integer type whose range includes every input type. A signed integer together with `UInt64` requires `DECIMAL(20,0)`. |
-| Integers and decimals, or several decimals | Let `w` be the largest number of integer digits and `s` the largest scale among the original inputs. The result is `DECIMAL(w + s, s)`. Signed and unsigned 32-bit integers need 10 integer digits, `Int64` needs 19, and `UInt64` needs 20. |
-| Floating-point types | `Float32` if every typed input is `Float32`, otherwise `Float64` when a `Float64` is present. Mixing a floating-point column with an integer or decimal column requires an explicit cast. |
-| Dates and timestamps | UTC microsecond timestamp. GooseDB converts a date to midnight UTC and checks that the result fits the timestamp range. An out-of-range date raises an overflow during execution. |
-| Other types | Equal types retain their type. An untyped `NULL` adopts the surrounding type. |
+| Signed or unsigned integers | Smallest integer type whose range contains every input type. Mixing `UInt64` with any signed integer widens to `DECIMAL(20, 0)`. |
+| Decimals, or integers mixed with decimals | `DECIMAL(w + s, s)` where `w` is the maximum whole-number digit width across all inputs (`10` for `Int32`/`UInt32`, `19` for `Int64`, `20` for `UInt64`, `p - s` for `Decimal(p, s)`) and `s` is the maximum fractional scale. |
+| Floating-point types (`Float32`, `Float64`) | `Float32` when all typed inputs are `Float32`, otherwise `Float64`. Columns mixing floating-point types with integers or decimals in variadic common-type constructs require an explicit `CAST`. |
+| `Date32` and `TimestampMicros` | `TimestampMicros` (UTC). Dates convert to `00:00:00Z` with runtime range checking against 64-bit microsecond bounds. |
+| Identical types & untyped `NULL` | Identical types preserve their type; untyped `NULL` adopts the common type of its peers. |
 
-For example, `Int32`, `UInt32`, and `DECIMAL(11,1)` require 10 whole digits and one fractional digit, giving `DECIMAL(11,1)` in every order. Binding just the first two as a separate expression produces `Int64`. That expression, combined with `DECIMAL(11,1)` in an outer expression, requires `DECIMAL(20,1)`.
+For example, combining `Int32`, `UInt32`, and `DECIMAL(11, 1)` requires `max(10, 10, 10) = 10` integer digits and `1` fractional digit, yielding `DECIMAL(11, 1)` in every argument permutation. Binding `COALESCE(int32_col, uint32_col)` first produces `Int64` (`19` whole digits); combining that bound `Int64` expression with `DECIMAL(11, 1)` in an outer expression yields `DECIMAL(20, 1)`.
 
-For the common-type expressions in this section, a literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
+Within common-type expressions, numeric literals may adopt a peer column's exact numeric type when the literal value fits without loss, and string literals may coerce to `Date32` or `TimestampMicros` in temporal contexts (stored `VARCHAR` columns always require an explicit `CAST` or `TO_DATE` / `TO_TIMESTAMP`).
 
-A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
+### Bind-Time Type Error Codes
 
-Floating-point comparisons treat every NaN as equal to every other NaN and greater than positive infinity. Negative and positive zero compare equal. Joins, grouping, DISTINCT, sorting and set operations use this same ordering. NULL retains its usual SQL semantics.
+| Diagnostic Code | Condition |
+| --- | --- |
+| `T0101` | Incompatible operand types with no valid implicit common type. |
+| `T0201` | No overload of the called function accepts the supplied argument types. |
+| `T0202` | Ambiguous function call: two or more candidate overloads tie at the minimum widening distance. |
+| `T0203` | Required common decimal precision `w + s` exceeds the 128-bit maximum of `38` digits. |
 
-## Arithmetic and string operators
+### Total Floating-Point Ordering
 
-| Expression | Result type | Example |
+Across equality comparisons, inequality predicates, hash/sort joins, `GROUP BY`, `DISTINCT`, `ORDER BY`, and set operations:
+- `-0.0` and `+0.0` compare equal.
+- Every `NaN` bit pattern compares equal to every other `NaN` and orders strictly greater than `+Infinity`.
+- SQL `NULL` preserves standard three-valued logic (`UNKNOWN` in `WHERE`/`ON`, grouped together in `GROUP BY` / `DISTINCT`).
+
+## Division, Remainder & String Concatenation
+
+| Operator | Result Type | Semantics & Example |
 | --- | --- | --- |
-| Integer or decimal `a / b` | DOUBLE | `-7 / 2` gives `-3.5` |
-| Integer `a DIV b` | Common integer type, or DECIMAL(20,0) for a signed integer with UBIGINT | `-7 DIV 2` gives `-3` |
-| `a DIV b` with a decimal operand and an integer or decimal on the other side | DECIMAL(38,0) | `-7.25 DIV 2.5` gives `-2` |
-| Integer `a % b` | Common type | `-7 % 2` and `-7 % -2` both give `-1` |
+| `a / b` (integer or decimal operands) | `Float64` (`DOUBLE`) | True floating-point division (`-7 / 2` → `-3.5`). Integers above `2^53` round to IEEE 754 `Float64` precision. |
+| `a DIV b` (integer operands) | Common integer type (or `DECIMAL(20, 0)` for signed + `UInt64`) | Exact quotient truncated toward zero (`-7 DIV 2` → `-3`; `i64::MIN DIV -1` raises overflow). |
+| `a DIV b` (at least one `Decimal` operand) | `DECIMAL(38, 0)` | Exact integer quotient truncated toward zero (`-7.25 DIV 2.5` → `-2`). |
+| `a % b` / `MOD(a, b)` | Common numeric type | Checked remainder carrying the dividend's sign (`-7 % 2` → `-1`, `-7 % -2` → `-1`). |
+| `a + b`, `a - b`, `a * b` (exact + float) | `Float64` (`DOUBLE`) | Binary arithmetic mixing integer or decimal operands with `Float32` or `Float64` widens to `Float64`. |
+| `a \|\| b` | `Utf8` (`VARCHAR`) | Strict `VARCHAR` concatenation propagating `NULL` (cast non-string scalars explicitly, e.g. `'id=' \|\| CAST(id AS VARCHAR)`). |
 
-True division converts each operand to DOUBLE. Above 2^53, some integers round to the same floating-point value. A subsequent CAST uses that computed value, including when the quotient is read from a subquery. For an exact integer quotient use `DIV`. To obtain additional decimal digits, scale the numerator before applying `DIV`, within the input's precision limit. `DIV` truncates toward zero. Its mixed signed and unsigned integer result follows the common type rule for integer arithmetic. The smallest BIGINT divided by −1 with `DIV` overflows BIGINT. The corresponding remainder is zero.
+Integer and decimal division or remainder by zero raises `division_by_zero` (`SQLSTATE 22012`); use `DIV0(a, b)` to return `0.0` or `a / NULLIFZERO(b)` to return `NULL`. Floating-point division by zero follows IEEE 754 (`±Infinity` or `NaN`) when operands are already floating-point types.
 
-Integer and decimal division by zero raise a division-by-zero error. Use `DIV0(a, b)` to return `0` on a zero divisor, or `a / NULLIFZERO(b)` to return `NULL`. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
+## Function Overload Resolution
 
-For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in the common-type section above continue to apply to common types used by CASE, IN, COALESCE, and set operations.
+1. **Exact match**: If a registered signature matches all argument types without casts, it is selected immediately.
+2. **Minimum lossless widening**: Otherwise, GooseDB filters same-arity overloads where every argument widens losslessly and chooses the candidate with the fewest total widening steps.
+3. **Untyped `NULL` tie-breaking**: When untyped `NULL` arguments leave candidates tied, GooseDB prefers the parameter's declared default domain (`Utf8` for text/byte functions, `Variant` for JSON documents, `Utf8` for JSON keys). Typed `NULL` expressions (`CAST(NULL AS INT)`) keep their declared types.
+4. **Ambiguity or rejection**: Remaining ties raise `T0202` listing candidate signatures; zero matching candidates raise `T0201`.
 
-The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Cast a `VARIANT` value to `VARCHAR` (for example `CAST(v['k'] AS VARCHAR)`) to extract text.
+`LENGTH(x)` dispatches by bound input type: `Binary` inputs return byte count, whereas `Utf8` inputs count Unicode scalar values.
 
-## Function overloads
+## Three-Valued `NOT IN` Subquery Membership
 
-For builtins with several concrete signatures, an exact match wins. Otherwise GooseDB considers candidates of the same arity that accept every argument by lossless widening, and selects the one requiring the fewest total widening steps. For otherwise equally good candidates, an untyped NULL prefers the function's declared default for that parameter: text for string and byte functions, Variant for the document and text for the key in JSON accessors. Typed arguments, including typed NULLs, retain their types. A remaining tie raises T0202 with the candidate signatures. If no candidate accepts the arguments, GooseDB raises T0201. `LENGTH` measures bytes for binary input and characters for other inputs converted to text.
+For `x NOT IN (SELECT k FROM sub)` (both uncorrelated and correlated):
 
-## Subquery membership
-
-For a scalar `x NOT IN (SELECT k ...)`, a match returns FALSE. An empty subquery returns TRUE for every input, including a NULL `x`. With a nonempty subquery and no match, the result is UNKNOWN if either `x` or any returned key is NULL. Otherwise it is TRUE. A `WHERE` clause keeps only TRUE results.
-
-Both the probe and subquery columns may be declared nullable. The result depends on the values the subquery returns. For a correlated subquery, membership is evaluated within the rows qualifying for that probe row.
+- If the subquery produces **zero qualifying rows**, `x NOT IN (...)` evaluates to **`TRUE`** for every outer row, even when `x IS NULL`.
+- If any returned `k` equals `x`, the predicate evaluates to **`FALSE`**.
+- If the subquery is non-empty and no row equals `x`, the predicate evaluates to **`UNKNOWN`** whenever `x IS NULL` or any returned `k IS NULL`, and **`TRUE`** otherwise (`WHERE` and `HAVING` retain only `TRUE` rows).

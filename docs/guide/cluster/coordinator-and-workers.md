@@ -71,9 +71,9 @@ Initial width targets 256 MiB per worker, capped by the number of healthy regist
 | --- | --- |
 | `auto` (default) | Uses `direct-tcp` when all participating workers expose direct TCP; automatically switches multi-worker queries to `object-store` when any participating worker is tunnel-only (single-worker queries stay in worker memory). |
 | `direct-tcp` | Streams partitions peer-to-peer over direct TCP (spilling to each node's local `--scratch-dir/spill` when memory fills). Fails if participating multi-worker nodes are tunnel-only. |
-| `object-store` | Exchanges shuffle partitions through remote `--shuffle-uri` (`<shuffle_uri>/job_<id>/...`, defaulting to `<warehouse>/_goose_shuffle` for remote warehouses) with automatic cleanup. |
+| `object-store` | Exchanges shuffle partitions through an explicitly configured remote `--shuffle-uri` (`<shuffle_uri>/job_<id>/...`) with automatic cleanup. |
 
-Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemeral disk for operator spill, TCP shuffle spill, coordinator result spill, and L2 object cache (omit on diskless/read-only containers); `--shuffle-uri` (`GOOSE_SHUFFLE_URI`) must be a **remote object-store URI** (such as `s3://bucket/_goose_shuffle`) shared across workers.
+Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemeral disk for operator spill, TCP shuffle spill, coordinator result spill, and L2 object cache (omit on diskless/read-only containers); `--shuffle-uri` (`GOOSE_SHUFFLE_URI`) requires an explicit **remote object-store URI** (such as `s3://bucket/goose-shuffle`, with no implicit warehouse subdirectory fallback) shared across workers.
 
 To isolate operator storage from user SQL in shared or public Flocks, mark infrastructure credentials in the server `Goosefile.toml` (`[auth.<name>]`, including `type = "aws_chain"`) with `internal = true` (available only to coordinator-managed `--state-uri` / `--shuffle-uri` and explicit trusted server `[catalogs.<name>]` entries referencing `auth = "<name>"`, never to ad-hoc user queries or untrusted client workspaces), and start `goose serve --read-only` (`GOOSE_READ_ONLY=true`) when serving read-only sandboxes.
 

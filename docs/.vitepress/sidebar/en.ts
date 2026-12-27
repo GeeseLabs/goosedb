@@ -16,26 +16,14 @@ import type { DefaultTheme } from 'vitepress'
 
 export const navEn: DefaultTheme.NavItem[] = [
   { text: 'Guide', link: '/guide/', activeMatch: '^/guide/' },
-  {
-    text: 'Reference',
-    activeMatch: '^/reference/',
-    items: [
-      { text: 'Reference Catalog', link: '/reference/' },
-      { text: '01 · Stability & Glossary', link: '/reference/stability' },
-      { text: '02 · SQL & Functions', link: '/reference/sql/queries' },
-      { text: '03 · CLI & Goosefile', link: '/reference/cli' },
-      { text: '04 · HTTP API, Console & Profile', link: '/reference/api/protocols-and-console' },
-      { text: '05 · Python & C11 APIs', link: '/reference/clients/python' },
-      { text: '06 · File & Table Formats', link: '/reference/formats/open-formats' },
-    ],
-  },
+  { text: 'Reference', link: '/reference/', activeMatch: '^/reference/' },
   { text: 'Architecture', link: '/architecture/', activeMatch: '^/architecture/' },
   { text: 'Benchmarks', link: '/benchmarks/', activeMatch: '^/benchmarks/' },
   { text: 'Blog', link: '/blog/', activeMatch: '^/blog/' },
   {
     text: 'v1.0-rc',
     items: [
-      { text: 'v1.0 Stability & Contracts', link: '/reference/stability' },
+      { text: 'v1.0 Stability Policy', link: '/reference/stability' },
       { text: 'Installation & Source Build', link: '/guide/installation' },
       { text: 'Contributing', link: '/contributing/' },
       { text: 'Changelog (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
@@ -101,49 +89,47 @@ export const sidebarEn: DefaultTheme.Sidebar = {
   ],
   '/reference/': [
     {
-      text: '01 · Contracts & Glossary',
+      text: 'SQL',
       items: [
-        { text: 'Reference Catalog', link: '/reference/' },
-        { text: 'v1.0 Stability & Env Vars', link: '/reference/stability' },
-        { text: 'Glossary', link: '/reference/glossary' },
+        { text: 'Overview', link: '/reference/' },
+        { text: 'SELECT & Queries', link: '/reference/sql/queries' },
+        { text: 'DDL, DML & OPTIMIZE', link: '/reference/sql/dml-and-ddl' },
+        { text: 'System Views & Settings', link: '/reference/sql/system-views' },
+        { text: 'Data Types', link: '/reference/sql/data-types' },
+        { text: 'Type Coercion Rules', link: '/reference/sql/type-rules' },
+        { text: 'Functions', link: '/reference/sql/functions' },
       ],
     },
     {
-      text: '02 · SQL Language',
+      text: 'CLI & Configuration',
       items: [
-        { text: 'Query syntax', link: '/reference/sql/queries' },
-        { text: 'Data types & expressions', link: '/reference/sql/data-types' },
-        { text: 'SQL type rules', link: '/reference/sql/type-rules' },
-        { text: 'Functions reference', link: '/reference/sql/functions' },
-        { text: 'DDL, DML & maintenance', link: '/reference/sql/dml-and-ddl' },
+        { text: 'CLI (goose)', link: '/reference/cli' },
+        { text: 'Goosefile.toml', link: '/reference/workspace-dsl' },
+        { text: 'goose.toml & Env Vars', link: '/reference/configuration' },
       ],
     },
     {
-      text: '03 · CLI & Configuration',
+      text: 'APIs & SDKs',
       items: [
-        { text: 'CLI reference (goose)', link: '/reference/cli' },
-        { text: 'Workspace DSL (Goosefile)', link: '/reference/workspace-dsl' },
-      ],
-    },
-    {
-      text: '04 · Service Protocols & Console',
-      items: [
-        { text: 'HTTP API, metrics & Console', link: '/reference/api/protocols-and-console' },
-        { text: 'Profile format (goose-profile-v1)', link: '/reference/profile-format' },
-      ],
-    },
-    {
-      text: '05 · Client APIs & ABI',
-      items: [
-        { text: 'Python API (pygoose)', link: '/reference/clients/python' },
+        { text: 'HTTP API & Web Console', link: '/reference/api/protocols-and-console' },
+        { text: 'Python (pygoose)', link: '/reference/clients/python' },
+        { text: 'Go & TypeScript SDKs', link: '/reference/clients/sdks' },
         { text: 'C11 ABI (goose.h)', link: '/reference/clients/c-abi' },
       ],
     },
     {
-      text: '06 · Storage & Formats',
+      text: 'Formats',
       items: [
-        { text: 'Open formats (Parquet, Iceberg, CSV, JSON)', link: '/reference/formats/open-formats' },
-        { text: 'Native .goose format', link: '/reference/formats/goose-format' },
+        { text: 'Parquet, Iceberg, CSV & JSONL', link: '/reference/formats/open-formats' },
+        { text: 'Native .goose Format', link: '/reference/formats/goose-format' },
+        { text: 'Profile Format (.gprof.jsonl)', link: '/reference/profile-format' },
+      ],
+    },
+    {
+      text: 'Appendix',
+      items: [
+        { text: 'v1.0 Stability Policy', link: '/reference/stability' },
+        { text: 'Glossary', link: '/reference/glossary' },
       ],
     },
   ],

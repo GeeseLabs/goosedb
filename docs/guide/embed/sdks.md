@@ -184,4 +184,4 @@ Both clients return timestamp strings with a `T` separator and preserve microsec
 
 A query inherits its workspace execution mode (`"auto"`, `"interactive"`, or `"batch"`). Override it for a single submission with `{stageExecutionMode: "interactive"}` in TypeScript or `goose.WithStageExecutionMode("batch")` in Go.
 
-Waiting uses the coordinator's bounded long poll, while explicit progress calls return the latest snapshot immediately. For remote Python sessions and `Job` timing properties, see [Python (`pygoose`)](./python.md).
+Waiting uses the coordinator's bounded long poll, while explicit progress calls return the latest snapshot immediately. For exact function and type signatures, see [Go & TypeScript SDKs Reference](../../reference/clients/sdks.md); for remote Python sessions and `Job` timing properties, see [Python (`pygoose`)](./python.md).

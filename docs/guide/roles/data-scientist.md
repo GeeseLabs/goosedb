@@ -126,4 +126,4 @@ Every remote `Job` exposes its structured `job.profile` summary, and you can dow
 - [Python Embedding (`pygoose`)](../embed/python.md)
 - [From Local to Cluster](../local-to-cluster.md)
 - [Memory Budgets, Cache & Spill](../caching-and-spill.md)
-- [Python API Reference](../../reference/clients/python.md) · [Workspace DSL Reference](../../reference/workspace-dsl.md)
+- [Python API Reference](../../reference/clients/python.md) · [`Goosefile.toml` Reference](../../reference/workspace-dsl.md)

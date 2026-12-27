@@ -13,7 +13,7 @@ A SQL front end sits at the most unforgiving edge of a database: users type part
 
 `goose-sql` handles pure SQL statements:
 
-- Queries (`SELECT`, leading `FROM`, set operations) and DDL (`CREATE TABLE`, typed `CREATE TABLE AS` with `ENCODING` and `COMPRESSION` including per-column dotted overrides, `CREATE TEMP TABLE`, `REGISTER TABLE`, `ALTER TABLE`, `DROP`).
+- Queries (`SELECT`, set operations) and DDL (`CREATE TABLE`, typed `CREATE TABLE AS` with `ENCODING` and `COMPRESSION` including per-column dotted overrides, `CREATE TEMP TABLE`, `REGISTER TABLE`, `ALTER TABLE`, `DROP`).
 - Maintenance and introspection (`OPTIMIZE`, `SHOW`, `SUMMARIZE`, `CALL` for built-in sample datasets, `COPY`).
 - Analytical SQL features: CTEs, window functions, `QUALIFY`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `LATERAL`, `ASOF JOIN`, `NATURAL JOIN`, static and dynamic `PIVOT` / `UNPIVOT`, `UNNEST`, filtered aggregates, HyperLogLog aggregates, `VALUES`, table functions (`range()`, `generate_series()`, sample generators, URI reads), and named parameters (`$name`).
 - A statement splitter (`split.rs`) that cuts multi-statement scripts into individual statements while preserving each statement's span.

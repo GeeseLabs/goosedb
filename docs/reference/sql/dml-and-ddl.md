@@ -1,117 +1,183 @@
-# DDL, DML & Maintenance
+---
+title: DDL, DML & OPTIMIZE
+description: Format-neutral table, schema, and view DDL, zero-copy CLONE, REGISTER TABLE, INSERT with commit governance, row-level UPDATE/DELETE/MERGE, COPY, and OPTIMIZE in GooseDB.
+---
 
-GooseDB creates, clones, alters, and drops tables, registers existing Iceberg tables, inserts, updates, deletes, merges, or copies data, compacts storage with `OPTIMIZE`, manages session settings with `SET`/`RESET`, and exposes read-only `system.*` and `information_schema.*` metadata views across formats.
+# DDL, DML & OPTIMIZE
 
-**Quick Jump:** [Creating Tables & `CLONE`](#creating-tables-session-temp) · [`INSERT`, `COPY TO` & `COPY FROM`](#insert-copy-to-copy-from) · [Row-Level DML (`UPDATE`, `DELETE`, `MERGE`)](#row-level-iceberg-dml-update-delete-merge) · [Storage & Sink Options](#storage-sink-options) · [`REGISTER TABLE`](#register-table) · [Schemas & Views](#create-schema-drop-schema) · [`ALTER TABLE`](#alter-table-iceberg) · [`system.*`, `SHOW` & `SET`](#catalog-introspection-system-views-session-settings)
+GooseDB manages schemas, tables, and views across open formats (`iceberg`, `parquet`, `csv`, `jsonl`, and experimental `goose`), executes atomic `INSERT`, row-level `UPDATE` / `DELETE` / `MERGE INTO`, and parallel `COPY` pipelines, and compacts storage with `OPTIMIZE`. For `system.*` views, `SHOW`, `DESCRIBE`, and `SET` / `RESET`, see [System Views & Settings](./system-views.md).
 
-## Minimal Runnable Examples
-
-```sql
--- Create a session TEMP table, load rows, export compressed Parquet, and inspect
-CREATE TEMP TABLE summary AS
-SELECT o_orderstatus AS status, COUNT(*) AS orders
-FROM sample.tpch.orders
-GROUP BY 1;
-
-COPY (SELECT * FROM summary ORDER BY orders DESC)
-TO './summary.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
-
-DESCRIBE './summary.parquet';
-```
-
-## Creating Tables & Session `TEMP`
+## `CREATE TABLE` & Session `TEMP` Tables
 
 ```sql
-CREATE [OR REPLACE] [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] <name> (
-  id BIGINT NOT NULL ENCODING 'delta',
-  event_date DATE NOT NULL,
-  payload VARIANT COMPRESSION 'zstd(6)'
+CREATE [OR REPLACE] [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] <name> (
+  col_name <type> [NOT NULL | NULL] [ENCODING '<enc>'] [COMPRESSION '<codec>'] [, ...]
 )
-[USING <format>] [PARTITION BY (event_date)] [LOCATION '<path_or_uri>'] [WITH (<options>)];
+[USING <format>]
+[PARTITION BY (<partition_expr>, ...)]
+[LOCATION '<path_or_uri>']
+[WITH (<key> [= <value>], ...)];
 
-CREATE [OR REPLACE] [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] <name>
-[(col_name <type> [NOT NULL | NULL] [ENCODING '<enc>'] [COMPRESSION '<codec>'], ...)]
-[USING <format>] [PARTITION BY (<cols>)] [LOCATION '<path_or_uri>'] [WITH (<options>)] AS <query>;
+CREATE [OR REPLACE] [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] <name>
+[(col_name <type> [NOT NULL | NULL] [ENCODING '<enc>'] [COMPRESSION '<codec>'] [, ...])]
+[USING <format>]
+[PARTITION BY (<partition_expr>, ...)]
+[LOCATION '<path_or_uri>']
+[WITH (<key> [= <value>], ...)]
+AS <query>;
 ```
 
-- **Defaults**: Schema-only creation defaults to `goose` (for `.goose` targets and mounts) or `Iceberg` (default `format_version = 3`, also `2`), supporting `Iceberg`, `goose`, `TEMP` memory, and custom format plugins. CTAS defaults to `goose` or `Parquet`, and typed CTAS checks column counts, casts types, and enforces `NOT NULL`.
-- **Column modifiers**: `.goose`, Parquet, and Iceberg columns accept `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (disallowed on `TEMP`, `CSV`, and `JSONL`).
-- **Session `TEMP` tables**: Stored in memory (`memory://<name>`) under `--memory-limit`, disallowing `LOCATION`, `USING`, `WITH`, and `PARTITION BY`. `CREATE TEMP TABLE`, `DROP TEMP TABLE`, and `CALL load_sample(..., temp = true)` are rejected on `goose serve` (use `WITH` CTEs or mounted durable tables).
+- **Format selection (`USING <format>`)**: Accepts `iceberg` (default `format_version = 3`, also `2`), `parquet`, `csv`, `jsonl` (`ndjson`), `goose`, or a registered custom format plugin. Schema-only `CREATE TABLE` in `cas` (`iceberg`) and `iceberg_rest` catalogs defaults to `iceberg` (or `goose` on `.goose` file catalogs); `CREATE TABLE ... AS` defaults to the target catalog's table format or `parquet` / `goose` for standalone locations.
+- **Typed `CREATE TABLE ... AS`**: Declaring an explicit column list on CTAS validates column counts, casts query outputs to the declared types, and enforces `NOT NULL` constraints before committing.
+- **Column encoding & compression**: `.goose`, Parquet, and Iceberg columns accept inline `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (or dotted `WITH ('encoding.<col>' = ..., 'compression.<col>' = ...)` options; disallowed on `TEMP`, `CSV`, and `JSONL`).
+- **Replace & property preservation**: On `CREATE OR REPLACE TABLE` against an existing Iceberg table, omitted table properties (including `goose.managed_by`) survive, new `WITH (...)` keys override existing ones, `'key' = NULL` deletes a property, and compatible columns with matching names retain their Iceberg field IDs. Ad hoc writers (`write_origin = "adhoc"`) cannot set `goose.managed_by` when creating or replacing tables or views.
+- **Session `TEMP` tables**: Stored in memory under the session's `MemoryPool` budget; `USING`, `LOCATION`, `PARTITION BY`, and `WITH` are disallowed. Stateless `goose serve` HTTP jobs reject `TEMP TABLE` DDL (use `WITH` CTEs or catalog tables).
 
-### Iceberg partition transforms
+### Partition Transforms (`PARTITION BY`)
 
-Use `PARTITION BY` on an Iceberg table to group rows by values derived from source columns. Queries filter the original columns, and GooseDB uses the partition values to skip files. You can mix plain column names and transforms in the same specification.
+Iceberg tables accept plain column names and hidden partition transforms in `PARTITION BY (...)`:
 
 ```sql
-CREATE TABLE visits (
-  region VARCHAR, visited_at TIMESTAMPTZ, account_id BIGINT, code VARCHAR
+CREATE TABLE lake.analytics.visits (
+  region VARCHAR,
+  visited_at TIMESTAMPTZ,
+  account_id BIGINT,
+  code VARCHAR
 ) USING iceberg
-PARTITION BY (region, day(visited_at), bucket(32, account_id), truncate(3, code))
-LOCATION './visits';
+PARTITION BY (region, day(visited_at), bucket(32, account_id), truncate(3, code));
 ```
 
-| Expression | Supported source types | Partition value |
+| Partition Expression | Source Column Types | Partition Value |
 | --- | --- | --- |
-| `col` or `identity(col)` | `BOOLEAN`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | The original value |
-| `year(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Years since 1970 |
-| `month(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Months since January 1970 |
-| `day(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Calendar date |
-| `hour(col)` | `TIMESTAMP`, `TIMESTAMPTZ` | Hours since midnight on 1970-01-01 |
-| `bucket(N, col)` | `INT`, `BIGINT`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | Iceberg hash bucket from 0 through N − 1 |
-| `truncate(W, col)` | `INT`, `BIGINT`, `DECIMAL`, `VARCHAR`, `BINARY` | Lower multiple of W for integers and unscaled decimals, or a prefix of up to W Unicode characters or bytes |
+| `col` or `identity(col)` | `BOOLEAN`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | Unchanged source value. |
+| `year(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Years since `1970`. |
+| `month(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Months since `1970-01`. |
+| `day(col)` | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | UTC calendar date. |
+| `hour(col)` | `TIMESTAMP`, `TIMESTAMPTZ` | Hours since `1970-01-01 00:00:00Z`. |
+| `bucket(N, col)` | `INT`, `BIGINT`, `DECIMAL`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `VARCHAR`, `BINARY` | Murmur3 hash bucket `0 .. N - 1` (`1 <= N <= 2,147,483,647`). |
+| `truncate(W, col)` | `INT`, `BIGINT`, `DECIMAL`, `VARCHAR`, `BINARY` | Lower multiple of `W` for integers/unscaled decimals, or prefix of `W` Unicode code points / bytes (`1 <= W <= 2,147,483,647`). |
 
-The bucket count and truncation width must be integer literals from 1 through 2,147,483,647. Each transform takes one source column and preserves `NULL`. Temporal transforms use UTC for `TIMESTAMPTZ`.
+Iceberg `TIME` / `TIME(6)` columns read and write in SQL as `BIGINT` microseconds since midnight (`0 ..= 86,399,999,999`).
 
-Declare Iceberg time-of-day columns as `TIME` or `TIME(6)`. SQL reads and writes them as signed 64-bit integers counting microseconds since midnight, from 0 through 86,399,999,999. For example, noon is `43200000000`.
+### Zero-Copy Table Clone (`CLONE`)
 
-`INSERT INTO` and `INSERT OVERWRITE` use the active partition specification. Tables with unsupported transforms remain readable, but both statements fail if GooseDB cannot reproduce the layout.
-
-### Zero-copy Iceberg table clone (`CLONE`)
-
-`CREATE [OR REPLACE] TABLE ... CLONE` creates an independent Apache Iceberg v2 or v3 table referencing the source snapshot's existing Parquet data and Puffin delete files without copying data bytes:
+`CLONE` creates an independent Apache Iceberg v2 or v3 table pointing at the source snapshot's existing Parquet data and delete files without copying data bytes:
 
 ```sql
 CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <dst>
-CLONE <src> [<table_version>] [LOCATION '<path_or_uri>'];
+CLONE <src> [AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)]
+[LOCATION '<path_or_uri>'];
 ```
 
 ```sql
 CREATE TABLE lake.sales.orders_sandbox CLONE lake.sales.orders;
 CREATE OR REPLACE TABLE lake.sales.orders_audit
-  CLONE lake.sales.orders AT (BRANCH => 'review')
+  CLONE lake.sales.orders AT (TAG => 'eom-2026-11')
   LOCATION 's3://warehouse/sales/orders_audit';
 ```
 
-- `<table_version>` accepts any [Iceberg time-travel selector](./queries.md#iceberg-time-travel) (`AT (VERSION => ... | TIMESTAMP => ... | BRANCH => ... | TAG => ...)`), defaulting to the source table's current snapshot.
-- The cloned table inherits the source schema, field IDs, partition specification, and row lineage state. Subsequent writes, `UPDATE`/`DELETE`/`MERGE` mutations, or `OPTIMIZE` runs on `<dst>` and `<src>` diverge independently without mutating shared data files.
+The clone inherits schema, field IDs, partition specs, and v3 row-lineage watermarks. Subsequent DML or `OPTIMIZE` commits on `<dst>` and `<src>` evolve independently without mutating shared immutable files.
 
-## `INSERT`, `COPY TO` & `COPY FROM`
+## `REGISTER TABLE`
 
-For Iceberg tables, batch rows in multi-row statements, query-driven `INSERT` / `MERGE`, or `COPY FROM` so each commit covers a meaningful batch rather than one snapshot per row.
+`REGISTER TABLE` attaches an existing table directory or pinned metadata file under a writable `cas` (`iceberg`) catalog warehouse without copying data files (`USING` defaults to `iceberg`):
 
 ```sql
-INSERT INTO events (id, event_date, payload) VALUES (1, DATE '2026-01-15', PARSE_JSON('{"ok":true}'));
-INSERT INTO events BY NAME SELECT payload, id, event_date FROM staging_events;
-INSERT OVERWRITE events SELECT id, event_date, payload FROM staging_events;
-COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' WITH (FORMAT GOOSE, PROFILE 'compact_archive');
-COPY orders TO 's3://bucket/exports/orders/' WITH (FORMAT PARQUET, PARTITION_BY (order_year), OVERWRITE = TRUE);
-COPY orders FROM './imports/orders.parquet';
-COPY orders FROM './imports/orders.csv' WITH (DELIMITER ',', HEADER TRUE, OVERWRITE FALSE);
-COPY orders FROM './imports/orders.avro';
-COPY orders FROM './custom/batch.bcol' WITH (FORMAT bcol);
+REGISTER TABLE <catalog>.<schema>.<table> [USING <format>] LOCATION '<uri_or_metadata_json>';
 ```
 
-- `INSERT INTO` appends rows (optionally aligning columns by name with `INSERT INTO <table> BY NAME <query>`, or as a trailing sink `<pipeline> INSERT INTO <table> [(<cols>)]`) and `INSERT OVERWRITE` replaces the target data. An explicit column list casts or reorders expressions to match the target schema.
-- `COPY ... TO` defaults to `OVERWRITE = TRUE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`.
-- For Parquet, `COPY ... TO` writes each `Variant` column as a flat `BYTE_ARRAY` annotated with `LogicalType::Json` by default. Arrays and objects stay in that column even when the source used nested Parquet groups.
-- `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces target rows), infers built-in formats from `.parquet`, `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.avro`, or `.goose` (with optional `.gz` / `.zst` compression on text files), accepts explicit `FORMAT` plus built-in scan options (`delimiter`, `header`, `quote`, `escape`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`, `ignore_errors`, `filename`), and also supports registered custom format plugins.
-- Target the enclosing table when writing Hive partitions or Iceberg data. All `COPY` modes reject writes inside these datasets. Every remote write requires access to check each ancestor for Iceberg metadata.
-- Parquet, CSV and JSONL directory overwrites check the format and ownership of every entry, including hidden files and directories. Discovery skips names beginning with a dot or underscore. Choose partition column names without these prefixes.
-- `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` accepts `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE`, `CREATE TABLE ... CLONE`, or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+```sql
+REGISTER TABLE lake.sales.events LOCATION 's3://warehouse/sales/events';
+REGISTER TABLE lake.sales.events_pinned USING iceberg
+  LOCATION 's3://warehouse/sales/events_v3/metadata/00003-8f12c9a4.metadata.json';
+```
 
-## Row-Level Iceberg DML (`UPDATE`, `DELETE` & `MERGE`)
+- Requires a writable `cas` / `iceberg` catalog (`read_only = false`); both the table root and metadata path must reside inside the catalog's warehouse URI.
+- Passing a table directory discovers its latest `*.metadata.json`; passing an explicit `*.metadata.json` URI pins that snapshot revision.
+- Returns one row `(table_name VARCHAR, table_uuid VARCHAR)`. Re-registering the exact same identifier, root location, and `table_uuid` is idempotent; conflicting names, duplicate UUIDs, or overlapping locations fail with `cas_conflict`.
 
-Writable Apache Iceberg v2 and v3 tables (in `iceberg` and `iceberg_rest` catalogs or tables created with `USING iceberg LOCATION`) and session `TEMP` tables support row-level `DELETE`, `UPDATE`, and `MERGE INTO`:
+## Schemas & Views
+
+### `CREATE SCHEMA` & `DROP SCHEMA`
+
+```sql
+CREATE SCHEMA [IF NOT EXISTS] [<catalog>.]<schema>;
+DROP SCHEMA [IF EXISTS] [<catalog>.]<schema> [RESTRICT | CASCADE];
+```
+
+Manages namespaces in writable `cas` (`iceberg`) and `iceberg_rest` catalogs (`CREATE TABLE` also creates missing parent schemas automatically). `DROP SCHEMA` defaults to `RESTRICT` (failing if tables or views remain); `CASCADE` drops contained tables and views first, leaving underlying data files untouched unless hosted on a catalog service such as Amazon S3 Tables that reclaims storage on drop.
+
+### `CREATE VIEW` & `DROP VIEW`
+
+```sql
+CREATE [OR REPLACE] [TEMP | TEMPORARY] VIEW [IF NOT EXISTS] <name> [(col, ...)] AS <query>;
+DROP VIEW [IF EXISTS] <name>;
+```
+
+Persisted views in writable `cas` (`iceberg`) and `iceberg_rest` catalogs store Apache Iceberg View Spec v1 metadata and execute with `SECURITY INVOKER` live query binding. Raw view SQL definitions are never exposed in `SHOW VIEWS`, `system.views`, or `information_schema.views`.
+
+## `ALTER TABLE` & `DROP TABLE`
+
+### `ALTER TABLE`
+
+Each `ALTER TABLE` statement performs one metadata evolution step on a writable Iceberg table without rewriting existing data files:
+
+```sql
+ALTER TABLE <name> ADD [COLUMN] [IF NOT EXISTS] <col> <type> [COMMENT '<text>'];
+ALTER TABLE <name> DROP COLUMN [IF EXISTS] <col>;
+ALTER TABLE <name> RENAME COLUMN <col> TO <new_col>;
+ALTER TABLE <name> ALTER COLUMN <col> [SET DATA] TYPE <type>;
+ALTER TABLE <name> ALTER COLUMN <col> DROP NOT NULL;
+ALTER TABLE <name> ALTER COLUMN <col> [SET] COMMENT '<text>';
+ALTER TABLE <name> SET PROPERTIES ('<key>' = '<value>', ...);
+ALTER TABLE <name> UNSET PROPERTIES [IF EXISTS] ('<key>', ...);
+ALTER TABLE <name> ADD PARTITION FIELD <col_or_transform> [AS <field_name>];
+ALTER TABLE <name> DROP PARTITION FIELD <field_name>;
+ALTER TABLE <name> RENAME TO [[<catalog>.]<schema>.]<new_name>;
+```
+
+- **Columns & types**: Added columns must be nullable (`NULL` for prior rows). Columns referenced by an active partition field cannot be dropped until the partition field is dropped. Supported type widenings are `INT → BIGINT`, `REAL → DOUBLE`, and `DECIMAL(P, S) → DECIMAL(P2, S)` for `P2 > P`; `SET NOT NULL` is rejected per the Iceberg spec.
+- **Properties & partition evolution**: Reserved format keys (such as `format-version`) cannot be altered via `SET PROPERTIES`. Partition spec changes apply to subsequent writes while historical files remain readable under their original spec. Concurrent metadata commits retry automatically up to 5 attempts.
+
+### `DROP TABLE`
+
+```sql
+DROP [TEMP | TEMPORARY] TABLE [IF EXISTS] <name> [PURGE];
+```
+
+Removes the table entry from its catalog. Adding `PURGE` deletes owned data and metadata files after verifying directory ownership (protecting catalog roots, active schemas, symlinks, and multi-table directories).
+
+## `INSERT` & Commit Governance
+
+```sql
+INSERT INTO <table> [(<col>, ...) | BY NAME]
+  [WITH (<commit_options>)]
+  { VALUES (...), ... | <query> };
+
+INSERT OVERWRITE <table> [(<col>, ...) | BY NAME]
+  [WITH (<commit_options>)]
+  { VALUES (...), ... | <query> };
+```
+
+- `INSERT INTO` appends rows (`BY NAME` aligns projected columns by name; an explicit column list reorders and casts positionally). `INSERT OVERWRITE` atomically replaces the target dataset or snapshot.
+- **Format-neutral commit governance (`WITH (...)`)**: CAS-backed tables accept compare-and-swap version preconditions and custom commit metadata immediately before the source query:
+
+```sql
+INSERT INTO lake.sales.events (id, ts, kind)
+WITH ('expected_version' = '0', 'commit.batch_id' = 'b-20261228-01')
+SELECT id, ts, kind FROM staging_events;
+```
+
+| Commit Option | Iceberg Alias | Behavior |
+| --- | --- | --- |
+| `'expected_version' = '<ver>'` | `'expected_snapshot_id'` | Requires the table's current version/snapshot to match `<ver>` (`'0'` or `NULL` requires an empty/uncommitted table). Fails immediately with `cas_conflict` on competing logical commits or schema/partition changes; pure physical `OPTIMIZE` `replace` commits with unchanged schema and partition layout fast-forward cleanly. |
+| `'commit.<key>' = '<value>'` | `'summary.<key>'` | Attaches custom key-value metadata to the committed version / Iceberg snapshot summary (preserved across subsequent `OPTIMIZE` rewrites). |
+
+When submitted with an HTTP/CLI `idempotency_key`, commits also record `goose.idempotency_key` in the commit summary so retries across coordinator restarts never double-append.
+
+## Row-Level DML (`DELETE`, `UPDATE` & `MERGE INTO`)
+
+Writable Apache Iceberg v2 and v3 tables and session `TEMP` tables support row-level mutations:
 
 ```sql
 DELETE [FROM] <table> [[AS] <alias>] [WHERE <predicate>];
@@ -128,216 +194,88 @@ ON <join_condition>
   | WHEN NOT MATCHED [BY TARGET] [AND <cond>] THEN INSERT [(<col>, ...)] VALUES (<expr>, ...) }...;
 ```
 
+- **Delete vectors & v3 row lineage**: Iceberg v3 tables write Puffin Deletion Vectors (`deletion-vector-v1`) and preserve `_row_id` and `_last_updated_sequence_number` across updated rows; Iceberg v2 tables write Parquet position-delete files.
+- **`MERGE INTO` rules**: Clauses evaluate in declaration order. Multiple source rows matching the same target row raise a runtime cardinality-violation error (`WHEN NOT MATCHED BY SOURCE` is not supported).
+- **Optimistic concurrency**: Concurrent DML statements rebase automatically across up to 5 attempts when their file and partition write sets are disjoint, and fail with `cas_conflict` on overlapping mutations.
+
+## `COPY TO`, `COPY FROM` & Storage Options
+
 ```sql
-DELETE FROM lake.sales.orders WHERE o_orderstatus = 'P' AND o_orderdate < DATE '1993-01-01';
-
-UPDATE lake.sales.orders AS o
-SET o_comment = 'vip-expedite'
-FROM lake.sales.vip_customers AS v
-WHERE o.o_custkey = v.c_custkey AND o.o_orderstatus = 'O';
-
-MERGE INTO lake.sales.orders AS t
-USING staging.order_updates AS s
-ON t.o_orderkey = s.o_orderkey
-WHEN MATCHED AND s.op = 'D' THEN DELETE
-WHEN MATCHED THEN UPDATE SET o_orderstatus = s.o_orderstatus, o_totalprice = s.o_totalprice
-WHEN NOT MATCHED THEN INSERT (o_orderkey, o_custkey, o_orderstatus, o_totalprice, o_orderdate)
-  VALUES (s.o_orderkey, s.o_custkey, s.o_orderstatus, s.o_totalprice, s.o_orderdate);
+COPY { <table> | (<query>) } TO '<path_or_uri>' [WITH (<options>)];
+COPY <table> FROM '<path_or_uri>' [WITH (<options>)];
 ```
 
-- **Delete files & Iceberg v3 lineage**: On Iceberg v3 tables, row-level deletes and updates emit Puffin Deletion Vectors (DVs) and preserve `_row_id` and `_last_updated_sequence_number` across updated rows. On Iceberg v2 tables, mutations write Parquet position-delete files.
-- **`MERGE` semantics**: `WHEN MATCHED` and `WHEN NOT MATCHED [BY TARGET]` clauses evaluate in declaration order. If multiple source rows match the same target row under `ON`, the statement fails with a cardinality violation error rather than picking an arbitrary winner. `WHEN NOT MATCHED BY SOURCE` is not supported.
-- **Optimistic concurrency**: Concurrent row-level DML commits rebase automatically when their file- and partition-level write sets are disjoint, and fail with `cas_conflict` when two writers mutate overlapping rows or delete files.
+```sql
+COPY (SELECT * FROM sample.tpch.orders WHERE o_orderstatus = 'F')
+TO './fulfilled_orders.parquet'
+WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)', OVERWRITE TRUE);
 
-## Storage & Sink Options
+COPY lake.sales.orders FROM 's3://landing/orders/*.csv.gz'
+WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',', OVERWRITE FALSE);
+```
 
-A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `WITH (...)` become Iceberg table properties on creation and require an Iceberg target; ad hoc writes cannot set `goose.managed_by` when creating or replacing tables or views. When replacing an existing Iceberg table, omitted properties survive, including the managed owner. Supply new values in `WITH (...)` to override them. Use an unquoted SQL `NULL` to remove a property, for example `WITH ('retired.key' = NULL)`. Removal fails if the table does not exist. Compatible columns with the same name retain their field IDs. New and incompatible columns receive IDs above the previous high-water mark.
+- `COPY ... TO` defaults to `OVERWRITE = TRUE` for directory/Parquet/CSV/JSONL targets (`OVERWRITE = FALSE` default for single-file `.goose`) and infers format from `.parquet`, `.csv`, `.jsonl`/`.ndjson`, or `.goose` (falling back to `PARQUET`).
+- `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces rows), infers `.parquet`, `.csv`, `.tsv`, `.jsonl`/`.ndjson`, `.avro`, or `.goose` (including `.gz` and `.zst` text), and accepts [file scan options](../formats/open-formats.md#csv-tsv-jsonl-ndjson).
+- Executing any DML or `COPY` sink returns `(rows_written BIGINT, files_written BIGINT, bytes_written BIGINT, target VARCHAR)`. `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` inspects `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, and `CREATE TABLE ... AS`.
 
-Iceberg inserts accept only snapshot summaries and an expected snapshot ID after the optional column list. For example, `INSERT INTO events (id) WITH ('summary.batch'='a', 'expected_snapshot_id'='0') SELECT 1` requires a table without a current snapshot. Use `NULL` or zero for that condition, or supply an existing snapshot ID. A competing logical commit or layout change returns `cas_conflict` without retry; an intervening pure physical `replace` `OPTIMIZE` commit with unchanged schema and partition layout fast-forwards cleanly across `expected_snapshot_id`. Snapshot summaries also honor `goose.idempotency_key` for duplicate-free replay across retries or restarts. A query starting with `WITH name AS (...)` still introduces a CTE.
+### Table & Sink `WITH (...)` Options
 
-Pass table, sink, and maintenance options exclusively via `WITH (...)`:
-
-| Option | Values / Scope |
+| Option | Values & Behavior |
 | --- | --- |
-| `format` | `parquet`, `iceberg`, `jsonl` (`ndjson`, `json`), `csv`, `goose`, or custom format plugin |
-| `profile` | `fast_query` (`fast`), `balanced` (`default`), `compact_archive` (`compact`, `archive`) |
-| `overwrite` | Bare flag or boolean (`TRUE` overwrites, `FALSE` fails if target exists on `CREATE`/`COPY TO` or appends on `COPY FROM`) |
-| `location` | Destination path or URI |
-| `partition_by` | Column list (unsupported for `FORMAT GOOSE`) |
-| `row_group_size` | Target row-group or `.goose` stripe byte size (`> 0`; supports byte integers and SI/IEC suffixes such as `'64MiB'`) |
-| `target_column_chunk_bytes` | Target column chunk byte size (`> 0`) |
-| `max_file_size` | Maximum output file size (`> 0`; supports byte integers and SI/IEC suffixes such as `'512MiB'`) |
-| `row_group_rows` | Row cap per row group or stripe (`.goose`: `1..=1_048_576`) |
-| `'encoding.<col>'` | Per-column encoding for `.goose`, Parquet, and Iceberg (disallowed on `CSV`, `JSONL`, `TEMP`; bare `encoding` rejected; see [Native `.goose`](../formats/goose-format.md) & [Open Formats](../formats/open-formats.md)) |
-| `'compression.<col>'` | Per-column compression override for `.goose`, Parquet, and Iceberg |
-| `compression` | Parquet/Iceberg: `auto`, `UNCOMPRESSED`/`NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, `LZ4`/`LZ4_RAW`; `.goose`: `auto`, `uncompressed`/`none`, `lz4`, `snappy`, `zstd[(1..=22)]` |
-| `format_version` | Iceberg version: `2` or `3` (default `3`) |
+| `format` | `parquet`, `iceberg`, `csv`, `jsonl` (`ndjson`, `json`), `goose`, or custom format plugin. |
+| `profile` | `fast_query` (`fast`), `balanced` (`default`), or `compact_archive` (`compact`, `archive`). |
+| `overwrite` | Bare flag or boolean (`TRUE` replaces target; `FALSE` fails on existing `CREATE`/`COPY TO` or appends on `COPY FROM`). |
+| `location` | Target directory or file URI. |
+| `partition_by` | Partition column list `(col1, col2)` (unsupported for `.goose`). |
+| `format_version` | Iceberg format version: `2` or `3` (default `3`). |
+| `compression` | Parquet/Iceberg: `auto`, `UNCOMPRESSED`/`NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, `LZ4`/`LZ4_RAW`; `.goose`: `auto`, `uncompressed`/`none`, `lz4`, `snappy`, `zstd[(1..=22)]`. |
+| `'encoding.<col>'` | Per-column encoding for `.goose`, Parquet, and Iceberg (quote mixed-case identifiers as `'encoding."Col"'`). |
+| `'compression.<col>'` | Per-column codec override for `.goose`, Parquet, and Iceberg. |
+| `row_group_size` | Target row-group or `.goose` stripe byte size (`> 0`, supports SI/IEC units such as `'64MiB'`). |
+| `target_column_chunk_bytes` | Target column-chunk byte size (`> 0`). |
+| `max_file_size` | Maximum output data-file size (`> 0`, e.g. `'512MiB'`). |
+| `row_group_rows` | Maximum rows per row group or `.goose` stripe (`.goose`: `1 ..= 1,048,576`). |
 
-Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and dotted overrides fail at bind time. Per-column options persist in `.goose` metadata and Iceberg `goose.write.*` properties across `INSERT` and `OPTIMIZE`. Custom plugins accept up to 128 key-value options (`<= 1 KiB` key, `<= 64 KiB` value, `<= 1 MiB` total).
+Unrecognized `WITH (...)` keys on Iceberg `CREATE TABLE` persist as Iceberg table properties; per-column write settings persist under `goose.write.*` across `INSERT` and `OPTIMIZE`.
 
-## `REGISTER TABLE`
-
-`REGISTER TABLE` attaches an existing table inside a mounted directory `iceberg` warehouse to the catalog without rewriting or copying its Parquet data files (`USING` defaults to `iceberg`):
+## `OPTIMIZE`
 
 ```sql
-REGISTER TABLE <catalog>.<schema>.<table> [USING <format>] LOCATION '<uri_or_metadata_json>';
-```
-
-When the active [Goosefile](../workspace-dsl.md) sets `[defaults] catalog = "<catalog>.<schema>"`, `<table_name>` may omit the prefix:
-
-```sql
-REGISTER TABLE analytics.sales.events LOCATION 's3://warehouse/sales/events';
-REGISTER TABLE analytics.sales.events_v3 USING iceberg LOCATION 's3://warehouse/sales/events_v3/metadata/00003-8f12c9a4.metadata.json';
-```
-
-- **Catalog mount requirement**: The target identifier must resolve to a writable directory `iceberg` catalog (`[catalogs.<alias>]` with `type = "iceberg"`, `uri = "<warehouse_uri>"`, and `read_only = false`), and `USING <format>` currently accepts `iceberg`. Registration fails on `read_only` sessions or catalogs, and is rejected on `iceberg_rest` or non-Iceberg catalogs. Both the table root and metadata path must reside under the mounted warehouse root.
-- **Directory root vs. `*.metadata.json` pinning**:
-  - **Table directory URI** (for example `'s3://warehouse/sales/events'`): discovers the latest `*.metadata.json` revision under that directory and verifies that the metadata's recorded `location` matches the directory root.
-  - **Explicit metadata file URI** (ending in `.metadata.json`): pins the registered catalog pointer directly to that specific Iceberg snapshot metadata file.
-- **Returned summary columns**: Returns a single row with `(table_name UTF8, table_uuid UTF8)`.
-- **Idempotency & conflicts**: Re-running `REGISTER TABLE` with the same table identifier, root location, and Iceberg `table_uuid` succeeds idempotently and preserves the currently published catalog revision. Registering an already-bound table name, duplicate `table_uuid`, or overlapping table location fails with a `cas_conflict` error.
-- **Read/write lifecycle**: Registered tables appear in `SHOW TABLES`, `DESCRIBE`, `system.*`, and `information_schema.*`, and support SQL reads (`SELECT`, `AT (VERSION => <snapshot_id>)`) as well as atomic CAS commits (`INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE`). Coordinate handover from any external writer before registering: subsequent commits made outside GooseDB do not advance the directory catalog's head pointer.
-
-## `CREATE SCHEMA` & `DROP SCHEMA`
-
-```sql
-CREATE SCHEMA [IF NOT EXISTS] [<catalog>.]<schema>;
-DROP SCHEMA [IF EXISTS] [<catalog>.]<schema> [RESTRICT | CASCADE];
-```
-
-These statements manage the namespaces of writable `iceberg` and `iceberg_rest` catalogs. Without a catalog name, they use the current catalog.
-
-- `DROP SCHEMA` fails if the schema still contains tables or views. `RESTRICT` names this default.
-- `CASCADE` first drops every table and view in the schema, then the schema. If one of them cannot be dropped, the statement stops and keeps the rest. Table files stay in place, as they do after `DROP TABLE` without `PURGE`. Amazon S3 Tables deletes them.
-- `CREATE TABLE` also creates a missing schema.
-
-## `ALTER TABLE` (Iceberg)
-
-`ALTER TABLE` changes the metadata of an Iceberg table without rewriting its data files. It applies to tables in writable `iceberg` and `iceberg_rest` catalogs and to tables registered with an explicit `LOCATION`. Each statement makes one change:
-
-```sql
-ALTER TABLE <name> ADD [COLUMN] [IF NOT EXISTS] <column> <type> [COMMENT '<text>'];
-ALTER TABLE <name> DROP COLUMN [IF EXISTS] <column>;
-ALTER TABLE <name> RENAME COLUMN <column> TO <new_column>;
-ALTER TABLE <name> ALTER COLUMN <column> [SET DATA] TYPE <type>;
-ALTER TABLE <name> ALTER COLUMN <column> DROP NOT NULL;
-ALTER TABLE <name> ALTER COLUMN <column> [SET] COMMENT '<text>';
-ALTER TABLE <name> SET PROPERTIES ('<key>' = '<value>', ...);
-ALTER TABLE <name> UNSET PROPERTIES [IF EXISTS] ('<key>', ...);
-ALTER TABLE <name> ADD PARTITION FIELD <column_or_transform> [AS <field>];
-ALTER TABLE <name> DROP PARTITION FIELD <field>;
-ALTER TABLE <name> RENAME TO [[<catalog>.]<schema>.]<new_name>;
-```
-
-- **Added columns**: Existing rows read `NULL`, so an added column cannot be `NOT NULL`. A column added under the name of a dropped one does not bring back the old values.
-- **Dropped columns**: A column cannot be dropped while a partition field uses it. Drop the partition field first.
-- **Type changes**: `INT` to `BIGINT`, `REAL` to `DOUBLE`, and `DECIMAL(P, S)` to a larger `P` with the same `S`. Other changes are rejected.
-- **Nullability**: `SET NOT NULL` is rejected because Iceberg does not allow an optional column to become required.
-- **Properties**: Properties that GooseDB or Iceberg maintains, such as `format-version`, are reserved. `UNSET` fails for a missing property unless `IF EXISTS` is present.
-- **Partition fields**: A new partition layout applies to later writes. Existing files keep the layout they were written with and stay readable. Without `AS`, the field is named after the column and transform, such as `ts_day` or `id_bucket_16`.
-- **Renaming**: A table can move to another schema of the same catalog, but not to another catalog. Its files stay where they are.
-- **Conflicts**: A change is applied again to the latest metadata after a concurrent commit, up to five commits in total.
-
-## `DROP TABLE` & `OPTIMIZE`
-
-```sql
-DROP [TEMP|TEMPORARY] TABLE [IF EXISTS] <name> [PURGE];
 OPTIMIZE [TABLE] [<target>] [WITH (<options>)];
-OPTIMIZE TABLE './warehouse/events' WITH (ALL, TARGET_FILE_SIZE '128MiB', SORT_BY (event_date, id), RETAIN_LAST 5, OLDER_THAN '7d');
 ```
 
-- `DROP TABLE` removes a catalog entry. A directory mount discovers tables directly from storage, so use `PURGE` to delete owned files or unmount the directory to keep them. Mount roots, warehouse roots and unowned locations are protected.
-- Directory `PURGE` checks the full directory before deleting files. A Parquet dataset can contain writer parts and populated Hive partition directories such as `year=2026/`. A directory of independently named files such as `orders.parquet` and `customers.parquet` cannot be purged or replaced as one table. An Iceberg table can contain only its metadata and referenced files under `metadata/` and `data/`. A child table, unrelated file, symbolic link or native database file blocks the operation.
-- A directory mount protects active schemas, Iceberg snapshot directories and Hive partitions from table replacement and `PURGE`. When a directory contains writer-generated Parquet parts or visible Hive partition directories, Parquet files at its root also contribute rows. You cannot purge one of those files as a separate table.
-- For a dedicated local file such as `events.goose` under a writable directory mount, `DROP TABLE files.events PURGE` deletes the file after verifying that it contains only the matching table. For shared or remote files, mount the file as a Goose database and drop the named table there.
-- `OPTIMIZE TABLE` compacts writable Iceberg tables (reclaiming small files, rewriting manifests, expiring snapshots, and removing orphan files).
-- `OPTIMIZE` runs locally or fans out Iceberg data compaction across workers on `goose serve`, returning `(target UTF8, kind UTF8, files_before INT64, files_after INT64, bytes_before INT64, bytes_after INT64, dry_run BOOLEAN)`:
+```sql
+OPTIMIZE TABLE lake.sales.orders
+WITH (ALL, TARGET_FILE_SIZE '128MiB', SORT_BY (o_orderdate, o_orderkey), RETAIN_LAST 5, OLDER_THAN '7d');
+```
+
+Compacts writable Iceberg tables (locally or distributed across Flock workers on `goose serve`) and local `.goose` files, returning `(target VARCHAR, kind VARCHAR, files_before BIGINT, files_after BIGINT, bytes_before BIGINT, bytes_after BIGINT, dry_run BOOLEAN)`:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `data` | `true` (if no phase set) | Rewrite fragmented data files or `.goose` tables |
-| `manifests` / `expire_snapshots` / `remove_orphans` | `false` (`true` with `all`) | Rewrite Iceberg manifests, expire snapshots, or remove orphan files |
-| `all` | `false` | Enable all four Iceberg maintenance phases |
-| `dry_run` / `force` (`force_rewrite_all`) | `false` | Report impact without writing, or force-rewrite all data files |
-| `target_file_size` / `min_file_size` | — | Compaction target and minimum file size thresholds (raw bytes or SI/IEC suffixes such as `'128MiB'`, `'16MB'`) |
-| `profile` | `balanced` | `fast_query`, `balanced`, or `compact_archive` |
-| `sort_by` | none | Clustering sort columns (`(c1, c2)` or `'c1,c2'`) |
-| `retain_last` / `older_than` | `5` / none | Snapshot and orphan retention (`older_than` accepts durations such as `'7d'`, `'24h'`, `'30m'`, `'0s'`, or whole seconds). Orphan cleanup defaults to 72 hours and enforces a 24-hour minimum except for cluster-admin overrides. |
+| `data` | `true` (when no phase flag is given) | Compact small data files, fold position/Puffin deletes into rewritten files, and preserve Iceberg v3 row lineage. |
+| `manifests` | `false` (`true` with `all`) | Rewrite fragmented Iceberg manifest lists and manifests. |
+| `expire_snapshots` | `false` (`true` with `all`) | Expire historical snapshots beyond `retain_last` and `older_than`. |
+| `remove_orphans` | `false` (`true` with `all`) | Delete unreferenced files under the table root (defaults to `72h` age threshold; enforces a `24h` minimum floor except under `override` / `cluster:admin`). |
+| `all` | `false` | Run `data`, `manifests`, `expire_snapshots`, and `remove_orphans` in one command. |
+| `dry_run` | `false` | Plan and report file/byte counts without mutating storage. |
+| `force` (`force_rewrite_all`) | `false` | Rewrite all live data files even when already sized within bounds. |
+| `target_file_size` / `min_file_size` | Format default | Compaction target and eligibility byte thresholds (e.g. `'128MiB'`, `'16MiB'`). |
+| `profile` | Table setting / `balanced` | `fast_query`, `balanced`, or `compact_archive`. |
+| `sort_by` | none | Clustering sort keys `(c1, c2)` or `'c1,c2'`. |
+| `retain_last` / `older_than` | `5` / none (`'72h'` for orphans) | Snapshot and orphan retention bounds (`older_than` accepts durations such as `'7d'`, `'24h'`, `'30m'`, or integer seconds). |
 
-For Iceberg `OPTIMIZE TABLE ... WITH (DATA)`, the file counts include live data and delete files. Both byte totals cover all live data files, including untouched partitions. A dry run or a rewrite with no eligible files reports the current totals on both sides. Compaction applies deletes to rewritten rows and retains delete files still needed by untouched data files.
-
-Compaction uses the table's write settings. For Parquet, the default `balanced` profile uses Zstd, while `fast_query` uses Snappy unless a compression override applies. File size can grow when the codec or row group layout changes. Iceberg v3 rewrites also store `_row_id` and `_last_updated_sequence_number` to preserve row lineage. These columns take space even when the user columns compress to the same size.
-
-`OPTIMIZE` also accepts the names of tables in writable `iceberg` and `iceberg_rest` catalogs and publishes through the catalog. All phases are available; `query:maintain` (with role `managed-writer:<owner>` for `goose.managed_by` tables) authorizes statement-level `OPTIMIZE` without granting arbitrary table writes. Maintenance commits carry forward custom snapshot summary entries and update the four canonical compaction health watermarks (`goose.small_data_files`, `goose.puffin_dv_files`, `goose.delete_row_ratio`, and `goose.unclustered_bytes`) alongside every Iceberg snapshot summary.
+Callers with `query:maintain` scope (plus role `managed-writer:<owner>` on `goose.managed_by` tables) may execute statement-level `OPTIMIZE` without general `query:write` privileges. Every Iceberg commit updates four snapshot-summary health watermarks: `goose.small_data_files`, `goose.puffin_dv_files`, `goose.delete_row_ratio`, and `goose.unclustered_bytes`.
 
 ## Iceberg REST Catalog Tables
 
-A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `CREATE TABLE ... CLONE`, `INSERT INTO`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO`, `ALTER TABLE`, `DROP TABLE [PURGE]`, `CREATE SCHEMA`, `DROP SCHEMA` and `OPTIMIZE`.
+Writable `iceberg_rest` catalogs (`read_only = false`) support `CREATE [OR REPLACE] TABLE`, `CLONE`, `CREATE/DROP VIEW`, `CREATE/DROP SCHEMA`, `INSERT INTO`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE INTO`, `ALTER TABLE`, `DROP TABLE [PURGE]`, and `OPTIMIZE`:
 
-- **Location**: The catalog assigns the location of a new table, unless the statement names one with `LOCATION`. `CREATE TABLE` creates missing namespaces.
-- **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace. See [AWS Glue and Amazon S3 Tables](../../guide/data-sources.md#aws-glue-and-amazon-s3-tables) for catalogs that require AWS request signatures.
-- **Conflicts**: `INSERT INTO` and `OPTIMIZE` rebase on a concurrent commit and retry, up to five commits in total. `INSERT OVERWRITE`, `CREATE OR REPLACE TABLE` and an `INSERT` with `expected_snapshot_id` fail on the first conflict. Data compaction also fails if the concurrent commit removed a file it rewrote or added deletes that apply to one.
-- **Unknown outcomes**: If the response to a commit is lost, GooseDB looks for its snapshot in the catalog. When that does not settle the outcome, the statement fails with an unknown commit outcome and leaves its files in place. Check the table before repeating the statement.
-- **Dropping**: `DROP TABLE` removes the table from the catalog. `PURGE` asks the catalog to delete its files too.
-- **Creation**: `CREATE TABLE AS` stages the table and publishes it with its rows in one commit. If the catalog rejects staged creation, GooseDB creates an empty table and then commits the rows. Other readers can see the empty table while the query runs. If the query fails, GooseDB removes the empty table. If removal also fails, the error names the table that remains.
+- **Locations & credentials**: The REST catalog assigns new table locations unless `LOCATION` is specified, and vends per-table storage credentials (`X-Iceberg-Access-Delegation: vended-credentials`), falling back to workspace `[auth.*]` credentials (including SigV4 signing for AWS Glue and Amazon S3 Tables).
+- **Concurrency & unknown commit outcomes**: `INSERT INTO` and `OPTIMIZE` rebase and retry up to 5 commits; `INSERT OVERWRITE`, `CREATE OR REPLACE TABLE`, and writes carrying `expected_version` / `expected_snapshot_id` fail on the first conflict (`cas_conflict`). If a network drop leaves a REST commit outcome uncertain after catalog verification, GooseDB returns non-retryable `commit_unknown` and preserves written files so callers can inspect snapshots before retrying.
 
-## Catalog Introspection, `system.*` Views & Session Settings
+<a id="catalog-introspection-system-views-session-settings"></a>
 
-### Built-in Read-Only `system.*` & `information_schema.*` Views
+## Catalog Introspection & Session Settings
 
-GooseDB reserves two read-only metadata schemas — `system` and ANSI `information_schema` — across all local and distributed sessions. Every metadata view honors mount visibility and caller RBAC policies, pushes equality filters on `catalog_name`/`schema_name` (and `table_catalog`/`table_schema`) into metadata discovery so unreferenced catalogs are not probed, never exposes raw view SQL definitions, and is excluded from external storage `ScanByteBudget` admission.
-
-| View | Columns | Description |
-| --- | --- | --- |
-| `system.catalogs` | `catalog_name`, `catalog_type`, `read_only` | Mounted catalogs visible to the caller (including built-in `memory` and `sample`). |
-| `system.schemas` | `catalog_name`, `schema_name` | Visible namespaces across mounted catalogs (`default` on flat mounts). |
-| `system.tables` | `catalog_name`, `schema_name`, `table_name`, `table_type`, `format`, `read_only` | Visible tables and views with storage format (`parquet`, `iceberg`, `csv`, `jsonl`, `goose`, `memory`, `view`, etc.) and writability. |
-| `system.views` | `catalog_name`, `schema_name`, `view_name` | Visible SQL and Iceberg views (omits raw view SQL definitions). |
-| `system.columns` | `catalog_name`, `schema_name`, `table_name`, `column_name`, `ordinal_position`, `data_type`, `is_nullable` | 1-based column definitions across visible tables and views (`is_nullable` is `'YES'` or `'NO'`). |
-| `system.table_properties` | `catalog_name`, `schema_name`, `table_name`, `key`, `value` | Table metadata and write properties (such as Iceberg table properties and `goose.*` metadata). |
-| `system.settings` | `name`, `value`, `default_value`, `locked`, `description` | Effective SQL session settings and monotonic sandbox ceilings. |
-| `system.functions` | `function_name`, `function_kind`, `signatures` | Registered built-in `scalar`, `aggregate`, `window`, and `table` functions and their call signatures. |
-| `information_schema.schemata` | `catalog_name`, `schema_name` | ANSI schema listing matching `system.schemas`. |
-| `information_schema.tables` | `table_catalog`, `table_schema`, `table_name`, `table_type` | ANSI table and view listing (`BASE TABLE`, `VIEW`, `LOCAL TEMPORARY`). |
-| `information_schema.views` | `table_catalog`, `table_schema`, `table_name`, `table_type` | ANSI view listing (without view-definition SQL text). |
-| `information_schema.columns` | `table_catalog`, `table_schema`, `table_name`, `column_name`, `ordinal_position`, `data_type`, `is_nullable` | ANSI column listing matching `system.columns`. |
-
-For format-specific Apache Iceberg snapshot, manifest, file, partition, lineage, and row-level diff inspection, use the [`iceberg_*` table functions](./functions.md#iceberg-integration-table-functions).
-
-### Canonical `SHOW` & `DESCRIBE` Commands
-
-Every `SHOW` statement lowers directly to an ordinary query over `system.*`, sharing one implementation, authorization check, and result schema (`IN` is accepted as an alias for `FROM`):
-
-```sql
-SHOW CATALOGS;                           -- SELECT catalog_name, catalog_type, read_only FROM system.catalogs ORDER BY catalog_name
-SHOW SCHEMAS [FROM sample];              -- SELECT catalog_name, schema_name FROM system.schemas [WHERE ...] ORDER BY catalog_name, schema_name
-SHOW TABLES [FROM lake.analytics];       -- SELECT table_name, schema_name FROM system.tables [WHERE ...] ORDER BY table_name, schema_name
-SHOW VIEWS [FROM lake.analytics];        -- SELECT view_name, schema_name FROM system.views [WHERE ...] ORDER BY view_name, schema_name
-SHOW PROPERTIES FROM lake.analytics.orders; -- SELECT key, value FROM system.table_properties WHERE ... ORDER BY key
-SHOW SETTINGS;                           -- SELECT name, value, default_value, locked, description FROM system.settings ORDER BY name
-
-DESCRIBE lake.analytics.orders;          -- returns (column_name, data_type, nullable, partition_key)
-DESCRIBE 's3://bucket/events/*.parquet'; -- alias: DESC [TABLE] <relation_or_quoted_path>
-```
-
-### Session Settings (`SET` & `RESET`)
-
-`SET`, `RESET`, `SHOW SETTINGS`, and `system.settings` read and update one session settings registry (in stateless `goose serve` HTTP jobs, configure execution caps via per-job `limits` or `goose.toml` `[execution]`):
-
-```sql
-SET [LOCAL | SESSION] <name> = <value | DEFAULT>;  -- `TO` is also accepted in place of `=`
-RESET <name>;
-```
-
-Executing `SET` or `RESET` returns the `system.settings` columns `(name, value, default_value, locked, description)`.
-
-| Setting | Values | Behavior |
-| --- | --- | --- |
-| `max_recursion_depth` | Non-negative integer (default `10000`) | Maximum iterations of a `WITH RECURSIVE` CTE (`0` disables the iteration cap, subject to `sandbox_max_recursion_depth`). |
-| `sandbox_read_only` | `true` / `false` | Reject statements that mutate tables, views, or catalogs (monotonic: cannot be relaxed once enabled). |
-| `sandbox_deny_local` | `true` / `false` | Deny access to local filesystem paths (monotonic: cannot be relaxed once enabled). |
-| `sandbox_max_scan_bytes` | Positive byte size (e.g. `'100MiB'`, `1048576`) | Maximum bytes a query may scan (monotonic: can only be lowered). |
-| `sandbox_max_memory` | Positive byte size (e.g. `'512MiB'`) | Maximum query memory in bytes (monotonic: can only be lowered). |
-| `sandbox_timeout_ms` | Positive duration (e.g. `'5s'`, `5000`) | Maximum query duration in milliseconds (monotonic: can only be lowered). |
-| `sandbox_max_recursion_depth` | Positive integer | Ceiling for `max_recursion_depth` (monotonic: can only be lowered). |
-| `sandbox_lock` | `true` / `false` | Seal every `sandbox_*` setting for the remainder of the session. |
+Built-in read-only metadata views (`system.*` and `information_schema.*`), `SHOW`, `DESCRIBE`, and `SET` / `RESET` session settings are documented in [System Views & Settings](./system-views.md).

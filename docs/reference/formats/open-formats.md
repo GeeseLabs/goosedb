@@ -1,28 +1,35 @@
-# Open Table & File Formats
+---
+title: Parquet, Iceberg, CSV & JSONL
+description: Open file and table format reference for GooseDB — Apache Parquet, Apache Iceberg v1–v3 (zero-ops CAS and REST catalogs), CSV, TSV, JSONL/NDJSON, Avro, and remote URI schemes.
+---
 
-GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3), CSV, TSV, and JSONL/NDJSON directly across local filesystems and object storage. For custom Rust format plugins, see [Storage Architecture](../../architecture/storage.md).
+# Parquet, Iceberg, CSV & JSONL
 
-Supported remote URI schemes: `s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, and `https://` (HTTP probes fall back to `GET Range: bytes=0-0` when `HEAD` returns `403`, `405`, or `501`).
+GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), CSV, TSV, and JSONL/NDJSON (plus read-only Apache Avro) across local filesystems and cloud object storage. For custom Rust format plugins, see [Ch. 9: Storage, Cache & I/O Scheduling](../../architecture/storage.md).
+
+Supported remote URI schemes: `s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, and `https://` (HTTP object probes fall back to `GET Range: bytes=0-0` when `HEAD` returns `403`, `405`, or `501`).
 
 ## Apache Parquet
 
-Query single files, globs (`*`, `?`, `**`), and Hive `col=val` partitioned directories directly as quoted table paths or via `read_parquet`:
+Query single files, globs (`*`, `?`, `**`), and Hive `col=val` partitioned directories directly as single-quoted SQL relation paths or via `read_parquet`:
 
 ```sql
 SELECT * FROM './events/dt=2026-01-*/part-*.parquet' LIMIT 10;
-SELECT filename, COUNT(*) FROM read_parquet('s3://bucket/logs/*.parquet', filename = true) GROUP BY filename;
+SELECT filename, COUNT(*) AS rows
+FROM read_parquet('s3://bucket/logs/*.parquet', filename => true)
+GROUP BY filename;
 ```
 
-- **Logical types**: Signed and unsigned integers, `DECIMAL(p, s)`, `UTF8`, `BINARY`, `BOOLEAN`, `FLOAT`, `DOUBLE`, `FLOAT16` (`→ Float32`), `DATE`, `TIMESTAMP(MILLIS|MICROS|NANOS)`, `INT96` (`→ TimestampMicros`), `TIME` (`→ Int64` microseconds), `UUID` (`→ Utf8`), and `JSON`, logical `VARIANT`, or nested `STRUCT` / `LIST` / `MAP` (`→ Variant`).
+- **Logical types**: Signed and unsigned integers (`8`..`64` bits), `DECIMAL(1..=38, s)`, `UTF8`, `BINARY`, `BOOLEAN`, `FLOAT`, `DOUBLE`, `FLOAT16` (`→ Float32`), `DATE`, `TIMESTAMP(MILLIS|MICROS|NANOS)`, `INT96` (`→ TimestampMicros`), `TIME` (`→ Int64` microseconds), `UUID` (`→ Utf8`), and `JSON`, logical `VARIANT`, or nested `STRUCT` / `LIST` / `MAP` (`→ Variant`).
 - **Pruning & late materialization**:
-  - Skips row groups using min/max zone maps and split-block Bloom filters, and prunes pages through cached `ColumnIndex` and `OffsetIndex` metadata.
-  - Pushes join runtime filters (including lossless integer-widened keys) and `LIKE` / `STARTS_WITH` prefix bounds into row-group and page pruning.
-  - Evaluates predicates directly on dictionary codes before decoding payloads, projects accessed `Variant` struct leaves, and unions heterogeneous file schemas by column name with lossless numeric widening.
-- **Write profiles & encodings**:
-  - GooseDB reads nested groups, JSON, and logical `VARIANT` as `Variant` (normalizing terminal JSON `null` to SQL `NULL` on path extraction and projecting accessed nested leaves). Standalone Parquet `COPY ... TO` exports each `Variant` column as one flat `BYTE_ARRAY` leaf annotated with `LogicalType::Json`; writes to Apache Iceberg tables whose target schema defines typed `struct`, `list`, or `map` fields encode `Variant` values into matching typed Parquet trees with recursive `PARQUET:field_id` metadata and per-leaf manifest statistics.
-  - Parallel row-group writers target `64 MiB` row groups and `8 MiB` column chunks with dictionary encoding enabled by default on non-`Boolean`, non-`Null` columns.
-  - `PROFILE` selects `fast_query` (`SNAPPY` + row-group stats), `balanced` (`ZSTD(3)` + page stats), or `compact_archive` (`ZSTD(3)` + page stats + `BYTE_STREAM_SPLIT` float fallback).
-  - `COMPRESSION` accepts `auto`, `UNCOMPRESSED` / `NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, and `LZ4` / `LZ4_RAW`.
+  - Skips row groups via min/max statistics and Split-Block Bloom Filters (`Sbbf`), and prunes pages using cached `ColumnIndex` and `OffsetIndex` structures.
+  - Pushes hash-join runtime filters and `LIKE` / `STARTS_WITH` prefix bounds into row-group and page pruning.
+  - Evaluates predicates directly on dictionary codes before materializing payloads, projects only referenced nested `Variant` leaves, and unions multi-file schemas by column name with lossless numeric widening.
+- **Write profiles, codecs & encodings**:
+  - Parallel writers target `64 MiB` row groups and `8 MiB` column chunks with dictionary encoding enabled by default on non-`Boolean`, non-`Null` columns.
+  - Standalone `COPY ... TO` writes `Variant` columns as flat UTF-8 JSON `BYTE_ARRAY` leaves annotated with `LogicalType::Json`; writes to Apache Iceberg tables with structured `struct`, `list`, or `map` fields encode `Variant` columns into matching typed Parquet trees with recursive `PARQUET:field_id` metadata and per-leaf manifest statistics.
+  - `PROFILE`: `fast_query` (`SNAPPY` + row-group stats), `balanced` (`ZSTD(3)` + page stats), or `compact_archive` (`ZSTD(3)` + page stats + `BYTE_STREAM_SPLIT` float fallback).
+  - `COMPRESSION`: `auto`, `UNCOMPRESSED` / `NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, or `LZ4` / `LZ4_RAW`.
 
 | Parquet `ENCODING` | Compatible GooseDB Column Types |
 | --- | --- |
@@ -36,31 +43,28 @@ SELECT filename, COUNT(*) FROM read_parquet('s3://bucket/logs/*.parquet', filena
 
 ## Apache Iceberg (v1–v3)
 
-GooseDB reads Iceberg v1–v3 tables and writes v2 or v3 (default **v3**) over warehouse paths, local and S3 warehouse mounts (`type = "iceberg"`), and Iceberg REST catalogs:
+GooseDB reads Iceberg v1–v3 tables and writes v2 or v3 (default **v3**) over standalone table URIs, built-in zero-ops `cas` (`_catalog/`) catalogs, and `iceberg_rest` catalogs:
 
 ```toml
-# Workspace catalog configuration for a serverless S3-CAS Iceberg catalog
 [auth.s3_lake]
-type = "s3"
+type = "aws_chain"
 region = "us-east-1"
-access_key_id = { env = "AWS_ACCESS_KEY_ID" }
-secret_access_key = { env = "AWS_SECRET_ACCESS_KEY" }
+scope = "s3://company-lake/"
 
 [catalogs.lake]
-type = "iceberg"
-uri = "s3://my-bucket/warehouse"
+type = "cas"
+uri = "s3://company-lake/warehouse"
 auth = "s3_lake"
 read_only = false
 ```
 
 ```sql
-SELECT * FROM read_iceberg('s3://warehouse/sales/orders');
-SELECT * FROM read_iceberg('./warehouse/orders', snapshot_id => 48291042);
-SELECT * FROM lake.analytics.orders AT (VERSION => 48291042);
-SELECT * FROM iceberg_snapshots('lake.analytics.orders');
-SELECT * FROM iceberg_diff('lake.analytics.orders', 48291042, 48291099);
+SELECT * FROM read_iceberg('s3://company-lake/warehouse/sales/orders');
+SELECT * FROM lake.sales.orders AT (VERSION => 48291042);
+SELECT * FROM iceberg_snapshots('lake.sales.orders');
+SELECT * FROM iceberg_diff('lake.sales.orders', 48291042, 48291099);
 
-CREATE TABLE lake.analytics.orders (
+CREATE TABLE lake.sales.orders (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
@@ -69,47 +73,38 @@ PARTITION BY (order_date)
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 ```
 
-- **Zero-catalog Iceberg warehouse (`type = "iceberg"`)**: Uses one layout across both local directory paths (`uri = "./warehouse"`) and S3 (`uri = "s3://bucket/warehouse"`), storing namespace markers (`_catalog/namespaces/<encoded>/_namespace.json`), table pointers (`_catalog/tables/<encoded>/<table-name>.json`), and persisted Iceberg View v1 pointers (`_catalog/views/<encoded>/<view-name>.json`) directly under the warehouse root without a separate catalog service. Every table or view commit publishes an immutable metadata file and atomically advances the pointer via local companion file locks + atomic rename or S3 conditional writes (`If-None-Match: *` and `If-Match: <etag>`). An `INSERT INTO` that loses a race to another commit rebases on it, up to five commits in total, unless the columns changed or the statement names an `expected_snapshot_id`; other writes fail with `cas_conflict`. Definitive `412 Precondition Failed` conflicts clean up staged metadata; uncertain transport errors return `DurabilityUncertain` (HTTP `503`) and preserve staged metadata for reconciliation. Supports full SQL `CREATE [OR REPLACE] TABLE ... USING iceberg`, `CREATE [OR REPLACE] [TEMP] VIEW`, `DROP TABLE [PURGE]`, `DROP VIEW`, `INSERT [INTO ... WITH ('summary.*', 'expected_snapshot_id')]`, `COPY ... WITH (...)`, `ALTER TABLE`, `CREATE SCHEMA`, `DROP SCHEMA`, `OPTIMIZE TABLE ... [WITH (...)]` (orphan cleanup defaults to 72 hours with a 24-hour floor for non-`Override` writes), `REGISTER TABLE`, `SHOW CATALOGS` / `SHOW SCHEMAS` / `SHOW TABLES` / `SHOW VIEWS` / `SHOW PROPERTIES`, `AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)` time travel, and the `iceberg_{snapshots,history,files,manifests,partitions,diff}` table functions.
-- **Ownership write fence (`goose.managed_by`) & persisted views**: Tables and views stamped with `goose.managed_by = "<owner>"` reject ad hoc writes and cross-owner mutations with `403`, and ad hoc table or view creation/replacement cannot set `goose.managed_by`. `Managed(owner)` jobs automatically stamp `goose.managed_by = "<owner>"` on create and preserve it across `CREATE OR REPLACE` (and `query:maintain` with role `managed-writer:<owner>` authorizes statement-level `OPTIMIZE`); `Override` writes require `cluster:admin`. Persisted views execute as `SECURITY INVOKER` with live query type binding (rejecting only explicit pinned-column count mismatches) and never expose raw view SQL in `SHOW VIEWS`, `system.views`, or `information_schema.views`.
-- **Snapshot idempotency, compaction CAS fast-forward & health watermarks**: Iceberg commits record `goose.idempotency_key` in snapshot summaries to replay duplicate retries safely across coordinator restarts. Logical writers supplying `expected_snapshot_id` fast-forward cleanly across intervening pure physical `replace` `OPTIMIZE` commits when schema and partition specs are unchanged, and maintenance rewrites carry forward custom snapshot summary entries. Every committed Iceberg snapshot summary publishes four canonical compaction health watermarks: `goose.small_data_files` (live data files below `64 MiB`), `goose.puffin_dv_files` (distinct live v3 Puffin DV files), `goose.delete_row_ratio` (fixed 6-decimal ratio `"0.000000"`–`"1.000000"`), and `goose.unclustered_bytes` (overlapping or unbounded bytes under the default identity sort order, `"0"` when unsorted).
-- **Per-statement pointer freshness**: On every SQL read and write statement, mounted Iceberg catalogs check each referenced table's single-key catalog pointer without listing `metadata/`, lazily discovering externally created tables/views and failing closed with `AmbiguousIdentifier` if both a table and a view pointer share the same name.
+- **Zero-ops `_catalog/` CAS catalog (`type = "cas"`, alias `"iceberg"`)**: Uses one self-contained storage layout across local directories and object storage without an external database or catalog service. Metadata lives under `_catalog/catalog_meta.json`, `_catalog/namespaces/<encoded>/_namespace.json`, `_catalog/tables/<encoded>/<table>.json`, and `_catalog/views/<encoded>/<view>.json`, supporting `iceberg`, `parquet`, `goose`, and persisted Iceberg View v1 relations. Every commit writes immutable metadata and swaps the table/view pointer via S3 conditional writes (`If-None-Match: *` / `If-Match: <etag>`) or local lockfiles + atomic rename. Definitive `412` races clean up staged files (or rebase up to 5 attempts on disjoint `INSERT INTO` / DML / `OPTIMIZE`); uncertain network failures return HTTP `503` and retain staged metadata for reconciliation.
+- **Ownership write fence (`goose.managed_by`) & `SECURITY INVOKER` views**: Tables and views stamped with `goose.managed_by = "<owner>"` reject ad-hoc and cross-owner writes with `403`, and `adhoc` jobs cannot stamp `goose.managed_by` on create or replace. Jobs submitted with `write_origin = {"managed": "<owner>"}` stamp and preserve `goose.managed_by = "<owner>"` automatically (`query:maintain` with role `managed-writer:<owner>` authorizes statement-level `OPTIMIZE`); `"override"` requires authenticated `cluster:admin`. Persisted views bind live upstream types as `SECURITY INVOKER` and never expose raw view SQL in `system.views` or `SHOW VIEWS`.
+- **Commit governance, idempotency & compaction watermarks**: Inserts accept `WITH ('expected_version' = '...', 'commit.<k>' = '...')` (and Iceberg aliases `'expected_snapshot_id'` / `'summary.<k>'`), failing with `cas_conflict` on competing logical writes while fast-forwarding cleanly across pure physical `OPTIMIZE` `replace` commits when schema and partition specs are unchanged. Snapshot summaries record `goose.idempotency_key` for duplicate-free retries and emit four compaction health watermarks on every commit: `goose.small_data_files` (`< 64 MiB`), `goose.puffin_dv_files`, `goose.delete_row_ratio` (`"0.000000"`..`"1.000000"`), and `goose.unclustered_bytes`.
+- **Manifest pruning, deletes & schema evolution**: Prunes manifests and data files across `identity`, `year`, `month`, `day`, `hour`, `bucket[N]`, and `truncate[W]` partition specs; applies v2 positional/equality delete files and v3 Puffin Deletion Vectors (`deletion-vector-v1`); resolves evolved columns by field ID (`Int32 → Int64`, `Float32 → Float64`, `Decimal` precision widening, `Utf8 → Variant`); and preserves v3 `_row_id` and `_last_updated_sequence_number` lineage.
+- **Mapped Iceberg types**: Existing Iceberg tables containing `uuid` (`VARCHAR`), `fixed[L]` (`VARBINARY` of exact length `L`), or v3 `timestamp_ns` / `timestamptz_ns` (`TIMESTAMP`, rounded down to microseconds; direct path reads/appends supported, data compaction and identity partitioning rejected to avoid dropping nanosecond digits) remain readable and appendable.
+- **Inspection functions**: Query [`iceberg_snapshots`, `iceberg_history`, `iceberg_files`, `iceberg_manifests`, `iceberg_partitions`, and `iceberg_diff`](../sql/functions.md#iceberg-integration-table-functions) against any mounted table name or URI.
 
-- **Persisted write properties**: Table properties under `goose.write.*` preserve `profile`, `compression`, per-column encodings/codecs, and stripe/row-group sizing across `INSERT` and `OPTIMIZE TABLE`.
-- **Manifest pruning & row-level deletes**: Prunes manifests and data files across `identity`, `year`, `month`, `day`, `hour`, `bucket[N]`, and `truncate[W]` transforms. Scans lazily apply v2 positional and equality delete files as well as v3 Puffin Deletion Vectors (`deletion-vector-v1`).
-- **Schema evolution & atomic commits**: Resolves columns by Parquet field ID, falling back to `schema.name-mapping.default` and column names across type promotions (`Int32 → Int64`, `Float32 → Float64`, `Decimal` widening, `Utf8 → Variant`). Supports v3 default values and row-lineage fields (`_row_id`, `_last_updated_sequence_number`), and retries appends to a remote table path without a catalog up to 3 attempts.
-- **Types with another SQL type**: Existing tables can hold types that `CREATE TABLE` cannot declare. Reads, filters, manifest pruning, row-group pruning and appends support them:
+<a id="csv-tsv-jsonl-ndjson"></a>
 
-  | Iceberg type | SQL type | Notes |
-  | --- | --- | --- |
-  | `uuid` | `VARCHAR` | Lowercase hyphenated text. Writes accept either case and reject other text. |
-  | `fixed[L]` | `VARBINARY` | Writes require exactly `L` bytes. Manifest bounds of another length are ignored. |
-  | `timestamp_ns`, `timestamptz_ns` (v3) | `TIMESTAMP` | Read in microseconds, rounded down. Writes fail outside the range of 64-bit nanoseconds. |
+## CSV, TSV, JSONL & Avro
 
-  Nanosecond columns have further limits. GooseDB rejects data compaction of their tables, because it would drop nanoseconds, and equality deletes keyed on them. It cannot write to a table with an `identity` partition on one. Tables with these columns are available by path, but not through a directory or S3 warehouse mount, nor for writes through a REST catalog.
-- **Metadata & diff table functions**: Inspect any mounted Iceberg table (`'lake.analytics.orders'`) or direct table directory/URI (`'s3://warehouse/sales/orders'`) via six read-only table functions — `iceberg_snapshots(target)`, `iceberg_history(target)`, `iceberg_files(target)`, `iceberg_manifests(target)`, `iceberg_partitions(target)`, and `iceberg_diff(target, from_version, to_version)` (see [Iceberg Integration Table Functions](../sql/functions.md#iceberg-integration-table-functions)). Applying an `iceberg_*` function to a non-Iceberg table or CTE fails closed, while table properties remain queryable uniformly across catalogs via `SHOW PROPERTIES FROM <table>` and `system.table_properties`.
-
-## CSV, TSV & JSONL / NDJSON
-
-Local scan drivers parse record-aligned blocks of plain, `.gz`, or `.zst` text in parallel. `read_jsonl` accepts newline-delimited objects, multiline JSON objects, and JSON object arrays, and both CSV/TSV and JSONL readers accept `-` (`stdin` up to `64 MiB`).
+Text readers scan record-aligned chunks of plain, `.gz`, or `.zst` files in parallel (and accept `'-'` for `stdin` up to `64 MiB`). `read_jsonl` handles newline-delimited JSON objects, multiline JSON objects, and top-level JSON object arrays. `read_avro` reads Apache Avro Object Container Files (`null`, `deflate`, `snappy`, and `zstandard` codecs).
 
 ```sql
-SELECT * FROM read_csv('./logs/*.csv.gz', delimiter = ',', header = true, nullstr = 'N/A', ignore_errors = true, filename = true);
-SELECT * FROM read_tsv('./metrics.tsv.zst');
-SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_jsonl('./events.jsonl') GROUP BY ALL;
+SELECT *
+FROM read_csv('./logs/*.csv.gz', delimiter => ',', header => true, nullstr => 'N/A', ignore_errors => true, filename => true);
+
+SELECT payload['route']::VARCHAR AS route, COUNT(*) AS hits
+FROM read_jsonl('./events.jsonl.zst')
+GROUP BY ALL;
 ```
 
-| Option | Applies To | Default | Notes |
+| Reader Option | Formats | Default | Description |
 | --- | --- | --- | --- |
-| `delimiter` | CSV, TSV | `,` / `\t` | Single-byte field delimiter (`'\t'` accepted) |
-| `quote` | CSV, TSV | `"` | Single-byte quote character |
-| `escape` | CSV, TSV | doubled quote | Single-byte escape character inside quoted fields |
-| `sample_size` | CSV, TSV | `8192` | Maximum rows sampled during schema inference |
-| `all_varchar` | CSV, TSV | `false` | Disable type inference and bind every column as `Utf8` |
-| `columns` / `types` | CSV, TSV | none | Per-column SQL type overrides as a map literal, e.g. `columns => {'order_no': 'VARCHAR', 'amount': 'DECIMAL(18, 4)'}` |
-| `null_padding` | CSV, TSV | `false` | Pad short rows with trailing `NULL` columns |
-| `header` | CSV, TSV | `true` | `false` generates column names `column0`, `column1`, ... |
-| `nullstr` / `null` | CSV, TSV | `""` & `"null"` | String or list of extra `NULL` markers (quoted strings in `Utf8` columns remain text) |
-| `ignore_errors` | CSV, TSV, JSONL | `false` | Skip malformed records instead of aborting the scan |
-| `filename` | Parquet, CSV, TSV, JSONL | `false` | Append virtual `filename` (`Utf8`) source path column |
-
-Type inference samples up to `8,192` records (`2 MiB`) across up to 8 files, promoting nested JSON values and mixed-type JSON fields to `Variant`. Individual text records are capped at `16 MiB`.
+| `delimiter` | CSV, TSV | `','` / `'\t'` | Single-byte ASCII field separator. |
+| `quote` | CSV, TSV | `'"'` | Single-byte quote character. |
+| `escape` | CSV, TSV | doubled quote | Single-byte escape character inside quoted strings. |
+| `header` | CSV, TSV | `true` | `false` assigns synthetic names `column0`, `column1`, ... |
+| `sample_size` | CSV, TSV | `8192` | Rows sampled during type inference (`2 MiB` / 8-file cap). |
+| `all_varchar` | CSV, TSV | `false` | Bind every column as `VARCHAR` without type inference. |
+| `columns` *(alias `types`)* | CSV, TSV | none | Explicit SQL type map, e.g. `columns => {'id': 'BIGINT', 'amt': 'DECIMAL(18,4)'}`. |
+| `null_padding` | CSV, TSV | `false` | Pad short lines with trailing `NULL`s. |
+| `nullstr` *(alias `null`)* | CSV, TSV | `""` & `"null"` | String or array of extra `NULL` sentinel tokens. |
+| `ignore_errors` | CSV, TSV, JSONL | `false` | Skip malformed records (`<= 16 MiB` record limit) instead of failing. |
+| `filename` | Parquet, CSV, TSV, JSONL, Avro | `false` | Append virtual `filename` (`VARCHAR`) source path column. |
