@@ -244,7 +244,7 @@ impl ShuffleAttemptWriter {
         let mut slot_guard = loop {
             self.attempt.check_open()?;
             let over_80 = self.is_local_disk_over_80pct();
-            if let Some(guard) = self.store.reservoir.try_acquire_drain_slot(
+            match self.store.reservoir.try_acquire_drain_slot_outcome(
                 &self.store.pool,
                 crate::distributed::shuffle_reservoir::DrainSlotRequest {
                     block_bytes,
@@ -255,13 +255,16 @@ impl ShuffleAttemptWriter {
                     force_drain: true,
                 },
             ) {
-                break guard;
-            }
-            if !self.store.reservoir.has_inflight_slots() {
-                return Err(DistributedError::new(
-                    goose_ir::ErrorCode::QuotaExceeded,
-                    "No eligible shuffle spill tier available (local spill disk unavailable and no remote shuffle store)",
-                ));
+                crate::distributed::shuffle_reservoir::DrainSlotAttempt::Acquired(guard) => {
+                    break guard;
+                }
+                crate::distributed::shuffle_reservoir::DrainSlotAttempt::Busy => {}
+                crate::distributed::shuffle_reservoir::DrainSlotAttempt::NoEligibleTier => {
+                    return Err(DistributedError::new(
+                        goose_ir::ErrorCode::QuotaExceeded,
+                        "No eligible shuffle spill tier available (local spill disk unavailable and no remote shuffle store)",
+                    ));
+                }
             }
             let wait = QueryDeadline::current().cap(Duration::from_millis(5));
             if wait.is_zero() {

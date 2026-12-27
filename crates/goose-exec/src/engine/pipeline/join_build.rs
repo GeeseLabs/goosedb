@@ -230,6 +230,7 @@ pub fn build_one_join(
                 *index,
                 scan.field_by_name(name)?,
                 &build_keys[*index].data_type(&right_schema).ok()?,
+                ctx.memory_pool.as_ref().map(|p| p.limit_bytes()),
             )
         })
     });

@@ -188,3 +188,48 @@ fn hermetic_host_without_memory_info_has_no_container_budget() {
     let _guard = host.enter();
     assert!(ContainerMemory::current().is_none());
 }
+
+#[test]
+fn query_memory_limit_guard_bounds_idle_buffer_retention_and_restores_on_drop() {
+    // 1024 MiB host budget -> baseline idle retention cap = host / 32 (32 MiB).
+    let budget = isolated_budget(1024 << 20);
+    let host_idle_cap = budget.limit() / 32;
+    assert_eq!(host_idle_cap, 32 << 20);
+
+    // Without a query limit, retaining 4 MiB succeeds.
+    let buf = ContainerMemory::try_retain_buffer(Some(budget.clone()), 4 << 20)
+        .expect("baseline retention within host cap");
+    drop(buf);
+
+    // Registering a tight 64 MiB query limit caps idle retention at 64 MiB / 32 = 2 MiB.
+    let outer = budget
+        .register_query_limit(64 << 20)
+        .expect("smaller query limit registers guard");
+    assert!(
+        ContainerMemory::try_retain_buffer(Some(budget.clone()), (2 << 20) + 1).is_none(),
+        "idle retention above query_limit / 32 must be rejected"
+    );
+    let ok_2m = ContainerMemory::try_retain_buffer(Some(budget.clone()), 2 << 20)
+        .expect("idle retention within query_limit / 32 succeeds");
+    drop(ok_2m);
+
+    // Nested tighter query limit (16 MiB -> 512 KiB cap) wins until dropped.
+    let inner = budget
+        .register_query_limit(16 << 20)
+        .expect("tighter nested query limit registers guard");
+    assert!(ContainerMemory::try_retain_buffer(Some(budget.clone()), (512 << 10) + 1).is_none());
+    let ok_512k = ContainerMemory::try_retain_buffer(Some(budget.clone()), 512 << 10)
+        .expect("within nested 512 KiB cap");
+    drop(ok_512k);
+
+    // Dropping inner restores outer's 2 MiB cap; dropping outer restores host cap.
+    drop(inner);
+    let ok_2m_again = ContainerMemory::try_retain_buffer(Some(budget.clone()), 2 << 20)
+        .expect("restored 2 MiB outer cap");
+    drop(ok_2m_again);
+    drop(outer);
+
+    let ok_4m = ContainerMemory::try_retain_buffer(Some(budget), 4 << 20)
+        .expect("restored baseline host cap after all query guards drop");
+    drop(ok_4m);
+}

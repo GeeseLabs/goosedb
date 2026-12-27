@@ -206,17 +206,24 @@ pub fn level2_in_memory_join_count() -> usize {
     LEVEL2_IN_MEMORY_JOINS.load(Ordering::SeqCst)
 }
 
-/// Observed only while partitioning a spilled build. The range becomes usable
-/// once every writer has finished, including batches retained before the spill.
+/// Observed only while partitioning a spilled build. Tracks both integer `[min, max]` bounds
+/// and a compact lock-free Bloom filter so selective spilled builds retain high-selectivity
+/// probe-side Parquet scan pruning without unbounded memory growth.
 pub struct SpillKeyRange {
     key: usize,
     target: Field,
     low: AtomicI64,
     high: AtomicI64,
+    bloom: Option<Box<[std::sync::atomic::AtomicU64]>>,
 }
 
 impl SpillKeyRange {
-    pub fn new(key: usize, target: &Field, build_type: &DataType) -> Option<Arc<Self>> {
+    pub fn new(
+        key: usize,
+        target: &Field,
+        build_type: &DataType,
+        pool_limit_bytes: Option<usize>,
+    ) -> Option<Arc<Self>> {
         if target.data_type != *build_type
             || !matches!(
                 build_type,
@@ -225,39 +232,85 @@ impl SpillKeyRange {
         {
             return None;
         }
+        // Keep the lock-free Bloom array strictly bounded (`<= 256 KiB` and `<= pool_limit / 128`).
+        let budget = pool_limit_bytes
+            .filter(|&lim| lim < usize::MAX)
+            .map_or(64 << 10, |lim| (lim / 128).min(256 << 10));
+        let bloom = if budget >= 4096 {
+            let words = (budget / size_of::<u64>())
+                .next_power_of_two()
+                .min(256 * 1024 / size_of::<u64>());
+            let words = if words * size_of::<u64>() > budget {
+                (words / 2).max(64)
+            } else {
+                words.max(64)
+            };
+            Some(
+                (0..words)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        } else {
+            None
+        };
         Some(Arc::new(Self {
             key,
             target: target.clone(),
             low: AtomicI64::new(i64::MAX),
             high: AtomicI64::new(i64::MIN),
+            bloom,
         }))
     }
 
     fn observe(&self, vector: &Vector) {
-        fn bounds<T: Copy + Into<i64>>(values: &[T]) -> Option<(i64, i64)> {
+        fn observe_slice<T: Copy + Into<i64>>(
+            values: &[T],
+            bloom: Option<&[std::sync::atomic::AtomicU64]>,
+        ) -> Option<(i64, i64)> {
             let (first, rest) = values.split_first()?;
-            Some(
-                rest.iter()
-                    .fold(((*first).into(), (*first).into()), |(lo, hi), &v| {
-                        (lo.min(v.into()), hi.max(v.into()))
-                    }),
-            )
+            let first_v: i64 = (*first).into();
+            if let Some(blocks) = bloom {
+                goose_vector::BloomFilter::insert_i64_atomic(blocks, first_v);
+                let mut lo = first_v;
+                let mut hi = first_v;
+                for &v in rest {
+                    let iv: i64 = v.into();
+                    lo = lo.min(iv);
+                    hi = hi.max(iv);
+                    goose_vector::BloomFilter::insert_i64_atomic(blocks, iv);
+                }
+                Some((lo, hi))
+            } else {
+                Some(rest.iter().fold((first_v, first_v), |(lo, hi), &v| {
+                    let iv: i64 = v.into();
+                    (lo.min(iv), hi.max(iv))
+                }))
+            }
         }
+        let bloom = self.bloom.as_deref();
         // Including physical values under nulls or unreferenced dictionary
         // entries can widen an advisory range, and can never exclude a match.
         let limits = match vector {
             Vector::Dictionary(d) => return self.observe(&d.values.to_vector()),
             Vector::Flat(FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. }) => {
-                bounds(values)
+                observe_slice(values, bloom)
             }
             Vector::Flat(
                 FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. },
-            ) => bounds(values),
+            ) => observe_slice(values, bloom),
             Vector::Constant(c) => match c.value() {
                 goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
-                    Some((i64::from(*v), i64::from(*v)))
+                    let iv = i64::from(*v);
+                    if let Some(blocks) = bloom {
+                        goose_vector::BloomFilter::insert_i64_atomic(blocks, iv);
+                    }
+                    Some((iv, iv))
                 }
                 goose_ir::ScalarValue::Int64(v) | goose_ir::ScalarValue::TimestampMicros(v) => {
+                    if let Some(blocks) = bloom {
+                        goose_vector::BloomFilter::insert_i64_atomic(blocks, *v);
+                    }
                     Some((*v, *v))
                 }
                 _ => None,
@@ -275,7 +328,7 @@ impl SpillKeyRange {
             self.low.load(Ordering::Relaxed),
             self.high.load(Ordering::Relaxed),
         );
-        let rf = if lo > hi {
+        let mut rf = if lo > hi {
             RuntimeFilter::empty_for_type(self.target.name.as_str(), &self.target.data_type)
         } else {
             RuntimeFilter::from_int_domain(
@@ -288,6 +341,25 @@ impl SpillKeyRange {
             )
             .expect("SpillKeyRange only tracks integer-domain join keys")
         };
+        if lo <= hi
+            && let Some(blocks) = self.bloom.as_deref()
+        {
+            let words: Vec<u64> = blocks
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .collect();
+            let set_bits: u64 = words.iter().map(|w| u64::from(w.count_ones())).sum();
+            let total_bits = (words.len() as u64).saturating_mul(64);
+            // Attach the Bloom filter only when non-empty and not saturated (< 75% bit density),
+            // preserving ~90%+ probe pruning on selective spilled builds while avoiding probe
+            // overhead on high-cardinality full-table builds.
+            if set_bits > 0 && set_bits.saturating_mul(4) < total_bits.saturating_mul(3) {
+                let bloom = goose_vector::BloomFilter::from_built_blocks(words, None);
+                if let Some(with_bf) = rf.clone().with_bloom(bloom) {
+                    rf = with_bf;
+                }
+            }
+        }
         rf.with_producer_join_id(join_id).advisory()
     }
 }

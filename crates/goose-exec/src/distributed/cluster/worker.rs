@@ -325,6 +325,10 @@ impl WorkerNode {
         )
     }
 
+    pub fn memory_reserved_bytes(&self) -> usize {
+        self.state.memory.reserved_bytes()
+    }
+
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
         Self::start_inner(Some(bind_addr), config, None, None, None)
     }

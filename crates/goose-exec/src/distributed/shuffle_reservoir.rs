@@ -1055,6 +1055,17 @@ pub struct WorkerShuffleReservoir {
     metrics: Arc<ShuffleReservoirMetrics>,
 }
 
+/// Atomic outcome of requesting a bounded local-disk or S3 drain slot under the reservoir lock.
+pub enum DrainSlotAttempt {
+    /// Acquired an active slot guard.
+    Acquired(DrainSlotGuard),
+    /// All eligible tier slots are currently occupied by in-flight drains; caller should wait and
+    /// retry.
+    Busy,
+    /// No spill tier is eligible and no in-flight drain can release a slot.
+    NoEligibleTier,
+}
+
 /// Parameters governing admission of a single local-disk or S3 drain slot.
 #[derive(Clone, Copy, Debug)]
 pub struct DrainSlotRequest {
@@ -1132,12 +1143,13 @@ impl WorkerShuffleReservoir {
     }
 
     /// Attempts to acquire a bounded local-disk or S3 write slot for draining `req.block_bytes`,
-    /// returning an RAII [`DrainSlotGuard`] on admission or `None` under backpressure.
-    pub fn try_acquire_drain_slot(
+    /// atomically distinguishing transient slot saturation (`Busy`) from permanent tier
+    /// unavailability (`NoEligibleTier`) under the same reservoir lock.
+    pub fn try_acquire_drain_slot_outcome(
         self: &Arc<Self>,
         pool: &Arc<crate::MemoryPool>,
         req: DrainSlotRequest,
-    ) -> Option<DrainSlotGuard> {
+    ) -> DrainSlotAttempt {
         let DrainSlotRequest {
             block_bytes,
             has_local_spill,
@@ -1174,7 +1186,7 @@ impl WorkerShuffleReservoir {
                 self.metrics
                     .inflight_local_slots
                     .fetch_add(1, Ordering::Relaxed);
-                Some(DrainSlotGuard {
+                DrainSlotAttempt::Acquired(DrainSlotGuard {
                     reservoir: Arc::clone(self),
                     pool: Arc::clone(pool),
                     route: DrainRoute::Local,
@@ -1191,7 +1203,7 @@ impl WorkerShuffleReservoir {
                 self.metrics
                     .inflight_s3_slots
                     .fetch_add(1, Ordering::Relaxed);
-                Some(DrainSlotGuard {
+                DrainSlotAttempt::Acquired(DrainSlotGuard {
                     reservoir: Arc::clone(self),
                     pool: Arc::clone(pool),
                     route: DrainRoute::S3,
@@ -1199,7 +1211,26 @@ impl WorkerShuffleReservoir {
                     settled: false,
                 })
             }
-            DrainRoute::Backpressure => None,
+            DrainRoute::Backpressure => {
+                if st.core.q_local > 0 || st.core.q_s3 > 0 {
+                    DrainSlotAttempt::Busy
+                } else {
+                    DrainSlotAttempt::NoEligibleTier
+                }
+            }
+        }
+    }
+
+    /// Attempts to acquire a bounded local-disk or S3 write slot for draining `req.block_bytes`,
+    /// returning an RAII [`DrainSlotGuard`] on admission or `None` under backpressure.
+    pub fn try_acquire_drain_slot(
+        self: &Arc<Self>,
+        pool: &Arc<crate::MemoryPool>,
+        req: DrainSlotRequest,
+    ) -> Option<DrainSlotGuard> {
+        match self.try_acquire_drain_slot_outcome(pool, req) {
+            DrainSlotAttempt::Acquired(guard) => Some(guard),
+            DrainSlotAttempt::Busy | DrainSlotAttempt::NoEligibleTier => None,
         }
     }
 

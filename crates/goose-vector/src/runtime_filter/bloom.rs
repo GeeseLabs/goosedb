@@ -212,6 +212,12 @@ impl BloomFilter {
         }
     }
 
+    /// Concurrent insertion of a signed 64-bit integer key matching [`Self::might_contain_i64`].
+    #[inline]
+    pub fn insert_i64_atomic(blocks: &[AtomicU64], key: i64) {
+        Self::insert_block_hash_atomic(blocks, hash_u64(key as u64));
+    }
+
     #[inline]
     pub(crate) fn insert_hash(&mut self, h: u64) {
         debug_assert!(

@@ -4202,3 +4202,931 @@ fn distributed_dictionary_rollup_matches_local_with_nulls_and_window_pruning() {
         collect_formatted(&local, ds67_like_sql)
     );
 }
+
+#[derive(Clone)]
+struct F6Rng(u64);
+
+impl F6Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+
+    fn gen_bool(&mut self, pct: usize) -> bool {
+        self.gen_range(100) < pct
+    }
+}
+
+fn f6_cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
+    fn tag(v: &ScalarValue) -> u8 {
+        match v {
+            ScalarValue::Null(_) => 0,
+            ScalarValue::Boolean(_) => 1,
+            ScalarValue::Int64(_) => 2,
+            ScalarValue::Int32(_) => 3,
+            ScalarValue::Decimal128(..) => 4,
+            ScalarValue::Float64(_) => 5,
+            ScalarValue::Utf8(_) => 6,
+            ScalarValue::Variant(_) => 7,
+            _ => 8,
+        }
+    }
+    tag(a).cmp(&tag(b)).then_with(|| match (a, b) {
+        (ScalarValue::Null(_), ScalarValue::Null(_)) => std::cmp::Ordering::Equal,
+        (ScalarValue::Boolean(x), ScalarValue::Boolean(y)) => x.cmp(y),
+        (ScalarValue::Int64(x), ScalarValue::Int64(y)) => x.cmp(y),
+        (ScalarValue::Int32(x), ScalarValue::Int32(y)) => x.cmp(y),
+        (ScalarValue::Decimal128(x, px, sx), ScalarValue::Decimal128(y, py, sy)) => {
+            (sx, px, x).cmp(&(sy, py, y))
+        }
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
+            if x.is_nan() && y.is_nan() {
+                std::cmp::Ordering::Equal
+            } else if x.is_nan() {
+                std::cmp::Ordering::Greater
+            } else if y.is_nan() {
+                std::cmp::Ordering::Less
+            } else {
+                let cx = if *x == 0.0 { 0.0 } else { *x };
+                let cy = if *y == 0.0 { 0.0 } else { *y };
+                cx.total_cmp(&cy)
+            }
+        }
+        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.cmp(y),
+        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => x.as_bytes().cmp(y.as_bytes()),
+        _ => format!("{a:?}").cmp(&format!("{b:?}")),
+    })
+}
+
+fn f6_cmp_row(a: &[ScalarValue], b: &[ScalarValue]) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = f6_cmp_scalar(x, y);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+
+fn f6_collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
+    let mut rows = Vec::new();
+    for b in batches {
+        let d = b.compact();
+        for r in 0..d.num_rows {
+            rows.push(d.columns.iter().map(|c| c.get_scalar(r)).collect());
+        }
+    }
+    rows
+}
+
+fn f6_compare_rows(
+    expected: &[Vec<ScalarValue>],
+    actual: &[Vec<ScalarValue>],
+    ordered: bool,
+) -> Result<(), String> {
+    if expected.len() != actual.len() {
+        return Err(format!(
+            "row count mismatch: expected {}, actual {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    if ordered {
+        for (idx, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+            if f6_cmp_row(e, a) != std::cmp::Ordering::Equal {
+                return Err(format!("row {idx} mismatch: expected {e:?}, actual {a:?}"));
+            }
+        }
+        return Ok(());
+    }
+    let mut e_idx: Vec<usize> = (0..expected.len()).collect();
+    let mut a_idx: Vec<usize> = (0..actual.len()).collect();
+    e_idx.sort_unstable_by(|&i, &j| f6_cmp_row(&expected[i], &expected[j]));
+    a_idx.sort_unstable_by(|&i, &j| f6_cmp_row(&actual[i], &actual[j]));
+    for (pos, (&ei, &ai)) in e_idx.iter().zip(a_idx.iter()).enumerate() {
+        if f6_cmp_row(&expected[ei], &actual[ai]) != std::cmp::Ordering::Equal {
+            return Err(format!(
+                "sorted row {pos} mismatch: expected {:?}, actual {:?}",
+                expected[ei], actual[ai]
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn f6_count_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += f6_count_files(&path);
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn f6_build_query(rng: &mut F6Rng) -> (&'static str, String, bool) {
+    let tier = ["'gold'", "'silver'", "'bronze'", "'vip'"][rng.gen_range(4)];
+    let grp_pred = ["'g0'", "'g1'", "'g2'", "'g3'"][rng.gen_range(4)];
+    let thresh = [10, 25, 50, 100][rng.gen_range(4)];
+    let family = rng.gen_range(15);
+    match family {
+        // 0: Multi-way Join + selective RuntimeFilter pushdown + Parquet+Memory mix +
+        // Decimal/Variant
+        0 => {
+            let join_kw =
+                ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"][rng.gen_range(4)];
+            let with_mem = rng.gen_bool(50);
+            let sql = if with_mem {
+                format!(
+                    "SELECT f.id, d.dk, d.tier, f.amt + COALESCE(d.weight, 0.00) AS total_amt, \
+                            TRY_CAST(f.payload['k'] AS BIGINT) AS jk, m.score \
+                     FROM p_fact AS f \
+                     {join_kw} (SELECT dk, tier, weight FROM p_dim WHERE tier = {tier} OR dk <= 4) AS d \
+                       ON f.dk = d.dk \
+                     LEFT JOIN m_small AS m ON f.fk = m.fk AND m.score >= {thresh}"
+                )
+            } else {
+                format!(
+                    "SELECT f.id, f.grp, d.tier, f.amt, d.weight, \
+                            TRY_CAST(f.payload['k'] AS BIGINT) AS jk, \
+                            TRY_CAST(d.meta['rank'] AS BIGINT) AS dr \
+                     FROM p_fact AS f \
+                     {join_kw} (SELECT dk, tier, weight, meta FROM p_dim WHERE tier = {tier}) AS d \
+                       ON f.dk = d.dk \
+                     WHERE f.id >= 0 OR d.dk IS NULL"
+                )
+            };
+            ("multi_join_rf", sql, false)
+        }
+        // 1: Correlated & uncorrelated subqueries (IN, NOT IN nullable, EXISTS, NOT EXISTS, scalar)
+        1 => {
+            let sub_kind = rng.gen_range(5);
+            let sql = match sub_kind {
+                0 => format!(
+                    "SELECT f.id, f.fk, f.grp \
+                     FROM p_fact AS f \
+                     WHERE f.fk NOT IN (SELECT m.fk FROM m_small AS m WHERE m.score >= {thresh})"
+                ),
+                1 => format!(
+                    "SELECT f.id, f.dk, f.amt \
+                     FROM p_fact AS f \
+                     WHERE EXISTS (SELECT 1 FROM p_dim AS d WHERE d.dk = f.dk AND d.tier = {tier}) \
+                        OR NOT EXISTS (SELECT 1 FROM p_empty AS e WHERE e.id = f.id)"
+                ),
+                2 => format!(
+                    "SELECT f.id, f.fk, \
+                            f.fk IN (SELECT d.dk FROM p_dim AS d WHERE d.tier = {tier}) AS in_flag \
+                     FROM p_fact AS f \
+                     WHERE f.id % 3 = 0"
+                ),
+                3 => format!(
+                    "SELECT d.dk, d.tier, \
+                            (SELECT SUM(f.amt) FROM p_fact AS f WHERE f.dk = d.dk) AS dim_sum \
+                     FROM p_dim AS d \
+                     WHERE d.tier = {tier} OR d.dk <= 6"
+                ),
+                _ => format!(
+                    "SELECT f.id, f.dk FROM p_fact AS f \
+                     WHERE NOT EXISTS (SELECT 1 FROM p_dim AS d WHERE d.dk = f.dk AND d.tier = {tier}) \
+                       AND f.dk IN (SELECT m.fk FROM m_small AS m WHERE m.fk IS NOT NULL)"
+                ),
+            };
+            ("subquery_3vl", sql, false)
+        }
+        // 2: GROUP BY + DISTINCT + ROLLUP/GROUPING SETS + HAVING (Partial -> Final Agg)
+        2 => {
+            let agg_kind = rng.gen_range(4);
+            let sql = match agg_kind {
+                0 => "SELECT f.grp, d.tier, COUNT(*) AS cnt, COUNT(DISTINCT f.fk) AS cd_fk, \
+                            SUM(f.amt) AS s_amt, MIN(f.tag) AS min_tag, MAX(f.tag) AS max_tag \
+                     FROM p_fact AS f \
+                     LEFT JOIN p_dim AS d ON f.dk = d.dk \
+                     GROUP BY f.grp, d.tier \
+                     HAVING COUNT(*) >= 2"
+                    .to_string(),
+                1 => "SELECT f.grp, d.tier, SUM(COALESCE(f.amt, 0.00)) AS s_amt, COUNT(f.fk) AS c_fk \
+                     FROM p_fact AS f \
+                     JOIN p_dim AS d ON f.dk = d.dk \
+                     GROUP BY ROLLUP(f.grp, d.tier)"
+                    .to_string(),
+                2 => "SELECT DISTINCT f.grp, d.tier, TRY_CAST(f.payload['k'] AS BIGINT) AS jk \
+                     FROM p_fact AS f \
+                     LEFT JOIN p_dim AS d ON f.dk = d.dk \
+                     WHERE f.id % 2 = 0"
+                    .to_string(),
+                _ => "SELECT f.grp, f.tag, SUM(f.amt) AS s_amt, COUNT(DISTINCT f.dk) AS cd_dk \
+                     FROM p_fact AS f \
+                     GROUP BY GROUPING SETS ((f.grp, f.tag), (f.grp), ())"
+                    .to_string(),
+            };
+            ("group_distinct_rollup", sql, false)
+        }
+        // 3: Window functions (ROW_NUMBER / RANK / DENSE_RANK / sliding SUM / top-k per partition)
+        3 => {
+            let win_kind = rng.gen_range(3);
+            let sql = match win_kind {
+                0 => "SELECT id, grp, amt, rk FROM ( \
+                         SELECT f.id, f.grp, f.amt, \
+                                ROW_NUMBER() OVER (PARTITION BY f.grp ORDER BY f.amt DESC NULLS LAST, f.id ASC) AS rk \
+                         FROM p_fact AS f \
+                     ) w WHERE rk <= 4"
+                    .to_string(),
+                1 => "SELECT f.id, f.grp, f.amt, \
+                            SUM(f.amt) OVER (PARTITION BY f.grp ORDER BY f.id ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS run_amt, \
+                            DENSE_RANK() OVER (PARTITION BY f.grp ORDER BY f.dk ASC) AS drk \
+                     FROM p_fact AS f \
+                     WHERE f.id % 3 = 0"
+                    .to_string(),
+                _ => "SELECT t.tier, t.grp, t.s_amt, \
+                            RANK() OVER (PARTITION BY t.tier ORDER BY t.s_amt DESC NULLS LAST) AS trk \
+                     FROM ( \
+                         SELECT d.tier, f.grp, SUM(f.amt) AS s_amt \
+                         FROM p_fact AS f JOIN p_dim AS d ON f.dk = d.dk \
+                         GROUP BY d.tier, f.grp \
+                     ) t"
+                    .to_string(),
+            };
+            ("window_exec", sql, false)
+        }
+        // 4: Recursive CTE (UNION ALL and UNION DISTINCT) joined with Parquet dimension
+        4 => {
+            let distinct = rng.gen_bool(50);
+            let union_kw = if distinct { "UNION" } else { "UNION ALL" };
+            let max_depth = if distinct { 4 } else { 2 };
+            let sql = format!(
+                "WITH RECURSIVE reach(node, depth) AS ( \
+                     SELECT dk, 0 FROM p_dim WHERE dk <= 4 \
+                     {union_kw} \
+                     SELECT (r.node + 3) % 12, r.depth + 1 \
+                     FROM reach AS r \
+                     JOIN p_dim AS d ON r.node = d.dk \
+                     WHERE r.depth < {max_depth} \
+                 ) \
+                 SELECT r.node, r.depth, d.tier \
+                 FROM reach AS r \
+                 LEFT JOIN p_dim AS d ON r.node = d.dk"
+            );
+            ("recursive_cte", sql, false)
+        }
+        // 5: Multi-consumer CTE Exchange (distributed broadcast/repartition CTE self-join)
+        5 => {
+            let sql = format!(
+                "WITH shared_agg AS ( \
+                     SELECT f.dk, d.tier, SUM(f.amt) AS total_amt, COUNT(*) AS cnt \
+                     FROM p_fact AS f \
+                     JOIN p_dim AS d ON f.dk = d.dk \
+                     WHERE f.id % 2 = 0 \
+                     GROUP BY f.dk, d.tier \
+                 ) \
+                 SELECT a.dk, a.tier, a.total_amt, b.cnt AS peer_cnt \
+                 FROM shared_agg AS a \
+                 LEFT JOIN shared_agg AS b ON a.tier = b.tier AND a.dk <= b.dk \
+                 WHERE a.tier = {tier} OR a.cnt >= 2"
+            );
+            ("cte_exchange", sql, false)
+        }
+        // 6: PIVOT / UNPIVOT + Variant JSON leaf extraction
+        6 => {
+            let sql = if rng.gen_bool(55) {
+                "SELECT grp, gold_amt, silver_amt, bronze_amt \
+                 FROM ( \
+                     SELECT f.grp, d.tier, f.amt \
+                     FROM p_fact AS f JOIN p_dim AS d ON f.dk = d.dk \
+                 ) \
+                 PIVOT (SUM(amt) FOR tier IN ('gold' AS gold_amt, 'silver' AS silver_amt, 'bronze' AS bronze_amt))"
+                    .to_owned()
+            } else {
+                format!(
+                    "SELECT id, col_name, col_val \
+                     FROM ( \
+                         SELECT f.id, f.dk, COALESCE(f.fk, -1) AS fk_clean, \
+                                COALESCE(TRY_CAST(f.payload['k'] AS BIGINT), -2) AS jk \
+                         FROM p_fact AS f WHERE f.grp = {grp_pred} \
+                     ) \
+                     UNPIVOT INCLUDE NULLS (col_val FOR col_name IN (dk, fk_clean, jk))"
+                )
+            };
+            ("pivot_unpivot_variant", sql, false)
+        }
+        // 7: Set operations (UNION / UNION ALL / INTERSECT / EXCEPT) across Parquet + Memory +
+        // Empty
+        7 => {
+            let op = ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"][rng.gen_range(4)];
+            let sql = format!(
+                "SELECT id, fk FROM p_fact WHERE id < 40 \
+                 {op} \
+                 SELECT id, fk FROM m_small WHERE score >= {thresh} \
+                 UNION ALL \
+                 SELECT id, fk FROM p_empty"
+            );
+            ("set_ops", sql, false)
+        }
+        // 8: Empty-table & all-NULL edge combinations across 2..4 workers
+        8 => {
+            let edge_kind = rng.gen_range(3);
+            let sql = match edge_kind {
+                0 => "SELECT e.id, f.id AS fid, f.amt \
+                      FROM p_empty AS e \
+                      FULL OUTER JOIN (SELECT id, amt FROM p_fact WHERE id < 15) AS f ON e.id = f.id"
+                    .to_owned(),
+                1 => "SELECT COUNT(*) AS cnt, SUM(amt) AS s_amt, MIN(grp) AS min_g \
+                      FROM p_empty"
+                    .to_owned(),
+                _ => "SELECT f.id, f.fk \
+                      FROM p_fact AS f \
+                      WHERE f.fk NOT IN (SELECT e.fk FROM p_empty AS e) \
+                        AND f.id < 25"
+                    .to_owned(),
+            };
+            ("empty_table_edge", sql, false)
+        }
+        // 9: Deep 4..6 stage pipeline: Join -> Agg -> Window -> Join -> Ordered TopN
+        9 => {
+            let lim = [5, 12, 25][rng.gen_range(3)];
+            let sql = format!(
+                "SELECT ranked.grp, ranked.tier, ranked.s_amt, ranked.rk, m_cnt.mc \
+                 FROM ( \
+                     SELECT grp, tier, s_amt, \
+                            ROW_NUMBER() OVER (PARTITION BY tier ORDER BY s_amt DESC NULLS LAST, grp ASC NULLS LAST) AS rk \
+                     FROM ( \
+                         SELECT f.grp, d.tier, SUM(f.amt) AS s_amt \
+                         FROM p_fact AS f \
+                         JOIN p_dim AS d ON f.dk = d.dk \
+                         GROUP BY f.grp, d.tier \
+                     ) g \
+                 ) ranked \
+                 LEFT JOIN (SELECT tag, COUNT(*) AS mc FROM m_small GROUP BY tag) m_cnt \
+                   ON ranked.tier = m_cnt.tag \
+                 WHERE ranked.rk <= 3 \
+                 ORDER BY ranked.tier ASC NULLS LAST, ranked.rk ASC, ranked.grp ASC NULLS LAST \
+                 LIMIT {lim}"
+            );
+            ("deep_pipeline_topn", sql, true)
+        }
+        // 10: Multi-column COUNT(DISTINCT ...) + SUM(DISTINCT ...) (distributed Expand -> HashAgg)
+        10 => {
+            let sql = format!(
+                "SELECT f.grp, d.tier, \
+                        COUNT(DISTINCT f.fk) AS cd_fk, \
+                        COUNT(DISTINCT f.tag) AS cd_tag, \
+                        SUM(DISTINCT f.dk) AS sd_dk, \
+                        COUNT(*) AS cnt \
+                 FROM p_fact AS f \
+                 LEFT JOIN p_dim AS d ON f.dk = d.dk \
+                 WHERE f.id % 2 = 0 OR d.tier = {tier} \
+                 GROUP BY f.grp, d.tier"
+            );
+            ("multi_distinct_agg", sql, false)
+        }
+        // 11: RangeJoin / IEJoin across 2..4 workers
+        11 => {
+            let join_kw =
+                ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"][rng.gen_range(4)];
+            let sql = format!(
+                "SELECT f.id, d.dk, d.tier, f.amt \
+                 FROM (SELECT id, dk, amt FROM p_fact WHERE id < 90) AS f \
+                 {join_kw} (SELECT dk, tier FROM p_dim WHERE tier = {tier} OR dk < 6) AS d \
+                   ON f.dk <= d.dk AND f.id > d.dk * 3"
+            );
+            ("range_ie_join", sql, false)
+        }
+        // 12: ASOF JOIN (INNER / LEFT) across 2..4 workers with unique right timestamps
+        12 => {
+            let join_kw = if rng.gen_bool(50) {
+                "ASOF JOIN"
+            } else {
+                "LEFT ASOF JOIN"
+            };
+            let op = [">=", ">", "<=", "<"][rng.gen_range(4)];
+            let sql = format!(
+                "SELECT f.id, f.grp, r.ts, r.tier \
+                 FROM (SELECT id, grp FROM p_fact WHERE id < 120) AS f \
+                 {join_kw} ( \
+                     SELECT grp, dk * 5 AS ts, MIN(tier) AS tier \
+                     FROM p_dim GROUP BY grp, dk \
+                 ) AS r \
+                   ON f.grp = r.grp AND f.id {op} r.ts"
+            );
+            ("asof_join_dist", sql, false)
+        }
+        // 13: Utf8 / Decimal / composite-key RuntimeFilter joins across workers
+        13 => {
+            let mode = rng.gen_range(3);
+            let sql = match mode {
+                0 => format!(
+                    "SELECT f.id, f.grp, f.tag, d.weight, f.note \
+                     FROM p_fact AS f \
+                     JOIN (SELECT grp, tier, weight FROM p_dim WHERE tier = {tier}) AS d \
+                       ON f.grp = d.grp AND f.tag = d.tier"
+                ),
+                1 => "SELECT f.id, f.amt, d.dk, d.tier \
+                     FROM p_fact AS f \
+                     JOIN (SELECT dk, tier, weight FROM p_dim WHERE weight IS NOT NULL) AS d \
+                       ON f.amt = d.weight"
+                    .to_string(),
+                _ => format!(
+                    "SELECT f.id, f.dk, f.grp, d.tier, f.note \
+                     FROM p_fact AS f \
+                     JOIN (SELECT dk, grp, tier FROM p_dim WHERE tier = {tier}) AS d \
+                       ON f.dk = d.dk AND f.grp IS NOT DISTINCT FROM d.grp"
+                ),
+            };
+            ("utf8_dec_composite_rf", sql, false)
+        }
+        // 14: Window LAG/LEAD/FIRST_VALUE + QUALIFY + LIMIT/OFFSET across workers
+        _ => {
+            let off = [0, 2, 7][rng.gen_range(3)];
+            let lim = [5, 15, 30][rng.gen_range(3)];
+            let sql = format!(
+                "SELECT f.id, f.grp, f.amt, \
+                        LAG(f.amt, 1) OVER (PARTITION BY f.grp ORDER BY f.id ASC) AS prev_amt, \
+                        FIRST_VALUE(f.tag) OVER (PARTITION BY f.grp ORDER BY f.id ASC) AS first_tag \
+                 FROM p_fact AS f \
+                 QUALIFY ROW_NUMBER() OVER (PARTITION BY f.grp ORDER BY f.id ASC) <= 10 \
+                 ORDER BY f.grp ASC NULLS LAST, f.id ASC \
+                 LIMIT {lim} OFFSET {off}"
+            );
+            ("window_lag_qualify_offset", sql, true)
+        }
+    }
+}
+
+#[test]
+fn f6_distributed_stage_topology_and_runtime_filter_differential_fuzzer() {
+    use goose_exec::distributed::WorkerNode;
+    use goose_io::MemoryTableSource;
+    use goose_io::io_storage_provider_with_spill_dir;
+
+    let gctx = goose_ir::GlobalContext::current();
+    let start_seed: u64 = gctx
+        .env_var("GOOSE_DIST_FUZZ_SEED")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let seeds: u64 = gctx
+        .env_var("GOOSE_DIST_FUZZ_SEEDS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+
+    let dir = TestDir::new("f6_dist_fuzzer");
+
+    // 1. Multi-file Parquet fact table (NOT NULL + NULL + Decimal + Variant + wide string + skew).
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("fk", DataType::Int64, true),
+        Field::new("dk", DataType::Int64, false),
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("amt", DataType::Decimal(12, 2), true),
+        Field::new("payload", DataType::Variant, true),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, false),
+    ]));
+    let mut fact_paths = Vec::new();
+    for file_idx in 0..4_i64 {
+        let n = 90_i64;
+        let mut ids = Vec::with_capacity(n as usize);
+        let mut fks = Vec::with_capacity(n as usize);
+        let mut dks = Vec::with_capacity(n as usize);
+        let mut grps = Vec::with_capacity(n as usize);
+        let mut amts = Vec::with_capacity(n as usize);
+        let mut payloads = Vec::with_capacity(n as usize);
+        let mut tags = Vec::with_capacity(n as usize);
+        let mut notes = Vec::with_capacity(n as usize);
+        for j in 0..n {
+            let id = file_idx * n + j;
+            ids.push(ScalarValue::Int64(id));
+            fks.push(if id % 7 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else if id % 5 == 0 {
+                ScalarValue::Int64(0) // hot skewed key
+            } else {
+                ScalarValue::Int64(id % 23)
+            });
+            dks.push(ScalarValue::Int64(if id % 4 == 0 { 1 } else { id % 24 }));
+            grps.push(if id % 11 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else {
+                ScalarValue::Utf8(format!("g{}", id % 5))
+            });
+            amts.push(if id % 13 == 0 {
+                ScalarValue::Null(DataType::Decimal(12, 2))
+            } else {
+                ScalarValue::Decimal128(i128::from((id % 41 - 10) * 100 + (id % 99)), 12, 2)
+            });
+            payloads.push(if id % 9 == 0 {
+                ScalarValue::Null(DataType::Variant)
+            } else if id % 15 == 0 {
+                ScalarValue::Variant(goose_ir::variant::parse_json("null").unwrap())
+            } else {
+                ScalarValue::Variant(
+                    goose_ir::variant::parse_json(&format!(
+                        r#"{{"k":{},"nested":{{"v":{}}}}}"#,
+                        id % 19,
+                        id % 7
+                    ))
+                    .unwrap(),
+                )
+            });
+            tags.push(ScalarValue::Utf8(
+                ["gold", "silver", "bronze", "vip"][(id as usize) % 4].to_owned(),
+            ));
+            notes.push(ScalarValue::Utf8(format!(
+                "fact_note_{id:04}_{}",
+                "n".repeat(96)
+            )));
+        }
+        let path = dir.join(format!("p_fact_{file_idx}.parquet"));
+        write_parquet_file(
+            &path,
+            &fact_schema,
+            &[row_batch(
+                &fact_schema,
+                &[ids, fks, dks, grps, amts, payloads, tags, notes],
+            )],
+            19,
+        )
+        .unwrap();
+        fact_paths.push(path);
+    }
+
+    // 2. Multi-file Parquet dimension table (selective `tier` triggers RuntimeFilter pushdown).
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("tier", DataType::Utf8, false),
+        Field::new("weight", DataType::Decimal(10, 2), true),
+        Field::new("meta", DataType::Variant, true),
+    ]));
+    let mut dim_paths = Vec::new();
+    for file_idx in 0..3_i64 {
+        let n = 16_i64;
+        let mut dks = Vec::with_capacity(n as usize);
+        let mut grps = Vec::with_capacity(n as usize);
+        let mut tiers = Vec::with_capacity(n as usize);
+        let mut weights = Vec::with_capacity(n as usize);
+        let mut metas = Vec::with_capacity(n as usize);
+        for j in 0..n {
+            let idx = file_idx * n + j;
+            dks.push(ScalarValue::Int64(idx % 24));
+            grps.push(if idx % 8 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else {
+                ScalarValue::Utf8(format!("g{}", idx % 5))
+            });
+            tiers.push(ScalarValue::Utf8(
+                ["gold", "silver", "bronze", "vip"][(idx as usize) % 4].to_owned(),
+            ));
+            weights.push(if idx % 6 == 0 {
+                ScalarValue::Null(DataType::Decimal(10, 2))
+            } else {
+                ScalarValue::Decimal128(i128::from((idx % 17) * 50 + 25), 10, 2)
+            });
+            metas.push(if idx % 7 == 0 {
+                ScalarValue::Null(DataType::Variant)
+            } else {
+                ScalarValue::Variant(
+                    goose_ir::variant::parse_json(&format!(r#"{{"rank":{}}}"#, idx % 5)).unwrap(),
+                )
+            });
+        }
+        let path = dir.join(format!("p_dim_{file_idx}.parquet"));
+        write_parquet_file(
+            &path,
+            &dim_schema,
+            &[row_batch(&dim_schema, &[dks, grps, tiers, weights, metas])],
+            7,
+        )
+        .unwrap();
+        dim_paths.push(path);
+    }
+
+    // 3. Memory table (`m_small`) for mixed Parquet + Memory distributed stages.
+    let mem_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("fk", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("score", DataType::Int64, true),
+    ]));
+    let m_ids: Vec<_> = (0..40_i64).map(ScalarValue::Int64).collect();
+    let m_fks: Vec<_> = (0..40_i64)
+        .map(|i| {
+            if i % 9 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(i % 20)
+            }
+        })
+        .collect();
+    let m_tags: Vec<_> = (0..40_i64)
+        .map(|i| {
+            if i % 10 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else {
+                ScalarValue::Utf8(["gold", "silver", "bronze", "vip"][(i as usize) % 4].to_owned())
+            }
+        })
+        .collect();
+    let m_scores: Vec<_> = (0..40_i64)
+        .map(|i| {
+            if i % 8 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((i * 13) % 120)
+            }
+        })
+        .collect();
+    let mem_source: Arc<dyn goose_io::TableSource> = Arc::new(MemoryTableSource::new(
+        "m_small",
+        (*mem_schema).clone(),
+        vec![row_batch(&mem_schema, &[m_ids, m_fks, m_tags, m_scores])],
+    ));
+
+    // 4. Empty Parquet table (`p_empty`).
+    let empty_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("fk", DataType::Int64, true),
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("amt", DataType::Decimal(12, 2), true),
+    ]));
+    let empty_path = dir.join("p_empty.parquet");
+    write_parquet_file(
+        &empty_path,
+        &empty_schema,
+        &[RowVector::empty(Arc::clone(&empty_schema))],
+        8,
+    )
+    .unwrap();
+
+    // Persistent 4-worker normal cluster + 4-worker tight-spill cluster with isolated per-worker
+    // spill directories so every seed checks zero reserved bytes and zero orphan spill files.
+    let spawn_cluster = |prefix: &str, worker_cfg: &ExecutionConfig| {
+        let mut nodes = Vec::with_capacity(4);
+        let mut spill_dirs = Vec::with_capacity(4);
+        for idx in 0..4 {
+            let sdir = dir.join(format!("{prefix}_spill_{idx}"));
+            std::fs::create_dir_all(&sdir).unwrap();
+            let storage = io_storage_provider_with_spill_dir(Some(sdir.clone()));
+            let node =
+                WorkerNode::start_with_storage("127.0.0.1:0", worker_cfg.clone(), storage).unwrap();
+            nodes.push(node);
+            spill_dirs.push(sdir);
+        }
+        (nodes, spill_dirs)
+    };
+
+    let normal_worker_cfg = ExecutionConfig::default().with_num_drivers(2);
+    let mut spill_worker_cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_memory_limit_bytes(Some(512 * 1024));
+    spill_worker_cfg.shuffle_force_spill = true;
+    let (mut normal_workers, normal_spill_dirs) = spawn_cluster("normal", &normal_worker_cfg);
+    let (mut spill_workers, spill_dirs) = spawn_cluster("tight", &spill_worker_cfg);
+
+    let mut local_ref = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    local_ref
+        .register_parquet("p_fact", fact_paths.clone())
+        .unwrap();
+    local_ref
+        .register_parquet("p_dim", dim_paths.clone())
+        .unwrap();
+    local_ref.register_table("m_small", Arc::clone(&mem_source));
+    local_ref
+        .register_parquet("p_empty", vec![empty_path.clone()])
+        .unwrap();
+
+    let mut oracle_verified = 0u64;
+    let mut local_verified = 0u64;
+    let mut spill_seeds = 0u64;
+
+    for offset in 0..seeds {
+        let seed = start_seed.wrapping_add(offset);
+        let mut rng = F6Rng::new(seed);
+        let (family, sql, ordered) = f6_build_query(&mut rng);
+        let worker_count = [2usize, 3, 4][rng.gen_range(3)];
+        let broadcast_threshold = [0u64, 512, 64 * 1024, 16 * 1024 * 1024][rng.gen_range(4)];
+        let morsel_size = [2usize, 5, 7, 13, 17][rng.gen_range(5)];
+        let batch_size = [3usize, 7, 17, 64][rng.gen_range(4)];
+        let pipeline_overlap = rng.gen_bool(50);
+        let aqe_target = [1u64, 512, 65_536][rng.gen_range(3)];
+        let use_tight_spill = rng.gen_bool(35);
+        if use_tight_spill {
+            spill_seeds += 1;
+        }
+
+        let replay = format!(
+            "replay=GOOSE_DIST_FUZZ_SEED={seed} GOOSE_DIST_FUZZ_SEEDS=1 cargo test --locked \
+             -p goose-test-utils --test distributed_parity_tests \
+             f6_distributed_stage_topology_and_runtime_filter_differential_fuzzer -- --exact --nocapture\n\
+             family={family} workers={worker_count} broadcast={broadcast_threshold} \
+             morsel={morsel_size} batch={batch_size} overlap={pipeline_overlap} \
+             aqe={aqe_target} tight_spill={use_tight_spill}\nsql={sql}"
+        );
+
+        let bound = local_ref
+            .query_logical_plan(&sql)
+            .unwrap_or_else(|e| panic!("{replay}\nfailed to bind SQL: {e:?}"));
+
+        // Golden single-node reference: prefer unoptimized row-wise `eval_oracle` whenever
+        // supported, falling back to single-driver local execution for constructs like recursive
+        // CTEs or PIVOT/UNPIVOT not modeled in the row-wise interpreter.
+        let expected_rows = match eval_oracle(&bound, &local_ref) {
+            Ok(rows) => {
+                oracle_verified += 1;
+                rows
+            }
+            Err(_) => {
+                local_verified += 1;
+                let batches = local_ref
+                    .fixture_query(&sql)
+                    .unwrap_or_else(|e| panic!("{replay}\nlocal fixture_query failed: {e:?}"))
+                    .collect()
+                    .unwrap_or_else(|e| panic!("{replay}\nlocal collect failed: {e:?}"));
+                f6_collect_rows(&batches)
+            }
+        };
+
+        let (active_workers, active_spill_dirs): (&[WorkerNode], &[std::path::PathBuf]) =
+            if use_tight_spill {
+                (&spill_workers[..worker_count], &spill_dirs[..worker_count])
+            } else {
+                (
+                    &normal_workers[..worker_count],
+                    &normal_spill_dirs[..worker_count],
+                )
+            };
+        let addrs: Vec<String> = active_workers.iter().map(WorkerNode::addr).collect();
+
+        let mut dist_cfg = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_execution_mode(ExecutionMode::DistributedTcp {
+                worker_addrs: addrs,
+            });
+        dist_cfg.broadcast_threshold_bytes = broadcast_threshold;
+        dist_cfg.morsel_size = morsel_size;
+        dist_cfg.batch_size = batch_size;
+        dist_cfg.pipeline_overlap_enabled = pipeline_overlap;
+        dist_cfg.aqe_target_stage_bytes_per_worker = aqe_target;
+        if use_tight_spill {
+            dist_cfg.remote_stage_memory_limit_bytes = Some(512 * 1024);
+            dist_cfg.shuffle_force_spill = true;
+        }
+
+        let mut dist_ctx = SessionContext::with_config(dist_cfg);
+        for (name, source) in local_ref.catalog() {
+            dist_ctx.register_table(name, source.clone());
+        }
+
+        let dist_res = dist_ctx.fixture_query(&sql).and_then(|res| res.collect());
+        match dist_res {
+            Ok(dist_batches) => {
+                let actual_rows = f6_collect_rows(&dist_batches);
+                f6_compare_rows(&expected_rows, &actual_rows, ordered).unwrap_or_else(|err| {
+                    panic!(
+                        "{replay}\ndistributed result mismatch vs single-node golden oracle: {err}"
+                    )
+                });
+            }
+            Err(err) if use_tight_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                // Tight-memory spill OOM is acceptable; still assert zero worker leaks below.
+            }
+            Err(err) => panic!("{replay}\ndistributed execution failed: {err:?}"),
+        }
+
+        // Allow asynchronous `ClearJob` TCP cleanup RPCs to land, then assert zero active tasks,
+        // zero reserved bytes (root + shuffle pools), and zero orphan spill files.
+        let mut settled = false;
+        for _ in 0..5_000 {
+            let clean = active_workers
+                .iter()
+                .zip(active_spill_dirs.iter())
+                .all(|(w, sdir)| {
+                    w.active_tasks() == 0
+                        && w.memory_reserved_bytes() == 0
+                        && w.partition_store().reserved_bytes() == 0
+                        && f6_count_files(sdir) == 0
+                });
+            if clean {
+                settled = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if !settled {
+            for (idx, (w, sdir)) in active_workers
+                .iter()
+                .zip(active_spill_dirs.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    w.active_tasks(),
+                    0,
+                    "{replay}\nworker {idx} leaked active_tasks={}",
+                    w.active_tasks()
+                );
+                assert_eq!(
+                    w.memory_reserved_bytes(),
+                    0,
+                    "{replay}\nworker {idx} leaked root memory_reserved_bytes={}",
+                    w.memory_reserved_bytes()
+                );
+                assert_eq!(
+                    w.partition_store().reserved_bytes(),
+                    0,
+                    "{replay}\nworker {idx} leaked shuffle reserved_bytes={}",
+                    w.partition_store().reserved_bytes()
+                );
+                assert_eq!(
+                    f6_count_files(sdir),
+                    0,
+                    "{replay}\nworker {idx} left {} orphan spill files in {:?}",
+                    f6_count_files(sdir),
+                    sdir
+                );
+            }
+        }
+    }
+
+    for w in &mut normal_workers {
+        w.stop();
+    }
+    for w in &mut spill_workers {
+        w.stop();
+    }
+
+    eprintln!(
+        "[F6 summary] seeds={seeds} oracle_verified={oracle_verified} local_verified={local_verified} tight_spill_seeds={spill_seeds}"
+    );
+}
+
+#[test]
+fn shuffle_direct_chunk_concurrent_slot_contention_regression_1129() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    use goose_exec::MemoryPool;
+    use goose_exec::distributed::partition_store::ShufflePartitionStore;
+    use goose_exec::distributed::shuffle_reservoir::ShuffleReservoirConfig;
+    use goose_io::spill::DiskSpillRuntime;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spill: Arc<dyn goose_vector::SpillRuntime> =
+        Arc::new(DiskSpillRuntime::new(tmp.path().join("spill")));
+    let reservoir_cfg = ShuffleReservoirConfig::with_limits(512 * 1024, u64::MAX, 1, 1);
+    let store = ShufflePartitionStore::with_reservoir_config(
+        MemoryPool::new(512 * 1024),
+        true,
+        reservoir_cfg,
+    );
+    let writer = Arc::new(
+        store
+            .begin_attempt(1129, 0, 0, 8, Some(spill), Arc::new(AtomicBool::new(false)))
+            .expect("open force-spill attempt writer"),
+    );
+
+    let threads = 8usize;
+    let chunks_per_thread = 64usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let writer = Arc::clone(&writer);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let payload = Arc::new(vec![(tid as u8).wrapping_add(1); 2048]);
+            barrier.wait();
+            for seq in 0..chunks_per_thread {
+                writer
+                    .append_wire((seq % 8) as u16, Arc::clone(&payload))
+                    .unwrap_or_else(|err| {
+                        panic!("concurrent direct spill chunk failed (tid={tid}, seq={seq}): {err}")
+                    });
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("writer thread panicked");
+    }
+    drop(writer);
+    store.clear_job(1129);
+    assert_eq!(store.reserved_bytes(), 0);
+}

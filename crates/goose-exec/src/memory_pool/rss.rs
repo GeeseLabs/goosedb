@@ -181,6 +181,21 @@ impl MemoryPool {
         };
 
         if rss.saturating_add(bytes) <= redline {
+            // When an explicit query `memory_limit` is smaller than the host redline (e.g.
+            // `2 GiB` on a 128 GiB machine), freed spill/hash-table pages can linger in allocator
+            // arenas and inflate `VmHWM` past `1.5x memory_limit`. Proactively return dirty pages
+            // to the OS once RSS crosses `1.25x memory_limit` without rejecting the query.
+            let query_purge_threshold = self.limit_bytes.saturating_add(self.limit_bytes / 4);
+            if query_purge_threshold < redline
+                && rss > query_purge_threshold
+                && ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS)
+                && let Some(after_purge) = ctx.process_rss_bytes()
+            {
+                self.rss_sample.record_sample(after_purge, release_epoch);
+                self.rss_sample
+                    .last_rss_sample_ns
+                    .store(ctx.monotonic_ns(), Ordering::Release);
+            }
             if rss < redline / 4 * 3 && self.rss_pressure_active.0.load(Ordering::Relaxed) {
                 self.rss_pressure_active.0.store(false, Ordering::Release);
             }

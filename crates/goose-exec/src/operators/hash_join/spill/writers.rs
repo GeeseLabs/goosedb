@@ -125,8 +125,8 @@ impl StagedSpillPartition {
     }
 
     /// Staging is opportunistic: it borrows up to `limit / 8` across all partitions
-    /// while leaving at least a quarter of the query pool free, so radix slices coalesce
-    /// into full frames during spills without crowding out operator state.
+    /// while leaving a quarter of the query pool free, so a join under pressure
+    /// falls back to writing each partition slice directly.
     fn has_staging_headroom(&self, bytes: usize) -> bool {
         self.reservation.pool().is_none_or(|pool| {
             !pool.is_bounded()
@@ -422,8 +422,11 @@ impl GracePartitionWriters {
                 step.min(batch.num_rows - start)
             };
             if let Some(pool) = pool {
-                // Leave room for sibling writers and the next scan morsel.
+                // Leave room for sibling writers and the next scan morsel, while crediting
+                // the caller's already-reserved `base` permit so full-pool spill transitions
+                // slice in vectorized chunks rather than collapsing to 1 row at a time.
                 let budget = (pool.available_bytes() / self.drivers.saturating_add(2))
+                    .saturating_add(base)
                     .max(self.min_slice_scratch());
                 let per_row = size_of::<u64>() + size_of::<u32>() * (1 + usize::from(broadcast));
                 let rows = budget.saturating_sub(partition_scratch(0, parts)) / per_row;

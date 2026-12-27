@@ -214,7 +214,10 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 PipelineSource::Grace { .. },
                 PipelineSinkKind::Pull(_)
                 | PipelineSinkKind::GracePartition(_)
-                | PipelineSinkKind::SpillBoundary,
+                | PipelineSinkKind::SpillBoundary
+                | PipelineSinkKind::HashAggStreamingPartial(..)
+                | PipelineSinkKind::HashAgg(_, Some(_))
+                | PipelineSinkKind::FusedPrimitives(_, Some(_)),
             ) => {}
             (PipelineSource::Grace { .. }, _) => source = seal_pipeline_output(source, ctx)?,
             (PipelineSource::Union(..), _)
@@ -502,6 +505,16 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             )?;
             let retry = retry.into_inner();
             if !retry.is_empty() {
+                if bounded && sink_kind.can_flush_memory() {
+                    for sink in &mut sinks {
+                        match sink {
+                            DriverSink::HashAggStreamingPartial(agg) => agg.flush_groups(ctx)?,
+                            DriverSink::HashAgg(agg) => agg.flush_memory()?,
+                            DriverSink::FusedPrimitives(agg) => agg.flush_memory()?,
+                            _ => {}
+                        }
+                    }
+                }
                 let sink = &mut sinks[0];
                 emit_after_drivers(&sink_kind, || {
                     let mut scratches: Vec<_> =

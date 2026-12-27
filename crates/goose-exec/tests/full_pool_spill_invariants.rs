@@ -2928,3 +2928,223 @@ fn f4_exec_reservation_fault_and_morsel_spill_fuzzer() {
         );
     }
 }
+
+#[test]
+fn spilled_grace_join_to_agg_streams_without_spill_boundary_and_coalesces_frames_regression_1104() {
+    use goose_exec::test_utils::memory_pool::MemoryReservation;
+    use goose_exec::test_utils::metrics::OperatorMetrics;
+    use goose_exec::test_utils::operators::hash_join::spill::GracePartitionWriters;
+
+    fn count_files(dir: &std::path::Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        let mut total = 0usize;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    total += count_files(&p);
+                } else {
+                    total += 1;
+                }
+            }
+        }
+        total
+    }
+
+    // 1. Verify GraceJoin -> spillable HashAgg streams directly without writing redundant
+    //    `SpillBoundary` files, preserves exact oracle output, and leaves zero leaks/orphans.
+    let left_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("grp", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("lpad", DataType::Utf8, false).with_id(goose_ir::next_column_id()),
+    ]);
+    let right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("rval", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("rpad", DataType::Utf8, false).with_id(goose_ir::next_column_id()),
+    ]);
+
+    let l_rows = 12_000usize;
+    let r_rows = 8_000usize;
+    let l_ks: Vec<_> = (0..l_rows as i64)
+        .map(|i| ScalarValue::Int64(i % 6_000))
+        .collect();
+    let l_grps: Vec<_> = (0..l_rows as i64)
+        .map(|i| ScalarValue::Int64(i % 25))
+        .collect();
+    let l_pads: Vec<_> = (0..l_rows)
+        .map(|i| ScalarValue::Utf8(format!("left-payload-{i:06}-{}", "x".repeat(48))))
+        .collect();
+    let left_batch = RowVector::new(
+        Arc::new(left_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &l_ks).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &l_grps).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &l_pads).unwrap(),
+        ],
+    )
+    .expect("left batch");
+
+    let r_ks: Vec<_> = (0..r_rows as i64)
+        .map(|i| ScalarValue::Int64((i * 3) % 6_000))
+        .collect();
+    let r_vals: Vec<_> = (0..r_rows as i64)
+        .map(|i| ScalarValue::Int64((i % 100) + 1))
+        .collect();
+    let r_pads: Vec<_> = (0..r_rows)
+        .map(|i| ScalarValue::Utf8(format!("right-payload-{i:06}-{}", "y".repeat(48))))
+        .collect();
+    let right_batch = RowVector::new(
+        Arc::new(right_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &r_ks).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &r_vals).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &r_pads).unwrap(),
+        ],
+    )
+    .expect("right batch");
+
+    let mut catalog = HashMap::new();
+    catalog.insert(
+        "fact_l".to_string(),
+        Arc::new(MemoryTableSource::new(
+            "fact_l",
+            left_schema.clone(),
+            vec![left_batch],
+        )) as Arc<dyn TableSource>,
+    );
+    catalog.insert(
+        "dim_r".to_string(),
+        Arc::new(MemoryTableSource::new(
+            "dim_r",
+            right_schema.clone(),
+            vec![right_batch],
+        )) as Arc<dyn TableSource>,
+    );
+
+    let join_schema = left_schema.merge(&right_schema);
+    let agg_schema = Schema::new(vec![
+        left_schema.field(1).clone(),
+        Field::new("sum_rval", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+    ]);
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::HashJoin {
+            left: Box::new(scan("fact_l", &left_schema)),
+            right: Box::new(scan("dim_r", &right_schema)),
+            on: vec![(
+                col_ref(left_schema.field(0)),
+                col_ref(right_schema.field(0)),
+            )],
+            join_type: JoinType::Inner,
+            filter: None,
+            schema: join_schema,
+            output_projection: None,
+            null_equals_null: vec![false],
+            build_side: goose_exec::planner::BuildSide::Right,
+        }),
+        group_exprs: vec![col_ref(left_schema.field(1))],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col_ref(right_schema.field(1))],
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        }],
+        mode: HashAggMode::Single,
+        schema: agg_schema,
+        default_groups: vec![],
+        default_key_positions: vec![],
+    };
+
+    let oracle_cfg = ExecutionConfig::default().with_num_drivers(2);
+    let oracle_ctx = ExecutionContext::local(&oracle_cfg, &catalog);
+    let (oracle_batches, _) =
+        execute_physical_plan(&plan, &oracle_ctx).expect("unconstrained oracle");
+    let expected = collect_rows(&oracle_batches);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spill_dir = tmp.path().join("spill_1104");
+    let spill = Arc::new(DiskSpillRuntime::new(spill_dir.clone()));
+    let pool = MemoryPool::new(512 * 1024);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_batch_size(512)
+        .with_morsel_size(1024);
+    let spill_ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill) as Arc<dyn SpillRuntime>);
+    let (actual_batches, _) =
+        execute_physical_plan(&plan, &spill_ctx).expect("spilled Grace->HashAgg");
+    let actual = collect_rows(&actual_batches);
+    compare_rows(&expected, &actual, &ResultPolicy::unordered())
+        .expect("spilled Grace->HashAgg parity mismatch");
+    assert_eq!(pool.reserved_bytes(), 0, "MemoryPool reservation leak");
+    assert!(
+        spill.bytes_spilled() > 0,
+        "expected Grace join to spill under 512 KiB pool"
+    );
+    // 64 build + 64 probe = at most 128 Grace partition files; zero extra `SpillBoundary` files.
+    assert!(
+        spill.files_created() <= 128,
+        "expected direct Grace->HashAgg streaming without extra SpillBoundary files, got {} files",
+        spill.files_created()
+    );
+    drop(spill_ctx);
+    drop(spill);
+    assert_eq!(count_files(&spill_dir), 0, "orphan spill files remained");
+
+    // 2. Verify `GracePartitionWriters` coalesces slices under tight pool headroom (>= limit/16)
+    //    rather than collapsing to 1-row frames per slice.
+    let writer_tmp = tempfile::tempdir().expect("writer tempdir");
+    let writer_spill: Arc<dyn SpillRuntime> =
+        Arc::new(DiskSpillRuntime::new(writer_tmp.path().join("w")));
+    let w_pool = MemoryPool::new(2 * 1024 * 1024);
+    // Occupy 60% of the pool (leaving > 1/4 staging headroom) and verify radix slices coalesce
+    // into full frames without leaking reservations.
+    let mut blocker = MemoryReservation::new(Some(Arc::clone(&w_pool)), "Blocker");
+    blocker
+        .try_grow(1200 * 1024)
+        .expect("reserve 60% of 2 MiB pool");
+    let writers = GracePartitionWriters::new(
+        "coalesce_1104",
+        vec![col_ref(left_schema.field(0))],
+        writer_spill,
+        OperatorMetrics::new_arc(),
+        0,
+        16,
+    )
+    .with_memory_pool(Some(Arc::clone(&w_pool)))
+    .with_drivers(2);
+    let grp_col: Vec<_> = (0..1024i64).map(ScalarValue::Int64).collect();
+    let pad_col = vec![ScalarValue::Utf8("pad".to_string()); 1024];
+    for chunk in 0..8usize {
+        let base = (chunk * 1024) as i64;
+        let k_col: Vec<_> = (base..base + 1024).map(ScalarValue::Int64).collect();
+        let b = RowVector::new(
+            Arc::new(left_schema.clone()),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &k_col).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &grp_col).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &pad_col).unwrap(),
+            ],
+        )
+        .expect("chunk");
+        writers.write_batch(b).expect("write chunk");
+    }
+    let readers = writers.finish().expect("finish writers");
+    let total_frames: usize = readers.iter().flatten().map(|r| r.num_batches()).sum();
+    // 8 batches * 16 partitions = 128 uncoalesced slices; with staging headroom active above
+    // the 1/4 pool threshold, frames coalesce dramatically (< 64 frames total).
+    assert!(
+        total_frames < 64,
+        "expected coalesced spill frames under 60%-occupied pool, got {total_frames} frames"
+    );
+    drop(readers);
+    drop(blocker);
+    assert_eq!(w_pool.reserved_bytes(), 0);
+}
