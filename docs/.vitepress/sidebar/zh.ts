@@ -62,6 +62,15 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       ],
     },
     {
+      text: '湖仓方案与组合实践',
+      items: [
+        { text: '实时 CDC 入湖与增量物化服务', link: '/zh/guide/recipes/cdc-to-serving' },
+        { text: '多租户权限治理、行列脱敏与跨集群共享', link: '/zh/guide/recipes/governance-and-sharing' },
+        { text: '幂等写入、外部调度与弹性成本控制', link: '/zh/guide/recipes/idempotent-pipelines' },
+        { text: 'BI、Notebook、AI Agent 接入与 7×24 免停机维护', link: '/zh/guide/recipes/bi-agents-and-maintenance' },
+      ],
+    },
+    {
       text: '嵌入与 SDK',
       items: [
         { text: 'Python (pygoose)', link: '/zh/guide/embed/python' },
