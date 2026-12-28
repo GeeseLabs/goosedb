@@ -115,10 +115,12 @@ if [ "$ready" -ne 1 ]; then
   exit 1
 fi
 
-"$GOOSE" worker --id worker-1 --join "http://127.0.0.1:${PORT}" --scratch-dir "$WORK_DIR/w1-scratch" --threads 2 \
+"$GOOSE" worker --id worker-1 --join "http://127.0.0.1:${PORT}" --scratch-dir "$WORK_DIR/w1-scratch" \
+  --grant "r:${WORK_DIR}/sales" --threads 2 \
   >"$WORK_DIR/w1.log" 2>&1 &
 PIDS+=($!)
-"$GOOSE" worker --id worker-2 --join "http://127.0.0.1:${PORT}" --scratch-dir "$WORK_DIR/w2-scratch" --threads 2 \
+"$GOOSE" worker --id worker-2 --join "http://127.0.0.1:${PORT}" --scratch-dir "$WORK_DIR/w2-scratch" \
+  --grant "r:${WORK_DIR}/sales" --threads 2 \
   >"$WORK_DIR/w2.log" 2>&1 &
 PIDS+=($!)
 

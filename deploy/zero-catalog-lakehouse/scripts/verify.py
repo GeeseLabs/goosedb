@@ -376,8 +376,14 @@ class Stack:
         sql = self.fault("cat", "/race-ok")
         assert (
             (sql.startswith("INSERT INTO ") or sql.startswith("CREATE OR REPLACE TABLE "))
-            and f"'expected_snapshot_id' = '{base}'" in sql
-            and "'summary.gooseflow.refresh_mode' = 'incremental" in sql
+            and (
+                f"'expected_version' = '{base}'" in sql
+                or f"'expected_snapshot_id' = '{base}'" in sql
+            )
+            and (
+                "'commit.gooseflow.refresh_mode' = 'incremental" in sql
+                or "'summary.gooseflow.refresh_mode' = 'incremental" in sql
+            )
         ), f"base={base} sql={sql!r}"
         self.fault("rm", "/race")
         self.exact(8, 3000109601)

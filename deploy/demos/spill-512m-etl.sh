@@ -96,20 +96,41 @@ COPY (
 "
 
 TIME_OUT="$WORK_DIR/time.txt"
+BSD_TIME_OUT="$WORK_DIR/bsd_time.txt"
 PROFILE_OUT="$WORK_DIR/profile.log"
-if [ -x /usr/bin/time ]; then
+ETL_CMD=(
+  "$GOOSE" sql --no-workspace
+  --memory-limit "$MEMORY_LIMIT"
+  --scratch-dir "$WORK_DIR/scratch"
+  --perf --timing
+  -c "$ETL_SQL"
+)
+if [ -x /usr/bin/time ] && /usr/bin/time -f "%e" -o "$TIME_OUT" true >/dev/null 2>&1; then
+  rm -f "$TIME_OUT"
   /usr/bin/time -f "wall_sec=%e peak_rss_kb=%M" -o "$TIME_OUT" \
-    "$GOOSE" sql --no-workspace \
-      --memory-limit "$MEMORY_LIMIT" \
-      --scratch-dir "$WORK_DIR/scratch" \
-      --perf --timing \
-      -c "$ETL_SQL" 2>&1 | tee "$PROFILE_OUT"
+    "${ETL_CMD[@]}" 2>&1 | tee "$PROFILE_OUT"
+elif [ -x /usr/bin/time ] && /usr/bin/time -l -o "$BSD_TIME_OUT" true >/dev/null 2>&1; then
+  rm -f "$BSD_TIME_OUT"
+  /usr/bin/time -l -o "$BSD_TIME_OUT" \
+    "${ETL_CMD[@]}" 2>&1 | tee "$PROFILE_OUT"
+  rss_div=1
+  if [ "$(uname -s)" = "Darwin" ]; then
+    rss_div=1024
+  fi
+  awk -v div="$rss_div" '
+    $2 == "real" { wall = $1 }
+    /maximum resident set size/ { rss_kb = $1 / div }
+    END {
+      if (wall != "" && rss_kb != "") {
+        printf "wall_sec=%s peak_rss_kb=%.0f\n", wall, rss_kb
+      }
+    }
+  ' "$BSD_TIME_OUT" > "$TIME_OUT"
+  if [ ! -s "$TIME_OUT" ]; then
+    rm -f "$TIME_OUT"
+  fi
 else
-  "$GOOSE" sql --no-workspace \
-    --memory-limit "$MEMORY_LIMIT" \
-    --scratch-dir "$WORK_DIR/scratch" \
-    --perf --timing \
-    -c "$ETL_SQL" 2>&1 | tee "$PROFILE_OUT"
+  "${ETL_CMD[@]}" 2>&1 | tee "$PROFILE_OUT"
 fi
 
 echo
