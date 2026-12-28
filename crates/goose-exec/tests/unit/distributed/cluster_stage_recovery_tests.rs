@@ -658,3 +658,101 @@ fn worker_read_error_does_not_overwrite_prior_exchange_write_error() {
         final_err.message
     );
 }
+
+#[test]
+fn worker_loss_recovery_outlives_slow_health_probe_beyond_write_retry_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use crate::distributed::protocol::WireMessage;
+
+    struct StepClock(Arc<AtomicU64>);
+    impl goose_ir::runtime::Clock for StepClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    let clock_ns = Arc::new(AtomicU64::new(1_000_000_000));
+    let host = goose_ir::GlobalContext::builder_from_host()
+        .monotonic_clock(Arc::new(StepClock(Arc::clone(&clock_ns))))
+        .build();
+    let _host = host.enter();
+
+    let probed = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lost_addr = socket.local_addr().unwrap().to_string();
+    let listener =
+        crate::distributed::transport::start_listener(socket, Arc::clone(&shutdown), false, {
+            let clock_ns = Arc::clone(&clock_ns);
+            let probed = Arc::clone(&probed);
+            move |message| match message {
+                WireMessage::OpenJob { .. } | WireMessage::ClearJob { .. } => WireMessage::Ack,
+                WireMessage::Ping { .. } => {
+                    // Simulate a 4-second ARP/TCP probe timeout (> FRAGMENT_RETRY_WINDOW = 3s)
+                    // against a killed container or terminated cloud worker.
+                    clock_ns.fetch_add(4_000_000_000, Ordering::AcqRel);
+                    probed.store(true, Ordering::Release);
+                    WireMessage::Error {
+                        code: goose_ir::ErrorCode::Transport,
+                        message: "No route to host".into(),
+                        report: None,
+                    }
+                }
+                WireMessage::RunStage { .. } => WireMessage::Error {
+                    code: goose_ir::ErrorCode::Transport,
+                    message: "worker vanished mid-stage".into(),
+                    report: None,
+                },
+                _ => WireMessage::Ack,
+            }
+        })
+        .unwrap();
+
+    let healthy = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let healthy_addr = healthy.addr();
+    let mut cfg =
+        ExecutionConfig::default().with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec![lost_addr.clone(), healthy_addr.clone()],
+        });
+    cfg.stage_execution_mode = goose_ir::StageExecutionMode::Batch;
+    cfg.pipeline_overlap_enabled = false;
+    cfg.query_deadline = goose_vector::QueryDeadline::after_ms(Some(60_000));
+
+    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let _budget_scope = budget.enter();
+    let (rows, _) = goose_exec::Coordinator::default()
+        .execute_plan_with_stage_membership(
+            &root_pair(),
+            &cfg,
+            &Default::default(),
+            None,
+            None,
+            None,
+        )
+        .expect("worker-loss recovery must survive health probes slower than 3s");
+
+    assert!(probed.load(Ordering::Acquire));
+    assert_eq!(rows.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+    assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+    let attempts = budget.fragment_attempts();
+    assert!(
+        attempts
+            .iter()
+            .any(|a| !a.committed && a.worker == lost_addr),
+        "initial attempt must have failed on lost worker: {attempts:?}"
+    );
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a.committed && a.replay && a.worker == healthy_addr),
+        "replacement attempt must succeed on survivor after slow probe: {attempts:?}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    listener.thread().unpark();
+    listener.join().unwrap();
+}

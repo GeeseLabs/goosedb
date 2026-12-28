@@ -50,6 +50,8 @@ use crate::metrics::SpeculationCounters;
 use crate::planner::PhysicalPlan;
 
 // Allow two replacements. Only recovery, never the initial scan, spends this budget.
+// `FRAGMENT_RETRY_WINDOW` bounds stalled object-store exchange write replacements without
+// truncating worker-loss health probes or multi-second stage recovery.
 const MAX_FRAGMENT_ATTEMPTS: usize = 3;
 const FRAGMENT_RETRY_WINDOW: Duration = Duration::from_secs(3);
 const CANCEL_ATTEMPT_WAIT: Duration = Duration::from_secs(1);
@@ -946,7 +948,7 @@ impl<'a> StageRoster<'a> {
         let mut tried = HashSet::new();
         let mut failures = FragmentFailures::default();
         let _query = env.config.query_deadline.enter();
-        let mut recovery = None;
+        let mut write_retry_window = None;
         let expired = || QueryDeadline::current().remaining_ms() == Some(0);
         let mut read_views = HashSet::new();
         for number in 1..=MAX_FRAGMENT_ATTEMPTS {
@@ -954,7 +956,7 @@ impl<'a> StageRoster<'a> {
             if launch.entrant.is_some_and(Entrant::stopped) {
                 return Err(superseded());
             }
-            if recovery.is_some() && expired() {
+            if number > 1 && expired() {
                 break;
             }
             // A prepared stage can only use the generation that owns its live inbox.
@@ -1012,7 +1014,7 @@ impl<'a> StageRoster<'a> {
                         .or_else(|| env.stages.auto_shuffle_spec.clone());
                 }
             }
-            if recovery.is_some() {
+            if number > 1 {
                 if expired() {
                     break;
                 }
@@ -1034,7 +1036,7 @@ impl<'a> StageRoster<'a> {
                 Launch {
                     kind: if replay {
                         LaunchKind::Replay
-                    } else if recovery.is_some() {
+                    } else if number > 1 {
                         LaunchKind::Retry
                     } else {
                         LaunchKind::Initial
@@ -1046,8 +1048,8 @@ impl<'a> StageRoster<'a> {
                 Ok(response) => return Ok((addr, instance, response)),
                 Err(e)
                     if e.code == ErrorCode::Cancelled
-                        && recovery.is_some()
-                        && (object_write || expired()) =>
+                        && number > 1
+                        && ((object_write && write_retry_window.is_some()) || expired()) =>
                 {
                     break;
                 }
@@ -1072,12 +1074,11 @@ impl<'a> StageRoster<'a> {
                     if number == MAX_FRAGMENT_ATTEMPTS {
                         break;
                     }
-                    // Share the deadline across probes, input repairs and replacement RPCs.
-                    recovery.get_or_insert_with(|| {
-                        QueryDeadline::after_ms(Some(FRAGMENT_RETRY_WINDOW.as_millis() as u64))
-                            .enter()
-                    });
                     if reported_write {
+                        write_retry_window.get_or_insert_with(|| {
+                            QueryDeadline::after_ms(Some(FRAGMENT_RETRY_WINDOW.as_millis() as u64))
+                                .enter()
+                        });
                         tried.insert(addr);
                         continue;
                     }
