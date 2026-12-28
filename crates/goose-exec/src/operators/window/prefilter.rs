@@ -23,15 +23,15 @@ use std::sync::atomic::Ordering::Relaxed;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::super::hash_agg::table::KeyColReader;
 use super::super::ordering::comparator;
-use super::PackedCol;
+use super::super::sort::radix::KeyLayout;
 use super::WindowKeys;
 use super::keys;
 use super::partition_sort::OrderPartitionOpts;
@@ -45,6 +45,15 @@ use crate::pool::MorselThreadPool;
 
 pub(super) fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
     keys.iter()
+        .map(|key| super::super::sort::count_fallible_ops(key, schema))
+        .sum::<usize>()
+        > 1
+}
+
+fn competing_rank_keys(expr: &WindowExpr, schema: &Schema) -> bool {
+    expr.partition_by
+        .iter()
+        .chain(expr.order_by.iter().map(|s| &s.expr))
         .map(|key| super::super::sort::count_fallible_ops(key, schema))
         .sum::<usize>()
         > 1
@@ -81,9 +90,7 @@ impl RankPrefix {
     ) -> exn::Result<RowVector, ExecError> {
         debug_assert!(batch.selection.is_none());
         let first = &self.exprs[0];
-        if batch.num_rows <= self.limit
-            || competing_partition_keys(&first.partition_by, &batch.schema)
-        {
+        if batch.num_rows <= self.limit || competing_rank_keys(first, &batch.schema) {
             return Ok(batch);
         }
         let candidates = prefilter_with_keys(
@@ -116,179 +123,21 @@ impl RankPrefix {
 const MAX_TRACKED_PARTITIONS: usize = 4_096;
 /// Upper bound on memory reserved by one driver's streaming Top-K threshold table (`16 MiB`).
 const MAX_CUTOFF_TABLE_BYTES: usize = 16 << 20;
+/// Maximum normalized order-key width encoded via [`KeyLayout::plan_fixed_nullable`] (covers
+/// nullable `Decimal128` plus secondary fixed-width tie-breakers without heap allocation).
+const ORDER_KEY_MAX_BYTES: usize = 32;
 const UNTRACKED_PARTITION: u32 = u32::MAX;
 
-/// Canonical SQL-order-preserving fixed-width order key (`NULLS FIRST/LAST`, `ASC/DESC`,
-/// signed/unsigned integers, dates, timestamps, floats with `-0.0 == +0.0` & `NaN`, booleans,
-/// and `Decimal128`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OrdKey {
-    null_rank: u8,
-    hi: u64,
-    lo: u64,
-}
-
-enum OrdKeyValues<'a> {
-    Packed(PackedCol<'a>),
-    Decimal128(&'a [i128], bool),
-    Boolean(&'a goose_vector::Bitmap, bool),
-}
-
-struct OrdKeyEncoder<'a> {
-    values: OrdKeyValues<'a>,
-    nulls: Option<&'a goose_vector::Bitmap>,
-    null_key: OrdKey,
-}
-
-impl<'a> OrdKeyEncoder<'a> {
-    fn try_new(col: &'a FlatVector, spec: &SortExpr) -> Option<Self> {
-        let values = if let Some(packed) = PackedCol::from_flat_values(col, spec.asc) {
-            OrdKeyValues::Packed(packed)
-        } else {
-            match col {
-                FlatVector::Decimal128 { values, .. } => {
-                    OrdKeyValues::Decimal128(values.as_slice(), spec.asc)
-                }
-                FlatVector::Boolean { values, .. } => OrdKeyValues::Boolean(values, spec.asc),
-                _ => return None,
-            }
-        };
-        Some(Self {
-            values,
-            nulls: col.nulls(),
-            null_key: OrdKey {
-                null_rank: if spec.nulls_first { 0 } else { 2 },
-                hi: 0,
-                lo: 0,
-            },
-        })
-    }
-
-    #[inline]
-    fn encode(&self, row: usize) -> OrdKey {
-        if self.nulls.is_some_and(|bm| !bm.is_set(row)) {
-            return self.null_key;
-        }
-        let (hi, lo) = match self.values {
-            OrdKeyValues::Packed(packed) => (0, packed.key(row)),
-            OrdKeyValues::Decimal128(slice, asc) => {
-                let ordered = (slice[row] as u128) ^ (1u128 << 127);
-                let u = if asc { ordered } else { !ordered };
-                ((u >> 64) as u64, u as u64)
-            }
-            OrdKeyValues::Boolean(bm, asc) => {
-                let b = u64::from(bm.is_set(row));
-                (0, if asc { b } else { 1 - b })
-            }
-        };
-        OrdKey {
-            null_rank: 1,
-            hi,
-            lo,
-        }
-    }
-}
+type EncodedOrdKey = [u8; ORDER_KEY_MAX_BYTES];
 
 enum CutoffState {
     RowNumber {
-        heap: BinaryHeap<(OrdKey, u64)>,
+        heap: BinaryHeap<(EncodedOrdKey, u64)>,
         last_gen: u64,
         boundary_quota: usize,
     },
-    Rank(BinaryHeap<OrdKey>),
-    DenseRank(BTreeSet<OrdKey>),
-}
-
-enum PartitionIndex {
-    Global(Option<usize>),
-    Int {
-        null_slot: Option<usize>,
-        map: goose_ir::hash::TableMap<i128, usize>,
-    },
-    Bytes {
-        null_slot: Option<usize>,
-        map: goose_ir::hash::TableMap<Box<[u8]>, usize>,
-    },
-}
-
-fn scalar_int_key(col: &FlatVector, row: usize) -> Option<Option<i128>> {
-    if col.nulls().is_some_and(|bm| !bm.is_set(row)) {
-        return Some(None);
-    }
-    Some(Some(match col {
-        FlatVector::Boolean { values, .. } => i128::from(values.is_set(row)),
-        FlatVector::Int8 { values, .. } => i128::from(values[row]),
-        FlatVector::Int16 { values, .. } => i128::from(values[row]),
-        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-            i128::from(values[row])
-        }
-        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-            i128::from(values[row])
-        }
-        FlatVector::UInt8 { values, .. } => i128::from(values[row]),
-        FlatVector::UInt16 { values, .. } => i128::from(values[row]),
-        FlatVector::UInt32 { values, .. } => i128::from(values[row]),
-        FlatVector::UInt64 { values, .. } => i128::from(values[row]),
-        FlatVector::Decimal128 { values, .. } => values[row],
-        FlatVector::Float32 { values, .. } => {
-            i128::from(goose_ir::types::canonical_f32_bits(values[row]))
-        }
-        FlatVector::Float64 { values, .. } => {
-            i128::from(goose_ir::types::canonical_f64_bits(values[row]))
-        }
-        _ => return None,
-    }))
-}
-
-fn supports_multi_key_col(col: &FlatVector) -> bool {
-    matches!(
-        col,
-        FlatVector::Boolean { .. }
-            | FlatVector::Int8 { .. }
-            | FlatVector::Int16 { .. }
-            | FlatVector::Int32 { .. }
-            | FlatVector::Int64 { .. }
-            | FlatVector::UInt8 { .. }
-            | FlatVector::UInt16 { .. }
-            | FlatVector::UInt32 { .. }
-            | FlatVector::UInt64 { .. }
-            | FlatVector::Date32 { .. }
-            | FlatVector::TimestampMicros { .. }
-            | FlatVector::Decimal128 { .. }
-            | FlatVector::Float32 { .. }
-            | FlatVector::Float64 { .. }
-            | FlatVector::Utf8 { .. }
-            | FlatVector::Binary { .. }
-    )
-}
-
-fn encode_multi_key_row(cols: &[FlatVector], row: usize, out: &mut Vec<u8>) {
-    out.clear();
-    for col in cols {
-        if col.nulls().is_some_and(|bm| !bm.is_set(row)) {
-            out.push(0);
-            continue;
-        }
-        out.push(1);
-        match col {
-            FlatVector::Utf8 { views, buffers, .. } => {
-                let bytes = views[row].as_bytes(buffers);
-                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(bytes);
-            }
-            FlatVector::Binary { views, buffers, .. } => {
-                let bytes = views[row].0.as_bytes(buffers);
-                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(bytes);
-            }
-            _ => {
-                let v = scalar_int_key(col, row)
-                    .expect("supported multi-key column")
-                    .expect("non-null checked above");
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
+    Rank(BinaryHeap<EncodedOrdKey>),
+    DenseRank(BTreeSet<EncodedOrdKey>),
 }
 
 /// Per-driver persistent bounded partition Top-K threshold table for streaming
@@ -296,7 +145,8 @@ fn encode_multi_key_row(cols: &[FlatVector], row: usize, out: &mut Vec<u8>) {
 pub struct RankPrefixState {
     prefix: RankPrefix,
     fast_paths: FastPathSwitches,
-    index: Option<PartitionIndex>,
+    order_layout: Option<KeyLayout>,
+    partitions: goose_ir::hash::TableMap<Box<[u8]>, usize>,
     states: Vec<CutoffState>,
     key_buf: Vec<u8>,
     batch_gen: u64,
@@ -319,7 +169,8 @@ impl RankPrefixState {
         Self {
             prefix,
             fast_paths: fast_paths.clone(),
-            index: None,
+            order_layout: None,
+            partitions: Default::default(),
             states: Vec::new(),
             key_buf: Vec::new(),
             batch_gen: 0,
@@ -329,143 +180,48 @@ impl RankPrefixState {
     }
 
     fn try_charge(&mut self, delta: usize) -> bool {
-        if delta == 0 {
-            return true;
-        }
-        if self.reservation.bytes().saturating_add(delta) > self.max_bytes {
-            return false;
-        }
-        self.reservation.try_grow(delta).is_ok()
+        delta == 0
+            || (self.reservation.bytes().saturating_add(delta) <= self.max_bytes
+                && self.reservation.try_grow(delta).is_ok())
     }
 
-    fn new_cutoff_state(&self, single_order_key: bool) -> CutoffState {
-        match self.prefix.function {
-            WindowFunc::RowNumber if single_order_key => CutoffState::RowNumber {
+    fn resolve_partition(
+        &mut self,
+        readers: &[KeyColReader<'_>],
+        row: usize,
+        exact_order: bool,
+    ) -> Option<usize> {
+        self.key_buf.clear();
+        for reader in readers {
+            if !reader.encode_key_bytes(row, &mut self.key_buf) {
+                return None;
+            }
+        }
+        if let Some(&slot) = self.partitions.get(self.key_buf.as_slice()) {
+            return Some(slot);
+        }
+        let charge = size_of::<CutoffState>()
+            .saturating_add(64)
+            .saturating_add(self.key_buf.len());
+        if self.states.len() >= MAX_TRACKED_PARTITIONS || !self.try_charge(charge) {
+            return None;
+        }
+        let slot = self.states.len();
+        let state = match self.prefix.function {
+            WindowFunc::RowNumber if exact_order => CutoffState::RowNumber {
                 heap: BinaryHeap::new(),
                 last_gen: 0,
                 boundary_quota: 0,
             },
             WindowFunc::DenseRank => CutoffState::DenseRank(BTreeSet::new()),
             _ => CutoffState::Rank(BinaryHeap::new()),
-        }
-    }
-
-    fn init_partition_index(&mut self, part_cols: &[FlatVector]) -> bool {
-        if self.index.is_some() {
-            return true;
-        }
-        let idx = match part_cols {
-            [] => PartitionIndex::Global(None),
-            [FlatVector::Utf8 { .. } | FlatVector::Binary { .. }] => PartitionIndex::Bytes {
-                null_slot: None,
-                map: Default::default(),
-            },
-            [single] if supports_multi_key_col(single) => PartitionIndex::Int {
-                null_slot: None,
-                map: Default::default(),
-            },
-            cols if cols.iter().all(supports_multi_key_col) => PartitionIndex::Bytes {
-                null_slot: None,
-                map: Default::default(),
-            },
-            _ => return false,
         };
-        self.index = Some(idx);
-        true
-    }
-
-    fn alloc_slot(&mut self, extra_bytes: usize, single_order_key: bool) -> Option<usize> {
-        if self.states.len() >= MAX_TRACKED_PARTITIONS
-            || !self.try_charge(
-                size_of::<CutoffState>()
-                    .saturating_add(64)
-                    .saturating_add(extra_bytes),
-            )
-        {
-            return None;
-        }
-        let slot = self.states.len();
-        self.states.push(self.new_cutoff_state(single_order_key));
+        self.states.push(state);
+        self.partitions.insert(self.key_buf.as_slice().into(), slot);
         Some(slot)
     }
 
-    fn resolve_partition(
-        &mut self,
-        part_cols: &[FlatVector],
-        row: usize,
-        single_order_key: bool,
-    ) -> Option<usize> {
-        match self.index.as_ref()? {
-            PartitionIndex::Global(Some(slot)) => Some(*slot),
-            PartitionIndex::Global(None) => {
-                let slot = self.alloc_slot(0, single_order_key)?;
-                self.index = Some(PartitionIndex::Global(Some(slot)));
-                Some(slot)
-            }
-            PartitionIndex::Int { null_slot, map } => {
-                let key = scalar_int_key(&part_cols[0], row)?;
-                if let Some(slot) = match key {
-                    None => *null_slot,
-                    Some(v) => map.get(&v).copied(),
-                } {
-                    return Some(slot);
-                }
-                let slot = self.alloc_slot(0, single_order_key)?;
-                if let Some(PartitionIndex::Int { null_slot, map }) = &mut self.index {
-                    match key {
-                        None => *null_slot = Some(slot),
-                        Some(v) => {
-                            map.insert(v, slot);
-                        }
-                    }
-                }
-                Some(slot)
-            }
-            PartitionIndex::Bytes { null_slot, map } if part_cols.len() == 1 => {
-                let col = &part_cols[0];
-                if col.nulls().is_some_and(|bm| !bm.is_set(row)) {
-                    if let Some(slot) = *null_slot {
-                        return Some(slot);
-                    }
-                    let slot = self.alloc_slot(0, single_order_key)?;
-                    if let Some(PartitionIndex::Bytes { null_slot, .. }) = &mut self.index {
-                        *null_slot = Some(slot);
-                    }
-                    return Some(slot);
-                }
-                let slice = match col {
-                    FlatVector::Utf8 { views, buffers, .. } => views[row].as_bytes(buffers),
-                    FlatVector::Binary { views, buffers, .. } => views[row].0.as_bytes(buffers),
-                    _ => return None,
-                };
-                if let Some(&slot) = map.get(slice) {
-                    return Some(slot);
-                }
-                let slot = self.alloc_slot(slice.len(), single_order_key)?;
-                let owned: Box<[u8]> = slice.into();
-                if let Some(PartitionIndex::Bytes { map, .. }) = &mut self.index {
-                    map.insert(owned, slot);
-                }
-                Some(slot)
-            }
-            PartitionIndex::Bytes { .. } => {
-                encode_multi_key_row(part_cols, row, &mut self.key_buf);
-                if let Some(PartitionIndex::Bytes { map, .. }) = &self.index
-                    && let Some(&slot) = map.get(self.key_buf.as_slice())
-                {
-                    return Some(slot);
-                }
-                let slot = self.alloc_slot(self.key_buf.len(), single_order_key)?;
-                let owned: Box<[u8]> = self.key_buf.as_slice().into();
-                if let Some(PartitionIndex::Bytes { map, .. }) = &mut self.index {
-                    map.insert(owned, slot);
-                }
-                Some(slot)
-            }
-        }
-    }
-
-    fn observe_key(&mut self, slot: usize, key: OrdKey, cur_gen: u64) {
+    fn observe_key(&mut self, slot: usize, key: EncodedOrdKey, cur_gen: u64) {
         let k = self.prefix.limit;
         enum Action {
             None,
@@ -475,7 +231,7 @@ impl RankPrefixState {
         let action = match &self.states[slot] {
             CutoffState::RowNumber { heap, .. } => {
                 if heap.len() < k {
-                    Action::Grow(size_of::<(OrdKey, u64)>())
+                    Action::Grow(size_of::<(EncodedOrdKey, u64)>())
                 } else if key < heap.peek().expect("non-empty heap").0 {
                     Action::Replace
                 } else {
@@ -484,7 +240,7 @@ impl RankPrefixState {
             }
             CutoffState::Rank(heap) => {
                 if heap.len() < k {
-                    Action::Grow(size_of::<OrdKey>())
+                    Action::Grow(size_of::<EncodedOrdKey>())
                 } else if key < *heap.peek().expect("non-empty heap") {
                     Action::Replace
                 } else {
@@ -495,7 +251,7 @@ impl RankPrefixState {
                 if set.contains(&key) {
                     Action::None
                 } else if set.len() < k {
-                    Action::Grow(size_of::<OrdKey>() * 2)
+                    Action::Grow(size_of::<EncodedOrdKey>() * 2)
                 } else if key < *set.last().expect("non-empty set") {
                     Action::Replace
                 } else {
@@ -548,69 +304,100 @@ impl RankPrefixState {
         if n == 0 || !self.fast_paths.enabled(FastPath::WindowRankCutoff) {
             return Ok(batch);
         }
-        let (eligible, key_count, single_order_key) = {
+        let (same_spec, competing_fallible, part_count, total_keys) = {
             let first = &self.prefix.exprs[0];
-            let eligible = !first.order_by.is_empty()
+            let same_spec = !first.order_by.is_empty()
                 && self.prefix.exprs.iter().all(|w| {
                     matches!(
                         w.func,
                         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
                     ) && w.partition_by == first.partition_by
                         && w.order_by == first.order_by
-                })
-                && !competing_partition_keys(&first.partition_by, &batch.schema)
-                && first.order_by[1..]
-                    .iter()
-                    .all(|s| super::super::sort::count_fallible_ops(&s.expr, &batch.schema) == 0);
+                });
             (
-                eligible,
-                first.partition_by.len() + 1,
-                first.order_by.len() == 1,
+                same_spec,
+                competing_rank_keys(first, &batch.schema),
+                first.partition_by.len(),
+                first.partition_by.len() + first.order_by.len(),
             )
         };
-        if !eligible {
+        if competing_fallible {
+            return Ok(batch);
+        }
+        if !same_spec {
             return self.prefix.reduce(batch, pool);
         }
 
         let mut eval_scratch = MemoryReservation::new(pool.cloned(), "WindowRankCutoff batch eval");
-        let per_row_scratch = size_of::<u32>() + size_of::<OrdKey>() + size_of::<u32>();
+        let per_row_scratch = size_of::<u32>() + size_of::<EncodedOrdKey>() + size_of::<u32>();
         if eval_scratch
             .try_grow(n.saturating_mul(per_row_scratch))
             .is_err()
         {
             return Ok(batch);
         }
+        let eval_keys = self
+            .order_layout
+            .as_ref()
+            .map_or(total_keys, |l| part_count + l.cols.len());
         let Some(mut keys_flat) = eval_prefix_keys(
             &batch,
             &self.prefix.exprs[0],
             &self.prefix.keys,
-            key_count,
+            eval_keys,
             pool,
             &mut eval_scratch,
         )?
         else {
             return Ok(batch);
         };
-        let order0 = keys_flat.pop().expect("order_by non-empty");
+        let order_cols = keys_flat.split_off(part_count);
         let part_cols = keys_flat;
-        let Some(ord_enc) = OrdKeyEncoder::try_new(&order0, &self.prefix.exprs[0].order_by[0])
-        else {
-            return self.prefix.reduce(batch, pool);
-        };
-        let row_keys: Vec<OrdKey> = (0..n).map(|row| ord_enc.encode(row)).collect();
-        drop(order0);
-        if !self.init_partition_index(&part_cols) {
+        if part_cols
+            .iter()
+            .any(|c| matches!(c, FlatVector::Variant { .. }))
+        {
             return self.prefix.reduce(batch, pool);
         }
+        let layout = match &self.order_layout {
+            Some(existing) => existing.clone(),
+            None => {
+                let Some(planned) = KeyLayout::plan_fixed_nullable(
+                    &order_cols,
+                    &self.prefix.exprs[0].order_by,
+                    ORDER_KEY_MAX_BYTES,
+                ) else {
+                    return self.prefix.reduce(batch, pool);
+                };
+                // Never drop rows before evaluating a fallible trailing order key omitted from the
+                // fixed-width prefix layout.
+                if self.prefix.exprs[0].order_by[planned.cols.len()..]
+                    .iter()
+                    .any(|s| super::super::sort::count_fallible_ops(&s.expr, &batch.schema) > 0)
+                {
+                    return Ok(batch);
+                }
+                self.order_layout = Some(planned.clone());
+                planned
+            }
+        };
+        let mut row_keys = Vec::with_capacity(n);
+        for row in 0..n {
+            let mut key = [0u8; ORDER_KEY_MAX_BYTES];
+            layout.encode_row_bytes(&order_cols, row, &mut key[..layout.total_bytes]);
+            row_keys.push(key);
+        }
+        drop(order_cols);
         self.fast_paths.record(FastPath::WindowRankCutoff);
 
         self.batch_gen = self.batch_gen.wrapping_add(1);
         let cur_gen = self.batch_gen;
         let k = self.prefix.limit;
+        let part_readers: Vec<_> = part_cols.iter().map(KeyColReader::from_flat).collect();
 
         let mut row_parts = Vec::with_capacity(n);
         for (row, &ord_key) in row_keys.iter().enumerate() {
-            if let Some(slot) = self.resolve_partition(&part_cols, row, single_order_key) {
+            if let Some(slot) = self.resolve_partition(&part_readers, row, layout.exact) {
                 row_parts.push(slot as u32);
                 self.observe_key(slot, ord_key, cur_gen);
             } else {
@@ -667,6 +454,7 @@ impl RankPrefixState {
                 kept.push(row as u32);
             }
         }
+        drop(part_readers);
         drop(row_parts);
         drop(row_keys);
         drop(part_cols);

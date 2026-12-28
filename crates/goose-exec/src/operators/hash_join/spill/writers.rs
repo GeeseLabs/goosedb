@@ -57,9 +57,12 @@ const STAGE_BYTES: usize = 512 << 10;
 /// radix slices still merge into multi-kilobyte frames instead of flooding tiny 64-row frames.
 const COMPACT_STAGE_ROWS: usize = 512;
 const COMPACT_STAGE_BYTES: usize = 64 << 10;
-/// Hard cap on the minimum free pool headroom required for compact staging (`min(limit / 64, 4
-/// MiB)`).
-const COMPACT_HEADROOM_CAP_BYTES: usize = 4 << 20;
+/// Minimum bounded pool size (`16 MiB`) before compact staging activates below `limit / 4`
+/// headroom; smaller pools (`1–8 MiB`) strictly preserve `limit / 4` for concurrent scan morsels
+/// since `StagedSpillPartition` is not arbiter-evictable.
+const COMPACT_STAGING_MIN_POOL_BYTES: usize = 16 << 20;
+const COMPACT_HEADROOM_MIN_BYTES: usize = 2 << 20;
+const COMPACT_HEADROOM_MAX_BYTES: usize = 4 << 20;
 /// Minimum vectorized slice width attempted before backing off on genuine `MemoryLimitExceeded`.
 const MIN_VECTORIZED_SLICE_ROWS: usize = 256;
 /// Preferred prepaid slice width (~18 KiB for 64 partitions) reserved when pool capacity permits.
@@ -210,9 +213,10 @@ impl StagedSpillPartition {
     }
 
     /// Staging is opportunistic: it borrows up to `limit / 8` across all partitions
-    /// while leaving a quarter of the query pool free, and falls back to compact
-    /// per-partition staging (`<= 64 KiB`, `512` rows) while at least `min(limit / 64, 4 MiB)`
-    /// remains free so tight-memory spills still coalesce tiny 64-row slices.
+    /// while leaving a quarter of the query pool free, and on large pools (`>= 16 MiB`)
+    /// falls back to compact per-partition staging (`<= 64 KiB`, `512` rows) while at
+    /// least `(limit / 16).clamp(2 MiB, 4 MiB)` remains free so tight-memory spills still
+    /// coalesce tiny 64-row slices without starving concurrent scan morsels.
     fn staging_target(&self, bytes: usize) -> Option<(usize, usize)> {
         let Some(pool) = self.reservation.pool().filter(|p| p.is_bounded()) else {
             return Some((STAGE_ROWS, self.byte_target));
@@ -221,13 +225,16 @@ impl StagedSpillPartition {
         let limit = pool.limit_bytes();
         if remaining >= limit / 4 {
             Some((STAGE_ROWS, self.byte_target))
-        } else {
-            let compact_floor = (limit / 64).min(COMPACT_HEADROOM_CAP_BYTES);
+        } else if limit >= COMPACT_STAGING_MIN_POOL_BYTES {
+            let compact_floor =
+                (limit / 16).clamp(COMPACT_HEADROOM_MIN_BYTES, COMPACT_HEADROOM_MAX_BYTES);
             if remaining >= compact_floor && self.compact_byte_target > 0 {
                 Some((COMPACT_STAGE_ROWS, self.compact_byte_target))
             } else {
                 None
             }
+        } else {
+            None
         }
     }
 

@@ -75,7 +75,7 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
     use goose_exec::MemoryReservation;
     use goose_exec::test_utils::memory_pool::MemoryPoolTestExt;
 
-    let pool = MemoryPool::new(8 << 20);
+    let pool = MemoryPool::new(16 << 20);
     let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
@@ -86,12 +86,12 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
         runtime,
         OperatorMetrics::new_arc(),
         Some(pool.clone()),
-        16 * 2048,
+        96 * 2048,
         8,
     );
 
     let rows_per_batch = 2048usize;
-    for b in 0..16usize {
+    for b in 0..96usize {
         let base = (b * rows_per_batch) as i64;
         let ks: Vec<_> = (base..base + rows_per_batch as i64)
             .map(ScalarValue::Int64)
@@ -126,6 +126,7 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
     blocker.try_grow(fill).unwrap();
     assert_eq!(pool.available_bytes(), 0);
 
+    let parts = writers.writers.len();
     drain_grace_build(&writers, batches, reservation, scratch, 8, &|| Ok(())).unwrap();
     let readers = writers.finish().unwrap();
     let mut total_rows = 0usize;
@@ -136,12 +137,14 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
             total_rows += reader.read_batch(idx).unwrap().num_rows;
         }
     }
-    assert_eq!(total_rows, 16 * rows_per_batch);
-    // Without vectorized slicing and compact staging, 16 * 2048 rows under 0-byte initial
-    // headroom would explode into thousands of 1-row/64-row frames.
+    assert_eq!(total_rows, 96 * rows_per_batch);
+    // Without vectorized slicing and compact staging, 96 * 2048 rows under 0-byte initial
+    // headroom would explode into 96 * 2048 = 196,608 1-row slices (or 96 * parts * 2
+    // uncoalesced 1024-row slices).
     assert!(
-        total_frames <= 256,
-        "expected coalesced vectorized spill frames under saturated drain, got {total_frames}"
+        total_frames < 96 * parts,
+        "expected coalesced vectorized spill frames (< {}) under saturated drain, got {total_frames}",
+        96 * parts
     );
     drop(blocker);
     assert!(pool.peak_bytes() <= pool.limit_bytes());

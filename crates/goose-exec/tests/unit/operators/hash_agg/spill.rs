@@ -38,8 +38,8 @@ use goose_vector::Vector;
 fn pressured_partition_writes_each_frame_immediately() {
     let pool = MemoryPool::new(1 << 20);
     let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
-    // Occupy > 98.4% of the pool (leaving < 1/64 headroom) so staging writes immediately.
-    peer.try_grow(pool.limit_bytes() * 63 / 64 + 1).unwrap();
+    // Occupy > 75% of the pool (leaving < 25% headroom) so staging writes immediately.
+    peer.try_grow(pool.limit_bytes() * 3 / 4 + 1).unwrap();
     let mut partition = StagedSpillPartition::new(Some(pool.clone()), 1, "Staging");
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let mut frames = 0;
@@ -60,10 +60,10 @@ fn pressured_partition_writes_each_frame_immediately() {
 
 #[test]
 fn tight_headroom_partition_coalesces_compact_frames() {
-    let pool = MemoryPool::new(8 << 20);
+    let pool = MemoryPool::new(16 << 20);
     let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
-    // Occupy 80% of the pool (leaving 20% < limit/4, >= limit/16): compact staging must still
-    // coalesce tiny slices instead of flooding one frame per slice.
+    // Occupy 80% of a 16 MiB pool (leaving 3.2 MiB < limit/4, >= 2 MiB compact floor): compact
+    // staging must still coalesce tiny slices instead of flooding one frame per slice.
     peer.try_grow(pool.limit_bytes() * 4 / 5).unwrap();
     let mut partition = StagedSpillPartition::new(Some(pool.clone()), 64, "Staging");
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));

@@ -2451,4 +2451,90 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         expected.sort();
         assert_rows_eq(&actual, &expected);
     }
+
+    // 4. Competing fallible expressions across PARTITION BY (`CAST(a AS INT)`) and ORDER BY (`1 /
+    //    b`): Fast path must bypass early ORDER BY evaluation on Batch 1 so both Fast and Slow
+    //    report the exact same CastError from Batch 2's PARTITION BY key (never DivideByZero).
+    {
+        let fallible_schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, false),
+            Field::new("b", DataType::Int64, false),
+        ])
+        .with_global_ids();
+        let make_batch = |a_vals: &[&str], b_vals: &[i64]| {
+            let a_sc: Vec<_> = a_vals
+                .iter()
+                .map(|s| ScalarValue::Utf8((*s).into()))
+                .collect();
+            let b_sc: Vec<_> = b_vals.iter().map(|&v| ScalarValue::Int64(v)).collect();
+            RowVector::new(
+                Arc::new(fallible_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Utf8, &a_sc).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &b_sc).unwrap(),
+                ],
+            )
+            .unwrap()
+        };
+        let b1 = make_batch(&["1", "2"], &[0, 1]);
+        let b2 = make_batch(&["bad", "3"], &[1, 1]);
+        let fallible_expr = WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![goose_ir::cast(col("a"), DataType::Int64)],
+            order_by: vec![SortExpr::new(
+                goose_ir::binary(goose_ir::lit(1_i64), goose_ir::BinaryOp::IntDiv, col("b")),
+                true,
+                false,
+            )],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        let out_schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("rk", DataType::Int64, false),
+        ]);
+        let prefix = RankPrefix::new(std::slice::from_ref(&fallible_expr), Some(5)).unwrap();
+
+        let fast_switches = FastPathSwitches::default();
+        let mut fast_state = prefix.driver_state(None, &fast_switches);
+        let fast_b1 = fast_state.reduce(b1.clone(), None).unwrap();
+        let fast_b2 = fast_state.reduce(b2.clone(), None).unwrap();
+        assert_eq!(
+            fast_switches.selections().count(FastPath::WindowRankCutoff),
+            0,
+            "competing fallible PARTITION BY + ORDER BY must bypass streaming cutoff"
+        );
+        let fast_err = execute_batches_with_pool(
+            &[fast_b1, fast_b2],
+            &fallible_schema,
+            std::slice::from_ref(&fallible_expr),
+            Some(5),
+            &out_schema,
+            &config,
+            None,
+        )
+        .unwrap_err();
+
+        let slow_switches =
+            FastPathSwitches::disabling(FastPathSet::default().with(FastPath::WindowRankCutoff));
+        let mut slow_state = prefix.driver_state(None, &slow_switches);
+        let slow_b1 = slow_state.reduce(b1, None).unwrap();
+        let slow_b2 = slow_state.reduce(b2, None).unwrap();
+        let slow_err = execute_batches_with_pool(
+            &[slow_b1, slow_b2],
+            &fallible_schema,
+            std::slice::from_ref(&fallible_expr),
+            Some(5),
+            &out_schema,
+            &config,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(fast_err.code, slow_err.code);
+        assert_eq!(fast_err.code, goose_ir::ErrorCode::TypeMismatch);
+    }
 }

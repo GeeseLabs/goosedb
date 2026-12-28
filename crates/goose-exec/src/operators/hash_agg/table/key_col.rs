@@ -285,6 +285,37 @@ impl KeyColReader<'_> {
             _ => unreachable!("variable-width key has no fixed word"),
         }
     }
+
+    /// Appends an injective canonical key representation of `row` to `out`, reusing the same
+    /// bit-level canonicalization as hash aggregation. Returns `false` for unsupported `Variant`.
+    #[inline]
+    pub(crate) fn encode_key_bytes(&self, row: usize, out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::Variant { .. } => return false,
+            Self::Utf8 {
+                views,
+                buffers,
+                nulls,
+            } => {
+                if nulls.is_some_and(|b| !b.is_set(row)) {
+                    out.push(0);
+                } else {
+                    let bytes = views[row].as_bytes(buffers);
+                    out.push(1);
+                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+            _ => match self.word(row) {
+                None => out.push(0),
+                Some(w) => {
+                    out.push(1);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            },
+        }
+        true
+    }
 }
 
 impl StoredKeyCol {
