@@ -103,7 +103,12 @@ fn parallel_candidate_build_preserves_keys_and_releases_failed_reservations() {
         can_filter_scan: true,
     }
     .build();
-    for limit in [5 << 20, 32 << 20] {
+    // Three bounded-pool regimes over 65,542 rows (32,770 distinct keys; ~1.5 MiB
+    // incremental index vs ~4.0 MiB parallel scratch + sharded index):
+    // - 2 MiB: too tight even for zero-scratch incremental build -> refuses cleanly (0 leak)
+    // - 5 MiB: too tight for parallel scratch + sharded, succeeds via zero-scratch streaming
+    // - 32 MiB: succeeds via parallel sharded build
+    for (limit, expected_ok) in [(2 << 20, false), (5 << 20, true), (32 << 20, true)] {
         let pool = MemoryPool::new(limit);
         let index = CandidateIndex::create(
             spec,
@@ -113,7 +118,7 @@ fn parallel_candidate_build_preserves_keys_and_releases_failed_reservations() {
             OperatorMetrics::new_join(),
         )
         .unwrap();
-        assert_eq!(index.is_some(), limit == 32 << 20);
+        assert_eq!(index.is_some(), expected_ok, "limit={limit}");
         if let Some(index) = index {
             let groups = index.groups;
             assert!(
@@ -126,6 +131,122 @@ fn parallel_candidate_build_preserves_keys_and_releases_failed_reservations() {
         }
         assert_eq!(pool.reserved_bytes(), 0);
     }
+}
+
+#[test]
+fn skewed_parallel_build_falls_back_to_zero_scratch_streaming_without_losing_index() {
+    use goose_exec::pool::MorselThreadPool;
+    use goose_exec::test_utils::spill_buffer::BatchStream;
+    use goose_vector::Vector;
+
+    let _scope = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::for_worker(2))));
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    // 100,000 rows all holding key 42: parallel scatter estimates uniform sharding (~3 MiB)
+    // plus ~1.6 MiB scratch, so it enters the parallel path at 7 MiB, where a single skewed
+    // shard requires 6 MiB (> sharded_budget). The build must release scratch and succeed via
+    // zero-scratch incremental insertion in tiny O(NDV) memory instead of returning None.
+    let chunk = vec![ScalarValue::Int64(42); 50_000];
+    let batch = RowVector::new(
+        schema,
+        vec![Vector::from_scalars(&DataType::Int64, &chunk).unwrap()],
+    )
+    .unwrap();
+    let batches = BatchStream::from_references(vec![batch.clone(), batch]);
+    let spec = goose_exec::test_utils::planner::WitnessFixture {
+        left_key: 0,
+        right_key: 0,
+        left_value: 0,
+        right_value: 0,
+        comparison: BinaryOp::NotEq,
+        witness_rows: 1_000_000,
+        candidate_rows: Some(batches.num_rows()),
+        candidate_width: 8,
+        can_filter_scan: true,
+    }
+    .build();
+    let pool = MemoryPool::new(7 << 20);
+    let index = CandidateIndex::create(
+        spec,
+        &batches,
+        Some(&pool),
+        &|| Ok(()),
+        OperatorMetrics::new_join(),
+    )
+    .unwrap()
+    .expect("skewed parallel OOM must fall back to zero-scratch incremental build");
+    assert!(index.groups.get(&42).is_some());
+    assert!(index.groups.get(&41).is_none());
+    assert!(
+        index.charge.bytes() < 4096,
+        "expected O(NDV) memory, got {}",
+        index.charge.bytes()
+    );
+    assert_eq!(pool.reserved_bytes(), index.charge.bytes());
+    drop(index);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn witness_index_admits_after_candidate_materialization_and_refuses_when_headroom_exhausted() {
+    use goose_exec::pool::MorselThreadPool;
+    use goose_exec::test_utils::spill_buffer::BatchStream;
+    use goose_vector::Vector;
+
+    let _scope = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::for_worker(2))));
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let keys = (0..32768).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let batch = RowVector::new(
+        schema,
+        vec![Vector::from_scalars(&DataType::Int64, &keys).unwrap()],
+    )
+    .unwrap();
+    let batches = BatchStream::from_references(vec![batch.clone(), batch]);
+    let spec = goose_exec::test_utils::planner::WitnessFixture {
+        left_key: 0,
+        right_key: 0,
+        left_value: 0,
+        right_value: 0,
+        comparison: BinaryOp::NotEq,
+        witness_rows: 1_000_000,
+        candidate_rows: Some(batches.num_rows()),
+        candidate_width: 24,
+        can_filter_scan: true,
+    }
+    .build();
+    // Simulate a 25%-occupied bounded pool (matching materialized candidates on Q21-scale
+    // pools) where an ~18%-of-pool index must still be admitted instead of falling back.
+    let pool = MemoryPool::new(8 << 20);
+    let mut materialized = MemoryReservation::new(Some(pool.clone()), "materialized candidates");
+    materialized.try_grow(2 << 20).unwrap();
+    let index = CandidateIndex::create(
+        spec,
+        &batches,
+        Some(&pool),
+        &|| Ok(()),
+        OperatorMetrics::new_join(),
+    )
+    .unwrap()
+    .expect("candidate index should fit with streaming scan + Bloom headroom");
+    assert!((0..32768).all(|k| index.groups.get(&k).is_some()));
+    assert!(index.groups.get(&-1).is_none());
+    assert!(pool.available_bytes() >= (pool.limit_bytes() / 4));
+    drop(index);
+
+    // Exhausting headroom via sibling reservations must cleanly refuse with zero leak.
+    let mut sibling = MemoryReservation::new(Some(pool.clone()), "sibling");
+    sibling.try_grow(4 << 20).unwrap();
+    let refused = CandidateIndex::create(
+        spec,
+        &batches,
+        Some(&pool),
+        &|| Ok(()),
+        OperatorMetrics::new_join(),
+    )
+    .unwrap();
+    assert!(refused.is_none());
+    drop(sibling);
+    drop(materialized);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]
@@ -458,4 +579,176 @@ fn nested_witness_joins_preserve_nulls_duplicates_and_fallback() {
     let (fb_tags, fb_op) = run_tags(&fallback, None);
     assert_eq!(fb_tags, vec![100, 104]);
     assert!(!fb_op.contains("candidate extrema"), "fb_op={fb_op}");
+
+    // 4. Bounded MemoryPool parity: Witness ≡ Regular under a tight bounded pool where the
+    //    candidate index fits with streaming headroom (would fail under old available/4) and under
+    //    an ultra-tight pool with spill where CandidateIndex refuses cleanly.
+    for (plan, expected_tags) in [
+        (&semi_anti, vec![100, 104]),
+        (&anti_anti, vec![102, 103, 105, 106]),
+    ] {
+        let roomy = MemoryPool::new(1 << 20);
+        let (tags_roomy, op_roomy) = run_tags(plan, Some(roomy.clone()));
+        assert_eq!(tags_roomy, expected_tags);
+        assert!(op_roomy.contains("candidate extrema"), "op={op_roomy}");
+        assert_eq!(roomy.reserved_bytes(), 0);
+    }
+
+    // Build a 1,024-row candidate stream + 8,192-row witness table with duplicates and NULLs
+    // to compare Witness (admitted & headroom-refused) against Regular HashJoin (BuildSide::Right).
+    let n_cand: i64 = 1024;
+    let big_cand = RowVector::new(
+        Arc::new(cand_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n_cand)
+                    .map(|i| {
+                        if i % 17 == 0 {
+                            ScalarValue::Null(DataType::Int64)
+                        } else {
+                            ScalarValue::Int64(i % 700)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n_cand)
+                    .map(|i| {
+                        if i % 19 == 0 {
+                            ScalarValue::Null(DataType::Int64)
+                        } else {
+                            ScalarValue::Int64(i % 5)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n_cand).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let big_wit = RowVector::new(
+        Arc::new(wit_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..8192_i64)
+                    .map(|i| {
+                        if i % 23 == 0 {
+                            ScalarValue::Null(DataType::Int64)
+                        } else {
+                            ScalarValue::Int64(i % 650)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..8192_i64)
+                    .map(|i| ScalarValue::Int64(i % 7))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..8192_i64)
+                    .map(|i| ScalarValue::Int64(i % 2))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let big_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "cand".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "cand",
+                cand_schema.clone(),
+                vec![big_cand],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "wit".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "wit",
+                wit_schema.clone(),
+                vec![big_wit],
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let big_spec = goose_exec::test_utils::planner::WitnessFixture {
+        left_key: 0,
+        right_key: 0,
+        left_value: 1,
+        right_value: 1,
+        comparison: BinaryOp::NotEq,
+        witness_rows: 8192,
+        candidate_rows: Some(n_cand as usize),
+        candidate_width: 24,
+        can_filter_scan: true,
+    }
+    .build();
+    let out_schema = Schema::new(vec![Field::new("tag", DataType::Int64, false)]);
+    for jt in [JoinType::LeftSemi, JoinType::LeftAnti] {
+        let make_plan = |build_side: BuildSide| PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("cand", cand_schema.clone()),
+            }),
+            right: Box::new(make_wit_right(false)),
+            join_type: jt,
+            on: vec![(col("ck"), col("wk"))],
+            null_equals_null: vec![false],
+            filter: Some(Expr::BinaryExpr {
+                left: Box::new(col("cv")),
+                op: BinaryOp::NotEq,
+                right: Box::new(col("wv")),
+                data_type: DataType::Boolean,
+            }),
+            output_projection: Some((vec![2], vec![])),
+            build_side,
+            schema: out_schema.clone(),
+        };
+        let collect_tags = |plan: &PhysicalPlan, pool: Option<Arc<MemoryPool>>| {
+            let cfg = ExecutionConfig::default().with_num_drivers(2);
+            let mut ctx = ExecutionContext::local(&cfg, &big_catalog);
+            if let Some(p) = pool {
+                ctx = ctx.with_memory_pool(p);
+            }
+            let res = run_streaming_pipeline(plan, PipelineSinkKind::Collect, &ctx).unwrap();
+            let GlobalSinkResult::Batches(stream) = res.sink_result else {
+                panic!("expected batches");
+            };
+            let mut tags = Vec::new();
+            while let Some(batch) = stream.next_batch().unwrap() {
+                for row in batch.active_indices() {
+                    let ScalarValue::Int64(t) = batch.column(0).get_scalar(row) else {
+                        panic!("expected tag Int64");
+                    };
+                    tags.push(t);
+                }
+            }
+            tags.sort_unstable();
+            (tags, res.profile.operator)
+        };
+        let (regular_tags, _) = collect_tags(&make_plan(BuildSide::Right), None);
+        // 192 KiB bounded pool: candidate stream (~26 KiB) + index (~24 KiB final / 36 KiB peak)
+        // fits comfortably with streaming scan & Bloom headroom (would have refused under /4).
+        let tight_admit = MemoryPool::new(192 << 10);
+        let (wit_tags, wit_op) = collect_tags(
+            &make_plan(BuildSide::Left(LeftBuild::Witness(big_spec))),
+            Some(tight_admit.clone()),
+        );
+        assert_eq!(wit_tags, regular_tags, "join_type={jt:?}");
+        assert!(wit_op.contains("candidate extrema"), "op={wit_op}");
+        assert_eq!(tight_admit.reserved_bytes(), 0);
+    }
 }
