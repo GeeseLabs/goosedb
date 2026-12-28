@@ -910,10 +910,11 @@ fn single_node_wide_dim_pushes_eager_partial_only_when_probes_outweigh_regroupin
         ndvs: vec![("c_custkey", 150_000)],
     });
 
-    // 1. GROUP BY keeps the join key, so one table above the join already forms the same 50,000
-    //    groups. Six rows per key save too few probes to pay for a second table over the wide rows;
-    //    six hundred do.
-    for (rows, push) in [(300_000, false), (30_000_000, true)] {
+    // 1. GROUP BY keeps the join key over a 150K-row wide dimension (not cache-resident): a
+    //    marginal 1.15x reduction still declines eager Partial, whereas Q10-scale (6x) and high
+    //    (600x) reductions save enough wide-dimension probes and payload copies to pay for
+    //    pre-aggregation.
+    for (rows, push) in [(58_000, false), (300_000, true), (30_000_000, true)] {
         let fact: Arc<dyn TableSource> = Arc::new(StatsOnlyTable {
             name: "fact_ord",
             schema: fact_schema.clone(),
