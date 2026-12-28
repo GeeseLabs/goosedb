@@ -54,6 +54,98 @@ read_only = false
     ctx.apply_workspace_text(&ws_toml, TrustPosture::TrustedHost)
         .unwrap();
 
+    // 0. `type = "cas"` preserves `"cas"` in `system.catalogs` and `SHOW CATALOGS`, while `type =
+    //    "iceberg"` continues reporting `"iceberg"`.
+    assert_eq!(
+        query_rows(
+            &ctx,
+            "SELECT catalog_name, catalog_type, read_only FROM system.catalogs WHERE catalog_name = 'lake'",
+        ),
+        vec![vec![
+            str_val("lake"),
+            str_val("cas"),
+            ScalarValue::Boolean(false)
+        ]]
+    );
+    assert!(query_rows(&ctx, "SHOW CATALOGS").contains(&vec![
+        str_val("lake"),
+        str_val("cas"),
+        ScalarValue::Boolean(false),
+    ]));
+    {
+        let ice_dir = dir.path().join("ice_wh");
+        std::fs::create_dir_all(&ice_dir).unwrap();
+        let mixed_toml = format!(
+            r#"version = 1
+[catalogs.cas_wh]
+type = "cas"
+uri = "{}"
+read_only = true
+
+[catalogs.ice_wh]
+type = "iceberg"
+uri = "{}"
+read_only = true
+
+[profiles.flip.catalogs.cas_wh]
+type = "iceberg"
+
+[profiles.flip.catalogs.ice_wh]
+type = "cas"
+"#,
+            warehouse.to_string_lossy().replace('\\', "/"),
+            ice_dir.to_string_lossy().replace('\\', "/"),
+        );
+        let base_spec =
+            goose_io::workspace::parse_str(&mixed_toml, goose_io::workspace::WorkspaceFormat::Toml)
+                .unwrap();
+        let default_spec = base_spec.clone().resolve_profile(None).unwrap();
+        let json_rendered = goose_io::workspace::to_string(
+            &default_spec,
+            goose_io::workspace::WorkspaceFormat::Json,
+        )
+        .unwrap();
+        assert!(
+            json_rendered.contains("\"type\": \"cas\""),
+            "{json_rendered}"
+        );
+        let wire_roundtrip = goose_io::workspace::parse_str(
+            &json_rendered,
+            goose_io::workspace::WorkspaceFormat::Json,
+        )
+        .unwrap();
+        let mut mixed_ctx = SessionContext::new();
+        mixed_ctx
+            .apply_workspace(&wire_roundtrip, TrustPosture::TrustedHost)
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                &mixed_ctx,
+                "SELECT catalog_name, catalog_type FROM system.catalogs \
+                 WHERE catalog_name IN ('cas_wh', 'ice_wh') ORDER BY catalog_name",
+            ),
+            vec![
+                vec![str_val("cas_wh"), str_val("cas")],
+                vec![str_val("ice_wh"), str_val("iceberg")],
+            ]
+        );
+        let flipped_spec = base_spec.resolve_profile(Some("flip")).unwrap();
+        mixed_ctx
+            .apply_workspace(&flipped_spec, TrustPosture::TrustedHost)
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                &mixed_ctx,
+                "SELECT catalog_name, catalog_type FROM system.catalogs \
+                 WHERE catalog_name IN ('cas_wh', 'ice_wh') ORDER BY catalog_name",
+            ),
+            vec![
+                vec![str_val("cas_wh"), str_val("iceberg")],
+                vec![str_val("ice_wh"), str_val("cas")],
+            ]
+        );
+    }
+
     // 1. Default CREATE TABLE without USING in a `type = "cas"` catalog defaults to Iceberg, while
     //    USING parquet and USING goose write generic CAS pointers under `_catalog/`.
     ctx.execute_etl_sql(

@@ -122,6 +122,7 @@ pub struct MountSpec {
     pub alias: String,
     pub source: String,
     pub kind: MountKind,
+    cas_label: bool,
     pub read_only: bool,
     pub restricted: bool,
     pub secret_name: Option<String>,
@@ -156,7 +157,11 @@ impl MountSpec {
             .into_iter()
             .map(|(key, val)| (key.to_ascii_lowercase(), val))
             .collect();
-        let kind = MountKind::read(options.remove("type").as_deref(), &source)?;
+        let raw_type = options.remove("type");
+        let cas_label = raw_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("cas"));
+        let kind = MountKind::read(raw_type.as_deref(), &source)?;
         let read_only = match options
             .remove("read_only")
             .as_deref()
@@ -260,6 +265,7 @@ impl MountSpec {
             alias,
             source,
             kind,
+            cas_label,
             read_only: read_only || kind == MountKind::Sample,
             restricted: false,
             secret_name,
@@ -336,6 +342,16 @@ impl MountSpec {
 
     pub fn check_auth(&self) -> exn::Result<(), IoError> {
         self.check_caller(None)
+    }
+
+    /// Declared catalog type label (`"cas"` when configured via `type = "cas"`, otherwise
+    /// [`MountKind::as_str`]).
+    pub fn catalog_type(&self) -> &'static str {
+        if self.cas_label {
+            "cas"
+        } else {
+            self.kind.as_str()
+        }
     }
 
     /// Whether tables of this mount are published by an Iceberg catalog commit.
@@ -489,6 +505,7 @@ static SAMPLE_CATALOG: std::sync::LazyLock<MountSpec> = std::sync::LazyLock::new
     alias: "sample".into(),
     source: "sample://*".into(),
     kind: MountKind::Sample,
+    cas_label: false,
     read_only: true,
     restricted: false,
     secret_name: None,

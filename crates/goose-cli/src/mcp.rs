@@ -511,10 +511,11 @@ impl Server {
                 let instructions = format!(
                     "GooseDB SQL analytics server ({mode}). \
                      Discover data with list_catalogs, list_tables, describe_table, \
-                     summarize_table (single-call column statistics), and sample_table (representative rows). \
+                     summarize_table (single-call column statistics), sample_table (representative rows), \
+                     or read-only metadata views (system.catalogs, system.tables, system.columns, system.table_properties). \
                      Use explain_query to inspect scans before large queries. \
-                     GooseDB supports FROM-first queries, composable pipelines \
-                     (e.g. FROM tbl WHERE ... GROUP BY ... AGGREGATE count() AS n LIMIT 20), and SUMMARIZE."
+                     GooseDB runs standard analytical SQL including SELECT ... FROM ..., WITH CTEs, \
+                     QUALIFY, ASOF JOIN, AT (VERSION => ...), and SUMMARIZE."
                 );
                 json!({
                     "protocolVersion": version,

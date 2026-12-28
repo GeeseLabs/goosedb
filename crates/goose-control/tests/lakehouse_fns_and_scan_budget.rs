@@ -246,8 +246,8 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
         "Decompressed scan exceeds max_scan_bytes 16"
     );
 
-    // 2. `SessionContext` (`DataFrameError`) preserves `QuotaExceeded` and attaches remediation
-    //    hint.
+    // 2. `SessionContext` (`DataFrameError`) preserves `QuotaExceeded` with clean `message` and
+    //    dedicated `hint()`.
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(
         &WorkspaceSpec::parse("[limits]\nmax_scan = 64\n").unwrap(),
@@ -256,21 +256,19 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
     .unwrap();
     let df_err = ctx.execute_etl_sql(&sql).unwrap_err();
     assert_eq!(df_err.code, ErrorCode::QuotaExceeded, "{df_err:?}");
-    assert!(
-        df_err
-            .message
-            .contains("Decompressed scan exceeds max_scan_bytes 64"),
-        "{df_err}"
+    assert_eq!(
+        df_err.message,
+        "Decompressed scan exceeds max_scan_bytes 64"
     );
-    for token in ["limits.max_scan", "--max-scan-bytes", "--profile"] {
-        assert!(
-            df_err.message.contains(token),
-            "DataFrameError missing '{token}' in: {df_err}"
-        );
-    }
+    assert_eq!(
+        df_err.hint(),
+        Some(
+            "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+        )
+    );
 
     // 3. `ControlPlane` (`ControlError` + HTTP `ErrorEnvelope`) maps to `QuotaExceeded` (HTTP 429)
-    //    with structured `hint` referencing `limits.max_scan`, `--max-scan-bytes`, and `--profile`.
+    //    with clean `message` and structured `hint`.
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         ..Default::default()
@@ -281,27 +279,18 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
         control.execute_sql(&sql, None).unwrap_err()
     };
     assert_eq!(ctrl_err.code, ErrorCode::QuotaExceeded, "{ctrl_err:?}");
-    assert!(
-        ctrl_err
-            .message
-            .contains("Decompressed scan exceeds max_scan_bytes 64"),
-        "{ctrl_err}"
+    assert_eq!(
+        ctrl_err.message,
+        "Decompressed scan exceeds max_scan_bytes 64"
     );
     assert_eq!(ctrl_err.code.http_status(), 429);
-    let hint = ctrl_err.hint().expect("ControlError scan budget hint");
-    for token in ["limits.max_scan", "--max-scan-bytes", "--profile"] {
-        assert!(
-            hint.contains(token),
-            "ControlError.hint missing '{token}': {hint}"
-        );
-    }
+    let expected_hint = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+    assert_eq!(ctrl_err.hint(), Some(expected_hint));
     let envelope = ErrorEnvelope::from_control_error(ctrl_err.code.http_status(), &ctrl_err);
     assert_eq!(envelope.code, "quota_exceeded");
-    let env_hint = envelope.hint.expect("ErrorEnvelope hint");
-    for token in ["limits.max_scan", "--max-scan-bytes", "--profile"] {
-        assert!(
-            env_hint.contains(token),
-            "ErrorEnvelope.hint missing '{token}': {env_hint}"
-        );
-    }
+    assert_eq!(
+        envelope.message,
+        "Decompressed scan exceeds max_scan_bytes 64"
+    );
+    assert_eq!(envelope.hint.as_deref(), Some(expected_hint));
 }

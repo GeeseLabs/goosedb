@@ -243,7 +243,14 @@ impl Binding<'_> {
                 auth,
                 read_only,
                 ..
-            } => self.mount(name, "iceberg", uri, auth.as_deref(), *read_only),
+            } => {
+                let kind = if self.spec.is_cas_catalog(name) {
+                    "cas"
+                } else {
+                    "iceberg"
+                };
+                self.mount(name, kind, uri, auth.as_deref(), *read_only)
+            }
             CatalogSpec::Directory {
                 uri,
                 auth,

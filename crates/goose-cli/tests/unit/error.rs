@@ -73,6 +73,11 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
             "Table 'missing' not found",
             Some("SHOW TABLES"),
         ),
+        (
+            ErrorCode::QuotaExceeded,
+            "Decompressed scan exceeds max_scan_bytes 4096",
+            Some("raise limits.max_scan in Goosefile.toml"),
+        ),
         // The catch-all hint for invalid arguments adds nothing for a person.
         (
             ErrorCode::InvalidSql,

@@ -37,6 +37,7 @@ impl WorkspaceSpec {
     pub fn redacted(&self) -> Self {
         let mut out: Self = shared::WorkspaceSpec::from(self).redacted().into();
         out.dormant_auth = self.dormant_auth.clone();
+        out.cas_catalogs = self.cas_catalogs.clone();
         out
     }
 

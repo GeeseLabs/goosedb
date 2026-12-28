@@ -256,7 +256,7 @@ pub struct ControlError {
     pub report: Option<Box<ErrorReport>>,
 }
 
-const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, or raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
 
 fn default_control_hint(code: ErrorCode, message: &str) -> Option<String> {
     if code == ErrorCode::QuotaExceeded && message.contains("max_scan_bytes") {

@@ -51,7 +51,7 @@ pub(crate) fn init(path: &Path) -> exn::Result<(), CliError> {
 catalog = "lake"
 
 # Local files under ./data (Parquet, CSV, JSON lines or .goose). Omitting `type` mounts a
-# directory; other types are "iceberg", "iceberg_rest", "sample" and "remote".
+# directory; other types are "cas", "iceberg", "iceberg_rest", "goose", "sample" and "remote".
 [catalogs.lake]
 uri = "./data"
 read_only = true

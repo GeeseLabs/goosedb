@@ -56,6 +56,12 @@ impl CliError {
         (None, None, crate::diagnostic::remote_title(&self.message))
     }
 
+    pub fn hint(&self) -> Option<&'static str> {
+        let (line, _, raw_message) = self.agent_location();
+        let first_line = raw_message.lines().next().unwrap_or(raw_message).trim();
+        crate::diagnostic::classify_agent_error(self.code, first_line, line.is_some()).1
+    }
+
     pub fn with_detail(mut self, detail: ErrorDetailDto) -> Self {
         self.detail = Some(Box::new(detail));
         self

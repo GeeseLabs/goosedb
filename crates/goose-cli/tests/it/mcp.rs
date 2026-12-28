@@ -158,9 +158,37 @@ fn discovery_and_bounded_queries() {
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "goosedb");
     let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("read-only"), "{instructions}");
-    assert!(instructions.contains("summarize_table"), "{instructions}");
-    assert!(instructions.contains("sample_table"), "{instructions}");
-    assert!(instructions.contains("FROM-first"), "{instructions}");
+    for expected in [
+        "summarize_table",
+        "sample_table",
+        "SELECT ... FROM ...",
+        "WITH CTEs",
+        "QUALIFY",
+        "ASOF JOIN",
+        "AT (VERSION => ...)",
+        "SUMMARIZE",
+        "system.catalogs",
+        "system.tables",
+        "system.columns",
+        "system.table_properties",
+    ] {
+        assert!(
+            instructions.contains(expected),
+            "missing `{expected}` in: {instructions}"
+        );
+    }
+    for forbidden in [
+        "FROM-first",
+        "composable pipelines",
+        "AGGREGATE",
+        "ScopeQL",
+        "scopeql",
+    ] {
+        assert!(
+            !instructions.contains(forbidden),
+            "unexpected `{forbidden}` in: {instructions}"
+        );
+    }
 
     let listed = replies[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(listed.len(), 8);

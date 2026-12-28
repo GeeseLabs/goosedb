@@ -1634,3 +1634,60 @@ uri = "./data"
             .is_err()
     );
 }
+
+#[test]
+fn cas_catalog_label_survives_includes_profiles_and_wire_serde() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("base.toml"),
+        r#"
+[catalogs.cas_lake]
+type = "cas"
+uri = "./cas_wh"
+
+[catalogs.ice_lake]
+type = "iceberg"
+uri = "./ice_wh"
+"#,
+    )
+    .unwrap();
+    let main_path = dir.path().join("Goosefile.toml");
+    fs::write(
+        &main_path,
+        r#"
+include = ["base.toml"]
+
+[profiles.prod.catalogs.cas_lake]
+read_only = false
+
+[profiles.swap.catalogs.cas_lake]
+type = "iceberg"
+
+[profiles.swap.catalogs.ice_lake]
+type = "cas"
+"#,
+    )
+    .unwrap();
+
+    let prod = load_from_path(&main_path, Some("prod"), TrustedHost)
+        .unwrap()
+        .spec;
+    assert!(prod.is_cas_catalog("cas_lake"));
+    assert!(!prod.is_cas_catalog("ice_lake"));
+
+    let wire = serde_json::to_string(&prod).unwrap();
+    let decoded: WorkspaceSpec = serde_json::from_str(&wire).unwrap();
+    assert!(decoded.is_cas_catalog("cas_lake"));
+    assert!(!decoded.is_cas_catalog("ice_lake"));
+
+    let toml_out = goose_io::workspace::to_string(&prod.redacted(), Toml).unwrap();
+    let reparsed_toml = parse_str(&toml_out, Toml).unwrap();
+    assert!(reparsed_toml.is_cas_catalog("cas_lake"), "{toml_out}");
+    assert!(!reparsed_toml.is_cas_catalog("ice_lake"), "{toml_out}");
+
+    let swapped = load_from_path(&main_path, Some("swap"), TrustedHost)
+        .unwrap()
+        .spec;
+    assert!(!swapped.is_cas_catalog("cas_lake"));
+    assert!(swapped.is_cas_catalog("ice_lake"));
+}

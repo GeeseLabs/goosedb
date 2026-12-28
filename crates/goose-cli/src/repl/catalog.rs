@@ -59,11 +59,11 @@ fn format_remote_table_name(
         return (leaf.clone(), leaf);
     }
     if (schema_name.is_empty() || schema_name.eq_ignore_ascii_case("default"))
-        && !matches!(catalog_type, Some("iceberg" | "iceberg_rest"))
+        && !matches!(catalog_type, Some("cas" | "iceberg" | "iceberg_rest"))
     {
         return (format!("{}.{leaf}", ident(catalog_name)), leaf);
     }
-    if matches!(catalog_type, Some("iceberg" | "iceberg_rest")) {
+    if matches!(catalog_type, Some("cas" | "iceberg" | "iceberg_rest")) {
         let raw_ns = if schema_name.is_empty() {
             "default".to_owned()
         } else {
@@ -93,10 +93,6 @@ pub struct CatalogSnapshot {
 }
 
 impl CatalogSnapshot {
-    pub fn catalogs(&self) -> &[String] {
-        &self.databases
-    }
-
     pub fn local(session: &goose_dataframe::Session) -> Self {
         let metadata = session.catalog_metadata();
         let mut short_names = BTreeMap::new();

@@ -218,6 +218,8 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
     assert!(init.status.success());
     let goosefile = fs::read_to_string(home.0.join("Goosefile.toml")).unwrap();
     for snippet in [
+        "\"cas\"",
+        "\"goose\"",
         "type = \"iceberg\"",
         "[tables.events]",
         "[limits]",
@@ -542,11 +544,18 @@ token = "maint-secret"
     assert!(override_json.status.success());
     assert!(serde_json::from_slice::<Value>(&override_json.stdout).is_ok());
 
-    // W-4 error rendering matrix: human `error [<code>]: ... \n  hint: ...` when human format is
-    // active (including `[client].format = "table"` under `AI_AGENT=1`), JSON only for `--agent`,
-    // `--format json`, or `--log-format json`.
+    // W-4 error rendering matrix: human `error [<code>]: ... \n  hint: ...` by default even on
+    // non-TTY pipes/scripts and under ambient coding-agent env vars without a `goose.toml`,
+    // emitting JSON ONLY when `--agent` (`GOOSE_AGENT_MODE`), `--format json`, or
+    // `--log-format json` is active.
     for human_err in [
         goose(&home.0)
+            .args(["-c", "SELECT * FROM missing_tbl"])
+            .output()
+            .unwrap(),
+        goose(&home.0)
+            .env("AI_AGENT", "1")
+            .env("CLAUDECODE", "1")
             .args(["-c", "SELECT * FROM missing_tbl"])
             .output()
             .unwrap(),
@@ -593,4 +602,92 @@ token = "maint-secret"
         .unwrap_or_else(|e| panic!("flags={json_flag:?}: {e}\nstderr={stderr}"));
         assert_eq!(envelope["error"]["code"], "table_not_found");
     }
+    let env_agent_err = goose(&home.0)
+        .env("GOOSE_AGENT_MODE", "1")
+        .args(["-c", "SELECT * FROM missing_tbl"])
+        .output()
+        .unwrap();
+    assert!(!env_agent_err.status.success());
+    let env_envelope: Value =
+        serde_json::from_slice(&env_agent_err.stderr).expect("GOOSE_AGENT_MODE=1 JSON envelope");
+    assert_eq!(env_envelope["error"]["code"], "table_not_found");
+
+    // Deduplicated `max_scan_bytes` hint + `type = "cas"` catalog_type preservation in CLI.
+    let cas_dir = home.0.join("cas_wh");
+    let ice_dir = home.0.join("ice_wh");
+    fs::create_dir_all(&cas_dir).unwrap();
+    fs::create_dir_all(&ice_dir).unwrap();
+    let big_csv = home.0.join("big.csv");
+    fs::write(&big_csv, format!("v\n{}", "12345678\n".repeat(600))).unwrap();
+    let cas_ws = home.0.join("cas_ws.toml");
+    fs::write(
+        &cas_ws,
+        format!(
+            "version = 1\n[limits]\nmax_scan = 4096\n[catalogs.cas_lake]\ntype = \"cas\"\nuri = \"{}\"\n[catalogs.ice_lake]\ntype = \"iceberg\"\nuri = \"{}\"\n",
+            cas_dir.to_string_lossy().replace('\\', "/"),
+            ice_dir.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let show_cats = goose(&home.0)
+        .args([
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--format",
+            "json",
+            "SHOW CATALOGS",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_cats.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_cats.stderr)
+    );
+    let cats_json: Value = serde_json::from_slice(&show_cats.stdout).unwrap();
+    let cat_rows = cats_json["rows"].as_array().unwrap();
+    assert!(
+        cat_rows.iter().any(|r| r[0] == "cas_lake" && r[1] == "cas"),
+        "{cats_json}"
+    );
+    assert!(
+        cat_rows
+            .iter()
+            .any(|r| r[0] == "ice_lake" && r[1] == "iceberg"),
+        "{cats_json}"
+    );
+
+    let scan_sql = format!("SELECT SUM(v) FROM read_csv('{}')", big_csv.display());
+    let scan_human = goose(&home.0)
+        .args(["-w", cas_ws.to_str().unwrap(), &scan_sql])
+        .output()
+        .unwrap();
+    assert!(!scan_human.status.success());
+    let scan_human_err = String::from_utf8(scan_human.stderr).unwrap();
+    assert_eq!(
+        scan_human_err.trim(),
+        "error [quota_exceeded]: Decompressed scan exceeds max_scan_bytes 4096\n  hint: Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+    );
+
+    let scan_json_out = goose(&home.0)
+        .args([
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--format",
+            "json",
+            &scan_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(!scan_json_out.status.success());
+    let scan_env: Value = serde_json::from_slice(&scan_json_out.stderr).unwrap();
+    assert_eq!(scan_env["error"]["code"], "quota_exceeded");
+    assert_eq!(
+        scan_env["error"]["message"],
+        "Decompressed scan exceeds max_scan_bytes 4096"
+    );
+    assert_eq!(
+        scan_env["error"]["hint"],
+        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+    );
 }

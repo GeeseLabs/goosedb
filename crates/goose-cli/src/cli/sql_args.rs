@@ -265,19 +265,16 @@ pub(crate) fn agent_mode_is_explicit(enabled: bool, source: &str) -> bool {
 
 /// Decides whether errors use the single-line JSON envelope.
 ///
-/// `--log-format json`, a JSON output format and an explicit agent mode select JSON. A
-/// configured human format (`--format`, `GOOSE_FORMAT` or `[client].format`) overrides agent
-/// mode inferred from the environment.
+/// `--log-format json`, a JSON output format (`--format json`, `GOOSE_FORMAT=json` or
+/// `[client].format = "json"`) and an explicit agent mode (`--agent` or `GOOSE_AGENT_MODE`)
+/// select JSON; all other invocations render human errors on stderr even when non-TTY or
+/// when ambient coding-agent environment variables are present.
 pub(crate) fn decide_json_errors(
-    agent_mode: bool,
     explicit_agent: bool,
     configured_format: Option<OutputFormat>,
     log_json: bool,
 ) -> bool {
-    if log_json || explicit_agent || matches!(configured_format, Some(OutputFormat::Json)) {
-        return true;
-    }
-    configured_format.is_none() && agent_mode
+    log_json || explicit_agent || matches!(configured_format, Some(OutputFormat::Json))
 }
 
 /// Resolves the configured output format without defaults: `--format`, then `GOOSE_FORMAT`,
@@ -300,6 +297,15 @@ fn configured_output_format(opts: &SqlOptions) -> Option<OutputFormat> {
 pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
     use std::io::IsTerminal;
 
+    let explicit_env_agent = crate::config::parse_bool_env(
+        "GOOSE_AGENT_MODE",
+        true,
+        "GOOSE_AGENT_MODE expects true, false, 1 or 0",
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+
     match command {
         Command::Sql(args) => {
             let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
@@ -309,15 +315,68 @@ pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
                 resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
                     .unwrap_or((args.options.agent, "command line".to_owned()));
             decide_json_errors(
-                agent_mode,
                 agent_mode_is_explicit(agent_mode, &source),
                 configured_output_format(&args.options),
                 log_json,
             )
         }
-        Command::Inspect(args) => log_json || args.agent,
-        Command::Diff(args) => log_json || args.agent,
-        _ => log_json,
+        Command::Inspect(args) => log_json || args.agent || explicit_env_agent,
+        Command::Diff(args) => log_json || args.agent || explicit_env_agent,
+        Command::Job(args) => {
+            log_json
+                || explicit_env_agent
+                || matches!(
+                    &args.operation,
+                    super::JobCommand::Ls {
+                        format: Some(super::TableJsonFormat::Json),
+                    } | super::JobCommand::Result {
+                        format: Some(OutputFormat::Json),
+                        ..
+                    }
+                )
+        }
+        Command::Flock(cmd) => {
+            log_json
+                || explicit_env_agent
+                || matches!(
+                    cmd,
+                    super::FlockCommand::Profiles {
+                        format: Some(super::TableJsonFormat::Json),
+                        ..
+                    } | super::FlockCommand::Up {
+                        format: Some(super::TableJsonFormat::Json),
+                        ..
+                    } | super::FlockCommand::Ls {
+                        format: Some(super::TableJsonFormat::Json),
+                    } | super::FlockCommand::Status {
+                        format: Some(super::TableJsonFormat::Json),
+                        ..
+                    } | super::FlockCommand::Down {
+                        format: Some(super::TableJsonFormat::Json),
+                        ..
+                    }
+                )
+        }
+        Command::Worker(w) => {
+            log_json
+                || explicit_env_agent
+                || matches!(
+                    &w.command,
+                    Some(
+                        super::WorkerCommand::List(super::WorkerListArgs {
+                            format: super::TableJsonFormat::Json,
+                            ..
+                        }) | super::WorkerCommand::Drain(super::WorkerDrainArgs {
+                            format: super::TableJsonFormat::Json,
+                            ..
+                        }) | super::WorkerCommand::Undrain(super::WorkerUndrainArgs {
+                            format: super::TableJsonFormat::Json,
+                            ..
+                        })
+                    )
+                )
+        }
+        _ => log_json || explicit_env_agent,
     }
 }
 
