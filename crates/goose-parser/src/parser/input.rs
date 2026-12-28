@@ -161,7 +161,11 @@ impl SyntaxError {
         }
         let mut error =
             ParseError::invalid_sql(format!("SQL parse error: {message}")).at(sql, self.span);
-        if let Some(offending) = sql.get(self.span.start..self.span.end)
+        let allow_typo_suggestion = detail
+            .message
+            .is_none_or(|msg| msg.starts_with("Expected "));
+        if allow_typo_suggestion
+            && let Some(offending) = sql.get(self.span.start..self.span.end)
             && offending.len() >= 2
             && offending
                 .bytes()

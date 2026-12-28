@@ -91,15 +91,114 @@ impl WorkspaceFormat {
 
 /// Decode one document. References may point into other files until composition.
 pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpec, IoError> {
-    shared::parse_str(src, format.into())
+    let mut spec = shared::parse_str(src, format.into())
         .map(WorkspaceSpec::from)
-        .map_err(|err| map_workspace_error(err, None))
+        .map_err(|err| map_workspace_error(err, None))?;
+    spec.cas_catalogs = extract_cas_catalogs_from_text(src, format);
+    spec.cas_catalogs.retain(|name| {
+        matches!(
+            spec.catalogs.get(name),
+            Some(super::CatalogSpec::Iceberg { .. })
+        )
+    });
+    Ok(spec)
 }
 
 /// Renders credentials as supplied. Call redacted() first for diagnostic output.
 pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<String, IoError> {
     let shared_spec = shared::WorkspaceSpec::from(spec);
-    shared::to_string(&shared_spec, format.into()).map_err(|err| map_workspace_error(err, None))
+    let mut rendered = shared::to_string(&shared_spec, format.into())
+        .map_err(|err| map_workspace_error(err, None))?;
+    if !spec.cas_catalogs.is_empty() {
+        match format {
+            WorkspaceFormat::Json => {
+                if let Ok(mut value) = serde_json::from_str::<Value>(&rendered) {
+                    if let Some(catalogs) = value.get_mut("catalogs").and_then(Value::as_object_mut)
+                    {
+                        for name in &spec.cas_catalogs {
+                            if spec.is_cas_catalog(name)
+                                && let Some(entry) =
+                                    catalogs.get_mut(name).and_then(Value::as_object_mut)
+                            {
+                                entry.insert("type".into(), json!("cas"));
+                            }
+                        }
+                    }
+                    if let Ok(updated) = serde_json::to_string_pretty(&value) {
+                        rendered = updated;
+                    }
+                }
+            }
+            WorkspaceFormat::Toml => {
+                rendered = rewrite_toml_cas_catalog_types(&rendered, spec);
+            }
+        }
+    }
+    Ok(rendered)
+}
+
+fn rewrite_toml_cas_catalog_types(rendered: &str, spec: &WorkspaceSpec) -> String {
+    let headers: std::collections::BTreeSet<String> = spec
+        .cas_catalogs
+        .iter()
+        .filter(|name| spec.is_cas_catalog(name))
+        .flat_map(|name| {
+            let quoted = toml::Value::String(name.clone()).to_string();
+            [format!("[catalogs.{name}]"), format!("[catalogs.{quoted}]")]
+        })
+        .collect();
+    if headers.is_empty() {
+        return rendered.to_owned();
+    }
+    let mut in_cas_catalog = false;
+    let mut out = String::with_capacity(rendered.len());
+    for chunk in rendered.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_cas_catalog = headers.contains(trimmed);
+            out.push_str(chunk);
+        } else if in_cas_catalog && trimmed == "type = \"iceberg\"" {
+            let newline = if chunk.ends_with("\r\n") {
+                "\r\n"
+            } else if chunk.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            out.push_str("type = \"cas\"");
+            out.push_str(newline);
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+pub(super) fn parse_raw_document(src: &str, format: WorkspaceFormat) -> Option<Value> {
+    let src = src.trim_start_matches('\u{feff}');
+    match format {
+        WorkspaceFormat::Toml => toml::from_str(src).ok(),
+        WorkspaceFormat::Json => serde_json::from_str(src).ok(),
+    }
+}
+
+pub(super) fn declared_cas_catalogs_in_doc(doc: &Value) -> std::collections::BTreeSet<String> {
+    doc.get("catalogs")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry.get("type").and_then(Value::as_str) == Some("cas"))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+pub(super) fn extract_cas_catalogs_from_text(
+    src: &str,
+    format: WorkspaceFormat,
+) -> std::collections::BTreeSet<String> {
+    parse_raw_document(src, format)
+        .map(|doc| declared_cas_catalogs_in_doc(&doc))
+        .unwrap_or_default()
 }
 
 pub(super) fn default_version() -> u32 {

@@ -331,7 +331,7 @@ impl ClientSettings {
         let log_json = non_empty_env("GOOSE_LOG_FORMAT")
             .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"));
         let json_errors =
-            crate::cli::decide_json_errors(agent_mode, explicit_agent, configured_format, log_json);
+            crate::cli::decide_json_errors(explicit_agent, configured_format, log_json);
         let ascii = opts.ascii || file.client.ascii.unwrap_or(false);
         let max_rows = opts.max_rows.or(file.client.max_rows);
         let null_value = file.client.null_value.clone();

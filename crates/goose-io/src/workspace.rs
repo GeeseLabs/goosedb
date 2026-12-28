@@ -60,34 +60,380 @@ use crate::mounts::MountKind;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WireWorkspaceSpec", into = "WireWorkspaceSpec")]
 pub struct WorkspaceSpec {
+    pub version: u32,
+    pub include: Vec<PathBuf>,
+    pub defaults: WorkspaceDefaults,
+    pub limits: WorkspaceLimits,
+    pub auth: BTreeMap<String, AuthSpec>,
+    pub catalogs: BTreeMap<String, CatalogSpec>,
+    pub tables: BTreeMap<String, TableSpec>,
+    pub views: BTreeMap<String, ViewSpec>,
+    pub profiles: BTreeMap<String, ProfileOverlay>,
+    /// Auth block names referenced exclusively by inactive `[profiles.*]` overlays
+    /// after `resolve_profile` completes; skipped during routine session compilation.
+    pub(crate) dormant_auth: BTreeSet<String>,
+    /// Catalog names explicitly configured with `type = "cas"` (rather than `"iceberg"`).
+    pub(crate) cas_catalogs: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "workspace-schema", schemars(rename = "WorkspaceSpec"))]
+struct WireWorkspaceSpec {
     #[serde(
         default = "codec::default_version",
         deserialize_with = "codec::version"
     )]
     #[cfg_attr(feature = "workspace-schema", schemars(extend("const" = 1)))]
-    pub version: u32,
+    version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include: Vec<PathBuf>,
+    include: Vec<PathBuf>,
     #[serde(default)]
-    pub defaults: WorkspaceDefaults,
+    defaults: WorkspaceDefaults,
     #[serde(default)]
-    pub limits: WorkspaceLimits,
+    limits: WorkspaceLimits,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub auth: BTreeMap<String, AuthSpec>,
+    auth: BTreeMap<String, AuthSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub catalogs: BTreeMap<String, CatalogSpec>,
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String, CatalogSpec>")
+    )]
+    catalogs: BTreeMap<String, WireCatalogSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tables: BTreeMap<String, TableSpec>,
+    tables: BTreeMap<String, TableSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub views: BTreeMap<String, ViewSpec>,
+    views: BTreeMap<String, ViewSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub profiles: BTreeMap<String, ProfileOverlay>,
-    /// Auth block names referenced exclusively by inactive `[profiles.*]` overlays
-    /// after `resolve_profile` completes; skipped during routine session compilation.
-    #[serde(skip)]
-    pub(crate) dormant_auth: BTreeSet<String>,
+    profiles: BTreeMap<String, ProfileOverlay>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum WireCatalogSpec {
+    IcebergRest {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warehouse: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sigv4_region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sigv4_service: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<WorkspaceLimits>,
+    },
+    Cas {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<WorkspaceLimits>,
+    },
+    #[serde(alias = "iceberg-s3", alias = "iceberg_s3")]
+    Iceberg {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<WorkspaceLimits>,
+    },
+    Directory {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<WorkspaceLimits>,
+    },
+    Sample {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        dataset: SampleDataset,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sf: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+    },
+    Remote {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        endpoint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+    },
+}
+
+impl WireCatalogSpec {
+    fn into_catalog(self) -> (CatalogSpec, bool) {
+        match self {
+            Self::IcebergRest {
+                description,
+                uri,
+                warehouse,
+                prefix,
+                auth,
+                sigv4_region,
+                sigv4_service,
+                read_only,
+                limits,
+            } => (
+                CatalogSpec::IcebergRest {
+                    description,
+                    uri,
+                    warehouse,
+                    prefix,
+                    auth,
+                    sigv4_region,
+                    sigv4_service,
+                    read_only,
+                    limits,
+                },
+                false,
+            ),
+            Self::Cas {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } => (
+                CatalogSpec::Iceberg {
+                    description,
+                    uri,
+                    auth,
+                    read_only,
+                    limits,
+                },
+                true,
+            ),
+            Self::Iceberg {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } => (
+                CatalogSpec::Iceberg {
+                    description,
+                    uri,
+                    auth,
+                    read_only,
+                    limits,
+                },
+                false,
+            ),
+            Self::Directory {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } => (
+                CatalogSpec::Directory {
+                    description,
+                    uri,
+                    auth,
+                    read_only,
+                    limits,
+                },
+                false,
+            ),
+            Self::Sample {
+                description,
+                dataset,
+                sf,
+                seed,
+            } => (
+                CatalogSpec::Sample {
+                    description,
+                    dataset,
+                    sf,
+                    seed,
+                },
+                false,
+            ),
+            Self::Remote {
+                description,
+                endpoint,
+                auth,
+                read_only,
+            } => (
+                CatalogSpec::Remote {
+                    description,
+                    endpoint,
+                    auth,
+                    read_only,
+                },
+                false,
+            ),
+        }
+    }
+
+    fn from_catalog(catalog: CatalogSpec, is_cas: bool) -> Self {
+        match catalog {
+            CatalogSpec::IcebergRest {
+                description,
+                uri,
+                warehouse,
+                prefix,
+                auth,
+                sigv4_region,
+                sigv4_service,
+                read_only,
+                limits,
+            } => Self::IcebergRest {
+                description,
+                uri,
+                warehouse,
+                prefix,
+                auth,
+                sigv4_region,
+                sigv4_service,
+                read_only,
+                limits,
+            },
+            CatalogSpec::Iceberg {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } if is_cas => Self::Cas {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            },
+            CatalogSpec::Iceberg {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } => Self::Iceberg {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            },
+            CatalogSpec::Directory {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            } => Self::Directory {
+                description,
+                uri,
+                auth,
+                read_only,
+                limits,
+            },
+            CatalogSpec::Sample {
+                description,
+                dataset,
+                sf,
+                seed,
+            } => Self::Sample {
+                description,
+                dataset,
+                sf,
+                seed,
+            },
+            CatalogSpec::Remote {
+                description,
+                endpoint,
+                auth,
+                read_only,
+            } => Self::Remote {
+                description,
+                endpoint,
+                auth,
+                read_only,
+            },
+        }
+    }
+}
+
+impl From<WireWorkspaceSpec> for WorkspaceSpec {
+    fn from(wire: WireWorkspaceSpec) -> Self {
+        let mut cas_catalogs = BTreeSet::new();
+        let catalogs = wire
+            .catalogs
+            .into_iter()
+            .map(|(name, cat)| {
+                let (spec, is_cas) = cat.into_catalog();
+                if is_cas {
+                    cas_catalogs.insert(name.clone());
+                }
+                (name, spec)
+            })
+            .collect();
+        Self {
+            version: wire.version,
+            include: wire.include,
+            defaults: wire.defaults,
+            limits: wire.limits,
+            auth: wire.auth,
+            catalogs,
+            tables: wire.tables,
+            views: wire.views,
+            profiles: wire.profiles,
+            dormant_auth: BTreeSet::new(),
+            cas_catalogs,
+        }
+    }
+}
+
+impl From<WorkspaceSpec> for WireWorkspaceSpec {
+    fn from(spec: WorkspaceSpec) -> Self {
+        let cas = &spec.cas_catalogs;
+        let catalogs = spec
+            .catalogs
+            .into_iter()
+            .map(|(name, cat)| {
+                let is_cas = cas.contains(&name);
+                (name, WireCatalogSpec::from_catalog(cat, is_cas))
+            })
+            .collect();
+        Self {
+            version: spec.version,
+            include: spec.include,
+            defaults: spec.defaults,
+            limits: spec.limits,
+            auth: spec.auth,
+            catalogs,
+            tables: spec.tables,
+            views: spec.views,
+            profiles: spec.profiles,
+        }
+    }
 }
 
 impl PartialEq for WorkspaceSpec {
@@ -98,6 +444,7 @@ impl PartialEq for WorkspaceSpec {
             && self.limits == other.limits
             && self.auth == other.auth
             && self.catalogs == other.catalogs
+            && self.cas_catalogs == other.cas_catalogs
             && self.tables == other.tables
             && self.views == other.views
             && self.profiles == other.profiles
@@ -117,6 +464,7 @@ impl Default for WorkspaceSpec {
             views: BTreeMap::new(),
             profiles: BTreeMap::new(),
             dormant_auth: BTreeSet::new(),
+            cas_catalogs: BTreeSet::new(),
         }
     }
 }
@@ -571,19 +919,32 @@ impl WorkspaceSpec {
             || !self.dormant_auth.contains(name)
     }
 
+    /// Returns true when `[catalogs.<name>]` was declared with `type = "cas"`.
+    pub fn is_cas_catalog(&self, name: &str) -> bool {
+        self.cas_catalogs.contains(name)
+            && matches!(self.catalogs.get(name), Some(CatalogSpec::Iceberg { .. }))
+    }
+
     #[doc(hidden)]
     pub fn downgrade_untrusted_writes(&mut self) {
         let mut shared_spec = shared::WorkspaceSpec::from(&*self);
         shared_spec.downgrade_untrusted_writes();
         let dormant = std::mem::take(&mut self.dormant_auth);
+        let cas = std::mem::take(&mut self.cas_catalogs);
         *self = WorkspaceSpec::from(shared_spec);
         self.dormant_auth = dormant;
+        self.cas_catalogs = cas;
     }
 
     pub fn parse(text: &str) -> exn::Result<Self, crate::IoError> {
-        shared::parse_embedded_or_wire(text)
+        let mut spec = shared::parse_embedded_or_wire(text)
             .map(Self::from)
-            .map_err(|err| codec::map_workspace_error(err, None))
+            .map_err(|err| codec::map_workspace_error(err, None))?;
+        spec.cas_catalogs =
+            codec::extract_cas_catalogs_from_text(text, WorkspaceFormat::sniff(text));
+        spec.cas_catalogs
+            .retain(|name| matches!(spec.catalogs.get(name), Some(CatalogSpec::Iceberg { .. })));
+        Ok(spec)
     }
 
     /// File callers of the embedded C ABI supply the source and its directory together.
@@ -595,13 +956,21 @@ impl WorkspaceSpec {
             base_dir: PathBuf,
         }
         if let Ok(input) = serde_json::from_str::<FileInput>(text) {
-            shared::parse_embedded_with_base_dir(
+            let mut spec = shared::parse_embedded_with_base_dir(
                 &input.dsl,
                 &input.base_dir,
                 matches!(posture, TrustPosture::UntrustedProject { .. }),
             )
             .map(Self::from)
-            .map_err(|err| codec::map_workspace_error(err, Some(posture)))
+            .map_err(|err| codec::map_workspace_error(err, Some(posture)))?;
+            spec.cas_catalogs = codec::extract_cas_catalogs_from_text(
+                &input.dsl,
+                WorkspaceFormat::sniff(&input.dsl),
+            );
+            spec.cas_catalogs.retain(|name| {
+                matches!(spec.catalogs.get(name), Some(CatalogSpec::Iceberg { .. }))
+            });
+            Ok(spec)
         } else {
             Self::parse(text)
         }
@@ -1247,6 +1616,7 @@ impl From<shared::WorkspaceSpec> for WorkspaceSpec {
                 .collect(),
             profiles: v.profiles.into_iter().map(|(k, p)| (k, p.into())).collect(),
             dormant_auth,
+            cas_catalogs: BTreeSet::new(),
         }
     }
 }

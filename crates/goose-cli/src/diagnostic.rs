@@ -257,12 +257,14 @@ pub(crate) fn classify_agent_error(
                 )
             }
         }
-        ErrorCode::QuotaExceeded => (
-            "quota_exceeded",
-            Some(
-                "Narrow the scan with predicates or LIMIT, or raise the configured scan/concurrency quota.",
-            ),
-        ),
+        ErrorCode::QuotaExceeded => {
+            let hint = if message.contains("max_scan_bytes") {
+                SCAN_BUDGET_HINT
+            } else {
+                "Narrow the scan with predicates or LIMIT, or raise the configured scan/concurrency quota."
+            };
+            ("quota_exceeded", Some(hint))
+        }
         ErrorCode::Timeout => (
             "timeout",
             Some("Narrow the scan with predicates or LIMIT, or increase the query timeout."),
@@ -297,6 +299,8 @@ pub fn format_agent_error(err: &crate::error::CliError) -> String {
 const GENERIC_INVALID_SQL_HINT: &str =
     "Verify the SQL statement, arguments, and referenced identifiers.";
 
+const SCAN_BUDGET_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+
 const READ_ONLY_HINT: &str = "The target is read-only, so credentials will not help. Remove `read_only = true` from the catalog or table in Goosefile.toml, select a writable --profile, or drop --read-only / GOOSE_READ_ONLY.";
 
 const SESSION_READ_ONLY_HINT: &str = "This session is read-only. An automatically discovered Goosefile opens read-only until you pass -w <Goosefile> after review; --read-only, GOOSE_READ_ONLY and read-only profiles also disable writes.";
@@ -326,8 +330,9 @@ fn read_only_hint(message: &str) -> Option<&'static str> {
 pub fn format_human_error(err: &crate::error::CliError) -> String {
     let (line, _, raw_message) = err.agent_location();
     let first_line = raw_message.lines().next().unwrap_or(raw_message).trim();
-    let (code, hint) = classify_agent_error(err.code, first_line, line.is_some());
-    let hint = hint
+    let (code, _) = classify_agent_error(err.code, first_line, line.is_some());
+    let hint = err
+        .hint()
         .filter(|hint| *hint != GENERIC_INVALID_SQL_HINT)
         .filter(|_| !err.message.to_ascii_lowercase().contains("hint:"));
     let mut text = format!("error [{code}]: {}", err.message.trim_end());

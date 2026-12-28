@@ -52,7 +52,7 @@ pub(super) fn catalogs_rows(ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
         .map(|mount| {
             vec![
                 ScalarValue::Utf8(mount.alias.clone()),
-                ScalarValue::Utf8(mount.kind.as_str().to_owned()),
+                ScalarValue::Utf8(mount.catalog_type().to_owned()),
                 ScalarValue::Boolean(mount.read_only),
             ]
         })

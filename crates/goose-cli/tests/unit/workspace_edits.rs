@@ -370,16 +370,33 @@ fn agent_diagnostic_classifies_workspace_env_and_quota_exceeded() {
 
     let quota_err = api::error::CliError::new(
         goose_ir::ErrorCode::QuotaExceeded,
-        "Estimated scan of 20000000 bytes exceeds max_scan_bytes 1048576",
+        "Decompressed scan exceeds max_scan_bytes 4096",
+    );
+    assert_eq!(
+        quota_err.hint(),
+        Some(
+            "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+        )
     );
     let quota_json: Value =
         serde_json::from_str(&api::diagnostic::format_agent_error(&quota_err)).unwrap();
     assert_eq!(quota_json["error"]["code"], "quota_exceeded");
+    assert_eq!(
+        quota_json["error"]["message"],
+        "Decompressed scan exceeds max_scan_bytes 4096"
+    );
+    assert_eq!(
+        quota_json["error"]["hint"],
+        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+    );
+
+    let concurrency_quota = api::error::CliError::new(
+        goose_ir::ErrorCode::QuotaExceeded,
+        "Tenant concurrency limit exceeded",
+    );
     assert!(
-        quota_json["error"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("quota"),
-        "{quota_json}"
+        concurrency_quota
+            .hint()
+            .is_some_and(|h| h.contains("quota"))
     );
 }

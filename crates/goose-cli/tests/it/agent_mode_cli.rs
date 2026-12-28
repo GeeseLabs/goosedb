@@ -295,7 +295,7 @@ fn agent_mode_emits_structured_json_errors_with_location_and_hint() {
 
     let run_err = |extra_args: &[&str], sql: &str| -> Value {
         let out = goose(&home.0)
-            .env("AI_AGENT", "1")
+            .arg("--agent")
             .args(extra_args)
             .args(["-c", sql])
             .output()
@@ -388,10 +388,23 @@ fn agent_mode_emits_structured_json_errors_with_location_and_hint() {
             .is_some_and(|h| h.contains("--scratch-dir"))
     );
 
-    // 7. Piped stdin SQL error also emits structured JSON in agent mode.
-    let mut child = goose(&home.0)
+    // 7. Piped stdin SQL error emits structured JSON with explicit --agent, while ambient
+    //    coding-agent env vars alone keep stderr errors human-readable.
+    let ambient_err = goose(&home.0)
         .env("AI_AGENT", "1")
-        .args(["sql"])
+        .args(["-c", "SELECT missing_col FROM 'sales.csv'"])
+        .output()
+        .unwrap();
+    assert!(!ambient_err.status.success());
+    let ambient_stderr = String::from_utf8(ambient_err.stderr).unwrap();
+    assert!(
+        ambient_stderr.starts_with("error [column_not_found]:")
+            && ambient_stderr.contains("\n  hint: "),
+        "ambient AI_AGENT without --agent should emit human error:\n{ambient_stderr}"
+    );
+
+    let mut child = goose(&home.0)
+        .args(["sql", "--agent"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -106,10 +106,43 @@ impl TryFrom<RawProfileOverlay> for ProfileOverlay {
 impl WorkspaceSpec {
     /// Consume the profile declarations and return just the active workspace.
     pub fn resolve_profile(self, profile: Option<&str>) -> exn::Result<Self, IoError> {
-        shared::WorkspaceSpec::from(&self)
+        let mut cas = self.cas_catalogs.clone();
+        let overlay_catalogs = profile
+            .and_then(|p| self.profiles.get(p))
+            .map(|o| o.catalogs.clone());
+        let mut resolved = shared::WorkspaceSpec::from(&self)
             .resolve_profile(profile)
             .map(Self::from)
-            .map_err(|err| map_workspace_error(err, None))
+            .map_err(|err| map_workspace_error(err, None))?;
+        apply_profile_cas_patches(&mut cas, overlay_catalogs.as_ref());
+        cas.retain(|name| {
+            matches!(
+                resolved.catalogs.get(name),
+                Some(super::CatalogSpec::Iceberg { .. })
+            )
+        });
+        resolved.cas_catalogs = cas;
+        Ok(resolved)
+    }
+}
+
+fn apply_profile_cas_patches(
+    cas: &mut std::collections::BTreeSet<String>,
+    patches: Option<&BTreeMap<String, ResourcePatch>>,
+) {
+    let Some(patches) = patches else {
+        return;
+    };
+    for (name, patch) in patches {
+        if patch.0.contains_key("remove") {
+            cas.remove(name);
+        } else if let Some(ty) = patch.0.get("type").and_then(serde_json::Value::as_str) {
+            if ty == "cas" {
+                cas.insert(name.clone());
+            } else {
+                cas.remove(name);
+            }
+        }
     }
 }
 
@@ -151,6 +184,8 @@ fn load(
         validate: false,
     };
     let hook_err: std::cell::RefCell<Option<exn::Exn<IoError>>> = std::cell::RefCell::new(None);
+    let read_docs: std::cell::RefCell<Vec<(super::WorkspaceFormat, String)>> =
+        std::cell::RefCell::new(Vec::new());
     let mut read_file = |file: &Path| -> shared::Result<String> {
         let bytes = GlobalContext::current()
             .read_host_file_limited(file, shared::MAX_GOOSEFILE_BYTES + 1)
@@ -163,8 +198,12 @@ fn load(
         if bytes.len() > shared::MAX_GOOSEFILE_BYTES {
             return Err(shared::WorkspaceError::invalid("Goosefile exceeds 8 MiB"));
         }
-        String::from_utf8(bytes)
-            .map_err(|_| shared::WorkspaceError::invalid("Goosefile must be UTF-8"))
+        let text = String::from_utf8(bytes)
+            .map_err(|_| shared::WorkspaceError::invalid("Goosefile must be UTF-8"))?;
+        if let Ok(fmt) = super::WorkspaceFormat::from_path(file) {
+            read_docs.borrow_mut().push((fmt, text.clone()));
+        }
+        Ok(text)
     };
     let mut resolve_path = |file: &Path| -> shared::Result<PathBuf> {
         LocalPathPolicy::resolve_path(file).map_err(|err| {
@@ -199,6 +238,44 @@ fn load(
     };
 
     let mut spec = WorkspaceSpec::from(shared_spec);
+    let mut cas = std::collections::BTreeSet::new();
+    let parsed_docs: Vec<serde_json::Value> = read_docs
+        .into_inner()
+        .into_iter()
+        .filter_map(|(fmt, text)| super::codec::parse_raw_document(&text, fmt))
+        .collect();
+    for doc in &parsed_docs {
+        cas.extend(super::codec::declared_cas_catalogs_in_doc(doc));
+    }
+    if let Some(prof_name) = profile {
+        for doc in &parsed_docs {
+            if let Some(patches) = doc
+                .get("profiles")
+                .and_then(|p| p.get(prof_name))
+                .and_then(|p| p.get("catalogs"))
+                .and_then(serde_json::Value::as_object)
+            {
+                for (name, patch) in patches {
+                    if patch.get("remove").is_some() {
+                        cas.remove(name);
+                    } else if let Some(ty) = patch.get("type").and_then(serde_json::Value::as_str) {
+                        if ty == "cas" {
+                            cas.insert(name.clone());
+                        } else {
+                            cas.remove(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cas.retain(|name| {
+        matches!(
+            spec.catalogs.get(name),
+            Some(super::CatalogSpec::Iceberg { .. })
+        )
+    });
+    spec.cas_catalogs = cas;
     let warnings = spec.validate(posture.clone())?;
     if matches!(posture, TrustPosture::UntrustedProject { .. }) {
         spec.downgrade_untrusted_writes();

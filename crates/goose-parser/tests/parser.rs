@@ -808,15 +808,37 @@ fn parses_canonical_at_time_travel_and_rejects_as_of() {
         "SELECT * FROM t FOR SYSTEM_TIME AS OF '2026-01-01T00:00:00Z'",
         "SELECT * FROM t BRANCH AS OF 'main'",
         "SELECT * FROM t FOR TAG AS OF 'v1'",
-        "CREATE TABLE c CLONE src VERSION AS OF 42",
     ] {
         let err = parse(retired).unwrap_err();
-        assert!(
-            err.message
-                .contains("Use AT (VERSION => ...) or AT (TIMESTAMP => ...)"),
+        assert_eq!(
+            err.message,
+            "SQL parse error: Use AT (VERSION => ...) or AT (TIMESTAMP => ...) while parsing query",
             "`{retired}` -> {err}"
         );
     }
+    let clone_retired = parse("CREATE TABLE c CLONE src VERSION AS OF 42").unwrap_err();
+    assert!(
+        clone_retired
+            .message
+            .contains("Use AT (VERSION => ...) or AT (TIMESTAMP => ...)")
+            && !clone_retired.message.contains("did you mean"),
+        "{clone_retired}"
+    );
+    for directive_sql in [
+        "ALTER TABLE t SET TBLPROPERTIES ('a' = 'b')",
+        "CREATE TABLE t (a INT) TBLPROPERTIES ('a' = 'b')",
+    ] {
+        let err = parse(directive_sql).unwrap_err();
+        assert!(
+            !err.message.contains("did you mean"),
+            "`{directive_sql}` appended bogus suggestion: {err}"
+        );
+    }
+    let from_typo = parse("SELECT * FRO t").unwrap_err();
+    assert!(
+        from_typo.message.contains("did you mean 'FROM'?"),
+        "{from_typo}"
+    );
 
     // Bare `version` and `timestamp` remain valid implicit table aliases when not followed by `AS
     // OF`.
