@@ -145,6 +145,7 @@ impl ParquetMorselCursor {
                             rows: std::iter::once(0..rows).collect(),
                             columns,
                         }));
+                        self.late_offset_probed = true;
                     }
                 },
                 PendingFilterIo::Dict(slot) => match slot.poll() {
@@ -501,7 +502,8 @@ impl ParquetMorselCursor {
                         } else {
                             None
                         };
-                        if let (Some(fb), Some(plan)) = (fb, self.pages.as_deref())
+                        if self.late_offset_probed
+                            && let (Some(fb), Some(plan)) = (fb, self.pages.as_deref())
                             && is_native
                             && !fb.should_skip_sparse_defer(col_idx)
                             && !probed_cols.contains(&col_idx)

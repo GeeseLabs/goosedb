@@ -1176,3 +1176,181 @@ fn clustered_low_selectivity_keeps_sparse_defer_active_and_saves_wire_bytes() {
         "expected clustered sparse reads ({payload_bytes} B) to transfer < 50% of full payload ({full_payload_bytes} B)"
     );
 }
+
+#[test]
+fn static_page_index_pruned_rgs_do_not_poison_late_sparse_defer() {
+    use std::sync::atomic::Ordering;
+
+    use goose_io::ObjectStore;
+    use goose_io::ObjectStoreScanMode;
+    use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use parquet::basic::Compression;
+    use parquet::basic::ZstdLevel;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::ByteArrayType;
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("static_then_clustered_sparse_defer.parquet");
+    let num_static_rgs = 8usize;
+    let num_clustered_rgs = 16usize;
+    let rows_per_page = 512usize;
+    let pages_per_rg = 8usize;
+    let rg_rows = rows_per_page * pages_per_rg;
+
+    let schema = Arc::new(
+        parse_message_type(
+            "message root {
+                REQUIRED INT64 k;
+                REQUIRED INT64 val;
+                REQUIRED BYTE_ARRAY payload (UTF8);
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(rows_per_page)
+            .set_write_batch_size(rows_per_page)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("k"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("val"), false)
+            .set_column_dictionary_enabled(
+                parquet::schema::types::ColumnPath::from("payload"),
+                false,
+            )
+            .build(),
+    );
+    let mut writer =
+        SerializedFileWriter::new(std::fs::File::create(&path).unwrap(), schema, props).unwrap();
+    for rg_idx in 0..(num_static_rgs + num_clustered_rgs) {
+        let mut rg = writer.next_row_group().unwrap();
+        let ks: Vec<i64> = if rg_idx < num_static_rgs {
+            // Sorted per RG: static PageIndex prunes `k = 0` to page 0 (`bounds = 0..512`,
+            // `bounds.len() < rg_rows`) while `est_selectivity = 1/4096 < SPARSE_PASS_RATE`
+            // keeps payload columns in `sparse_deferred_cols`.
+            (0..rg_rows as i64).collect()
+        } else {
+            // Unprunable page bounds `[-100, 100]` with clustered matches in page 0 (`0..64`):
+            // relies on late `PendingFilterIo::Offsets` + sparse payload reads.
+            (0..rg_rows)
+                .map(|r| {
+                    if r < 64 {
+                        0
+                    } else if r % 2 == 0 {
+                        -100
+                    } else {
+                        100
+                    }
+                })
+                .collect()
+        };
+        let vals: Vec<i64> = (0..rg_rows)
+            .map(|r| (rg_idx as i64) * 100_000 + r as i64)
+            .collect();
+        let payloads: Vec<ByteArray> = (0..rg_rows)
+            .map(|r| {
+                ByteArray::from(
+                    format!("rg{rg_idx:04}_row{r:05}_payload_body_0123456789abcdef").as_str(),
+                )
+            })
+            .collect();
+
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<Int64Type>()
+            .write_batch(&ks, None, None)
+            .unwrap();
+        c0.close().unwrap();
+
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<Int64Type>()
+            .write_batch(&vals, None, None)
+            .unwrap();
+        c1.close().unwrap();
+
+        let mut c2 = rg.next_column().unwrap().unwrap();
+        c2.typed::<ByteArrayType>()
+            .write_batch(&payloads, None, None)
+            .unwrap();
+        c2.close().unwrap();
+
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+
+    let raw = std::fs::read(&path).unwrap();
+    let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let meta = reader.metadata();
+    let full_payload_bytes: u64 = meta
+        .row_groups()
+        .iter()
+        .flat_map(|rg| (1..rg.num_columns()).map(|c| rg.column(c).byte_range().1))
+        .sum();
+
+    let open = |mode: ObjectStoreScanMode| {
+        let store = Arc::new(OffsetTrackingStore::new(raw.clone(), meta, false));
+        let mut table =
+            ParquetTableSource::open("static_then_clustered", vec![path.clone()]).unwrap();
+        for file in table.files_mut() {
+            *file.tail_bytes_mut() = None;
+        }
+        *table.object_store_mut() = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        *table.object_store_opts_mut() = ObjectStoreScanOptions {
+            mode,
+            io_concurrency: 8,
+            prefetch_morsels: 8,
+            max_prefetch_bytes: 16 << 20,
+            ..Default::default()
+        };
+        (table, store)
+    };
+
+    let (async_table, async_store) = open(ObjectStoreScanMode::AsyncPrefetchCoalesced);
+    let (serial_table, _) = open(ObjectStoreScanMode::NaiveSerial);
+    let filters = [col("k").eq(Expr::Literal(ScalarValue::Int64(0)))];
+    let proj = [0usize, 1, 2];
+
+    let got = drain_table_scan(
+        &async_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    let expected = drain_table_scan(
+        &serial_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    assert_eq!(got, expected);
+    assert_eq!(got.len(), num_static_rgs + num_clustered_rgs * 64);
+
+    let offset_gets = async_store.offset_gets.load(Ordering::SeqCst);
+    let payload_bytes = async_store.payload_bytes.load(Ordering::SeqCst);
+    assert_eq!(
+        offset_gets, num_clustered_rgs,
+        "static PageIndex-pruned leading RGs must not poison late sparse deferral on trailing clustered RGs"
+    );
+    assert!(
+        payload_bytes * 2 < full_payload_bytes,
+        "expected sparse reads ({payload_bytes} B) to transfer < 50% of full payload ({full_payload_bytes} B)"
+    );
+}
