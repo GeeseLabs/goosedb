@@ -1003,9 +1003,12 @@ impl IndexFile<'_> {
                     .filter_map(|s| usize::try_from(s.end.saturating_sub(s.start)).ok())
                     .fold(0usize, usize::saturating_add);
                 // Use sparse page prefetch inside `MorselPrefetchHub` only when coalesced
-                // surviving pages save strictly more than 25% of the column chunk's wire
-                // bytes; otherwise prefetch the whole chunk cleanly in one contiguous span.
-                if coalesced_bytes.saturating_mul(4) < col_len.saturating_mul(3) {
+                // surviving pages save at least 25% of the column chunk's wire bytes;
+                // otherwise prefetch the whole chunk cleanly in one contiguous span.
+                if super::filter::sparse_meets_savings_threshold(
+                    col_len as u64,
+                    coalesced_bytes as u64,
+                ) {
                     sparse_pages.insert(
                         col,
                         crate::parquet_reader::prefetch::SparsePrefetchColumn { ranges, rows },

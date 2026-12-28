@@ -273,6 +273,54 @@ fn adaptive_filter_feedback_throttles_resamples_recovers_and_bails_out_dict_prob
 }
 
 #[test]
+fn adaptive_filter_feedback_sparse_defer_bailout_respects_25pct_threshold_and_bounds() {
+    use goose_parquet::filter::sparse_meets_savings_threshold;
+
+    // 1. Single-source 25% wire-byte savings threshold boundary & overflow safety.
+    assert!(!sparse_meets_savings_threshold(0, 0));
+    assert!(sparse_meets_savings_threshold(100, 75));
+    assert!(!sparse_meets_savings_threshold(100, 76));
+    assert!(!sparse_meets_savings_threshold(100, 100));
+    assert!(!sparse_meets_savings_threshold(100, 120));
+    assert!(sparse_meets_savings_threshold(u64::MAX, 0));
+    assert!(!sparse_meets_savings_threshold(u64::MAX, u64::MAX));
+
+    let fb = AdaptiveFilterFeedback::new(3);
+
+    // 2. Out-of-bounds and zero-byte probes are safe no-ops.
+    assert!(!fb.should_skip_sparse_defer(99));
+    fb.record_sparse_probe(99, 1_000, 1_000);
+    for _ in 0..(AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES + 2) {
+        fb.record_sparse_probe(0, 0, 0);
+    }
+    assert!(!fb.should_skip_sparse_defer(0));
+
+    // 3. Unproductive probes (< 25% savings) trip bailout right at SPARSE_BAILOUT_PROBES.
+    for _ in 0..(AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES - 1) {
+        fb.record_sparse_probe(0, 1_000, 1_000);
+        assert!(!fb.should_skip_sparse_defer(0));
+    }
+    fb.record_sparse_probe(0, 1_000, 800); // cumulative saved = 200 / 4000 = 5% < 25%
+    assert!(fb.should_skip_sparse_defer(0));
+
+    // 4. Clustered probes saving >= 25% stay active (exact 25% boundary does not bail out).
+    for _ in 0..(AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES + 4) {
+        fb.record_sparse_probe(1, 1_000, 750);
+        assert!(!fb.should_skip_sparse_defer(1));
+    }
+
+    // 5. Initially productive column that later turns unordered bails out once cumulative savings
+    //    drop strictly below 25%.
+    fb.record_sparse_probe(2, 1_000, 500); // 50%
+    fb.record_sparse_probe(2, 1_000, 500); // 50%
+    fb.record_sparse_probe(2, 1_000, 1_000); // 33.3%
+    fb.record_sparse_probe(2, 1_000, 1_000); // 25.0% -> stays active
+    assert!(!fb.should_skip_sparse_defer(2));
+    fb.record_sparse_probe(2, 1_000, 1_000); // 20.0% < 25% -> bails out
+    assert!(fb.should_skip_sparse_defer(2));
+}
+
+#[test]
 fn parquet_error_to_io_preserves_nested_typed_io_errors_and_maps_corruption() {
     use goose_ir::ErrorCode;
     use goose_parquet::IoError;

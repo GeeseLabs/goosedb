@@ -47,6 +47,7 @@ use crate::parquet_reader::morsel::init_delete_active;
 use crate::parquet_reader::morsel::join_page_bytes;
 use crate::parquet_reader::morsel::window_rows_for_budget;
 use crate::parquet_reader::page_index::PageScanPlan;
+use crate::parquet_reader::page_index::dictionary_bytes;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 use crate::pread::ColumnChunkSlice;
 use crate::table_source::ParquetMorsel;
@@ -144,6 +145,7 @@ impl ParquetMorselCursor {
                             rows: std::iter::once(0..rows).collect(),
                             columns,
                         }));
+                        self.late_offset_probed = true;
                     }
                 },
                 PendingFilterIo::Dict(slot) => match slot.poll() {
@@ -222,6 +224,7 @@ impl ParquetMorselCursor {
             }
             // Unordered predicate pages can all overlap the literal, yet
             // exact filtering may leave only a handful of payload pages.
+            let fb = self.morsel.filter_feedback.as_deref();
             if self.pages.is_none()
                 && rows.saturating_mul(crate::parquet_reader::prefetch::SPARSE_ROW_FACTOR)
                     < self.morsel.num_rows
@@ -232,7 +235,8 @@ impl ParquetMorselCursor {
                 let mut ranges = Vec::new();
                 for (pos, &col) in self.proj_indices.iter().enumerate() {
                     if fp.cached_cols[pos].is_none()
-                        && !self.has_whole_chunk(col)
+                        && !self.has_prefetched_chunk(col)
+                        && !fb.is_some_and(|f| f.should_skip_sparse_defer(col))
                         && !cols.contains(&col)
                         && supports_native_col(
                             self.rg_meta(),
@@ -470,7 +474,12 @@ impl ParquetMorselCursor {
                 CursorBackend::Object { ctx, .. } => {
                     let bounds = self.morsel.start_row_in_rg
                         ..self.morsel.start_row_in_rg + self.morsel.num_rows;
+                    let fb =
+                        self.morsel.filter_feedback.as_deref().filter(|_| {
+                            ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+                        });
                     let mut reqs: Vec<PayloadRequest> = Vec::new();
+                    let mut probed_cols: Vec<usize> = Vec::new();
                     for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
                         if cached[pos].is_some()
                             || self.has_prefetched_chunk(col_idx)
@@ -479,11 +488,9 @@ impl ParquetMorselCursor {
                             continue;
                         }
                         let dt = &self.proj_schema.field(pos).data_type;
-                        if multi_window && self.is_indexed_payload_col(col_idx, dt) {
-                            continue;
-                        }
-                        if supports_native_col(self.rg_meta(), col_idx, dt)
-                            && let Some((ranges, sparse_rows)) = self.pages.as_ref().and_then(|p| {
+                        let is_native = supports_native_col(self.rg_meta(), col_idx, dt);
+                        let sparse_plan = if is_native {
+                            self.pages.as_ref().and_then(|p| {
                                 p.plan_sparse_column(
                                     col_idx,
                                     self.rg_meta().column(col_idx),
@@ -492,7 +499,38 @@ impl ParquetMorselCursor {
                                     ctx.file_len,
                                 )
                             })
+                        } else {
+                            None
+                        };
+                        if self.late_offset_probed
+                            && let (Some(fb), Some(plan)) = (fb, self.pages.as_deref())
+                            && is_native
+                            && !fb.should_skip_sparse_defer(col_idx)
+                            && !probed_cols.contains(&col_idx)
                         {
+                            probed_cols.push(col_idx);
+                            let col_meta = self.rg_meta().column(col_idx);
+                            let (_, full_len) = col_meta.byte_range();
+                            let baseline_bytes = sparse_probe_baseline_bytes(
+                                plan,
+                                col_idx,
+                                col_meta,
+                                bounds.clone(),
+                                self.morsel.rg_rows,
+                                ctx.file_len,
+                                full_len,
+                            );
+                            let sparse_bytes =
+                                sparse_plan.as_ref().map_or(baseline_bytes, |(r, _)| {
+                                    r.iter()
+                                        .fold(0u64, |acc, b| acc.saturating_add(b.len as u64))
+                                });
+                            fb.record_sparse_probe(col_idx, baseline_bytes, sparse_bytes);
+                        }
+                        if multi_window && self.is_indexed_payload_col(col_idx, dt) {
+                            continue;
+                        }
+                        if let Some((ranges, sparse_rows)) = sparse_plan {
                             reqs.push(PayloadRequest::Sparse {
                                 col_idx,
                                 ranges,
@@ -540,5 +578,45 @@ impl ParquetMorselCursor {
             };
         }
         Ok(None)
+    }
+}
+
+/// Computes the wire-byte baseline for an on-demand sparse payload probe of `col_idx`.
+///
+/// For whole-row-group morsels this is the full compressed column chunk (`full_len`).
+/// For sub-row-group morsels (`bounds.len() < rg_rows`) it sums the pages overlapping
+/// `bounds` (plus any dictionary page) so splitting a row group across morsels does not
+/// falsely look like sparse page savings when every page inside the morsel survives.
+fn sparse_probe_baseline_bytes(
+    plan: &PageScanPlan,
+    col_idx: usize,
+    col_meta: &parquet::file::metadata::ColumnChunkMetaData,
+    bounds: Range<usize>,
+    rg_rows: usize,
+    file_len: u64,
+    full_len: u64,
+) -> u64 {
+    if bounds.len() >= rg_rows {
+        return full_len;
+    }
+    let Some(pages) = plan.columns.get(&col_idx) else {
+        return full_len;
+    };
+    let mut baseline = if col_meta.dictionary_page_offset().is_some() {
+        dictionary_bytes(col_meta, file_len).map_or(0u64, |r| r.len as u64)
+    } else {
+        0u64
+    };
+    let first = pages.partition_point(|page| page.rows.end <= bounds.start);
+    for page in &pages[first..] {
+        if page.rows.start >= bounds.end {
+            break;
+        }
+        baseline = baseline.saturating_add(page.bytes.len as u64);
+    }
+    if baseline == 0 {
+        full_len
+    } else {
+        baseline.min(full_len)
     }
 }

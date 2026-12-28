@@ -255,11 +255,17 @@ impl RgPrefetchPlan {
             } else {
                 sel.clamp(0.0, 1.0)
             };
-            if observed && sel * self.rg_rows as f64 >= 1.0 {
+            let expect_surviving = observed && sel * self.rg_rows as f64 >= 1.0;
+            if expect_surviving {
                 self.deferred_cols.iter().for_each(&mut include);
             }
             if observed && sel >= SPARSE_PASS_RATE {
                 self.sparse_deferred_cols.iter().for_each(&mut include);
+            } else if expect_surviving {
+                self.sparse_deferred_cols
+                    .iter()
+                    .filter(|&&(col, ..)| fb.should_skip_sparse_defer(col))
+                    .for_each(&mut include);
             }
         }
         cols

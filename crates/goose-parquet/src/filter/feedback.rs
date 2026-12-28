@@ -27,12 +27,59 @@ struct FilterSample {
     eval_ns: u64,
 }
 
+/// Single-source wire-byte savings gate for Parquet sparse page reading (`>= 25%` saved:
+/// `saved_bytes * 4 >= full_bytes`, equivalently `sparse_bytes * 4 <= full_bytes * 3`).
+#[inline]
+pub fn sparse_meets_savings_threshold(full_bytes: u64, sparse_bytes: u64) -> bool {
+    let saved = full_bytes.saturating_sub(sparse_bytes);
+    full_bytes > 0 && u128::from(saved) * 4 >= u128::from(full_bytes)
+}
+
+/// Lock-free adaptive bailout counter for late sparse-page payload deferral.
+///
+/// Publishes `saved_bytes` before `full_bytes` and `full_bytes` before `probes` with `Release`
+/// ordering; readers observe `probes` before `full_bytes` before `saved_bytes` with `Acquire`
+/// ordering so a concurrent in-flight probe can never cause a spurious under-count of
+/// `saved_bytes` relative to `full_bytes`.
+#[derive(Debug, Default)]
+struct AtomicSparseBailout {
+    probes: AtomicU64,
+    full_bytes: AtomicU64,
+    saved_bytes: AtomicU64,
+}
+
+impl AtomicSparseBailout {
+    #[inline]
+    fn record(&self, full_bytes: u64, sparse_bytes: u64) {
+        if full_bytes == 0 {
+            return;
+        }
+        let saved = full_bytes.saturating_sub(sparse_bytes);
+        if saved > 0 {
+            self.saved_bytes.fetch_add(saved, Ordering::Release);
+        }
+        self.full_bytes.fetch_add(full_bytes, Ordering::Release);
+        self.probes.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_disabled(&self, min_probes: u64) -> bool {
+        if self.probes.load(Ordering::Acquire) < min_probes {
+            return false;
+        }
+        let full = self.full_bytes.load(Ordering::Acquire);
+        let saved = self.saved_bytes.load(Ordering::Acquire);
+        full > 0 && !sparse_meets_savings_threshold(full, full.saturating_sub(saved))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ColumnFilterFeedback {
     sample: parking_lot::Mutex<FilterSample>,
     throttled: AtomicBool,
     calls: AtomicU64,
     dict_bailout: AtomicProbeBailout,
+    sparse_bailout: AtomicSparseBailout,
 }
 
 /// Scan-scoped adaptive filter feedback shared across all morsels of one Parquet/Iceberg scan.
@@ -55,6 +102,9 @@ impl AdaptiveFilterFeedback {
     /// before later morsels stop issuing a separate dictionary read for it. Each probe is a
     /// synchronous GET ahead of the column chunk read.
     pub const DICT_BAILOUT_PROBES: u32 = ADAPTIVE_BAILOUT_PROBES as u32;
+    /// Minimum on-demand sparse-page payload probes before bailing out of sparse deferral
+    /// when cumulative wire-byte savings stay below 25%.
+    pub const SPARSE_BAILOUT_PROBES: u64 = 4;
 
     pub fn new(num_columns: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -88,6 +138,27 @@ impl AdaptiveFilterFeedback {
             c.dict_bailout
                 .is_disabled(Self::DICT_BAILOUT_PROBES as usize)
         })
+    }
+
+    /// Records the baseline compressed column bytes (`full_bytes`) and planned sparse-page
+    /// wire bytes (`sparse_bytes`) observed during an on-demand sparse payload probe of
+    /// `col_idx`.
+    #[inline]
+    pub fn record_sparse_probe(&self, col_idx: usize, full_bytes: u64, sparse_bytes: u64) {
+        if let Some(c) = self.cols.get(col_idx) {
+            c.sparse_bailout.record(full_bytes, sparse_bytes);
+        }
+    }
+
+    /// Whether on-demand sparse-page payload deferral for `col_idx` has failed to achieve
+    /// `>= 25%` cumulative wire-byte savings across at least `SPARSE_BAILOUT_PROBES` probes,
+    /// so subsequent morsels should skip per-RG `OffsetIndex` reads and promote `col_idx`
+    /// into `MorselPrefetchHub`.
+    #[inline]
+    pub fn should_skip_sparse_defer(&self, col_idx: usize) -> bool {
+        self.cols
+            .get(col_idx)
+            .is_some_and(|c| c.sparse_bailout.is_disabled(Self::SPARSE_BAILOUT_PROBES))
     }
 
     /// Observed pass rate (`rows_out / rows_in`) once warmup rows have been sampled for `col_idx`.
