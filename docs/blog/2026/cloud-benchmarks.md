@@ -1,5 +1,5 @@
 ---
-title: "Cloud Analytics Never Runs in One Context: Workload Design and Cross-Machine Breakdown in GooseDB"
+title: "Cloud Benchmarks and Moving Bottlenecks"
 date: 2026-12-28
 order: 14
 author: [goosedb-team]
@@ -8,7 +8,7 @@ editorial: true
 readingTime: "4 min read"
 tags: [benchmarks, performance, storage, execution]
 summary: "Three 4-vCPU cold-S3 hosts, 22 TPC-H SF20 queries: Parquet RTT bailout, bounded concurrency, and the CPU-to-NIC roofline."
-translation: /zh/blog/2026/cloud-workloads-and-cross-machine-roofline
+translation: /zh/blog/2026/cloud-benchmarks
 outline: [2, 3]
 aside: true
 sidebar: false
@@ -32,7 +32,7 @@ Right in the middle of that work, a post from `@BohuTANG` crossed our timeline r
 > Paper: doi.org/10.1145/3810991.3811634
 > — `@BohuTANG` on X
 
-That fourth note — logical uncompressed scan bytes versus 0.94 GiB of physical S3 reads — lands right on the central thesis of the TUM paper: cloud telemetry shifts with engine internals, hardware generation, concurrency, cache state, and `ELT + BI` pipelines (54.7% of `Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup> runtime), so surface metrics alone cannot reconstruct real workloads. Using the paper's `4 vCPU / 32 GiB` cold-S3 setup, we ran the full matrix across instances, concurrency levels, and storage formats to share how GooseDB handles these cloud regimes, prove where cross-machine gaps come from, and add three empirical nuances to the paper.
+That fourth note — logical uncompressed scan bytes versus 0.94 GiB of physical S3 reads — lands right on the central thesis of the TUM paper: cloud telemetry (`Snowset`<sup class="cite"><a href="#ref-2">[2]</a></sup> / `Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup>) shifts with engine internals, hardware generation, concurrency, cache state, and `ELT + BI` pipelines (54.7% of `Redset` runtime), so surface metrics alone cannot reconstruct real workloads. Using the paper's `4 vCPU / 32 GiB` cold-S3 setup, we ran the full matrix across instances, concurrency levels, and storage formats to share how GooseDB handles these cloud regimes, prove where cross-machine gaps come from, and add three empirical nuances to the paper.
 
 ## 1. Cold Object Storage: Managed Micro-Partitions vs. External Single-File Parquet
 

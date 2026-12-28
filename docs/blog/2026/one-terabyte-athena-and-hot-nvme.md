@@ -16,8 +16,8 @@ prev:
   text: "Memory safety by proof, not cardinality guesses"
   link: /blog/2026/memory-safety-by-proof
 next:
-  text: "Cloud Analytics Never Runs in One Context: Workload Design and Cross-Machine Breakdown in GooseDB"
-  link: /blog/2026/cloud-workloads-and-cross-machine-roofline
+  text: "Cloud Benchmarks and Moving Bottlenecks"
+  link: /blog/2026/cloud-benchmarks
 ---
 
 On the same 1 TB (SF1000) dataset in AWS `us-east-1` S3 Standard, running all 121 TPC-H and TPC-DS queries on Amazon Athena Engine v3 (Trino, `$5/TB`) took 35.4 minutes and scanned 2,714.8 GiB for $13.26. Amazon Athena DuckDB Scales at its 120-DPU cap (480 vCPU) cut that to 22.3 minutes for $10.23. On 20× `m8gd.2xlarge` (160 worker vCPU) with query result caching turned off (`--result-cache-bytes 0`), GooseDB's local NVMe block cache cleared the same 121 queries in 413.9 s for $1.09 on Parquet, and 373.1 s for $0.98 with `.goose` TPC-H plus Parquet TPC-DS. **Stateless core count loses to local NVMe remembering hot bytes.**

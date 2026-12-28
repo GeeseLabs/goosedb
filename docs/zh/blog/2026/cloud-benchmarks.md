@@ -1,5 +1,5 @@
 ---
-title: "云分析负载没有“标准环境”：GooseDB 的多负载设计与跨机型性能拆解"
+title: "云上基准测试与移动的瓶颈"
 date: 2026-12-28
 order: 14
 author: [goosedb-team]
@@ -8,7 +8,7 @@ editorial: true
 readingTime: "4 分钟阅读"
 tags: [benchmarks, performance, storage, execution]
 summary: "三款 4 vCPU 冷 S3 机型与 22 道 TPC-H SF20 查询：拆解 Parquet 往返熔断、有界并发物理功守恒与跨机型屋顶线。"
-translation: /blog/2026/cloud-workloads-and-cross-machine-roofline
+translation: /blog/2026/cloud-benchmarks
 outline: [2, 3]
 aside: true
 sidebar: false
@@ -32,7 +32,7 @@ prev:
 > Paper: doi.org/10.1145/3810991.3811634
 > — `@BohuTANG` on X
 
-推文最后那条“未压缩逻辑扫描量 vs 0.94 GiB 实际 S3 读取”，恰好踩中了 TUM 论文的核心论点：云数仓监控指标高度依赖引擎、云主机代际、并发争抢、冷热缓存与持续 `ELT + BI` 管道（占 `Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup> 运行时间的 54.7%），单靠表层耗时与粗粒度扫描量无法还原真实负载。我们顺手按论文的 `4 vCPU / 32 GiB` 冷 S3 矩阵跑了一遍完整复现，借这组数据聊两件事：GooseDB 怎么应对这几类云上负载，以及不同机型之间的差异到底来自哪里——顺带给原论文补上三点实证观察。
+推文最后那条“未压缩逻辑扫描量 vs 0.94 GiB 实际 S3 读取”，恰好踩中了 TUM 论文的核心论点：云数仓观测轨迹（`Snowset`<sup class="cite"><a href="#ref-2">[2]</a></sup> / `Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup>）高度依赖引擎、云主机代际、并发争抢、冷热缓存与持续 `ELT + BI` 管道（占 `Redset` 运行时间的 54.7%），单靠表层耗时与粗粒度扫描量无法还原真实负载。我们顺手按论文的 `4 vCPU / 32 GiB` 冷 S3 矩阵跑了一遍完整复现，借这组数据聊两件事：GooseDB 怎么应对这几类云上负载，以及不同机型之间的差异到底来自哪里——顺带给原论文补上三点实证观察。
 
 ## 1. 冷 S3 直读：受控微分区与不受控的外部单大文件 Parquet
 
