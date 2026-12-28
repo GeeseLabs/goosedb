@@ -321,6 +321,51 @@ fn adaptive_filter_feedback_sparse_defer_bailout_respects_25pct_threshold_and_bo
 }
 
 #[test]
+fn adaptive_filter_feedback_tracks_end_to_end_morsel_survival_and_sparse_verdict() {
+    let fb = AdaptiveFilterFeedback::new(2);
+
+    // Zero-row morsels are no-ops.
+    fb.record_morsel_outcome(0, 0);
+    assert_eq!(fb.morsels_completed(), 0);
+    assert_eq!(fb.morsels_with_survivors(), 0);
+    assert_eq!(fb.observed_morsel_pass_rate(), None);
+
+    // Below REORDER_WARMUP_ROWS: pass rate stays None while morsel counters advance.
+    fb.record_morsel_outcome(32_768, 0);
+    assert_eq!(fb.morsels_completed(), 1);
+    assert_eq!(fb.morsels_with_survivors(), 0);
+    assert_eq!(fb.observed_morsel_pass_rate(), None);
+
+    // Reaching REORDER_WARMUP_ROWS publishes exact cumulative survival rate.
+    fb.record_morsel_outcome(32_768, 128);
+    assert_eq!(fb.morsels_completed(), 2);
+    assert_eq!(fb.morsels_with_survivors(), 1);
+    let rate = fb.observed_morsel_pass_rate().expect("warmed up");
+    assert!((rate - (128.0 / 65_536.0)).abs() < 1e-12);
+
+    // Out-of-range rows_out clamps defensively to rows_in (<= 1.0).
+    let clamped = AdaptiveFilterFeedback::new(1);
+    clamped.record_morsel_outcome(AdaptiveFilterFeedback::REORDER_WARMUP_ROWS, u64::MAX);
+    assert_eq!(clamped.observed_morsel_pass_rate(), Some(1.0));
+
+    // Sparse probe verdict becomes true at SPARSE_BAILOUT_PROBES for both productive and
+    // unproductive columns, while out-of-bounds remains false.
+    assert!(!fb.has_sparse_probe_verdict(99));
+    for _ in 0..(AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES - 1) {
+        fb.record_sparse_probe(0, 1_000, 1_000);
+        fb.record_sparse_probe(1, 1_000, 500);
+        assert!(!fb.has_sparse_probe_verdict(0));
+        assert!(!fb.has_sparse_probe_verdict(1));
+    }
+    fb.record_sparse_probe(0, 1_000, 1_000);
+    fb.record_sparse_probe(1, 1_000, 500);
+    assert!(fb.has_sparse_probe_verdict(0));
+    assert!(fb.should_skip_sparse_defer(0));
+    assert!(fb.has_sparse_probe_verdict(1));
+    assert!(!fb.should_skip_sparse_defer(1));
+}
+
+#[test]
 fn parquet_error_to_io_preserves_nested_typed_io_errors_and_maps_corruption() {
     use goose_ir::ErrorCode;
     use goose_parquet::IoError;

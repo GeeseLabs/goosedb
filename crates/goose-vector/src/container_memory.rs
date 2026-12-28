@@ -191,10 +191,10 @@ impl ContainerMemory {
     }
 
     /// Registers an active bounded query memory limit so process-wide idle scan/decode buffer
-    /// pools scale down to match the tightest active query cap rather than hoarding a fraction
-    /// of total host RAM.
+    /// pools, prefetch windows, and spill tiers scale down to match the tightest active query cap
+    /// rather than hoarding a fraction of total host RAM.
     pub fn register_query_limit(&self, limit: usize) -> Option<QueryMemoryLimitGuard> {
-        if limit >= self.limit {
+        if limit >= self.shared_limit() {
             return None;
         }
         let charged = &self.charged;
@@ -220,8 +220,7 @@ impl ContainerMemory {
     /// DMA/Parquet buffers never inflate process RSS past the configured limit.
     pub fn try_retain_buffer(budget: Option<Self>, bytes: usize) -> Option<RetainedBuffer> {
         if let Some(host) = &budget {
-            let active_query_cap = host.charged.smallest_query_limit.0.load(Ordering::Acquire);
-            let cap = host.limit.min(active_query_cap) / 32;
+            let cap = host.effective_limit() / 32;
             let reserve = |used: usize| used.checked_add(bytes).filter(|&sum| sum <= cap);
             host.charged
                 .idle_buffers
@@ -238,19 +237,32 @@ impl ContainerMemory {
             .map_or(self.limit, |worker| worker.limit)
     }
 
+    /// Effective memory envelope respecting both this container/worker budget and the
+    /// tightest active bounded query `memory_limit` registered on this host.
+    pub fn effective_limit(&self) -> usize {
+        let active_query_cap = self.charged.smallest_query_limit.0.load(Ordering::Acquire);
+        self.limit().min(active_query_cap)
+    }
+
     fn shared_limit(&self) -> usize {
         self.limit
             .max(self.charged.largest_worker.0.load(Ordering::Acquire))
     }
 
-    /// Dedicated spill workspace ceiling (`(shared_limit / 16).min(64 MiB) & !4095`).
-    pub fn spill_limit(&self) -> usize {
-        compute_spill_limit(self.shared_limit())
+    fn effective_shared_limit(&self) -> usize {
+        let active_query_cap = self.charged.smallest_query_limit.0.load(Ordering::Acquire);
+        self.shared_limit().min(active_query_cap)
     }
 
-    /// Data pool ceiling (`shared_limit - spill_limit`), physically isolated from spill workspace.
+    /// Dedicated spill workspace ceiling (`(effective_shared_limit / 16).min(64 MiB) & !4095`).
+    pub fn spill_limit(&self) -> usize {
+        compute_spill_limit(self.effective_shared_limit())
+    }
+
+    /// Data pool ceiling (`shared_limit - host_spill_limit`), physically isolated from spill
+    /// workspace.
     pub fn data_limit(&self) -> usize {
-        self.shared_limit() - self.spill_limit()
+        self.shared_limit() - compute_spill_limit(self.shared_limit())
     }
 
     /// Current active bytes charged to the lock-free operator data pool.

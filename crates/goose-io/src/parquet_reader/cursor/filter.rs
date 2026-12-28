@@ -70,6 +70,8 @@ pub(super) enum PendingFilterIo {
 
 pub(super) struct FilterPhaseState {
     pub(super) stage_idx: usize,
+    pub(super) initial_rows: u64,
+    pub(super) outcome_recorded: bool,
     pub(super) active: Option<Vec<u32>>,
     pub(super) cached_cols: Vec<Option<CachedFilterCol>>,
     pub(super) checked_dict: bool,
@@ -99,8 +101,11 @@ pub(super) fn init_filter_phase(
             return None;
         }
     }
+    let initial_rows = active.as_ref().map_or(morsel.num_rows, Vec::len) as u64;
     Some(FilterPhaseState {
         stage_idx: 0,
+        initial_rows,
+        outcome_recorded: false,
         active,
         cached_cols: (0..proj_len).map(|_| None).collect(),
         checked_dict: false,
@@ -111,6 +116,14 @@ pub(super) fn init_filter_phase(
 }
 
 impl ParquetMorselCursor {
+    fn record_morsel_outcome(&self, fp: &mut FilterPhaseState, rows_out: u64) {
+        if !fp.outcome_recorded && !self.stages.is_empty() {
+            fp.outcome_recorded = true;
+            if let Some(f) = self.morsel.filter_feedback.as_deref() {
+                f.record_morsel_outcome(fp.initial_rows, rows_out);
+            }
+        }
+    }
     pub(super) fn step_filter_stages(
         &mut self,
         mut fp: FilterPhaseState,
@@ -180,6 +193,7 @@ impl ParquetMorselCursor {
                                     is_unprojected_advisory_stage(stage),
                                 );
                             }
+                            self.record_morsel_outcome(&mut fp, 0);
                             return Ok(Some(self.finish_done()));
                         }
                         fp.checked_dict = true;
@@ -219,6 +233,7 @@ impl ParquetMorselCursor {
 
         if fp.stage_idx >= self.stages.len() {
             let rows = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len);
+            self.record_morsel_outcome(&mut fp, rows as u64);
             if rows == 0 {
                 return Ok(Some(self.finish_done()));
             }
@@ -365,6 +380,7 @@ impl ParquetMorselCursor {
             );
         }
         if new_active.is_empty() {
+            self.record_morsel_outcome(&mut fp, 0);
             return Ok(Some(self.finish_done()));
         }
         fp.active = Some(new_active);

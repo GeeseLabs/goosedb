@@ -71,6 +71,51 @@ impl AtomicSparseBailout {
         let saved = self.saved_bytes.load(Ordering::Acquire);
         full > 0 && !sparse_meets_savings_threshold(full, full.saturating_sub(saved))
     }
+
+    #[inline]
+    fn has_verdict(&self, min_probes: u64) -> bool {
+        self.probes.load(Ordering::Acquire) >= min_probes
+    }
+}
+
+/// Lock-free end-to-end morsel survival counter across all early filter stages.
+///
+/// Publishes `rows_out` and `morsels_with_survivors` before `rows_in` and `morsels_completed`
+/// with `Release` ordering; readers observe `rows_in` before `rows_out` with `Acquire`
+/// ordering so an in-flight probe can never under-count surviving rows relative to observed
+/// input rows.
+#[derive(Debug, Default)]
+struct AtomicMorselSurvival {
+    rows_in: AtomicU64,
+    rows_out: AtomicU64,
+    morsels_completed: AtomicU64,
+    morsels_with_survivors: AtomicU64,
+}
+
+impl AtomicMorselSurvival {
+    #[inline]
+    fn record(&self, rows_in: u64, rows_out: u64) {
+        if rows_in == 0 {
+            return;
+        }
+        let rows_out = rows_out.min(rows_in);
+        if rows_out > 0 {
+            self.rows_out.fetch_add(rows_out, Ordering::Release);
+            self.morsels_with_survivors.fetch_add(1, Ordering::Release);
+        }
+        self.rows_in.fetch_add(rows_in, Ordering::Release);
+        self.morsels_completed.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn observed_pass_rate(&self, min_rows: u64) -> Option<f64> {
+        let rows_in = self.rows_in.load(Ordering::Acquire);
+        if rows_in < min_rows {
+            return None;
+        }
+        let rows_out = self.rows_out.load(Ordering::Acquire);
+        Some((rows_out as f64 / rows_in as f64).clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +136,7 @@ pub struct ColumnFilterFeedback {
 #[derive(Debug)]
 pub struct AdaptiveFilterFeedback {
     cols: Vec<ColumnFilterFeedback>,
+    morsel_survival: AtomicMorselSurvival,
 }
 
 impl AdaptiveFilterFeedback {
@@ -111,6 +157,7 @@ impl AdaptiveFilterFeedback {
             cols: (0..num_columns)
                 .map(|_| ColumnFilterFeedback::default())
                 .collect(),
+            morsel_survival: AtomicMorselSurvival::default(),
         })
     }
 
@@ -159,6 +206,46 @@ impl AdaptiveFilterFeedback {
         self.cols
             .get(col_idx)
             .is_some_and(|c| c.sparse_bailout.is_disabled(Self::SPARSE_BAILOUT_PROBES))
+    }
+
+    /// Whether `col_idx` has completed at least `SPARSE_BAILOUT_PROBES` on-demand sparse payload
+    /// probes (regardless of whether sparse deferral remained active or bailed out).
+    #[inline]
+    pub fn has_sparse_probe_verdict(&self, col_idx: usize) -> bool {
+        self.cols
+            .get(col_idx)
+            .is_some_and(|c| c.sparse_bailout.has_verdict(Self::SPARSE_BAILOUT_PROBES))
+    }
+
+    /// Records the end-to-end row survival of one filtered morsel (`rows_in` before early filter
+    /// stages, `rows_out` after all early filter stages finish or short-circuit to zero).
+    #[inline]
+    pub fn record_morsel_outcome(&self, rows_in: u64, rows_out: u64) {
+        self.morsel_survival.record(rows_in, rows_out);
+    }
+
+    /// Observed end-to-end morsel survival rate (`morsel_rows_out / morsel_rows_in`) once at
+    /// least [`Self::REORDER_WARMUP_ROWS`] input rows have completed early filtering.
+    #[inline]
+    pub fn observed_morsel_pass_rate(&self) -> Option<f64> {
+        self.morsel_survival
+            .observed_pass_rate(Self::REORDER_WARMUP_ROWS)
+    }
+
+    /// Total number of filtered morsels that have reported an end-to-end outcome.
+    #[inline]
+    pub fn morsels_completed(&self) -> u64 {
+        self.morsel_survival
+            .morsels_completed
+            .load(Ordering::Acquire)
+    }
+
+    /// Number of filtered morsels that completed early filtering with at least one surviving row.
+    #[inline]
+    pub fn morsels_with_survivors(&self) -> u64 {
+        self.morsel_survival
+            .morsels_with_survivors
+            .load(Ordering::Acquire)
     }
 
     /// Observed pass rate (`rows_out / rows_in`) once warmup rows have been sampled for `col_idx`.

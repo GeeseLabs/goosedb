@@ -384,7 +384,7 @@ impl QueryUploadBudget {
 
     fn effective_workspace_limit(&self) -> usize {
         if let Some(container) = goose_vector::ContainerMemory::current() {
-            let cap = (container.limit() / 4).max(64 << 10);
+            let cap = (container.effective_limit() / 4).max(64 << 10);
             self.policy.max_workspace_bytes.min(cap)
         } else {
             self.policy.max_workspace_bytes

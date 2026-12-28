@@ -459,6 +459,7 @@ pub mod prefetch {
 
     pub trait MorselPrefetchHubTestExt {
         fn inner_ref(&self) -> &std::sync::Arc<MorselPrefetchHubInner>;
+        fn max_prefetch_bytes(&self) -> usize;
         fn new_deferred(
             store: std::sync::Arc<dyn crate::ObjectStore>,
             opts: ObjectStoreScanOptions,
@@ -481,6 +482,9 @@ pub mod prefetch {
     impl MorselPrefetchHubTestExt for MorselPrefetchHub {
         fn inner_ref(&self) -> &std::sync::Arc<MorselPrefetchHubInner> {
             &self.inner
+        }
+        fn max_prefetch_bytes(&self) -> usize {
+            self.inner.opts.max_prefetch_bytes
         }
         fn new_deferred(
             store: std::sync::Arc<dyn crate::ObjectStore>,

@@ -632,10 +632,10 @@ impl ParquetTableSource {
                 && !plan.page_predicates.is_empty()
                 && meta.num_row_groups() > 1
         });
+        let memory = goose_vector::ContainerMemory::current();
         let prefetch_budget = self
             .object_store_opts
-            .max_prefetch_bytes
-            .min(goose_vector::source::PrefetchLimit::current())
+            .effective_max_prefetch_bytes(memory.as_ref())
             .min(16 << 20);
         let mut probe_surviving_remaining =
             goose_parquet::pruning::page_index::ADAPTIVE_BAILOUT_PROBES;

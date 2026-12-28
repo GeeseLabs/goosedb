@@ -77,7 +77,8 @@ pub(super) fn load_remote_files_with_known_sizes(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let capacity = options.max_prefetch_bytes.max(1);
+    let memory = goose_vector::ContainerMemory::current();
+    let capacity = options.effective_max_prefetch_bytes(memory.as_ref());
     let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
     let io = crate::IoGlobalContext::current();
     let initial_read = if footer_only {
