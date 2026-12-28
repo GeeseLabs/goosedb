@@ -15,8 +15,21 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
-/// Default maximum number of concurrent scratch permits allowed in a [`super::SpillWorkspace`].
+/// Minimum default number of concurrent scratch permits allowed in a [`super::SpillWorkspace`].
 pub const DEFAULT_SPILL_SLOTS: usize = 8;
+
+/// Upper bound on host-adaptive concurrent scratch permits for process-global spill workspaces.
+pub const MAX_ADAPTIVE_SPILL_SLOTS: usize = 32;
+
+/// Computes host-adaptive concurrent spill scratch slots clamped to `[DEFAULT_SPILL_SLOTS, 32]`.
+///
+/// Prevents 16–32 driver forced spills from queueing behind a fixed 8-slot semaphore while
+/// keeping transient scratch concurrency bounded on very large hosts.
+pub fn adaptive_spill_slots() -> usize {
+    goose_ir::GlobalContext::current()
+        .available_parallelism()
+        .clamp(DEFAULT_SPILL_SLOTS, MAX_ADAPTIVE_SPILL_SLOTS)
+}
 
 /// Monotonic identifier for both queued waiters and granted transient spill scratch permits.
 ///

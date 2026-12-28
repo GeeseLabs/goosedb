@@ -105,6 +105,9 @@ fast_paths! {
     /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
     /// already ordered input batches or radix-sorted packed keys.
     WindowPrefixScan => "window-prefix-scan",
+    /// Persistent per-driver bounded partition Top-K cutoff table for `ROW_NUMBER`, `RANK`,
+    /// and `DENSE_RANK` windows with a partition limit.
+    WindowRankCutoff => "window-rank-cutoff",
     /// Keyless cross join under-parallelized by its source tiled across idle drivers.
     JoinCrossFanout => "join-cross-fanout",
 }

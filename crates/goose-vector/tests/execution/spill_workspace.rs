@@ -474,3 +474,16 @@ fn debug_asserts_against_reentrant_spill_permit_on_same_thread() {
     let _first = ws.acquire_permit(100, "outer").unwrap();
     let _second = ws.acquire_permit(100, "inner_reentrant");
 }
+
+#[test]
+fn adaptive_spill_slots_clamped_and_explicit_slots_preserved() {
+    let slots = SpillWorkspace::adaptive_slots();
+    assert!(
+        (goose_vector::DEFAULT_SPILL_SLOTS..=32).contains(&slots),
+        "adaptive spill slots {slots} out of [8, 32]"
+    );
+    let explicit = SpillWorkspace::new(1000, goose_vector::DEFAULT_SPILL_SLOTS);
+    assert_eq!(explicit.max_slots(), goose_vector::DEFAULT_SPILL_SLOTS);
+    let custom = SpillWorkspace::new(1000, 16);
+    assert_eq!(custom.max_slots(), 16);
+}

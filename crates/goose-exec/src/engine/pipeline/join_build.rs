@@ -460,33 +460,87 @@ pub fn drain_grace_build(
     }
     let drain_pool = donor.pool().cloned();
     drop(donor);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut scratch = scratch;
+    let target_scratch = drain_pool.as_deref().map_or_else(
+        || writers.min_slice_scratch(),
+        |pool| writers.initial_slice_scratch(pool),
+    );
+    let try_top_up = |res: &mut MemoryReservation| -> exn::Result<(), ExecError> {
+        if target_scratch > res.bytes() {
+            match res.try_grow(target_scratch - res.bytes()) {
+                Ok(()) => {}
+                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    };
+    try_top_up(&mut scratch)?;
+    // When the pool starts saturated (all build batches still leased in `pending`), drain one
+    // batch first on Driver 0 and drop its lease immediately so freed batch memory unlocks
+    // vectorized permits for sibling drain threads instead of starving 32 threads at `len = 1`.
+    let mut start_idx = 0usize;
+    if pending.len() > 1
+        && drain_pool
+            .as_deref()
+            .is_some_and(|pool| pool.is_bounded() && pool.available_bytes() < target_scratch * 4)
+    {
+        check()?;
+        let (batch, lease) = pending[0].lock().take().expect("batch claimed once");
+        writers.write_batch_with_budget(batch, check, &mut scratch)?;
+        drop(lease);
+        start_idx = 1;
+        try_top_up(&mut scratch)?;
+    }
     // Driver zero inherits the collector's permit. Each additional
-    // driver must own its minimum workspace before anyone starts.
+    // driver must own a vectorized workspace (or minimum floor for the first sibling) before
+    // starting.
     let mut permits = vec![Mutex::new(scratch)];
+    let remaining = pending.len() - start_idx;
     // A permit covers partitioning. The data-dependent peak of a computed
     // key cannot be prepaid for multiple drivers sharing a bounded pool.
     let drain_drivers =
         if writers.computed_keys() && drain_pool.as_ref().is_some_and(|pool| pool.is_bounded()) {
             1
         } else {
-            drivers.min(pending.len())
+            drivers.min(remaining)
         };
     for _ in 1..drain_drivers {
         let mut permit = MemoryReservation::new(drain_pool.clone(), "Grace partition scratch");
-        match permit.try_grow(writers.min_slice_scratch()) {
+        match permit.try_grow(target_scratch) {
             Ok(()) => permits.push(Mutex::new(permit)),
+            Err(err)
+                if permits.len() < 2
+                    && target_scratch > writers.min_slice_scratch()
+                    && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
+            {
+                match permit.try_grow(writers.min_slice_scratch()) {
+                    Ok(()) => permits.push(Mutex::new(permit)),
+                    Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
+                    Err(err) => return Err(err),
+                }
+            }
             Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
             Err(err) => return Err(err),
         }
     }
-    let drivers = permits.len();
+    let active_drivers = permits.len();
+    let next_idx = std::sync::atomic::AtomicUsize::new(start_idx);
     MorselThreadPool::global()
-        .map(drivers, drivers, |driver| {
+        .map(active_drivers, active_drivers, |driver| {
             let mut permit = permits[driver].lock();
-            for slot in pending.iter().skip(driver).step_by(drivers) {
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= pending.len() {
+                    break;
+                }
                 check()?;
-                let (batch, _lease) = slot.lock().take().expect("batch claimed once");
+                let (batch, lease) = pending[idx].lock().take().expect("batch claimed once");
                 writers.write_batch_with_budget(batch, check, &mut permit)?;
+                drop(lease);
             }
             Ok(())
         })
