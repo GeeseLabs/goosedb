@@ -336,12 +336,11 @@ fn adaptive_filter_feedback_tracks_end_to_end_morsel_survival_and_sparse_verdict
     assert_eq!(fb.morsels_with_survivors(), 0);
     assert_eq!(fb.observed_morsel_pass_rate(), None);
 
-    // Reaching REORDER_WARMUP_ROWS publishes exact cumulative survival rate.
+    // Reaching REORDER_WARMUP_ROWS publishes exact cumulative survival rate (128 / 65536 = 2^-9).
     fb.record_morsel_outcome(32_768, 128);
     assert_eq!(fb.morsels_completed(), 2);
     assert_eq!(fb.morsels_with_survivors(), 1);
-    let rate = fb.observed_morsel_pass_rate().expect("warmed up");
-    assert!((rate - (128.0 / 65_536.0)).abs() < 1e-12);
+    assert_eq!(fb.observed_morsel_pass_rate(), Some(128.0 / 65_536.0));
 
     // Out-of-range rows_out clamps defensively to rows_in (<= 1.0).
     let clamped = AdaptiveFilterFeedback::new(1);
