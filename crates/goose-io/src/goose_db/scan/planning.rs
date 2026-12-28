@@ -654,7 +654,10 @@ impl GooseTableSource {
                 })
             })
             .collect();
-        let max_col_prefetch_bytes = self.scan_options.max_prefetch_bytes.max(16 << 20);
+        let memory = goose_vector::ContainerMemory::current();
+        let max_col_prefetch_bytes = self
+            .scan_options
+            .effective_max_prefetch_bytes(memory.as_ref());
 
         for s in surviving {
             let opened = &self.files[s.file_idx];

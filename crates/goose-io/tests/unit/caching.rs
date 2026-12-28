@@ -137,11 +137,60 @@ fn cache_defaults_fit_small_container_budgets() {
     }
     let host_16g = CacheSettings::for_container(Some(16 << 30));
     assert_eq!(host_16g.cache_memory_bytes, 2 << 30);
+    assert_eq!(host_16g.cache_l1_bytes, 768 << 20);
     assert_eq!(host_16g.cache_disk_bytes, CacheSettings::AUTO_DISK_BYTES);
+
+    let host_64g = CacheSettings::for_container(Some(64 << 30));
+    assert_eq!(host_64g.cache_memory_bytes, 8 << 30);
+    assert_eq!(host_64g.cache_l1_bytes, 3 << 30);
+    let nvme_300g = goose_io::SpillVolumeSnapshot {
+        device_id: 1,
+        total_bytes: 300 << 30,
+        available_bytes: 280 << 30,
+        available_inodes: None,
+        memory_backed: false,
+        shares_root: false,
+    };
+    let (hot_64g, scan_64g) = configs_for_volume(&host_64g, nvme_300g, 16).unwrap();
+    assert_eq!(hot_64g.runtime().l1_capacity_bytes, 3 << 30);
+    assert!(
+        scan_64g.runtime().l1_capacity_bytes >= 2 << 30,
+        "64 GiB worker scan L1 should receive multi-GiB hot-block budget, got {}",
+        scan_64g.runtime().l1_capacity_bytes
+    );
+    assert!(
+        hot_64g.runtime().l1_capacity_bytes + scan_64g.runtime().l1_capacity_bytes >= 5 << 30,
+        "combined L1 should occupy the majority of the 8 GiB cache memory budget"
+    );
+    assert!(
+        hot_64g.runtime().managed_memory_limit_bytes
+            + scan_64g.runtime().managed_memory_limit_bytes
+            <= host_64g.cache_memory_bytes
+    );
+    assert!(
+        hot_64g.minimum_memory_bytes() + scan_64g.minimum_memory_bytes()
+            <= host_64g.cache_memory_bytes
+    );
 
     let host_128g = CacheSettings::for_container(Some(128 << 30));
     assert_eq!(host_128g.cache_memory_bytes, 16 << 30);
-    assert_eq!(host_128g.cache_l1_bytes, 2 << 30);
+    assert_eq!(host_128g.cache_l1_bytes, 6 << 30);
+
+    // Unknown-host (`None`) default keeps L1 conservative so struct-update overrides lowering
+    // only `cache_memory_bytes` (e.g. `96 MiB`) still leave room for both tiers' L2 overhead.
+    let unknown_host = CacheSettings::for_container(None);
+    assert_eq!(unknown_host.cache_memory_bytes, 256 << 20);
+    assert_eq!(unknown_host.cache_l1_bytes, 32 << 20);
+    let compact_override = CacheSettings {
+        cache_disk_bytes: 128 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..unknown_host
+    };
+    let (hot_compact, scan_compact) = compact_override.configs_for(16).unwrap();
+    assert!(
+        hot_compact.minimum_memory_bytes() + scan_compact.minimum_memory_bytes()
+            <= compact_override.cache_memory_bytes
+    );
 }
 
 #[test]

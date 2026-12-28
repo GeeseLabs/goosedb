@@ -140,12 +140,28 @@ impl ObjectStoreScanOptions {
         }
         opts
     }
+
+    /// Effective per-scan prefetch byte budget bounded by any active query
+    /// [`goose_vector::source::PrefetchLimit`] or tighter [`goose_vector::ContainerMemory`]
+    /// query limit.
+    pub(crate) fn effective_max_prefetch_bytes(
+        &self,
+        memory: Option<&goose_vector::ContainerMemory>,
+    ) -> usize {
+        let query_cap = memory
+            .filter(|b| b.effective_limit() < b.limit())
+            .map_or(usize::MAX, |b| (b.effective_limit() / 8).max(1));
+        self.max_prefetch_bytes
+            .min(goose_vector::source::PrefetchLimit::current())
+            .min(query_cap)
+            .max(1)
+    }
 }
 
 impl Default for ObjectStoreScanOptions {
     fn default() -> Self {
         let host = goose_ir::GlobalContext::current();
-        let container_limit = goose_vector::ContainerMemory::current().map(|b| b.limit());
+        let container_limit = goose_vector::ContainerMemory::current().map(|b| b.effective_limit());
         Self::for_host(&host, container_limit)
     }
 }
@@ -154,6 +170,10 @@ impl Default for ObjectStoreScanOptions {
 pub(crate) const SPARSE_ROW_FACTOR: usize = 16;
 
 pub(crate) const SPARSE_PASS_RATE: f64 = 1.0 / SPARSE_ROW_FACTOR as f64;
+
+/// Bounded speculative lookahead while adaptive filter feedback is still warming up so
+/// `MorselPrefetchHub` never freezes hundreds of row groups at `t=0` in zero-feedback state.
+const WARMUP_LOOKAHEAD: usize = 8;
 
 /// Surviving page byte ranges and row spans for a `PageIndex`-pruned column prefetched
 /// asynchronously inside [`MorselPrefetchHub`].
@@ -224,6 +244,76 @@ impl RgPrefetchPlan {
         sum
     }
 
+    fn has_promotable_cols(&self) -> bool {
+        self.filter_feedback.is_some()
+            && (!self.deferred_cols.is_empty()
+                || !self.sparse_deferred_cols.is_empty()
+                || !self.dict_first_cols.is_empty())
+    }
+
+    /// Observed `(pass_rate, expect_surviving)` once feedback has warmed up.
+    ///
+    /// Prefers the end-to-end atomic morsel survival rate so a selective upstream filter stage
+    /// (e.g. a runtime filter) never starves downstream stages below `REORDER_WARMUP_ROWS` and
+    /// traps the product at pessimistic static priors. Falls back to the per-stage observed
+    /// product when only stage-level samples have been recorded.
+    fn observed_survival(&self, fb: &AdaptiveFilterFeedback) -> Option<(f64, bool)> {
+        let sel = if let Some(rate) = fb.observed_morsel_pass_rate() {
+            rate
+        } else {
+            let mut observed = false;
+            let prod = self
+                .stage_static_sels
+                .iter()
+                .map(|&(col, est)| {
+                    let rate = fb.observed_pass_rate(col);
+                    observed |= rate.is_some();
+                    rate.unwrap_or(est)
+                })
+                .product::<f64>();
+            if !observed {
+                return None;
+            }
+            prod
+        };
+        let sel = if sel.is_nan() {
+            0.0
+        } else {
+            sel.clamp(0.0, 1.0)
+        };
+        let expect_surviving = sel * self.rg_rows as f64 >= 1.0;
+        Some((sel, expect_surviving))
+    }
+
+    fn is_feedback_warmed_up(&self) -> bool {
+        let Some(fb) = self.filter_feedback.as_deref() else {
+            return true;
+        };
+        if !self.deferred_cols.is_empty() || !self.sparse_deferred_cols.is_empty() {
+            let Some((sel, expect_surviving)) = self.observed_survival(fb) else {
+                return false;
+            };
+            if !self.sparse_deferred_cols.is_empty()
+                && expect_surviving
+                && sel < SPARSE_PASS_RATE
+                && fb.morsels_completed() < WARMUP_LOOKAHEAD as u64
+                && fb.morsels_with_survivors() < AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES
+                && self
+                    .sparse_deferred_cols
+                    .iter()
+                    .any(|&(col, ..)| !fb.has_sparse_probe_verdict(col))
+            {
+                return false;
+            }
+        }
+        self.dict_first_cols.is_empty()
+            || fb.morsels_completed() >= u64::from(AdaptiveFilterFeedback::DICT_BAILOUT_PROBES)
+            || self
+                .dict_first_cols
+                .iter()
+                .all(|&(col, ..)| fb.should_skip_dict_first(col))
+    }
+
     /// Column chunks to fetch when the slot starts, given the feedback observed so far.
     fn resolve_columns(&self) -> Vec<(usize, u64, usize)> {
         let mut cols = self.cols.clone();
@@ -239,27 +329,13 @@ impl RgPrefetchPlan {
             .iter()
             .filter(|&&(col, ..)| fb.should_skip_dict_first(col))
             .for_each(&mut include);
-        if !self.deferred_cols.is_empty() || !self.sparse_deferred_cols.is_empty() {
-            let mut observed = false;
-            let sel = self
-                .stage_static_sels
-                .iter()
-                .map(|&(col, est)| {
-                    let rate = fb.observed_pass_rate(col);
-                    observed |= rate.is_some();
-                    rate.unwrap_or(est)
-                })
-                .product::<f64>();
-            let sel = if sel.is_nan() {
-                0.0
-            } else {
-                sel.clamp(0.0, 1.0)
-            };
-            let expect_surviving = observed && sel * self.rg_rows as f64 >= 1.0;
+        if (!self.deferred_cols.is_empty() || !self.sparse_deferred_cols.is_empty())
+            && let Some((sel, expect_surviving)) = self.observed_survival(fb)
+        {
             if expect_surviving {
                 self.deferred_cols.iter().for_each(&mut include);
             }
-            if observed && sel >= SPARSE_PASS_RATE {
+            if sel >= SPARSE_PASS_RATE {
                 self.sparse_deferred_cols.iter().for_each(&mut include);
             } else if expect_surviving {
                 self.sparse_deferred_cols
@@ -363,7 +439,7 @@ pub(crate) mod test_internal {
         pub(super) io: std::sync::Arc<crate::IoGlobalContext>,
         pub(super) deadline: goose_vector::QueryDeadline,
         pub(super) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
-        pub(super) opts: super::ObjectStoreScanOptions,
+        pub(crate) opts: super::ObjectStoreScanOptions,
         pub plans: Vec<super::RgPrefetchPlan>,
         pub(super) sparse_pages: std::collections::HashMap<
             usize,
@@ -375,6 +451,7 @@ pub(crate) mod test_internal {
         pub(super) cancelled: std::sync::atomic::AtomicBool,
         pub speculative_stopped: std::sync::atomic::AtomicBool,
         pub window_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(super) held_window_permits: std::sync::atomic::AtomicUsize,
         pub(super) byte_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
         pub(super) demand_bypass: std::sync::Arc<asyncband::semaphore::Semaphore>,
         pub(super) byte_unit: usize,
@@ -465,17 +542,32 @@ impl MorselPrefetchHubInner {
         self.cancelled.load(Ordering::Acquire) || self.speculative_stopped.load(Ordering::Acquire)
     }
 
+    fn maybe_release_warmup_permits(&self, slot_id: usize) {
+        if self.held_window_permits.load(Ordering::Acquire) > 0
+            && self
+                .plans
+                .get(slot_id)
+                .is_some_and(|p| p.has_promotable_cols() && p.is_feedback_warmed_up())
+        {
+            let extra = self.held_window_permits.swap(0, Ordering::AcqRel);
+            if extra > 0 {
+                self.window_sem.release(extra);
+            }
+        }
+    }
+
     fn commit_speculative_slot(
         self: &Arc<Self>,
         next_guard: &mut usize,
         slot_id: usize,
         window: OwnedSemaphorePermit,
         bytes: OwnedSemaphorePermit,
+        io_permit: OwnedSemaphorePermit,
         cols: Vec<(usize, u64, usize)>,
     ) {
         // A cutoff may have tightened while the permits were taken.
         if self.skips_speculatively(*next_guard, slot_id) {
-            drop((bytes, window));
+            drop((io_permit, bytes, window));
             *next_guard += 1;
             return;
         }
@@ -487,6 +579,7 @@ impl MorselPrefetchHubInner {
                 _window: window,
                 _bytes: bytes,
             }),
+            Some(io_permit),
             cols,
         );
         *next_guard += 1;
@@ -504,16 +597,21 @@ impl MorselPrefetchHubInner {
                 *next_guard += 1;
                 continue;
             }
+            self.maybe_release_warmup_permits(slot_id);
             let Some(window) = Arc::clone(&self.window_sem).try_acquire_owned(1) else {
+                break;
+            };
+            let Some(io_permit) = Arc::clone(&self.io_sem).try_acquire_owned(1) else {
+                drop(window);
                 break;
             };
             let cols = self.plans[slot_id].resolve_columns();
             let byte_permits = self.byte_permits_for(&cols);
             let Some(bytes) = Arc::clone(&self.byte_sem).try_acquire_owned(byte_permits) else {
-                drop(window);
+                drop((io_permit, window));
                 break;
             };
-            self.commit_speculative_slot(&mut next_guard, slot_id, window, bytes, cols);
+            self.commit_speculative_slot(&mut next_guard, slot_id, window, bytes, io_permit, cols);
         }
     }
 
@@ -532,6 +630,7 @@ impl MorselPrefetchHubInner {
         slot_id: usize,
         state: &mut SlotState,
         permits: Option<SlotPermits>,
+        io_permit: Option<OwnedSemaphorePermit>,
         cols: Vec<(usize, u64, usize)>,
     ) {
         if !matches!(state, SlotState::Pending)
@@ -581,7 +680,9 @@ impl MorselPrefetchHubInner {
             let result = crate::object_store::query_read(
                 &safety.inner.scan_budget,
                 safety.inner.deadline,
-                safety.inner.fetch(slot_id, &cols, charge, is_demand),
+                safety
+                    .inner
+                    .fetch_with_permit(slot_id, &cols, charge, is_demand, io_permit),
             )
             .await;
             let permits = safety.permits.take();
@@ -635,12 +736,25 @@ impl MorselPrefetchHubInner {
             .await
     }
 
+    #[cfg(feature = "test-utils")]
     pub async fn fetch(
         &self,
         slot_id: usize,
         cols: &[(usize, u64, usize)],
         charge: Option<Arc<crate::local_io::IoMemoryCharge>>,
         is_demand: bool,
+    ) -> exn::Result<Chunks, IoError> {
+        self.fetch_with_permit(slot_id, cols, charge, is_demand, None)
+            .await
+    }
+
+    async fn fetch_with_permit(
+        &self,
+        slot_id: usize,
+        cols: &[(usize, u64, usize)],
+        charge: Option<Arc<crate::local_io::IoMemoryCharge>>,
+        is_demand: bool,
+        io_permit: Option<OwnedSemaphorePermit>,
     ) -> exn::Result<Chunks, IoError> {
         let plan = &self.plans[slot_id];
         if cols.is_empty() {
@@ -659,8 +773,12 @@ impl MorselPrefetchHubInner {
             None
         };
         // Demand reads use the same per-scan & global I/O caps without waiting for the lookahead
-        // window.
-        let _scan_permit = self.io_sem.acquire(1).await;
+        // window. Speculative slots already hold their `io_permit` acquired before resolving
+        // columns and drop it as soon as this fetch completes.
+        let _scan_permit = match io_permit {
+            Some(permit) => permit,
+            None => Arc::clone(&self.io_sem).acquire_owned(1).await,
+        };
         let slot_sparse = self.sparse_pages.get(&slot_id);
         let mut ranges = Vec::with_capacity(cols.len());
         let mut entries = Vec::with_capacity(cols.len());
@@ -737,9 +855,10 @@ impl MorselPrefetchHubInner {
         slot_id: usize,
         state: &mut SlotState,
     ) -> exn::Result<Option<Option<Arc<Chunks>>>, IoError> {
+        self.maybe_release_warmup_permits(slot_id);
         if matches!(*state, SlotState::Pending) {
             let cols = self.plans[slot_id].resolve_columns();
-            self.start_slot(slot_id, state, None, cols);
+            self.start_slot(slot_id, state, None, None, cols);
         }
         match &*state {
             SlotState::Complete { result, .. } => result
@@ -779,6 +898,7 @@ impl MorselPrefetchHubInner {
     }
 
     fn release_slot(&self, slot_id: usize) {
+        self.maybe_release_warmup_permits(slot_id);
         let Some(slot) = self.slots.get(slot_id) else {
             return;
         };
@@ -848,6 +968,7 @@ impl MorselPrefetchHub {
         Self::with_global_io_sem_and_sparse(store, opts, plans, sparse_pages, global_io_semaphore())
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn with_global_io_sem(
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
@@ -867,21 +988,28 @@ impl MorselPrefetchHub {
         let slots: Vec<RgSlot> = plans.iter().map(|p| RgSlot::new(p.morsel_count)).collect();
         let window_cap = opts.prefetch_morsels.clamp(1, MAX_SEMAPHORE_PERMITS);
         let io_cap = opts.io_concurrency.clamp(1, MAX_SEMAPHORE_PERMITS);
+        let memory = goose_vector::ContainerMemory::current();
         let mut opts = opts;
-        opts.max_prefetch_bytes = opts
-            .max_prefetch_bytes
-            .min(goose_vector::source::PrefetchLimit::current())
-            .max(1);
+        opts.max_prefetch_bytes = opts.effective_max_prefetch_bytes(memory.as_ref());
         let max_bytes = opts.max_prefetch_bytes;
         let byte_unit = max_bytes.div_ceil(MAX_SEMAPHORE_PERMITS).max(1);
         let byte_cap = max_bytes
             .div_ceil(byte_unit)
             .clamp(1, MAX_SEMAPHORE_PERMITS);
+        let needs_warmup_pacing = plans
+            .iter()
+            .any(|p| p.has_promotable_cols() && !p.is_feedback_warmed_up());
+        let initial_window = if needs_warmup_pacing {
+            window_cap.min(io_cap).clamp(1, WARMUP_LOOKAHEAD)
+        } else {
+            window_cap
+        };
+        let held_window_permits = window_cap.saturating_sub(initial_window);
 
         let inner = Arc::new(MorselPrefetchHubInner {
             scan_budget: goose_vector::ScanByteBudget::current(),
             tenant: goose_ir::TenantTag::current(),
-            memory: goose_vector::ContainerMemory::current(),
+            memory,
             io: crate::IoGlobalContext::current(),
             deadline: crate::object_store::io_deadline(),
             store,
@@ -893,7 +1021,8 @@ impl MorselPrefetchHub {
             slots,
             cancelled: AtomicBool::new(false),
             speculative_stopped: AtomicBool::new(false),
-            window_sem: Arc::new(Semaphore::new(window_cap)),
+            window_sem: Arc::new(Semaphore::new(initial_window)),
+            held_window_permits: AtomicUsize::new(held_window_permits),
             byte_sem: Arc::new(Semaphore::new(byte_cap)),
             demand_bypass: Arc::new(Semaphore::new(1)),
             byte_unit,
@@ -953,6 +1082,18 @@ impl MorselPrefetchHub {
             inner
                 .full_planned_bytes
                 .store(full_planned_bytes, Ordering::Release);
+            if inner.held_window_permits.load(Ordering::Acquire) > 0
+                && !inner.plans.iter().zip(&inner.slots).any(|(plan, slot)| {
+                    slot.remaining_morsels.load(Ordering::Acquire) != 0
+                        && plan.has_promotable_cols()
+                        && !plan.is_feedback_warmed_up()
+                })
+            {
+                let extra = inner.held_window_permits.swap(0, Ordering::AcqRel);
+                if extra > 0 {
+                    inner.window_sem.release(extra);
+                }
+            }
             inner.pump_ready_window();
             let driver_inner = Arc::clone(inner);
             spawn_io(async move {
@@ -973,21 +1114,60 @@ impl MorselPrefetchHub {
                         continue;
                     }
                     let window = Arc::clone(&driver_inner.window_sem).acquire_owned(1).await;
-                    // Resolve once the slot enters the window so it uses the latest feedback.
-                    let cols = driver_inner.plans[slot_id].resolve_columns();
-                    let byte_permits = driver_inner.byte_permits_for(&cols);
-                    let bytes = Arc::clone(&driver_inner.byte_sem)
-                        .acquire_owned(byte_permits)
-                        .await;
+                    let mut io_permit = Arc::clone(&driver_inner.io_sem).acquire_owned(1).await;
+                    if driver_inner.is_speculative_halted() {
+                        break;
+                    }
+                    // Resolve once an I/O dispatch slot is free so columns reflect the latest
+                    // adaptive filter feedback rather than stale t=0 estimates.
+                    let mut cols = driver_inner.plans[slot_id].resolve_columns();
+                    let mut byte_permits = driver_inner.byte_permits_for(&cols);
+                    let bytes = match Arc::clone(&driver_inner.byte_sem)
+                        .try_acquire_owned(byte_permits)
+                    {
+                        Some(bytes) => bytes,
+                        None => {
+                            // Never hold `io_sem` while awaiting `byte_sem`, or demand reads
+                            // behind `demand_bypass` could stall behind a blocked speculative
+                            // slot.
+                            drop(io_permit);
+                            let mut bytes = Arc::clone(&driver_inner.byte_sem)
+                                .acquire_owned(byte_permits)
+                                .await;
+                            loop {
+                                io_permit = Arc::clone(&driver_inner.io_sem).acquire_owned(1).await;
+                                if driver_inner.is_speculative_halted() {
+                                    break;
+                                }
+                                let fresh_cols = driver_inner.plans[slot_id].resolve_columns();
+                                let fresh_permits = driver_inner.byte_permits_for(&fresh_cols);
+                                if fresh_permits <= byte_permits {
+                                    cols = fresh_cols;
+                                    break;
+                                }
+                                // Columns promoted while awaiting `byte_sem`; drop `io_sem`
+                                // before acquiring the expanded byte budget.
+                                drop(io_permit);
+                                drop(bytes);
+                                cols = fresh_cols;
+                                byte_permits = fresh_permits;
+                                bytes = Arc::clone(&driver_inner.byte_sem)
+                                    .acquire_owned(byte_permits)
+                                    .await;
+                            }
+                            bytes
+                        }
+                    };
                     if driver_inner.is_speculative_halted() {
                         break;
                     }
                     let mut g = driver_inner.next_speculative_slot.lock();
                     if *g != position {
-                        drop((g, bytes, window));
+                        drop((g, io_permit, bytes, window));
                         continue;
                     }
-                    driver_inner.commit_speculative_slot(&mut g, slot_id, window, bytes, cols);
+                    driver_inner
+                        .commit_speculative_slot(&mut g, slot_id, window, bytes, io_permit, cols);
                 }
             })
         });

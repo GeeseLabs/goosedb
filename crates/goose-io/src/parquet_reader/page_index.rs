@@ -73,6 +73,7 @@ pub(crate) struct PagePlanRequest<'a> {
 }
 
 impl PageIndexCache {
+    #[cfg(feature = "test-utils")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -223,6 +223,53 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
         assert_eq!(ws.writer_bytes(), 0);
     }
 
+    // Verify a large non-cgroup host (16 GiB RAM -> 12.8 GiB budget > 8 GiB) running under a
+    // bounded 2 GiB query memory_limit routes spill writers into compact SpillWorkspace instead
+    // of charging Normal 256 KiB buffers to data_active, and a tight 128 MiB query limit
+    // (spill_limit = 8 MiB < 16 MiB) steps directly down to 16 KiB sync writers.
+    #[cfg(target_os = "linux")]
+    {
+        let host = goose_ir::GlobalContext::isolated()
+            .host_file("/proc/meminfo", b"MemTotal:        16777216 kB\n")
+            .build();
+        let _guard = host.enter();
+        assert_eq!(host.cgroup_memory_limit_bytes(), None);
+        let container =
+            goose_vector::ContainerMemory::current().expect("16 GiB host exposes ContainerMemory");
+        assert!(container.limit() > (8 << 30));
+        let ws = container.spill_workspace();
+        let data_before = container.data_active();
+        let query_root = dir.path().join("query_limit_spill");
+        let rt = DiskSpillRuntime::new(query_root);
+
+        let _q2g = container
+            .register_query_limit(2 << 30)
+            .expect("2 GiB query limit registers on 16 GiB host");
+        let w2g = rt.create_disk_spill_file("q2g").unwrap();
+        assert_eq!(
+            container.data_active(),
+            data_before,
+            "2 GiB query limit must route spill writer buffers into SpillWorkspace, not data_active"
+        );
+        assert_eq!(ws.writer_bytes(), 128 << 10);
+        drop(w2g);
+        assert_eq!(ws.writer_bytes(), 0);
+
+        let _q128m = container
+            .register_query_limit(128 << 20)
+            .expect("128 MiB query limit registers");
+        assert_eq!(container.spill_limit(), 8 << 20);
+        let w128m = rt.create_disk_spill_file("q128m").unwrap();
+        assert_eq!(container.data_active(), data_before);
+        assert_eq!(
+            ws.writer_bytes(),
+            16 << 10,
+            "effective spill_limit < 16 MiB must use 16 KiB sync spill writers"
+        );
+        drop(w128m);
+        assert_eq!(ws.writer_bytes(), 0);
+    }
+
     // RAII Drop cleanup must remove the query spill directory completely.
     assert_dir_empty_or_missing(&spill_root);
 }

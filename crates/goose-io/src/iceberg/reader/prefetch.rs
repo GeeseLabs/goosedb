@@ -227,7 +227,10 @@ impl IcebergTableSource {
                 return Ok(goose_files.into_inner());
             }
 
-            let capacity = self.object_store_opts.max_prefetch_bytes.max(1);
+            let memory = goose_vector::ContainerMemory::current();
+            let capacity = self
+                .object_store_opts
+                .effective_max_prefetch_bytes(memory.as_ref());
             let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
             let io = crate::IoGlobalContext::current();
 

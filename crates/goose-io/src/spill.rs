@@ -310,16 +310,17 @@ impl DiskSpillRuntime {
         let mut budget = goose_vector::ContainerMemory::current();
         let spill_workspace = budget.as_ref().map(|b| b.spill_workspace());
         // Use compact 16 KiB synchronous per-partition buffers when constrained by a
-        // container cgroup or a small (<= 8 GiB) memory envelope so dozens of open radix
-        // writers do not exhaust the dedicated spill workspace reserve. Large non-cgroup hosts
-        // keep the full 128 KiB asynchronous spill pipeline charged to the normal data pool,
-        // stepping down to a compact 16 KiB synchronous writer in SpillWorkspace if saturated.
+        // container cgroup or a small (<= 8 GiB) effective memory envelope (including an active
+        // query `memory_limit`) so dozens of open radix writers do not bypass `SpillWorkspace`
+        // into the host data pool. Large unconstrained hosts keep the full 128 KiB asynchronous
+        // spill pipeline charged to the normal data pool, stepping down to a compact 16 KiB
+        // synchronous writer in SpillWorkspace if saturated.
         const COMPACT_SPILL_BUDGET_LIMIT_BYTES: usize = 8 << 30;
         let compact_container_spill = budget.as_ref().is_some_and(|b| {
             goose_ir::GlobalContext::current()
                 .cgroup_memory_limit_bytes()
                 .is_some()
-                || b.limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
+                || b.effective_limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
         });
         let (mut buffer_capacity, mut max_queued_bytes) = if compact_container_spill {
             (16 << 10, 0)
@@ -351,7 +352,10 @@ impl DiskSpillRuntime {
             let mut compact = SpillWriterCharge::new(spill_workspace.clone());
             let tier_bytes =
                 CONTAINER_SPILL_BUF_WRITER_BYTES.saturating_add(CONTAINER_SPILL_ASYNC_QUEUE_BYTES);
-            let spill_limit = spill_workspace.as_ref().map_or(0, |ws| ws.total_bytes());
+            let spill_limit = budget
+                .as_ref()
+                .map_or(0, |b| b.spill_limit())
+                .min(spill_workspace.as_ref().map_or(0, |ws| ws.total_bytes()));
             if compact_container_spill
                 && spill_limit >= CONTAINER_ASYNC_MIN_SPILL_LIMIT_BYTES
                 && compact.try_grow_to_within(tier_bytes, spill_limit / 2)

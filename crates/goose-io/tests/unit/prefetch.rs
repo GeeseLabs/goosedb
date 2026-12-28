@@ -847,3 +847,236 @@ fn demand_reads_bound_concurrency_under_byte_pressure_without_deadlocking() {
     );
     tickets[0].release();
 }
+
+#[test]
+fn container_memory_effective_limit_shrinks_prefetch_and_restores_on_drop() {
+    use goose_ir::GlobalContext;
+    use goose_vector::ContainerMemory;
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    let host = GlobalContext::isolated()
+        .parallelism(32)
+        .cgroup_memory_limit_bytes(Some(64 * GIB))
+        .build();
+    let _guard = host.enter();
+    let container = ContainerMemory::current().expect("64 GiB cgroup exposes ContainerMemory");
+    let host_limit = container.limit();
+    assert_eq!(container.effective_limit(), host_limit);
+    assert_eq!(container.spill_limit(), 64 * MIB);
+
+    // Table opened before any query memory_limit caches the full 2 GiB node prefetch budget.
+    let pre_query_opts = ObjectStoreScanOptions::default();
+    assert_eq!(pre_query_opts.max_prefetch_bytes, 2 * GIB);
+
+    // Active 1 GiB query memory_limit shrinks effective_limit, fresh ObjectStoreScanOptions,
+    // and hubs built from pre-existing table options alike.
+    let outer = container
+        .register_query_limit(GIB)
+        .expect("1 GiB query limit below host budget registers");
+    assert_eq!(container.effective_limit(), GIB);
+    assert_eq!(
+        ObjectStoreScanOptions::default().max_prefetch_bytes,
+        128 * MIB
+    );
+    let (store, _) = observed_store();
+    let hub = MorselPrefetchHub::new_deferred(store.clone(), pre_query_opts.clone(), plans());
+    assert_eq!(hub.max_prefetch_bytes(), 128 * MIB);
+
+    // Nested tighter 128 MiB query limit shrinks spill_limit (8 MiB) and prefetch (16 MiB).
+    let inner = container
+        .register_query_limit(128 * MIB)
+        .expect("128 MiB query limit registers");
+    assert_eq!(container.effective_limit(), 128 * MIB);
+    assert_eq!(container.spill_limit(), 8 * MIB);
+    assert_eq!(
+        ObjectStoreScanOptions::default().max_prefetch_bytes,
+        16 * MIB
+    );
+    let tight_hub = MorselPrefetchHub::new_deferred(store, pre_query_opts, plans());
+    assert_eq!(tight_hub.max_prefetch_bytes(), 16 * MIB);
+
+    // Dropping guards restores outer limit, then full host budget.
+    drop(inner);
+    assert_eq!(container.effective_limit(), GIB);
+    assert_eq!(container.spill_limit(), 64 * MIB);
+    assert_eq!(
+        ObjectStoreScanOptions::default().max_prefetch_bytes,
+        128 * MIB
+    );
+    drop(outer);
+    assert_eq!(container.effective_limit(), host_limit);
+    assert_eq!(
+        ObjectStoreScanOptions::default().max_prefetch_bytes,
+        2 * GIB
+    );
+
+    // An unbounded query on the base host handle (`limit == host_limit`) must not register a
+    // query cap that would clamp a worker raised above `host_limit` via `for_worker`.
+    let worker = ContainerMemory::for_worker(64 * GIB).expect("worker raises above 80% base");
+    assert_eq!(worker.limit(), 64 * GIB);
+    assert!(
+        container.register_query_limit(container.limit()).is_none(),
+        "unbounded base query limit must not register and clamp a raised worker"
+    );
+    assert_eq!(worker.effective_limit(), 64 * GIB);
+    drop(worker);
+}
+
+#[test]
+fn warmup_pacing_and_morsel_survival_prevent_t0_freeze_on_starved_stages() {
+    let (store, started) = observed_store();
+    let fb = AdaptiveFilterFeedback::new(4);
+    let num_slots = 32usize;
+    // Simulate a multi-stage scan (e.g. runtime filter + selective static filters) where
+    // downstream stages 1 & 2 never reach REORDER_WARMUP_ROWS, while actual end-to-end
+    // morsel survival is ~30 rows/RG.
+    let make_plans: Vec<RgPrefetchPlan> = (0..num_slots as u64)
+        .map(|slot| {
+            let base = slot * 10_000;
+            RgPrefetchPlan {
+                file_key: "starved.parquet".to_owned(),
+                file_len: 1024 * 1024,
+                cols: vec![(0, base, 1_000)],
+                deferred_cols: vec![(1, base + 1_000, 2_000)],
+                sparse_deferred_cols: vec![(2, base + 3_000, 3_000)],
+                stage_static_sels: vec![(0, 0.015), (1, 0.01), (2, 0.04)],
+                rg_rows: 109_600,
+                filter_feedback: Some(Arc::clone(&fb)),
+                morsel_count: 1,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let hub = MorselPrefetchHub::start(
+        store,
+        ObjectStoreScanOptions {
+            io_concurrency: 64,
+            prefetch_morsels: 64,
+            max_prefetch_bytes: 64 << 20,
+            ..Default::default()
+        },
+        make_plans,
+    );
+    let tickets: Vec<_> = (0..num_slots).map(|i| hub.new_ticket(i)).collect();
+    let wait = Duration::from_secs(2);
+
+    // At t=0 before feedback warms up, lookahead must cap at WARMUP_LOOKAHEAD (8), never
+    // freezing all 32 slots in zero-feedback state.
+    let mut initial_starts = Vec::new();
+    for _ in 0..8 {
+        initial_starts.push(started.recv_timeout(wait).unwrap());
+    }
+    initial_starts.sort_unstable();
+    assert_eq!(
+        initial_starts,
+        (0..8).map(|i| i * 10_000).collect::<Vec<_>>()
+    );
+    assert!(
+        started.recv_timeout(Duration::from_millis(50)).is_err(),
+        "t=0 lookahead must not freeze slots beyond WARMUP_LOOKAHEAD before feedback warms up"
+    );
+
+    // Slots 0..8 were launched before feedback and contain only col 0.
+    for ticket in &tickets[..8] {
+        let chunks = ticket.get_chunks().unwrap();
+        assert!(chunks.contains_key(&0));
+        assert!(!chunks.contains_key(&1));
+        assert!(!chunks.contains_key(&2));
+    }
+
+    // Stage 0 warms up, stages 1 & 2 stay below 65,536 rows, end-to-end morsel survival
+    // records 30 surviving rows out of 109,600, and 4 sparse probes on col 2 bail out.
+    fb.record(0, 109_600, 1_600, 1, false);
+    fb.record(1, 1_600, 400, 1, false);
+    fb.record(2, 400, 30, 1, false);
+    assert_eq!(fb.observed_pass_rate(1), None);
+    assert_eq!(fb.observed_pass_rate(2), None);
+    for _ in 0..AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES {
+        fb.record_morsel_outcome(109_600, 30);
+        fb.record_sparse_probe(2, 3_000, 3_000);
+    }
+
+    // Releasing slot 0 unlocks the full 64-slot window and promotes both deferred_cols (col 1)
+    // and sparse_deferred_cols (col 2) for all remaining slots 8..32.
+    for ticket in &tickets[..8] {
+        ticket.release();
+    }
+    for ticket in &tickets[8..] {
+        let chunks = ticket.get_chunks().unwrap();
+        assert!(chunks.contains_key(&0));
+        assert!(
+            chunks.contains_key(&1),
+            "deferred col 1 must promote via end-to-end morsel survival despite starved stages"
+        );
+        assert!(
+            chunks.contains_key(&2),
+            "sparse_deferred col 2 must promote once morsel survival + sparse bailout hold"
+        );
+        ticket.release();
+    }
+}
+
+#[test]
+fn sparse_rare_hit_scan_unlocks_warmup_window_after_initial_wave() {
+    let (store, started) = observed_store();
+    let fb = AdaptiveFilterFeedback::new(3);
+    let num_slots = 24usize;
+    let make_plans: Vec<RgPrefetchPlan> = (0..num_slots as u64)
+        .map(|slot| {
+            let base = slot * 10_000;
+            RgPrefetchPlan {
+                file_key: "rare_hit.parquet".to_owned(),
+                file_len: 1024 * 1024,
+                cols: vec![(0, base, 1_000)],
+                sparse_deferred_cols: vec![(1, base + 1_000, 3_000)],
+                stage_static_sels: vec![(0, 0.005)],
+                rg_rows: 109_600,
+                filter_feedback: Some(Arc::clone(&fb)),
+                morsel_count: 1,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let hub = MorselPrefetchHub::start(
+        store,
+        ObjectStoreScanOptions {
+            io_concurrency: 32,
+            prefetch_morsels: 32,
+            max_prefetch_bytes: 64 << 20,
+            ..Default::default()
+        },
+        make_plans,
+    );
+    let tickets: Vec<_> = (0..num_slots).map(|i| hub.new_ticket(i)).collect();
+    let wait = Duration::from_secs(2);
+
+    // Initial wave is bounded to WARMUP_LOOKAHEAD (8).
+    for _ in 0..8 {
+        started.recv_timeout(wait).unwrap();
+    }
+    assert!(started.recv_timeout(Duration::from_millis(50)).is_err());
+
+    // Only 2 of the first 8 morsels have surviving rows (below SPARSE_BAILOUT_PROBES = 4),
+    // while morsels_completed reaches 8 and morsel_rows_in >> REORDER_WARMUP_ROWS.
+    for (i, ticket) in tickets.iter().enumerate().take(8) {
+        let out = if i < 2 { 500 } else { 0 };
+        fb.record_morsel_outcome(109_600, out);
+        let _ = ticket.get_chunks().unwrap();
+        ticket.release();
+    }
+
+    // All remaining 16 slots must unlock immediately (holding > 8 slots simultaneously).
+    let mut unlocked = 0usize;
+    for _ in 8..num_slots {
+        started.recv_timeout(wait).unwrap();
+        unlocked += 1;
+    }
+    assert_eq!(unlocked, num_slots - 8);
+    for ticket in &tickets[8..] {
+        let _ = ticket.get_chunks().unwrap();
+        ticket.release();
+    }
+}

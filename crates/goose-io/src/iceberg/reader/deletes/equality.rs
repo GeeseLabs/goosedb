@@ -410,7 +410,7 @@ impl std::fmt::Debug for EqualityDeleteSet {
 
 pub(super) fn delete_budget() -> usize {
     ContainerMemory::current().map_or(MAX_DELETE_CACHE_BYTES, |b| {
-        (b.limit() / 8).min(MAX_DELETE_CACHE_BYTES)
+        (b.effective_limit() / 8).min(MAX_DELETE_CACHE_BYTES)
     })
 }
 

@@ -57,6 +57,22 @@ pub(crate) const REGIONS_PER_APPEND_SHARD: u64 = 8;
 /// Background fill pacing for each append shard.
 pub(crate) const FILL_BYTES_PER_SECOND_PER_SHARD: u64 = 1 << 30;
 const FILL_RECORDS_PER_SECOND_PER_SHARD: u32 = 100_000;
+/// Minimum L2 overhead floor reserved for indexes, region buffers, and worker stacks across
+/// both tiers before allocating the remainder of `cache_memory_bytes` to L1 hot blocks.
+const MIN_CONTAINER_L2_OVERHEAD_BYTES: usize = 64 << 20;
+
+/// Computes the default per-tier L1 budget for a container cache memory limit.
+///
+/// Tiny containers (`<= 64 MiB` cache memory) keep `memory / 8` so both tiers' worker stacks
+/// and minimum region buffers fit cleanly. Larger workers deduct the baseline L2 fixed overhead
+/// floor and allocate up to `3/8` of `cache_memory_bytes` per tier (`hot` + `scan` combined up
+/// to `75%` of `cache_memory_bytes`), keeping L1 hot blocks proportional to node memory without
+/// exceeding `cache_memory_bytes`.
+fn default_container_l1_bytes(memory: usize) -> usize {
+    (memory.saturating_sub(MIN_CONTAINER_L2_OVERHEAD_BYTES) / 2)
+        .min((memory / 8).saturating_mul(3))
+        .max(memory / 8)
+}
 
 /// The preferred Region size for `disk_bytes`: the smallest power of two of at least two
 /// blocks and 1 MiB that keeps the Region count at or below [`TARGET_CACHE_REGIONS`], or
@@ -111,13 +127,22 @@ impl CacheSettings {
 
     pub(crate) fn for_container(limit: Option<usize>) -> Self {
         // Below 256 MiB allow the two tiers enough room for their worker stacks.
-        let memory = limit.map_or(256 << 20, |n| (n / 8).max((n / 4).min(32 << 20)));
+        // Keep the unknown-host (`None`) default conservative (`32 MiB` L1 out of `256 MiB`)
+        // so callers overriding only `cache_memory_bytes` (e.g. `96 MiB`) via struct-update
+        // syntax `..Default::default()` still leave room for both tiers' L2 fixed overhead.
+        let (memory, l1) = match limit {
+            Some(n) => {
+                let memory = (n / 8).max((n / 4).min(32 << 20));
+                (memory, default_container_l1_bytes(memory))
+            }
+            None => (256 << 20, 32 << 20),
+        };
         let mut settings = Self {
             cache_dir: None,
             cache_dir_detected: false,
             cache_disk_bytes: Self::AUTO_DISK_BYTES,
             cache_memory_bytes: memory,
-            cache_l1_bytes: memory / 8,
+            cache_l1_bytes: l1,
             // L1 entries include key and allocation overhead under a 256 KiB cap.
             cache_block_bytes: 128 << 10,
         };
@@ -261,34 +286,77 @@ impl CacheSettings {
             .ok_or_else(|| IoError::transport("L1 exceeds memory budget"))?;
         let hot_disk = (self.cache_disk_bytes / 8).clamp(MIN_HOT_DISK_BYTES, MAX_HOT_DISK_BYTES);
         let hot_page = self.cache_block_bytes.min(128 << 10);
+        let hot_ceiling = self.cache_l1_bytes + overhead / 2;
         let hot = Self {
             cache_block_bytes: hot_page,
             cache_disk_bytes: hot_disk,
-            cache_memory_bytes: self.cache_l1_bytes + overhead / 2,
+            cache_memory_bytes: hot_ceiling,
             ..self.clone()
         };
-        let scan_memory = overhead - overhead / 2;
-        let scan_l1 = (scan_memory / 8).min(self.cache_l1_bytes);
-        let scan = Self {
-            cache_disk_bytes: self
-                .cache_disk_bytes
-                .checked_sub(hot_disk)
-                .ok_or_else(|| IoError::transport("Disk budget too small for cache regions"))?,
-            cache_memory_bytes: scan_memory,
-            // The 256 KiB entry limit includes the key and metadata.
-            cache_l1_bytes: if self.cache_block_bytes <= 128 << 10
-                && scan_l1 >= self.cache_block_bytes.saturating_mul(2)
+        let scan_disk = self
+            .cache_disk_bytes
+            .checked_sub(hot_disk)
+            .ok_or_else(|| IoError::transport("Disk budget too small for cache regions"))?;
+        let mut hot_cfg = hot.config(Duration::from_millis(200), parallelism)?;
+        // When the scan tier can host an L1 (blocks <= 128 KiB and L1 enabled), reclaim unused
+        // metadata-tier overhead above `hot`'s actual minimum memory + foreground headroom so
+        // the scan tier can devote the bulk of remaining `cache_memory_bytes` to L1 hot blocks
+        // after paying its exact L2 fixed overhead.
+        let scan_l1_eligible = self.cache_block_bytes <= 128 << 10 && self.cache_l1_bytes > 0;
+        let scan_memory = if scan_l1_eligible {
+            let hot_headroom = (hot_cfg.minimum_memory_bytes() / 8).clamp(8 << 20, 64 << 20);
+            let hot_read_workers = match hot_cfg.runtime().io_engine {
+                cache2::IoEngineOptions::Posix(io) => io.read_workers,
+                _ => 1,
+            };
+            let hot_worker_floor = hot_read_workers.saturating_mul(16 << 20);
+            let hot_need = hot_cfg
+                .minimum_memory_bytes()
+                .saturating_add(hot_headroom)
+                .max(hot_worker_floor)
+                .min(hot_ceiling);
+            if hot_need < hot_ceiling
+                && let Ok(trimmed) = (Self {
+                    cache_memory_bytes: hot_need,
+                    ..hot.clone()
+                })
+                .config(Duration::from_millis(200), parallelism)
             {
-                scan_l1
-            } else {
-                0
-            },
+                hot_cfg = trimmed;
+            }
+            self.cache_memory_bytes
+                .saturating_sub(hot_cfg.runtime().managed_memory_limit_bytes)
+        } else {
+            overhead - overhead / 2
+        };
+        let scan_base = Self {
+            cache_disk_bytes: scan_disk,
+            cache_memory_bytes: scan_memory,
+            cache_l1_bytes: 0,
             ..self.clone()
         };
-        Ok((
-            hot.config(Duration::from_millis(200), parallelism)?,
-            scan.config(Duration::from_secs(1), parallelism)?,
-        ))
+        let scan_l2 = scan_base.config(Duration::from_secs(1), parallelism)?;
+        if !scan_l1_eligible {
+            return Ok((hot_cfg, scan_l2));
+        }
+        // Deduct exact L2 fixed overhead (index + region buffers + worker stacks) from
+        // `scan_memory`, then allocate 75% of the remaining budget (up to `cache_l1_bytes`)
+        // to the scan S3-FIFO L1, leaving 25% for L1 entry metadata and foreground read buffers.
+        let min_scan_l1 = self.cache_block_bytes.saturating_mul(2);
+        let available_for_l1 = scan_memory.saturating_sub(scan_l2.minimum_memory_bytes());
+        let mut candidate_l1 = (available_for_l1 / 4 * 3).min(self.cache_l1_bytes);
+        while candidate_l1 >= min_scan_l1 {
+            if let Ok(scan_cfg) = (Self {
+                cache_l1_bytes: candidate_l1,
+                ..scan_base.clone()
+            })
+            .config(Duration::from_secs(1), parallelism)
+            {
+                return Ok((hot_cfg, scan_cfg));
+            }
+            candidate_l1 /= 2;
+        }
+        Ok((hot_cfg, scan_l2))
     }
 
     /// Builds the tier with the Region size from [`region_bytes`]. Each append shard holds

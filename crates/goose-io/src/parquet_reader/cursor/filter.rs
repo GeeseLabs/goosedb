@@ -70,6 +70,7 @@ pub(super) enum PendingFilterIo {
 
 pub(super) struct FilterPhaseState {
     pub(super) stage_idx: usize,
+    pub(super) outcome_recorded: bool,
     pub(super) active: Option<Vec<u32>>,
     pub(super) cached_cols: Vec<Option<CachedFilterCol>>,
     pub(super) checked_dict: bool,
@@ -101,6 +102,7 @@ pub(super) fn init_filter_phase(
     }
     Some(FilterPhaseState {
         stage_idx: 0,
+        outcome_recorded: false,
         active,
         cached_cols: (0..proj_len).map(|_| None).collect(),
         checked_dict: false,
@@ -111,6 +113,34 @@ pub(super) fn init_filter_phase(
 }
 
 impl ParquetMorselCursor {
+    /// Unpruned row-group row share represented by this morsel, aligned with the full-RG
+    /// `self.rg_rows` multiplier used by `RgPrefetchPlan::resolve_columns`.
+    ///
+    /// Static `PageIndex` pruning shrinks `morsel.num_rows` to surviving page spans and
+    /// positional deletes shrink `fp.active`; dividing `rows_out` by the pruned subset would
+    /// inflate `observed_morsel_pass_rate()` and falsely promote `sparse_deferred_cols` on
+    /// subsequent unpruned row groups.
+    fn unpruned_morsel_rows(&self) -> u64 {
+        let base = self.morsel.num_rows as u128;
+        let Some(pages) = self.pages.as_deref().filter(|_| !self.late_offset_probed) else {
+            return base as u64;
+        };
+        let page_rows: u128 = pages.rows.iter().map(|r| r.len() as u128).sum();
+        if page_rows == 0 {
+            return base as u64;
+        }
+        let rg_rows = self.morsel.rg_rows.max(self.morsel.num_rows) as u128;
+        ((rg_rows * base) / page_rows).clamp(base, rg_rows) as u64
+    }
+
+    fn record_morsel_outcome(&self, fp: &mut FilterPhaseState, rows_out: u64) {
+        if !fp.outcome_recorded && !self.stages.is_empty() {
+            fp.outcome_recorded = true;
+            if let Some(f) = self.morsel.filter_feedback.as_deref() {
+                f.record_morsel_outcome(self.unpruned_morsel_rows(), rows_out);
+            }
+        }
+    }
     pub(super) fn step_filter_stages(
         &mut self,
         mut fp: FilterPhaseState,
@@ -180,6 +210,7 @@ impl ParquetMorselCursor {
                                     is_unprojected_advisory_stage(stage),
                                 );
                             }
+                            self.record_morsel_outcome(&mut fp, 0);
                             return Ok(Some(self.finish_done()));
                         }
                         fp.checked_dict = true;
@@ -219,6 +250,7 @@ impl ParquetMorselCursor {
 
         if fp.stage_idx >= self.stages.len() {
             let rows = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len);
+            self.record_morsel_outcome(&mut fp, rows as u64);
             if rows == 0 {
                 return Ok(Some(self.finish_done()));
             }
@@ -365,6 +397,7 @@ impl ParquetMorselCursor {
             );
         }
         if new_active.is_empty() {
+            self.record_morsel_outcome(&mut fp, 0);
             return Ok(Some(self.finish_done()));
         }
         fp.active = Some(new_active);
