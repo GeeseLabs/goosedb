@@ -2626,7 +2626,14 @@ mod object_store_scan {
             groups,
             paged_props(),
         );
-        let (table, log) = remote_table(&path, Default::default());
+        let no_gap_opts = ObjectStoreScanOptions {
+            coalesce: goose_io::CoalesceOptions {
+                max_gap_bytes: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (table, log) = remote_table(&path, no_gap_opts);
         let filters = [
             col("u").eq(lit(3_i32)),
             in_list("m", &["MED BAG", "MED BOX"]),
@@ -2683,6 +2690,24 @@ mod object_store_scan {
             .collect::<Vec<_>>();
         assert!(!expected.is_empty());
         assert_eq!(read_ids(&table, &morsels), expected);
+
+        // With default metadata gap coalescing (<= 16 KiB), the same 40-RG plan collapses
+        // into a handful of range GETs and returns identical rows.
+        let (coalesced_table, coalesced_log) = remote_table(&path, Default::default());
+        coalesced_log.clear();
+        let (coalesced_morsels, _) = coalesced_table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
+        let coalesced_gets = reads(&coalesced_log).len();
+        assert!(
+            coalesced_gets <= 4,
+            "expected <= 4 coalesced metadata GETs across {GROUPS} RGs, got {coalesced_gets}"
+        );
+        assert_eq!(read_ids(&coalesced_table, &coalesced_morsels), expected);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2711,7 +2736,14 @@ mod object_store_scan {
             groups,
             paged_props(),
         );
-        let (table, log) = remote_table(&path, Default::default());
+        let no_gap_opts = ObjectStoreScanOptions {
+            coalesce: goose_io::CoalesceOptions {
+                max_gap_bytes: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (table, log) = remote_table(&path, no_gap_opts);
         // Statistics prove both bounds for the first 39 groups; only the last group's
         // upper bound needs its pages.
         let filters = [col("d").gte(lit(0_i32)), col("d").lt(lit(BOUND))];
@@ -2738,6 +2770,20 @@ mod object_store_scan {
         let expected =
             (0..(last * ROWS + (BOUND as usize - last * 1000)) as i64).collect::<Vec<_>>();
         assert_eq!(read_ids(&table, &morsels), expected);
+
+        // Under default metadata gap coalescing, only RG 39's column+offset indexes are
+        // requested and collapse into a single GET.
+        let (coalesced_table, coalesced_log) = remote_table(&path, Default::default());
+        coalesced_log.clear();
+        let (coalesced_morsels, _) = coalesced_table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
+        assert_eq!(reads(&coalesced_log).len(), 1);
+        assert_eq!(read_ids(&coalesced_table, &coalesced_morsels), expected);
         std::fs::remove_file(path).unwrap();
     }
 

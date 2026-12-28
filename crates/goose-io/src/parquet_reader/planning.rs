@@ -197,6 +197,10 @@ impl ParquetTableSource {
             && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
             && !is_zero_col_unfiltered;
         let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
+        let mut rg_sparse_pages: HashMap<
+            usize,
+            HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
+        > = HashMap::new();
         let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
 
@@ -229,8 +233,8 @@ impl ParquetTableSource {
             let planned = super::metadata::try_map(
                 &files,
                 parallel_workers,
-                || (PageIndexProbeState::default(), Vec::new()),
-                |&cf, (unused_page_state, unused_rg_plans)| {
+                || (PageIndexProbeState::default(), Vec::new(), HashMap::new()),
+                |&cf, (unused_page_state, unused_rg_plans, unused_sparse_pages)| {
                     let mut file_stats = ScanPlanStats::default();
                     let mut file_pending = Vec::new();
                     cf.validate_selected(physical, &requested)?;
@@ -243,6 +247,7 @@ impl ParquetTableSource {
                             page_state: unused_page_state,
                             stats: &mut file_stats,
                             rg_plans: unused_rg_plans,
+                            rg_sparse_pages: unused_sparse_pages,
                             pending: &mut file_pending,
                         },
                     )?;
@@ -287,13 +292,17 @@ impl ParquetTableSource {
                         page_state: &mut page_state,
                         stats: &mut stats,
                         rg_plans: &mut rg_plans,
+                        rg_sparse_pages: &mut rg_sparse_pages,
                         pending: &mut pending,
                     },
                 )?;
             }
         }
 
-        Ok((self.finish_morsels(pending, rg_plans), stats))
+        Ok((
+            self.finish_morsels(pending, rg_plans, rg_sparse_pages),
+            stats,
+        ))
     }
 
     fn plan_lazy_or_hive_morsels(
@@ -368,6 +377,10 @@ impl ParquetTableSource {
             && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced;
 
         let mut rg_plans = Vec::new();
+        let mut rg_sparse_pages: HashMap<
+            usize,
+            HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
+        > = HashMap::new();
         let mut pending = Vec::new();
         let mut surviving_indices = Vec::with_capacity(num_files);
 
@@ -567,12 +580,16 @@ impl ParquetTableSource {
                     page_state,
                     stats: &mut stats,
                     rg_plans: &mut rg_plans,
+                    rg_sparse_pages: &mut rg_sparse_pages,
                     pending: &mut pending,
                 },
             )?;
         }
 
-        Ok((self.finish_morsels(pending, rg_plans), stats))
+        Ok((
+            self.finish_morsels(pending, rg_plans, rg_sparse_pages),
+            stats,
+        ))
     }
 
     fn plan_cached_file_row_groups(
@@ -586,6 +603,7 @@ impl ParquetTableSource {
         let page_state = &mut *acc.page_state;
         let stats = &mut *acc.stats;
         let rg_plans = &mut *acc.rg_plans;
+        let rg_sparse_pages = &mut *acc.rg_sparse_pages;
         let pending = &mut *acc.pending;
         let meta = cf.metadata.as_ref();
         let file_key: Arc<str> = Arc::from(cf.key.as_str());
@@ -609,11 +627,24 @@ impl ParquetTableSource {
             Vec::new()
         };
         let remote = self.object_store.as_ref().filter(|_| {
-            scalar_only_page_index && !plan.page_predicates.is_empty() && meta.num_row_groups() > 1
+            self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+                && scalar_only_page_index
+                && !plan.page_predicates.is_empty()
+                && meta.num_row_groups() > 1
         });
-        let cold = remote.is_some() && cf.index_cache.is_empty();
-        const WAVE: usize = goose_parquet::pruning::page_index::ADAPTIVE_BAILOUT_PROBES;
-        let mut skipped = [false; WAVE];
+        let prefetch_budget = self
+            .object_store_opts
+            .max_prefetch_bytes
+            .min(goose_vector::source::PrefetchLimit::current())
+            .min(16 << 20);
+        let mut probe_surviving_remaining =
+            goose_parquet::pruning::page_index::ADAPTIVE_BAILOUT_PROBES;
+        let mut wave_end = 0usize;
+        let mut skipped = if remote.is_some() {
+            vec![false; meta.num_row_groups()]
+        } else {
+            Vec::new()
+        };
 
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
@@ -621,41 +652,56 @@ impl ParquetTableSource {
             let (rg_offset, rg_rows) = super::row_group_span(rg_meta, &mut file_row_offset)?;
 
             if let Some(store) = remote
-                && rg_idx.is_multiple_of(WAVE)
+                && rg_idx == wave_end
             {
-                let mut ranges = Vec::new();
-                for group in rg_idx..meta.num_row_groups().min(rg_idx + WAVE) {
-                    skipped[group % WAVE] = skip_rg(group);
-                    if skipped[group % WAVE] {
-                        continue;
+                let max_surviving = if probe_surviving_remaining > 0 {
+                    probe_surviving_remaining
+                } else {
+                    usize::MAX
+                };
+                let mut wave_groups: Vec<(usize, Vec<crate::ByteRange>)> = Vec::new();
+                let mut surviving = 0usize;
+                let mut scan_end = rg_idx;
+                while scan_end < meta.num_row_groups() && surviving < max_surviving {
+                    let is_skipped = skip_rg(scan_end);
+                    skipped[scan_end] = is_skipped;
+                    if !is_skipped {
+                        surviving += 1;
+                        let predicates = cf.page_predicates_for_group(
+                            scan_end,
+                            plan.file_schema,
+                            plan.page_predicates,
+                        );
+                        let leaf_predicates: Vec<_> = predicates
+                            .iter()
+                            .map(|(col, preds)| (cf.root_leaf_ranges[*col].start, preds.clone()))
+                            .collect();
+                        let ranges = collect_index_ranges(
+                            &cf.index_cache,
+                            &index,
+                            scan_end,
+                            &leaf_predicates,
+                            &planned_leaves,
+                            bloom_state,
+                            page_state,
+                        );
+                        if !ranges.is_empty() {
+                            wave_groups.push((scan_end, ranges));
+                        }
                     }
-                    let predicates =
-                        cf.page_predicates_for_group(group, plan.file_schema, plan.page_predicates);
-                    let leaf_predicates: Vec<_> = predicates
-                        .iter()
-                        .map(|(col, preds)| (cf.root_leaf_ranges[*col].start, preds.clone()))
-                        .collect();
-                    collect_index_ranges(
-                        meta.row_group(group),
-                        &leaf_predicates,
-                        &planned_leaves,
-                        bloom_state,
-                        cold.then_some(&*page_state),
-                        &mut ranges,
-                    );
+                    scan_end += 1;
                 }
-                index.prefetch_regions(
+                wave_end = index.prefetch_wave(
                     store,
-                    &ranges,
+                    rg_idx,
+                    scan_end,
+                    &wave_groups,
                     self.object_store_opts.coalesce,
-                    self.object_store_opts
-                        .max_prefetch_bytes
-                        .min(goose_vector::source::PrefetchLimit::current())
-                        .min(16 << 20),
+                    prefetch_budget,
                 )?;
             }
             let skip = if remote.is_some() {
-                skipped[rg_idx % WAVE]
+                skipped[rg_idx]
             } else {
                 skip_rg(rg_idx)
             };
@@ -673,6 +719,7 @@ impl ParquetTableSource {
                 stats.pruned_row_groups += 1;
                 continue;
             }
+            probe_surviving_remaining = probe_surviving_remaining.saturating_sub(1);
             // Page-index reads from object storage are synchronous round trips, so a
             // column whose index stops rejecting pages is no longer probed. Local reads
             // cost a `pread` and always probe. Skip page-index planning altogether when
@@ -714,13 +761,22 @@ impl ParquetTableSource {
             stats.bytes_scanned += rg_planned_bytes;
 
             let stride = row_group_stride(rg_rows, plan.m_size, plan.whole_groups);
-            let num_morsels_in_rg = if rg_rows == 0 {
-                0
-            } else {
-                rg_rows.div_ceil(stride)
-            };
-            let slot_id_opt = if plan.file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
-                let rg_plan = IndexFile::from(cf).build_rg_prefetch_plan(
+            let all = 0..rg_rows;
+            let ranges = pages
+                .as_ref()
+                .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
+            let num_morsels_in_rg: usize = ranges
+                .iter()
+                .map(|r| {
+                    if r.is_empty() {
+                        0
+                    } else {
+                        r.len().div_ceil(stride)
+                    }
+                })
+                .sum();
+            let slot_id_opt = if plan.file_prefetch && num_morsels_in_rg > 0 {
+                let (rg_plan, sparse) = IndexFile::from(cf).build_rg_prefetch_plan_with_pages(
                     rg_meta,
                     rg_rows,
                     num_morsels_in_rg,
@@ -731,18 +787,19 @@ impl ParquetTableSource {
                         filter_feedback: plan.filter_feedback,
                         coalesce: self.object_store_opts.coalesce,
                     },
+                    pages.as_deref(),
                 )?;
                 let sid = rg_plans.len();
                 rg_plans.push(rg_plan);
+                if !sparse.is_empty() {
+                    rg_sparse_pages.insert(sid, sparse);
+                }
                 Some(sid)
             } else {
                 None
             };
 
-            let all = 0..rg_rows;
-            let ranges = pages
-                .as_ref()
-                .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
+            let mut emitted_morsels = 0usize;
             for range in ranges {
                 for (split_idx, start) in range.clone().step_by(stride).enumerate() {
                     if split_idx & 1023 == 0
@@ -786,8 +843,10 @@ impl ParquetTableSource {
                         .into_opt(),
                     };
                     pending.push((morsel, slot_id_opt));
+                    emitted_morsels += 1;
                 }
             }
+            debug_assert_eq!(emitted_morsels, num_morsels_in_rg);
         }
         if !file_had_surviving_rg && meta.num_row_groups() > 0 {
             stats.pruned_files += 1;
@@ -799,16 +858,21 @@ impl ParquetTableSource {
         &self,
         pending: Vec<(ParquetMorsel, Option<usize>)>,
         rg_plans: Vec<RgPrefetchPlan>,
+        rg_sparse_pages: HashMap<
+            usize,
+            HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
+        >,
     ) -> Vec<IoMorsel> {
         let hub = (!rg_plans.is_empty()).then(|| {
             let store = self
                 .object_store
                 .as_ref()
                 .expect("prefetch requires a store");
-            MorselPrefetchHub::new_deferred(
+            MorselPrefetchHub::new_deferred_with_sparse(
                 Arc::clone(store),
                 self.object_store_opts.clone(),
                 rg_plans,
+                rg_sparse_pages,
             )
         });
         pending
@@ -828,6 +892,10 @@ struct RowGroupPlanAcc<'a> {
     page_state: &'a mut PageIndexProbeState,
     stats: &'a mut ScanPlanStats,
     rg_plans: &'a mut Vec<RgPrefetchPlan>,
+    rg_sparse_pages: &'a mut HashMap<
+        usize,
+        HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
+    >,
     pending: &'a mut Vec<(ParquetMorsel, Option<usize>)>,
 }
 
@@ -859,6 +927,25 @@ impl IndexFile<'_> {
         num_morsels_in_rg: usize,
         spec: &RgPrefetchSpec<'_>,
     ) -> exn::Result<RgPrefetchPlan, IoError> {
+        Ok(self
+            .build_rg_prefetch_plan_with_pages(rg_meta, rg_rows, num_morsels_in_rg, spec, None)?
+            .0)
+    }
+
+    pub(super) fn build_rg_prefetch_plan_with_pages(
+        &self,
+        rg_meta: &RowGroupMetaData,
+        rg_rows: usize,
+        num_morsels_in_rg: usize,
+        spec: &RgPrefetchSpec<'_>,
+        pages: Option<&super::page_index::PageScanPlan>,
+    ) -> exn::Result<
+        (
+            RgPrefetchPlan,
+            HashMap<usize, crate::parquet_reader::prefetch::SparsePrefetchColumn>,
+        ),
+        IoError,
+    > {
         let proj_indices = spec.proj_indices;
         let stages = collect_early_stages(
             proj_indices,
@@ -890,6 +977,64 @@ impl IndexFile<'_> {
                 all_cols.push(column);
             }
         }
+        let mut sparse_pages = HashMap::new();
+        if let Some(pages) = pages
+            && morsel::can_use_native_morsel(&stages, rg_meta, proj_indices, self.file_schema)
+        {
+            for &col in &all_cols {
+                let dt = &self.file_schema.field(col).data_type;
+                let col_meta = rg_meta.column(col);
+                if !crate::parquet_decoder::supports_native_col(rg_meta, col, dt) {
+                    continue;
+                }
+                let Some((ranges, rows)) =
+                    pages.plan_sparse_row_group(col, col_meta, self.file_size)
+                else {
+                    continue;
+                };
+                let (_, col_len) = col_meta.byte_range();
+                let Ok(col_len) = usize::try_from(col_len) else {
+                    continue;
+                };
+                let (spans, _, _) =
+                    crate::object_store::plan_coalesced_spans(&ranges, spec.coalesce)?;
+                let coalesced_bytes: usize = spans
+                    .iter()
+                    .filter_map(|s| usize::try_from(s.end.saturating_sub(s.start)).ok())
+                    .fold(0usize, usize::saturating_add);
+                // Use sparse page prefetch inside `MorselPrefetchHub` only when coalesced
+                // surviving pages save strictly more than 25% of the column chunk's wire
+                // bytes; otherwise prefetch the whole chunk cleanly in one contiguous span.
+                if coalesced_bytes.saturating_mul(4) < col_len.saturating_mul(3) {
+                    sparse_pages.insert(
+                        col,
+                        crate::parquet_reader::prefetch::SparsePrefetchColumn { ranges, rows },
+                    );
+                }
+            }
+        }
+        let map_col_ranges =
+            |col_indices: Vec<usize>| -> exn::Result<Vec<(usize, u64, usize)>, IoError> {
+                col_indices
+                    .into_iter()
+                    .map(|ci| {
+                        let (start, full_len) = rg_meta.column(ci).byte_range();
+                        let len = if let Some(sparse) = sparse_pages.get(&ci) {
+                            sparse
+                                .ranges
+                                .iter()
+                                .fold(0usize, |acc, r| acc.saturating_add(r.len))
+                        } else {
+                            usize::try_from(full_len).map_err(|_| {
+                                IoError::data_corruption(
+                                    "Parquet column chunk exceeds addressable size",
+                                )
+                            })?
+                        };
+                        Ok((ci, start, len))
+                    })
+                    .collect()
+            };
         let (dict_first_cols, rest): (Vec<_>, Vec<_>) =
             all_cols.into_iter().partition(|&c| dict_first(c));
         // The compact offset index of a single data page is typically under
@@ -911,18 +1056,17 @@ impl IndexFile<'_> {
         let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest
             .into_iter()
             .partition(|col| prefetch_col_idxs.contains(col));
-        let mut plan = RgPrefetchPlan::from_column_indices(
-            self.key.to_owned(),
-            self.file_size,
-            rg_meta,
-            cols,
-            num_morsels_in_rg,
-        )?;
+        let mut plan = RgPrefetchPlan {
+            file_key: self.key.to_owned(),
+            file_len: self.file_size,
+            cols: map_col_ranges(cols)?,
+            morsel_count: num_morsels_in_rg,
+            ..RgPrefetchPlan::default()
+        };
         if let Some(feedback) = spec.filter_feedback {
-            plan.sparse_deferred_cols =
-                RgPrefetchPlan::column_ranges(rg_meta, sparse_deferred_cols)?;
-            plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
-            plan.dict_first_cols = RgPrefetchPlan::column_ranges(rg_meta, dict_first_cols)?;
+            plan.sparse_deferred_cols = map_col_ranges(sparse_deferred_cols)?;
+            plan.deferred_cols = map_col_ranges(deferred_cols)?;
+            plan.dict_first_cols = map_col_ranges(dict_first_cols)?;
             plan.stage_static_sels = stages
                 .iter()
                 .map(|stage| (stage.col_idx, stage.est_selectivity))
@@ -930,7 +1074,7 @@ impl IndexFile<'_> {
             plan.rg_rows = rg_rows;
             plan.filter_feedback = Some(Arc::clone(feedback));
         }
-        Ok(plan)
+        Ok((plan, sparse_pages))
     }
 }
 
@@ -962,14 +1106,16 @@ fn make_os_morsel_ctx(
 }
 
 fn collect_index_ranges(
-    group: &RowGroupMetaData,
+    index_cache: &super::page_index::PageIndexCache,
+    file: &IndexFile<'_>,
+    rg_idx: usize,
     predicates: &[(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
     projection: &[usize],
     bloom: &BloomProbeState,
-    pages: Option<&PageIndexProbeState>,
-    ranges: &mut Vec<crate::ByteRange>,
-) {
-    let mut need_offsets = false;
+    pages: &PageIndexProbeState,
+) -> Vec<crate::ByteRange> {
+    let mut ranges = Vec::new();
+    let group = file.metadata.row_group(rg_idx);
     for (col, tests) in predicates {
         let column = group.column(*col);
         if (bloom.probes(*col) < ADAPTIVE_BAILOUT_PROBES || bloom.pruned(*col) > 0)
@@ -989,21 +1135,7 @@ fn collect_index_ranges(
         {
             ranges.push(crate::ByteRange::new(start as u64, len as usize));
         }
-        if pages.is_some_and(|p| !p.is_disabled(*col))
-            && let Some(r) = column.column_index_range()
-            && let Ok(len) = usize::try_from(r.end.saturating_sub(r.start))
-        {
-            ranges.push(crate::ByteRange::new(r.start, len));
-            need_offsets = true;
-        }
     }
-    if need_offsets {
-        for &col in projection {
-            if let Some(r) = group.column(col).offset_index_range()
-                && let Ok(len) = usize::try_from(r.end.saturating_sub(r.start))
-            {
-                ranges.push(crate::ByteRange::new(r.start, len));
-            }
-        }
-    }
+    index_cache.collect_missing_ranges(file, rg_idx, predicates, projection, pages, &mut ranges);
+    ranges
 }

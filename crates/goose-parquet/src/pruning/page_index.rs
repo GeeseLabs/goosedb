@@ -86,6 +86,33 @@ impl PageScanPlan {
             .get(first)
             .is_some_and(|rows| rows.start < morsel.end)
     }
+
+    /// Plans the surviving page byte ranges (plus dictionary page, if any) across all
+    /// surviving row runs in this row group for `col`. Returns `None` when `col` has no
+    /// offset index, has no surviving pages, or every page in the column survives.
+    pub fn plan_sparse_row_group(
+        &self,
+        col: usize,
+        meta: &ColumnChunkMetaData,
+        file_len: u64,
+    ) -> Option<(Vec<ByteRange>, Vec<Range<usize>>)> {
+        let pages = self.columns.get(&col)?;
+        let mut ranges = Vec::new();
+        let mut rows = Vec::new();
+        if meta.dictionary_page_offset().is_some() {
+            ranges.push(dictionary_bytes(meta, file_len)?);
+        }
+        for page in pages.iter() {
+            if self.intersects(page.rows.clone()) {
+                ranges.push(page.bytes);
+                rows.push(page.rows.clone());
+            }
+        }
+        if rows.is_empty() || rows.len() == pages.len() {
+            return None;
+        }
+        Some((ranges, rows))
+    }
     pub fn plan_sparse_column(
         &self,
         col: usize,
@@ -178,6 +205,73 @@ impl PageIndexProbeState {
 impl PageIndexCache {
     pub fn is_empty(&self) -> bool {
         self.groups.lock().is_empty()
+    }
+
+    /// Appends uncached `ColumnIndex` and `OffsetIndex` byte ranges needed to plan
+    /// `rg_idx` into `out`, skipping predicate columns disabled by `probe` and entries
+    /// already present in this cache.
+    pub fn collect_missing_ranges(
+        &self,
+        file: &IndexFile<'_>,
+        rg_idx: usize,
+        predicates: &[(usize, Vec<EarlyPredicate>)],
+        projection: &[usize],
+        probe: &PageIndexProbeState,
+        out: &mut Vec<ByteRange>,
+    ) {
+        let rg = file.metadata.row_group(rg_idx);
+        let cached = self.groups.lock().get(&rg_idx).cloned();
+        let guard = cached.as_ref().map(|entry| entry.lock());
+        let mut may_need_offsets = false;
+        let mut active_pred_cols = Vec::new();
+        for (col, tests) in predicates {
+            if probe.is_disabled(*col) {
+                continue;
+            }
+            active_pred_cols.push(*col);
+            let Some(range) = rg
+                .column(*col)
+                .column_index_range()
+                .and_then(|r| checked_range(r, file.file_size))
+            else {
+                continue;
+            };
+            match guard.as_ref().and_then(|c| c.bounds.get(col)) {
+                None => {
+                    out.push(range);
+                    may_need_offsets = true;
+                }
+                Some(Some(bounds)) => {
+                    let descr = rg.column(*col).column_descr();
+                    let tp = &file.file_schema.field(*col).data_type;
+                    if (0..bounds.num_pages() as usize)
+                        .any(|idx| !page_matches(bounds, idx, descr, tp, tests))
+                    {
+                        may_need_offsets = true;
+                    }
+                }
+                Some(None) => {}
+            }
+        }
+        if !may_need_offsets {
+            return;
+        }
+        let mut columns = Vec::with_capacity(projection.len() + active_pred_cols.len());
+        columns.extend_from_slice(projection);
+        columns.extend_from_slice(&active_pred_cols);
+        columns.sort_unstable();
+        columns.dedup();
+        for col in columns {
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.data_pages.contains_key(&col))
+            {
+                continue;
+            }
+            if let Some(range) = offset_range(rg.column(col), file.file_size) {
+                out.push(range);
+            }
+        }
     }
 
     /// Plans candidate pages for one row group. The column indexes of the predicate

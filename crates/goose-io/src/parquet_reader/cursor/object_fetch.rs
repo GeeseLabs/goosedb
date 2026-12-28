@@ -138,23 +138,46 @@ impl ParquetMorselCursor {
         match &self.backend {
             CursorBackend::Local { prefetched, .. } => prefetched
                 .as_ref()
-                .is_some_and(|m| m.contains_key(&col_idx)),
+                .and_then(|m| m.get(&col_idx))
+                .is_some_and(|c| c.indexed_rows().is_none()),
             CursorBackend::Object { prefetched, .. } => prefetched
                 .as_ref()
-                .is_some_and(|m| m.contains_key(&col_idx)),
+                .and_then(|m| m.get(&col_idx))
+                .is_some_and(|c| c.indexed_rows().is_none()),
         }
     }
 
     pub(super) fn get_whole_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
         let pref = match &self.backend {
-            CursorBackend::Local { prefetched, .. } => {
-                prefetched.as_ref().and_then(|m| m.get(&col_idx))
-            }
-            CursorBackend::Object { prefetched, .. } => {
-                prefetched.as_ref().and_then(|m| m.get(&col_idx))
-            }
+            CursorBackend::Local { prefetched, .. } => prefetched
+                .as_ref()
+                .and_then(|m| m.get(&col_idx))
+                .filter(|c| c.indexed_rows().is_none()),
+            CursorBackend::Object { prefetched, .. } => prefetched
+                .as_ref()
+                .and_then(|m| m.get(&col_idx))
+                .filter(|c| c.indexed_rows().is_none()),
         };
         pref.or_else(|| self.whole_fetched.get(&col_idx)).cloned()
+    }
+
+    pub(super) fn get_prefetched_sparse_chunk(&self, col_idx: usize) -> Option<ColumnChunkSlice> {
+        match &self.backend {
+            CursorBackend::Local { prefetched, .. } => prefetched
+                .as_ref()
+                .and_then(|m| m.get(&col_idx))
+                .filter(|c| c.indexed_rows().is_some())
+                .cloned(),
+            CursorBackend::Object { prefetched, .. } => prefetched
+                .as_ref()
+                .and_then(|m| m.get(&col_idx))
+                .filter(|c| c.indexed_rows().is_some())
+                .cloned(),
+        }
+    }
+
+    pub(super) fn has_prefetched_chunk(&self, col_idx: usize) -> bool {
+        self.has_whole_chunk(col_idx) || self.get_prefetched_sparse_chunk(col_idx).is_some()
     }
 
     pub(super) fn load_resident_or_local(
@@ -168,9 +191,12 @@ impl ParquetMorselCursor {
         if let Some(chunk) = self.get_whole_chunk(col_idx) {
             return Ok(chunk);
         }
-        if let Some(sparse) = override_sparse.or_else(|| self.sparse_payload_fetched.get(&col_idx))
+        if let Some(sparse) = override_sparse
+            .or_else(|| self.sparse_payload_fetched.get(&col_idx))
+            .cloned()
+            .or_else(|| self.get_prefetched_sparse_chunk(col_idx))
         {
-            return Ok(sparse.clone());
+            return Ok(sparse);
         }
         match &self.backend {
             CursorBackend::Local { pread, .. } => {

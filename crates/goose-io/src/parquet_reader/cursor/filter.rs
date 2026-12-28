@@ -284,7 +284,7 @@ impl ParquetMorselCursor {
         let idx = stage.col_idx;
         let dt = self.morsel.full_schema.field(idx).data_type.clone();
         if let CursorBackend::Object { ctx, .. } = &self.backend
-            && !self.has_whole_chunk(idx)
+            && !self.has_prefetched_chunk(idx)
             && fp.stage_sparse_slice.is_none()
         {
             let rg = self.meta.row_group(self.morsel.row_group_idx);
@@ -473,7 +473,7 @@ impl ParquetMorselCursor {
                     let mut reqs: Vec<PayloadRequest> = Vec::new();
                     for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
                         if cached[pos].is_some()
-                            || self.has_whole_chunk(col_idx)
+                            || self.has_prefetched_chunk(col_idx)
                             || reqs.iter().any(|r| r.column() == col_idx)
                         {
                             continue;
