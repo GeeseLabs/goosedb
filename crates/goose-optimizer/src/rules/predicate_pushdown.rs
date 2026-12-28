@@ -15,6 +15,7 @@
 mod cte;
 mod factor;
 mod implied;
+mod outer_semi;
 mod push;
 mod safety;
 
@@ -572,6 +573,20 @@ pub(super) fn push_in_scope(
             props,
             out_id,
         });
+    }
+    if matches!(result.data, LogicalPlan::WithCtes { .. }) {
+        let mut out = push_in_scope(
+            result.data,
+            definitions,
+            ctx,
+            PushArgs {
+                known_child_nodes: None,
+                hint: NodeMemoHint::None,
+                ..args
+            },
+        )?;
+        out.plan.transformed |= result.transformed;
+        return Ok(out);
     }
     for child in result.data.children() {
         ctx.analysis.forget_node(child);

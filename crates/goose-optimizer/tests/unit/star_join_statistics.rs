@@ -379,6 +379,106 @@ fn q24_reduces_the_fact_by_its_store_before_widening() {
 }
 
 #[test]
+fn q24_uncertain_parquet_string_zip_avoids_bridge_expansion() {
+    // Real SF100 Parquet footers omit distinct counts for Utf8 string columns like
+    // `s_zip` and `ca_zip`, triggering `uncertain_join` on `s_zip = ca_zip`.
+    let mut footers = sf100();
+    footers.columns.remove("s_zip");
+    footers.columns.remove("ca_zip");
+    let ss = Table::new(
+        "store_sales",
+        &[
+            "ss_item_sk",
+            "ss_ticket_number",
+            "ss_customer_sk",
+            "ss_store_sk",
+            "ss_net_paid",
+        ],
+    );
+    let sr = Table::new("store_returns", &["sr_item_sk", "sr_ticket_number"]);
+    let s = Table::new("store", &["s_store_sk", "s_zip", "s_market_id"]);
+    let i = Table::new("item", &["i_item_sk", "i_color"]);
+    let c = Table::new(
+        "customer",
+        &["c_customer_sk", "c_current_addr_sk", "c_birth_country"],
+    );
+    let ca = Table::new(
+        "customer_address",
+        &["ca_address_sk", "ca_zip", "ca_country"],
+    );
+    let upper = Expr::ScalarFunction {
+        func: ScalarFunc::Upper,
+        args: vec![ca.col("ca_country")],
+        data_type: DataType::Utf8,
+    };
+    let predicates = vec![
+        ss.col("ss_ticket_number").eq(sr.col("sr_ticket_number")),
+        ss.col("ss_item_sk").eq(sr.col("sr_item_sk")),
+        ss.col("ss_customer_sk").eq(c.col("c_customer_sk")),
+        ss.col("ss_item_sk").eq(i.col("i_item_sk")),
+        ss.col("ss_store_sk").eq(s.col("s_store_sk")),
+        c.col("c_current_addr_sk").eq(ca.col("ca_address_sk")),
+        s.col("s_zip").eq(ca.col("ca_zip")),
+        binary(c.col("c_birth_country"), BinaryOp::NotEq, upper),
+        s.col("s_market_id").eq(lit(8_i64)),
+    ];
+    let labels = vec![
+        (ss.id(), "store_sales"),
+        (sr.id(), "store_returns"),
+        (s.id(), "store"),
+        (i.id(), "item"),
+        (c.id(), "customer"),
+        (ca.id(), "customer_address"),
+    ];
+    let group_exprs = vec![i.col("i_color"), c.col("c_birth_country")];
+    let paid = sum(ss.col("ss_net_paid"));
+    let product = [sr.plan, s.plan, i.plan, c.plan, ca.plan]
+        .into_iter()
+        .fold(ss.plan, |left, right| {
+            join(left, right, JoinType::Cross, vec![])
+        });
+    let input = filter(product, predicates);
+    let schema = Schema::new(
+        group_exprs
+            .iter()
+            .chain([&paid])
+            .map(|e| {
+                let field: Field = e.to_field(&input.schema()).unwrap();
+                field.with_id(next_column_id())
+            })
+            .collect(),
+    );
+    let plan = LogicalPlan::Aggregate {
+        input: Box::new(input),
+        group_exprs,
+        aggr_exprs: vec![paid],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        schema,
+    };
+    let optimized = Optimizer::new()
+        .optimize_with_stats(plan, Some(&footers))
+        .unwrap();
+    let ssales = find_aggregate(&optimized).unwrap();
+    let tree = ssales.display_tree();
+    let mut found = Vec::new();
+    joins(ssales, &labels, &mut found);
+    let has_pair = |a: &'static str, b: &'static str| {
+        found
+            .iter()
+            .any(|(left, right)| *left == BTreeSet::from([a]) && *right == BTreeSet::from([b]))
+    };
+    assert!(
+        has_pair("store_sales", "store"),
+        "store_sales must reduce directly against store:\n{tree}"
+    );
+    assert!(
+        !has_pair("store", "customer_address") && !has_pair("customer_address", "store"),
+        "uncertain M:N zip bridge must not connect store and customer_address alone:\n{tree}"
+    );
+}
+
+#[test]
 fn q72_probes_inventory_with_the_reduced_catalog_sales() {
     let cs = Table::new(
         "catalog_sales",

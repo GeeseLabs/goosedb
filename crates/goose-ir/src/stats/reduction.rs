@@ -503,25 +503,20 @@ impl JoinReduction {
         if groups >= self.rows * 0.90 && !fans_out {
             return false;
         }
-        if self.regroups && self.keeps_join_keys && !fans_out {
-            // One table on the join keys forms these groups on either side of the join, and
-            // the other columns are read once per group. Grouping first only saves the probes
-            // of repeated keys, then builds a second table over every group's full row.
-            let probe = if self.cached_dimension {
-                0.0
-            } else {
-                weights.probe
-            };
-            let saved = probe * bytes(self.rows - groups, self.key_width);
-            let regroup = weights.group_input * bytes(self.reduced_joined_rows, self.final_width);
-            return regroup + table(0.0, groups, self.key_width, 0) < saved;
-        }
         let expanded = self.expanded_state_width;
         let final_groups = groups.min(self.joined_rows.max(1.0));
         let final_table =
             |rows, width| table(bytes(rows, width), final_groups, self.final_width, 0);
         let joined = |rows| weights.scan * bytes(rows, self.payload_width);
-        let probed = |rows| weights.probe * bytes(rows, self.key_width);
+        // Probing a cache-resident micro-dimension costs negligible random memory traffic,
+        // so grouping before the join must pay for itself through payload or final-key width
+        // savings rather than probe savings alone.
+        let probe_weight = if self.cached_dimension {
+            0.0
+        } else {
+            weights.probe
+        };
+        let probed = |rows| probe_weight * bytes(rows, self.key_width);
         let direct = probed(self.rows)
             + joined(self.joined_rows)
             + final_table(self.joined_rows, self.final_width + expanded);

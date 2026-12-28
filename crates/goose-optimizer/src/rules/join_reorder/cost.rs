@@ -629,6 +629,41 @@ pub(super) fn price_join_pairs(
                 }
             }
             if let Some(estimate) = uncertainty {
+                // An uncertain single-key bridge into a larger unproven-unique relation
+                // expands every row of the smaller side by `far.base_rows / domain`.
+                // Recording it in `expansions` ensures subsets rooted at an even larger
+                // fact table still price the bridge fanout until a cycle closes it.
+                if !has_unique_side && let [(_, _, evidence)] = keys.as_slice() {
+                    let left_unique_ndv = evidence[0]
+                        .and_then(Estimate::point)
+                        .is_some_and(|a| (a as f64) * 2. >= ei.base_rows);
+                    let right_unique_ndv = evidence[1]
+                        .and_then(Estimate::point)
+                        .is_some_and(|b| (b as f64) * 2. >= ej.base_rows);
+                    if !left_unique_ndv && !right_unique_ndv {
+                        let base_min = ei.base_rows.min(ej.base_rows).max(1.);
+                        let cap = evidence[0]
+                            .and_then(Estimate::upper_bound)
+                            .zip(evidence[1].and_then(Estimate::upper_bound))
+                            .map(|(l, r)| l.max(r) as f64);
+                        let measured_max = evidence
+                            .iter()
+                            .filter_map(|e| e.and_then(Estimate::point))
+                            .max()
+                            .map(|n| n.max(1) as f64);
+                        let domain = cap
+                            .map_or(base_min, |c| base_min.min(c))
+                            .max(measured_max.unwrap_or(1.))
+                            .max(1.);
+                        if ei.base_rows.max(ej.base_rows) > domain * 1.05 {
+                            expansions.push(KeyExpansion {
+                                leaves: (i, j),
+                                domain,
+                                priced: estimate.risk_ratio(),
+                            });
+                        }
+                    }
+                }
                 // A cap below both base cardinalities indicates repeated keys
                 // on both sides. Keep ordinary dimension-key uncertainty intact.
                 let cycle_edge = match keys.as_slice() {
