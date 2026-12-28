@@ -16,7 +16,7 @@ prev:
   text: "Memory safety by proof, not cardinality guesses"
   link: /blog/2026/memory-safety-by-proof
 next:
-  text: "Cloud Benchmarks and Moving Bottlenecks"
+  text: "What We Should Look For in Benchmarks"
   link: /blog/2026/cloud-benchmarks
 ---
 

@@ -16,7 +16,7 @@ prev:
   text: "内存安全靠证明，不靠基数猜测"
   link: /zh/blog/2026/memory-safety-by-proof
 next:
-  text: "云上基准测试与移动的瓶颈"
+  text: "关于 benchmark，我们该关注什么"
   link: /zh/blog/2026/cloud-benchmarks
 ---
 
