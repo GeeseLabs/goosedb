@@ -19,7 +19,7 @@ prev:
 
 最近我们在给 GooseDB 梳理基准可复现性与物理功对账——除了墙钟耗时，每次运行同时固定记录内核网卡实收字节、进程 CPU 核秒与内存峰值水位。原因很简单：在云上只看一张单点总耗时表，太容易对着错误的瓶颈下结论。比如在三款同为 4 vCPU、32 GiB 内存的 AWS EC2 主机（`i4i.xlarge`、`i7i.xlarge`、`i8g.xlarge`）上，零缓存直读 S3 跑完同一套 22 条 `TPC-H SF20` 查询，总 CPU 时间从 112.08 core-s 降到 78.86 core-s 再降到 64.71 core-s（累计省掉 42.3%），但总墙钟耗时从 47.42 s 降到 40.79 s 后，在 `i8g.xlarge` 上停在了 40.94 s。**瓶颈换了位置，更快的核就不再算数。**
 
-正好这两天刷时间线，看到 `@BohuTANG` 发了一条复测推文，翻出了慕尼黑工业大学（TUM）Viktor Leis 团队今年在 DBTest '26 发表的论文 *Cloud Analytics Benchmarking: Where We Are, What Is Missing, and Where We Should Go*<sup class="cite"><a href="#ref-1">[1]</a></sup>：
+正好这两天刷时间线，看到 [@BohuTANG](https://x.com/BohuTANG) 发了一条复测推文，翻出了慕尼黑工业大学（TUM）Viktor Leis 团队今年在 DBTest '26 发表的论文 *Cloud Analytics Benchmarking: Where We Are, What Is Missing, and Where We Should Go*<sup class="cite"><a href="#ref-1">[1]</a></sup>：
 
 > TUM (Viktor Leis's group) published a DBTest '26 paper comparing open-source @DatabendLabs with Snowflake, Redshift, and Firebolt on TPC-H SF20 (4 vCPUs).
 >
@@ -29,8 +29,8 @@ prev:
 > - Q11 -83% CPU, Q19 -60% CPU
 > - The scan spike was uncompressed scan_bytes; actual S3 read median is 0.94 GiB
 >
-> Paper: doi.org/10.1145/3810991.3811634
-> — `@BohuTANG` on X
+> Paper: [doi.org/10.1145/3810991.3811634](https://doi.org/10.1145/3810991.3811634)
+> — [@BohuTANG](https://x.com/BohuTANG) on X
 
 推文最后那条备注——“峰值来自未压缩逻辑扫描量，实际 S3 中位读取是 0.94 GiB”——恰好踩中了 TUM 论文的核心论点：各家云数仓暴露出来的表层指标高度依赖引擎实现、硬件代际、并发争抢、缓存状态，以及真实的 `ELT + BI` 管道（`Snowset`<sup class="cite"><a href="#ref-2">[2]</a></sup> 中扫描过滤仅占约一半时间，`Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup> 中数据转换管道占到 54.7% 运行时间）。按论文这套 `4 vCPU / 32 GiB` 冷 S3 矩阵把跨机型、多并发和不同存储布局完整复现完之后，我们觉得在看一份云数据库 benchmark（或者自己动手跑复现）时，除了总耗时，有四件事最值得盯住。
 
