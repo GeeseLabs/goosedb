@@ -180,7 +180,7 @@ fn build_select_sql(
     filter: Option<&str>,
     limit: Option<u64>,
 ) -> exn::Result<String, CliError> {
-    let mut select_sql = format!("FROM {source_expr}");
+    let mut select_sql = format!("SELECT * FROM {source_expr}");
     if let Some(pred) = filter {
         let trimmed = pred.trim();
         if trimmed.is_empty() {
@@ -434,7 +434,7 @@ async fn run_copy_to_table(
     if args.show_sql {
         let src_expr = resolve_source_dry_run(&args, delimiter)?;
         let select = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
-        return crate::output::stdout_line(format_args!("{prefix} SELECT * {select};"));
+        return crate::output::stdout_line(format_args!("{prefix} {select};"));
     }
 
     let is_remote_src =
@@ -488,7 +488,7 @@ async fn run_copy_to_table(
                 format_reader_expr(&source_path, Some(copy_fmt), delimiter, args.no_header);
             let select = build_select_sql(&reader, args.filter.as_deref(), args.limit)?;
             let sql = SqlArgs {
-                command: Some(format!("{prefix} SELECT * {select}")),
+                command: Some(format!("{prefix} {select}")),
                 options: SqlOptions {
                     remote: args.remote,
                     workspace: args.workspace,
@@ -503,7 +503,7 @@ async fn run_copy_to_table(
 
         let tail = build_select_sql("__goose_upload", args.filter.as_deref(), args.limit)?;
         let sql = SqlArgs {
-            command: Some(format!("{prefix} SELECT * {tail}")),
+            command: Some(format!("{prefix} {tail}")),
             inputs: vec![format!("__goose_upload={}", args.source)],
             options: SqlOptions {
                 remote: args.remote,
@@ -533,7 +533,7 @@ async fn run_copy_to_table(
     };
     let tail = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
     let sql = SqlArgs {
-        command: Some(format!("{prefix} SELECT * {tail}")),
+        command: Some(format!("{prefix} {tail}")),
         options: SqlOptions {
             remote: args.remote,
             workspace: args.workspace,

@@ -139,6 +139,12 @@ pub struct StagedStdin {
     _file: tempfile::NamedTempFile,
 }
 
+impl StagedStdin {
+    pub fn path(&self) -> &std::path::Path {
+        self._file.path()
+    }
+}
+
 /// Result of inspecting bare `cmd | goose` stdin.
 pub enum BareStdinOutcome {
     /// Stdin holds SQL statements, dot-commands, or workspace declarations.

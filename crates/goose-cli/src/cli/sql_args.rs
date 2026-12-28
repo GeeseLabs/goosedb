@@ -324,11 +324,15 @@ pub(crate) fn json_error_mode(command: &Command, log_json: bool) -> bool {
         Command::Diff(args) => log_json || args.agent || explicit_env_agent,
         Command::Job(args) => {
             log_json
-                || explicit_env_agent
+                || args.agent
+                || (explicit_env_agent && !args.no_agent)
                 || matches!(
                     &args.operation,
                     super::JobCommand::Ls {
                         format: Some(super::TableJsonFormat::Json),
+                    } | super::JobCommand::Show {
+                        format: Some(super::TableJsonFormat::Json),
+                        ..
                     } | super::JobCommand::Result {
                         format: Some(OutputFormat::Json),
                         ..

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -30,7 +31,7 @@ use goose_ir::ScalarValue;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cli::ConfigFiles;
+use crate::cli::ConnectionArgs;
 use crate::cli::InputFormatArg;
 use crate::cli::OutputFormat;
 use crate::error::CliError;
@@ -45,14 +46,15 @@ const MAX_TOP_VALUES_CARDINALITY: usize = 100;
 const TOP_VALUES_LIMIT: usize = 5;
 const MAX_EXACT_NUMERIC_SAMPLES: usize = 100_000;
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(after_help = r#"Examples:
   goose inspect sales.parquet --sample 3
   goose inspect ./exports --format json --sample 0
+  goose inspect -C prod lake.core.sales --sample 5
   cat events.jsonl | goose inspect - --format json
   goose inspect sales.tsv --show-sql"#)]
 pub struct Inspect {
-    /// Local path, remote URI, workspace relation, or `-` for stdin
+    /// Local path, remote URI, workspace/remote relation, or `-` for stdin
     target: String,
     /// Output format (json/jsonl emit structured JSON; tabular formats emit text summary)
     #[arg(long, value_enum)]
@@ -79,7 +81,15 @@ pub struct Inspect {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
     #[command(flatten)]
-    files: ConfigFiles,
+    pub remote: ConnectionArgs,
+}
+
+impl std::fmt::Debug for Inspect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inspect")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -377,13 +387,57 @@ impl Report {
     }
 }
 
+pub(crate) enum QueryRunner {
+    Local(std::sync::Arc<Database>),
+    Remote {
+        client: Box<crate::client::Remote>,
+        inputs: BTreeMap<String, String>,
+        coordinator_id: Option<String>,
+        confirmed_terminal: bool,
+    },
+}
+
+impl QueryRunner {
+    pub(crate) async fn query_batches(
+        &mut self,
+        sql: &str,
+    ) -> exn::Result<(goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
+        match self {
+            Self::Local(db) => {
+                let mut stream = db.query(sql, &[]).map_err(CliError::from_dataframe)?;
+                let schema = stream.schema().clone();
+                let mut batches = Vec::new();
+                while let Some(batch) = stream.next_batch().map_err(CliError::from_dataframe)? {
+                    batches.push(batch);
+                }
+                Ok((schema, batches))
+            }
+            Self::Remote {
+                client,
+                inputs,
+                coordinator_id,
+                confirmed_terminal,
+            } => {
+                client
+                    .query_ephemeral_batches_tracked(
+                        sql,
+                        inputs,
+                        coordinator_id.as_deref(),
+                        confirmed_terminal,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
 struct SummarizeFallback {
     approx_unique: usize,
     percentiles: Option<NumericPercentiles>,
 }
 
-fn query_summarize_fallback(
-    db: &std::sync::Arc<Database>,
+async fn query_summarize_fallback(
+    runner: &mut QueryRunner,
     source: &str,
     max_scan_rows: usize,
 ) -> HashMap<String, SummarizeFallback> {
@@ -393,10 +447,10 @@ fn query_summarize_fallback(
         format!("SUMMARIZE SELECT * FROM {source} LIMIT {max_scan_rows}")
     };
     let mut out = HashMap::new();
-    let Ok(mut stream) = db.query(&sql, &[]) else {
+    let Ok((_, batches)) = runner.query_batches(&sql).await else {
         return out;
     };
-    while let Ok(Some(batch)) = stream.next_batch() {
+    for batch in batches {
         let batch = batch.compact();
         for i in 0..batch.num_rows {
             let row = batch.get_row(i);
@@ -433,8 +487,8 @@ fn query_summarize_fallback(
     out
 }
 
-fn scan(
-    db: &std::sync::Arc<Database>,
+async fn scan(
+    runner: &mut QueryRunner,
     name: String,
     source: &str,
     remaining: &mut usize,
@@ -449,9 +503,9 @@ fn scan(
             max_scan_rows.saturating_add(1)
         )
     };
-    let mut stream = db.query(&query, &[]).map_err(CliError::from_dataframe)?;
-    let schema_fields = stream.schema().fields.clone();
-    let fields = schema_to_field_dtos(stream.schema());
+    let (stream_schema, batches) = runner.query_batches(&query).await?;
+    let schema_fields = stream_schema.fields.clone();
+    let fields = schema_to_field_dtos(&stream_schema);
     let mut stats: Vec<_> = schema_fields
         .iter()
         .map(|f| Stats::new(&f.data_type))
@@ -459,7 +513,7 @@ fn scan(
     let mut rows = Vec::new();
     let mut row_count = 0usize;
     let mut stats_truncated = false;
-    while let Some(batch) = stream.next_batch().map_err(CliError::from_dataframe)? {
+    for batch in batches {
         let batch = batch.compact();
         for i in 0..batch.num_rows {
             if max_scan_rows != 0 && row_count >= max_scan_rows {
@@ -485,7 +539,7 @@ fn scan(
         .iter()
         .any(|s| s.distinct_overflow || s.numeric_overflow);
     let fallback = if needs_summarize {
-        query_summarize_fallback(db, source, max_scan_rows)
+        query_summarize_fallback(runner, source, max_scan_rows).await
     } else {
         HashMap::new()
     };
@@ -675,78 +729,220 @@ fn stdin_show_sql_source(input_format: Option<InputFormatArg>) -> String {
     }
 }
 
-pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
-    if args.target == "-" {
-        if args.show_sql {
-            let source = stdin_show_sql_source(args.input_format);
-            return crate::output::stdout_line(format_args!(
-                "{}",
-                format_show_sql(&source, args.sample)
-            ));
+fn write_report(report: &Report, format: OutputFormat) -> exn::Result<(), CliError> {
+    let mut out = io::stdout().lock();
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            serde_json::to_writer(&mut out, report).map_err(|e| CliError::from_output(e.into()))?;
+            writeln!(out)
         }
-        let format = args.format.unwrap_or(if args.agent {
-            OutputFormat::Json
-        } else {
-            OutputFormat::Table
-        });
-        let agent_bounds = args.agent;
-        let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
-        let db = Database::open(":memory:", DatabaseOptions::default())
-            .map_err(CliError::from_dataframe)?;
-        let mut remaining = args.sample as usize;
-        let relation = scan(
-            &db,
-            "stdin".to_owned(),
-            &staged.source_sql,
-            &mut remaining,
-            args.max_scan_rows,
-            agent_bounds,
-        )?;
-        let report = Report {
-            version: 1,
-            target: "-".to_owned(),
-            row_count: relation.row_count,
-            relations: vec![relation],
-        };
-        let mut out = io::stdout().lock();
-        return match format {
-            OutputFormat::Json | OutputFormat::Jsonl => {
-                serde_json::to_writer(&mut out, &report)
-                    .map_err(|e| CliError::from_output(e.into()))?;
-                writeln!(out)
-            }
-            _ => report.text(&mut out),
-        }
-        .map_err(CliError::from_output)
-        .map_err(Into::into);
+        _ => report.text(&mut out),
     }
+    .map_err(CliError::from_output)
+    .map_err(Into::into)
+}
 
-    let is_remote = goose_io::is_remote_uri(&args.target) || goose_io::is_sample_uri(&args.target);
-    let glob_target = if is_remote {
-        args.target.split('?').next().unwrap_or(&args.target)
-    } else {
-        args.target.as_str()
-    };
-    if glob_target.contains(['*', '?', '[']) {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a local path, remote URI, or workspace relation without glob characters"
-        ));
-    }
-    let mut remaining = args.sample as usize;
-    let max_scan_rows = args.max_scan_rows;
+pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
     let format = args.format.unwrap_or(if args.agent {
         OutputFormat::Json
     } else {
         OutputFormat::Table
     });
     let agent_bounds = args.agent;
+
+    if args.target == "-" && args.show_sql {
+        let source = stdin_show_sql_source(args.input_format);
+        return crate::output::stdout_line(format_args!(
+            "{}",
+            format_show_sql(&source, args.sample)
+        ));
+    }
+
+    let is_remote = args.target != "-"
+        && (goose_io::is_remote_uri(&args.target) || goose_io::is_sample_uri(&args.target));
+    if args.target != "-" {
+        let glob_target = if is_remote {
+            args.target.split('?').next().unwrap_or(&args.target)
+        } else {
+            args.target.as_str()
+        };
+        if glob_target.contains(['*', '?', '[']) {
+            exn::bail!(CliError::invalid_arg(
+                "Expected a local path, remote URI, or workspace relation without glob characters"
+            ));
+        }
+    }
+
     let target = Path::new(&args.target);
-    let mut relations = Vec::new();
-    if !is_remote
+    let local_exists = args.target != "-"
+        && !is_remote
         && target
             .try_exists()
-            .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?
-    {
+            .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?;
+
+    if !args.show_sql {
+        let is_local_target = args.target == "-" || local_exists;
+        let remote_target =
+            if args.remote.connect.is_some() || (!is_local_target && args.workspace.is_none()) {
+                crate::config::client::resolve_coordinator_target(&args.remote)?
+            } else {
+                if args.remote.token.is_some() || args.remote.token_file.is_some() {
+                    exn::bail!(CliError::invalid_arg(
+                        "Explicit credentials require --connect (-C) to select a coordinator"
+                    ));
+                }
+                None
+            };
+
+        if let Some(coord_target) = remote_target {
+            let settings = crate::config::layers::Settings::load(&args.remote.files, false)?;
+            let ws_loc = crate::workspace::location(
+                args.workspace,
+                settings.file.client.workspace.clone(),
+                false,
+            )?;
+            let spec = crate::workspace::load_with_profile(
+                ws_loc.as_deref(),
+                args.profile.as_deref(),
+                goose_io::workspace::TrustPosture::RemoteUntrusted,
+            )
+            .await?;
+            let client = crate::client::Remote::from_target(&coord_target)?
+                .with_stage_execution_mode(settings.file.execution.stage_execution_mode)
+                .with_workspace(spec)?;
+
+            let mut _staged_stdin = None;
+            let mut inputs = BTreeMap::new();
+            let mut explicit_upload_fmt = None;
+            let (relation_name, report_target, source_sql) = if args.target == "-" {
+                let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
+                explicit_upload_fmt = Some(staged.format.label());
+                inputs.insert(
+                    "__goose_inspect".to_owned(),
+                    staged.path().to_string_lossy().into_owned(),
+                );
+                _staged_stdin = Some(staged);
+                (
+                    "stdin".to_owned(),
+                    "-".to_owned(),
+                    "__goose_inspect".to_owned(),
+                )
+            } else if local_exists {
+                if target.is_dir() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Cannot inspect local directory '{}' on a remote coordinator; omit --connect to inspect local directories or specify a remote relation",
+                        args.target
+                    )));
+                }
+                let _ = reader(target)
+                    .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
+                inputs.insert("__goose_inspect".to_owned(), args.target.clone());
+                (
+                    args.target.clone(),
+                    args.target.clone(),
+                    "__goose_inspect".to_owned(),
+                )
+            } else if is_remote {
+                let quoted = args.target.replace('\'', "''");
+                let source = match uri_reader(&args.target) {
+                    Some(function) => format!("{function}('{quoted}')"),
+                    None => format!("'{quoted}'"),
+                };
+                let redacted = goose_io::redact_uri(&args.target);
+                (redacted.clone(), redacted, source)
+            } else {
+                if args.target.contains(['/', '\\']) {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Local file '{}' does not exist",
+                        args.target
+                    )));
+                }
+                let source = crate::repl::quote_table(&args.target)?;
+                (args.target.clone(), args.target.clone(), source)
+            };
+
+            let mut coordinator_id = None;
+            if !inputs.is_empty() {
+                let stage_res = crate::sql::stage_remote_uploads(
+                    &client,
+                    &mut inputs,
+                    &mut coordinator_id,
+                    explicit_upload_fmt,
+                )
+                .await;
+                if let Err(err) = stage_res {
+                    crate::sql::release_remote_uploads(&client, &inputs, coordinator_id.as_deref())
+                        .await;
+                    return Err(err);
+                }
+            }
+
+            let mut runner = QueryRunner::Remote {
+                client: Box::new(client),
+                inputs,
+                coordinator_id,
+                confirmed_terminal: true,
+            };
+            let mut remaining = args.sample as usize;
+            let scan_res = scan(
+                &mut runner,
+                relation_name,
+                &source_sql,
+                &mut remaining,
+                args.max_scan_rows,
+                agent_bounds,
+            )
+            .await;
+            if let QueryRunner::Remote {
+                client,
+                inputs,
+                coordinator_id,
+                confirmed_terminal,
+            } = &runner
+                && !inputs.is_empty()
+                && (scan_res.is_ok() || *confirmed_terminal)
+            {
+                crate::sql::release_remote_uploads(client, inputs, coordinator_id.as_deref()).await;
+            }
+            let relation = scan_res?;
+            let report = Report {
+                version: 1,
+                target: report_target,
+                row_count: relation.row_count,
+                relations: vec![relation],
+            };
+            return write_report(&report, format);
+        }
+    }
+
+    if args.target == "-" {
+        let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
+        let db = Database::open(":memory:", DatabaseOptions::default())
+            .map_err(CliError::from_dataframe)?;
+        let mut runner = QueryRunner::Local(db);
+        let mut remaining = args.sample as usize;
+        let relation = scan(
+            &mut runner,
+            "stdin".to_owned(),
+            &staged.source_sql,
+            &mut remaining,
+            args.max_scan_rows,
+            agent_bounds,
+        )
+        .await?;
+        let report = Report {
+            version: 1,
+            target: "-".to_owned(),
+            row_count: relation.row_count,
+            relations: vec![relation],
+        };
+        return write_report(&report, format);
+    }
+
+    let mut remaining = args.sample as usize;
+    let max_scan_rows = args.max_scan_rows;
+    let mut relations = Vec::new();
+    if local_exists {
         let discovered = files(target)
             .map_err(|e| CliError::invalid_arg(format!("Cannot list inspection target: {e}")))?;
         if args.show_sql {
@@ -767,6 +963,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         }
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
+        let mut runner = QueryRunner::Local(db);
         for file in discovered {
             let function = reader(&file)
                 .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
@@ -779,14 +976,17 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 ));
             }
             let quoted = name.replace('\'', "''");
-            relations.push(scan(
-                &db,
-                name.to_owned(),
-                &format!("{function}('{quoted}')"),
-                &mut remaining,
-                max_scan_rows,
-                agent_bounds,
-            )?);
+            relations.push(
+                scan(
+                    &mut runner,
+                    name.to_owned(),
+                    &format!("{function}('{quoted}')"),
+                    &mut remaining,
+                    max_scan_rows,
+                    agent_bounds,
+                )
+                .await?,
+            );
         }
     } else {
         let source = if is_remote {
@@ -805,7 +1005,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
             ));
         }
         let (workspace_loc, workspace_explicit) =
-            crate::config::client::resolve_workspace_only(&args.files, args.workspace)?;
+            crate::config::client::resolve_workspace_only(&args.remote.files, args.workspace)?;
         let posture =
             crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
         let spec = if workspace_loc.is_some() {
@@ -823,19 +1023,23 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         let mut opts = DatabaseOptions::default().with_trust_posture(posture);
         opts.workspace = spec;
         let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
+        let mut runner = QueryRunner::Local(db);
         let display_target = if is_remote {
             goose_io::redact_uri(&args.target)
         } else {
             args.target.clone()
         };
-        relations.push(scan(
-            &db,
-            display_target,
-            &source,
-            &mut remaining,
-            max_scan_rows,
-            agent_bounds,
-        )?);
+        relations.push(
+            scan(
+                &mut runner,
+                display_target,
+                &source,
+                &mut remaining,
+                max_scan_rows,
+                agent_bounds,
+            )
+            .await?,
+        );
     }
     let report_target = if is_remote {
         goose_io::redact_uri(&args.target)
@@ -848,15 +1052,5 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         row_count: relations.iter().map(|r| r.row_count).sum(),
         relations,
     };
-    let mut out = io::stdout().lock();
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
-            serde_json::to_writer(&mut out, &report)
-                .map_err(|e| CliError::from_output(e.into()))?;
-            writeln!(out)
-        }
-        _ => report.text(&mut out),
-    }
-    .map_err(CliError::from_output)?;
-    Ok(())
+    write_report(&report, format)
 }

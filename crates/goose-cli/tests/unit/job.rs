@@ -18,6 +18,7 @@ use api::cli::WorkerOutputFormat;
 use api::cli::WriteOriginArg;
 use api::cli::parse_cli_from;
 use api::config::ServerConfigFile;
+use api::job::render_job_detail;
 use api::job::render_job_table;
 use goose_cli::test_utils as api;
 use serde_json::json;
@@ -134,6 +135,78 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
             format: Some(WorkerOutputFormat::Table)
         }
     ));
+
+    let job_show = parse_cli_from([
+        "goose", "-C", "prod", "-v", "job", "show", "job_01", "--format", "table",
+    ])
+    .expect("job show --format table");
+    let Command::Job(show_args) = job_show.command else {
+        panic!("expected job command");
+    };
+    assert!(show_args.verbose);
+    assert!(matches!(
+        show_args.operation,
+        JobCommand::Show {
+            ref reference,
+            format: Some(WorkerOutputFormat::Table),
+        } if reference == "job_01"
+    ));
+
+    let agent_show = parse_cli_from(["goose", "--agent", "job", "status", "@last"])
+        .expect("goose --agent job status @last");
+    let Command::Job(agent_job) = agent_show.command else {
+        panic!("expected job command");
+    };
+    assert!(agent_job.agent);
+}
+
+#[test]
+fn job_detail_table_renders_summary_error_and_verbose_explain() {
+    let record = json!({
+        "job_id": "job_019abc",
+        "state": "FAILED",
+        "owner_subject": "alice",
+        "tenant_id": "analytics",
+        "write_origin": { "managed": "gooseflow" },
+        "routing_mode": "LOCAL_SCALE_UP",
+        "stage_execution_mode": "batch",
+        "wall_ms": 18.44,
+        "total_rows": 120,
+        "bytes_scanned": 4096,
+        "progress": { "completed_scan_bytes": 2048 },
+        "sql": "SELECT *\nFROM lake.core.sales",
+        "error_code": "TABLE_NOT_FOUND",
+        "error": "Table 'lake.core.sales' not found",
+        "physical_plan": "TableScan [lake.core.sales]"
+    });
+
+    let compact = render_job_detail(&record, false);
+    for expected in [
+        "job_id        job_019abc",
+        "state         FAILED",
+        "owner         alice",
+        "tenant        analytics",
+        "write_origin  managed:gooseflow",
+        "routing       LOCAL_SCALE_UP (batch)",
+        "wall          18.4ms",
+        "rows          120",
+        "scanned       4.0 KiB",
+        "io_bytes      2.0 KiB",
+        "sql           SELECT *\n              FROM lake.core.sales",
+        "error         [TABLE_NOT_FOUND] Table 'lake.core.sales' not found",
+    ] {
+        assert!(
+            compact.contains(expected),
+            "missing {expected:?} in:\n{compact}"
+        );
+    }
+    assert!(!compact.contains("explain"), "{compact}");
+
+    let verbose = render_job_detail(&record, true);
+    assert!(
+        verbose.contains("explain       Physical Plan:\n              TableScan [lake.core.sales]"),
+        "{verbose}"
+    );
 }
 
 #[test]

@@ -416,6 +416,8 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     // `-C`/`--connect` works uniformly while `--url` is rejected everywhere.
     for argv in [
         &["goose", "mcp", "-C", "http://127.0.0.1:8080"][..],
+        &["goose", "inspect", "-C", "http://127.0.0.1:8080", "sales"][..],
+        &["goose", "diff", "-C", "http://127.0.0.1:8080", "a", "b"][..],
         &[
             "goose",
             "workspace",
@@ -430,6 +432,14 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     }
     for argv in [
         &["goose", "mcp", "--url", "http://127.0.0.1:8080"][..],
+        &[
+            "goose",
+            "inspect",
+            "--url",
+            "http://127.0.0.1:8080",
+            "sales",
+        ][..],
+        &["goose", "diff", "--url", "http://127.0.0.1:8080", "a", "b"][..],
         &[
             "goose",
             "workspace",
