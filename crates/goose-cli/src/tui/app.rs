@@ -332,10 +332,11 @@ impl WorkbenchApp {
                 self.status_detail = format!("Loading {file_name}…");
             }
             TuiStartupMode::ExploreDir => {
-                let Some(dir) = self.cwd.as_deref() else {
+                let Some(dir) = self.cwd.clone() else {
                     return;
                 };
-                let scan = crate::local_scan::scan_local_data_files(dir);
+                let scan = crate::local_scan::scan_local_data_files(&dir);
+                self.catalog.set_local_files_from_scan(&dir, &scan);
                 if scan.files.is_empty() {
                     return;
                 }
@@ -640,6 +641,7 @@ impl WorkbenchApp {
                 connection_label,
                 catalogs,
             } => {
+                self.catalog.refresh_local_files();
                 self.sync_catalog(connection_label, catalogs, Some(snapshot));
                 self.status_detail = "Catalog refreshed".to_owned();
             }
@@ -670,7 +672,7 @@ impl WorkbenchApp {
         self.transcript.update_banner(connection_label, catalogs);
         if let Some(snap) = snapshot {
             self.catalog_snapshot = snap.clone();
-            let cwd = std::env::current_dir().ok();
+            let cwd = self.cwd.clone().or_else(|| std::env::current_dir().ok());
             self.catalog.update(snap, cwd.as_deref());
         }
     }
@@ -694,6 +696,20 @@ impl WorkbenchApp {
     pub fn apply_startup_explore_dir(&mut self, now_ns: u64) {
         self.apply_startup_mode(TuiStartupMode::ExploreDir, now_ns);
     }
+
+    #[cfg(feature = "test-utils")]
+    pub fn scan_local_data_files_for_test(root: &std::path::Path) -> (Vec<(String, String)>, bool) {
+        let scan = crate::local_scan::scan_local_data_files(root);
+        let files = scan
+            .files
+            .into_iter()
+            .map(|entry| (entry.rel_path, entry.kind))
+            .collect();
+        (files, scan.truncated)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub const MAX_LOCAL_SCAN_ENTRIES_FOR_TEST: usize = crate::local_scan::MAX_LOCAL_SCAN_ENTRIES;
 
     #[cfg(feature = "test-utils")]
     pub fn inspector_body_rect(&self) -> Rect {

@@ -260,6 +260,123 @@ impl CatalogGate {
     }
 }
 
+/// Workload scheduling class mapped onto the shared [`goose_ir::WfqClock`] across
+/// job admission, morsel execution, distributed worker pools, and weighted I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkloadClass {
+    /// Latency-sensitive point queries, metadata inspection, and short interactive reads.
+    Interactive,
+    /// Mutating DML/DDL, bulk loads, and heavy batch scans.
+    Batch,
+    /// Background or explicit table maintenance (`OPTIMIZE`, auto-compaction, spill cleanup).
+    Maintain,
+}
+
+impl WorkloadClass {
+    pub const INTERACTIVE_WEIGHT: u32 = 32;
+    pub const BATCH_WEIGHT: u32 = 8;
+    pub const MAINTAIN_WEIGHT: u32 = 1;
+    /// Estimated scan byte threshold above which a read-only query steps down from
+    /// `Interactive` to `Batch` WFQ priority (`64 MiB`).
+    pub const BATCH_SCAN_THRESHOLD_BYTES: u64 = 64 << 20;
+
+    pub const fn weight(self) -> u32 {
+        match self {
+            Self::Interactive => Self::INTERACTIVE_WEIGHT,
+            Self::Batch => Self::BATCH_WEIGHT,
+            Self::Maintain => Self::MAINTAIN_WEIGHT,
+        }
+    }
+
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Batch => "batch",
+            Self::Maintain => "maintain",
+        }
+    }
+
+    /// Derives the WFQ scheduling [`goose_ir::TenantTag`] for `base` in this workload class.
+    ///
+    /// Uses a distinct `<tenant>:<class>` lane identifier for every tenant so concurrent
+    /// interactive, batch/DML, and maintenance work from the same tenant never shares one
+    /// `vruntime` bucket or overwrites another class's weight in [`goose_ir::WfqClock`]. External
+    /// caller identity is preserved for authorization, result caching, query history, and
+    /// `metrics::tenant_utilizations` telemetry aggregation.
+    pub fn scheduling_tenant(self, base: &goose_ir::TenantTag) -> goose_ir::TenantTag {
+        let weight = if base.weight() == goose_ir::tenant::DEFAULT_TENANT_WEIGHT {
+            self.weight()
+        } else {
+            let scaled = u64::from(base.weight())
+                .saturating_mul(u64::from(self.weight()))
+                .saturating_add(u64::from(goose_ir::tenant::DEFAULT_TENANT_WEIGHT) / 2)
+                / u64::from(goose_ir::tenant::DEFAULT_TENANT_WEIGHT);
+            scaled.clamp(
+                u64::from(goose_ir::tenant::MIN_TENANT_WEIGHT),
+                u64::from(goose_ir::tenant::MAX_TENANT_WEIGHT),
+            ) as u32
+        };
+        let (stripped, _) = Self::strip_lane_suffix(base.id());
+        let suffix = self.suffix();
+        let max_prefix = goose_ir::tenant::MAX_TENANT_ID_LEN - suffix.len() - 1;
+        let prefix = &stripped[..stripped.len().min(max_prefix)];
+        let lane_id = format!("{prefix}:{suffix}");
+        goose_ir::TenantTag::new(lane_id, weight).unwrap_or_else(|_| base.clone())
+    }
+
+    /// Strips a workload scheduling lane suffix (`:interactive`, `:batch`, `:maintain`) back to
+    /// the external tenant identifier and its [`WorkloadClass`], if present.
+    pub fn strip_lane_suffix(id: &str) -> (&str, Option<Self>) {
+        if let Some(base) = id.strip_suffix(":interactive") {
+            (base, Some(Self::Interactive))
+        } else if let Some(base) = id.strip_suffix(":batch") {
+            (base, Some(Self::Batch))
+        } else if let Some(base) = id.strip_suffix(":maintain") {
+            (base, Some(Self::Maintain))
+        } else {
+            (id, None)
+        }
+    }
+
+    /// Classifies a SQL script for queue admission prior to full physical planning.
+    pub fn for_sql_script(
+        sql: &str,
+        stage_mode: Option<goose_ir::StageExecutionMode>,
+        ephemeral: bool,
+    ) -> Self {
+        if ephemeral {
+            return Self::Interactive;
+        }
+        let statements = goose_sql::split_sql_statements(sql);
+        if statements.is_empty() {
+            return Self::Interactive;
+        }
+        let mut all_read_only = true;
+        let mut any_maintain = false;
+        let mut any_non_maintain_write = false;
+        for stmt in &statements {
+            if goose_sql::validate_read_only_sql(stmt).is_err() {
+                all_read_only = false;
+                if matches!(
+                    goose_sql::parse_context_sql(stmt),
+                    Ok(Some(goose_sql::ContextStatement::Optimize { .. }))
+                ) {
+                    any_maintain = true;
+                } else {
+                    any_non_maintain_write = true;
+                }
+            }
+        }
+        if any_maintain && !any_non_maintain_write {
+            Self::Maintain
+        } else if !all_read_only || stage_mode == Some(goose_ir::StageExecutionMode::Batch) {
+            Self::Batch
+        } else {
+            Self::Interactive
+        }
+    }
+}
+
 pub(crate) fn parse_tenant(id: Option<&str>) -> Result<goose_ir::TenantTag, ControlError> {
     goose_ir::TenantTag::new(
         id.unwrap_or(goose_ir::tenant::DEFAULT_TENANT_ID),
@@ -293,6 +410,9 @@ pub fn background_reconcile_task(
     let guard = ResetGuard(inflight.clone());
     Some(move || {
         let _reset = guard;
+        let _maintain = WorkloadClass::Maintain
+            .scheduling_tenant(&goose_ir::TenantTag::default())
+            .enter();
         let io = goose_io::IoGlobalContext::current();
         if spill_due {
             let count = io.spill_governor().reconcile_cleanup();

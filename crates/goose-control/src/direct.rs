@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_sql::SchemaProvider as _;
+
 use super::*;
 use crate::cluster::monotonic_now_ns;
 
@@ -89,7 +91,15 @@ impl ControlPlane {
         }
         let control = self.clone();
         spawn_blocking(move || {
-            let busy = || control.is_draining() || control.cluster.active_queries() > 0;
+            let _maintain = WorkloadClass::Maintain
+                .scheduling_tenant(&goose_ir::TenantTag::current())
+                .enter();
+            let busy = || {
+                control.is_draining()
+                    || control.cluster.active_queries() > 0
+                    || control.jobs.running_job_count() > 0
+                    || control.jobs.queued_job_count() > 0
+            };
             if busy()
                 || control.jobs.options.read_only
                 || control
@@ -193,15 +203,16 @@ impl ControlPlane {
             ));
         }
         let gate = &snapshot.catalog_update;
-        let _update = loop {
+        // Hold only a shared catalog read guard while resolving table metadata and target
+        // location, then release it before executing compaction so concurrent reads and DML
+        // are never blocked by long-running maintenance I/O.
+        let read_guard = loop {
             if self.is_draining() {
                 exn::bail!(ControlError::cancelled("Coordinator draining"));
             }
             let poll = std::time::Duration::from_millis(10);
-            if let Some(writer) = gate.writer.try_lock_for(poll)
-                && let Some(snapshot) = gate.snapshot.try_write_for(poll)
-            {
-                break (writer, snapshot);
+            if let Some(read) = gate.snapshot.try_read_for(poll) {
+                break read;
             }
         };
         let _active = snapshot.cluster.begin_query();
@@ -216,6 +227,7 @@ impl ControlPlane {
                         Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                     )
                     .map_err(ControlError::from_dataframe)?;
+                drop(read_guard);
                 return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
             }
             Err(err) => return Err(err),
@@ -291,6 +303,7 @@ impl ControlPlane {
                     Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                 )
                 .map_err(ControlError::from_dataframe)?;
+            drop(read_guard);
             return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
         }
         let target = goose_dataframe::context::OptimizeLocation {
@@ -302,6 +315,7 @@ impl ControlPlane {
             location: table.record.location,
             catalog: None,
         };
+        drop(read_guard);
         snapshot.run_optimize(Some(name), &target, options, Some(&self.draining))
     }
 
@@ -383,6 +397,9 @@ impl ControlPlane {
         } else {
             options
         };
+        let _maintain_scope = WorkloadClass::Maintain
+            .scheduling_tenant(&goose_ir::TenantTag::current())
+            .enter();
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
             && !catalog::is_relative_local_sink(&target.location);
@@ -418,8 +435,10 @@ impl ControlPlane {
             result
         };
         if !options.dry_run && (committed || !cancelled()) {
+            let _publish = self.catalog_update.write();
             self.publish_storage_changes(committed.then(|| target.location.clone()));
             let refreshed = self.catalog.refresh_optimized_target(target);
+            drop(_publish);
             match (&result, refreshed) {
                 (Ok(counts), Err(error)) if counts.committed => {
                     log::warn!("OPTIMIZE committed but catalog refresh failed: {error}");
@@ -588,53 +607,83 @@ impl ControlPlane {
                         let committed = outcome.committed;
                         if committed {
                             let opt_target = outcome.target.as_optimize_location();
-                            let staged = ControlCatalog::from_session(
-                                self.catalog.read_session().registration_context(),
-                            );
-                            let matching_names: Vec<String> = self
-                                .catalog
-                                .read_state()
-                                .registrations
-                                .iter()
-                                .filter(|(_, stamp)| {
-                                    goose_io::same_storage_location(
-                                        &stamp.location,
-                                        &opt_target.location,
-                                    )
-                                })
-                                .map(|(name, _)| name.clone())
-                                .collect();
-                            let unpinned: Vec<TableRecord> = matching_names
-                                .iter()
-                                .filter_map(|name| self.catalog.get_table(name))
-                                .filter(|record| record.pinned_snapshot_id().is_none())
-                                .collect();
-                            let mut refreshed_records = Vec::new();
-                            for record in &unpinned {
-                                match staged.refresh_source(record) {
-                                    Ok(Some(fresh)) => refreshed_records.push(fresh),
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        log::warn!(
-                                            "{label} committed but registration refresh failed for '{}': {error}",
-                                            record.name
-                                        );
-                                    }
+                            let epoch_before = self.catalog.read_state().memory_epoch;
+                            let (staged, staged_names, staged_refreshes) =
+                                self.stage_location_refreshes(&opt_target.location, label);
+                            let _publish = self.catalog_update.write();
+                            let race = self.catalog.read_state().memory_epoch != epoch_before
+                                || staged_refreshes.iter().any(
+                                    |(expected_loc, expected_rev, fresh)| {
+                                        self.catalog.get_table(&fresh.name).is_none_or(|cur| {
+                                            !goose_io::same_storage_location(
+                                                &cur.location,
+                                                expected_loc,
+                                            ) || cur.fingerprint_revision() != *expected_rev
+                                        })
+                                    },
+                                )
+                                || staged_names.iter().any(|name| {
+                                    self.catalog.get_table(name).is_none_or(|cur| {
+                                        !goose_io::same_storage_location(
+                                            &cur.location,
+                                            &opt_target.location,
+                                        )
+                                    })
+                                });
+                            if race {
+                                // Another commit or catalog refresh updated registrations while
+                                // we staged lock-free. Re-read storage under the catalog write
+                                // gate so both `session.catalog` and `registrations` advance
+                                // strictly monotonically to the latest committed snapshot.
+                                let (fresh_staged, _, fresh_refreshes) =
+                                    self.stage_location_refreshes(&opt_target.location, label);
+                                let to_install: Vec<TableRecord> = fresh_refreshes
+                                    .into_iter()
+                                    .map(|(_, _, fresh)| fresh)
+                                    .collect();
+                                if !to_install.is_empty() {
+                                    self.catalog
+                                        .install_refreshed_sources(&fresh_staged, to_install);
                                 }
-                            }
-                            if !refreshed_records.is_empty() {
-                                self.catalog
-                                    .install_refreshed_sources(&staged, refreshed_records);
+                            } else {
+                                let to_install: Vec<TableRecord> = staged_refreshes
+                                    .into_iter()
+                                    .map(|(_, _, fresh)| fresh)
+                                    .collect();
+                                if !to_install.is_empty() {
+                                    self.catalog.install_refreshed_sources(&staged, to_install);
+                                }
                             }
                             let mut state = self.catalog.write_state();
                             state.memory_epoch = state.memory_epoch.wrapping_add(1);
-                            let refreshed = state.session.refresh_optimized_target(&opt_target);
+                            let has_sink_target_at_location =
+                                state.session.catalog().keys().any(|name| {
+                                    state.session.sink_target(name).is_some_and(|t| {
+                                        t.format == SinkFormat::Iceberg
+                                            && goose_io::same_storage_location(
+                                                &t.path,
+                                                &opt_target.location,
+                                            )
+                                    })
+                                });
+                            // Every unpinned sink-backed Iceberg table at `opt_target.location`
+                            // has already been refreshed into both `session.catalog` and
+                            // `state.registrations` by `install_refreshed_sources` above (which
+                            // also invalidates mounted readers). Skip `refresh_optimized_target`
+                            // when sink targets exist so we neither reopen S3 under
+                            // `catalog_update.write()` nor desynchronize `registrations`.
+                            let refreshed = if has_sink_target_at_location {
+                                Ok(())
+                            } else {
+                                state.session.refresh_optimized_target(&opt_target)
+                            };
                             state.session.clear_adhoc_sources();
                             drop(state);
+                            self.publish_storage_changes(Some(outcome.target.location));
+                            drop(_publish);
                             if let Err(error) = refreshed {
                                 log::warn!("{label} committed but catalog refresh failed: {error}");
                             }
-                            self.publish_storage_changes(Some(outcome.target.location));
                         }
                         (schema, batches, label, 0, committed)
                     }
@@ -706,6 +755,63 @@ impl ControlPlane {
             response.routing_mode = RoutingMode::DistributedCluster;
         }
         Ok(response)
+    }
+
+    fn stage_location_refreshes(
+        &self,
+        location: &str,
+        label: &str,
+    ) -> (
+        ControlCatalog,
+        Vec<String>,
+        Vec<(String, String, TableRecord)>,
+    ) {
+        let staged =
+            ControlCatalog::from_session(self.catalog.read_session().registration_context());
+        let matching_names: Vec<String> = {
+            let state = self.catalog.read_state();
+            let mut names = std::collections::BTreeSet::new();
+            for (name, stamp) in &state.registrations {
+                if goose_io::same_storage_location(&stamp.location, location) {
+                    names.insert(name.clone());
+                }
+            }
+            for name in state.session.catalog().keys() {
+                if state
+                    .table_record(name)
+                    .is_some_and(|rec| goose_io::same_storage_location(&rec.location, location))
+                {
+                    names.insert(name.clone());
+                }
+            }
+            names.into_iter().collect()
+        };
+        let unpinned: Vec<TableRecord> = matching_names
+            .iter()
+            .filter_map(|name| self.catalog.get_table(name))
+            .filter(|record| record.pinned_snapshot_id().is_none())
+            .collect();
+        let unpinned_names: Vec<String> = unpinned.iter().map(|r| r.name.clone()).collect();
+        let mut refreshed = Vec::new();
+        for record in &unpinned {
+            match staged.refresh_source(record) {
+                Ok(Some(fresh)) => {
+                    refreshed.push((
+                        record.location.clone(),
+                        record.fingerprint_revision(),
+                        fresh,
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!(
+                        "{label} committed but registration refresh failed for '{}': {error}",
+                        record.name
+                    );
+                }
+            }
+        }
+        (staged, unpinned_names, refreshed)
     }
 
     pub(crate) fn finish_direct_response(

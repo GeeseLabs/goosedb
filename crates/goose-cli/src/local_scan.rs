@@ -19,6 +19,9 @@ use std::time::UNIX_EPOCH;
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 4;
 const MAX_LOCAL_SCAN_FILES: usize = 500;
+/// Hard cap on total directory entries inspected during a single local scan so
+/// directories containing thousands of unrelated files return in milliseconds.
+pub(crate) const MAX_LOCAL_SCAN_ENTRIES: usize = 4_096;
 const SKIPPED_DIR_NAMES: &[&str] = &[
     ".git",
     ".hg",
@@ -77,15 +80,18 @@ fn is_iceberg_table_dir(dir: &Path) -> bool {
     if !meta_dir.is_dir() {
         return false;
     }
+    if meta_dir.join("version-hint.text").is_file() {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(&meta_dir) else {
         return false;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(256) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name == "version-hint.text" || name.ends_with(".metadata.json") {
+        if name.ends_with(".metadata.json") {
             return true;
         }
     }
@@ -134,12 +140,14 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| canon_root.display().to_string());
     let mut files = Vec::new();
+    let mut visited = 0usize;
     let mut truncated = false;
 
     fn walk(
         dir: &Path,
         canon_root: &Path,
         depth: usize,
+        visited: &mut usize,
         out: &mut Vec<LocalDataFile>,
         truncated: &mut bool,
     ) {
@@ -149,18 +157,38 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut children: Vec<_> = entries.flatten().collect();
-        children.sort_by_key(|e| e.file_name());
-        for entry in children {
-            if out.len() >= MAX_LOCAL_SCAN_FILES {
+        let mut dir_truncated = false;
+        let mut candidates = Vec::new();
+        for entry in entries.flatten() {
+            if *visited >= MAX_LOCAL_SCAN_ENTRIES {
+                dir_truncated = true;
                 *truncated = true;
-                return;
+                break;
             }
+            *visited += 1;
             let name_os = entry.file_name();
             let name = name_os.to_string_lossy();
             if name.starts_with('.') || SKIPPED_DIR_NAMES.contains(&name.as_ref()) {
                 continue;
             }
+            // Pre-filter regular files by extension using `d_type` before any
+            // expensive `canonicalize()` or `stat()` syscall. Symlinks and
+            // directories still proceed to canonical containment checks below.
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() && detect_data_file_kind(Path::new(&name_os)).is_none() {
+                continue;
+            }
+            candidates.push((name_os, entry));
+        }
+        candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (name_os, entry) in candidates {
+            if out.len() >= MAX_LOCAL_SCAN_FILES {
+                *truncated = true;
+                return;
+            }
+            let name = name_os.to_string_lossy();
             let raw_path = entry.path();
             let Ok(canon) = raw_path.canonicalize() else {
                 continue;
@@ -195,8 +223,8 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                         size_bytes: dir_shallow_bytes(&canon),
                         modified_ms: local_mtime_ms(&meta),
                     });
-                } else if depth < MAX_LOCAL_SCAN_DEPTH {
-                    walk(&canon, canon_root, depth + 1, out, truncated);
+                } else if depth < MAX_LOCAL_SCAN_DEPTH && !dir_truncated && !*truncated {
+                    walk(&canon, canon_root, depth + 1, visited, out, truncated);
                 }
             } else if meta.is_file()
                 && let Some(kind) = detect_data_file_kind(&canon)
@@ -225,7 +253,14 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
             });
         }
     } else {
-        walk(&canon_root, &canon_root, 0, &mut files, &mut truncated);
+        walk(
+            &canon_root,
+            &canon_root,
+            0,
+            &mut visited,
+            &mut files,
+            &mut truncated,
+        );
     }
 
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));

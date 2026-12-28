@@ -37,6 +37,7 @@ use crate::QueryExecutionResponse;
 use crate::QueryRecord;
 use crate::QueryStatus;
 use crate::RoutingMode;
+use crate::WorkloadClass;
 use crate::batches_to_json_rows;
 use crate::catalog;
 use crate::cluster::monotonic_now_ns;
@@ -88,6 +89,7 @@ impl ControlPlane {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
+        let caller_tenant = goose_ir::TenantTag::current();
         self.validate_stateless_sql(sql)?;
         let (session_read_only, sandbox) = {
             let session = self.catalog.read_session();
@@ -218,8 +220,17 @@ impl ControlPlane {
                 self.check_discovery_snapshot(snapshot, &plan.optimized.plan)?;
             }
             let stage_create = !read_only && prepared.can_stage_create();
-            let _exclusive =
-                (!read_only && !stage_create).then(|| self.catalog_update.snapshot.write());
+            let defer_write_lock = !read_only && defers_catalog_write_lock(&prepared);
+            if defer_write_lock {
+                // Release the outer writer mutex before Iceberg v3 DML / OPTIMIZE execution so
+                // concurrent reads, DML, and compaction run lock-free and only acquire the
+                // catalog write gate around metadata publication and catalog refresh.
+                drop(_guards);
+            }
+            let _exclusive = (!read_only && !stage_create && !defer_write_lock)
+                .then(|| self.catalog_update.snapshot.write());
+            let workload = classify_prepared_workload(&prepared, read_only, stage_mode);
+            let _workload_scope = workload.scheduling_tenant(&caller_tenant).enter();
             let json_plan = matches!(
                 &prepared,
                 PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
@@ -380,6 +391,8 @@ impl ControlPlane {
                 );
             }
             let used = std::cell::Cell::new(need);
+            let pool_workload =
+                classify_prepared_workload(&prepared.prepared, read_only, stage_mode);
             let acquire_fixed = |req_need: usize,
                                  prepared_slot: Option<AdmissionPlan>,
                                  cache_hint: Option<
@@ -389,6 +402,7 @@ impl ControlPlane {
                                  oom_retry: bool,
                                  chosen_route: &mut RoutingMode| {
                 let leasing = phases.enter(PlanningPhase::WorkerLease);
+                let _pool_workload_scope = pool_workload.scheduling_tenant(&caller_tenant).enter();
                 let (lease, reason) = match pool.try_publish_warm(
                     &self.cluster,
                     job_id,
@@ -548,7 +562,7 @@ impl ControlPlane {
             });
         }
         let response = res.as_ref().ok();
-        let tenant = goose_ir::TenantTag::current();
+        let tenant = &caller_tenant;
         let status = match &res {
             Ok(_) => QueryStatus::Succeeded,
             Err(e) if e.code == ErrorCode::Cancelled => QueryStatus::Cancelled,
@@ -825,6 +839,42 @@ impl ControlPlane {
         response.bytes_scanned = bytes_scanned;
         Ok((response, None))
     }
+}
+
+fn defers_catalog_write_lock(prepared: &PreparedStatement) -> bool {
+    matches!(
+        prepared,
+        PreparedStatement::Direct(
+            SqlStatement::Delete { .. } | SqlStatement::Update { .. } | SqlStatement::Merge { .. }
+        )
+    ) || matches!(
+        prepared,
+        PreparedStatement::Direct(SqlStatement::Context(ctx))
+            if matches!(**ctx, goose_sql::ContextStatement::Optimize { .. })
+    )
+}
+
+fn classify_prepared_workload(
+    prepared: &PreparedStatement,
+    read_only: bool,
+    stage_mode: goose_ir::StageExecutionMode,
+) -> WorkloadClass {
+    if matches!(
+        prepared,
+        PreparedStatement::Direct(SqlStatement::Context(ctx))
+            if matches!(**ctx, goose_sql::ContextStatement::Optimize { .. })
+    ) {
+        return WorkloadClass::Maintain;
+    }
+    if !read_only {
+        return WorkloadClass::Batch;
+    }
+    if stage_mode == goose_ir::StageExecutionMode::Batch
+        || prepared.bytes() >= WorkloadClass::BATCH_SCAN_THRESHOLD_BYTES
+    {
+        return WorkloadClass::Batch;
+    }
+    WorkloadClass::Interactive
 }
 
 fn retry_workers(

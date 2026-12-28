@@ -1317,3 +1317,297 @@ fn stop_does_not_prematurely_publish_executing_queued_job_or_allow_eviction() {
     assert_eq!(jobs.active_job_count(), 0);
     assert_eq!(jobs.store.get(&id).unwrap().state, JobState::Cancelled);
 }
+
+#[tokio::test]
+async fn workload_class_weights_reserved_interactive_slots_and_wfq_dequeue_order() {
+    use goose_control::WorkloadClass;
+    use goose_ir::StageExecutionMode;
+    use goose_ir::TenantTag;
+    use parking_lot::Mutex;
+
+    // 1. WorkloadClass WFQ weights (32 / 8 / 1), distinct lane IDs, and proportional scaling.
+    let default_tenant = TenantTag::default();
+    let interactive_lane = WorkloadClass::Interactive.scheduling_tenant(&default_tenant);
+    let batch_lane = WorkloadClass::Batch.scheduling_tenant(&default_tenant);
+    let maintain_lane = WorkloadClass::Maintain.scheduling_tenant(&default_tenant);
+    assert_eq!(interactive_lane.id(), "default:interactive");
+    assert_eq!(interactive_lane.weight(), 32);
+    assert_eq!(batch_lane.id(), "default:batch");
+    assert_eq!(batch_lane.weight(), 8);
+    assert_eq!(maintain_lane.id(), "default:maintain");
+    assert_eq!(maintain_lane.weight(), 1);
+    // Re-scoping a lane must never double-suffix.
+    assert_eq!(
+        WorkloadClass::Maintain
+            .scheduling_tenant(&interactive_lane)
+            .id(),
+        "default:maintain"
+    );
+    // Explicit custom tenants also get isolated `<tenant>:<class>` WFQ lanes while scaling WFQ
+    // weights proportionally (3x default -> 96 / 24 / 3), and `strip_lane_suffix` folds every
+    // lane back to its external tenant identifier for telemetry aggregation.
+    let priority_tenant = TenantTag::new("acme", 300).unwrap();
+    let acme_interactive = WorkloadClass::Interactive.scheduling_tenant(&priority_tenant);
+    let acme_batch = WorkloadClass::Batch.scheduling_tenant(&priority_tenant);
+    let acme_maintain = WorkloadClass::Maintain.scheduling_tenant(&priority_tenant);
+    assert_eq!(acme_interactive.id(), "acme:interactive");
+    assert_eq!(acme_interactive.weight(), 96);
+    assert_eq!(acme_batch.id(), "acme:batch");
+    assert_eq!(acme_batch.weight(), 24);
+    assert_eq!(acme_maintain.id(), "acme:maintain");
+    assert_eq!(acme_maintain.weight(), 3);
+    assert_eq!(
+        WorkloadClass::strip_lane_suffix(acme_interactive.id()),
+        ("acme", Some(WorkloadClass::Interactive))
+    );
+    assert_eq!(
+        WorkloadClass::strip_lane_suffix(acme_batch.id()),
+        ("acme", Some(WorkloadClass::Batch))
+    );
+    assert_eq!(
+        WorkloadClass::strip_lane_suffix(acme_maintain.id()),
+        ("acme", Some(WorkloadClass::Maintain))
+    );
+    assert_eq!(WorkloadClass::strip_lane_suffix("acme"), ("acme", None));
+
+    assert_eq!(
+        WorkloadClass::for_sql_script("SELECT 1", None, false),
+        WorkloadClass::Interactive
+    );
+    assert_eq!(
+        WorkloadClass::for_sql_script("SELECT 1", Some(StageExecutionMode::Batch), false),
+        WorkloadClass::Batch
+    );
+    assert_eq!(
+        WorkloadClass::for_sql_script("SELECT 1", Some(StageExecutionMode::Batch), true),
+        WorkloadClass::Interactive
+    );
+    assert_eq!(
+        WorkloadClass::for_sql_script("DELETE FROM items WHERE id = 1", None, false),
+        WorkloadClass::Batch
+    );
+    assert_eq!(
+        WorkloadClass::for_sql_script("OPTIMIZE TABLE items WITH (DATA)", None, false),
+        WorkloadClass::Maintain
+    );
+
+    // 2. Interactive reserved slots (max_concurrent_jobs = 2 => 1 non-interactive cap + 1
+    //    interactive reserved slot): two heavy batch jobs must never head-of-line block either
+    //    async or sync interactive short queries.
+    struct PoolExecAuthorizer {
+        block_table: &'static str,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+        gate_once: AtomicBool,
+        record_tables: &'static [&'static str],
+        order: Option<Arc<Mutex<Vec<String>>>>,
+    }
+    impl goose_control::TableAuthorizer for PoolExecAuthorizer {
+        fn authorize(
+            &self,
+            _principal: &goose_io::auth::Principal,
+            _access: goose_control::TableAccess,
+            resource: &goose_control::TableResource<'_>,
+        ) -> exn::Result<(), ControlError> {
+            // Only intercept inside `QueryExecutionPool` worker threads (not preflight on the
+            // submitting thread).
+            if std::thread::current().name() != Some("goose-query-exec") {
+                return Ok(());
+            }
+            if let Some(order) = &self.order
+                && self.record_tables.contains(&resource.table_name)
+            {
+                let mut log = order.lock();
+                if log.last().map(String::as_str) != Some(resource.table_name) {
+                    log.push(resource.table_name.to_owned());
+                }
+            }
+            if resource.table_name == self.block_table
+                && !self.gate_once.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.release.wait();
+            }
+            Ok(())
+        }
+    }
+
+    let register_row_table = |ctrl: &ControlPlane, name: &str| {
+        let rows = ctrl.execute_sql("SELECT 1 AS id", None).unwrap();
+        ctrl.catalog
+            .register_memory(name, rows.schema, rows.batches);
+    };
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        num_threads: 2,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(64)),
+        JobOptions {
+            max_concurrent_jobs: Some(2),
+            max_queued_jobs: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_table_authorizer(Arc::new(PoolExecAuthorizer {
+        block_table: "slow_batch",
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        gate_once: AtomicBool::new(false),
+        record_tables: &[],
+        order: None,
+    }));
+    register_row_table(&control, "slow_batch");
+
+    let mut batch1 = JobRequest::sql("SELECT id FROM slow_batch");
+    batch1.stage_execution_mode = Some(StageExecutionMode::Batch);
+    let j1 = control.jobs.submit(control.clone(), batch1).unwrap();
+    entered.wait();
+
+    // Submit a second batch job: it must remain queued behind the non-interactive cap (1),
+    // leaving the reserved interactive slot open.
+    let mut batch2 = JobRequest::sql("SELECT id FROM slow_batch");
+    batch2.stage_execution_mode = Some(StageExecutionMode::Batch);
+    let j2 = control.jobs.submit(control.clone(), batch2).unwrap();
+
+    // Wait until interactive async job AND sync query both finish immediately while j1 is still
+    // held on the barrier and j2 remains queued.
+    let interactive_job = control
+        .jobs
+        .submit(control.clone(), JobRequest::sql("SELECT 42 AS v"))
+        .unwrap();
+    let done = control
+        .jobs
+        .wait(&interactive_job.job_id, std::time::Duration::from_secs(5))
+        .await
+        .expect("interactive job must complete on reserved slot while batch jobs occupy cap");
+    assert_eq!(done.state, JobState::Succeeded);
+    assert_eq!(
+        control.jobs.store.get(&j2.job_id).unwrap().state,
+        JobState::Queued,
+        "second batch job must stay queued and never consume the reserved interactive slot"
+    );
+
+    let sync_res = control
+        .jobs
+        .execute(&control, "SELECT 7 AS v", Some(1))
+        .unwrap();
+    assert_eq!(sync_res.rows, vec![vec![serde_json::json!(7)]]);
+
+    // Caller tenant_id/weight in QueryHistory and aggregated Prometheus tenant_utilizations must
+    // stay on the external `"default"` tenant (never fragmented into `default:<class>`).
+    let latest = control.history.list(1);
+    assert_eq!(latest[0].tenant_id, "default");
+    assert_eq!(
+        latest[0].tenant_weight,
+        goose_ir::tenant::DEFAULT_TENANT_WEIGHT
+    );
+    let utilizations = goose_control::metrics::tenant_utilizations(&control.cluster);
+    let summary: Vec<(String, u64)> = utilizations
+        .iter()
+        .map(|row| (row.tenant_id.clone(), row.weight))
+        .collect();
+    assert!(
+        utilizations.iter().all(|row| !row.tenant_id.contains(':')),
+        "internal WFQ lane suffixes must be folded back onto external tenant IDs: {summary:?}"
+    );
+    assert!(
+        utilizations.iter().any(|row| row.tenant_id == "default"
+            && row.weight == u64::from(goose_ir::tenant::DEFAULT_TENANT_WEIGHT)),
+        "external default tenant must keep its base weight in telemetry: {summary:?}"
+    );
+
+    release.wait();
+    assert_eq!(
+        control
+            .jobs
+            .wait(&j1.job_id, std::time::Duration::from_secs(5))
+            .await
+            .unwrap()
+            .state,
+        JobState::Succeeded
+    );
+    assert_eq!(
+        control
+            .jobs
+            .wait(&j2.job_id, std::time::Duration::from_secs(5))
+            .await
+            .unwrap()
+            .state,
+        JobState::Succeeded
+    );
+
+    // 3. WFQ dequeue ordering on a single-slot pool: when a batch job arrives BEFORE an interactive
+    //    job while the single slot is occupied, WFQ dequeues Interactive first.
+    let entered2 = Arc::new(std::sync::Barrier::new(2));
+    let release2 = Arc::new(std::sync::Barrier::new(2));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let single = ControlPlane::new(goose_control::ControlPlaneConfig {
+        num_threads: 1,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(64)),
+        JobOptions {
+            max_concurrent_jobs: Some(1),
+            max_queued_jobs: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_table_authorizer(Arc::new(PoolExecAuthorizer {
+        block_table: "holder",
+        entered: Arc::clone(&entered2),
+        release: Arc::clone(&release2),
+        gate_once: AtomicBool::new(false),
+        record_tables: &["queued_batch", "queued_interactive"],
+        order: Some(Arc::clone(&order)),
+    }));
+    register_row_table(&single, "holder");
+    register_row_table(&single, "queued_batch");
+    register_row_table(&single, "queued_interactive");
+
+    // Hold the sole slot with a Batch job so `default:batch` accrues WFQ vruntime, then
+    // enqueue another Batch job FIRST and an Interactive job SECOND while blocked.
+    let mut holder_req = JobRequest::sql("SELECT id FROM holder");
+    holder_req.stage_execution_mode = Some(StageExecutionMode::Batch);
+    let holder = single.jobs.submit(single.clone(), holder_req).unwrap();
+    entered2.wait();
+
+    // Enqueue Batch FIRST, then Interactive SECOND while the sole worker is blocked.
+    let mut queued_batch = JobRequest::sql("SELECT id FROM queued_batch");
+    queued_batch.stage_execution_mode = Some(StageExecutionMode::Batch);
+    let qb = single.jobs.submit(single.clone(), queued_batch).unwrap();
+    let qi = single
+        .jobs
+        .submit(
+            single.clone(),
+            JobRequest::sql("SELECT id FROM queued_interactive"),
+        )
+        .unwrap();
+    while single.jobs.queued_job_count() < 2 {
+        std::thread::yield_now();
+    }
+
+    release2.wait();
+    for id in [&holder.job_id, &qb.job_id, &qi.job_id] {
+        assert_eq!(
+            single
+                .jobs
+                .wait(id, std::time::Duration::from_secs(5))
+                .await
+                .unwrap()
+                .state,
+            JobState::Succeeded
+        );
+    }
+    assert_eq!(
+        *order.lock(),
+        vec!["queued_interactive".to_owned(), "queued_batch".to_owned()],
+        "WFQ queue must dispatch higher-weight Interactive before lower-weight Batch"
+    );
+}

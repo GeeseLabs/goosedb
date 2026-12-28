@@ -234,6 +234,7 @@ impl WorkbenchApp {
                 self.sync_theme_from_settings();
                 if changed_cwd {
                     let cwd = std::env::current_dir().ok();
+                    self.cwd = cwd.clone();
                     self.catalog
                         .update(self.catalog_snapshot.clone(), cwd.as_deref());
                 }
