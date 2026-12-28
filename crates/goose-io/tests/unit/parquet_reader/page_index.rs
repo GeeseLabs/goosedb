@@ -787,3 +787,392 @@ fn cold_s3_page_index_coalesces_metadata_waves_and_keeps_async_hub_active() {
         "expected sparse hub prefetch ({q4_data_bytes} B) < dense ({q2_data_bytes} B)"
     );
 }
+
+fn write_sparse_defer_parquet(
+    path: &std::path::Path,
+    num_rgs: usize,
+    rows_per_page: usize,
+    pages_per_rg: usize,
+    clustered: bool,
+) {
+    use parquet::basic::Compression;
+    use parquet::basic::ZstdLevel;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::ByteArrayType;
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(
+        parse_message_type(
+            "message root {
+                REQUIRED INT64 k;
+                REQUIRED INT64 val;
+                REQUIRED BYTE_ARRAY payload (UTF8);
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(rows_per_page)
+            .set_write_batch_size(rows_per_page)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("k"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("val"), false)
+            .set_column_dictionary_enabled(
+                parquet::schema::types::ColumnPath::from("payload"),
+                false,
+            )
+            .build(),
+    );
+    let mut writer =
+        SerializedFileWriter::new(std::fs::File::create(path).unwrap(), schema, props).unwrap();
+    let rg_rows = rows_per_page * pages_per_rg;
+    for rg_idx in 0..num_rgs {
+        let mut rg = writer.next_row_group().unwrap();
+        let ks: Vec<i64> = if clustered {
+            // Every page has min(k) = -100, max(k) = 100 so static PageIndex cannot prune any
+            // page and static range selectivity (~1/201 < SPARSE_PASS_RATE) defers payload
+            // columns, while exact `k = 0` matches only 1.56% of rows all inside page 0.
+            (0..rg_rows)
+                .map(|r| {
+                    if r < 64 {
+                        0
+                    } else if r % 2 == 0 {
+                        -100
+                    } else {
+                        100
+                    }
+                })
+                .collect()
+        } else {
+            // Unordered 2% match (`k = 0` every 50th row): every page has min = 0, max = 49
+            // and multiple surviving rows so sparse page reading skips 0 pages.
+            (0..rg_rows).map(|r| (r % 50) as i64).collect()
+        };
+        let vals: Vec<i64> = (0..rg_rows)
+            .map(|r| (rg_idx as i64) * 100_000 + r as i64)
+            .collect();
+        let payloads: Vec<ByteArray> = (0..rg_rows)
+            .map(|r| {
+                ByteArray::from(
+                    format!("rg{rg_idx:04}_row{r:05}_payload_body_0123456789abcdef").as_str(),
+                )
+            })
+            .collect();
+
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<Int64Type>()
+            .write_batch(&ks, None, None)
+            .unwrap();
+        c0.close().unwrap();
+
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<Int64Type>()
+            .write_batch(&vals, None, None)
+            .unwrap();
+        c1.close().unwrap();
+
+        let mut c2 = rg.next_column().unwrap().unwrap();
+        c2.typed::<ByteArrayType>()
+            .write_batch(&payloads, None, None)
+            .unwrap();
+        c2.close().unwrap();
+
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+struct OffsetTrackingStore {
+    data: bytes::Bytes,
+    offset_regions: Vec<(u64, u64)>,
+    payload_regions: Vec<(u64, u64)>,
+    first_pair_sem: Option<parking_lot::Mutex<Arc<asyncband::semaphore::Semaphore>>>,
+    offset_gets: std::sync::atomic::AtomicUsize,
+    data_gets: std::sync::atomic::AtomicUsize,
+    payload_bytes: std::sync::atomic::AtomicU64,
+    inflight_data: std::sync::atomic::AtomicUsize,
+    peak_inflight_data: std::sync::atomic::AtomicUsize,
+}
+
+impl OffsetTrackingStore {
+    fn new(
+        data: Vec<u8>,
+        meta: &parquet::file::metadata::ParquetMetaData,
+        require_concurrent_pair: bool,
+    ) -> Self {
+        let mut offset_regions = Vec::new();
+        let mut payload_regions = Vec::new();
+        for rg in meta.row_groups() {
+            for col in 1..rg.num_columns() {
+                if let Some(r) = rg.column(col).offset_index_range() {
+                    offset_regions.push((r.start, r.end));
+                }
+                let (start, len) = rg.column(col).byte_range();
+                payload_regions.push((start, start + len));
+            }
+        }
+        Self {
+            data: bytes::Bytes::from(data),
+            offset_regions,
+            payload_regions,
+            first_pair_sem: require_concurrent_pair.then(|| {
+                parking_lot::Mutex::new(Arc::new(asyncband::semaphore::Semaphore::new(0)))
+            }),
+            offset_gets: std::sync::atomic::AtomicUsize::new(0),
+            data_gets: std::sync::atomic::AtomicUsize::new(0),
+            payload_bytes: std::sync::atomic::AtomicU64::new(0),
+            inflight_data: std::sync::atomic::AtomicUsize::new(0),
+            peak_inflight_data: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn overlaps(regions: &[(u64, u64)], start: u64, end: u64) -> bool {
+        regions.iter().any(|&(s, e)| start < e && end > s)
+    }
+}
+
+impl goose_io::ObjectStore for OffsetTrackingStore {
+    fn file_len<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<u64, goose_io::IoError>> {
+        let len = self.data.len() as u64;
+        Box::pin(async move { Ok(len) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<bytes::Bytes, goose_io::IoError>> {
+        self.get_with_hint(key, start, len, goose_io::CacheHint::ScanColumn)
+    }
+
+    fn get_with_hint<'a>(
+        &'a self,
+        _key: &'a str,
+        start: u64,
+        len: usize,
+        hint: goose_io::CacheHint,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<bytes::Bytes, goose_io::IoError>> {
+        use std::sync::atomic::Ordering;
+        let data = self.data.clone();
+        let sem = self.first_pair_sem.as_ref().map(|m| Arc::clone(&m.lock()));
+        let end = start + len as u64;
+        let is_offset = Self::overlaps(&self.offset_regions, start, end);
+        let is_payload = Self::overlaps(&self.payload_regions, start, end);
+        Box::pin(async move {
+            if hint != goose_io::CacheHint::HotMetadata {
+                if is_offset {
+                    self.offset_gets.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    let seq = self.data_gets.fetch_add(1, Ordering::SeqCst);
+                    if is_payload {
+                        self.payload_bytes.fetch_add(len as u64, Ordering::SeqCst);
+                    }
+                    let cur = self.inflight_data.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak_inflight_data.fetch_max(cur, Ordering::SeqCst);
+                    if let Some(sem) = sem {
+                        if seq == 0 {
+                            sem.acquire(1).await.forget();
+                        } else if seq == 1 {
+                            sem.release(1);
+                        }
+                    }
+                    self.inflight_data.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Ok(data.slice(start as usize..end as usize))
+        })
+    }
+}
+
+#[test]
+fn unordered_low_selectivity_bails_out_sparse_defer_and_promotes_to_prefetch_hub() {
+    use std::sync::atomic::Ordering;
+
+    use goose_io::ObjectStore;
+    use goose_io::ObjectStoreScanMode;
+    use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unordered_sparse_defer.parquet");
+    let num_rgs = 64usize;
+    let rows_per_page = 512usize;
+    let pages_per_rg = 8usize;
+    let rg_rows = rows_per_page * pages_per_rg;
+    write_sparse_defer_parquet(&path, num_rgs, rows_per_page, pages_per_rg, false);
+    let raw = std::fs::read(&path).unwrap();
+    let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let meta = reader.metadata();
+    assert!(
+        meta.row_group(0).column(1).offset_index_length().unwrap() >= 32
+            && meta.row_group(0).column(2).offset_index_length().unwrap() >= 32,
+        "test file must trigger sparse_deferred_cols (>= 32 B offset index)"
+    );
+
+    let open = |mode: ObjectStoreScanMode, require_concurrent: bool| {
+        let store = Arc::new(OffsetTrackingStore::new(
+            raw.clone(),
+            meta,
+            require_concurrent,
+        ));
+        let mut table = ParquetTableSource::open("unordered_sd", vec![path.clone()]).unwrap();
+        for file in table.files_mut() {
+            *file.tail_bytes_mut() = None;
+        }
+        *table.object_store_mut() = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        *table.object_store_opts_mut() = ObjectStoreScanOptions {
+            mode,
+            io_concurrency: 8,
+            prefetch_morsels: 8,
+            max_prefetch_bytes: 16 << 20,
+            ..Default::default()
+        };
+        (table, store)
+    };
+
+    let (async_table, async_store) = open(ObjectStoreScanMode::AsyncPrefetchCoalesced, true);
+    let (serial_table, _) = open(ObjectStoreScanMode::NaiveSerial, false);
+    let filters = [col("k").eq(Expr::Literal(ScalarValue::Int64(0)))];
+    let proj = [0usize, 1, 2];
+
+    let got = drain_table_scan(
+        &async_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    let expected = drain_table_scan(
+        &serial_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    assert_eq!(got, expected);
+    assert!(!got.is_empty());
+
+    let offset_gets = async_store.offset_gets.load(Ordering::SeqCst);
+    let data_gets = async_store.data_gets.load(Ordering::SeqCst);
+    let peak_inflight = async_store.peak_inflight_data.load(Ordering::SeqCst);
+    let min_probes = goose_parquet::filter::AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES as usize;
+    assert!(
+        (min_probes..=min_probes + 2).contains(&offset_gets),
+        "expected {min_probes}..={} offset GETs before bailout across {num_rgs} RGs, got {offset_gets}",
+        min_probes + 2
+    );
+    assert!(
+        peak_inflight >= 2,
+        "expected MorselPrefetchHub concurrent overlap (>= 2), got {peak_inflight}"
+    );
+    // Without sparse-defer promotion into MorselPrefetchHub, every surviving RG issues 1 hub
+    // filter GET + 1 on-demand payload GET (>= 2 * num_rgs = 128). With promotion after warmup
+    // (RG 16) + lookahead (8), the remaining ~40 RGs coalesce filter + payload into 1 GET.
+    assert!(
+        data_gets < num_rgs + 36,
+        "expected promoted RGs to coalesce filter+payload in MorselPrefetchHub (< {} data GETs), got {data_gets}",
+        num_rgs + 36
+    );
+}
+
+#[test]
+fn clustered_low_selectivity_keeps_sparse_defer_active_and_saves_wire_bytes() {
+    use std::sync::atomic::Ordering;
+
+    use goose_io::ObjectStore;
+    use goose_io::ObjectStoreScanMode;
+    use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clustered_sparse_defer.parquet");
+    let num_rgs = 32usize;
+    let rows_per_page = 512usize;
+    let pages_per_rg = 8usize;
+    let rg_rows = rows_per_page * pages_per_rg;
+    write_sparse_defer_parquet(&path, num_rgs, rows_per_page, pages_per_rg, true);
+    let raw = std::fs::read(&path).unwrap();
+    let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let meta = reader.metadata();
+    let full_payload_bytes: u64 = meta
+        .row_groups()
+        .iter()
+        .flat_map(|rg| (1..rg.num_columns()).map(|c| rg.column(c).byte_range().1))
+        .sum();
+
+    let open = |mode: ObjectStoreScanMode| {
+        let store = Arc::new(OffsetTrackingStore::new(raw.clone(), meta, false));
+        let mut table = ParquetTableSource::open("clustered_sd", vec![path.clone()]).unwrap();
+        for file in table.files_mut() {
+            *file.tail_bytes_mut() = None;
+        }
+        *table.object_store_mut() = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        *table.object_store_opts_mut() = ObjectStoreScanOptions {
+            mode,
+            io_concurrency: 8,
+            prefetch_morsels: 8,
+            max_prefetch_bytes: 16 << 20,
+            ..Default::default()
+        };
+        (table, store)
+    };
+
+    let (async_table, async_store) = open(ObjectStoreScanMode::AsyncPrefetchCoalesced);
+    let (serial_table, _) = open(ObjectStoreScanMode::NaiveSerial);
+    let filters = [col("k").eq(Expr::Literal(ScalarValue::Int64(0)))];
+    let proj = [0usize, 1, 2];
+
+    let got = drain_table_scan(
+        &async_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    let expected = drain_table_scan(
+        &serial_table,
+        Some(&proj),
+        &filters,
+        rg_rows,
+        256,
+        usize::MAX,
+    );
+    assert_eq!(got, expected);
+    assert_eq!(got.len(), num_rgs * 64);
+
+    let offset_gets = async_store.offset_gets.load(Ordering::SeqCst);
+    let payload_bytes = async_store.payload_bytes.load(Ordering::SeqCst);
+    assert_eq!(
+        offset_gets, num_rgs,
+        "clustered low-selectivity scan must keep sparse deferral active across all {num_rgs} RGs"
+    );
+    assert!(
+        payload_bytes * 2 < full_payload_bytes,
+        "expected clustered sparse reads ({payload_bytes} B) to transfer < 50% of full payload ({full_payload_bytes} B)"
+    );
+}
