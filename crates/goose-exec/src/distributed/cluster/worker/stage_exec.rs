@@ -932,6 +932,7 @@ fn execute_worker_shuffle(
         &env.cancelled,
         ShuffleTransport {
             profile: recorder.as_deref(),
+            fast_paths: Some(&ctx.config.fast_paths),
             stage_limit: env.pool.limit_bytes(),
             pool: &env.pool,
             retain_local: (!force_spill && attempt_writer.is_some()).then_some(&retain_local_cb),

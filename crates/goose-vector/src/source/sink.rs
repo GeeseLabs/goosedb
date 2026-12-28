@@ -157,6 +157,84 @@ pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
         .map(|codec| codec.0.clone())
 }
 
+/// Column-level lightweight encodings supported inside [`crate::GooseFrame`]
+/// (`tags 4..=7`; `8..=15` reserved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WireColumnEncoding {
+    ForBitPack = 4,
+    DeltaBitPack = 5,
+    PforFastLanes1024 = 6,
+    Rle = 7,
+}
+
+impl WireColumnEncoding {
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            4 => Some(Self::ForBitPack),
+            5 => Some(Self::DeltaBitPack),
+            6 => Some(Self::PforFastLanes1024),
+            7 => Some(Self::Rle),
+            _ => None,
+        }
+    }
+}
+
+/// Pluggable column-level lightweight encoder/decoder for [`crate::GooseFrame`]
+/// (`tags 4..=7`), implemented in `goose-format` and installed by `goose-io` without
+/// adding format dependencies to `goose-vector` or `goose-exec`.
+pub trait WireColumnCodec: Send + Sync {
+    /// Encodes a flat numeric column's values (nulls are encoded separately by
+    /// [`crate::GooseFrame`]) using `encoding` into `out`.
+    ///
+    /// Returns `Ok(true)` when encoded, or `Ok(false)` when this vector/encoding pair
+    /// cannot be represented (leaving `out` unchanged so the caller falls back to `FLAT`).
+    fn encode_flat_values(
+        &self,
+        flat: &crate::vector::FlatVector,
+        encoding: WireColumnEncoding,
+        out: &mut Vec<u8>,
+    ) -> exn::Result<bool, VectorError>;
+
+    /// Decodes a [`WireColumnEncoding`] payload of `num_rows` rows into a [`crate::FlatVector`]
+    /// with `dt` and `nulls`. When `validate_untrusted` is `true`, validates decoded domain
+    /// invariants (e.g. `Decimal128` precision/scale bounds). Rejects truncated, trailing, or
+    /// malformed payloads with [`goose_ir::ErrorCode::DataCorruption`].
+    fn decode_flat_values(
+        &self,
+        encoding: WireColumnEncoding,
+        dt: &goose_ir::DataType,
+        num_rows: usize,
+        nulls: Option<crate::bitmap::Bitmap>,
+        body: &[u8],
+        validate_untrusted: bool,
+    ) -> exn::Result<crate::vector::FlatVector, VectorError>;
+}
+
+struct WireColumnCodecSlot(Arc<dyn WireColumnCodec>);
+
+/// Installs the column codec in the current context and supplies a process default.
+pub fn install_wire_column_codec(codec: Arc<dyn WireColumnCodec>) {
+    let current = goose_ir::GlobalContext::current();
+    current.extension_or_init(|_| WireColumnCodecSlot(codec.clone()));
+    goose_ir::GlobalContext::global().extension_or_init(|_| WireColumnCodecSlot(codec));
+}
+
+/// Returns the active context's column codec or the process default.
+pub fn wire_column_codec() -> Option<Arc<dyn WireColumnCodec>> {
+    let current = goose_ir::GlobalContext::current();
+    current
+        .extension::<WireColumnCodecSlot>()
+        .or_else(|| goose_ir::GlobalContext::global().extension::<WireColumnCodecSlot>())
+        .map(|codec| codec.0.clone())
+}
+
 /// Serde-free object-store shuffle backend injected from `goose-io` into `goose-exec` without
 /// coupling the execution engine to `opendal` or `tokio`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -640,7 +640,43 @@ impl DriverShuffleWriter<'_> {
             let chunk = &mut self.chunks[bucket];
             let peer = s.encoding.get(bucket);
             let started = peer.and_then(|_| shuffle::cpu_now());
-            let accepted = if let Some(budget) = s.decode_budget {
+            let use_col_enc = s.should_column_encode_bucket(bucket);
+            if use_col_enc {
+                self.col_selector.prepare_hints(&piece, &mut self.col_hints);
+            }
+            let accepted = if use_col_enc {
+                if let Some(budget) = s.decode_budget {
+                    if take == 1 && chunk.rows == 0 {
+                        chunk
+                            .encoder
+                            .try_push_with_column_codecs(
+                                &piece,
+                                &self.col_hints,
+                                Some(&mut self.col_reports),
+                            )
+                            .map(|_| true)
+                    } else {
+                        chunk
+                            .encoder
+                            .try_push_bounded_with_column_codecs(
+                                &piece,
+                                budget,
+                                &self.col_hints,
+                                Some(&mut self.col_reports),
+                            )
+                            .map(|outcome| outcome.is_some())
+                    }
+                } else {
+                    chunk
+                        .encoder
+                        .try_push_with_column_codecs(
+                            &piece,
+                            &self.col_hints,
+                            Some(&mut self.col_reports),
+                        )
+                        .map(|_| true)
+                }
+            } else if let Some(budget) = s.decode_budget {
                 if take == 1 && chunk.rows == 0 {
                     // A row is indivisible. The reader checks its actual decode charge.
                     chunk.encoder.try_push(&piece).map(|()| true)
@@ -651,6 +687,10 @@ impl DriverShuffleWriter<'_> {
                 chunk.encoder.try_push(&piece).map(|()| true)
             }
             .map_err(|e| DistributedError::from_vector_value(&e))?;
+            if accepted && use_col_enc {
+                self.col_selector
+                    .observe_reports(&self.col_reports, s.fast_paths);
+            }
             if let Some(peer) = peer {
                 shuffle::record(peer, &[shuffle::cpu_delta(M::EncodeCpuNs, started)]);
             }
@@ -693,6 +733,7 @@ impl DriverShuffleWriter<'_> {
             .map_err(|e| (*e).clone())?;
         let encoding = s.codec_workspace.as_ref().map(RwLock::read);
         let compress = s.should_compress_bucket(bucket)
+            && !encoder.has_column_encoded_frames()
             && charge
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();

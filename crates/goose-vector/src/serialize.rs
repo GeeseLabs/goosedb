@@ -21,14 +21,26 @@ use goose_ir::Schema;
 use crate::batch::RowVector;
 use crate::buffer::MutableAlignedSlab;
 use crate::error::VectorError;
+use crate::frame::ColEncodeReport;
+use crate::frame::FrameEncodeOutcome;
 use crate::frame::GooseFrame;
 use crate::frame::read_bytes;
 use crate::frame::read_u32;
+use crate::frame::read_u64;
 use crate::frame::write_u32;
+use crate::source::WireColumnEncoding;
 
 /// Bit 31 in the leading `batch_count` header word marks a compressed chunk payload:
 /// `[batch_count | COMPRESSED_CHUNK_FLAG: u32 LE][uncompressed_len: u32 LE][compressed_frames]`.
 pub const COMPRESSED_CHUNK_FLAG: u32 = 0x8000_0000;
+
+/// Bit 30 in the leading `batch_count` header word marks a column-encoded chunk payload:
+/// `[batch_count | COLUMN_ENCODED_CHUNK_FLAG: u32 LE][decoded_column_bytes: u64 LE][frames]`.
+/// When both flags are set, `uncompressed_len: u32 LE` precedes `decoded_column_bytes: u64 LE`.
+pub const COLUMN_ENCODED_CHUNK_FLAG: u32 = 0x4000_0000;
+
+const CHUNK_FLAGS_MASK: u32 = COMPRESSED_CHUNK_FLAG | COLUMN_ENCODED_CHUNK_FLAG;
+const MAX_CHUNK_BATCH_COUNT: u32 = (!CHUNK_FLAGS_MASK) - 1;
 
 /// Minimum raw frame payload size (`1 KiB`) before attempting wire block compression.
 const MIN_COMPRESS_RAW_BYTES: usize = 1024;
@@ -40,6 +52,8 @@ pub(crate) const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 512 * 1024 * 1024;
 pub struct RowVectorChunkEncoder {
     buf: Vec<u8>,
     batch_count: u32,
+    used_column_encoding: bool,
+    decoded_column_bytes: usize,
 }
 
 impl RowVectorChunkEncoder {
@@ -49,18 +63,33 @@ impl RowVectorChunkEncoder {
     }
 
     pub fn try_push(&mut self, batch: &RowVector) -> exn::Result<(), VectorError> {
+        self.try_push_with_column_codecs(batch, &[], None)
+            .map(|_| ())
+    }
+
+    pub fn try_push_with_column_codecs(
+        &mut self,
+        batch: &RowVector,
+        hints: &[Option<WireColumnEncoding>],
+        reports: Option<&mut Vec<ColEncodeReport>>,
+    ) -> exn::Result<FrameEncodeOutcome, VectorError> {
         if !GooseFrame::fits_decode_limits(batch) {
             exn::bail!(VectorError::overflow(
                 "Wire frame exceeds row or logical byte limit"
             ));
         }
-        self.append_frame(batch)
+        self.append_frame(batch, hints, reports)
     }
 
-    fn append_frame(&mut self, batch: &RowVector) -> exn::Result<(), VectorError> {
-        if self.batch_count >= COMPRESSED_CHUNK_FLAG - 1 {
+    fn append_frame(
+        &mut self,
+        batch: &RowVector,
+        hints: &[Option<WireColumnEncoding>],
+        reports: Option<&mut Vec<ColEncodeReport>>,
+    ) -> exn::Result<FrameEncodeOutcome, VectorError> {
+        if self.batch_count >= MAX_CHUNK_BATCH_COUNT {
             exn::bail!(VectorError::overflow(
-                "Wire chunk batch count exceeds 2^31 - 1"
+                "Wire chunk batch count exceeds 2^30 - 1"
             ));
         }
         let initial = self.buf.len();
@@ -69,15 +98,38 @@ impl RowVectorChunkEncoder {
         }
         let len_pos = self.buf.len();
         write_u32(&mut self.buf, 0);
-        let result = GooseFrame::try_encode_batch_into(batch, &mut self.buf).and_then(|()| {
-            u32::try_from(self.buf.len() - len_pos - 4)
-                .map_err(|_| VectorError::overflow("Wire frame exceeds u32 length").into())
-        });
+        let result =
+            GooseFrame::try_encode_batch_with_column_codecs(batch, hints, reports, &mut self.buf)
+                .and_then(|outcome| {
+                    let frame_len = u32::try_from(self.buf.len() - len_pos - 4)
+                        .map_err(|_| VectorError::overflow("Wire frame exceeds u32 length"))?;
+                    let next_decoded = self
+                        .decoded_column_bytes
+                        .checked_add(outcome.decoded_column_bytes)
+                        .ok_or_else(|| {
+                            VectorError::overflow("Wire chunk decoded column bytes overflow")
+                        })?;
+                    let payload_len = self.buf.len().saturating_sub(4);
+                    if next_decoded > MAX_DECOMPRESSED_CHUNK_BYTES
+                        || payload_len
+                            .checked_add(next_decoded)
+                            .is_none_or(|total| total > MAX_DECOMPRESSED_CHUNK_BYTES)
+                    {
+                        exn::bail!(VectorError::overflow(
+                            "Wire chunk decoded column bytes exceed chunk limit"
+                        ));
+                    }
+                    Ok((frame_len, outcome, next_decoded))
+                });
         match result {
-            Ok(frame_len) => {
+            Ok((frame_len, outcome, next_decoded)) => {
                 self.buf[len_pos..len_pos + 4].copy_from_slice(&frame_len.to_le_bytes());
                 self.batch_count += 1;
-                Ok(())
+                if outcome.used_column_encoding {
+                    self.used_column_encoding = true;
+                    self.decoded_column_bytes = next_decoded;
+                }
+                Ok(outcome)
             }
             Err(error) => {
                 self.buf.truncate(initial);
@@ -87,26 +139,49 @@ impl RowVectorChunkEncoder {
     }
 
     /// Append only if a consumer can mount the complete chunk within its decode
-    /// workspace, including compression scratch and all batch descriptors.
+    /// workspace, including compression scratch, decoded column buffers, and all batch
+    /// descriptors.
     pub fn try_push_bounded(
         &mut self,
         batch: &RowVector,
         decode_budget: usize,
     ) -> exn::Result<bool, VectorError> {
+        self.try_push_bounded_with_column_codecs(batch, decode_budget, &[], None)
+            .map(|outcome| outcome.is_some())
+    }
+
+    pub fn try_push_bounded_with_column_codecs(
+        &mut self,
+        batch: &RowVector,
+        decode_budget: usize,
+        hints: &[Option<WireColumnEncoding>],
+        reports: Option<&mut Vec<ColEncodeReport>>,
+    ) -> exn::Result<Option<FrameEncodeOutcome>, VectorError> {
         if !GooseFrame::fits_decode_limits(batch) {
-            return Ok(false);
+            return Ok(None);
         }
         let previous = self.buf.len();
-        self.append_frame(batch)?;
-        let peak = self.buf.len().saturating_mul(5).saturating_add(
-            (self.batch_count as usize).saturating_mul(std::mem::size_of::<RowVector>()),
-        );
+        let previous_used = self.used_column_encoding;
+        let previous_decoded = self.decoded_column_bytes;
+        let outcome = self.append_frame(batch, hints, reports)?;
+        let header_extra = if self.used_column_encoding { 8 } else { 0 };
+        let peak = self
+            .buf
+            .len()
+            .saturating_add(header_extra)
+            .saturating_mul(5)
+            .saturating_add(self.decoded_column_bytes)
+            .saturating_add(
+                (self.batch_count as usize).saturating_mul(std::mem::size_of::<RowVector>()),
+            );
         if peak <= decode_budget {
-            return Ok(true);
+            return Ok(Some(outcome));
         }
         self.buf.truncate(previous);
         self.batch_count -= 1;
-        Ok(false)
+        self.used_column_encoding = previous_used;
+        self.decoded_column_bytes = previous_decoded;
+        Ok(None)
     }
 
     pub fn encoded_bytes(&self) -> usize {
@@ -118,16 +193,31 @@ impl RowVectorChunkEncoder {
         self.buf.capacity()
     }
 
+    /// True when at least one pushed frame used a [`WireColumnEncoding`].
+    pub fn has_column_encoded_frames(&self) -> bool {
+        self.used_column_encoding
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.finish_maybe_compressed(false)
     }
 
     /// Finalizes the chunk, optionally compressing the concatenated [`GooseFrame`] payload via
-    /// [`crate::wire_chunk_compression`] when `compress` is `true`, raw frame bytes `>= 1024`,
-    /// and the compressed representation is strictly smaller than the uncompressed buffer.
+    /// [`crate::wire_chunk_compression`] when `compress` is `true`, no frame used column-level
+    /// encoding (avoiding double compression), raw frame bytes `>= 1024`, and the compressed
+    /// representation is strictly smaller than the uncompressed buffer.
     pub fn finish_maybe_compressed(mut self, compress: bool) -> Vec<u8> {
         if self.batch_count == 0 {
             return 0u32.to_le_bytes().to_vec();
+        }
+        if self.used_column_encoding {
+            let old_len = self.buf.len();
+            self.buf.resize(old_len + 8, 0);
+            self.buf.copy_within(4..old_len, 12);
+            self.buf[..4]
+                .copy_from_slice(&(self.batch_count | COLUMN_ENCODED_CHUNK_FLAG).to_le_bytes());
+            self.buf[4..12].copy_from_slice(&(self.decoded_column_bytes as u64).to_le_bytes());
+            return self.buf;
         }
         if compress
             && self.buf.len() >= 4 + MIN_COMPRESS_RAW_BYTES
@@ -180,25 +270,51 @@ struct ChunkHeader {
     count: usize,
     compressed: bool,
     decoded: usize,
+    decoded_column_bytes: usize,
     offset: usize,
 }
 
 fn chunk_header(data: &[u8]) -> exn::Result<ChunkHeader, VectorError> {
     let mut pos = 0;
     let raw = read_u32(data, &mut pos)?;
-    let count = (raw & !COMPRESSED_CHUNK_FLAG) as usize;
+    let count = (raw & !CHUNK_FLAGS_MASK) as usize;
     let compressed = raw & COMPRESSED_CHUNK_FLAG != 0;
-    let decoded = if compressed {
+    let column_encoded = raw & COLUMN_ENCODED_CHUNK_FLAG != 0;
+    let compressed_decoded = if compressed {
         let bytes = read_u32(data, &mut pos)? as usize;
         if count == 0 || bytes == 0 || bytes > MAX_DECOMPRESSED_CHUNK_BYTES {
             exn::bail!(VectorError::data_corruption(
                 "Invalid compressed chunk header"
             ));
         }
-        bytes
+        Some(bytes)
     } else {
-        data.len() - pos
+        None
     };
+    let decoded_column_bytes = if column_encoded {
+        let raw_col_bytes = read_u64(data, &mut pos)?;
+        let col_bytes = usize::try_from(raw_col_bytes).map_err(|_| {
+            VectorError::data_corruption("Invalid column-encoded chunk decoded byte count")
+        })?;
+        if count == 0 || col_bytes == 0 || col_bytes > MAX_DECOMPRESSED_CHUNK_BYTES {
+            exn::bail!(VectorError::data_corruption(
+                "Invalid column-encoded chunk header"
+            ));
+        }
+        col_bytes
+    } else {
+        0
+    };
+    let decoded = compressed_decoded.unwrap_or_else(|| data.len() - pos);
+    if column_encoded
+        && decoded
+            .checked_add(decoded_column_bytes)
+            .is_none_or(|total| total > MAX_DECOMPRESSED_CHUNK_BYTES)
+    {
+        exn::bail!(VectorError::data_corruption(
+            "Column-encoded chunk exceeds maximum decoded byte limit"
+        ));
+    }
     if count > decoded / (crate::frame::GOOSE_FRAME_HEADER_LEN + 4) || (count == 0 && decoded != 0)
     {
         exn::bail!(VectorError::data_corruption("Invalid chunk batch count"));
@@ -207,17 +323,20 @@ fn chunk_header(data: &[u8]) -> exn::Result<ChunkHeader, VectorError> {
         count,
         compressed,
         decoded,
+        decoded_column_bytes,
         offset: pos,
     })
 }
 
-/// Preflight the encoded input, optional inflation buffer, aligned frame copies
-/// and space for mounted views. Consumers settle retained batches to actual size.
+/// Preflight the encoded input, optional inflation buffer, aligned frame copies,
+/// expanded column-encoded buffers, and space for mounted views. Consumers settle
+/// retained batches to actual size.
 pub fn row_vector_chunk_decode_reservation(data: &[u8]) -> exn::Result<usize, VectorError> {
     let h = chunk_header(data)?;
     Ok(data
         .len()
         .saturating_add(h.decoded.saturating_mul(3 + usize::from(h.compressed)))
+        .saturating_add(h.decoded_column_bytes)
         .saturating_add(h.count.saturating_mul(std::mem::size_of::<RowVector>())))
 }
 
@@ -227,10 +346,15 @@ thread_local! {
     static DECODE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn mount_chunk_frames(payload: &[u8], count: usize) -> exn::Result<Vec<RowVector>, VectorError> {
+fn mount_chunk_frames(
+    payload: &[u8],
+    count: usize,
+    decoded_column_bytes: usize,
+) -> exn::Result<Vec<RowVector>, VectorError> {
     let mut fpos = 0usize;
     let mut shared_schema: Option<Arc<Schema>> = None;
     let mut batches = Vec::with_capacity(count);
+    let mut col_budget = decoded_column_bytes;
     for _ in 0..count {
         let frame_len = read_u32(payload, &mut fpos)? as usize;
         let frame_bytes = read_bytes(
@@ -240,7 +364,11 @@ fn mount_chunk_frames(payload: &[u8], count: usize) -> exn::Result<Vec<RowVector
             "Unexpected EOF reading bytes",
         )?;
         let slab = MutableAlignedSlab::from_slice(frame_bytes).freeze();
-        let batch = GooseFrame::mount_slab_with_schema(slab, shared_schema.as_ref())?;
+        let batch = GooseFrame::mount_slab_with_schema(
+            slab,
+            shared_schema.as_ref(),
+            Some(&mut col_budget),
+        )?;
         if shared_schema.is_none() {
             shared_schema = Some(Arc::clone(&batch.schema));
         }
@@ -248,6 +376,11 @@ fn mount_chunk_frames(payload: &[u8], count: usize) -> exn::Result<Vec<RowVector
     }
     if fpos != payload.len() {
         exn::bail!(VectorError::data_corruption("Trailing chunk bytes"));
+    }
+    if col_budget != 0 {
+        exn::bail!(VectorError::data_corruption(
+            "Column-encoded chunk decoded_column_bytes header does not match frames"
+        ));
     }
     Ok(batches)
 }
@@ -260,7 +393,7 @@ pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, Vecto
         return Ok(Vec::new());
     }
     if !h.compressed {
-        return mount_chunk_frames(&data[pos..], count);
+        return mount_chunk_frames(&data[pos..], count, h.decoded_column_bytes);
     }
     let uncompressed_len = h.decoded;
     let codec = crate::source::wire_chunk_compression().ok_or_else(|| {
@@ -277,7 +410,7 @@ pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, Vecto
                 decompressed.len()
             )));
         }
-        return mount_chunk_frames(&decompressed, count);
+        return mount_chunk_frames(&decompressed, count, h.decoded_column_bytes);
     }
     DECODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -285,6 +418,6 @@ pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, Vecto
             scratch.resize(uncompressed_len, 0);
         }
         codec.decompress_into(compressed_bytes, &mut scratch[..uncompressed_len])?;
-        mount_chunk_frames(&scratch[..uncompressed_len], count)
+        mount_chunk_frames(&scratch[..uncompressed_len], count, h.decoded_column_bytes)
     })
 }

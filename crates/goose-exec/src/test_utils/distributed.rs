@@ -97,6 +97,7 @@ pub mod shuffle {
     ) -> ShuffleTransport<'a> {
         ShuffleTransport {
             profile: None,
+            fast_paths: None,
             stage_limit,
             pool,
             retain_local,

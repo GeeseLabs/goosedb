@@ -22,8 +22,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_ir::Partitioning;
+use goose_vector::ColEncodeReport;
 use goose_vector::RowVector;
 use goose_vector::RowVectorChunkEncoder;
+use goose_vector::WireColumnEncoding;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
@@ -32,6 +34,8 @@ use super::DistributedError;
 use super::protocol::BucketStat;
 use super::protocol::KeyRange;
 use super::protocol::OutgoingExchange;
+use crate::FastPath;
+use crate::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -39,8 +43,12 @@ use crate::memory_pool::SharedSlabs;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
+mod column_codec;
 mod summary;
 mod writer;
+
+#[cfg(feature = "test-utils")]
+pub use column_codec::select_wire_column_encoding;
 
 pub const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
 /// A membership above 128 KiB is one Bloom shared by every driver of a producer.
@@ -89,6 +97,7 @@ pub struct StreamingShuffle<'a> {
     sort_sampler: Mutex<Option<crate::distributed::range_sort::SortKeySampler>>,
     next_driver_seed: AtomicU64,
     exchange: &'a OutgoingExchange,
+    fast_paths: Option<&'a FastPathSwitches>,
     producer_worker_id: usize,
     num_buckets: usize,
     decode_budget: Option<usize>,
@@ -129,6 +138,9 @@ pub struct DriverShuffleWriter<'a> {
     shuffle: &'a StreamingShuffle<'a>,
     pub chunks: Vec<Chunk>,
     hash_scratch: Option<Box<[u64; 2048]>>,
+    col_selector: column_codec::StickyColumnSelector,
+    col_hints: Vec<Option<WireColumnEncoding>>,
+    col_reports: Vec<ColEncodeReport>,
     pub charge: MemoryReservation,
 }
 
@@ -140,12 +152,21 @@ pub(crate) type RetainFrame<'a> =
 
 pub struct ShuffleTransport<'a> {
     pub(crate) profile: Option<&'a shuffle::ShuffleRecorder>,
+    pub(crate) fast_paths: Option<&'a FastPathSwitches>,
     pub(crate) retain_local: Option<&'a RetainLocal<'a>>,
     pub(crate) stage_limit: usize,
     pub(crate) pool: &'a Arc<MemoryPool>,
     pub(crate) retain: Option<&'a RetainFrame<'a>>,
     pub(crate) producer_worker_id: usize,
     pub(crate) shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl<'a> ShuffleTransport<'a> {
+    pub fn with_fast_paths(mut self, fast_paths: &'a FastPathSwitches) -> Self {
+        self.fast_paths = Some(fast_paths);
+        self
+    }
 }
 
 pub fn with_streaming_shuffle_with_transport<T>(
@@ -292,6 +313,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
             })),
             next_driver_seed: AtomicU64::new(1),
             exchange,
+            fast_paths: transport.fast_paths,
             producer_worker_id,
             num_buckets,
             decode_budget: (stage_limit / 4 <= DECODE_WINDOW_BYTES).then_some(stage_limit / 4),
@@ -430,19 +452,40 @@ impl StreamingShuffle<'_> {
         self.pool.available_bytes() / bytes.max(1)
     }
 
-    fn should_compress_bucket(&self, bucket: usize) -> bool {
+    fn is_remote_bucket(&self, bucket: usize) -> bool {
+        if matches!(self.exchange.partitioning, Partitioning::Broadcast) {
+            self.exchange.target_addrs.len() > 1 || self.exchange.local_target_idx.is_none()
+        } else {
+            let owner = self.exchange.bucket_owners[bucket] as usize;
+            Some(owner) != self.exchange.local_target_idx
+        }
+    }
+
+    fn should_column_encode_bucket(&self, bucket: usize) -> bool {
+        if self
+            .fast_paths
+            .is_some_and(|fp| !fp.enabled(FastPath::ShuffleColumnEncoding))
+        {
+            return false;
+        }
+        if goose_vector::wire_column_codec().is_none() {
+            return false;
+        }
         match self.exchange.wire_compression {
             crate::ShuffleWireCompression::Always => true,
+            crate::ShuffleWireCompression::Auto => self.is_remote_bucket(bucket),
             crate::ShuffleWireCompression::Never => false,
-            crate::ShuffleWireCompression::Auto => {
-                if matches!(self.exchange.partitioning, Partitioning::Broadcast) {
-                    self.exchange.target_addrs.len() > 1 || self.exchange.local_target_idx.is_none()
-                } else {
-                    let owner = self.exchange.bucket_owners[bucket] as usize;
-                    Some(owner) != self.exchange.local_target_idx
-                }
-            }
         }
+    }
+
+    fn should_compress_bucket(&self, _bucket: usize) -> bool {
+        // Under `Auto`, cross-host TCP relies on zero-trial lightweight column encoding and
+        // avoids outer whole-chunk LZ4; outer LZ4 runs only under `Always` (including
+        // object-store).
+        matches!(
+            self.exchange.wire_compression,
+            crate::ShuffleWireCompression::Always
+        )
     }
 
     fn emit_frame(
@@ -514,6 +557,9 @@ impl StreamingShuffle<'_> {
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,
+            col_selector: column_codec::StickyColumnSelector::default(),
+            col_hints: Vec::new(),
+            col_reports: Vec::new(),
             chunks: (0..self.num_buckets).map(|_| Chunk::default()).collect(),
             charge: MemoryReservation::new(Some(self.pool.clone()), "Shuffle writer"),
         }

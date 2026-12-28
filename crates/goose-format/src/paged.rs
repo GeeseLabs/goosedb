@@ -30,6 +30,7 @@ mod pfor;
 mod pruning;
 mod snappy;
 mod variant;
+mod wire_codec;
 mod zstd_dict;
 
 use exn::Result;
@@ -60,6 +61,7 @@ pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
 pub use self::pruning::page_pruned_by_predicates;
+pub use self::wire_codec::FormatWireColumnCodec;
 use super::stripe;
 use super::stripe::BlockSpan;
 use crate::IoError;

@@ -265,7 +265,7 @@ where
         return Ok(batch_compressed_bytes);
     }
 
-    if total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES {
+    if total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES || GooseFrame::is_column_encoded(frame) {
         let mut batch_bytes = 0u64;
         for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
             let crc = crc32fast::hash(slice);
@@ -346,7 +346,8 @@ where
     frame.clear();
     GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
     let total_uncompressed = frame.len();
-    let needed = if mode == CompressionMode::Adaptive && total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES
+    let needed = if mode == CompressionMode::Adaptive
+        && (total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES || GooseFrame::is_column_encoded(&frame))
     {
         frame.capacity()
     } else {

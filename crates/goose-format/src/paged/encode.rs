@@ -42,7 +42,6 @@ use super::alp::try_encode_alp_f64_body;
 use super::bitpack::bit_width_u64;
 use super::bitpack::compress_page;
 use super::bitpack::encode_null_header;
-use super::bitpack::pack_u64_lanes;
 use super::encode_bytes::encode_dict_codes_body;
 use super::encode_bytes::write_bytes_column;
 use super::fastlanes::FL_BLOCK;
@@ -54,6 +53,7 @@ use super::int_like::IntLikeKind;
 use super::int_like::encode_i64_delta_body;
 use super::int_like::encode_i64_for_body;
 use super::int_like::encode_i64_rle_body;
+use super::int_like::encode_u64_for_body;
 use super::pfor::encode_pfor_body;
 use crate::IoError;
 use crate::catalog::EncoderProfile;
@@ -1043,22 +1043,7 @@ pub fn write_u64_column(
             (PageEncoding::Plain, page_codec)
         } else {
             // FOR bitpack in unsigned domain.
-            let (pmin, pmax) = bounds.unwrap();
-            let bw = bit_width_u64(pmax - pmin);
-            raw.extend_from_slice(&pmin.to_le_bytes());
-            raw.push(bw);
-            let deltas: Vec<u64> = slice
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    if nulls.is_none_or(|b| b.is_set(page_start + i)) {
-                        v - pmin
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            pack_u64_lanes(&deltas, bw, &mut raw);
+            encode_u64_for_body(slice, nulls, page_start, &mut raw);
             (PageEncoding::ForBitPack, page_codec)
         };
         sink.push(

@@ -75,7 +75,7 @@ use crate::fsst::eval_fsst_prefix_page;
 use crate::fsst::literal_like_prefix;
 use crate::skip_index::predicates_reject_nulls;
 
-fn check_packed_bytes(
+pub(super) fn check_packed_bytes(
     body_len: usize,
     header_len: usize,
     count: usize,
@@ -98,7 +98,10 @@ fn check_packed_bytes(
 
 /// Splits a `ForBitPack` body into `(min_v, bw, packed deltas)` after checking that the deltas
 /// of `num_rows` rows are present.
-fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), IoError> {
+pub(super) fn for_bitpack_header(
+    body: &[u8],
+    num_rows: usize,
+) -> Result<(i64, u8, &[u8]), IoError> {
     if body.len() < 9 {
         exn::bail!(IoError::data_corruption("Truncated FOR page header"));
     }
@@ -113,11 +116,11 @@ fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), 
 
 /// `ForBitPack` values `min_v + delta` of every row, or only of `rows`, decoded straight into
 /// the output buffer.
-struct ForBitPackValues<'a> {
-    min_v: i64,
-    bw: u8,
-    packed: &'a [u8],
-    rows: Option<&'a [u32]>,
+pub(super) struct ForBitPackValues<'a> {
+    pub(super) min_v: i64,
+    pub(super) bw: u8,
+    pub(super) packed: &'a [u8],
+    pub(super) rows: Option<&'a [u32]>,
 }
 
 impl IntLikeFill for ForBitPackValues<'_> {
@@ -158,15 +161,23 @@ fn decode_i64_for_to_vec(
     Ok(())
 }
 
-fn decode_i64_delta_to_vec(
+pub(super) fn decode_i64_delta_to_vec(
     body: &[u8],
     num_rows: usize,
     tmp: &mut Vec<u64>,
     out: &mut Vec<i64>,
-) -> Result<(), IoError> {
+) -> Result<usize, IoError> {
     out.clear();
     if num_rows == 0 {
-        return Ok(());
+        if body.len() < 9 {
+            exn::bail!(IoError::data_corruption(
+                "Truncated empty Delta page header"
+            ));
+        }
+        if body[8] != 0 {
+            exn::bail!(IoError::data_corruption("Invalid empty Delta bit width"));
+        }
+        return Ok(9);
     }
     if body.len() < 9 {
         exn::bail!(IoError::data_corruption("Truncated Delta page header"));
@@ -177,7 +188,8 @@ fn decode_i64_delta_to_vec(
         exn::bail!(IoError::data_corruption("Invalid Delta bit width"));
     }
     check_packed_bytes(body.len(), 9, num_rows - 1, bw)?;
-    unpack_u64_lanes(&body[9..], num_rows - 1, bw, tmp);
+    let consumed = 9 + ((num_rows - 1) * usize::from(bw)).div_ceil(8);
+    unpack_u64_lanes(&body[9..consumed], num_rows - 1, bw, tmp);
     out.reserve(num_rows);
     out.push(first);
     let mut cur = first;
@@ -185,15 +197,15 @@ fn decode_i64_delta_to_vec(
         cur = cur.wrapping_add(zigzag_decode(z));
         cur
     }));
-    Ok(())
+    Ok(consumed)
 }
 
-fn decode_i64_rle_to_vec(
+pub(super) fn decode_i64_rle_to_vec(
     body: &[u8],
     num_rows: usize,
     tmp: &mut Vec<u64>,
     out: &mut Vec<i64>,
-) -> Result<(), IoError> {
+) -> Result<usize, IoError> {
     out.clear();
     if body.len() < 4 {
         exn::bail!(IoError::data_corruption("Truncated RLE page header"));
@@ -203,7 +215,7 @@ fn decode_i64_rle_to_vec(
         if num_rows != 0 {
             exn::bail!(IoError::data_corruption("Zero RLE runs for non-empty page"));
         }
-        return Ok(());
+        return Ok(4);
     }
     if nruns > num_rows {
         exn::bail!(IoError::data_corruption(
@@ -232,7 +244,7 @@ fn decode_i64_rle_to_vec(
     if out.len() != num_rows {
         exn::bail!(IoError::data_corruption("RLE decoded row count mismatch"));
     }
-    Ok(())
+    Ok(pos)
 }
 
 pub struct PageDecodeScratch {
