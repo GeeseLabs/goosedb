@@ -110,9 +110,15 @@ impl SpillWorkspace {
         max_slots: usize,
         data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
     ) -> Arc<Self> {
+        let effective_slots =
+            if data_pool_active.is_some() && max_slots == core::DEFAULT_SPILL_SLOTS {
+                core::adaptive_spill_slots()
+            } else {
+                max_slots
+            };
         Arc::new(Self {
             inner: Mutex::new(WorkspaceInner {
-                core: core::SpillWorkspaceCore::new(total_bytes, max_slots),
+                core: core::SpillWorkspaceCore::new(total_bytes, effective_slots),
                 outcomes: BTreeMap::new(),
             }),
             cv: Condvar::new(),
@@ -147,6 +153,16 @@ impl SpillWorkspace {
 
     pub fn total_bytes(&self) -> usize {
         self.lock().core.total_bytes()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn max_slots(&self) -> usize {
+        self.lock().core.max_slots()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn adaptive_slots() -> usize {
+        core::adaptive_spill_slots()
     }
 
     pub fn writer_bytes(&self) -> usize {

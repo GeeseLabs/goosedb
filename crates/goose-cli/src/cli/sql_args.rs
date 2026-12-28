@@ -516,7 +516,7 @@ pub struct SqlArgs {
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
     #[arg(long, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
-    /// Writer identity for remote Iceberg mutations and maintenance: adhoc (default), override,
+    /// Writer identity for remote table mutations and maintenance: adhoc (default), override,
     /// or managed:<owner>. Requires --connect.
     #[arg(
         long,

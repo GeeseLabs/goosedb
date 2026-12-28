@@ -43,6 +43,7 @@ pub use partition_sort::PackedCol;
 use partition_sort::PackedOrder;
 use partition_sort::order_partition;
 pub use prefilter::RankPrefix;
+pub use prefilter::RankPrefixState;
 use prefilter::competing_partition_keys;
 pub use prefilter::concat_workspace_bytes;
 pub use prefilter::flatten_workspace_bytes;

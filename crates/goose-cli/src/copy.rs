@@ -501,10 +501,26 @@ async fn run_copy_to_table(
             return crate::sql::run_sql_with_upload(sql, None, None).await;
         }
 
+        let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
+        let (upload_src, fmt) = if args.source == "-" {
+            let staged = stdin_sniff::stage_stdin_data(
+                args.from_format.map(CopyFormat::to_input_format),
+                None,
+            )?;
+            let detected_fmt = explicit_fmt
+                .unwrap_or_else(|| staged.format.label())
+                .to_owned();
+            let staged_path = staged.path().to_string_lossy().into_owned();
+            _staged_stdin = Some(staged);
+            (staged_path, detected_fmt)
+        } else {
+            (args.source.clone(), fmt)
+        };
+
         let tail = build_select_sql("__goose_upload", args.filter.as_deref(), args.limit)?;
         let sql = SqlArgs {
             command: Some(format!("{prefix} {tail}")),
-            inputs: vec![format!("__goose_upload={}", args.source)],
+            inputs: vec![format!("__goose_upload={upload_src}")],
             options: SqlOptions {
                 remote: args.remote,
                 workspace: args.workspace,

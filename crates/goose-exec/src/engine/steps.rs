@@ -210,7 +210,7 @@ pub enum DriverSink<'a> {
     WindowInput(
         SpillableBatchBuffer,
         Arc<OperatorMetrics>,
-        Option<crate::operators::window::RankPrefix>,
+        Option<crate::operators::window::RankPrefixState>,
     ),
     HashAgg(AggregateSink),
     FusedPrimitives(crate::primitives::pipeline::FusedAggSink),

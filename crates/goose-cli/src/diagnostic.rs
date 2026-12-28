@@ -143,6 +143,9 @@ pub(crate) fn classify_agent_error(
     message: &str,
     has_location: bool,
 ) -> (&'static str, Option<&'static str>) {
+    if message.starts_with("Piped stdin is empty") {
+        return (code.as_str(), Some(crate::stdin_sniff::EMPTY_STDIN_HINT));
+    }
     if matches!(
         code,
         ErrorCode::InvalidSql | ErrorCode::AccessDenied | ErrorCode::AuthRequired

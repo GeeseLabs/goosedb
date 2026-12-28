@@ -545,6 +545,7 @@ pub(crate) async fn run_sql_with_upload(
     }
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
+    let mut empty_stdin_bytes: Option<usize> = None;
     let mut piped_sql_prefix: Option<Vec<u8>> = None;
     let mut stdin_hint: Option<String> = None;
     let mut warehouse = settings.catalog;
@@ -617,17 +618,25 @@ pub(crate) async fn run_sql_with_upload(
             && stdin_sniff::sql_references_stdin_alias(sql_text)
             && (!stdin_sniff::workspace_has_relation(&spec, "_")
                 || !stdin_sniff::workspace_has_relation(&spec, "stdin"))
-            && let Some(staged) =
-                stdin_sniff::stage_stdin_data_if_present(args.input_format, settings.memory_limit)?
         {
-            if posture != WorkspacePosture::TrustedHost {
-                exn::bail!(CliError::new(
-                    goose_ir::ErrorCode::AccessDenied,
-                    "Untrusted workspaces cannot use stdin",
-                ));
+            match stdin_sniff::stage_stdin_data_with_status(
+                args.input_format,
+                settings.memory_limit,
+            )? {
+                stdin_sniff::StdinStageOutcome::Staged(staged) => {
+                    if posture != WorkspacePosture::TrustedHost {
+                        exn::bail!(CliError::new(
+                            goose_ir::ErrorCode::AccessDenied,
+                            "Untrusted workspaces cannot use stdin",
+                        ));
+                    }
+                    stdin_sniff::bind_stdin_views(&mut spec, &staged.source_sql);
+                    _staged_stdin = Some(staged);
+                }
+                stdin_sniff::StdinStageOutcome::Empty { byte_len } => {
+                    empty_stdin_bytes = Some(byte_len);
+                }
             }
-            stdin_sniff::bind_stdin_views(&mut spec, &staged.source_sql);
-            _staged_stdin = Some(staged);
         }
     } else if !stdin_is_tty && args.explore_target.is_none() && stdin_inputs == 0 {
         match stdin_sniff::sniff_bare_stdin(args.input_format, settings.memory_limit)? {
@@ -675,6 +684,7 @@ pub(crate) async fn run_sql_with_upload(
         spec,
         script,
         sql_from_stdin,
+        empty_stdin_bytes,
         piped_sql_prefix,
         stdin_hint,
         source_name,
@@ -767,6 +777,7 @@ struct LocalSqlConfig {
     spec: WorkspaceSpec,
     script: Option<String>,
     sql_from_stdin: bool,
+    empty_stdin_bytes: Option<usize>,
     piped_sql_prefix: Option<Vec<u8>>,
     stdin_hint: Option<String>,
     source_name: String,
@@ -850,7 +861,10 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                             &mut out,
                             Some(&mut interrupt),
                         ))
-                        .map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
+                        .map_err(|e| {
+                            let enriched = CliError::enrich_empty_stdin(e, cfg.empty_stdin_bytes);
+                            CliError::at_source(enriched, &script, range, &cfg.source_name)
+                        })?;
                     local.invalidate_catalog();
                     out.flush().map_err(repl::output_error)?;
                     cfg.mode.report_time(elapsed)?;
@@ -886,8 +900,10 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     )
                     .map_err(|error| CliError::internal(error.to_string()))?;
                 }
-                let result =
-                    result.map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
+                let result = result.map_err(|e| {
+                    let enriched = CliError::enrich_empty_stdin(e, cfg.empty_stdin_bytes);
+                    CliError::at_source(enriched, &script, range, &cfg.source_name)
+                })?;
                 if let Some(path) = env_capture
                     .as_ref()
                     .filter(|_| global.env_var("GOOSE_PROFILE_SAVE_SQL").as_deref() == Some("1"))

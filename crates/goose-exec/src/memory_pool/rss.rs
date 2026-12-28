@@ -37,6 +37,9 @@ const RSS_PRESSURE_SAMPLE_INTERVAL_NS: u64 = 5_000_000;
 /// Minimum cooldown between steady-state process-wide allocator dirty-page purges
 /// (`thread.tcache.flush` + `arena.4096.purge`) when no significant memory was released.
 const RSS_PURGE_COOLDOWN_NS: u64 = 500_000_000;
+/// Faster cooldown (`50 ms`) for proactive dirty-page purges when an explicit query
+/// `memory_limit` is active and RSS exceeds `1.25x limit_bytes`.
+const RSS_QUERY_LIMIT_PURGE_COOLDOWN_NS: u64 = 50_000_000;
 /// Minimum cumulative root-pool release stride (`1 MiB`) for advancing `release_epoch` on
 /// small pools/containers.
 const RSS_RELEASE_EPOCH_MIN_BYTES: usize = 1 << 20;
@@ -147,10 +150,12 @@ impl MemoryPool {
         // Releasing memory cannot increase RSS; only bypass the sample cache when the cached
         // reading would otherwise reject and a post-sample release may have reclaimed space.
         let release_invalidated = cached_breaches && release_epoch > sampled_epoch;
+        let query_purge_threshold = self.limit_bytes.saturating_add(self.limit_bytes / 4);
+        let warm_threshold = query_purge_threshold.min(redline) / 4 * 3;
         let sample_interval_ns = if last_ns == UNSET_NS || release_invalidated {
             0
         } else if !cached_breaches {
-            if cached_rss < redline / 4 * 3 {
+            if cached_rss < warm_threshold {
                 RSS_HEALTHY_SAMPLE_INTERVAL_NS
             } else {
                 RSS_WARM_SAMPLE_INTERVAL_NS
@@ -184,11 +189,14 @@ impl MemoryPool {
             // When an explicit query `memory_limit` is smaller than the host redline (e.g.
             // `2 GiB` on a 128 GiB machine), freed spill/hash-table pages can linger in allocator
             // arenas and inflate `VmHWM` past `1.5x memory_limit`. Proactively return dirty pages
-            // to the OS once RSS crosses `1.25x memory_limit` without rejecting the query.
-            let query_purge_threshold = self.limit_bytes.saturating_add(self.limit_bytes / 4);
+            // to the OS once RSS crosses `1.25x memory_limit` on a tight `50 ms` cooldown without
+            // rejecting the query.
             if query_purge_threshold < redline
                 && rss > query_purge_threshold
-                && ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS)
+                && ctx.purge_allocator_dirty_pages_with_cooldown(
+                    now_ns,
+                    RSS_QUERY_LIMIT_PURGE_COOLDOWN_NS,
+                )
                 && let Some(after_purge) = ctx.process_rss_bytes()
             {
                 self.rss_sample.record_sample(after_purge, release_epoch);

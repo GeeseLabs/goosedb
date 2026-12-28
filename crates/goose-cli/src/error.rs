@@ -189,6 +189,31 @@ impl CliError {
         err.raise(result)
     }
 
+    /// Replaces a generic `Table '_' not found` / `Table 'stdin' not found` error with a clear
+    /// empty-stdin diagnostic whenever non-TTY stdin was inspected and found to have zero data.
+    pub(crate) fn enrich_empty_stdin(
+        err: Exn<Self>,
+        empty_stdin_bytes: Option<usize>,
+    ) -> Exn<Self> {
+        let Some(byte_len) = empty_stdin_bytes else {
+            return err;
+        };
+        if err.code != ErrorCode::TableNotFound {
+            return err;
+        }
+        let Some(alias) = missing_stdin_table_alias(&err.message) else {
+            return err;
+        };
+        let msg = crate::stdin_sniff::empty_stdin_message(alias, byte_len);
+        let mut result = (*err).clone();
+        result.code = ErrorCode::InvalidSql;
+        result.message.clone_from(&msg);
+        if let Some(diag) = result.sql.as_deref_mut() {
+            diag.message = msg;
+        }
+        err.raise(result)
+    }
+
     pub fn from_control(err: Exn<ControlError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
@@ -238,6 +263,27 @@ impl CliError {
             _ => ErrorCode::Transport,
         };
         Self::new(code, message)
+    }
+}
+
+fn missing_stdin_table_alias(message: &str) -> Option<&'static str> {
+    let trimmed = message.trim_start();
+    let rest = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .map_or(trimmed, |(_, tail)| tail);
+    let rest = rest.strip_prefix("Table '")?;
+    let (raw_name, _) = rest.split_once("' not found")?;
+    let unquoted = raw_name
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw_name);
+    if unquoted == "_" {
+        Some("_")
+    } else if unquoted.eq_ignore_ascii_case("stdin") {
+        Some("stdin")
+    } else {
+        None
     }
 }
 
