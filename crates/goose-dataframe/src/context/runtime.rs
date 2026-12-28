@@ -42,6 +42,7 @@ use goose_ir::Schema;
 use goose_sql::ContextStatement;
 pub(in crate::context) use iceberg_target::IcebergTargetMode;
 pub(in crate::context) use iceberg_target::ResolvedIcebergTarget;
+pub(in crate::context) use mounts::MetadataScanKind;
 pub use mounts::MountedTable;
 pub use workspace::RemoteView;
 pub(crate) use workspace::ResolvedRemoteSources;

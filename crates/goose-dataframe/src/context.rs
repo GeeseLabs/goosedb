@@ -359,6 +359,16 @@ impl SessionContext {
         })
     }
 
+    pub(in crate::context) fn visible_in_mount(
+        &self,
+        mount: &goose_io::mounts::MountSpec,
+        name: &str,
+    ) -> bool {
+        self.catalog_filter
+            .as_ref()
+            .is_none_or(|filter| filter(name, Some(&mount.alias), None, false))
+    }
+
     fn visible_mount(&self, mount: &goose_io::mounts::MountSpec) -> bool {
         self.catalog_filter.as_ref().is_none_or(|filter| {
             filter(&mount.alias, Some(&mount.alias), Some(&mount.source), false)

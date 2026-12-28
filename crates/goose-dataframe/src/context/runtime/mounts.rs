@@ -42,6 +42,13 @@ pub struct MountedTable {
     pub credentials: StorageCredentials,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::context) enum MetadataScanKind {
+    RelationsOnly,
+    ViewsOnly,
+    WithSchemas,
+}
+
 impl SessionContext {
     pub(crate) fn mounted_table(
         &self,
@@ -422,7 +429,7 @@ impl SessionContext {
     }
 
     pub(crate) fn catalog_metadata(&self) -> crate::internal::CatalogMetadata {
-        self.catalog_metadata_scoped(None, None, true)
+        self.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)
             .expect("unscoped catalog_metadata skips unavailable mounts")
     }
 
@@ -430,17 +437,24 @@ impl SessionContext {
         &self,
         catalog_filter: Option<&str>,
         schema_filter: Option<&str>,
-        include_schemas: bool,
+        kind: MetadataScanKind,
     ) -> exn::Result<crate::internal::CatalogMetadata, crate::DataFrameError> {
         let _context = self.enter_context();
+        let include_tables = kind != MetadataScanKind::ViewsOnly;
+        let include_schemas = kind == MetadataScanKind::WithSchemas;
         let mut metadata = crate::internal::CatalogMetadata::default();
-        let mut registered = self.registered_catalog();
-        registered.retain(|name, source| {
-            self.visible_table(name)
-                && self
-                    .check_registered_source_policy(name, source.as_ref())
-                    .is_ok()
-        });
+        let mut registered = if include_tables {
+            let mut registered = self.registered_catalog();
+            registered.retain(|name, source| {
+                self.visible_table(name)
+                    && self
+                        .check_registered_source_policy(name, source.as_ref())
+                        .is_ok()
+            });
+            registered
+        } else {
+            Default::default()
+        };
         for mount in self
             .runtime
             .mounts
@@ -448,104 +462,151 @@ impl SessionContext {
             .filter(|m| self.visible_mount(m) && catalog_filter.is_none_or(|c| m.alias == c))
         {
             metadata.databases.push(mount.alias.clone());
-            let mut seen = BTreeSet::new();
-            let namespaces: Vec<Option<String>> = match (catalog_filter, schema_filter) {
-                (Some(_), Some(ns)) => match mount.kind {
-                    MountKind::Iceberg | MountKind::IcebergRest => {
-                        vec![Some(ns.replace('.', "\x1f"))]
-                    }
-                    MountKind::Sample if mount.sample().is_none() => {
-                        if SampleDataset::parse(ns).is_ok() {
-                            vec![Some(ns.to_owned())]
-                        } else {
-                            Vec::new()
+            if include_tables {
+                let mut seen = BTreeSet::new();
+                let namespaces: Vec<Option<String>> = match (catalog_filter, schema_filter) {
+                    (Some(_), Some(ns)) => match mount.kind {
+                        MountKind::Iceberg | MountKind::IcebergRest => {
+                            if ns.split('.').any(str::is_empty) {
+                                Vec::new()
+                            } else {
+                                vec![Some(ns.replace('.', "\x1f"))]
+                            }
                         }
-                    }
-                    MountKind::Directory if !ns.is_empty() && ns != "default" => {
-                        vec![Some(ns.to_owned())]
-                    }
+                        MountKind::Sample if mount.sample().is_none() => {
+                            if SampleDataset::parse(ns).is_ok() {
+                                vec![Some(ns.to_owned())]
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        MountKind::Directory if !ns.is_empty() && ns != "default" => {
+                            vec![Some(ns.to_owned())]
+                        }
+                        _ => self
+                            .metadata_namespaces(mount)
+                            .map(|n| n.map(str::to_owned))
+                            .collect(),
+                    },
                     _ => self
                         .metadata_namespaces(mount)
                         .map(|n| n.map(str::to_owned))
                         .collect(),
-                },
-                _ => self
-                    .metadata_namespaces(mount)
-                    .map(|n| n.map(str::to_owned))
-                    .collect(),
-            };
-            for active in namespaces {
-                let active = active.as_deref();
-                let tables = match self.list_mounted_tables(&mount.alias, active) {
-                    Ok(tables) => tables,
-                    Err(err) if schema_filter.is_some() && err.code == ErrorCode::TableNotFound => {
-                        continue;
-                    }
-                    Err(err) if catalog_filter.is_some() => {
-                        return Err(crate::DataFrameError::from_io(err));
-                    }
-                    Err(_) => continue,
                 };
-                for (table, namespace) in tables {
-                    let namespace =
-                        (matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
-                            || active.is_some()
-                            || namespace != "default")
-                            .then_some(namespace.as_str());
-                    let mut parts = vec![mount.alias.clone()];
-                    if let Some(ns) = namespace {
-                        let separator = if mount.kind == MountKind::Directory {
-                            '.'
-                        } else {
-                            '\x1f'
+                for active in namespaces {
+                    let active = active.as_deref();
+                    let tables = match self.list_mounted_tables(&mount.alias, active) {
+                        Ok(tables) => tables,
+                        Err(err)
+                            if schema_filter.is_some() && err.code == ErrorCode::TableNotFound =>
+                        {
+                            continue;
+                        }
+                        Err(err) if catalog_filter.is_some() => {
+                            return Err(crate::DataFrameError::from_io(err));
+                        }
+                        Err(_) => continue,
+                    };
+                    for (table, namespace) in tables {
+                        let namespace =
+                            (matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
+                                || active.is_some()
+                                || namespace != "default")
+                                .then_some(namespace.as_str());
+                        let mut parts = vec![mount.alias.clone()];
+                        if let Some(ns) = namespace {
+                            let separator = if mount.kind == MountKind::Directory {
+                                '.'
+                            } else {
+                                '\x1f'
+                            };
+                            parts.extend(ns.split(separator).map(str::to_owned));
+                        }
+                        parts.push(table.clone());
+                        let full = parts.join(".");
+                        let relative = parts[1..].join(".");
+                        if !include_schemas && mount.kind != MountKind::Directory {
+                            for key in [&full, &relative, &table] {
+                                if self.sink_mount(key).as_deref() == Some(mount.alias.as_str()) {
+                                    registered.remove(key);
+                                }
+                            }
+                            metadata.tables.insert(parts, goose_ir::Schema::empty());
+                            continue;
+                        }
+                        let Ok(Some(resolved)) =
+                            self.inspect_mount_table(&mount.alias, namespace, &table, &full)
+                        else {
+                            continue;
                         };
-                        parts.extend(ns.split(separator).map(str::to_owned));
-                    }
-                    parts.push(table.clone());
-                    let full = parts.join(".");
-                    let relative = parts[1..].join(".");
-                    if !include_schemas && mount.kind != MountKind::Directory {
                         for key in [&full, &relative, &table] {
-                            if self.sink_mount(key).as_deref() == Some(mount.alias.as_str()) {
+                            if self.registration_matches_mount(key, &mount.alias, &resolved) {
                                 registered.remove(key);
                             }
                         }
-                        metadata.tables.insert(parts, goose_ir::Schema::empty());
-                        continue;
-                    }
-                    let Ok(Some(resolved)) =
-                        self.inspect_mount_table(&mount.alias, namespace, &table, &full)
-                    else {
-                        continue;
-                    };
-                    for key in [&full, &relative, &table] {
-                        if self.registration_matches_mount(key, &mount.alias, &resolved) {
-                            registered.remove(key);
+                        if mount.kind == MountKind::Directory
+                            && let Some(path) = relative_location(&mount.source, &resolved.location)
+                            && !seen.insert(path)
+                        {
+                            continue;
                         }
+                        metadata
+                            .tables
+                            .insert(parts, resolved.source.schema().clone());
                     }
-                    if mount.kind == MountKind::Directory
-                        && let Some(path) = relative_location(&mount.source, &resolved.location)
-                        && !seen.insert(path)
-                    {
-                        continue;
-                    }
-                    metadata
-                        .tables
-                        .insert(parts, resolved.source.schema().clone());
                 }
+            }
+            let ns_filter = schema_filter.map(|s| s.replace('.', "\x1f"));
+            let views = match self.catalog_views(&mount.alias, ns_filter.as_deref()) {
+                Ok(views) => views,
+                Err(err) if schema_filter.is_some() && err.code == ErrorCode::TableNotFound => {
+                    Vec::new()
+                }
+                Err(err) if !include_tables && catalog_filter.is_some() => return Err(err),
+                Err(_) => Vec::new(),
+            };
+            for (view_name, ns) in views {
+                if ns.is_empty() {
+                    continue;
+                }
+                let mut parts = vec![mount.alias.clone()];
+                parts.extend(ns.split('\x1f').map(str::to_owned));
+                parts.push(view_name.clone());
+                if metadata.tables.contains_key(&parts) {
+                    continue;
+                }
+                if !include_schemas {
+                    metadata.views.insert(parts.clone());
+                    metadata.tables.insert(parts, goose_ir::Schema::empty());
+                    continue;
+                }
+                let full = parts.join(".");
+                let schema =
+                    match self.resolve_catalog_view_plan(mount, Some(&ns), &view_name, &full) {
+                        Ok(Some(plan)) => plan.schema(),
+                        Ok(None) => continue,
+                        Err(err) if err.code == ErrorCode::AccessDenied => continue,
+                        Err(_) => goose_ir::Schema::empty(),
+                    };
+                metadata.views.insert(parts.clone());
+                metadata.tables.insert(parts, schema);
             }
         }
         if catalog_filter.is_none_or(|c| c == "memory") {
-            for (name, source) in registered {
-                if catalog_filter == Some("memory") && !self.is_memory_catalog_table(&name) {
-                    continue;
+            if include_tables {
+                for (name, source) in registered {
+                    if catalog_filter == Some("memory") && !self.is_memory_catalog_table(&name) {
+                        continue;
+                    }
+                    metadata.tables.insert(vec![name], source.schema().clone());
                 }
-                metadata.tables.insert(vec![name], source.schema().clone());
             }
             for (name, schema) in self.views().filter(|(name, _)| {
                 self.visible_table(name) && self.check_view_sources_policy(name).is_ok()
             }) {
-                metadata.tables.insert(vec![name.clone()], schema.clone());
+                let parts = vec![name.clone()];
+                metadata.views.insert(parts.clone());
+                metadata.tables.insert(parts, schema.clone());
             }
         }
         Ok(metadata)
