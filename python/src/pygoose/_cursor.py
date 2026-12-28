@@ -14,9 +14,46 @@
 
 """Row-oriented cursor for DB-API consumers."""
 
+from collections.abc import Mapping
 from itertools import islice
 
 from ._ffi import GooseError
+from ._params import _ParameterDataValueError, prepare, statements
+from .dbapi import DataError, ProgrammingError
+
+
+def _validate_operation(connection, operation):
+    if not isinstance(operation, str):
+        raise ProgrammingError("operation must be a SQL string")
+    if "\x00" in operation:
+        raise ProgrammingError("SQL cannot contain NUL")
+    try:
+        operation.encode("utf-8")
+    except UnicodeError as exc:
+        raise DataError(str(exc)) from exc
+    if (
+        type(connection).__module__ == "pygoose.compute"
+        and type(connection).__name__ == "FlockSession"
+        and not operation.strip()
+    ):
+        raise ProgrammingError("Expected a SQL statement")
+
+
+def _validate_parameters(connection, operation, parameters):
+    if parameters is None:
+        return
+    try:
+        if getattr(connection, "_compute", None) and len(statements(operation)) > 1:
+            raise ValueError("Pass parameters to one statement at a time with remote catalogs")
+        _, prepared = prepare(operation, parameters)
+        if prepared is not None:
+            for value in prepared.values():
+                if isinstance(value, str):
+                    value.encode("utf-8")
+    except (OverflowError, UnicodeError, _ParameterDataValueError) as exc:
+        raise DataError(str(exc)) from exc
+    except (TypeError, ValueError) as exc:
+        raise ProgrammingError(str(exc)) from exc
 
 
 class Cursor:
@@ -40,6 +77,8 @@ class Cursor:
             raise GooseError("Cursor is closed")
         self._release()
         self.description = None
+        _validate_operation(self.connection, operation)
+        _validate_parameters(self.connection, operation, parameters)
         result = self.connection.sql(operation, parameters)
         self.description = [(f.name, f.format, None, None, None, None, f.nullable)
                             for f in result.schema] or None
@@ -51,7 +90,16 @@ class Cursor:
             raise GooseError("Cursor is closed")
         self._release()
         self.description = None
-        for parameters in seq_of_parameters:
+        _validate_operation(self.connection, operation)
+        if isinstance(seq_of_parameters, (str, bytes, bytearray, memoryview, Mapping)):
+            raise ProgrammingError("seq_of_parameters must be a sequence or iterable of parameter sets")
+        try:
+            parameter_sets = iter(seq_of_parameters)
+        except TypeError as exc:
+            raise ProgrammingError(str(exc)) from exc
+        for parameters in parameter_sets:
+            if parameters is None:
+                raise ProgrammingError("params must be a mapping or positional sequence")
             self.execute(operation, parameters)
             for _ in self._rows:
                 pass

@@ -345,6 +345,8 @@ def _validate_positional_placeholders(sql: str, count: int) -> None:
         token = match.group()
         if token == ";":
             continue
+        if token == "?":
+            raise ValueError("Question-mark placeholder '?' is not supported; use '$1', '$2', ... instead")
         if token.startswith(":"):
             name = token[1:]
             if name.isdigit():
@@ -368,9 +370,13 @@ def _normalize_params(params: Any, *, sql: str | None = None) -> dict[str, Any]:
             if not isinstance(key, str) or not _PARAM_NAME_RE.fullmatch(key):
                 raise ValueError(f"Invalid parameter name: {key!r}")
             out[key] = value
-        if sql is not None and ":" in sql:
+        if sql is not None and (":" in sql or "?" in sql):
             for match in _tokens(sql):
                 token = match.group()
+                if token == "?":
+                    raise ValueError(
+                        "Question-mark placeholder '?' is not supported; use '$1', '$2', ... instead"
+                    )
                 if token.startswith(":"):
                     name = token[1:]
                     if name in out or name.isdigit():

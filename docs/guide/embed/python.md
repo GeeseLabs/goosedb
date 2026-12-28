@@ -60,7 +60,7 @@ with pygoose.connect(
 ```
 
 - **Zero disk writes by default**: Omitting `scratch_dir` keeps all execution in memory. Setting `scratch_dir` isolates `<scratch_dir>/spill` and `<scratch_dir>/cache` for that connection.
-- **Parameter & DB-API 2.0 support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for PEP 249 methods (`execute`, `executemany`, `fetchone`, `fetchall`), and import `pygoose.dbapi` for PEP 249 constants and exception classes (`pygoose.GooseError` subclasses `pygoose.dbapi.DatabaseError`).
+- **Parameter & DB-API 2.0 support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Client-side parameter validation on `Session.sql`, `Session.submit`, and `Relation` raises `TypeError`, `ValueError`, or `OverflowError`, whereas PEP 249 cursors (`db.cursor()`) map parameter binding and range errors to `pygoose.dbapi.ProgrammingError` and `pygoose.dbapi.DataError`; engine, closed-handle, and coordinator errors raise `pygoose.GooseError` (a `pygoose.dbapi.DatabaseError` and `RuntimeError` subclass).
 - **Thread-safe control**: Another thread can poll `db.progress()` or call `db.cancel()` while a query is running.
 
 ## Lazy `Relation` Builder
