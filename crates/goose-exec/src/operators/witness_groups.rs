@@ -110,26 +110,28 @@ impl WitnessGroups {
         (*found == *key).then_some(extrema)
     }
 
-    pub(super) fn reserve(
+    pub(super) fn reserve_with_headroom(
         &mut self,
         entries: usize,
         limit: usize,
+        headroom: usize,
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
+        let old_bytes = self.slots.len().saturating_mul(size_of::<(i64, Extrema)>());
         let (slots, bytes) = Self::slots_for(entries)
             .and_then(|n| n.checked_mul(size_of::<(i64, Extrema)>()).map(|b| (n, b)))
             .filter(|(_, bytes)| charge.bytes().saturating_add(*bytes) <= limit)
             .ok_or_else(|| {
                 ExecError::memory_limit_exceeded("Candidate join index exceeds headroom")
             })?;
-        charge.try_grow(bytes)?;
+        charge.try_grow_with_headroom(bytes, headroom)?;
         let mut next = Self::allocate(slots).inspect_err(|_| charge.shrink(bytes))?;
         for (key, extrema) in self.slots.drain(..).filter(|(key, _)| *key != 0) {
             let pos = Self::position(&next, key);
             next[pos] = (key, extrema);
         }
         self.slots = next;
-        charge.shrink(charge.bytes() - bytes);
+        charge.shrink(old_bytes);
         Ok(())
     }
 
@@ -144,14 +146,25 @@ impl WitnessGroups {
         Ok(next)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn insert(
         &mut self,
         key: i64,
         budget: usize,
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
+        self.insert_with_headroom(key, budget, 0, charge)
+    }
+
+    pub(super) fn insert_with_headroom(
+        &mut self,
+        key: i64,
+        budget: usize,
+        headroom: usize,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
         if key != 0 && self.count >= self.slots.len() / 4 * 3 && self.get(&key).is_none() {
-            self.reserve(self.count + 1, budget, charge)?;
+            self.reserve_with_headroom(self.count + 1, budget, headroom, charge)?;
         }
         self.insert_reserved(key);
         Ok(())
@@ -196,7 +209,8 @@ pub(super) fn shard(key: i64) -> usize {
     (goose_ir::hash::hash_u64(key as u64) >> (64 - SHARDS.ilog2())) as usize
 }
 
-/// Small or spilled streams keep a single incrementally grown table.
+/// Small or spilled streams keep a single incrementally grown table; larger streams
+/// shard incrementally so each rehash only temporarily doubles one shard.
 pub struct Sharded(Vec<WitnessGroups>);
 
 impl Default for Sharded {
@@ -206,9 +220,33 @@ impl Default for Sharded {
 }
 
 impl Sharded {
+    /// Incremental table sized for `rows`: keeps one shard for tiny streams and `SHARDS`
+    /// lazily allocated shards for larger streams so single-shard rehashing avoids a
+    /// `1.5x` whole-index memory spike.
+    pub(super) fn for_incremental(rows: usize) -> Self {
+        if rows >= SHARDS * 64 {
+            Self((0..SHARDS).map(|_| WitnessGroups::default()).collect())
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Estimated steady-state bytes for a parallel `SHARDS`-way build over `rows`.
+    pub(super) fn estimated_bytes(rows: usize) -> usize {
+        if rows == 0 {
+            return 0;
+        }
+        let per_shard_rows = rows.div_ceil(SHARDS);
+        let per_shard_slots = WitnessGroups::slots_for(per_shard_rows).unwrap_or(usize::MAX);
+        SHARDS
+            .saturating_mul(per_shard_slots)
+            .saturating_mul(size_of::<(i64, Extrema)>())
+    }
+
     pub(super) fn build(
         buckets: &[[Vec<i64>; SHARDS]],
         budget: usize,
+        headroom: usize,
         charge: &mut MemoryReservation,
         check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
     ) -> exn::Result<Self, ExecError> {
@@ -226,7 +264,7 @@ impl Sharded {
                 "Candidate join index exceeds headroom"
             ));
         }
-        charge.try_grow(bytes)?;
+        charge.try_grow_with_headroom(bytes, headroom)?;
         let pool = MorselThreadPool::global();
         let shards = pool.map(SHARDS, pool.num_workers(), |i| {
             check()?;
@@ -241,9 +279,11 @@ impl Sharded {
             }
             Ok(group)
         });
-        Ok(Self(
-            shards.into_iter().collect::<exn::Result<_, ExecError>>()?,
-        ))
+        let shards = shards
+            .into_iter()
+            .collect::<exn::Result<Vec<_>, ExecError>>()
+            .inspect_err(|_| charge.shrink(bytes))?;
+        Ok(Self(shards))
     }
 
     #[inline]
@@ -251,13 +291,25 @@ impl Sharded {
         self.0[shard(*key) & (self.0.len() - 1)].get(key)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn insert(
         &mut self,
         key: i64,
         budget: usize,
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
-        self.0[0].insert(key, budget, charge)
+        self.insert_with_headroom(key, budget, 0, charge)
+    }
+
+    pub(super) fn insert_with_headroom(
+        &mut self,
+        key: i64,
+        budget: usize,
+        headroom: usize,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        let idx = shard(key) & (self.0.len() - 1);
+        self.0[idx].insert_with_headroom(key, budget, headroom, charge)
     }
 
     pub(super) fn len(&self) -> usize {

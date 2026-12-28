@@ -18,9 +18,6 @@
 
 version = 1
 
-[defaults]
-stage_execution_mode = "auto"
-
 [tables.call_center]
 format = "parquet"
 uri = "${GOOSE_BENCH_DATA_URI}/call_center"

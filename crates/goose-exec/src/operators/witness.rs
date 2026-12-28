@@ -45,6 +45,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::membership_budget;
+use crate::operators::hash_join::rf_memory_budget_from_pool;
 use crate::planner::WitnessSpec as Spec;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
@@ -125,6 +126,36 @@ pub fn admitted(spec: &Spec, has_spill: bool, memory_pool: Option<&Arc<MemoryPoo
     bytes <= pool.available_bytes() / 2
 }
 
+/// Upper bound on streaming witness-scan headroom reserved beside the candidate index.
+const MAX_WITNESS_SCAN_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
+
+/// Returns `(budget, min_pool_headroom)` for building a candidate extrema index in a
+/// bounded pool.
+///
+/// Reserves headroom for the streaming witness scan (capped at 64 MiB on large pools,
+/// scaling with `limit / 4` on smaller pools) plus the advisory Bloom filter built
+/// during witness observation, while keeping at least 1/4 of remaining free pool
+/// memory available for upstream and sibling operators.
+fn index_budget_and_headroom(
+    spec: &Spec,
+    rows: usize,
+    memory_pool: Option<&Arc<MemoryPool>>,
+) -> (usize, usize) {
+    let Some(pool) = memory_pool.filter(|p| p.is_bounded()) else {
+        return (usize::MAX, 0);
+    };
+    let available = pool.available_bytes();
+    let scan_headroom = (pool.limit_bytes() / 4).min(MAX_WITNESS_SCAN_HEADROOM_BYTES);
+    let filter_headroom = if spec.can_filter_scan {
+        BloomFilter::estimated_bytes(rows).min(rf_memory_budget_from_pool(Some(pool)))
+    } else {
+        0
+    };
+    let min_headroom = scan_headroom.saturating_add(filter_headroom);
+    let headroom = (available / 4).max(min_headroom);
+    (available.saturating_sub(headroom), min_headroom)
+}
+
 impl CandidateIndex {
     pub(crate) fn len(&self) -> usize {
         self.groups.len()
@@ -143,10 +174,11 @@ impl CandidateIndex {
             metrics,
             charge: MemoryReservation::new(memory_pool.cloned(), "Candidate join index"),
         };
-        // Leave headroom for the witness scan and any neighboring live state. A refusal
-        // resumes the ordinary join before its right input is opened.
-        let budget = memory_pool.map_or(usize::MAX, |p| p.available_bytes() / 4);
-        let result = index.build(batches, budget, check_cancelled);
+        // Leave headroom for the streaming witness scan, advisory Bloom filter, and
+        // neighboring live state. A refusal resumes the ordinary join before its right
+        // input is opened.
+        let (budget, headroom) = index_budget_and_headroom(&spec, batches.num_rows(), memory_pool);
+        let result = index.build(batches, budget, headroom, check_cancelled);
         match result {
             Ok(()) => Ok(Some(index)),
             Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
@@ -158,6 +190,7 @@ impl CandidateIndex {
         &mut self,
         batches: &BatchStream,
         budget: usize,
+        headroom: usize,
         check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
     ) -> exn::Result<(), ExecError> {
         let pool = MorselThreadPool::global();
@@ -173,10 +206,11 @@ impl CandidateIndex {
             .num_rows()
             .saturating_mul(2 * size_of::<i64>())
             .saturating_add(workers * SHARDS * (size_of::<Vec<i64>>() + 4 * size_of::<i64>()));
+        let estimated_sharded = Sharded::estimated_bytes(batches.num_rows());
         let mut temp = MemoryReservation::new(memory_pool.clone(), "Candidate radix scatter");
         if workers > 1
-            && scratch < budget
-            && temp.try_grow(scratch).is_ok()
+            && scratch.saturating_add(estimated_sharded) <= budget
+            && temp.try_grow_with_headroom(scratch, headroom).is_ok()
             && let Some(resident) = batches.memory_batches()
         {
             let buckets = pool
@@ -194,15 +228,33 @@ impl CandidateIndex {
                 })
                 .into_iter()
                 .collect::<exn::Result<Vec<_>, ExecError>>()?;
-            self.groups = Sharded::build(&buckets, budget, &mut self.charge, check)?;
-            return Ok(());
+            let sharded_budget = budget.saturating_sub(temp.bytes());
+            match Sharded::build(&buckets, sharded_budget, headroom, &mut self.charge, check) {
+                Ok(groups) => {
+                    self.groups = groups;
+                    return Ok(());
+                }
+                Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                    // Release scatter scratch and reset the index before retrying with
+                    // the zero-scratch incremental path rather than dropping the witness
+                    // index and its runtime filter.
+                    drop(buckets);
+                    drop(temp);
+                    self.groups = Sharded::default();
+                    self.charge.shrink(self.charge.bytes());
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            drop(temp);
         }
-        drop(temp);
+        self.groups = Sharded::for_incremental(batches.num_rows());
         batches.visit_batches(memory_pool.as_ref(), |b| {
             check()?;
             for row in b.active_indices() {
                 if let Some(key) = integer(b.column(column), row) {
-                    self.groups.insert(key, budget, &mut self.charge)?;
+                    self.groups
+                        .insert_with_headroom(key, budget, headroom, &mut self.charge)?;
                 }
             }
             Ok(())

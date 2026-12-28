@@ -2088,8 +2088,8 @@ fn candidate_join_respects_observed_rows_and_no_scratch_headroom() {
         let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();
         assert!(profile.contains("candidate extrema"), "{profile}");
     }
-    // Even when the actual row ratio is favorable, a high-NDV index can exhaust
-    // its share. The ordinary Grace build can reuse the captured candidates on disk.
+    // A 3,000-row index (~96 KiB) fits comfortably inside a 448 KiB pool alongside streaming
+    // witness scan and Bloom headroom without needlessly falling back to Grace spill.
     let config = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_batch_size(256)
@@ -2097,6 +2097,20 @@ fn candidate_join_respects_observed_rows_and_no_scratch_headroom() {
     let mut ctx = SessionContext::with_config(config).with_spill_dir(dir.path());
     register(&mut ctx, "probe", 3000);
     register(&mut ctx, "witness", 32_768);
+    let sql = "SELECT count(*) FROM probe p WHERE NOT EXISTS (SELECT 1 FROM witness w WHERE p.k=w.k AND p.v<w.v)";
+    assert_eq!(collect_formatted(&ctx, sql), vec![vec!["0"]]);
+    let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();
+    assert!(profile.contains("candidate extrema"), "{profile}");
+
+    // Even when the actual row ratio is favorable, a high-NDV index can still exhaust
+    // headroom. The ordinary Grace build then reuses the captured candidates on disk.
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_batch_size(256)
+        .with_memory_limit_bytes(Some(448 << 10));
+    let mut ctx = SessionContext::with_config(config).with_spill_dir(dir.path());
+    register(&mut ctx, "probe", 8000);
+    register(&mut ctx, "witness", 65_536);
     let sql = "SELECT count(*) FROM probe p WHERE NOT EXISTS (SELECT 1 FROM witness w WHERE p.k=w.k AND p.v<w.v)";
     assert_eq!(collect_formatted(&ctx, sql), vec![vec!["0"]]);
     let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();

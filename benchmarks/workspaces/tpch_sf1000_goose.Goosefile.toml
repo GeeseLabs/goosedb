@@ -18,9 +18,6 @@
 
 version = 1
 
-[defaults]
-stage_execution_mode = "auto"
-
 [tables.customer]
 format = "goose"
 uri = "${GOOSE_BENCH_DATA_URI}/customer.goose"
