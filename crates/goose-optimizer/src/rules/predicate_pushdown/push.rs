@@ -1088,6 +1088,27 @@ pub(super) fn push_filter_through(
             }
 
             if !pushed_any {
+                if allow_inverse
+                    && join_type == JoinType::Left
+                    && let Some(new_ctes) = super::outer_semi::try_derive_outer_disjunctive_semi(
+                        &mut input,
+                        &keep_above,
+                        definitions,
+                        analysis,
+                        scope,
+                    )
+                {
+                    let filtered = wrap_filter(input, keep_above);
+                    let data = if new_ctes.is_empty() {
+                        filtered
+                    } else {
+                        LogicalPlan::WithCtes {
+                            ctes: new_ctes,
+                            body: Box::new(filtered),
+                        }
+                    };
+                    return Ok((Transformed::yes(data), None));
+                }
                 return Ok((
                     Transformed::no(LogicalPlan::Filter {
                         input: Box::new(input),
@@ -1102,6 +1123,28 @@ pub(super) fn push_filter_through(
             }
             push_child_filter_tracked(left, push_left, analysis);
             push_child_filter_tracked(right, push_right, analysis);
+            if allow_inverse
+                && join_type == JoinType::Left
+                && !keep_above.is_empty()
+                && let Some(new_ctes) = super::outer_semi::try_derive_outer_disjunctive_semi(
+                    &mut input,
+                    &keep_above,
+                    definitions,
+                    analysis,
+                    scope,
+                )
+            {
+                let filtered = wrap_filter(input, keep_above);
+                let data = if new_ctes.is_empty() {
+                    filtered
+                } else {
+                    LogicalPlan::WithCtes {
+                        ctes: new_ctes,
+                        body: Box::new(filtered),
+                    }
+                };
+                return Ok((Transformed::yes(data), None));
+            }
             Ok((Transformed::yes(wrap_filter(input, keep_above)), None))
         }
         LogicalPlan::Sort {

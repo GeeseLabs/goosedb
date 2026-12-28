@@ -2728,3 +2728,82 @@ fn mixed_identity_or_extraction_converges_on_second_pass() {
         "second pass must converge with changed=false"
     );
 }
+
+#[test]
+fn outer_disjunctive_semi_derives_cte_shared_filter_below_group_by_and_guards_soundness() {
+    let agg_arm = |tbl: &str, k: &str, v: &str, qty_alias: &str| {
+        let s = scan(tbl, &[k, v]);
+        let g = col(k);
+        let sum_v = goose_ir::sum(col(v));
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(s),
+            group_exprs: vec![g.clone()],
+            aggr_exprs: vec![sum_v.clone()],
+            grouping_sets: vec![],
+            default_groups: vec![],
+            schema: Schema::new(vec![
+                Field::new(k, DataType::Int64, false),
+                Field::new(qty_alias, DataType::Int64, true),
+            ]),
+        };
+        agg
+    };
+    let build_chain = |pred_fn: &dyn Fn(Expr, Expr, Expr) -> Expr| {
+        let l = agg_arm("ss", "sk", "sq", "ss_qty");
+        let r1 = agg_arm("ws", "wk", "wq", "ws_qty");
+        let r2 = agg_arm("cs", "ck", "cq", "cs_qty");
+        let j1 = join(l, r1, JoinType::Left, vec![(col("sk"), col("wk"))], None);
+        let j2 = join(j1, r2, JoinType::Left, vec![(col("sk"), col("ck"))], None);
+        let pred = pred_fn(col("ss_qty"), col("ws_qty"), col("cs_qty"));
+        goose_ir::test_support::bind_test_plan(filter(j2, pred))
+    };
+    let coalesce_gt_zero = |c: Expr| {
+        Expr::ScalarFunction {
+            func: ScalarFunc::Coalesce,
+            args: vec![c, lit(0i64)],
+            data_type: DataType::Int64,
+        }
+        .gt(lit(0i64))
+    };
+
+    // 1. Positive case: COALESCE(ws_qty, 0) > 0 OR COALESCE(cs_qty, 0) > 0 rejects all-right-NULL.
+    let pos = build_chain(&|_, ws, cs| coalesce_gt_zero(ws).or(coalesce_gt_zero(cs)));
+    let (pass1, changed1) = PredicatePushdown.optimize(pos).unwrap();
+    assert!(changed1, "expected outer disjunctive semi rewrite");
+    let tree = pass1.display_tree();
+    assert!(
+        matches!(pass1, LogicalPlan::WithCtes { ref ctes, .. } if ctes.len() == 2),
+        "expected both right arms hoisted into WithCtes:\n{tree}"
+    );
+    assert!(
+        tree.contains("Join (LeftSemi)"),
+        "expected derived LeftSemi filter:\n{tree}"
+    );
+    // Must be pushed below the left Aggregate (not above it) and converge in one pass.
+    assert!(
+        tree.find("Aggregate:") < tree.find("Join (LeftSemi)"),
+        "expected LeftSemi pushed below left Aggregate:\n{tree}"
+    );
+    let (pass2, changed2) = PredicatePushdown.optimize(pass1.clone()).unwrap();
+    assert!(!changed2 && pass2 == pass1, "second pass must be a no-op");
+
+    // 2. Negative case: left-side disjunct can satisfy predicate when all right arms are NULL.
+    let neg_left = build_chain(&|ss, ws, cs| {
+        coalesce_gt_zero(ss)
+            .or(coalesce_gt_zero(ws))
+            .or(coalesce_gt_zero(cs))
+    });
+    let (_, changed_neg_left) = PredicatePushdown.optimize(neg_left).unwrap();
+    assert!(
+        !changed_neg_left,
+        "left-side disjunct must prevent outer semi derivation"
+    );
+
+    // 3. Negative case: all-right-NULL evaluates to TRUE (ws_qty IS NULL OR cs_qty > 0).
+    let neg_null = build_chain(&|_, ws, cs| Expr::IsNull(Box::new(ws)).or(cs.gt(lit(0i64))));
+    let (_, changed_neg_null) = PredicatePushdown.optimize(neg_null).unwrap();
+    assert!(
+        !changed_neg_null,
+        "non-null-rejecting disjunction must not derive outer semi"
+    );
+}

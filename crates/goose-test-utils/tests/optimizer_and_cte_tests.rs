@@ -3187,3 +3187,139 @@ fn union_fact_partial_preserves_conditional_sum_and_count_states() {
         [["1", "NULL"], ["2", "7168"], ["3", "NULL"]]
     );
 }
+
+#[test]
+fn outer_disjunctive_semi_preserves_null_keys_and_matches_unoptimized() {
+    let mut ctx = SessionContext::new();
+    let mk_schema = |k: &str, v: &str| {
+        Schema::new(vec![
+            Field::new(k, DataType::Int64, true),
+            Field::new(v, DataType::Int64, true),
+        ])
+    };
+    let opt = |x: Option<i64>| x.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64);
+    let ss_schema = mk_schema("sk", "sq");
+    let ws_schema = mk_schema("wk", "wq");
+    let cs_schema = mk_schema("ck", "cq");
+    // Include NULL join keys on all three sides, unmatched left keys (5),
+    // R1-only match with 0 vs >0 vs NULL sum (1, 2, 6), R2-only match (3),
+    // and both-side match (4).
+    let ss_batch = row_batch(
+        &ss_schema,
+        &[
+            vec![
+                opt(None),
+                opt(Some(1)),
+                opt(Some(1)),
+                opt(Some(2)),
+                opt(Some(3)),
+                opt(Some(4)),
+                opt(Some(5)),
+                opt(Some(6)),
+            ],
+            vec![
+                opt(Some(99)),
+                opt(Some(10)),
+                opt(Some(5)),
+                opt(Some(20)),
+                opt(Some(30)),
+                opt(Some(40)),
+                opt(Some(50)),
+                opt(Some(60)),
+            ],
+        ],
+    );
+    let ws_batch = row_batch(
+        &ws_schema,
+        &[
+            vec![
+                opt(None),
+                opt(Some(1)),
+                opt(Some(2)),
+                opt(Some(4)),
+                opt(Some(6)),
+            ],
+            vec![
+                opt(Some(7)),
+                opt(Some(3)),
+                opt(Some(0)),
+                opt(Some(8)),
+                opt(None),
+            ],
+        ],
+    );
+    let cs_batch = row_batch(
+        &cs_schema,
+        &[
+            vec![opt(None), opt(Some(3)), opt(Some(4))],
+            vec![opt(Some(9)), opt(Some(6)), opt(Some(2))],
+        ],
+    );
+    ctx.register_memory("ss", ss_schema, vec![ss_batch]);
+    ctx.register_memory("ws", ws_schema, vec![ws_batch]);
+    ctx.register_memory("cs", cs_schema, vec![cs_batch]);
+
+    let sql = "WITH
+        l AS (SELECT sk, SUM(sq) AS ss_qty FROM ss GROUP BY sk),
+        r1 AS (SELECT wk, SUM(wq) AS ws_qty FROM ws GROUP BY wk),
+        r2 AS (SELECT ck, SUM(cq) AS cs_qty FROM cs GROUP BY ck)
+        SELECT l.sk, l.ss_qty, COALESCE(r1.ws_qty, 0) + COALESCE(r2.cs_qty, 0) AS other_qty
+        FROM l
+        LEFT JOIN r1 ON l.sk = r1.wk
+        LEFT JOIN r2 ON l.sk = r2.ck
+        WHERE COALESCE(r1.ws_qty, 0) > 0 OR COALESCE(r2.cs_qty, 0) > 0
+        ORDER BY l.sk";
+    let profile = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(
+        profile.contains("MaterializeCte")
+            && profile.contains("CteScan")
+            && profile.contains("LeftSemi"),
+        "expected CTE-shared LeftSemi filter pushed below left HashAgg:\n{profile}"
+    );
+    // Keys 1 (ws=3), 3 (cs=6), 4 (ws=8, cs=2) survive; NULL, 2 (ws=0), 5 (unmatched), 6 (ws=NULL)
+    // drop.
+    assert_eq!(
+        collect_formatted(&ctx, sql),
+        [["1", "15", "3"], ["3", "30", "6"], ["4", "40", "10"]]
+    );
+
+    // Left-side disjunct allows NULL/unmatched rows to survive: must NOT rewrite and must keep
+    // them.
+    let neg_sql = "WITH
+        l AS (SELECT sk, SUM(sq) AS ss_qty FROM ss GROUP BY sk),
+        r1 AS (SELECT wk, SUM(wq) AS ws_qty FROM ws GROUP BY wk),
+        r2 AS (SELECT ck, SUM(cq) AS cs_qty FROM cs GROUP BY ck)
+        SELECT l.sk, l.ss_qty
+        FROM l
+        LEFT JOIN r1 ON l.sk = r1.wk
+        LEFT JOIN r2 ON l.sk = r2.ck
+        WHERE l.ss_qty > 55 OR COALESCE(r1.ws_qty, 0) > 0 OR COALESCE(r2.cs_qty, 0) > 0
+        ORDER BY l.sk ASC NULLS LAST";
+    let neg_profile = ctx
+        .fixture_query(neg_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(
+        !neg_profile.contains("LeftSemi"),
+        "left-side disjunct must not derive LeftSemi:\n{neg_profile}"
+    );
+    assert_eq!(
+        collect_formatted(&ctx, neg_sql),
+        [
+            ["1", "15"],
+            ["3", "30"],
+            ["4", "40"],
+            ["6", "60"],
+            ["NULL", "99"]
+        ]
+    );
+}

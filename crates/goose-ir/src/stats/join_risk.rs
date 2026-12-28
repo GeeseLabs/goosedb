@@ -29,6 +29,15 @@ pub struct JoinEstimate {
 
 impl JoinEstimate {
     pub const RISK_SOURCE: &'static str = "risk:unknown-key-multiplicity";
+
+    /// Ratio between the uncertainty-priced row estimate and the uniform join baseline.
+    pub fn risk_ratio(&self) -> f64 {
+        if self.uniform_rows > 0. {
+            (self.risk / self.uniform_rows).max(1.)
+        } else {
+            1.
+        }
+    }
 }
 
 pub fn input_product(limits: [Option<f64>; 2]) -> Option<Estimate<u128>> {

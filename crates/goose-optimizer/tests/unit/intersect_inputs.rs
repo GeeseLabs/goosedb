@@ -97,13 +97,17 @@ fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
             .0,
         intersect_distinct
     );
-    // Many sales per item: grouping `sales` by its join key below the join is cheaper.
+    // Many sales per item: IntersectInputs still wraps the repetitive input with
+    // LogicalPlan::distinct so downstream EagerDistinctPushdown has a distinct node to push
+    // below the fact-dimension join (avoiding the deadlock where neither rule fires).
     let large = MockStats::rows([("sales", 40_000), ("items", 100)]).with_ndvs(ndvs);
-    assert!(
-        !IntersectInputs
-            .optimize_with_stats(intersect_distinct.clone(), Some(&large))
-            .unwrap()
-            .1
+    let (opt_large, changed_large) = IntersectInputs
+        .optimize_with_stats(intersect_distinct.clone(), Some(&large))
+        .unwrap();
+    assert!(changed_large);
+    assert_eq!(
+        count_nodes(&opt_large, LogicalPlan::is_distinct_aggregate),
+        1
     );
     let (opt, changed) = IntersectInputs
         .optimize_with_stats(intersect_distinct, Some(&stats))
@@ -125,4 +129,53 @@ fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
         .unwrap();
     assert!(!changed_except);
     assert_eq!(opt_except, except_distinct);
+}
+
+#[test]
+fn optimizer_pushes_distinct_below_both_fact_dim_intersect_arms() {
+    let ndvs = [
+        ("ss", "ss_sku", 204_000),
+        ("cs", "cs_sku", 204_000),
+        ("item", "id", 204_000),
+        ("item", "tag", 50_000),
+    ];
+    let stats = MockStats::rows([("ss", 100_000_000), ("cs", 50_000_000), ("item", 204_000)])
+        .with_ndvs(ndvs);
+    let arm = |fact: &str, fk: &str| {
+        project(
+            inner_join(
+                scan(fact, &[fk]),
+                scan("item", &["id", "tag"]),
+                vec![(col(fk), col("id"))],
+            ),
+            vec![col("tag")],
+        )
+    };
+    let plan = goose_ir::test_support::bind_test_plan(intersect_plan(
+        arm("ss", "ss_sku"),
+        arm("cs", "cs_sku"),
+        JoinType::LeftSemi,
+        true,
+    ));
+    let optimized = goose_optimizer::Optimizer::new()
+        .optimize_with_stats(plan, Some(&stats))
+        .unwrap();
+    let tree = optimized.display_tree();
+    // Both fact-dimension arms must shrink before the top-level intersection (either by
+    // pushing DISTINCT below the fact-item join or converting item ⋈ fact to LeftSemi).
+    assert!(
+        count_nodes(&optimized, LogicalPlan::is_distinct_aggregate) >= 2,
+        "expected both INTERSECT arms to have distinct deduplication:\n{tree}"
+    );
+    assert_eq!(
+        count_nodes(&optimized, |p| matches!(
+            p,
+            LogicalPlan::Join {
+                kind: JoinKind::Regular(JoinType::Inner),
+                ..
+            }
+        )),
+        0,
+        "expected neither fact-item arm to retain an unreduced Inner join:\n{tree}"
+    );
 }
