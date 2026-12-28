@@ -24,6 +24,8 @@ fn history_filters_credentials_and_leading_space() {
         "create secret x",
         "SELECT 1; .connect :memory:;",
         ".connect http://localhost --token fixture",
+        "\\c :memory:;",
+        "\\c http://localhost --token fixture",
         "CrEaTe   Or\nRePlAcE SECRET x",
         "CREATE /* comment */ SECRET x",
         "CREAT SECRET s (SECRET 'raw')",

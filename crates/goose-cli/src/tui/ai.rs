@@ -143,7 +143,7 @@ pub(crate) fn setup_hint() -> String {
         "NL-to-SQL hook is not configured ({AI_CMD_ENV} is unset).\n\
          Set {AI_CMD_ENV} to a command that reads schema JSON on stdin and prints one SQL statement to stdout:\n\
            export {AI_CMD_ENV}=\"my-sql-helper\"\n\
-         Then type: ? <question>  (populates the editor only; never auto-executes)"
+         Then type: ? <question>  (populates the editor only; never auto-executes; use \\?, \\h, or .help for command help)"
     )
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn setup_hint() -> String {
 pub(crate) fn usage_or_setup_hint_for(ai_cmd: Option<&str>) -> String {
     if ai_cmd.is_some() || configured_ai_cmd().is_some() {
         format!(
-            "Usage: ? <question>  (runs {AI_CMD_ENV} or [client].ai_cmd with schema-only JSON; populates editor, never auto-executes)"
+            "Usage: ? <question>  (runs {AI_CMD_ENV} or [client].ai_cmd with schema-only JSON; populates editor, never auto-executes; use \\?, \\h, or .help for command help)"
         )
     } else {
         setup_hint()

@@ -249,7 +249,10 @@ pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Comp
                     return (offset, complete_catalog_target(value, catalog));
                 }
                 ArgCompleter::Table => {
-                    let mut choices = if spec.id == registry::CommandId::Tables {
+                    let mut choices = if matches!(
+                        spec.id,
+                        registry::CommandId::Tables | registry::CommandId::Views
+                    ) {
                         matches(
                             catalog.tables.iter().map(|table| catalog.short_name(table)),
                             value,

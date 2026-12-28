@@ -1,0 +1,744 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Consolidated end-to-end integration tests for CLI/REPL/TUI polish contracts:
+//! 1. Non-empty SVG profile export (`--perf-out` local/multi-stmt/remote & `.perf export`) with
+//!    strict XML escaping.
+//! 2. Zero open-pipe `stdin` hang on `goose ./dir` and `goose ./file.parquet`, and skipping
+//!    internal `_catalog` / `_gooseflow` directories in inventory scans.
+//! 3. Backslash shortcuts (`\h`, `\dn`, `\dv`, `\c`), bare `.connect` / `\c` parity, and bare `?`
+//!    AI usage/setup hint.
+//! 4. Ad-hoc `-C http://...` URL persistence in `recent_jobs.jsonl` for `--detach --tag` (`@<tag>`
+//!    & `@last`) with `-C` override support.
+//! 5. `invalid_request` error code for non-SQL CLI/TOML arguments and clean `0` exit code when an
+//!    interactive TUI / TTY REPL session quits via `\q` / `.exit` / `Ctrl-D` after query errors.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::process::Stdio;
+
+use serde_json::Value;
+use serde_json::json;
+
+use crate::common::CliFixture;
+use crate::common::clear_agent_env;
+use crate::common::pipe;
+use crate::common::start_server;
+
+fn goose(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
+    cmd.current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root.join(".cache"))
+        .env("GOOSE_NO_CONFIG", "true")
+        .env_remove("GOOSE_WORKSPACE")
+        .env_remove("GOOSE_CATALOG")
+        .env_remove("GOOSE_CONNECT")
+        .env_remove("GOOSE_TOKEN")
+        .env_remove("GOOSE_FORMAT")
+        .env_remove("GOOSE_TIMING")
+        .env_remove("GOOSE_AI_CMD");
+    clear_agent_env(&mut cmd);
+    cmd
+}
+
+fn assert_valid_nonzero_svg(svg_path: &Path) -> (usize, String) {
+    let svg = fs::read_to_string(svg_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", svg_path.display()));
+    assert!(svg.len() > 300, "unexpectedly tiny SVG:\n{svg}");
+    let (_, after_h) = svg
+        .split_once(r#"height=""#)
+        .unwrap_or_else(|| panic!("missing height attr:\n{svg}"));
+    let (h_str, _) = after_h.split_once('"').unwrap();
+    let height: usize = h_str.parse().expect("numeric SVG height");
+    assert!(height > 0, "SVG height must be > 0:\n{svg}");
+    assert!(
+        svg.contains(&format!(r#"viewBox="0 0 1200 {height}""#)),
+        "viewBox must match height={height}:\n{svg}"
+    );
+    assert!(svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"));
+    assert_eq!(svg.matches("</svg>").count(), 1, "{svg}");
+    (height, svg)
+}
+
+#[test]
+fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
+    let home = CliFixture::new();
+    let root = &home.0;
+
+    // 1. Directory layout with user data files alongside top-level and nested `_catalog` and
+    //    `_gooseflow` directories, plus a CAS-only directory containing zero user files.
+    let lake = root.join("lake_dir");
+    fs::create_dir_all(lake.join("_catalog/main")).unwrap();
+    fs::create_dir_all(lake.join("_gooseflow/runs")).unwrap();
+    fs::create_dir_all(lake.join("nested/_catalog/ns")).unwrap();
+    fs::create_dir_all(lake.join("nested/_gooseflow/checkpoints")).unwrap();
+    fs::create_dir_all(lake.join("nested/mart")).unwrap();
+    fs::write(lake.join("_catalog/main/orders.json"), r#"{"ptr":1}"#).unwrap();
+    fs::write(lake.join("_gooseflow/runs/state.json"), r#"{"dag":"ok"}"#).unwrap();
+    fs::write(lake.join("nested/_catalog/ns/t.json"), r#"{"ptr":2}"#).unwrap();
+    fs::write(
+        lake.join("nested/_gooseflow/checkpoints/cp.json"),
+        r#"{"cp":1}"#,
+    )
+    .unwrap();
+    fs::write(lake.join("nested/mart/events.csv"), "id,v\n1,a\n2,b\n").unwrap();
+    fs::write(lake.join("_catalog_user.csv"), "k\n9\n").unwrap();
+
+    let parquet_path = lake.join("sales.parquet");
+    let gen_pq = goose(root)
+        .args([
+            "-c",
+            &format!(
+                "COPY (SELECT i AS id, 'row_' || CAST(i AS VARCHAR) AS label FROM generate_series(1, 5) t(i)) TO '{}' WITH (FORMAT PARQUET)",
+                parquet_path.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gen_pq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_pq.stderr)
+    );
+
+    // 2. Open-pipe stdin (write end kept open in parent -> zero EOF!) on `goose ./lake_dir`, `goose
+    //    sql ./lake_dir`, `goose ./lake_dir/sales.parquet`, and internal-only CAS dir.
+    for dir_args in [
+        &["./lake_dir", "--format", "jsonl"][..],
+        &["sql", "./lake_dir", "--format", "jsonl"][..],
+    ] {
+        let (stdin_read, _keep_write_open) = std::io::pipe().unwrap();
+        let out = goose(root)
+            .args(dir_args)
+            .stdin(Stdio::from(stdin_read))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{dir_args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "_catalog_user.csv",
+                "nested/mart/events.csv",
+                "sales.parquet"
+            ],
+            "internal _catalog and _gooseflow directories must be skipped: {rows:?}"
+        );
+    }
+
+    let (file_stdin_read, _keep_file_write_open) = std::io::pipe().unwrap();
+    let file_out = goose(root)
+        .args(["./lake_dir/sales.parquet", "--format", "jsonl"])
+        .stdin(Stdio::from(file_stdin_read))
+        .output()
+        .unwrap();
+    assert!(
+        file_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let file_rows: Vec<Value> = String::from_utf8(file_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(file_rows.len(), 5);
+    assert_eq!(file_rows[0], json!({"id": 1, "label": "row_1"}));
+
+    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and never hangs on
+    // open stdin pipe.
+    let cas_only = root.join("cas_only");
+    fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
+    fs::create_dir_all(cas_only.join("_gooseflow")).unwrap();
+    fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
+    fs::write(cas_only.join("_gooseflow/run.json"), "{}").unwrap();
+    let (cas_stdin_read, _keep_cas_write_open) = std::io::pipe().unwrap();
+    let cas_out = goose(root)
+        .args(["./cas_only"])
+        .stdin(Stdio::from(cas_stdin_read))
+        .output()
+        .unwrap();
+    assert!(!cas_out.status.success());
+    let cas_err = String::from_utf8(cas_out.stderr).unwrap();
+    assert!(
+        cas_err.starts_with("error [invalid_request]: A catalog directory needs SQL input."),
+        "{cas_err}"
+    );
+
+    // TUI startup `ExploreDir` also skips `_catalog` and `_gooseflow`.
+    {
+        use goose_cli::test_utils::cli::OutputFormat;
+        use goose_cli::test_utils::repl::ReplSettings;
+        use goose_cli::test_utils::tui::FocusPane;
+        use goose_cli::test_utils::tui::WorkbenchApp;
+
+        let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+        settings.editor.history_file = None;
+        let mut cas_app = WorkbenchApp::new(
+            "local:memory/default".into(),
+            "local".into(),
+            Vec::new(),
+            Default::default(),
+            settings.clone(),
+            Some(&cas_only),
+        );
+        cas_app.apply_startup_explore_dir(0);
+        assert_eq!(
+            cas_app.focus,
+            FocusPane::Prompt,
+            "CAS-only directory with _catalog/_gooseflow must not open LOCAL FILES"
+        );
+    }
+
+    // 3. Multi-statement local `--perf-out`, trivial `SELECT 1` `--perf-out`, and REPL `.perf
+    //    export` (both normal and `--no-sql`) produce valid `height > 0` SVGs.
+    let multi_svg_path = root.join("multi.svg");
+    let multi_out = goose(root)
+        .args([
+            "--perf-out",
+            multi_svg_path.to_str().unwrap(),
+            "CREATE TEMP TABLE svg_t AS SELECT 1 AS id, '<a&b>' AS tag; SELECT id, tag FROM svg_t WHERE tag <> '\"q\"'",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&multi_out.stderr).contains("Exported profile report:"),
+        "{}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    let (_, multi_svg) = assert_valid_nonzero_svg(&multi_svg_path);
+    assert!(multi_svg.contains("Operator wall time"), "{multi_svg}");
+    assert!(
+        multi_svg.contains("&lt;&gt;") && multi_svg.contains("&quot;q&quot;"),
+        "{multi_svg}"
+    );
+
+    let trivial_svg_path = root.join("trivial.svg");
+    let trivial_out = goose(root)
+        .args(["--perf-out", trivial_svg_path.to_str().unwrap(), "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(trivial_out.status.success());
+    let (trivial_h, _) = assert_valid_nonzero_svg(&trivial_svg_path);
+    assert!(trivial_h >= 70);
+
+    let repl_svg_path = root.join("repl.svg");
+    let repl_nosql_path = root.join("repl_nosql.svg");
+    let repl_input = format!(
+        ".perf export '{}'\nSELECT i FROM generate_series(1, 10) t(i) WHERE i < 5;\n.perf export --no-sql '{}'\nSELECT 'secret_svg_literal' AS s;\n\\q\n",
+        repl_svg_path.display(),
+        repl_nosql_path.display()
+    );
+    let _ = pipe(goose(root), &["sql"], &repl_input);
+    let (_, repl_svg) = assert_valid_nonzero_svg(&repl_svg_path);
+    assert!(repl_svg.contains("Operator wall time"), "{repl_svg}");
+    assert!(repl_svg.contains("i &lt; 5"), "{repl_svg}");
+    let (_, nosql_svg) = assert_valid_nonzero_svg(&repl_nosql_path);
+    assert!(!nosql_svg.contains("secret_svg_literal"), "{nosql_svg}");
+}
+
+#[test]
+fn remote_svg_adhoc_detach_tags_repl_aliases_and_error_codes() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let (_server1, endpoint1) = start_server(goose(root), &[]);
+    let (_server2, endpoint2) = start_server(goose(root), &[]);
+
+    // 1. Remote `-C <url> --perf-out remote.svg` produces a rich non-zero-height SVG with XML
+    //    escaping across `<>&"'`.
+    let remote_svg_path = root.join("remote.svg");
+    let remote_out = goose(root)
+        .args([
+            "-C",
+            &endpoint1,
+            "--perf-out",
+            remote_svg_path.to_str().unwrap(),
+            "SELECT COUNT(*) AS n FROM generate_series(1, 20) t(i) WHERE 'a&b<c>\"d''' <> ''",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        remote_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote_out.stderr)
+    );
+    let (_, remote_svg) = assert_valid_nonzero_svg(&remote_svg_path);
+    assert!(remote_svg.contains("Operator wall time"), "{remote_svg}");
+    assert!(
+        remote_svg.contains("a&amp;b&lt;c&gt;&quot;d"),
+        "{remote_svg}"
+    );
+
+    // 2. Ad-hoc `-C http://127.0.0.1:PORT --detach --tag my_etl` persists `endpoint` in
+    //    `recent_jobs.jsonl` and resolves `job wait|show|result|cancel @<tag>` & `@last` without
+    //    `-C`, while honoring an explicit `-C` override on `goose job`.
+    let detach_out = goose(root)
+        .args([
+            "-C",
+            &endpoint1,
+            "--detach",
+            "--tag",
+            "my_etl",
+            "SELECT 314 AS val",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        detach_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&detach_out.stderr)
+    );
+    let job_id = String::from_utf8(detach_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(job_id.starts_with("job_"), "{job_id}");
+
+    let history_path = root.join(".cache/goose/recent_jobs.jsonl");
+    let history_raw = fs::read_to_string(&history_path).unwrap();
+    let entry: Value = serde_json::from_str(history_raw.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["job_id"], job_id);
+    assert_eq!(entry["tag"], "my_etl");
+    assert_eq!(entry["endpoint"], endpoint1);
+    assert!(entry.get("compute").is_none(), "{entry}");
+
+    // Follow-up `wait`, `show`, and `result` on `@my_etl` and `@last` WITHOUT `-C`!
+    let wait_out = goose(root)
+        .args(["job", "wait", "@my_etl"])
+        .output()
+        .unwrap();
+    assert!(
+        wait_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    let wait_json: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_json["job_id"], job_id);
+    assert_eq!(wait_json["state"], "SUCCEEDED");
+
+    let show_out = goose(root)
+        .args(["job", "show", "@my_etl", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_json["job_id"], job_id);
+
+    for tag_ref in ["@my_etl", "@last"] {
+        let res_out = goose(root)
+            .args(["job", "result", tag_ref, "--format", "jsonl"])
+            .output()
+            .unwrap();
+        assert!(
+            res_out.status.success(),
+            "{tag_ref}: {}",
+            String::from_utf8_lossy(&res_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(res_out.stdout).unwrap().trim(),
+            r#"{"val":314}"#
+        );
+    }
+
+    // Local SQL `job('@my_etl')` also resolves and caches from the recorded ad-hoc endpoint!
+    let local_job_fn = goose(root)
+        .args([
+            "--no-workspace",
+            "--format",
+            "jsonl",
+            "SELECT val + 1 AS next_val FROM job('@my_etl')",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        local_job_fn.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local_job_fn.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(local_job_fn.stdout).unwrap().trim(),
+        r#"{"next_val":315}"#
+    );
+
+    // Explicit `-C <endpoint2>` override on `goose job show @my_etl` targets `endpoint2` (where
+    // `job_id` does not exist -> 404), proving `-C` overrides the recorded ad-hoc endpoint.
+    let override_out = goose(root)
+        .args(["-C", &endpoint2, "job", "show", "@my_etl"])
+        .output()
+        .unwrap();
+    assert!(
+        !override_out.status.success(),
+        "explicit -C override to server2 must query server2 rather than server1"
+    );
+
+    // Detached job cancellation via `@to_cancel` without `-C`.
+    let slow_detach = goose(root)
+        .args([
+            "-C",
+            &endpoint1,
+            "--detach",
+            "--tag",
+            "to_cancel",
+            "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
+        ])
+        .output()
+        .unwrap();
+    assert!(slow_detach.status.success());
+    let cancel_out = goose(root)
+        .args(["job", "cancel", "@to_cancel"])
+        .output()
+        .unwrap();
+    assert!(
+        cancel_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel_out.stderr)
+    );
+
+    // 3. Line-REPL `\h`, `\dn` (+ pattern), `\dv` (+ pattern), `\c` / bare `.connect`, `.exit`, and
+    //    bare `?` AI usage/setup hint.
+    let repl_script = format!(
+        concat!(
+            ".connect\n",
+            "\\c\n",
+            "\\dn\n",
+            "\\dn sample.*\n",
+            "CREATE TEMP VIEW v_orders AS SELECT 10 AS id;\n",
+            "CREATE TEMP VIEW v_users AS SELECT 20 AS id;\n",
+            "\\dv\n",
+            "\\dv *orders*\n",
+            "\\h \\dn\n",
+            "?\n",
+            "\\c {ep}\n",
+            "\\c\n",
+            "\\c local\n",
+            ".connect\n",
+            ".exit\n",
+        ),
+        ep = endpoint1
+    );
+    let repl_out = pipe(goose(root), &["sql", "--format", "jsonl"], &repl_script);
+    assert!(
+        repl_out.contains("local:memory/default"),
+        "bare .connect / \\c must print active local target:\n{repl_out}"
+    );
+    let expected_remote = format!("remote:{}/default", endpoint1.trim_start_matches("http://"));
+    assert!(
+        repl_out.contains(&expected_remote),
+        "bare \\c after connecting must print remote target {expected_remote}:\n{repl_out}"
+    );
+    assert!(
+        repl_out.contains(r#""schema_name":"tpch""#),
+        "\\dn sample.* must list sample schemas:\n{repl_out}"
+    );
+    assert_eq!(
+        repl_out.matches(r#""view_name":"v_orders""#).count(),
+        2,
+        "\\dv and \\dv *orders* should both include v_orders:\n{repl_out}"
+    );
+    assert_eq!(
+        repl_out.matches(r#""view_name":"v_users""#).count(),
+        1,
+        "\\dv *orders* must filter out v_users:\n{repl_out}"
+    );
+    assert!(
+        repl_out.contains(".schemas [pattern]"),
+        "\\h \\dn must print .schemas usage:\n{repl_out}"
+    );
+    assert!(
+        repl_out.contains("? <question>") && repl_out.contains("GOOSE_AI_CMD"),
+        "bare ? must print AI usage/setup hint:\n{repl_out}"
+    );
+
+    // Configured `GOOSE_AI_CMD` with bare `?` prints usage hint without spawning the command.
+    let marker = root.join("ai_must_not_run");
+    let mut ai_cmd = goose(root);
+    ai_cmd.env(
+        "GOOSE_AI_CMD",
+        format!("touch '{}' && echo 'SELECT 1'", marker.display()),
+    );
+    let ai_bare_q = pipe(ai_cmd, &["sql"], "?\n\\q\n");
+    assert!(
+        ai_bare_q.contains("Usage: ? <question>") && ai_bare_q.contains("GOOSE_AI_CMD"),
+        "{ai_bare_q}"
+    );
+    assert!(
+        !marker.exists(),
+        "bare `?` must never invoke GOOSE_AI_CMD subprocess"
+    );
+
+    // 4. Non-SQL CLI flag, `--config` TOML, and `-w` Goosefile errors emit `invalid_request` (while
+    //    real SQL syntax errors continue to emit `sql_syntax_error`).
+    let bad_cfg = root.join("bad_config.toml");
+    fs::write(&bad_cfg, "[client]\nunknown_key = 123\n").unwrap();
+    let bad_ws = root.join("bad_goosefile.toml");
+    fs::write(&bad_ws, "[catalogs.bad]\ntype = 'not_a_catalog_type'\n").unwrap();
+
+    for non_sql_args in [
+        vec!["--idempotency-key", "", "SELECT 1"],
+        vec!["--perf-out", "bad.txt", "SELECT 1"],
+        vec!["-C", "no_such_named_conn", "SELECT 1"],
+        vec!["--threads", "2", "-C", &endpoint1, "SELECT 1"],
+        vec!["--config", bad_cfg.to_str().unwrap(), "SELECT 1"],
+        vec!["-w", bad_ws.to_str().unwrap(), "SELECT 1"],
+    ] {
+        let human = goose(root).args(&non_sql_args).output().unwrap();
+        assert!(!human.status.success(), "{non_sql_args:?}");
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(
+            stderr.starts_with("error [invalid_request]:"),
+            "{non_sql_args:?} expected invalid_request, got:\n{stderr}"
+        );
+
+        let agent = goose(root)
+            .arg("--agent")
+            .args(&non_sql_args)
+            .output()
+            .unwrap();
+        assert!(!agent.status.success(), "{non_sql_args:?}");
+        let env_json: Value = serde_json::from_slice(&agent.stderr).unwrap_or_else(|e| {
+            panic!(
+                "{non_sql_args:?}: {e}\n{}",
+                String::from_utf8_lossy(&agent.stderr)
+            )
+        });
+        assert_eq!(
+            env_json["error"]["code"], "invalid_request",
+            "{non_sql_args:?}: {env_json}"
+        );
+    }
+
+    let sql_err = goose(root).args(["-c", "SELECT FROM"]).output().unwrap();
+    assert!(!sql_err.status.success());
+    assert!(
+        String::from_utf8_lossy(&sql_err.stderr).starts_with("error [sql_syntax_error]:"),
+        "{}",
+        String::from_utf8_lossy(&sql_err.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_interactive_tui_and_dumb_repl_exit_zero_after_recovered_sql_errors_and_open_pipe_tty_stdout()
+{
+    let home = CliFixture::new();
+    let root = &home.0;
+    let csv = root.join("tiny.csv");
+    fs::write(&csv, "id,name\n1,goose\n").unwrap();
+
+    let driver = root.join("pty_exit_and_pipe_check.py");
+    fs::write(
+        &driver,
+        r#"
+import errno, fcntl, os, pty, re, select, signal, subprocess, struct, sys, termios, time
+
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+for k in ["ANTIGRAVITY_AGENT", "AI_AGENT", "CLAUDECODE", "CODEX_CI", "CURSOR_AGENT", "GOOSE_AGENT_MODE", "NO_COLOR"]:
+    os.environ.pop(k, None)
+os.environ["GOOSE_HISTORY"] = "off"
+os.environ["GOOSE_NO_CONFIG"] = "true"
+
+ANSI_CSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+def strip_ansi(raw):
+    return ANSI_OSC_RE.sub(b"", ANSI_CSI_RE.sub(b"", raw))
+
+def reply_queries(fd, chunk):
+    for _ in range(chunk.count(b"\x1b]11;?")):
+        os.write(fd, b"\x1b]11;rgb:0e0e/0f0f/1212\x07")
+    for _ in range(chunk.count(b"\x1b[6n")):
+        os.write(fd, b"\x1b[1;1R")
+
+def wait_for(fd, marker, buf, start, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if marker in strip_ansi(bytes(buf[start:])):
+            return
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            reply_queries(fd, chunk)
+            buf.extend(chunk)
+    tail = strip_ansi(bytes(buf[start:]))[-1000:]
+    raise AssertionError(f"Missing {marker!r} in {tail!r}")
+
+def wait_exit(child, fd, buf, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.03)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                reply_queries(fd, chunk)
+                buf.extend(chunk)
+        done, status = os.waitpid(child, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+    raise AssertionError("child process did not exit within timeout")
+
+binary, csv_path, dir_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv` and `goose ./dir`) must
+#    never block waiting for stdin bytes/EOF.
+for target in [csv_path, dir_path]:
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [binary, target],
+        stdin=subprocess.PIPE,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    out = bytearray()
+    try:
+        deadline = time.monotonic() + 10
+        rc = None
+        while time.monotonic() < deadline:
+            if select.select([master_fd], [], [], 0.03)[0]:
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    out.extend(chunk)
+            rc = proc.poll()
+            if rc is not None:
+                while select.select([master_fd], [], [], 0.02)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                break
+        assert rc == 0, f"{target} exited {rc}: {out!r}"
+        assert b"tiny.csv" in out or b"goose" in out, f"missing preview output for {target}: {out!r}"
+    finally:
+        proc.stdin.close()
+        os.close(master_fd)
+
+# 1b. Delayed concurrent pipe writer (`cat script.sql | goose ./dir` arriving ~15 ms after spawn)
+#     wakes the bounded poll and executes piped SQL rather than dumping file inventory.
+delayed_proc = subprocess.Popen(
+    [binary, dir_path, "--format", "jsonl"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+time.sleep(0.015)
+delayed_out, delayed_err = delayed_proc.communicate(b"SELECT COUNT(*) AS n FROM tiny;\n", timeout=10)
+assert delayed_proc.returncode == 0, f"delayed writer failed ({delayed_proc.returncode}): {delayed_err!r}"
+assert delayed_out.strip() == b'{"n":1}', f"expected piped SQL output, got: {delayed_out!r}"
+
+# 2. Interactive TUI (`\q`, `.exit`, and `Ctrl-D`) exits 0 even after interactive SQL errors.
+for quit_bytes in [b"\\q\r", b".exit\r", b"\x04"]:
+    child, fd = pty.fork()
+    if child == 0:
+        try:
+            os.environ["TERM"] = "xterm-256color"
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+            os.execv(binary, [binary, "sql", "--no-workspace"])
+        finally:
+            os._exit(127)
+    data = bytearray()
+    try:
+        wait_for(fd, b"F1 Help", data, 0)
+        s = len(data)
+        os.write(fd, b"SELEC 1;\r")
+        wait_for(fd, b"SQL parse error", data, s)
+        s = len(data)
+        os.write(fd, b"SELECT 77 AS recovered;\r")
+        wait_for(fd, b"1 row", data, s)
+        os.write(fd, quit_bytes)
+        code = wait_exit(child, fd, data)
+        child = None
+        assert code == 0, f"expected TUI exit code 0 after {quit_bytes!r}, got {code}"
+    finally:
+        os.close(fd)
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(child, 0)
+
+# 3. Interactive TERM=dumb PTY line-REPL also exits 0 on `\q` after displaying a SQL error.
+child, fd = pty.fork()
+if child == 0:
+    try:
+        os.environ["TERM"] = "dumb"
+        os.execv(binary, [binary, "sql", "--no-workspace"])
+    finally:
+        os._exit(127)
+data = bytearray()
+try:
+    os.write(fd, b"SELEC 1;\nSELECT 88 AS ok;\n\\q\n")
+    wait_for(fd, b"88", data, 0)
+    code = wait_exit(child, fd, data)
+    child = None
+    assert code == 0, f"expected TERM=dumb interactive REPL exit code 0, got {code}"
+finally:
+    os.close(fd)
+    if child is not None:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(child, 0)
+"#,
+    )
+    .unwrap();
+
+    let py_out = Command::new("python3")
+        .current_dir(root)
+        .arg(&driver)
+        .arg(env!("CARGO_BIN_EXE_goose"))
+        .arg(&csv)
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        py_out.status.success(),
+        "PTY check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+}

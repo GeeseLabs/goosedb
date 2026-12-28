@@ -111,13 +111,19 @@ pub fn path() -> Option<PathBuf> {
     std::path::absolute(path).ok()
 }
 
+fn is_connect_command(entry: &str) -> bool {
+    entry
+        .split_whitespace()
+        .next()
+        .map(|w| w.trim_end_matches(';'))
+        .and_then(super::registry::lookup_command)
+        .is_some_and(|spec| spec.id == super::registry::CommandId::Connect)
+}
+
 pub fn should_persist_history(entry: &str) -> bool {
     if entry.trim().is_empty()
         || entry.starts_with(char::is_whitespace)
-        || entry
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case(".connect"))
+        || is_connect_command(entry)
         || crate::workspace::is_declaration(entry)
     {
         return false;
@@ -126,7 +132,7 @@ pub fn should_persist_history(entry: &str) -> bool {
 }
 
 pub(crate) fn safe_to_echo_sql(entry: &str) -> bool {
-    if goose_io::redact_uri_in_text(entry) != entry {
+    if is_connect_command(entry) || goose_io::redact_uri_in_text(entry) != entry {
         return false;
     }
     let upper = entry.to_ascii_uppercase();

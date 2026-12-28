@@ -37,11 +37,21 @@ use crate::error::CliError;
 
 const MAX_SCRIPT_BYTES: usize = 8 << 20;
 
+fn from_workspace_io(err: exn::Exn<IoError>) -> exn::Exn<CliError> {
+    let mut cli_err = CliError::from_io(err);
+    if cli_err.code == goose_ir::ErrorCode::InvalidSql {
+        let mut remapped = (*cli_err).clone();
+        remapped.code = goose_ir::ErrorCode::InvalidRequest;
+        cli_err = cli_err.raise(remapped);
+    }
+    cli_err
+}
+
 fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
     if path.file_name().is_some_and(|name| name == "Goosefile") {
         Ok(WorkspaceFormat::Toml)
     } else {
-        WorkspaceFormat::from_path(path).map_err(CliError::from_io)
+        WorkspaceFormat::from_path(path).map_err(from_workspace_io)
     }
 }
 
@@ -219,14 +229,14 @@ pub async fn load_with_profile(
         let credentials = remote_script_credentials(location, posture.clone())?;
         let source = read_remote_script(location, credentials)
             .await
-            .map_err(CliError::from_io)?;
+            .map_err(from_workspace_io)?;
         parse_text_with_profile(
             &source,
             selected.as_deref(),
             WorkspacePosture::RemoteUntrusted,
         )
     } else {
-        let path = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
+        let path = goose_io::local_path_from_location(location).map_err(from_workspace_io)?;
         parse_local_file(&path, selected.as_deref(), posture)
     }
 }
@@ -237,17 +247,17 @@ pub(crate) fn parse_local_file(
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
-        let format = WorkspaceFormat::from_path(path).map_err(CliError::from_io)?;
+        let format = WorkspaceFormat::from_path(path).map_err(from_workspace_io)?;
         let spec = workspace::parse_str(&read_local_script(path)?, format)
-            .map_err(CliError::from_io)?
+            .map_err(from_workspace_io)?
             .resolve_profile(profile)
-            .map_err(CliError::from_io)?;
+            .map_err(from_workspace_io)?;
         spec.validate_resources(posture)
-            .map_err(CliError::from_io)?;
+            .map_err(from_workspace_io)?;
         return Ok(spec);
     }
     let untrusted = matches!(posture, WorkspacePosture::UntrustedProject { .. });
-    let loaded = workspace::load_from_path(path, profile, posture).map_err(CliError::from_io)?;
+    let loaded = workspace::load_from_path(path, profile, posture).map_err(from_workspace_io)?;
     if untrusted {
         for warning in &loaded.warnings {
             crate::output::stderr_line(format_args!("warning: {}", warning.message))?;
@@ -280,11 +290,11 @@ fn parse_text_with_profile(
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     let spec = workspace::parse_str(text, WorkspaceFormat::sniff(text))
-        .map_err(CliError::from_io)?
+        .map_err(from_workspace_io)?
         .resolve_profile(profile)
-        .map_err(CliError::from_io)?;
+        .map_err(from_workspace_io)?;
     spec.validate_resources(posture)
-        .map_err(CliError::from_io)?;
+        .map_err(from_workspace_io)?;
     Ok(spec)
 }
 

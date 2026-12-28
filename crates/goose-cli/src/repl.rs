@@ -281,7 +281,11 @@ pub(crate) fn run_with_ai_context(
             session.settings.render.json_errors,
         )?;
     }
-    first_error.map_or(Ok(()), Err)
+    if interactive {
+        Ok(())
+    } else {
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 fn handle_repl_ai_prompt(
@@ -694,6 +698,11 @@ impl Session {
                 table_pattern: None,
                 trailing_output: None,
             }),
+            registry::CommandId::Schemas => Ok(MetaPlan::RunSql {
+                sql: "SHOW SCHEMAS".to_owned(),
+                table_pattern: (!value.is_empty()).then(|| ident::unquote(value).to_owned()),
+                trailing_output: None,
+            }),
             registry::CommandId::Use => {
                 if value.is_empty() {
                     return Err(missing().into());
@@ -708,6 +717,11 @@ impl Session {
             registry::CommandId::Tables => Ok(MetaPlan::RunSql {
                 sql: "SHOW TABLES".to_owned(),
                 table_pattern: Some(ident::unquote(value).to_owned()),
+                trailing_output: None,
+            }),
+            registry::CommandId::Views => Ok(MetaPlan::RunSql {
+                sql: "SHOW VIEWS".to_owned(),
+                table_pattern: (!value.is_empty()).then(|| ident::unquote(value).to_owned()),
                 trailing_output: None,
             }),
             registry::CommandId::Schema if value.is_empty() => Ok(MetaPlan::RunSql {
@@ -967,8 +981,12 @@ impl Session {
                 write_message(output, &text)?;
             }
             MetaPlan::Updated { .. } => {}
-            MetaPlan::Connect(_) => {
-                self.execute(text, None, output, execute)?;
+            MetaPlan::Connect(target) => {
+                let normalized = match target {
+                    Some(args) => format!(".connect {args}"),
+                    None => ".connect".to_owned(),
+                };
+                self.execute(&normalized, None, output, execute)?;
             }
             MetaPlan::RunSql {
                 sql,

@@ -248,6 +248,10 @@ impl Remote {
         })
     }
 
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.base
+    }
+
     pub(crate) fn with_job_options(mut self, options: JobOptions) -> Self {
         self.job_options = options;
         self

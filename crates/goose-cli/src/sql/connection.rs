@@ -188,21 +188,19 @@ impl Connection {
         out: &mut dyn Write,
         interrupt: &mut repl::Interrupt,
     ) -> exn::Result<Option<f64>, CliError> {
-        if let Some((_, args)) = text
-            .trim()
-            .trim_end_matches(';')
-            .split_once(char::is_whitespace)
-            .filter(|(word, _)| word.eq_ignore_ascii_case(".connect"))
+        let trimmed_cmd = text.trim().trim_end_matches(';').trim_end();
+        if let Some((word, args)) = trimmed_cmd.split_once(char::is_whitespace)
+            && matches!(word.to_ascii_lowercase().as_str(), ".connect" | "\\c")
         {
             *self = Self::open(args, ConnectCancel::Interrupt(interrupt))?;
             return Ok(None);
         }
-        if text
-            .trim()
-            .trim_end_matches(';')
-            .eq_ignore_ascii_case(".connect")
-        {
-            exn::bail!(CliError::invalid_arg(".connect requires a target"));
+        if matches!(
+            trimmed_cmd.to_ascii_lowercase().as_str(),
+            ".connect" | "\\c"
+        ) {
+            writeln!(out, "{}", self.label()).map_err(repl::output_error)?;
+            return Ok(None);
         }
         match self {
             Self::Local { sql, .. } => {

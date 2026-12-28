@@ -27,11 +27,31 @@ fn table_patterns_keep_snake_case_searches_literal() {
 }
 
 #[test]
-fn help_lists_backslash_question_and_expanded_terminator() {
+fn help_lists_backslash_shortcuts_and_routes_bare_question_mark_to_ai_hint() {
     let text = help("").unwrap();
-    assert!(text.contains("\\? .help"), "{text}");
+    for shortcut in [
+        "\\l .catalogs",
+        "\\dn .schemas",
+        "\\dt .tables",
+        "\\dv .views",
+        "\\d .schema",
+        "\\c .connect",
+        "\\? .help",
+        "\\h .help",
+        "\\q .quit",
+    ] {
+        assert!(text.contains(shortcut), "missing {shortcut} in:\n{text}");
+    }
     assert!(text.contains("\\G"), "{text}");
     assert!(text.contains(".q"), "{text}");
+    assert!(text.contains(".exit"), "{text}");
+    // Bare `?` must NOT be captured by `.help`, so the `? <question>` AI hint is reachable.
+    assert!(lookup_command("?").is_none());
+    assert_eq!(canonical("\\h"), ".help");
+    assert_eq!(canonical("\\dn"), ".schemas");
+    assert_eq!(canonical("\\dv"), ".views");
+    assert_eq!(canonical("\\c"), ".connect");
+    assert_eq!(canonical(".exit"), ".quit");
 }
 
 #[test]

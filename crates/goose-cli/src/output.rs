@@ -275,12 +275,30 @@ fn validate_batch_widths(schema: &Schema, batches: &[RowVector]) -> io::Result<(
 }
 
 fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<RowVector> {
-    let Some(column) = schema
-        .fields
-        .iter()
-        .position(|field| field.name == "table_name")
+    let Some((target_name, column)) = ["table_name", "view_name", "schema_name"]
+        .into_iter()
+        .find_map(|target| {
+            schema
+                .fields
+                .iter()
+                .position(|field| field.name == target)
+                .map(|idx| (target, idx))
+        })
     else {
         return batches.to_vec();
+    };
+    let qualifier_col = if pattern.contains('.') {
+        let qual_field = if target_name == "schema_name" {
+            "catalog_name"
+        } else {
+            "schema_name"
+        };
+        schema
+            .fields
+            .iter()
+            .position(|field| field.name == qual_field)
+    } else {
+        None
     };
     batches
         .iter()
@@ -291,10 +309,22 @@ fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<R
                     .selection
                     .as_ref()
                     .is_none_or(|mask| mask.is_selected(row))
-                    && matches!(
-                        cell::cell(&batch.columns[column], row),
-                        cell::Cell::Text(name) if crate::repl::table_matches(name, pattern)
-                    );
+                    && match cell::cell(&batch.columns[column], row) {
+                        cell::Cell::Text(name) => {
+                            crate::repl::table_matches(name, pattern)
+                                || qualifier_col.is_some_and(|q_idx| {
+                                    matches!(
+                                        cell::cell(&batch.columns[q_idx], row),
+                                        cell::Cell::Text(qual)
+                                            if crate::repl::table_matches(
+                                                &format!("{qual}.{name}"),
+                                                pattern,
+                                            )
+                                    )
+                                })
+                        }
+                        _ => false,
+                    };
                 selected.push(matches);
             }
             batch

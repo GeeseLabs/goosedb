@@ -341,3 +341,158 @@ fn export_capture_to_goose_profile_v1_and_back_to_html() {
     );
     assert_eq!(parsed["charts"][0]["lanes"][0]["name"], "worker 2 (2)");
 }
+
+#[test]
+fn operator_report_and_empty_svg_always_have_positive_height_and_escaped_xml() {
+    use api::output::QueryOutput;
+    use goose_control::MetricsDto;
+    use goose_control::ProfileNodeDto;
+    use goose_control::RoutingMode;
+    use goose_ir::Schema;
+
+    fn parse_svg_height(svg: &str) -> usize {
+        let (_, after_h) = svg.split_once(r#"height=""#).expect("svg height attribute");
+        let (h_str, _) = after_h.split_once('"').unwrap();
+        let height: usize = h_str.parse().expect("numeric height");
+        assert!(
+            svg.contains(&format!(r#"viewBox="0 0 1200 {height}""#)),
+            "viewBox must match height={height} in:\n{svg}"
+        );
+        assert!(svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"));
+        height
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Completely empty Report::default() and zero-operator DDL QueryOutput never emit height=0.
+    let empty_svg_path = dir.path().join("empty.svg");
+    write_report(&empty_svg_path, Report::default(), true).unwrap();
+    let empty_svg = std::fs::read_to_string(&empty_svg_path).unwrap();
+    assert!(parse_svg_height(&empty_svg) > 0, "{empty_svg}");
+    assert!(
+        empty_svg.contains("No operator breakdown recorded"),
+        "{empty_svg}"
+    );
+
+    let ddl_out = QueryOutput {
+        query_id: "job_ddl_1".to_owned(),
+        wall_ms: f64::NAN,
+        schema: Schema::new(Vec::new()),
+        batches: Vec::new(),
+        routing_mode: RoutingMode::LocalScaleUp,
+        total_rows: 0,
+        bytes_scanned: 0,
+        io_bytes: None,
+        pruned_files: 0,
+        file_counts_incomplete: false,
+        pruned_row_groups: 0,
+        plans: String::new(),
+        profile: None,
+        sink_summary: None,
+        explain_text: None,
+    };
+    let ddl_svg_path = dir.path().join("ddl.svg");
+    operator_report(
+        &ddl_svg_path,
+        &ddl_out,
+        "CREATE TABLE \"t<1>\" (a INT)",
+        false,
+    )
+    .unwrap();
+    let ddl_svg = std::fs::read_to_string(&ddl_svg_path).unwrap();
+    assert!(parse_svg_height(&ddl_svg) > 0, "{ddl_svg}");
+    assert!(ddl_svg.contains("&quot;t&lt;1&gt;&quot;"), "{ddl_svg}");
+    assert!(!ddl_svg.contains("NaN"), "{ddl_svg}");
+
+    // 2. Multi-operator profile with XML special chars `<>&"'`, control bytes, spill/scan metrics,
+    //    and non-finite / zero durations.
+    let profile_tree = ProfileNodeDto {
+        query_timing_ns: None,
+        stage_memory: Vec::new(),
+        omitted_stage_memory_count: 0,
+        shuffle: None,
+        local_operator_ids: Vec::new(),
+        operator: "HashJoin (a < 5 & b > \"x\" 'y' \u{0000}\u{0002}</svg></script>)".to_owned(),
+        metrics: MetricsDto {
+            wall_time_ms: 3.75,
+            rows_in: 120,
+            rows_out: 42,
+            spilled_bytes: 4096,
+            ..MetricsDto::default()
+        },
+        children: vec![
+            ProfileNodeDto {
+                query_timing_ns: None,
+                stage_memory: Vec::new(),
+                omitted_stage_memory_count: 0,
+                shuffle: None,
+                local_operator_ids: Vec::new(),
+                operator: "ParquetScan ('orders&2026.parquet')".to_owned(),
+                metrics: MetricsDto {
+                    wall_time_ms: 1.25,
+                    rows_in: 0,
+                    rows_out: 120,
+                    bytes_scanned: 8192,
+                    ..MetricsDto::default()
+                },
+                children: Vec::new(),
+            },
+            ProfileNodeDto {
+                query_timing_ns: None,
+                stage_memory: Vec::new(),
+                omitted_stage_memory_count: 0,
+                shuffle: None,
+                local_operator_ids: Vec::new(),
+                operator: "ValuesExec".to_owned(),
+                metrics: MetricsDto {
+                    wall_time_ms: 0.0,
+                    rows_in: 0,
+                    rows_out: 1,
+                    ..MetricsDto::default()
+                },
+                children: Vec::new(),
+            },
+        ],
+    };
+    let query_out = QueryOutput {
+        query_id: "job_xml_7".to_owned(),
+        wall_ms: 4.5,
+        routing_mode: RoutingMode::DistributedCluster,
+        total_rows: 42,
+        bytes_scanned: 8192,
+        profile: Some(profile_tree),
+        ..ddl_out
+    };
+
+    let full_svg_path = dir.path().join("full.svg");
+    let sql = "SELECT * FROM \"t&1\" WHERE note = '<tag>' AND q = \"double\"";
+    operator_report(&full_svg_path, &query_out, sql, false).unwrap();
+    let full_svg = std::fs::read_to_string(&full_svg_path).unwrap();
+    assert!(parse_svg_height(&full_svg) > 200, "{full_svg}");
+    assert!(full_svg.contains("Operator wall time"), "{full_svg}");
+    assert!(full_svg.contains("Operator output rows"), "{full_svg}");
+    assert!(full_svg.contains("3 operators"), "{full_svg}");
+    assert!(
+        full_svg.contains("&lt; 5 &amp; b &gt; &quot;x&quot; &apos;y&apos;"),
+        "{full_svg}"
+    );
+    assert!(!full_svg.contains("</script>"), "{full_svg}");
+    assert_eq!(full_svg.matches("</svg>").count(), 1, "{full_svg}");
+    assert!(!full_svg.contains('\u{0000}') && !full_svg.contains('\u{0002}'));
+
+    // 3. `--no-sql` (`no_sql = true`) strips both SQL preview and operator expressions.
+    let redacted_svg_path = dir.path().join("redacted.svg");
+    operator_report(
+        &redacted_svg_path,
+        &query_out,
+        "SELECT 'top_secret_42'",
+        true,
+    )
+    .unwrap();
+    let redacted_svg = std::fs::read_to_string(&redacted_svg_path).unwrap();
+    assert!(parse_svg_height(&redacted_svg) > 200, "{redacted_svg}");
+    assert!(!redacted_svg.contains("top_secret_42"), "{redacted_svg}");
+    assert!(!redacted_svg.contains("orders&amp;2026"), "{redacted_svg}");
+    assert!(redacted_svg.contains("HashJoin"), "{redacted_svg}");
+    assert!(redacted_svg.contains("ParquetScan"), "{redacted_svg}");
+}

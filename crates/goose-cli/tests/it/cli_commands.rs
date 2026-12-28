@@ -62,7 +62,7 @@ fn inspect_json_accepts_closed_pipe() {
 }
 
 #[test]
-fn tui_returns_first_sql_error() {
+fn tui_interactive_errors_do_not_poison_clean_exit() {
     let settings = ReplSettings::new(OutputFormat::Table, false, false, true);
     let mut app = WorkbenchApp::new(
         String::new(),
@@ -79,9 +79,11 @@ fn tui_returns_first_sql_error() {
     ] {
         app.handle_backend_event(BackendEvent::SqlError(error.into()), 0);
     }
-    let error = app.exit_result().unwrap_err();
-    assert_eq!(error.message, "first");
-    assert!(error.reported);
+    assert_eq!(app.status, goose_cli::test_utils::tui::StatusKind::Error);
+    app.editor.set_text("\\q");
+    app.submit_editor(false, 1);
+    assert!(app.should_quit);
+    assert!(app.exit_result().is_ok());
 }
 
 async fn respond_capture_bytes(

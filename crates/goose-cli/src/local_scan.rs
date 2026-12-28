@@ -26,6 +26,8 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
+    "_catalog",
+    "_gooseflow",
     "node_modules",
     "target",
     "__pycache__",

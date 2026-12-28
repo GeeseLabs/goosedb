@@ -53,6 +53,9 @@ pub struct RecentJob {
     /// Named connection or Flock that accepted the job. Absent for ad-hoc endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<String>,
+    /// Redacted HTTP(S) coordinator endpoint recorded for ad-hoc `-C http(s)://...` submissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,9 +183,29 @@ fn now_ms() -> u64 {
     u64::try_from(goose_ir::GlobalContext::current().now_unix_millis()).unwrap_or(0)
 }
 
+/// Normalizes and strips userinfo, query parameters, and fragments from an HTTP(S) coordinator URL
+/// before persisting or reusing it from `recent_jobs.jsonl`.
+pub fn sanitize_endpoint(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    let cleaned = url.as_str().trim_end_matches('/');
+    Some(
+        goose_io::redact_uri(cleaned)
+            .trim_end_matches('/')
+            .to_owned(),
+    )
+}
+
 /// Appends a detached submission to the local history. History is advisory:
 /// callers report a failure as a warning rather than failing the submission.
 pub fn record(path: &Path, mut job: RecentJob) -> io::Result<()> {
+    job.endpoint = job.endpoint.as_deref().and_then(sanitize_endpoint);
     if job.submitted_at_ms == 0 {
         job.submitted_at_ms = now_ms();
     }

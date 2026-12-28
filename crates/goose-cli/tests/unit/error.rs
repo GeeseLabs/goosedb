@@ -78,11 +78,18 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
             "Decompressed scan exceeds max_scan_bytes 4096",
             Some("raise limits.max_scan in Goosefile.toml"),
         ),
-        // The catch-all hint for invalid arguments adds nothing for a person.
+        // The catch-all hint for invalid SQL or CLI arguments adds nothing for a person.
+        (ErrorCode::InvalidSql, "Invalid SQL predicate", None),
         (
-            ErrorCode::InvalidSql,
+            ErrorCode::InvalidRequest,
             "--detach requires exactly one SQL statement",
             None,
+        ),
+        // Read-only hints remain specific even when surfaced with InvalidRequest.
+        (
+            ErrorCode::InvalidRequest,
+            "Cannot modify a read-only catalog",
+            Some("read_only = true"),
         ),
         // A message that already carries its own hint gets no second one.
         (
@@ -91,6 +98,19 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
             None,
         ),
     ];
+    let arg_err = CliError::invalid_arg("--idempotency-key cannot be empty");
+    assert_eq!(arg_err.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        format_human_error(&arg_err),
+        "error [invalid_request]: --idempotency-key cannot be empty"
+    );
+    let arg_json: serde_json::Value = serde_json::from_str(&format_agent_error(&arg_err)).unwrap();
+    assert_eq!(arg_json["error"]["code"], "invalid_request");
+    assert!(
+        arg_json["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty())
+    );
     for &(code, message, hint) in cases {
         let err = CliError::new(code, message);
         let human = format_human_error(&err);

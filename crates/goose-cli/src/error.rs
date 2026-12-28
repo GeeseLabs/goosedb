@@ -81,7 +81,7 @@ impl CliError {
     }
 
     pub fn invalid_arg(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::InvalidSql, message)
+        Self::new(ErrorCode::InvalidRequest, message)
     }
 
     pub fn auth_required(message: impl Into<String>) -> Self {
