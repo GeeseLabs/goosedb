@@ -306,16 +306,12 @@ impl RgPrefetchPlan {
                 return false;
             }
         }
-        if !self.dict_first_cols.is_empty()
-            && fb.morsels_completed() < u64::from(AdaptiveFilterFeedback::DICT_BAILOUT_PROBES)
-            && !self
+        self.dict_first_cols.is_empty()
+            || fb.morsels_completed() >= u64::from(AdaptiveFilterFeedback::DICT_BAILOUT_PROBES)
+            || self
                 .dict_first_cols
                 .iter()
                 .all(|&(col, ..)| fb.should_skip_dict_first(col))
-        {
-            return false;
-        }
-        true
     }
 
     /// Column chunks to fetch when the slot starts, given the feedback observed so far.
