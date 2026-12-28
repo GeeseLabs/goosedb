@@ -296,6 +296,7 @@ impl RgPrefetchPlan {
             if !self.sparse_deferred_cols.is_empty()
                 && expect_surviving
                 && sel < SPARSE_PASS_RATE
+                && fb.morsels_completed() < WARMUP_LOOKAHEAD as u64
                 && fb.morsels_with_survivors() < AdaptiveFilterFeedback::SPARSE_BAILOUT_PROBES
                 && self
                     .sparse_deferred_cols

@@ -910,6 +910,17 @@ fn container_memory_effective_limit_shrinks_prefetch_and_restores_on_drop() {
         ObjectStoreScanOptions::default().max_prefetch_bytes,
         2 * GIB
     );
+
+    // An unbounded query on the base host handle (`limit == host_limit`) must not register a
+    // query cap that would clamp a worker raised above `host_limit` via `for_worker`.
+    let worker = ContainerMemory::for_worker(64 * GIB).expect("worker raises above 80% base");
+    assert_eq!(worker.limit(), 64 * GIB);
+    assert!(
+        container.register_query_limit(container.limit()).is_none(),
+        "unbounded base query limit must not register and clamp a raised worker"
+    );
+    assert_eq!(worker.effective_limit(), 64 * GIB);
+    drop(worker);
 }
 
 #[test]
@@ -1003,6 +1014,69 @@ fn warmup_pacing_and_morsel_survival_prevent_t0_freeze_on_starved_stages() {
             chunks.contains_key(&2),
             "sparse_deferred col 2 must promote once morsel survival + sparse bailout hold"
         );
+        ticket.release();
+    }
+}
+
+#[test]
+fn sparse_rare_hit_scan_unlocks_warmup_window_after_initial_wave() {
+    let (store, started) = observed_store();
+    let fb = AdaptiveFilterFeedback::new(3);
+    let num_slots = 24usize;
+    let make_plans: Vec<RgPrefetchPlan> = (0..num_slots as u64)
+        .map(|slot| {
+            let base = slot * 10_000;
+            RgPrefetchPlan {
+                file_key: "rare_hit.parquet".to_owned(),
+                file_len: 1024 * 1024,
+                cols: vec![(0, base, 1_000)],
+                sparse_deferred_cols: vec![(1, base + 1_000, 3_000)],
+                stage_static_sels: vec![(0, 0.005)],
+                rg_rows: 109_600,
+                filter_feedback: Some(Arc::clone(&fb)),
+                morsel_count: 1,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let hub = MorselPrefetchHub::start(
+        store,
+        ObjectStoreScanOptions {
+            io_concurrency: 32,
+            prefetch_morsels: 32,
+            max_prefetch_bytes: 64 << 20,
+            ..Default::default()
+        },
+        make_plans,
+    );
+    let tickets: Vec<_> = (0..num_slots).map(|i| hub.new_ticket(i)).collect();
+    let wait = Duration::from_secs(2);
+
+    // Initial wave is bounded to WARMUP_LOOKAHEAD (8).
+    for _ in 0..8 {
+        started.recv_timeout(wait).unwrap();
+    }
+    assert!(started.recv_timeout(Duration::from_millis(50)).is_err());
+
+    // Only 2 of the first 8 morsels have surviving rows (below SPARSE_BAILOUT_PROBES = 4),
+    // while morsels_completed reaches 8 and morsel_rows_in >> REORDER_WARMUP_ROWS.
+    for (i, ticket) in tickets.iter().enumerate().take(8) {
+        let out = if i < 2 { 500 } else { 0 };
+        fb.record_morsel_outcome(109_600, out);
+        let _ = ticket.get_chunks().unwrap();
+        ticket.release();
+    }
+
+    // All remaining 16 slots must unlock immediately (holding > 8 slots simultaneously).
+    let mut unlocked = 0usize;
+    for _ in 8..num_slots {
+        started.recv_timeout(wait).unwrap();
+        unlocked += 1;
+    }
+    assert_eq!(unlocked, num_slots - 8);
+    for ticket in &tickets[8..] {
+        let _ = ticket.get_chunks().unwrap();
         ticket.release();
     }
 }

@@ -194,7 +194,7 @@ impl ContainerMemory {
     /// pools, prefetch windows, and spill tiers scale down to match the tightest active query cap
     /// rather than hoarding a fraction of total host RAM.
     pub fn register_query_limit(&self, limit: usize) -> Option<QueryMemoryLimitGuard> {
-        if limit >= self.shared_limit() {
+        if limit >= self.limit() {
             return None;
         }
         let charged = &self.charged;
