@@ -463,7 +463,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
 
     // PFOR estimator regression counterexamples (must stay exact on `min_v` unsigned deltas):
     // 1. Alternating `[0, i32::MAX]` (500 highs > n/16): Int32 is incompressible (`None`), Int64
-    //    picks `ForBitPack` (never mis-estimates 11 B PFOR).
+    //    picks `ForBitPack` (never misestimates 11 B PFOR).
     let alt_i32 = Vector::from_scalars(
         &DataType::Int32,
         &(0..1_000)
