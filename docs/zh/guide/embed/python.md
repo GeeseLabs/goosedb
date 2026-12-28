@@ -50,7 +50,7 @@ with pygoose.connect() as db:
     print(out.to_pydict())
 ```
 
-如需兼容 Python DB-API 2.0（例如配合 `executemany()`、SQLAlchemy 或传统数据库工具），可调用 `db.cursor()` 获取游标，并从 `pygoose.dbapi` 导入 PEP 249 常量与异常层级（`pygoose.GooseError` 继承自 `pygoose.dbapi.DatabaseError`）。
+直接调用 `Session.sql`、`Session.submit` 或 `Relation` 时，客户端参数校验失败会抛出 `TypeError`、`ValueError` 或 `OverflowError`，而引擎、已关闭句柄与 Coordinator 错误统一抛出 `pygoose.GooseError`（同时继承自 `pygoose.dbapi.DatabaseError` 与 `RuntimeError`）。如需兼容 Python DB-API 2.0（例如配合 `executemany()`、SQLAlchemy 或传统数据库工具），可调用 `db.cursor()` 获取游标，并从 `pygoose.dbapi` 导入 PEP 249 常量与异常层级；`Cursor.execute` 与 `Cursor.executemany` 会将参数绑定与数值越界错误分别映射为 `ProgrammingError` 与 `DataError`。
 
 ### 统一惰性 `Relation` 读写
 

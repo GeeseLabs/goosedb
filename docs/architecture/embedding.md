@@ -44,7 +44,7 @@ Full symbol contract: [C11 ABI Reference](../reference/clients/c-abi.md).
 ## Code Entry Points & Next Steps
 
 - `crates/goose-dataframe/src/database.rs`, `context.rs`, `stream.rs`: Rust `Database`, copy-on-write `Session`, and `QueryStream`.
-- `crates/goose-dataframe/src/ffi.rs` and `include/goose.h`: 16-symbol C11 ABI and `goose_session_last_error_json`.
+- `crates/goose-dataframe/src/ffi.rs` and `crates/goose-dataframe/include/goose.h`: 16-symbol C11 ABI and `goose_session_last_error_json`.
 - `python/`: zero-dependency `pygoose` bindings and Arrow `PyCapsule` bridge.
 - `sdks/`: TypeScript and Go HTTP clients.
 - **Previous:** [← 13. Coordinator & CLI](./coordinator.md) · **Next:** [15. Security & Multi-Tenancy →](./security.md)
