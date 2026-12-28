@@ -54,6 +54,7 @@ pub struct RowVectorChunkEncoder {
     batch_count: u32,
     used_column_encoding: bool,
     decoded_column_bytes: usize,
+    unencoded_payload_bytes: usize,
 }
 
 impl RowVectorChunkEncoder {
@@ -129,6 +130,15 @@ impl RowVectorChunkEncoder {
                     self.used_column_encoding = true;
                     self.decoded_column_bytes = next_decoded;
                 }
+                self.unencoded_payload_bytes = self
+                    .unencoded_payload_bytes
+                    .saturating_add(outcome.unencoded_payload_bytes);
+                // Keep 8 bytes of spare capacity whenever any frame in this chunk is
+                // column-encoded so `finish_maybe_compressed` shifts the payload in place
+                // for `decoded_column_bytes: u64` with zero reallocation at flush time.
+                if self.used_column_encoding && self.buf.capacity() - self.buf.len() < 8 {
+                    self.buf.reserve(8);
+                }
                 Ok(outcome)
             }
             Err(error) => {
@@ -163,8 +173,9 @@ impl RowVectorChunkEncoder {
         let previous = self.buf.len();
         let previous_used = self.used_column_encoding;
         let previous_decoded = self.decoded_column_bytes;
+        let previous_unencoded = self.unencoded_payload_bytes;
         let outcome = self.append_frame(batch, hints, reports)?;
-        let header_extra = if self.used_column_encoding { 8 } else { 0 };
+        let header_extra = if self.used_column_encoding { 12 } else { 0 };
         let peak = self
             .buf
             .len()
@@ -181,6 +192,7 @@ impl RowVectorChunkEncoder {
         self.batch_count -= 1;
         self.used_column_encoding = previous_used;
         self.decoded_column_bytes = previous_decoded;
+        self.unencoded_payload_bytes = previous_unencoded;
         Ok(None)
     }
 
@@ -198,19 +210,72 @@ impl RowVectorChunkEncoder {
         self.used_column_encoding
     }
 
+    /// Returns `true` when outer whole-chunk LZ4 compression is worthwhile under an explicit
+    /// outer-compression policy (`ShuffleWireCompression::Always` / object-store shuffle).
+    ///
+    /// Pure column-encoded numeric chunks skip outer LZ4 to avoid double compression, while
+    /// mixed chunks carrying substantial unencoded payload (`>= 1 KiB` and `>= 25%` of the
+    /// raw frame bytes, e.g. wide `Utf8`/`Binary`/`Variant` columns alongside encoded numbers)
+    /// remain eligible for outer LZ4 with the dual-flag chunk header.
+    pub fn should_attempt_outer_lz4(&self) -> bool {
+        let raw_len = self.buf.len().saturating_sub(4);
+        if raw_len < MIN_COMPRESS_RAW_BYTES {
+            return false;
+        }
+        !FrameEncodeOutcome {
+            used_column_encoding: self.used_column_encoding,
+            decoded_column_bytes: self.decoded_column_bytes,
+            unencoded_payload_bytes: self.unencoded_payload_bytes,
+        }
+        .skips_outer_lz4(raw_len, MIN_COMPRESS_RAW_BYTES)
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.finish_maybe_compressed(false)
     }
 
     /// Finalizes the chunk, optionally compressing the concatenated [`GooseFrame`] payload via
-    /// [`crate::wire_chunk_compression`] when `compress` is `true`, no frame used column-level
-    /// encoding (avoiding double compression), raw frame bytes `>= 1024`, and the compressed
-    /// representation is strictly smaller than the uncompressed buffer.
+    /// [`crate::wire_chunk_compression`] when `compress` is `true`,
+    /// [`Self::should_attempt_outer_lz4`] holds, and the compressed representation is strictly
+    /// smaller than the uncompressed chunk.
     pub fn finish_maybe_compressed(mut self, compress: bool) -> Vec<u8> {
         if self.batch_count == 0 {
             return 0u32.to_le_bytes().to_vec();
         }
+        if compress
+            && self.should_attempt_outer_lz4()
+            && let Some(codec) = crate::source::wire_chunk_compression()
+        {
+            let raw = &self.buf[4..];
+            if raw.len() <= MAX_DECOMPRESSED_CHUNK_BYTES {
+                let uncompressed_len = raw.len() as u32;
+                let header_bytes = if self.used_column_encoding { 16 } else { 8 };
+                let plain_total = self
+                    .buf
+                    .len()
+                    .saturating_add(usize::from(self.used_column_encoding) * 8);
+                if let Some(compressed) = codec.compress(raw)
+                    && compressed.len().saturating_add(header_bytes) < plain_total
+                {
+                    let mut out = Vec::with_capacity(header_bytes + compressed.len());
+                    let flags = COMPRESSED_CHUNK_FLAG
+                        | if self.used_column_encoding {
+                            COLUMN_ENCODED_CHUNK_FLAG
+                        } else {
+                            0
+                        };
+                    write_u32(&mut out, self.batch_count | flags);
+                    write_u32(&mut out, uncompressed_len);
+                    if self.used_column_encoding {
+                        out.extend_from_slice(&(self.decoded_column_bytes as u64).to_le_bytes());
+                    }
+                    out.extend_from_slice(&compressed);
+                    return out;
+                }
+            }
+        }
         if self.used_column_encoding {
+            debug_assert!(self.buf.capacity() >= self.buf.len() + 8);
             let old_len = self.buf.len();
             self.buf.resize(old_len + 8, 0);
             self.buf.copy_within(4..old_len, 12);
@@ -218,24 +283,6 @@ impl RowVectorChunkEncoder {
                 .copy_from_slice(&(self.batch_count | COLUMN_ENCODED_CHUNK_FLAG).to_le_bytes());
             self.buf[4..12].copy_from_slice(&(self.decoded_column_bytes as u64).to_le_bytes());
             return self.buf;
-        }
-        if compress
-            && self.buf.len() >= 4 + MIN_COMPRESS_RAW_BYTES
-            && let Some(codec) = crate::source::wire_chunk_compression()
-        {
-            let raw = &self.buf[4..];
-            if raw.len() <= MAX_DECOMPRESSED_CHUNK_BYTES {
-                let uncompressed_len = raw.len() as u32;
-                if let Some(compressed) = codec.compress(raw)
-                    && compressed.len().saturating_add(8) < self.buf.len()
-                {
-                    let mut out = Vec::with_capacity(8 + compressed.len());
-                    write_u32(&mut out, self.batch_count | COMPRESSED_CHUNK_FLAG);
-                    write_u32(&mut out, uncompressed_len);
-                    out.extend_from_slice(&compressed);
-                    return out;
-                }
-            }
         }
         self.buf[..4].copy_from_slice(&self.batch_count.to_le_bytes());
         self.buf

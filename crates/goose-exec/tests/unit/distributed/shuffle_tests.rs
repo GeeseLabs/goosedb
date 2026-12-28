@@ -1063,6 +1063,19 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     assert!(!lz4_out.is_empty());
     assert!(lz4_out.iter().all(|f| is_lz4(f) && !is_col_enc(f)));
 
+    // Pure-numeric batch under Always uses column encoding ONLY (skips double LZ4).
+    let num_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let num_batch = RowVector::new(
+        num_schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+        ],
+    )
+    .unwrap();
     let no_double_out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
     with_streaming_shuffle_with_transport(
         &always_ex,
@@ -1079,7 +1092,7 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
         ),
         |s| {
             let mut w = s.writer();
-            w.push(batch)?;
+            w.push(num_batch)?;
             w.finish()
         },
     )
@@ -1087,6 +1100,141 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     let no_double_out = no_double_out.into_inner();
     assert!(!no_double_out.is_empty());
     assert!(no_double_out.iter().all(|f| !is_lz4(f) && is_col_enc(f)));
+
+    // Mixed numeric + wide repetitive Utf8 batch under Always (including object-store shuffle)
+    // uses the dual-flag header (COMPRESSED_CHUNK_FLAG | COLUMN_ENCODED_CHUNK_FLAG) so wide
+    // unencoded strings still get LZ4 compression without discarding column encoding.
+    let mixed_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let mixed_batch = RowVector::new(
+        mixed_schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &long_strs).unwrap(),
+        ],
+    )
+    .unwrap();
+    let dual_out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &always_ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            usize::MAX,
+            &MemoryPool::unbounded(),
+            None,
+            Some(&|_, _, bytes| {
+                dual_out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(mixed_batch)?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let dual_out = dual_out.into_inner();
+    assert!(!dual_out.is_empty());
+    assert!(dual_out.iter().all(|f| is_lz4(f) && is_col_enc(f)));
+    for chunk in &dual_out {
+        let decoded = goose_vector::decode_row_vector_chunk(chunk).unwrap();
+        assert!(!decoded.is_empty());
+    }
+}
+
+#[test]
+fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_pool() {
+    goose_io::ensure_wire_chunk_compression();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let n = 4_096usize;
+    let batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64)
+                    .map(|i| ScalarValue::Int64(i / 16))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // 1. Direct RowVectorChunkEncoder: single-frame finish_maybe_compressed(false) must shift in
+    //    place with strictly zero Vec capacity growth.
+    let hints = [
+        Some(goose_vector::WireColumnEncoding::DeltaBitPack),
+        Some(goose_vector::WireColumnEncoding::Rle),
+    ];
+    let mut enc = goose_vector::RowVectorChunkEncoder::default();
+    let outcome = enc
+        .try_push_with_column_codecs(&batch, &hints, None)
+        .unwrap();
+    assert!(outcome.used_column_encoding);
+    let cap_before = enc.capacity_bytes();
+    let wire = enc.finish_maybe_compressed(false);
+    assert_eq!(
+        wire.capacity(),
+        cap_before,
+        "finish_maybe_compressed must not reallocate single-frame column-encoded chunk"
+    );
+
+    // 2. End-to-end tight-pool DriverShuffleWriter flush: reserve nearly all of the pool leaving
+    //    only minimal headroom above the encoder workspace so any 2x reallocation at flush would
+    //    fail with ResourceExhausted.
+    let pool = MemoryPool::new(512 * 1024);
+    let mut ex = OutgoingExchange::for_targets(
+        15,
+        Partitioning::Broadcast,
+        vec!["10.0.0.1:9001".to_string(), "10.0.0.2:9001".to_string()],
+        1,
+        None,
+        goose_exec::ShuffleWireCompression::Auto,
+    );
+    ex.local_target_idx = Some(0);
+    ex.attempt = Some(1);
+    let out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            pool.limit_bytes(),
+            &pool,
+            None,
+            Some(&|_, _, bytes| {
+                out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(batch.clone())?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let chunks = out.into_inner();
+    assert!(!chunks.is_empty());
+    let total_rows: usize = chunks
+        .iter()
+        .flat_map(|c| goose_vector::decode_row_vector_chunk(c).unwrap())
+        .map(|b| b.num_rows)
+        .sum();
+    assert_eq!(total_rows, n);
 }
 
 #[test]

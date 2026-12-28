@@ -427,7 +427,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     )
     .unwrap();
 
-    // Verify single-pass O(N) selector picks PFOR for outlier column, RLE for runs,
+    // Verify single-pass O(N) selector picks PFOR for positive-outlier column, RLE for runs,
     // DeltaBitPack for monotonic timestamps/deltas, ForBitPack for UInt64, and None for wide
     // Decimal.
     assert_eq!(
@@ -459,6 +459,47 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
             &batch.column(16).to_flat()
         ),
         None
+    );
+
+    // PFOR estimator regression counterexamples (must stay exact on `min_v` unsigned deltas):
+    // 1. Alternating `[0, i32::MAX]` (500 highs > n/16): Int32 is incompressible (`None`), Int64
+    //    picks `ForBitPack` (never mis-estimates 11 B PFOR).
+    let alt_i32 = Vector::from_scalars(
+        &DataType::Int32,
+        &(0..1_000)
+            .map(|i| ScalarValue::Int32(if i % 2 == 0 { 0 } else { i32::MAX }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .to_flat();
+    assert_eq!(
+        goose_exec::test_utils::distributed::shuffle::select_wire_column_encoding(&alt_i32),
+        None
+    );
+    let alt_i64 = Vector::from_scalars(
+        &DataType::Int64,
+        &(0..1_000)
+            .map(|i| ScalarValue::Int64(if i % 2 == 0 { 0 } else { i64::from(i32::MAX) }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .to_flat();
+    assert_eq!(
+        goose_exec::test_utils::distributed::shuffle::select_wire_column_encoding(&alt_i64),
+        Some(WireColumnEncoding::ForBitPack)
+    );
+    // 2. `999 * 10 + 1 * (-1_000_000_000)` must pick `Rle`, never hijacked by median-anchor PFOR.
+    let neg_outlier_rle = Vector::from_scalars(
+        &DataType::Int64,
+        &(0..1_000)
+            .map(|i| ScalarValue::Int64(if i == 500 { -1_000_000_000 } else { 10 }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .to_flat();
+    assert_eq!(
+        goose_exec::test_utils::distributed::shuffle::select_wire_column_encoding(&neg_outlier_rle),
+        Some(WireColumnEncoding::Rle)
     );
 
     let hints = vec![
@@ -512,8 +553,9 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
         "wide Decimal must fall back to FLAT"
     );
 
-    // Even when `compress = true`, column-encoded chunks skip outer LZ4 (no double compression).
-    let wire = enc.finish_maybe_compressed(true);
+    // Under Auto (`compress = false`), column-encoded chunk emits COLUMN_ENCODED_CHUNK_FLAG
+    // without outer LZ4.
+    let wire = enc.finish_maybe_compressed(false);
     let plain = encode_row_vector_chunk(std::slice::from_ref(&batch));
     let header_word = u32::from_le_bytes(wire[..4].try_into().unwrap());
     assert_ne!(header_word & COLUMN_ENCODED_CHUNK_FLAG, 0);
@@ -533,6 +575,41 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     );
     let decoded = decode_row_vector_chunk(&wire).unwrap();
     assert_lossless(&decoded, std::slice::from_ref(&batch));
+
+    // On a pure column-encoded numeric batch, even `finish_maybe_compressed(true)` skips outer
+    // LZ4 (zero double compression).
+    let pure_num = RowVector::new_with_rows(
+        Arc::new(Schema::new(vec![
+            Field::new("i64_for", DataType::Int64, true),
+            Field::new("i64_pfor", DataType::Int64, true),
+            Field::new("ts_col", DataType::TimestampMicros, true),
+        ])),
+        vec![
+            batch.column(3).clone(),
+            batch.column(5).clone(),
+            batch.column(13).clone(),
+        ],
+        n,
+    )
+    .unwrap();
+    let mut pure_enc = RowVectorChunkEncoder::default();
+    pure_enc
+        .try_push_with_column_codecs(
+            &pure_num,
+            &[
+                Some(WireColumnEncoding::ForBitPack),
+                Some(WireColumnEncoding::PforFastLanes1024),
+                Some(WireColumnEncoding::DeltaBitPack),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(!pure_enc.should_attempt_outer_lz4());
+    let pure_wire = pure_enc.finish_maybe_compressed(true);
+    let pure_hdr = u32::from_le_bytes(pure_wire[..4].try_into().unwrap());
+    assert_ne!(pure_hdr & COLUMN_ENCODED_CHUNK_FLAG, 0);
+    assert_eq!(pure_hdr & COMPRESSED_CHUNK_FLAG, 0);
+    assert_lossless(&decode_row_vector_chunk(&pure_wire).unwrap(), &[pure_num]);
 
     // 0-row and 1-row batches roundtrip cleanly through both direct codec and GooseFrame.
     let codec = goose_vector::wire_column_codec().unwrap();
@@ -777,6 +854,68 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
         0
     );
     assert!(row_vector_chunk_decode_reservation(&bounded_wire).unwrap() <= generous);
+
+    // 8. Dual-flag (COMPRESSED_CHUNK_FLAG | COLUMN_ENCODED_CHUNK_FLAG) roundtrip, reservation,
+    //    truncation, and forged decoded_column_bytes rejection on a mixed numeric + wide Utf8
+    //    batch.
+    let mixed_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let mixed_batch = RowVector::new(
+        mixed_schema,
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..n)
+                    .map(|i| {
+                        ScalarValue::Utf8(format!(
+                            "repetitive_dual_flag_payload_{:02}_aaaaaaaaaaaaaaaaaaaaaaaa",
+                            i % 4
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut dual_enc = RowVectorChunkEncoder::default();
+    let dual_out = dual_enc
+        .try_push_with_column_codecs(
+            &mixed_batch,
+            &[Some(WireColumnEncoding::DeltaBitPack)],
+            None,
+        )
+        .unwrap();
+    assert!(dual_out.used_column_encoding);
+    assert!(dual_enc.should_attempt_outer_lz4());
+    let dual_wire = dual_enc.finish_maybe_compressed(true);
+    let dual_header = u32::from_le_bytes(dual_wire[..4].try_into().unwrap());
+    assert_ne!(dual_header & COMPRESSED_CHUNK_FLAG, 0);
+    assert_ne!(dual_header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+    let dual_res = row_vector_chunk_decode_reservation(&dual_wire).unwrap();
+    assert!(dual_res >= dual_wire.len() + dual_out.decoded_column_bytes);
+    assert_lossless(
+        &decode_row_vector_chunk(&dual_wire).unwrap(),
+        &[mixed_batch],
+    );
+    // Forged decoded_column_bytes inside a dual-flag header (bytes 8..16) must fail closed.
+    let mut forged_dual = dual_wire.clone();
+    forged_dual[8..16].copy_from_slice(&8u64.to_le_bytes());
+    assert_eq!(
+        decode_row_vector_chunk(&forged_dual).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+    assert_eq!(
+        decode_row_vector_chunk(&dual_wire[..14]).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
 }
 
 #[test]

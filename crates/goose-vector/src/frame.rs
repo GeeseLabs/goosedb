@@ -86,6 +86,21 @@ pub struct FrameEncodeOutcome {
     pub used_column_encoding: bool,
     /// Uncompressed value-buffer bytes across all columns that used a [`WireColumnEncoding`].
     pub decoded_column_bytes: usize,
+    /// Wire body bytes contributed by columns that were NOT encoded with [`WireColumnEncoding`]
+    /// (e.g. `Utf8`, `Binary`, `Variant`, `Float`, or flat fallback columns).
+    pub unencoded_payload_bytes: usize,
+}
+
+impl FrameEncodeOutcome {
+    /// Single-source decision for whether outer whole-chunk/spill LZ4 should be skipped after
+    /// column encoding: skip when column encoding covered the primary payload (unencoded body
+    /// bytes are below `min_unencoded_bytes` or below 25% of `payload_bytes`).
+    #[inline]
+    pub const fn skips_outer_lz4(self, payload_bytes: usize, min_unencoded_bytes: usize) -> bool {
+        self.used_column_encoding
+            && (self.unencoded_payload_bytes < min_unencoded_bytes
+                || self.unencoded_payload_bytes.saturating_mul(4) < payload_bytes)
+    }
 }
 
 #[cfg(not(target_endian = "little"))]
@@ -1166,14 +1181,19 @@ impl GooseFrame {
             }
             match col {
                 Vector::Constant(c) => {
+                    let body_before = body.bytes.len();
                     write_u8(&mut meta, COL_ENC_CONSTANT);
                     let one = Vector::Constant(c.with_len(1)).try_to_flat()?;
                     encode_flat_meta_and_body(&mut meta, &mut body, &one)?;
+                    outcome.unencoded_payload_bytes = outcome
+                        .unencoded_payload_bytes
+                        .saturating_add(body.bytes.len() - body_before);
                     if let Some(rep) = reports.as_deref_mut() {
                         rep.push(ColEncodeReport::default());
                     }
                 }
                 Vector::Dictionary(d) => {
+                    let body_before = body.bytes.len();
                     encode_dictionary_or_flat(
                         &mut meta,
                         &mut body,
@@ -1182,6 +1202,9 @@ impl GooseFrame {
                         &field.data_type,
                         batch.num_rows,
                     )?;
+                    outcome.unencoded_payload_bytes = outcome
+                        .unencoded_payload_bytes
+                        .saturating_add(body.bytes.len() - body_before);
                     if let Some(rep) = reports.as_deref_mut() {
                         rep.push(ColEncodeReport::default());
                     }
@@ -1216,8 +1239,12 @@ impl GooseFrame {
                         }
                     }
                     if !wrote_encoded {
+                        let body_before = body.bytes.len();
                         write_u8(&mut meta, COL_ENC_FLAT);
                         encode_flat_meta_and_body(&mut meta, &mut body, &flat)?;
+                        outcome.unencoded_payload_bytes = outcome
+                            .unencoded_payload_bytes
+                            .saturating_add(body.bytes.len() - body_before);
                     }
                     if let Some(rep) = reports.as_deref_mut() {
                         rep.push(col_report);
@@ -1238,8 +1265,12 @@ impl GooseFrame {
             0
         };
 
+        // Reserve 8 extra bytes when column-encoded so
+        // `RowVectorChunkEncoder::finish_maybe_compressed` can shift the payload in place
+        // for `decoded_column_bytes: u64` with zero reallocation.
+        let header_headroom = usize::from(outcome.used_column_encoding) * 8;
         let start = out.len();
-        out.reserve(total_len);
+        out.reserve(total_len.saturating_add(header_headroom));
         out.extend_from_slice(&GOOSE_FRAME_MAGIC);
         out.extend_from_slice(&GOOSE_FRAME_VERSION.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());

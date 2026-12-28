@@ -14,6 +14,9 @@
 
 //! [`WireColumnCodec`] adapter over `goose-format`'s existing paged column encoders and decoders
 //! (`ForBitPack`, `DeltaBitPack`, `PforFastLanes1024`, `Rle`).
+//!
+//! All four decoders stream directly into the target [`MutableBuffer<T>`] with zero intermediate
+//! heap scratch (`0 B` amplification above `decoded_column_bytes`).
 
 use std::cell::RefCell;
 
@@ -26,11 +29,14 @@ use goose_vector::VectorError;
 use goose_vector::WireColumnCodec;
 use goose_vector::WireColumnEncoding;
 
-use super::bitpack::unpack_u64_lanes;
+use super::PAGE_ROWS;
+use super::bitpack::low_bits_mask;
+use super::bitpack::read_packed_bits;
+use super::bitpack::read_varint_u32;
+use super::bitpack::unpack_bits_with;
+use super::bitpack::zigzag_decode;
 use super::decode::ForBitPackValues;
 use super::decode::check_packed_bytes;
-use super::decode::decode_i64_delta_to_vec;
-use super::decode::decode_i64_rle_to_vec;
 use super::decode::for_bitpack_header;
 use super::int_like::IntLikeFill;
 use super::int_like::encode_i64_delta_body;
@@ -42,27 +48,19 @@ use super::pfor::PforRows;
 use super::pfor::encode_pfor_body;
 use crate::IoError;
 
-const MAX_RETAINED_SCRATCH_ELEMS: usize = 65_536;
-
-#[derive(Default)]
-struct WireScratch {
-    tmp_u64: Vec<u64>,
-    tmp_i64: Vec<i64>,
-}
+/// Cap encode-only TLS `Vec<i64>` retention at one page (`4,096 * 8 = 32 KiB`).
+const MAX_RETAINED_ENCODE_SCRATCH_ELEMS: usize = PAGE_ROWS;
 
 thread_local! {
-    static WIRE_SCRATCH: RefCell<WireScratch> = RefCell::new(WireScratch::default());
+    static ENCODE_I64_SCRATCH: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
 }
 
-fn with_wire_scratch<R>(f: impl FnOnce(&mut WireScratch) -> R) -> R {
-    WIRE_SCRATCH.with(|cell| {
+fn with_encode_i64_scratch<R>(f: impl FnOnce(&mut Vec<i64>) -> R) -> R {
+    ENCODE_I64_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let res = f(&mut scratch);
-        if scratch.tmp_u64.capacity() > MAX_RETAINED_SCRATCH_ELEMS {
-            scratch.tmp_u64 = Vec::new();
-        }
-        if scratch.tmp_i64.capacity() > MAX_RETAINED_SCRATCH_ELEMS {
-            scratch.tmp_i64 = Vec::new();
+        if scratch.capacity() > MAX_RETAINED_ENCODE_SCRATCH_ELEMS {
+            *scratch = Vec::new();
         }
         res
     })
@@ -70,22 +68,6 @@ fn with_wire_scratch<R>(f: impl FnOnce(&mut WireScratch) -> R) -> R {
 
 fn map_decode_err(err: exn::Exn<IoError>) -> exn::Exn<VectorError> {
     exn::Exn::new(VectorError::data_corruption(err.to_string()))
-}
-
-struct SliceFill<'a>(&'a [i64]);
-
-impl IntLikeFill for SliceFill<'_> {
-    #[inline(always)]
-    fn fill<T: Copy>(
-        &self,
-        out: &mut [T],
-        conv: impl Fn(i64) -> T + Copy,
-    ) -> exn::Result<(), IoError> {
-        for (dst, &v) in out.iter_mut().zip(self.0) {
-            *dst = conv(v);
-        }
-        Ok(())
-    }
 }
 
 fn encode_i64_slice(
@@ -113,6 +95,136 @@ fn exact_packed_body_len(
     header_len
         .checked_add(bits.div_ceil(8))
         .ok_or_else(|| VectorError::data_corruption("Wire bit-packed byte length overflow").into())
+}
+
+/// Zero-scratch streaming `DeltaBitPack` decoder over `bitpack::unpack_bits_with`.
+struct DeltaBitPackValues<'a> {
+    first: i64,
+    bw: u8,
+    packed: &'a [u8],
+}
+
+impl IntLikeFill for DeltaBitPackValues<'_> {
+    fn fill<T: Copy>(
+        &self,
+        out: &mut [T],
+        conv: impl Fn(i64) -> T + Copy,
+    ) -> exn::Result<(), IoError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut cur = self.first;
+        out[0] = conv(cur);
+        unpack_bits_with(self.packed, out.len() - 1, self.bw, |i, z| {
+            cur = cur.wrapping_add(zigzag_decode(z));
+            out[i + 1] = conv(cur);
+        });
+        Ok(())
+    }
+}
+
+/// Zero-scratch streaming `Rle` decoder reading each run value directly from its FOR-bitpacked
+/// run table via `read_packed_bits` and filling the target output slice in place.
+struct RleBitPackValues<'a> {
+    nruns: usize,
+    min_v: i64,
+    for_bw: u8,
+    packed_vals: &'a [u8],
+    varints: &'a [u8],
+}
+
+impl<'a> RleBitPackValues<'a> {
+    fn parse(body: &'a [u8], num_rows: usize) -> exn::Result<Self, VectorError> {
+        if body.len() < 4 {
+            exn::bail!(VectorError::data_corruption(
+                "Truncated wire RLE column header"
+            ));
+        }
+        let nruns = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        if nruns == 0 {
+            if num_rows != 0 || body.len() != 4 {
+                exn::bail!(VectorError::data_corruption(
+                    "Invalid empty wire RLE column"
+                ));
+            }
+            return Ok(Self {
+                nruns: 0,
+                min_v: 0,
+                for_bw: 0,
+                packed_vals: &[],
+                varints: &[],
+            });
+        }
+        if nruns > num_rows {
+            exn::bail!(VectorError::data_corruption(
+                "Wire RLE run count exceeds row count"
+            ));
+        }
+        if body.len() < 8 {
+            exn::bail!(VectorError::data_corruption(
+                "Truncated wire RLE value length"
+            ));
+        }
+        let vlen = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+        let vend = 8usize
+            .checked_add(vlen)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| VectorError::data_corruption("Truncated wire RLE run values"))?;
+        let (min_v, for_bw, packed_vals) =
+            for_bitpack_header(&body[8..vend], nruns).map_err(map_decode_err)?;
+        let expected_vlen = exact_packed_body_len(9, nruns, for_bw)?;
+        if vlen != expected_vlen {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Trailing bytes in wire RLE run values: {vlen} != {expected_vlen}"
+            )));
+        }
+        // Validate every run length and exact byte consumption BEFORE allocating output buffer.
+        let varints = &body[vend..];
+        let mut pos = 0usize;
+        let mut total_rows = 0usize;
+        for _ in 0..nruns {
+            let cnt = read_varint_u32(varints, &mut pos).map_err(map_decode_err)? as usize + 1;
+            total_rows = total_rows.saturating_add(cnt);
+            if total_rows > num_rows {
+                exn::bail!(VectorError::data_corruption(
+                    "Wire RLE run lengths exceed row count"
+                ));
+            }
+        }
+        if total_rows != num_rows || pos != varints.len() {
+            exn::bail!(VectorError::data_corruption(
+                "Wire RLE row count or byte length mismatch"
+            ));
+        }
+        Ok(Self {
+            nruns,
+            min_v,
+            for_bw,
+            packed_vals,
+            varints,
+        })
+    }
+}
+
+impl IntLikeFill for RleBitPackValues<'_> {
+    fn fill<T: Copy>(
+        &self,
+        out: &mut [T],
+        conv: impl Fn(i64) -> T + Copy,
+    ) -> exn::Result<(), IoError> {
+        let mask = low_bits_mask(self.for_bw);
+        let bw = usize::from(self.for_bw);
+        let mut vpos = 0usize;
+        let mut row = 0usize;
+        for run_idx in 0..self.nruns {
+            let d = read_packed_bits(self.packed_vals, run_idx * bw, mask);
+            let val = conv((self.min_v as u64).wrapping_add(d) as i64);
+            let cnt = read_varint_u32(self.varints, &mut vpos)? as usize + 1;
+            out[row..row + cnt].fill(val);
+            row += cnt;
+        }
+        Ok(())
+    }
 }
 
 fn fill_buffer<T: Copy + Default + Send + Sync + 'static>(
@@ -219,16 +331,15 @@ fn decode_u64_for_wire(
             body.len()
         )));
     }
-    let values = with_wire_scratch(|scratch| {
-        unpack_u64_lanes(&body[9..], num_rows, bw, &mut scratch.tmp_u64);
-        let mut buf = MutableBuffer::<u64>::with_capacity(num_rows);
-        buf.resize(num_rows, 0);
-        for (dst, &delta) in buf.iter_mut().zip(scratch.tmp_u64.iter()) {
-            *dst = min_v.wrapping_add(delta);
-        }
-        buf.freeze()
+    let mut buf = MutableBuffer::<u64>::zeroed(num_rows);
+    let out = buf.as_mut_slice();
+    unpack_bits_with(&body[9..], num_rows, bw, |i, delta| {
+        out[i] = min_v.wrapping_add(delta);
     });
-    Ok(FlatVector::UInt64 { values, nulls })
+    Ok(FlatVector::UInt64 {
+        values: buf.freeze(),
+        nulls,
+    })
 }
 
 /// [`WireColumnCodec`] backed by `goose-format`'s `ForBitPack`, `DeltaBitPack`,
@@ -256,74 +367,68 @@ impl WireColumnCodec for FormatWireColumnCodec {
                 Ok(true)
             }
             FlatVector::Int8 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::Int16 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::UInt8 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::UInt16 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::UInt32 { values, nulls } => {
-                with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64
-                        .extend(values.as_slice().iter().map(|&v| i64::from(v)));
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.extend(values.as_slice().iter().map(|&v| i64::from(v)));
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                 });
                 Ok(true)
             }
             FlatVector::Decimal128 { values, nulls, .. } => {
-                let encoded = with_wire_scratch(|s| {
-                    s.tmp_i64.clear();
-                    s.tmp_i64.reserve(values.len());
+                let encoded = with_encode_i64_scratch(|tmp| {
+                    tmp.clear();
+                    tmp.reserve(values.len());
                     for (row, &v) in values.as_slice().iter().enumerate() {
                         if nulls.as_ref().is_none_or(|b| b.is_set(row)) {
                             let Ok(narrow) = i64::try_from(v) else {
                                 return false;
                             };
-                            s.tmp_i64.push(narrow);
+                            tmp.push(narrow);
                         } else {
-                            s.tmp_i64.push(0);
+                            tmp.push(0);
                         }
                     }
-                    encode_i64_slice(&s.tmp_i64, nulls.as_ref(), encoding, out);
+                    encode_i64_slice(tmp, nulls.as_ref(), encoding, out);
                     true
                 });
                 Ok(encoded)
@@ -380,61 +485,37 @@ impl WireColumnCodec for FormatWireColumnCodec {
                 }
                 fill_wire_flat_vector(dt, num_rows, nulls, &PforRows(page), validate_untrusted)
             }
-            WireColumnEncoding::DeltaBitPack => with_wire_scratch(|scratch| {
-                let consumed = decode_i64_delta_to_vec(
-                    body,
-                    num_rows,
-                    &mut scratch.tmp_u64,
-                    &mut scratch.tmp_i64,
-                )
-                .map_err(map_decode_err)?;
-                if consumed != body.len() {
+            WireColumnEncoding::DeltaBitPack => {
+                if body.len() < 9 {
+                    exn::bail!(VectorError::data_corruption(
+                        "Truncated wire Delta column header"
+                    ));
+                }
+                let first = i64::from_le_bytes(body[0..8].try_into().unwrap());
+                let bw = body[8];
+                if bw > 64 || (num_rows == 0 && bw != 0) {
+                    exn::bail!(VectorError::data_corruption("Invalid wire Delta bit width"));
+                }
+                let delta_count = num_rows.saturating_sub(1);
+                check_packed_bytes(body.len(), 9, delta_count, bw).map_err(map_decode_err)?;
+                let expected = exact_packed_body_len(9, delta_count, bw)?;
+                if body.len() != expected {
                     exn::bail!(VectorError::data_corruption(format!(
-                        "Trailing bytes in wire Delta column: {} != {consumed}",
+                        "Trailing bytes in wire Delta column: {} != {expected}",
                         body.len()
                     )));
                 }
-                fill_wire_flat_vector(
-                    dt,
-                    num_rows,
-                    nulls,
-                    &SliceFill(&scratch.tmp_i64),
-                    validate_untrusted,
-                )
-            }),
-            WireColumnEncoding::Rle => with_wire_scratch(|scratch| {
-                let consumed = decode_i64_rle_to_vec(
-                    body,
-                    num_rows,
-                    &mut scratch.tmp_u64,
-                    &mut scratch.tmp_i64,
-                )
-                .map_err(map_decode_err)?;
-                if consumed != body.len() {
-                    exn::bail!(VectorError::data_corruption(format!(
-                        "Trailing bytes in wire RLE column: {} != {consumed}",
-                        body.len()
-                    )));
-                }
-                if num_rows > 0 {
-                    let nruns = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-                    let vlen = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
-                    let for_bw = body[8 + 8];
-                    let expected_vlen = exact_packed_body_len(9, nruns, for_bw)?;
-                    if vlen != expected_vlen {
-                        exn::bail!(VectorError::data_corruption(format!(
-                            "Trailing bytes in wire RLE run values: {vlen} != {expected_vlen}"
-                        )));
-                    }
-                }
-                fill_wire_flat_vector(
-                    dt,
-                    num_rows,
-                    nulls,
-                    &SliceFill(&scratch.tmp_i64),
-                    validate_untrusted,
-                )
-            }),
+                let values = DeltaBitPackValues {
+                    first,
+                    bw,
+                    packed: &body[9..],
+                };
+                fill_wire_flat_vector(dt, num_rows, nulls, &values, validate_untrusted)
+            }
+            WireColumnEncoding::Rle => {
+                let values = RleBitPackValues::parse(body, num_rows)?;
+                fill_wire_flat_vector(dt, num_rows, nulls, &values, validate_untrusted)
+            }
         }
     }
 }

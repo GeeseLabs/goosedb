@@ -45,44 +45,6 @@ const fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-#[inline]
-fn median3(a: i64, b: i64, c: i64) -> i64 {
-    if a <= b {
-        if b <= c {
-            b
-        } else if a <= c {
-            c
-        } else {
-            a
-        }
-    } else if a <= c {
-        a
-    } else if b <= c {
-        c
-    } else {
-        b
-    }
-}
-
-fn find_valid_anchor(
-    len: usize,
-    nulls: Option<&Bitmap>,
-    get: impl Fn(usize) -> i64,
-) -> Option<i64> {
-    if len == 0 {
-        return None;
-    }
-    let valid = |i: usize| nulls.is_none_or(|b| b.is_set(i));
-    let first = (0..len).find(|&i| valid(i))?;
-    let last = (first..len).rfind(|&i| valid(i)).unwrap_or(first);
-    let mid_idx = first + (last - first) / 2;
-    let mid = (mid_idx..=last)
-        .find(|&i| valid(i))
-        .or_else(|| (first..mid_idx).rfind(|&i| valid(i)))
-        .unwrap_or(first);
-    Some(median3(get(first), get(mid), get(last)))
-}
-
 struct SignedColStats {
     num_rows: usize,
     non_null: usize,
@@ -90,12 +52,45 @@ struct SignedColStats {
     max_v: i64,
     adjacent_delta_or: u64,
     run_changes: usize,
-    bw_hist: [u32; 65],
+}
+
+/// Evaluates exact PFOR body size from a `min_v`-referenced unsigned delta bit-width histogram
+/// (`hist[w]` = count of rows with `bit_width_u64((v as u64).wrapping_sub(min_v as u64)) == w`),
+/// matching `goose-format`'s `encode_pfor_body` baseline and exception cap (`n / 16`).
+fn estimate_pfor_bytes(hist: &[u32; 65], n: usize) -> usize {
+    let bw_max = hist.iter().rposition(|&c| c > 0).unwrap_or(0);
+    let max_exc = if n <= MAX_PFOR_PATCHED_ROWS {
+        n / 16
+    } else {
+        0
+    };
+    let size = |bw: usize, exc: usize| {
+        let lanes = n.saturating_mul(bw).div_ceil(8);
+        let exc_bytes = if exc == 0 {
+            0
+        } else {
+            1usize
+                .saturating_add(exc.saturating_mul(2))
+                .saturating_add(exc.saturating_mul(bw_max.saturating_sub(bw)).div_ceil(8))
+        };
+        11usize.saturating_add(lanes).saturating_add(exc_bytes)
+    };
+    let mut best = size(bw_max, 0);
+    let mut exc = 0usize;
+    for bw in (0..bw_max).rev() {
+        exc = exc.saturating_add(hist[bw + 1] as usize);
+        if exc > max_exc {
+            break;
+        }
+        best = best.min(size(bw, exc));
+    }
+    best
 }
 
 fn choose_from_signed_stats(
     stats: &SignedColStats,
     elem_bytes: usize,
+    build_pfor_hist: impl FnOnce(i64) -> [u32; 65],
 ) -> Option<WireColumnEncoding> {
     let n = stats.num_rows;
     let raw_bytes = n.checked_mul(elem_bytes)?;
@@ -124,31 +119,14 @@ fn choose_from_signed_stats(
         usize::MAX
     };
 
-    let pfor_est = if (MIN_PFOR_ROWS..=MAX_PFOR_PATCHED_ROWS).contains(&n) && full_bw > 2 {
-        let max_exc = n / 16;
-        let mut best_pfor = usize::MAX;
-        let mut exc = 0usize;
-        for bw in (0..full_bw).rev() {
-            exc = exc.saturating_add(stats.bw_hist[bw + 1] as usize);
-            if exc > max_exc {
-                break;
-            }
-            let lanes_bytes = n.saturating_mul(bw).div_ceil(8);
-            let exc_bytes = if exc == 0 {
-                0
-            } else {
-                1usize
-                    .saturating_add(exc.saturating_mul(2))
-                    .saturating_add(exc.saturating_mul(full_bw.saturating_sub(bw)).div_ceil(8))
-            };
-            let cost = 11usize
-                .saturating_add(lanes_bytes)
-                .saturating_add(exc_bytes);
-            if cost < best_pfor {
-                best_pfor = cost;
-            }
-        }
-        best_pfor
+    // Only build the L1-resident `min_v`-referenced PFOR bit-width histogram when RLE does not
+    // already dominate and the column has enough rows and bit-width spread for patching to pay off.
+    let pfor_est = if runs.saturating_mul(4) > n
+        && (MIN_PFOR_ROWS..=MAX_PFOR_PATCHED_ROWS).contains(&n)
+        && full_bw > 2
+    {
+        let hist = build_pfor_hist(stats.min_v);
+        estimate_pfor_bytes(&hist, n)
     } else {
         usize::MAX
     };
@@ -185,26 +163,11 @@ fn scan_signed_slice<T: Copy>(
     if n.checked_mul(elem_bytes)? < MIN_STICKY_PROBE_BYTES {
         return None;
     }
-    let Some(anchor) = find_valid_anchor(n, nulls, |i| to_i64(vals[i])) else {
-        return choose_from_signed_stats(
-            &SignedColStats {
-                num_rows: n,
-                non_null: 0,
-                min_v: 0,
-                max_v: 0,
-                adjacent_delta_or: 0,
-                run_changes: 0,
-                bw_hist: [0; 65],
-            },
-            elem_bytes,
-        );
-    };
 
     let mut min_v = i64::MAX;
     let mut max_v = i64::MIN;
     let mut adjacent_delta_or = 0u64;
     let mut run_changes = 0usize;
-    let mut bw_hist = [0u32; 65];
     let mut non_null = 0usize;
     let mut prev = 0i64;
     let mut has_prev = false;
@@ -226,8 +189,6 @@ fn scan_signed_slice<T: Copy>(
             has_prev = true;
         }
         prev = v;
-        let bw = usize::from(bit_width_u64(zigzag_encode(v.wrapping_sub(anchor))));
-        bw_hist[bw] += 1;
     }
 
     choose_from_signed_stats(
@@ -238,9 +199,20 @@ fn scan_signed_slice<T: Copy>(
             max_v,
             adjacent_delta_or,
             run_changes,
-            bw_hist,
         },
         elem_bytes,
+        |base| {
+            let mut hist = [0u32; 65];
+            for (i, &raw) in vals.iter().enumerate() {
+                let d = if nulls.is_none_or(|b| b.is_set(i)) {
+                    (to_i64(raw) as u64).wrapping_sub(base as u64)
+                } else {
+                    0
+                };
+                hist[usize::from(bit_width_u64(d))] += 1;
+            }
+            hist
+        },
     )
 }
 
@@ -249,38 +221,11 @@ fn scan_decimal128(vals: &[i128], nulls: Option<&Bitmap>) -> Option<WireColumnEn
     if n.checked_mul(16)? < MIN_STICKY_PROBE_BYTES {
         return None;
     }
-    let valid = |i: usize| nulls.is_none_or(|b| b.is_set(i));
-    let Some(first_idx) = (0..n).find(|&i| valid(i)) else {
-        return choose_from_signed_stats(
-            &SignedColStats {
-                num_rows: n,
-                non_null: 0,
-                min_v: 0,
-                max_v: 0,
-                adjacent_delta_or: 0,
-                run_changes: 0,
-                bw_hist: [0; 65],
-            },
-            16,
-        );
-    };
-    let last_idx = (first_idx..n).rfind(|&i| valid(i)).unwrap_or(first_idx);
-    let mid_probe = first_idx + (last_idx - first_idx) / 2;
-    let mid_idx = (mid_probe..=last_idx)
-        .find(|&i| valid(i))
-        .or_else(|| (first_idx..mid_probe).rfind(|&i| valid(i)))
-        .unwrap_or(first_idx);
-    let anchor = median3(
-        i64::try_from(vals[first_idx]).ok()?,
-        i64::try_from(vals[mid_idx]).ok()?,
-        i64::try_from(vals[last_idx]).ok()?,
-    );
 
     let mut min_v = i64::MAX;
     let mut max_v = i64::MIN;
     let mut adjacent_delta_or = 0u64;
     let mut run_changes = 0usize;
-    let mut bw_hist = [0u32; 65];
     let mut non_null = 0usize;
     let mut prev = 0i64;
     let mut has_prev = false;
@@ -303,8 +248,6 @@ fn scan_decimal128(vals: &[i128], nulls: Option<&Bitmap>) -> Option<WireColumnEn
             has_prev = true;
         }
         prev = v;
-        let bw = usize::from(bit_width_u64(zigzag_encode(v.wrapping_sub(anchor))));
-        bw_hist[bw] += 1;
     }
 
     choose_from_signed_stats(
@@ -315,9 +258,20 @@ fn scan_decimal128(vals: &[i128], nulls: Option<&Bitmap>) -> Option<WireColumnEn
             max_v,
             adjacent_delta_or,
             run_changes,
-            bw_hist,
         },
         16,
+        |base| {
+            let mut hist = [0u32; 65];
+            for (i, &raw) in vals.iter().enumerate() {
+                let d = if nulls.is_none_or(|b| b.is_set(i)) {
+                    ((raw as i64) as u64).wrapping_sub(base as u64)
+                } else {
+                    0
+                };
+                hist[usize::from(bit_width_u64(d))] += 1;
+            }
+            hist
+        },
     )
 }
 

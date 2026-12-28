@@ -733,7 +733,7 @@ impl DriverShuffleWriter<'_> {
             .map_err(|e| (*e).clone())?;
         let encoding = s.codec_workspace.as_ref().map(RwLock::read);
         let compress = s.should_compress_bucket(bucket)
-            && !encoder.has_column_encoded_frames()
+            && encoder.should_attempt_outer_lz4()
             && charge
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();

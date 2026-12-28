@@ -161,23 +161,15 @@ fn decode_i64_for_to_vec(
     Ok(())
 }
 
-pub(super) fn decode_i64_delta_to_vec(
+fn decode_i64_delta_to_vec(
     body: &[u8],
     num_rows: usize,
     tmp: &mut Vec<u64>,
     out: &mut Vec<i64>,
-) -> Result<usize, IoError> {
+) -> Result<(), IoError> {
     out.clear();
     if num_rows == 0 {
-        if body.len() < 9 {
-            exn::bail!(IoError::data_corruption(
-                "Truncated empty Delta page header"
-            ));
-        }
-        if body[8] != 0 {
-            exn::bail!(IoError::data_corruption("Invalid empty Delta bit width"));
-        }
-        return Ok(9);
+        return Ok(());
     }
     if body.len() < 9 {
         exn::bail!(IoError::data_corruption("Truncated Delta page header"));
@@ -188,8 +180,7 @@ pub(super) fn decode_i64_delta_to_vec(
         exn::bail!(IoError::data_corruption("Invalid Delta bit width"));
     }
     check_packed_bytes(body.len(), 9, num_rows - 1, bw)?;
-    let consumed = 9 + ((num_rows - 1) * usize::from(bw)).div_ceil(8);
-    unpack_u64_lanes(&body[9..consumed], num_rows - 1, bw, tmp);
+    unpack_u64_lanes(&body[9..], num_rows - 1, bw, tmp);
     out.reserve(num_rows);
     out.push(first);
     let mut cur = first;
@@ -197,15 +188,15 @@ pub(super) fn decode_i64_delta_to_vec(
         cur = cur.wrapping_add(zigzag_decode(z));
         cur
     }));
-    Ok(consumed)
+    Ok(())
 }
 
-pub(super) fn decode_i64_rle_to_vec(
+fn decode_i64_rle_to_vec(
     body: &[u8],
     num_rows: usize,
     tmp: &mut Vec<u64>,
     out: &mut Vec<i64>,
-) -> Result<usize, IoError> {
+) -> Result<(), IoError> {
     out.clear();
     if body.len() < 4 {
         exn::bail!(IoError::data_corruption("Truncated RLE page header"));
@@ -215,7 +206,7 @@ pub(super) fn decode_i64_rle_to_vec(
         if num_rows != 0 {
             exn::bail!(IoError::data_corruption("Zero RLE runs for non-empty page"));
         }
-        return Ok(4);
+        return Ok(());
     }
     if nruns > num_rows {
         exn::bail!(IoError::data_corruption(
@@ -244,7 +235,7 @@ pub(super) fn decode_i64_rle_to_vec(
     if out.len() != num_rows {
         exn::bail!(IoError::data_corruption("RLE decoded row count mismatch"));
     }
-    Ok(pos)
+    Ok(())
 }
 
 pub struct PageDecodeScratch {
