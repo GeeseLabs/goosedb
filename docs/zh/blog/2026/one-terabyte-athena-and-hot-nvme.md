@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "内存安全靠证明，不靠基数猜测"
   link: /zh/blog/2026/memory-safety-by-proof
+next:
+  text: "关于 benchmark，我们该关注什么"
+  link: /zh/blog/2026/cloud-benchmarks
 ---
 
 在 AWS `us-east-1` 的同一份 1 TB（SF1000）S3 数据上，跑完全套 121 道 TPC-H 与 TPC-DS 查询，经典版 Amazon Athena Engine v3（Trino，按扫描 `$5/TB`）用了 35.4 分钟、扫描 2,714.8 GiB，账单 $13.26；换成满配 120 DPU（最高 480 vCPU）的 Athena DuckDB Scales，总耗时缩到 22.3 分钟，账单 $10.23。我们用 20 台 `m8gd.2xlarge` 搭了一套 160 Worker vCPU 的 GooseDB 集群，显式关掉查询结果缓存（`--result-cache-bytes 0`），只靠本地 NVMe 块缓存就把同一套 121 题压进了 413.9 秒 / $1.09（全 Parquet），把 TPC-H 换成 `.goose` 后落到 373.1 秒 / $0.98。**无状态拉满核数，不如让本地盘记住热字节。**

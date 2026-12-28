@@ -21,10 +21,13 @@ import BenchNoiseWidget from './components/blog/BenchNoiseWidget.vue'
 import CardJoinOrderWidget from './components/blog/CardJoinOrderWidget.vue'
 import CardQ05Widget from './components/blog/CardQ05Widget.vue'
 import CardQErrorWidget from './components/blog/CardQErrorWidget.vue'
+import ColdS3BailoutWidget from './components/blog/ColdS3BailoutWidget.vue'
 import CompilerAblationWidget from './components/blog/CompilerAblationWidget.vue'
 import CompilerCostProfileWidget from './components/blog/CompilerCostProfileWidget.vue'
 import CompilerIrShrinkWidget from './components/blog/CompilerIrShrinkWidget.vue'
 import CompilerMemoBenchWidget from './components/blog/CompilerMemoBenchWidget.vue'
+import ConcurrencyInvarianceWidget from './components/blog/ConcurrencyInvarianceWidget.vue'
+import CrossMachineRooflineWidget from './components/blog/CrossMachineRooflineWidget.vue'
 import DdzRfAblationWidget from './components/blog/DdzRfAblationWidget.vue'
 import DdzRfArchWidget from './components/blog/DdzRfArchWidget.vue'
 import DdzRfCompareWidget from './components/blog/DdzRfCompareWidget.vue'
@@ -93,5 +96,8 @@ export default {
     app.component('CompilerMemoBenchWidget', CompilerMemoBenchWidget)
     app.component('CompilerCostProfileWidget', CompilerCostProfileWidget)
     app.component('CompilerAblationWidget', CompilerAblationWidget)
+    app.component('ColdS3BailoutWidget', ColdS3BailoutWidget)
+    app.component('ConcurrencyInvarianceWidget', ConcurrencyInvarianceWidget)
+    app.component('CrossMachineRooflineWidget', CrossMachineRooflineWidget)
   },
 } satisfies Theme
