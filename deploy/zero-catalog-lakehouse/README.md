@@ -57,7 +57,9 @@ so the non-admin `gooseflow` principal stays inside its scoped tenant).
 `regional_revenue_view` is published as a persistent SQL Iceberg view after
 each Flow Table wave commits. Postberg keeps its scratch directory on an
 independent volume and runs online snapshot and orphan-file GC automatically.
-Pause and recompute state live in table metadata.
+Pause and recompute state live in externalized CAS control records under
+`<warehouse>/_gooseflow/control/` (or `--state-uri`), avoiding table metadata
+churn.
 
 ## Switch storage
 
