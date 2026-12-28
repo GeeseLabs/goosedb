@@ -62,6 +62,15 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       ],
     },
     {
+      text: 'Lakehouse recipes',
+      items: [
+        { text: 'Real-time CDC & incremental serving', link: '/guide/recipes/cdc-to-serving' },
+        { text: 'Governance, masking & sharing', link: '/guide/recipes/governance-and-sharing' },
+        { text: 'Idempotent pipelines & cost control', link: '/guide/recipes/idempotent-pipelines' },
+        { text: 'BI, AI agents & 24/7 maintenance', link: '/guide/recipes/bi-agents-and-maintenance' },
+      ],
+    },
+    {
       text: 'Embed & SDKs',
       items: [
         { text: 'Python (pygoose)', link: '/guide/embed/python' },

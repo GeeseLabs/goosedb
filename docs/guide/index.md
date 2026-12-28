@@ -30,6 +30,17 @@ New to GooseDB? Start with [Query in 60 seconds](./quickstart.md) and [Installat
 | **5** | **Share data across Flocks** | [Share data across Flocks](./share-across-flocks.md) | Connect separate ETL and BI Flocks to one Iceberg warehouse with zero copy, isolated memory/caches, and safe `OPTIMIZE TABLE` retention windows. |
 | **6** | **Operate and trust it** | [Operations runbook](./cluster/operations-runbook.md) · [Memory, cache & spill](./caching-and-spill.md) · [Profiling](./profiling.md) · [v1.0 stability](../reference/stability.md) | 80% host/cgroup RAM envelope with external spill, worker drain/undrain, `/metrics`, key rotation, and v1.0 contract guarantees. |
 
+## Production Lakehouse Recipes
+
+End-to-end blueprints showing how GooseDB's stateless primitives compose across ingestion, governance, orchestration, and serving:
+
+| Recipe | Primitives composed | What you build |
+| --- | --- | --- |
+| [Real-Time CDC Ingestion & Incremental Serving](./recipes/cdc-to-serving.md) | `postberg run` · shared `Goosefile.toml` (`type = "cas"`) · `gooseflow up --watch` · `goose serve` | Stream PostgreSQL WAL changes into Iceberg v3 with 500 ms Parquet batches and Puffin deletion vectors, then serve snapshot-pinned Flow Tables and views without an external catalog database. |
+| [Multi-Tenant Governance, Masking & Cross-Flock Sharing](./recipes/governance-and-sharing.md) | `SECURITY INVOKER` views · `goose.managed_by` · `[profiles.*]` · `goose.toml` `[auth]` · `--read-only` Reader Flock | Enforce least-privilege RBAC, mask row and column PII without leaking view SQL, fence managed tables against ad-hoc corruption, and isolate ETL writes from BI reads. |
+| [Idempotent Writes, Orchestration & Elastic Cost Control](./recipes/idempotent-pipelines.md) | `POST /api/v1/uploads` (`X-Content-SHA256`) · `goose copy` · `idempotency_key` · `expected_version` · `--idle-exit` · `--state-uri` | Run retry-safe Airflow, Dagster, and Kubernetes CronJob pipelines without duplicate rows, cap scan budgets with `quota_exceeded`, and scale idle compute to zero cost. |
+| [BI, Notebooks, AI Agents & 24/7 Maintenance](./recipes/bi-agents-and-maintenance.md) | `--pg-port` · `pygoose` `PyCapsule` · `goose mcp` · `iceberg_snapshots()` (`goose.*`) · `query:maintain` `OPTIMIZE TABLE` | Connect BI dashboards, Python notebooks, and bounded AI agents to one runtime while compacting high-churn tables online without maintenance windows. |
+
 ## Reference, Architecture & Benchmarks
 
 - **[Reference](../reference/index.md)** — Authoritative specifications with quick-lookup catalogs and runnable examples for SQL, CLI, `Goosefile`, Python/C11 APIs, HTTP Jobs API, `goose-profile-v1`, and file formats.

@@ -31,6 +31,17 @@ GooseDB 是基于 Rust 编写的开源分析型 SQL 引擎（Apache-2.0）。你
 | **5** | **跨 Flock 共享数据** | [跨 Flock 共享数据](./share-across-flocks.md) | 多个独立 ETL 与 BI Flock 零拷贝共享同一 Iceberg 仓库，隔离内存/缓存，配合 `OPTIMIZE TABLE` 快照保留窗口安全维护。 |
 | **6** | **运维与稳定性保障** | [集群运维手册](./cluster/operations-runbook.md) · [内存、缓存与落盘](./caching-and-spill.md) · [性能剖析](./profiling.md) · [v1.0 稳定契约](../reference/stability.md) | 80% 宿主机/cgroup 内存包络与自动落盘、Worker 优雅排空、`/metrics` 指标、密钥轮换与 v1.0 接口契约。 |
 
+## 湖仓方案与组合实践
+
+围绕真实生产场景的端到端架构配方，展示如何将 GooseDB 的无状态原语直接组合为完整湖仓链路：
+
+| 方案指南 | 核心组合原语 | 解决的问题 |
+| --- | --- | --- |
+| [实时 CDC 入湖与增量物化服务](./recipes/cdc-to-serving.md) | `postberg run` · 共享 `Goosefile.toml` (`type = "cas"`) · `gooseflow up --watch` · `goose serve` | 将 PostgreSQL WAL 逻辑复制以 500 ms Parquet 微批与 Iceberg v3 Puffin 删除向量直接写入对象存储，单进程增量刷新 Flow Table 与视图，无需外部元数据数据库。 |
+| [多租户权限治理、行列脱敏与跨集群共享](./recipes/governance-and-sharing.md) | `SECURITY INVOKER` 视图 · `goose.managed_by` · `[profiles.*]` · `goose.toml` `[auth]` · `--read-only` 只读 Flock | 落地最小权限 RBAC、隐藏视图定义的同时完成行列级 PII 脱敏、拦截即席误写受管表，并物理隔离重型 ETL 与低延迟 BI。 |
+| [幂等写入、外部调度与弹性成本控制](./recipes/idempotent-pipelines.md) | `POST /api/v1/uploads` (`X-Content-SHA256`) · `goose copy` · `idempotency_key` · `expected_version` · `--idle-exit` · `--state-uri` | 让 Airflow、Dagster 与 Kubernetes CronJob 在弱网重试与节点重启下零重复写入，硬性阻断超预算扫描（`quota_exceeded`），空闲自动缩容至零成本。 |
+| [BI、Notebook、AI Agent 接入与 7×24 免停机维护](./recipes/bi-agents-and-maintenance.md) | `--pg-port` · `pygoose` `PyCapsule` · `goose mcp` · `iceberg_snapshots()` (`goose.*`) · `query:maintain` `OPTIMIZE TABLE` | 同时服务 PGWire BI 看板、零拷贝 Python Notebook 与受限 AI Agent，并基于快照水位线 7×24 在线合并高频更新表。 |
+
 ## 参考手册、系统架构与基准测试
 
 - **[参考手册（Reference）](../reference/index.md)** — 六大分类速查目录与可运行样例，涵盖 SQL、CLI、`Goosefile`、HTTP API、`goose-profile-v1`、Python/C11 与文件格式。
