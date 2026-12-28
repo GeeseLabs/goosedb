@@ -164,6 +164,7 @@ impl ShufflePartitionStore {
         self.notify_attempt_change();
         self.notify_space();
         self.reservoir.notify_all();
+        self.replays.notify_all();
     }
 
     /// Stores the serialized `StageResult` completion record for lost-reply recovery.
@@ -303,6 +304,7 @@ impl ShufflePartitionStore {
         }
         self.notify_space();
         self.reservoir.notify_all();
+        self.replays.notify_all();
         let deadline_ns = GlobalContext::current()
             .monotonic_ns()
             .saturating_add(CLEAR_DRAIN_TIMEOUT_NS);
@@ -327,6 +329,7 @@ impl ShufflePartitionStore {
         drop(removed);
         self.notify_space();
         self.reservoir.notify_all();
+        self.replays.notify_all();
     }
 
     /// Discards one specific `(job_id, attempt_id)` attempt and releases its resources.
@@ -335,6 +338,7 @@ impl ShufflePartitionStore {
         if let Some(attempt) = removed {
             attempt.notify_waiters();
             drop(attempt);
+            self.replays.notify_all();
         }
     }
 
@@ -566,7 +570,7 @@ impl ShufflePartitionStore {
         };
         let evicted = self.evict_hot(job_id, target_bytes, spill.as_ref(), &attempt.cancelled)?;
         if evicted > 0 {
-            self.replays.changed.notify_all();
+            self.replays.notify_all();
         }
         Ok(evicted)
     }
@@ -579,14 +583,16 @@ impl ShufflePartitionStore {
         non_blocking: bool,
     ) -> Result<Option<ReplayLease>, DistributedError> {
         const MAX_TRANSIENT_WAITS: u32 = 20;
-        const MAX_STALLED_REPLAY_WAITS: u32 = 4;
-        const MAX_PEER_REPLAY_WAITS: u32 = 20;
+        const MAX_STALLED_REPLAY_WAITS: u32 = 50;
+        const MAX_REPLAY_WAIT_NS: u64 = 5_000_000_000;
         let mut state = self.replays.state.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplay");
         let mut can_evict = true;
         let mut transient_waits = 0u32;
         let mut stalled_waits = 0u32;
-        let mut peer_waits = 0u32;
+        let wait_deadline_ns = GlobalContext::current()
+            .monotonic_ns()
+            .saturating_add(MAX_REPLAY_WAIT_NS);
         loop {
             if self.is_attempt_dropped(job_id, attempt) {
                 return Err(DistributedError::cancelled("Shuffle replay cancelled"));
@@ -630,27 +636,27 @@ impl ShufflePartitionStore {
                     continue;
                 }
                 Err(_)
-                    if state.active > 0
+                    if state.active.saturating_add(state.active_spans) > 0
                         && stalled_waits < MAX_STALLED_REPLAY_WAITS
-                        && peer_waits < MAX_PEER_REPLAY_WAITS =>
+                        && GlobalContext::current().monotonic_ns() < wait_deadline_ns =>
                 {
                     let wait = QueryDeadline::current().cap(Duration::from_millis(10));
                     if wait.is_zero() {
                         return Err(DistributedError::cancelled("Query deadline expired"));
                     }
                     let prev_epoch = state.epoch;
-                    self.replays.changed.wait_for(&mut state, wait);
-                    if state.epoch == prev_epoch {
-                        stalled_waits += 1;
-                    } else {
+                    let timed_out = self.replays.changed.wait_for(&mut state, wait).timed_out();
+                    if state.epoch != prev_epoch {
                         stalled_waits = 0;
+                    } else if timed_out {
+                        stalled_waits += 1;
                     }
-                    peer_waits += 1;
                     can_evict = true;
                     continue;
                 }
                 Err(_)
                     if state.active == 0
+                        && state.active_spans == 0
                         && transient_waits < MAX_TRANSIENT_WAITS
                         && self.pool.reserved_bytes().saturating_add(peak)
                             > self.pool.limit_bytes() =>
@@ -940,100 +946,119 @@ impl ShufflePartitionStore {
             }
         }
 
-        for (reader, group) in spilled_groups {
-            let total_est: usize = group
+        if !spilled_groups.is_empty() {
+            // Reserve one upfront lease covering every spilled shard group so a thread never
+            // blocks waiting on an `OwnedSpan` it already materialized into `results`.
+            let all_spilled_est: usize = spilled_groups
                 .iter()
+                .flat_map(|(_, group)| group.iter())
                 .map(|&(_, _, len)| len)
                 .fold(0usize, usize::saturating_add);
             let Some(mut lease) =
-                self.reserve_replay(attempt.job_id, attempt, total_est, non_blocking)?
+                self.reserve_replay(attempt.job_id, attempt, all_spilled_est, non_blocking)?
             else {
                 return Ok(None);
             };
-            let indices: Vec<usize> = group.iter().map(|&(_, chunk_idx, _)| chunk_idx).collect();
-            let spans = reader
-                .read_wire_chunks(&indices)
-                .map_err(|e| DistributedError::from_io_value(&e))?;
-            let mut cursor = 0usize;
-            for span in spans {
-                let actual = span.bytes.capacity();
-                let mut span_res =
-                    MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplaySpan");
-                let charge_ok = match span_res.take_charge(&mut lease.memory, actual) {
-                    Ok(()) => true,
-                    Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                        if non_blocking {
-                            false
-                        } else {
-                            let deficit = actual.saturating_sub(lease.memory.bytes()).max(1);
-                            let _ = self.evict_for_headroom(attempt.job_id, attempt, deficit)?;
-                            span_res.take_charge(&mut lease.memory, actual).is_ok()
-                        }
-                    }
-                    Err(err) => return Err((*err).clone()),
-                };
-                if charge_ok {
-                    let owned = Arc::new(OwnedSpan {
-                        bytes: span.bytes,
-                        _reservation: span_res,
-                        replays: Arc::clone(&self.replays),
-                    });
-                    for range in span.ranges {
-                        let (out_idx, _, _) = group[cursor];
-                        cursor += 1;
-                        results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
-                            span: Arc::clone(&owned),
-                            range,
-                        }));
-                    }
-                } else {
-                    // Tight pool: drop inter-chunk coalescing gaps by copying only live ranges
-                    // so replay stays strictly within the pre-reserved `total_est` bytes.
-                    let extracted: Vec<Vec<u8>> = span
-                        .ranges
-                        .iter()
-                        .map(|range| span.bytes[range.clone()].to_vec())
-                        .collect();
-                    drop(span);
-                    for slice in extracted {
-                        let (out_idx, _, _) = group[cursor];
-                        cursor += 1;
-                        let cap = slice.capacity();
-                        let mut item_res = MemoryReservation::new(
-                            Some(self.pool.clone()),
-                            "ShufflePartitionReplaySpan",
-                        );
-                        if let Err(err) = item_res.take_charge(&mut lease.memory, cap) {
-                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
-                                if non_blocking {
-                                    return Ok(None);
-                                }
-                                let _ = self.evict_for_headroom(attempt.job_id, attempt, cap)?;
-                                item_res
-                                    .take_charge(&mut lease.memory, cap)
-                                    .map_err(|e| (*e).clone())?;
+            for (reader, group) in spilled_groups {
+                let group_est: usize = group
+                    .iter()
+                    .map(|&(_, _, len)| len)
+                    .fold(0usize, usize::saturating_add);
+                let mut group_mem =
+                    MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplay");
+                group_mem
+                    .take_charge(&mut lease.memory, group_est)
+                    .map_err(|e| (*e).clone())?;
+                let indices: Vec<usize> =
+                    group.iter().map(|&(_, chunk_idx, _)| chunk_idx).collect();
+                let spans = reader
+                    .read_wire_chunks(&indices)
+                    .map_err(|e| DistributedError::from_io_value(&e))?;
+                let mut cursor = 0usize;
+                for span in spans {
+                    let actual = span.bytes.capacity();
+                    let mut span_res = MemoryReservation::new(
+                        Some(self.pool.clone()),
+                        "ShufflePartitionReplaySpan",
+                    );
+                    let charge_ok = match span_res.take_charge(&mut group_mem, actual) {
+                        Ok(()) => true,
+                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                            if non_blocking {
+                                false
                             } else {
-                                return Err((*err).clone());
+                                let deficit = actual.saturating_sub(group_mem.bytes()).max(1);
+                                let _ =
+                                    self.evict_for_headroom(attempt.job_id, attempt, deficit)?;
+                                span_res.take_charge(&mut group_mem, actual).is_ok()
                             }
                         }
-                        let len = slice.len();
-                        let owned = Arc::new(OwnedSpan {
-                            bytes: slice,
-                            _reservation: item_res,
-                            replays: Arc::clone(&self.replays),
-                        });
-                        results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
-                            span: owned,
-                            range: 0..len,
-                        }));
+                        Err(err) => return Err((*err).clone()),
+                    };
+                    if charge_ok {
+                        let owned = Arc::new(OwnedSpan::new(
+                            span.bytes,
+                            span_res,
+                            Arc::clone(&self.replays),
+                        ));
+                        for range in span.ranges {
+                            let (out_idx, _, _) = group[cursor];
+                            cursor += 1;
+                            results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
+                                span: Arc::clone(&owned),
+                                range,
+                            }));
+                        }
+                    } else {
+                        // Tight pool: drop inter-chunk coalescing gaps by copying only live ranges
+                        // so replay stays strictly within the pre-reserved `group_est` bytes.
+                        let extracted: Vec<Vec<u8>> = span
+                            .ranges
+                            .iter()
+                            .map(|range| span.bytes[range.clone()].to_vec())
+                            .collect();
+                        drop(span);
+                        for slice in extracted {
+                            let (out_idx, _, _) = group[cursor];
+                            cursor += 1;
+                            let cap = slice.capacity();
+                            let mut item_res = MemoryReservation::new(
+                                Some(self.pool.clone()),
+                                "ShufflePartitionReplaySpan",
+                            );
+                            if let Err(err) = item_res.take_charge(&mut group_mem, cap) {
+                                if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                                    if non_blocking {
+                                        return Ok(None);
+                                    }
+                                    let _ =
+                                        self.evict_for_headroom(attempt.job_id, attempt, cap)?;
+                                    item_res
+                                        .take_charge(&mut group_mem, cap)
+                                        .map_err(|e| (*e).clone())?;
+                                } else {
+                                    return Err((*err).clone());
+                                }
+                            }
+                            let len = slice.len();
+                            let owned = Arc::new(OwnedSpan::new(
+                                slice,
+                                item_res,
+                                Arc::clone(&self.replays),
+                            ));
+                            results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
+                                span: owned,
+                                range: 0..len,
+                            }));
+                        }
                     }
                 }
-            }
-            if cursor != group.len() {
-                return Err(DistributedError::data_corruption(format!(
-                    "Coalesced spill read returned {cursor} chunks, expected {}",
-                    group.len()
-                )));
+                if cursor != group.len() {
+                    return Err(DistributedError::data_corruption(format!(
+                        "Coalesced spill read returned {cursor} chunks, expected {}",
+                        group.len()
+                    )));
+                }
             }
         }
 

@@ -125,15 +125,37 @@ impl AsRef<[u8]> for ChargedWireBytes {
 }
 
 pub(super) struct OwnedSpan {
-    pub(super) bytes: Vec<u8>,
-    pub(super) _reservation: MemoryReservation,
-    pub(super) replays: Arc<ReplayWaiters>,
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
+    replays: Arc<ReplayWaiters>,
+}
+
+impl OwnedSpan {
+    pub(super) fn new(
+        bytes: Vec<u8>,
+        reservation: MemoryReservation,
+        replays: Arc<ReplayWaiters>,
+    ) -> Self {
+        replays.state.lock().active_spans += 1;
+        Self {
+            bytes,
+            _reservation: reservation,
+            replays,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl Drop for OwnedSpan {
     fn drop(&mut self) {
         self._reservation.clear();
-        self.replays.notify_release();
+        let mut st = self.replays.state.lock();
+        st.active_spans = st.active_spans.saturating_sub(1);
+        st.epoch = st.epoch.wrapping_add(1);
+        self.replays.changed.notify_all();
     }
 }
 
@@ -144,7 +166,7 @@ pub(super) struct SpanSlice {
 
 impl AsRef<[u8]> for SpanSlice {
     fn as_ref(&self) -> &[u8] {
-        &self.span.bytes[self.range.clone()]
+        &self.span.bytes()[self.range.clone()]
     }
 }
 
@@ -401,6 +423,7 @@ pub(super) struct SpillShardState {
 #[derive(Default)]
 pub(super) struct ReplayWaitState {
     pub(super) active: usize,
+    pub(super) active_spans: usize,
     pub(super) epoch: u64,
 }
 
@@ -411,9 +434,8 @@ pub(super) struct ReplayWaiters {
 }
 
 impl ReplayWaiters {
-    pub(super) fn notify_release(&self) {
-        let mut st = self.state.lock();
-        st.epoch = st.epoch.wrapping_add(1);
+    pub(super) fn notify_all(&self) {
+        let _guard = self.state.lock();
         self.changed.notify_all();
     }
 }
