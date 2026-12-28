@@ -895,22 +895,22 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     goose_io::ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
         Field::new("s", DataType::Utf8, false),
     ]));
     let n = 4_096usize;
     let ks: Vec<_> = (0..n as i64).map(ScalarValue::Int64).collect();
+    let vs: Vec<_> = (0..n as i64)
+        .map(|i| ScalarValue::Int64((i / 64) * 10))
+        .collect();
     let ss: Vec<_> = (0..n)
-        .map(|i| {
-            ScalarValue::Utf8(format!(
-                "highly_compressible_payload_{:02}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                i % 4
-            ))
-        })
+        .map(|i| ScalarValue::Utf8(format!("tag_{:02}", i % 4)))
         .collect();
     let batch = RowVector::new(
         schema,
         vec![
             Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
             Vector::from_scalars(&DataType::Utf8, &ss).unwrap(),
         ],
     )
@@ -955,24 +955,32 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     .unwrap();
 
     let frames = frames.into_inner();
-    let is_compressed =
-        |frame: &[u8]| (u32::from_le_bytes(frame[..4].try_into().unwrap()) & 0x8000_0000) != 0;
-    // Bucket 0 (local) stays uncompressed; remote buckets 1 & 2 are LZ4-compressed.
-    assert!(frames[&0].iter().all(|f| !is_compressed(f)));
-    assert!(frames[&1].iter().all(|f| is_compressed(f)));
-    assert!(frames[&2].iter().all(|f| is_compressed(f)));
+    let is_lz4 = |frame: &[u8]| {
+        (u32::from_le_bytes(frame[..4].try_into().unwrap()) & goose_vector::COMPRESSED_CHUNK_FLAG)
+            != 0
+    };
+    let is_col_enc = |frame: &[u8]| {
+        (u32::from_le_bytes(frame[..4].try_into().unwrap())
+            & goose_vector::COLUMN_ENCODED_CHUNK_FLAG)
+            != 0
+    };
+    // Bucket 0 (local) skips both column encoding and LZ4; remote buckets 1 & 2 use
+    // zero-trial lightweight column encoding without forcing outer whole-chunk LZ4.
+    assert!(frames[&0].iter().all(|f| !is_lz4(f) && !is_col_enc(f)));
+    assert!(frames[&1].iter().all(|f| !is_lz4(f) && is_col_enc(f)));
+    assert!(frames[&2].iter().all(|f| !is_lz4(f) && is_col_enc(f)));
     let local_bytes: usize = frames[&0].iter().map(|f| f.len()).sum();
     let remote_bytes: usize = frames[&2].iter().map(|f| f.len()).sum();
     assert!(
-        remote_bytes * 2 < local_bytes,
+        remote_bytes < local_bytes,
         "remote={remote_bytes} local={local_bytes}"
     );
 
-    // Broadcast under Auto compresses when remote consumers exist.
+    // Broadcast under Auto uses column encoding without outer LZ4 when remote consumers exist.
     let mut bcast = OutgoingExchange::for_targets(
         12,
         Partitioning::Broadcast,
-        addrs,
+        addrs.clone(),
         1,
         None,
         goose_exec::ShuffleWireCompression::Auto,
@@ -1002,7 +1010,343 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     .unwrap();
     let out = out.into_inner();
     assert!(!out.is_empty());
-    assert!(out.iter().all(|f| is_compressed(f)));
+    assert!(out.iter().all(|f| !is_lz4(f) && is_col_enc(f)));
+
+    // Always still applies outer LZ4 on non-column-encoded (string-only) batches, and skips
+    // double LZ4 on column-encoded batches.
+    let str_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let long_strs: Vec<_> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(format!(
+                "highly_compressible_payload_{:02}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                i % 4
+            ))
+        })
+        .collect();
+    let str_batch = RowVector::new(
+        str_schema,
+        vec![Vector::from_scalars(&DataType::Utf8, &long_strs).unwrap()],
+    )
+    .unwrap();
+    let mut always_ex = OutgoingExchange::for_targets(
+        13,
+        Partitioning::Broadcast,
+        addrs,
+        1,
+        None,
+        goose_exec::ShuffleWireCompression::Always,
+    );
+    always_ex.local_target_idx = Some(0);
+    always_ex.attempt = Some(3);
+    let lz4_out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &always_ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            usize::MAX,
+            &MemoryPool::unbounded(),
+            None,
+            Some(&|_, _, bytes| {
+                lz4_out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(str_batch)?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let lz4_out = lz4_out.into_inner();
+    assert!(!lz4_out.is_empty());
+    assert!(lz4_out.iter().all(|f| is_lz4(f) && !is_col_enc(f)));
+
+    // Pure-numeric batch under Always uses column encoding ONLY (skips double LZ4).
+    let num_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let num_batch = RowVector::new(
+        num_schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+        ],
+    )
+    .unwrap();
+    let no_double_out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &always_ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            usize::MAX,
+            &MemoryPool::unbounded(),
+            None,
+            Some(&|_, _, bytes| {
+                no_double_out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(num_batch)?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let no_double_out = no_double_out.into_inner();
+    assert!(!no_double_out.is_empty());
+    assert!(no_double_out.iter().all(|f| !is_lz4(f) && is_col_enc(f)));
+
+    // Mixed numeric + wide repetitive Utf8 batch under Always (including object-store shuffle)
+    // uses the dual-flag header (COMPRESSED_CHUNK_FLAG | COLUMN_ENCODED_CHUNK_FLAG) so wide
+    // unencoded strings still get LZ4 compression without discarding column encoding.
+    let mixed_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let mixed_batch = RowVector::new(
+        mixed_schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &long_strs).unwrap(),
+        ],
+    )
+    .unwrap();
+    let dual_out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &always_ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            usize::MAX,
+            &MemoryPool::unbounded(),
+            None,
+            Some(&|_, _, bytes| {
+                dual_out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(mixed_batch)?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let dual_out = dual_out.into_inner();
+    assert!(!dual_out.is_empty());
+    assert!(dual_out.iter().all(|f| is_lz4(f) && is_col_enc(f)));
+    for chunk in &dual_out {
+        let decoded = goose_vector::decode_row_vector_chunk(chunk).unwrap();
+        assert!(!decoded.is_empty());
+    }
+}
+
+#[test]
+fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_pool() {
+    goose_io::ensure_wire_chunk_compression();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let n = 4_096usize;
+    let batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64)
+                    .map(|i| ScalarValue::Int64(i / 16))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // 1. Direct RowVectorChunkEncoder: single-frame finish_maybe_compressed(false) must shift in
+    //    place with strictly zero Vec capacity growth.
+    let hints = [
+        Some(goose_vector::WireColumnEncoding::DeltaBitPack),
+        Some(goose_vector::WireColumnEncoding::Rle),
+    ];
+    let mut enc = goose_vector::RowVectorChunkEncoder::default();
+    let outcome = enc
+        .try_push_with_column_codecs(&batch, &hints, None)
+        .unwrap();
+    assert!(outcome.used_column_encoding);
+    let cap_before = enc.capacity_bytes();
+    let wire = enc.finish_maybe_compressed(false);
+    assert_eq!(
+        wire.capacity(),
+        cap_before,
+        "finish_maybe_compressed must not reallocate single-frame column-encoded chunk"
+    );
+
+    // 2. End-to-end tight-pool DriverShuffleWriter flush: reserve nearly all of the pool leaving
+    //    only minimal headroom above the encoder workspace so any 2x reallocation at flush would
+    //    fail with ResourceExhausted.
+    let pool = MemoryPool::new(512 * 1024);
+    let mut ex = OutgoingExchange::for_targets(
+        15,
+        Partitioning::Broadcast,
+        vec!["10.0.0.1:9001".to_string(), "10.0.0.2:9001".to_string()],
+        1,
+        None,
+        goose_exec::ShuffleWireCompression::Auto,
+    );
+    ex.local_target_idx = Some(0);
+    ex.attempt = Some(1);
+    let out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    with_streaming_shuffle_with_transport(
+        &ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            pool.limit_bytes(),
+            &pool,
+            None,
+            Some(&|_, _, bytes| {
+                out.lock().push(bytes);
+                Ok(())
+            }),
+        ),
+        |s| {
+            let mut w = s.writer();
+            w.push(batch.clone())?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let chunks = out.into_inner();
+    assert!(!chunks.is_empty());
+    let total_rows: usize = chunks
+        .iter()
+        .flat_map(|c| goose_vector::decode_row_vector_chunk(c).unwrap())
+        .map(|b| b.num_rows)
+        .sum();
+    assert_eq!(total_rows, n);
+}
+
+#[test]
+fn sticky_column_codec_locks_in_and_reverts_after_two_low_savings_chunks() {
+    goose_io::ensure_wire_chunk_compression();
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    // `stream_overlap = true` sets `chunk_max_rows = 4_096`, so every push flushes one chunk.
+    let n = 4_096usize;
+    let compressible = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    // High-entropy full-64-bit values defeat FOR/Delta/PFOR/RLE (< 6.25% savings).
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let incompressible_vals: Vec<_> = (0..n)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ScalarValue::Int64(rng as i64)
+        })
+        .collect();
+    let incompressible = RowVector::new(
+        Arc::clone(&schema),
+        vec![Vector::from_scalars(&DataType::Int64, &incompressible_vals).unwrap()],
+    )
+    .unwrap();
+
+    let mut ex = OutgoingExchange::for_targets(
+        14,
+        Partitioning::Broadcast,
+        vec!["10.0.0.1:9001".to_string(), "10.0.0.2:9001".to_string()],
+        1,
+        None,
+        goose_exec::ShuffleWireCompression::Auto,
+    );
+    ex.local_target_idx = Some(0);
+    ex.stream_overlap = true;
+    ex.attempt = Some(1);
+    let out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    with_streaming_shuffle_with_transport(
+        &ex,
+        1,
+        &AtomicBool::new(false),
+        transport(
+            usize::MAX,
+            &MemoryPool::unbounded(),
+            None,
+            Some(&|_, _, bytes| {
+                out.lock().push(bytes);
+                Ok(())
+            }),
+        )
+        .with_fast_paths(&fast_paths),
+        |s| {
+            let mut w = s.writer();
+            // Chunk 0: probes & locks in DeltaBitPack/ForBitPack (>= 12.5% savings).
+            w.push(compressible.clone())?;
+            // Chunk 1: uses locked codec directly without re-probing.
+            w.push(compressible.clone())?;
+            // Chunk 2: low-savings streak = 1 (still locked).
+            w.push(incompressible.clone())?;
+            // Chunk 3: low-savings streak = 2 -> reverts sticky state to Flat.
+            w.push(incompressible)?;
+            // Chunk 4: even though compressible again, sticky state stays Flat.
+            w.push(compressible)?;
+            w.finish()
+        },
+    )
+    .unwrap();
+
+    let is_col_enc = |frame: &[u8]| {
+        (u32::from_le_bytes(frame[..4].try_into().unwrap())
+            & goose_vector::COLUMN_ENCODED_CHUNK_FLAG)
+            != 0
+    };
+    let chunks = out.into_inner();
+    assert_eq!(chunks.len(), 5, "expected 5 chunks, got {}", chunks.len());
+    assert!(
+        is_col_enc(&chunks[0]),
+        "chunk 0 should lock in column encoding"
+    );
+    assert!(
+        is_col_enc(&chunks[1]),
+        "chunk 1 should reuse locked encoding"
+    );
+    assert!(
+        !is_col_enc(&chunks[2]),
+        "incompressible chunk 2 falls back to FLAT"
+    );
+    assert!(
+        !is_col_enc(&chunks[3]),
+        "incompressible chunk 3 trips streak=2 -> Flat"
+    );
+    assert!(
+        !is_col_enc(&chunks[4]),
+        "chunk 4 must stay FLAT after sticky revert"
+    );
+    assert_eq!(
+        fast_paths
+            .selections()
+            .count(goose_exec::FastPath::ShuffleColumnEncoding),
+        2
+    );
 }
 
 #[test]

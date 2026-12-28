@@ -75,7 +75,7 @@ use crate::fsst::eval_fsst_prefix_page;
 use crate::fsst::literal_like_prefix;
 use crate::skip_index::predicates_reject_nulls;
 
-fn check_packed_bytes(
+pub(super) fn check_packed_bytes(
     body_len: usize,
     header_len: usize,
     count: usize,
@@ -98,7 +98,10 @@ fn check_packed_bytes(
 
 /// Splits a `ForBitPack` body into `(min_v, bw, packed deltas)` after checking that the deltas
 /// of `num_rows` rows are present.
-fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), IoError> {
+pub(super) fn for_bitpack_header(
+    body: &[u8],
+    num_rows: usize,
+) -> Result<(i64, u8, &[u8]), IoError> {
     if body.len() < 9 {
         exn::bail!(IoError::data_corruption("Truncated FOR page header"));
     }
@@ -113,11 +116,11 @@ fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), 
 
 /// `ForBitPack` values `min_v + delta` of every row, or only of `rows`, decoded straight into
 /// the output buffer.
-struct ForBitPackValues<'a> {
-    min_v: i64,
-    bw: u8,
-    packed: &'a [u8],
-    rows: Option<&'a [u32]>,
+pub(super) struct ForBitPackValues<'a> {
+    pub(super) min_v: i64,
+    pub(super) bw: u8,
+    pub(super) packed: &'a [u8],
+    pub(super) rows: Option<&'a [u32]>,
 }
 
 impl IntLikeFill for ForBitPackValues<'_> {

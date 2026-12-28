@@ -110,6 +110,9 @@ fast_paths! {
     WindowRankCutoff => "window-rank-cutoff",
     /// Keyless cross join under-parallelized by its source tiled across idle drivers.
     JoinCrossFanout => "join-cross-fanout",
+    /// Lightweight column-level shuffle wire encoding (`ForBitPack`, `DeltaBitPack`,
+    /// `PforFastLanes1024`, `Rle`) with single-pass sticky codec selection.
+    ShuffleColumnEncoding => "shuffle-column-encoding",
 }
 
 const FAST_PATH_COUNT: usize = FastPath::ALL.len();
@@ -288,13 +291,15 @@ pub enum ShuffleMode {
     Debug, Clone, Copy, PartialEq, Eq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
 pub enum ShuffleWireCompression {
-    /// Compress remote TCP exchanges and object-store shuffle; skip loopback
-    /// and same-host endpoints.
+    /// Use zero-trial lightweight column-level encoding for remote TCP exchanges
+    /// without forcing outer whole-chunk LZ4; skip loopback and same-host endpoints;
+    /// keep outer LZ4 enabled for object-store shuffle.
     #[default]
     Auto,
-    /// Always compress multi-worker TCP and object-store shuffle frames.
+    /// Always enable wire compression (column encoding or outer LZ4 fallback) for
+    /// multi-worker TCP and object-store shuffle frames.
     Always,
-    /// Skip LZ4 wire compression for direct/retained TCP shuffle frames on
+    /// Skip wire compression for direct/retained TCP shuffle frames on
     /// high-bandwidth or same-AZ links; object-store shuffle remains compressed.
     Never,
 }

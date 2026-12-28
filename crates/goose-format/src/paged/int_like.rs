@@ -31,6 +31,48 @@ use crate::IoError;
 use crate::schema::PhysicalType;
 use crate::schema::nanos_to_micros;
 
+pub(super) fn encode_u64_for_body(
+    vals: &[u64],
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) {
+    if vals.is_empty() {
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.push(0);
+        return;
+    }
+    let mut min_v = u64::MAX;
+    let mut max_v = 0u64;
+    let mut any = false;
+    for (i, &v) in vals.iter().enumerate() {
+        if nulls.is_none_or(|b| b.is_set(start + i)) {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            any = true;
+        }
+    }
+    if !any {
+        min_v = 0;
+        max_v = 0;
+    }
+    let bw = bit_width_u64(max_v - min_v);
+    out.extend_from_slice(&min_v.to_le_bytes());
+    out.push(bw);
+    let deltas: Vec<u64> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if nulls.is_none_or(|b| b.is_set(start + i)) {
+                v - min_v
+            } else {
+                0
+            }
+        })
+        .collect();
+    pack_u64_lanes(&deltas, bw, out);
+}
+
 pub(super) fn encode_i64_for_body(
     vals: &[i64],
     nulls: Option<&Bitmap>,

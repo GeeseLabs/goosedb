@@ -29,6 +29,7 @@ pub use catalog::EncoderProfile;
 pub use catalog::WriteOptions;
 pub use goose_function::stats::ColumnStats;
 pub use goose_vector::IoError;
+pub use paged::FormatWireColumnCodec;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 

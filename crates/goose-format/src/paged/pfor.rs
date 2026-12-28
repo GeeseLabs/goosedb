@@ -208,6 +208,12 @@ impl<'a> PforPage<'a> {
         self.lanes.len()
     }
 
+    pub(super) fn encoded_byte_len(&self) -> usize {
+        PFOR_HEADER_BYTES
+            + self.lanes.byte_len()
+            + exception_bytes(self.exc_count, usize::from(self.exc_bw))
+    }
+
     fn exc_row(&self, k: usize) -> usize {
         usize::from(u16::from_le_bytes([
             self.exc_rows[2 * k],
@@ -252,7 +258,7 @@ impl<'a> PforPage<'a> {
 }
 
 /// Every row of a page: lanes decode straight into the output, then exceptions scatter.
-struct PforRows<'a>(PforPage<'a>);
+pub(super) struct PforRows<'a>(pub(super) PforPage<'a>);
 
 impl IntLikeFill for PforRows<'_> {
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError> {

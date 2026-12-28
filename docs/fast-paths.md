@@ -94,6 +94,12 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | --- | --- | --- | --- | --- |
 | `window-prefix-scan` | `crates/goose-exec/src/operators/window.rs:927,1564` | Unbounded `SUM`, `COUNT` or `AVG` windows ending at the current row over one or two fixed-width ordering keys. Input batches that are already ordered and non-overlapping skip the sort. | Sort row indices, materialize peer ranges and evaluate each frame. | Not yet measured. |
 
+### Distributed shuffle
+
+| Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
+| --- | --- | --- | --- | --- |
+| `shuffle-column-encoding` | `crates/goose-exec/src/distributed/shuffle.rs:451` | Remote or compressed shuffle buckets when `WireColumnCodec` is installed and a single-pass O(N) column probe yields `>= 12.5%` savings (`ForBitPack`, `DeltaBitPack`, `PforFastLanes1024`, or `Rle`). | Unencoded flat columns inside `GooseFrame` (with outer LZ4 only under `Always` / object-store shuffle). | Distributed exchanges (TPC-H / TPC-DS). |
+
 ## Paths without a switch
 
 | Path | Selection point | Reason |
