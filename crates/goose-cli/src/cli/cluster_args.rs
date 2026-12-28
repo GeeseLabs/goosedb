@@ -140,9 +140,20 @@ pub struct JobArgs {
     /// Send the original coordinator ID. A replacement can serve durable job status and results.
     #[arg(long, global = true, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
-    /// Include full query plans and execution profiles in job JSON output
+    /// Include full query plans and execution profiles in job output
     #[arg(short = 'v', long, global = true, help_heading = "Output")]
     pub verbose: bool,
+    /// Enable agent mode: emit raw JSON output and structured JSON errors (env: GOOSE_AGENT_MODE)
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "no_agent",
+        help_heading = "Output"
+    )]
+    pub agent: bool,
+    /// Disable agent mode even when coding-agent environment variables are set
+    #[arg(long, global = true, conflicts_with = "agent", help_heading = "Output")]
+    pub no_agent: bool,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -171,12 +182,16 @@ pub enum JobCommand {
         #[arg(long, value_enum)]
         format: Option<TableJsonFormat>,
     },
-    /// Print job metadata as JSON
+    /// Inspect job metadata and status
     #[command(alias = "status")]
     Show {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
         reference: String,
+        /// Output format: table or json (defaults to GOOSE_FORMAT, then [client].format in
+        /// goose.toml, then table on a terminal and json when piped)
+        #[arg(long, value_enum)]
+        format: Option<TableJsonFormat>,
     },
     /// Wait until the job finishes and print its status
     Wait {

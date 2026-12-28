@@ -22,7 +22,7 @@ use crate::client;
 use crate::error::CliError;
 use crate::repl;
 
-pub(super) type Inputs = BTreeMap<String, String>;
+pub(crate) type Inputs = BTreeMap<String, String>;
 
 pub(super) async fn describe_remote_column_types(
     remote: &mut client::Remote,
@@ -175,7 +175,7 @@ pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
     file.map_err(|e| CliError::invalid_arg(format!("Cannot read input {path}: {e}")).into())
 }
 
-pub(super) async fn release(remote: &client::Remote, inputs: &Inputs, coordinator: Option<&str>) {
+pub(crate) async fn release(remote: &client::Remote, inputs: &Inputs, coordinator: Option<&str>) {
     for id in inputs.values().filter_map(|s| s.strip_prefix("upload:")) {
         let _ = remote
             .call_on(
@@ -188,7 +188,7 @@ pub(super) async fn release(remote: &client::Remote, inputs: &Inputs, coordinato
     }
 }
 
-pub(super) async fn stage(
+pub(crate) async fn stage(
     remote: &client::Remote,
     inputs: &mut Inputs,
     coordinator: &mut Option<String>,

@@ -867,8 +867,28 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
     let show_semi_sql = String::from_utf8(show_semi_tsv.stdout).unwrap();
     assert!(
-        show_semi_sql.contains("delimiter = ';'") && show_semi_sql.contains("DELIMITER '\\t'"),
+        show_semi_sql.contains("COPY (SELECT * FROM ")
+            && show_semi_sql.contains("delimiter = ';'")
+            && show_semi_sql.contains("DELIMITER '\\t'"),
         "{show_semi_sql}"
+    );
+    let show_tbl_out = run_ok(
+        root,
+        &[
+            "copy",
+            "orders",
+            "orders_copy",
+            "--where",
+            "amount > 10",
+            "--limit",
+            "5",
+            "--show-sql",
+        ],
+    );
+    let show_tbl_sql = String::from_utf8(show_tbl_out.stdout).unwrap();
+    assert_eq!(
+        show_tbl_sql.trim(),
+        "CREATE TABLE \"orders_copy\" AS SELECT * FROM \"orders\" WHERE amount > 10 LIMIT 5;",
     );
 
     // `--show-sql` prints runnable COPY SQL and exits 0.
@@ -1096,6 +1116,24 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
     assert_eq!(parse_jsonl(&remote_rows.stdout), vec![json!({"n": 3})]);
 
+    // Verify `goose copy -C` records canonical `SELECT * FROM ...` SQL in `JobRecord.sql`.
+    let jobs_out = run_ok(root, &["job", "-C", &endpoint, "ls", "--format", "json"]);
+    let jobs_doc: Value = serde_json::from_slice(&jobs_out.stdout).unwrap();
+    let copy_job = jobs_doc["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| {
+            j["sql"]
+                .as_str()
+                .is_some_and(|s| s.contains("\"sample\".\"tpch\".\"region\""))
+        })
+        .expect("expected remote copy job in job ls");
+    assert_eq!(
+        copy_job["sql"].as_str(),
+        Some("SELECT * FROM \"sample\".\"tpch\".\"region\" LIMIT 3"),
+    );
+
     run_ok(
         root,
         &[
@@ -1283,6 +1321,33 @@ fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
     assert_eq!(s_doc["schema_diff"]["removed"][0]["name"], "name");
     assert_eq!(s_doc["schema_diff"]["type_changed"][0]["name"], "val");
 
+    // 4b. Column permutation `[cust_id, c_name, segment, balance]` vs `[balance, c_name, cust_id,
+    //     segment]` reports only moved columns and NEVER `@ c_name column position 1 -> 1`.
+    fs::write(
+        root.join("perm_left.csv"),
+        "cust_id,c_name,segment,balance\n1,Ada,enterprise,100\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("perm_right.csv"),
+        "balance,c_name,cust_id,segment\n100,Ada,1,enterprise\n",
+    )
+    .unwrap();
+    let perm_tbl = goose(root)
+        .args(["diff", "perm_left.csv", "perm_right.csv"])
+        .output()
+        .unwrap();
+    assert_eq!(perm_tbl.status.code(), Some(1));
+    let perm_txt = String::from_utf8(perm_tbl.stdout).unwrap();
+    assert!(
+        perm_txt.contains("@ cust_id column position 0 -> 2")
+            && perm_txt.contains("@ segment column position 2 -> 3")
+            && perm_txt.contains("@ balance column position 3 -> 0")
+            && !perm_txt.contains("c_name column position")
+            && !perm_txt.contains("1 -> 1"),
+        "{perm_txt}"
+    );
+
     // 5. `--show-sql` prints runnable SQL and exits 0.
     let show = goose(root)
         .args(["diff", "a.csv", "b.csv", "--key", "id", "--show-sql"])
@@ -1304,6 +1369,381 @@ fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
         let err = goose(root).args(bad).output().unwrap();
         assert_eq!(err.status.code(), Some(2), "{bad:?}: {:?}", err.status);
     }
+}
+
+#[test]
+fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    let wh = root.join("wh");
+    fs::create_dir(&wh).unwrap();
+    let tok_path = root.join("coord.tok");
+    fs::write(&tok_path, "remote-secret-tok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let (_server, endpoint) = crate::common::start_server(
+        goose(root),
+        &[
+            wh.to_str().unwrap(),
+            "--token-file",
+            tok_path.to_str().unwrap(),
+        ],
+    );
+
+    let cfg_path = root.join("goose.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[connection.srv]\nendpoint = \"{endpoint}\"\ntoken_file = \"{}\"\n",
+            tok_path.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let cfg = cfg_path.to_str().unwrap();
+
+    // Seed remote tables with extreme scalars (>2^53, i64::MIN, NULLs, padded strings) and diffs.
+    run_ok(
+        root,
+        &[
+            "sql",
+            "--config",
+            cfg,
+            "-C",
+            "srv",
+            "-c",
+            "CREATE TABLE sales_v1 AS \
+             SELECT 1 AS id, 'east' AS region, 9007199254740993 AS big, ' ok ' AS note \
+             UNION ALL \
+             SELECT 2, 'east', -9223372036854775808, CAST(NULL AS VARCHAR) \
+             UNION ALL \
+             SELECT 3, 'west', 42, 'clean'; \
+             CREATE TABLE sales_v1_clone AS SELECT * FROM sales_v1; \
+             CREATE TABLE sales_v2 AS \
+             SELECT 1 AS id, 'east' AS region, 9007199254740993 AS big, ' ok ' AS note \
+             UNION ALL \
+             SELECT 2, 'north', -9223372036854775808, 'fixed' \
+             UNION ALL \
+             SELECT 4, 'south', 100, 'new'; \
+             CREATE TABLE empty_v1 (id BIGINT, label VARCHAR); \
+             CREATE TABLE empty_v2 (id BIGINT, label VARCHAR);",
+        ],
+    );
+
+    // Record baseline user job count before running ephemeral `inspect -C` and `diff -C`.
+    let jobs_before: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &[
+                "job", "--config", cfg, "-C", "srv", "ls", "--format", "json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let baseline_jobs = jobs_before["jobs"].as_array().unwrap().len();
+
+    // 1. `goose inspect -C srv sales_v1` in human and JSON modes (including pre-subcommand `-C`).
+    let insp_human = run_ok(
+        root,
+        &[
+            "--config", cfg, "-C", "srv", "inspect", "sales_v1", "--sample", "2",
+        ],
+    );
+    let insp_txt = String::from_utf8(insp_human.stdout).unwrap();
+    assert!(
+        insp_txt.contains("sales_v1  (3 rows)")
+            && insp_txt.contains("region VARCHAR")
+            && insp_txt.contains("whitespace_padded"),
+        "{insp_txt}"
+    );
+
+    let insp_json: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &[
+                "inspect", "--config", cfg, "-C", "srv", "sales_v1", "--sample", "2", "--format",
+                "json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(insp_json["target"], "sales_v1");
+    assert_eq!(insp_json["row_count"], 3);
+    assert_eq!(
+        insp_json["relations"][0]["rows"].as_array().unwrap().len(),
+        2
+    );
+    let remote_schema = insp_json["relations"][0]["schema"].as_array().unwrap();
+    assert_eq!(remote_schema[1]["distinct_count"], 2);
+    assert_eq!(remote_schema[2]["distinct_count"], 3);
+
+    // 0-row remote table inspection and diff preserve exact schema without row batches.
+    let empty_insp: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &[
+                "inspect", "--config", cfg, "-C", "srv", "empty_v1", "--format", "json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(empty_insp["row_count"], 0);
+    assert_eq!(
+        empty_insp["relations"][0]["schema"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let empty_diff = goose(root)
+        .args([
+            "diff", "--config", cfg, "-C", "srv", "empty_v1", "empty_v2", "--key", "id",
+            "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(empty_diff.status.code(), Some(0));
+
+    // 2. `goose inspect -C srv <local.csv>` and `goose inspect -C srv -` stage uploads cleanly,
+    //    while ambient `GOOSE_CONNECT` never hijacks local file inspection without `-C`.
+    fs::write(
+        root.join("local_sales.csv"),
+        "id,region,big,note\n1,east,9007199254740993, ok \n2,east,-9223372036854775808,\n3,west,42,clean\n",
+    )
+    .unwrap();
+    let ambient_insp = goose(root)
+        .env("GOOSE_CONNECT", "http://127.0.0.1:1")
+        .args(["inspect", "local_sales.csv", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        ambient_insp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ambient_insp.stderr)
+    );
+
+    let staged_file_insp: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &[
+                "inspect",
+                "--config",
+                cfg,
+                "-C",
+                "srv",
+                "local_sales.csv",
+                "--format",
+                "json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(staged_file_insp["target"], "local_sales.csv");
+    assert_eq!(staged_file_insp["row_count"], 3);
+
+    let staged_stdin_insp = pipe_bytes(
+        root,
+        &[
+            "inspect", "--config", cfg, "-C", "srv", "-", "--format", "json",
+        ],
+        b"{\"id\":1,\"tag\":\"a\"}\n{\"id\":2,\"tag\":\"a\"}\n",
+    );
+    assert!(
+        staged_stdin_insp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged_stdin_insp.stderr)
+    );
+    let stdin_doc: Value = serde_json::from_slice(&staged_stdin_insp.stdout).unwrap();
+    assert_eq!(stdin_doc["target"], "-");
+    assert_eq!(stdin_doc["row_count"], 2);
+
+    // 3. `goose diff -C srv` across identical remote relations (exit 0), differing remote relations
+    //    (exit 1), and local-file vs remote-relation via staged upload!
+    let same_remote = goose(root)
+        .args([
+            "diff",
+            "--config",
+            cfg,
+            "-C",
+            "srv",
+            "sales_v1",
+            "sales_v1_clone",
+            "--key",
+            "id",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        same_remote.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&same_remote.stderr)
+    );
+    let same_doc: Value = serde_json::from_slice(&same_remote.stdout).unwrap();
+    assert_eq!(same_doc["identical"], true);
+
+    let diff_remote = goose(root)
+        .args([
+            "--config", cfg, "-C", "srv", "diff", "sales_v1", "sales_v2", "--key", "id",
+            "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_remote.status.code(), Some(1));
+    let diff_doc: Value = serde_json::from_slice(&diff_remote.stdout).unwrap();
+    assert_eq!(diff_doc["identical"], false);
+    assert_eq!(diff_doc["row_diff"]["rows"].as_array().unwrap().len(), 3);
+
+    // Hybrid local CSV vs remote relation (`local_sales.csv` matches `sales_v1`, differs from
+    // `sales_v2`), plus `[client] connect = "srv"` resolution without CLI `-C`.
+    let default_conn_cfg = root.join("client_default.toml");
+    fs::write(
+        &default_conn_cfg,
+        format!(
+            "[client]\nconnect = \"srv\"\n\n[connection.srv]\nendpoint = \"{endpoint}\"\ntoken_file = \"{}\"\n",
+            tok_path.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let hybrid_same = goose(root)
+        .env_remove("GOOSE_NO_CONFIG")
+        .args([
+            "diff",
+            "--config",
+            default_conn_cfg.to_str().unwrap(),
+            "local_sales.csv",
+            "sales_v1",
+            "--key",
+            "id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        hybrid_same.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&hybrid_same.stderr)
+    );
+
+    let hybrid_diff = goose(root)
+        .args([
+            "diff",
+            "--config",
+            cfg,
+            "-C",
+            "srv",
+            "local_sales.csv",
+            "sales_v2",
+            "--key",
+            "id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hybrid_diff.status.code(), Some(1));
+
+    // Ambient `GOOSE_CONNECT` does not hijack purely local file-vs-file diff.
+    fs::write(root.join("loc1.csv"), "k\n1\n").unwrap();
+    fs::write(root.join("loc2.csv"), "k\n1\n").unwrap();
+    let ambient_ok = goose(root)
+        .env("GOOSE_CONNECT", "http://127.0.0.1:1")
+        .args(["diff", "loc1.csv", "loc2.csv"])
+        .output()
+        .unwrap();
+    assert_eq!(ambient_ok.status.code(), Some(0));
+
+    // Negative boundaries: missing remote table, wrong token, local directory on `-C`, missing key.
+    assert_eq!(
+        goose(root)
+            .args(["inspect", "--config", cfg, "-C", "srv", "no_such_table"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        goose(root)
+            .args(["inspect", "-C", &endpoint, "--token", "wrong", "sales_v1"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        goose(root)
+            .args([
+                "inspect",
+                "--config",
+                cfg,
+                "-C",
+                "srv",
+                wh.to_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        goose(root)
+            .args([
+                "diff",
+                "--config",
+                cfg,
+                "-C",
+                "srv",
+                "local_sales.csv",
+                "no_such_table",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        goose(root)
+            .args([
+                "diff",
+                "--config",
+                cfg,
+                "-C",
+                "srv",
+                "local_sales.csv",
+                "sales_v2",
+                "--key",
+                "missing_key",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // Confirm zero ephemeral helper queries polluted `GET /api/v1/jobs` (`goose job ls`)!
+    let jobs_after: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &[
+                "job", "--config", cfg, "-C", "srv", "ls", "--format", "json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(jobs_after["jobs"].as_array().unwrap().len(), baseline_jobs);
 }
 
 #[test]

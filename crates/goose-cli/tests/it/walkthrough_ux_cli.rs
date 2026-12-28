@@ -544,6 +544,150 @@ token = "maint-secret"
     assert!(override_json.status.success());
     assert!(serde_json::from_slice::<Value>(&override_json.stdout).is_ok());
 
+    // `goose job show` shares the exact same format precedence (`--format > GOOSE_FORMAT >
+    // --agent > [client].format > TTY / piped default`) and supports `-v` explain output.
+    for show_table in [
+        goose(&home.0)
+            .args([
+                "-C",
+                &endpoint,
+                "--token",
+                "maint-secret",
+                "job",
+                "show",
+                job_id,
+                "--format",
+                "table",
+            ])
+            .output()
+            .unwrap(),
+        goose(&home.0)
+            .env("GOOSE_FORMAT", "table")
+            .args([
+                "-C",
+                &endpoint,
+                "--token",
+                "maint-secret",
+                "job",
+                "show",
+                job_id,
+            ])
+            .output()
+            .unwrap(),
+        goose(&home.0)
+            .env_remove("GOOSE_NO_CONFIG")
+            .env("AI_AGENT", "1")
+            .args([
+                "--config",
+                client_cfg.to_str().unwrap(),
+                "-C",
+                &endpoint,
+                "--token",
+                "maint-secret",
+                "job",
+                "show",
+                job_id,
+            ])
+            .output()
+            .unwrap(),
+    ] {
+        assert!(show_table.status.success());
+        let text = String::from_utf8(show_table.stdout).unwrap();
+        for expected in [
+            "job_id",
+            job_id,
+            "state",
+            "owner",
+            "tenant",
+            "write_origin",
+            "managed:gooseflow",
+            "routing",
+            "wall",
+            "rows",
+            "scanned",
+            "io_bytes",
+            "sql",
+            "SELECT 42 AS kpi",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing {expected:?} in human job show table:\n{text}"
+            );
+        }
+    }
+
+    for show_json in [
+        goose(&home.0)
+            .env_remove("GOOSE_NO_CONFIG")
+            .args([
+                "--config",
+                client_cfg.to_str().unwrap(),
+                "-C",
+                &endpoint,
+                "--token",
+                "maint-secret",
+                "job",
+                "show",
+                job_id,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap(),
+        goose(&home.0)
+            .env_remove("GOOSE_NO_CONFIG")
+            .args([
+                "--config",
+                client_cfg.to_str().unwrap(),
+                "-C",
+                &endpoint,
+                "--token",
+                "maint-secret",
+                "--agent",
+                "job",
+                "show",
+                job_id,
+            ])
+            .output()
+            .unwrap(),
+    ] {
+        assert!(show_json.status.success());
+        let parsed: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+        assert_eq!(parsed["job_id"], job_id);
+        assert_eq!(parsed["write_origin"]["managed"], "gooseflow");
+    }
+
+    let _ = goose(&home.0)
+        .args([
+            "-C",
+            &endpoint,
+            "--token",
+            "maint-secret",
+            "job",
+            "wait",
+            job_id,
+        ])
+        .output()
+        .unwrap();
+    let show_verbose = goose(&home.0)
+        .args([
+            "-C",
+            &endpoint,
+            "--token",
+            "maint-secret",
+            "-v",
+            "job",
+            "show",
+            job_id,
+            "--format",
+            "table",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_verbose.status.success());
+    let verbose_text = String::from_utf8(show_verbose.stdout).unwrap();
+    assert!(verbose_text.contains("explain"), "{verbose_text}");
+
     // W-4 error rendering matrix: human `error [<code>]: ... \n  hint: ...` by default even on
     // non-TTY pipes/scripts and under ambient coding-agent env vars without a `goose.toml`,
     // emitting JSON ONLY when `--agent` (`GOOSE_AGENT_MODE`), `--format json`, or

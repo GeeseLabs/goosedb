@@ -108,9 +108,9 @@ goose sql [CATALOG_OR_FILE] [SQL] [OPTIONS]
 
 ### `goose inspect`, `goose copy` & `goose diff`
 
-- **`goose inspect <TARGET> [--sample N] [--max-scan-rows N] [--format FMT] [--agent] [--show-sql]`**: Profiles a file, directory, `stdin` (`-`), URI, or catalog relation. Reports column SQL types, null counts/fractions, min/max, `distinct_count`, `top_values` (when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
+- **`goose inspect <TARGET> [--sample N] [--max-scan-rows N] [--format FMT] [--agent] [--show-sql]`**: Profiles a file, directory, `stdin` (`-`), URI, or local/remote catalog relation (accepts `-w`/`--profile` and `-C`/`--connect` with `--token*`, running `ephemeral: true` `/api/v1/query` calls and staging local files or `stdin` automatically when `-C` is set). Reports column SQL types, null counts/fractions, min/max, `distinct_count`, `top_values` (when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
 - **`goose copy <SRC> <DST>`**: Copies or converts across files, URIs, `stdin`/`stdout` (`-`), and local/remote catalog tables. Accepts `--from-format`, `--to-format`, `--overwrite`, `--append`, `--compression`, `--delimiter`, `--no-header`, `--where <EXPR>`, `--limit <N>`, `--force`, `--show-sql`, `-w`/`--profile`/`--catalog`, and `-C`/`--token*`.
-- **`goose diff <LEFT> <RIGHT>`**: Compares schema (`DESCRIBE`), summary deltas, and keyed (`--key col1,col2`) or multiset (`EXCEPT ALL`) row differences (`--limit N`, `--format table|json`, `--agent`, `--show-sql`). Exits `0` when identical, `1` when differences exist, and `2` on error.
+- **`goose diff <LEFT> <RIGHT>`**: Compares schema (`DESCRIBE`), summary deltas, and keyed (`--key col1,col2`) or multiset (`EXCEPT ALL`) row differences (`--limit N`, `--format table|json`, `--agent`, `--show-sql`, `-w`/`--profile`, and `-C`/`--connect` with `--token*`, staging any local file side via `/api/v1/uploads` when comparing against a remote relation). Exits `0` when identical, `1` when differences exist, and `2` on error.
 
 ### `goose mcp`
 
@@ -179,7 +179,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | `goose flock profiles` | Lists recommended physical per-node presets (`dev`, `small`, `medium`, `large`) and validates `--node-size`, `--threads`, `--memory-limit`, `--workers` against host capacity (`--format table\|json`). |
 | `goose flock up <NAME>` | Starts a background local Flock under `$GOOSE_FLOCK_DIR` (default `~/.local/state/goose/flocks`) with `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit`, `-w`, `--pg-port`. |
 | `goose flock ls \| status <NAME> \| down <NAME>` | Lists running local Flocks, inspects coordinator/worker health, or drains and stops `<NAME>`. |
-| `goose job ls \| show <REF> \| wait <REF> \| cancel <REF>` | Lists or manages remote jobs (`<REF>` accepts `job_...`, `<connection>:<job_id>`, `@last`, or `@<tag>`; `-v`/`--verbose` includes plans and profiles). Local SQL can also query cached results via `job('<REF>')`. |
+| `goose job ls \| show <REF> \| wait <REF> \| cancel <REF>` | Lists or manages remote jobs (`<REF>` accepts `job_...`, `<connection>:<job_id>`, `@last`, or `@<tag>`; `ls` and `show` accept `--format table\|json` honoring `GOOSE_FORMAT`, `goose.toml` `[client].format`, TTY, and `--agent`; `-v`/`--verbose` includes plans and profiles). Local SQL can also query cached results via `job('<REF>')`. |
 | `goose job result <REF>` | Streams, paginates (`--limit`, `--offset`), or exports (`-o <PATH>`) results for a `SUCCEEDED` job. |
 | `goose workspace init [FILE]` | Writes a starter `Goosefile.toml` without overwriting existing files. |
 | `goose workspace check [FILE]` | Validates offline by default (`--online` probes credentials and catalogs; `--show` prints resolved redacted config in `text`, `json`, or `toml`; `--schema` prints JSON Schema; `--posture trusted\|remote`; `--profile <NAME>`). |

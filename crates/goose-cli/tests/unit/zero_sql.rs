@@ -21,6 +21,7 @@ use api::completions::ShellArg;
 use api::completions::generate;
 use api::copy::compile_copy_sql;
 use api::diff::ColumnDef;
+use api::diff::OrderChange;
 use api::diff::SharedColumn;
 use api::diff::build_keyed_diff_sql;
 use api::diff::build_multiset_diff_sql;
@@ -279,12 +280,12 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
     .unwrap();
     assert_eq!(
         plan.select_sql,
-        "FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10"
+        "SELECT * FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10"
     );
     assert_eq!(
         plan.copy_sql.as_deref(),
         Some(
-            "COPY (FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10) TO 'out.tsv' WITH (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
+            "COPY (SELECT * FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10) TO 'out.tsv' WITH (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
         )
     );
 
@@ -352,6 +353,29 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
             .command,
         Command::Inspect(_)
     ));
+    let Command::Inspect(remote_inspect) = parse_cli_from([
+        "goose",
+        "-C",
+        "prod",
+        "--token",
+        "tok",
+        "inspect",
+        "lake.core.sales",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Inspect");
+    };
+    assert_eq!(remote_inspect.remote.connect.as_deref(), Some("prod"));
+    let Command::Diff(remote_diff) =
+        parse_cli_from(["goose", "-C", "prod", "diff", "tbl_a", "tbl_b"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected Diff");
+    };
+    assert_eq!(remote_diff.remote.connect.as_deref(), Some("prod"));
 }
 
 #[test]
@@ -408,8 +432,21 @@ fn diff_schema_and_sql_generation() {
     assert_eq!(schema.removed[0].name, "legacy");
     assert_eq!(schema.type_changed.len(), 1);
     assert_eq!(schema.type_changed[0].name, "price");
-    assert_eq!(schema.reordered.len(), 1);
-    assert_eq!(schema.reordered[0].name, "tag");
+    assert_eq!(
+        schema.reordered,
+        vec![
+            OrderChange {
+                name: "price".into(),
+                left_index: 1,
+                right_index: 2,
+            },
+            OrderChange {
+                name: "tag".into(),
+                left_index: 3,
+                right_index: 1,
+            },
+        ]
+    );
 
     let keyed = build_keyed_diff_sql(
         "read_csv('a.csv')",
@@ -441,4 +478,150 @@ fn diff_schema_and_sql_generation() {
         build_multiset_diff_sql("read_csv('a.csv')", "read_csv('b.csv')", &schema.shared, 15);
     assert!(rem.contains("EXCEPT ALL") && rem.contains("LIMIT 15"));
     assert!(add.contains("EXCEPT ALL") && add.contains("LIMIT 15"));
+}
+
+#[test]
+fn diff_schema_reordering_regression_and_permutation_invariants() {
+    let cols = |names: &[&str]| -> Vec<ColumnDef> {
+        names
+            .iter()
+            .map(|&name| ColumnDef {
+                name: name.to_owned(),
+                data_type: "VARCHAR".into(),
+                nullable: true,
+            })
+            .collect()
+    };
+
+    // Exact #1b regression: stationary `c_name` at index 1 -> 1 must NEVER be reported, while all
+    // moved columns (`cust_id` 0 -> 2, `segment` 2 -> 3, `balance` 3 -> 0) are reported.
+    let reg = compute_schema_diff(
+        &cols(&["cust_id", "c_name", "segment", "balance"]),
+        &cols(&["balance", "c_name", "cust_id", "segment"]),
+    );
+    assert!(!reg.identical);
+    assert_eq!(
+        reg.reordered,
+        vec![
+            OrderChange {
+                name: "cust_id".into(),
+                left_index: 0,
+                right_index: 2,
+            },
+            OrderChange {
+                name: "segment".into(),
+                left_index: 2,
+                right_index: 3,
+            },
+            OrderChange {
+                name: "balance".into(),
+                left_index: 3,
+                right_index: 0,
+            },
+        ]
+    );
+
+    // Pure shifts from added or removed columns preserve shared relative order -> zero reordered.
+    assert!(
+        compute_schema_diff(&cols(&["a", "b", "c"]), &cols(&["x", "a", "y", "b", "c"]))
+            .reordered
+            .is_empty()
+    );
+    assert!(
+        compute_schema_diff(&cols(&["x", "a", "y", "b", "c"]), &cols(&["a", "b", "c"]))
+            .reordered
+            .is_empty()
+    );
+
+    // Mixed remove/add + permutation where `a` stays at physical index 1 -> 1: `a` is omitted from
+    // `reordered` while `b` (2 -> 0) is reported.
+    let mixed = compute_schema_diff(&cols(&["dropped", "a", "b"]), &cols(&["b", "a", "added"]));
+    assert_eq!(
+        mixed.reordered,
+        vec![OrderChange {
+            name: "b".into(),
+            left_index: 2,
+            right_index: 0,
+        }]
+    );
+
+    // Deterministic property check across permutations and random extra/removed columns.
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let pool = ["c0", "c1", "c2", "c3", "c4", "c5"];
+    for _ in 0..300 {
+        let shared_len = (next_u64() as usize % pool.len()) + 1;
+        let shared_names: Vec<&str> = pool[..shared_len].to_vec();
+        let mut right_shared = shared_names.clone();
+        let permute = (next_u64() & 1) == 1;
+        if permute {
+            for i in (1..right_shared.len()).rev() {
+                let j = next_u64() as usize % (i + 1);
+                right_shared.swap(i, j);
+            }
+        }
+        let mut left_list = Vec::new();
+        for (i, &name) in shared_names.iter().enumerate() {
+            if (next_u64() % 3) == 0 {
+                left_list.push(format!("rem_{i}"));
+            }
+            left_list.push(name.to_owned());
+        }
+        let no_extras = left_list.len() == shared_len && (next_u64() & 1) == 0;
+        let mut right_list = Vec::new();
+        for (i, &name) in right_shared.iter().enumerate() {
+            if !no_extras && (next_u64() % 3) == 0 {
+                right_list.push(format!("add_{i}"));
+            }
+            right_list.push(name.to_owned());
+        }
+        let left_defs: Vec<ColumnDef> = left_list
+            .iter()
+            .map(|n| ColumnDef {
+                name: n.clone(),
+                data_type: "BIGINT".into(),
+                nullable: true,
+            })
+            .collect();
+        let right_defs: Vec<ColumnDef> = right_list
+            .iter()
+            .map(|n| ColumnDef {
+                name: n.clone(),
+                data_type: "BIGINT".into(),
+                nullable: true,
+            })
+            .collect();
+        let diff = compute_schema_diff(&left_defs, &right_defs);
+
+        // Invariant 1: Never report `position k -> k`.
+        assert!(
+            diff.reordered.iter().all(|o| o.left_index != o.right_index),
+            "emitted stationary index in {:?}",
+            diff.reordered
+        );
+        // Invariant 2: Relative order unchanged <=> reordered is empty.
+        let same_relative_order = shared_names == right_shared;
+        assert_eq!(
+            diff.reordered.is_empty(),
+            same_relative_order,
+            "left={left_list:?} right={right_list:?} reordered={:?}",
+            diff.reordered
+        );
+        // Invariant 3: Pure permutation reports every column with l_idx != r_idx.
+        if left_list.len() == shared_len && right_list.len() == shared_len {
+            let expected: Vec<String> = shared_names
+                .iter()
+                .enumerate()
+                .filter(|(l_idx, name)| right_shared[*l_idx] != **name)
+                .map(|(_, name)| (*name).to_owned())
+                .collect();
+            let actual: Vec<String> = diff.reordered.iter().map(|o| o.name.clone()).collect();
+            assert_eq!(actual, expected);
+        }
+    }
 }

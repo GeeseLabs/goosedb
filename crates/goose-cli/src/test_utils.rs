@@ -55,6 +55,7 @@ pub mod copy {
 pub mod diff {
     pub use crate::diff::ColumnDef;
     pub use crate::diff::DiffFormat;
+    pub use crate::diff::OrderChange;
     pub use crate::diff::SharedColumn;
     pub use crate::diff::build_keyed_diff_sql;
     pub use crate::diff::build_multiset_diff_sql;
@@ -103,6 +104,7 @@ pub mod error {
     pub use crate::error::CliError;
 }
 pub mod job {
+    pub use crate::job::render_job_detail;
     pub use crate::job::render_job_table;
 }
 pub mod job_ref {

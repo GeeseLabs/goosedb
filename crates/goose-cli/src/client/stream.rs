@@ -174,24 +174,9 @@ impl Remote {
         Ok(response)
     }
 
-    pub(crate) async fn decode_job_output(
-        &self,
-        reference: &JobRef,
-        page: Option<(usize, usize)>,
-        waited: Value,
-    ) -> exn::Result<(crate::output::QueryOutput, usize, String, String), CliError> {
-        let waited_state = waited["state_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut job: goose_control::JobRecord = serde_json::from_value(waited)
-            .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
-        let coordinator = reference
-            .coordinator
-            .as_deref()
-            .or(waited_state.as_deref())
-            .or_else(|| (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str()));
-        let mut response = self.fetch_results(reference, page, coordinator).await?;
+    pub(super) async fn decode_arrow_response(
+        mut response: reqwest::Response,
+    ) -> exn::Result<(goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let bridge = std::sync::Arc::new(BodyBridge::new(2));
         let reader_bridge = std::sync::Arc::clone(&bridge);
@@ -219,10 +204,31 @@ impl Remote {
             }
         }
         drop(producer);
-        let (schema, batches) = decode
+        decode
             .await
             .map_err(|e| CliError::internal(e.to_string()))?
-            .map_err(CliError::from_io)?;
+            .map_err(CliError::from_io)
+    }
+
+    pub(crate) async fn decode_job_output(
+        &self,
+        reference: &JobRef,
+        page: Option<(usize, usize)>,
+        waited: Value,
+    ) -> exn::Result<(crate::output::QueryOutput, usize, String, String), CliError> {
+        let waited_state = waited["state_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut job: goose_control::JobRecord = serde_json::from_value(waited)
+            .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let coordinator = reference
+            .coordinator
+            .as_deref()
+            .or(waited_state.as_deref())
+            .or_else(|| (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str()));
+        let response = self.fetch_results(reference, page, coordinator).await?;
+        let (schema, batches) = Self::decode_arrow_response(response).await?;
         let total_job_rows = job.total_rows;
         let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
