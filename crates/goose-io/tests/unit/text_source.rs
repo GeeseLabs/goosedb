@@ -2219,3 +2219,178 @@ fn csv_timestamp_accepts_hour_minute_without_seconds() {
         vec![vec![exp.clone(), exp.clone()], vec![exp.clone(), exp]]
     );
 }
+
+#[test]
+fn jsonl_schema_inference_preserves_first_seen_key_order_across_records_chunks_and_duplicates() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Single-file NDJSON, top-level JSON array, compressed `.jsonl.gz`, and positional type
+    //    overrides preserve natural first-seen key order (`cust_id, c_name, segment, balance`)
+    //    rather than alphabetical `BTreeMap` order.
+    let obj0 = r#"{"cust_id":101,"c_name":"Alice","segment":"GOLD","balance":500.0}"#;
+    let obj1 = r#"{"segment":"SILVER","cust_id":102,"balance":125,"c_name":"Bob","vip":true}"#;
+    let ndjson = format!("\u{feff}{obj0}\n{obj1}\n");
+    let json_array = format!("[{obj0},\n{obj1}]");
+    let ndjson_path = dir.path().join("customers.jsonl");
+    let array_path = dir.path().join("customers.json");
+    let gz_path = dir.path().join("customers.jsonl.gz");
+    std::fs::write(&ndjson_path, &ndjson).unwrap();
+    std::fs::write(&array_path, &json_array).unwrap();
+    {
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(ndjson.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let expected_cols = vec![
+        ("cust_id", DataType::Int64),
+        ("c_name", DataType::Utf8),
+        ("segment", DataType::Utf8),
+        ("balance", DataType::Float64),
+        ("vip", DataType::Boolean),
+    ];
+    for src in [
+        TextTableSource::open_paths("ndjson", vec![ndjson_path.clone()]).unwrap(),
+        TextTableSource::open_paths("array", vec![array_path]).unwrap(),
+        TextTableSource::open_paths("gz", vec![gz_path]).unwrap(),
+        TextTableSource::open_input_bytes(
+            "stdin",
+            ndjson.as_bytes().into(),
+            Some(TextFormat::Jsonl),
+            TextScanOptions::default(),
+        )
+        .unwrap(),
+    ] {
+        let cols: Vec<(&str, DataType)> = src
+            .schema()
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.data_type.clone()))
+            .collect();
+        assert_eq!(cols, expected_cols);
+    }
+
+    // Positional column type override index 3 targets `balance` (first-seen position 3), not
+    // `segment`.
+    let pos_opts = TextScanOptions {
+        positional_column_types: vec![
+            DataType::Int64,
+            DataType::Utf8,
+            DataType::Utf8,
+            DataType::Decimal(12, 2),
+        ],
+        ..Default::default()
+    };
+    let overridden = TextTableSource::open_input_bytes(
+        "pos_override",
+        format!("{obj0}\n").into_bytes().into(),
+        Some(TextFormat::Jsonl),
+        pos_opts,
+    )
+    .unwrap();
+    assert_eq!(overridden.schema().field(3).name, "balance");
+    assert_eq!(
+        overridden.schema().field(3).data_type,
+        DataType::Decimal(12, 2)
+    );
+
+    // 2. Multi-file / multi-chunk merging + parallel multi-stripe scan: chunk 0 keys in appearance
+    //    order, then new keys first seen in chunk 1 in appearance order, then chunk 2.
+    let chunk_dir = dir.path().join("chunks");
+    std::fs::create_dir_all(&chunk_dir).unwrap();
+    let c0 = chunk_dir.join("part-00.jsonl");
+    let c1 = chunk_dir.join("part-01.jsonl");
+    let c2 = chunk_dir.join("part-02.jsonl");
+    std::fs::write(
+        &c0,
+        "{\"d\":10,\"b\":\"x0\"}\n{\"b\":\"x1\",\"d\":20,\"f\":1.5}\n",
+    )
+    .unwrap();
+    std::fs::write(&c1, "{\"b\":\"y0\",\"c\":true,\"a\":99}\n").unwrap();
+    std::fs::write(&c2, "{\"e\":\"2026-01-02\",\"a\":100}\n").unwrap();
+
+    let multi = TextTableSource::open_paths("chunks", vec![c0, c1, c2])
+        .unwrap()
+        .with_stripe_bytes(18);
+    let multi_names: Vec<&str> = multi
+        .schema()
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(multi_names, vec!["d", "b", "f", "c", "a", "e"]);
+    let (morsels, _) = multi
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
+    assert!(morsels.len() >= 3);
+    let mut rows: Vec<Vec<ScalarValue>> = morsels
+        .iter()
+        .flat_map(|m| multi.read_morsel(m, 64).unwrap())
+        .flat_map(|b| (0..b.num_rows).map(move |r| b.get_row(r)))
+        .collect();
+    assert_eq!(rows.len(), 4);
+    rows.sort_by_key(|r| format!("{:?}", r[1]));
+    // First sorted row has b = NULL (from part-02: {"e": "2026-01-02", "a": 100}).
+    assert_eq!(rows[0][4], ScalarValue::Int64(100));
+
+    // 3. Wide JSON object (> 16 keys, crossing the in-object HashMap threshold) & duplicate keys
+    //    within a single JSON object.
+    let wide_keys: Vec<String> = (0..24).rev().map(|i| format!("col_{i:02}")).collect();
+    let wide_line = format!(
+        "{{{}}}\n",
+        wide_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("\"{k}\":{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let wide_src = TextTableSource::open_input_bytes(
+        "wide",
+        wide_line.into_bytes().into(),
+        Some(TextFormat::Jsonl),
+        TextScanOptions::default(),
+    )
+    .unwrap();
+    let inferred_wide: Vec<String> = wide_src
+        .schema()
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(inferred_wide, wide_keys);
+
+    let dup_src = TextTableSource::open_input_bytes(
+        "dup",
+        b"{\"z\":1,\"a\":\"ok\",\"z\":2.5}\n{\"a\":\"only\"}\n"
+            .as_slice()
+            .into(),
+        Some(TextFormat::Jsonl),
+        TextScanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        dup_src
+            .schema()
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.data_type.clone(), f.nullable))
+            .collect::<Vec<_>>(),
+        vec![("z", DataType::Float64, true), ("a", DataType::Utf8, true),]
+    );
+
+    assert!(
+        TextTableSource::open_input_bytes(
+            "bad_dup",
+            b"{\"z\":1e999,\"z\":2}\n".as_slice().into(),
+            Some(TextFormat::Jsonl),
+            TextScanOptions::default(),
+        )
+        .is_err()
+    );
+}

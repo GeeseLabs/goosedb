@@ -205,23 +205,9 @@ impl ControlPlane {
             }
         };
         let _active = snapshot.cluster.begin_query();
-        let table = snapshot.resolve_catalog_table(name)?;
-        snapshot.check_maintain_output(
-            &snapshot.catalog.read_session(),
-            Some(name),
-            &table.record.location,
-        )?;
-        if table.read_only {
-            exn::bail!(ControlError::new(
-                ErrorCode::AccessDenied,
-                "Cannot optimize a read-only mount"
-            ));
-        }
-        validate_optimize_record(&table.record)?;
-        let format = match table.record.kind {
-            TableKind::Goose | TableKind::Iceberg | TableKind::IcebergRest
-                if table.record.kind != TableKind::Iceberg || table.record.namespace.is_some() =>
-            {
+        let table = match snapshot.resolve_catalog_table(name) {
+            Ok(table) => table,
+            Err(err) if err.code == ErrorCode::TableNotFound => {
                 let mut resolve_session = snapshot.catalog.read_session().fork();
                 resolve_session.set_write_origin(options.data_config.write_origin.clone());
                 let target = resolve_session
@@ -232,13 +218,83 @@ impl ControlPlane {
                     .map_err(ControlError::from_dataframe)?;
                 return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
             }
-            TableKind::Iceberg => SinkFormat::Iceberg,
-            _ => exn::bail!(ControlError::invalid_sql(
-                "OPTIMIZE requires a Goose or Iceberg table"
-            )),
+            Err(err) => return Err(err),
         };
+        if table.record.location.is_empty() {
+            snapshot.authorize_table(
+                TableAccess::Maintain,
+                name,
+                table.mount_alias.as_deref(),
+                None,
+            )?;
+        } else {
+            snapshot.check_maintain_output(
+                &snapshot.catalog.read_session(),
+                Some(name),
+                &table.record.location,
+            )?;
+        }
+        let mount_is_read_only = table.mount_alias.as_deref().is_some_and(|alias| {
+            snapshot
+                .operator_runtime()
+                .mounts()
+                .get(alias)
+                .is_some_and(|mount| mount.read_only)
+                || snapshot
+                    .catalog
+                    .read_session()
+                    .runtime_context()
+                    .mounts()
+                    .resolve(alias)
+                    .is_some_and(|mount| mount.read_only)
+        });
+        if mount_is_read_only {
+            exn::bail!(ControlError::new(
+                ErrorCode::AccessDenied,
+                "Cannot optimize a read-only mount"
+            ));
+        }
+        if table.record.kind == TableKind::View {
+            exn::bail!(ControlError::invalid_sql(format!(
+                "View '{name}' does not support OPTIMIZE"
+            )));
+        }
+        if !matches!(
+            table.record.kind,
+            TableKind::Iceberg | TableKind::IcebergRest
+        ) {
+            let fmt = table
+                .source
+                .as_deref()
+                .map(goose_io::source_format_name)
+                .filter(|&fmt| fmt != "external")
+                .unwrap_or_else(|| match table.record.kind {
+                    TableKind::Temp | TableKind::Memory => "memory",
+                    other => other.as_str(),
+                });
+            exn::bail!(ControlError::invalid_sql(format!(
+                "Table '{name}' (format '{fmt}') does not support OPTIMIZE"
+            )));
+        }
+        if table.read_only {
+            exn::bail!(ControlError::invalid_sql(
+                "OPTIMIZE requires a writable Iceberg table root"
+            ));
+        }
+        validate_optimize_record(&table.record)?;
+        if table.record.kind == TableKind::IcebergRest || table.record.namespace.is_some() {
+            let mut resolve_session = snapshot.catalog.read_session().fork();
+            resolve_session.set_write_origin(options.data_config.write_origin.clone());
+            let target = resolve_session
+                .resolve_optimize_location(
+                    goose_sql::OptimizeKind::Table,
+                    Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
+                )
+                .map_err(ControlError::from_dataframe)?;
+            return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
+        }
         let target = goose_dataframe::context::OptimizeLocation {
-            format,
+            format: SinkFormat::Iceberg,
             credentials: table
                 .record
                 .storage_credentials()
@@ -680,15 +736,10 @@ impl ControlPlane {
 }
 
 fn validate_optimize_record(record: &TableRecord) -> exn::Result<(), ControlError> {
-    if record.kind == TableKind::Sample {
-        exn::bail!(ControlError::invalid_sql("Cannot optimize a sample table"));
-    }
-    if record.kind == TableKind::IcebergRest {
-        // The record names the metadata file the catalog reported, not a pinned registration.
-        return Ok(());
-    }
-    if record.pinned_snapshot_id().is_some()
-        || (record.namespace.is_none() && record.location.trim_end_matches('/').ends_with(".json"))
+    if record.kind == TableKind::Iceberg
+        && (record.pinned_snapshot_id().is_some()
+            || (record.namespace.is_none()
+                && record.location.trim_end_matches('/').ends_with(".json")))
     {
         exn::bail!(ControlError::invalid_sql(
             "OPTIMIZE requires an Iceberg table root"

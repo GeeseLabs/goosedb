@@ -767,6 +767,13 @@ pub(crate) fn is_pure_replace_chain(metadata: &IcebergTableMetadata, expected_id
     false
 }
 
+fn format_cas_version(version: Option<i64>) -> String {
+    match version {
+        None => "empty table (version 0)".to_owned(),
+        Some(id) => format!("version {id}"),
+    }
+}
+
 /// Checks an optional optimistic concurrency precondition against the table's current snapshot.
 ///
 /// When `expected` requires snapshot `E` and the table head is `C != E`, the precondition still
@@ -790,7 +797,9 @@ pub(crate) fn validate_expected_snapshot_id(
         return Ok(());
     }
     exn::bail!(IoError::cas_conflict(format!(
-        "Iceberg CAS precondition failed: expected current snapshot {expected_id:?}, found {actual_id:?}"
+        "CAS precondition failed: expected {}, found {}",
+        format_cas_version(expected_id),
+        format_cas_version(actual_id),
     )));
 }
 

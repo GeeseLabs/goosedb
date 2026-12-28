@@ -914,6 +914,7 @@ async fn cas_s3_control_plane_multi_format_governance_e2e() {
         "CREATE TABLE lake.analytics.events_goose USING goose AS SELECT id, tag FROM lake.analytics.events_pq",
         "CREATE TABLE lake.analytics.events_ice (id BIGINT, tag VARCHAR)",
         "INSERT INTO lake.analytics.events_ice WITH ('expected_version' = 0, 'commit.pipeline' = 'daily') VALUES (10, 'ice')",
+        "CREATE VIEW lake.analytics.v_events AS SELECT id, tag FROM lake.analytics.events_ice",
     ]
     .into_iter()
     .enumerate()
@@ -966,6 +967,7 @@ async fn cas_s3_control_plane_multi_format_governance_e2e() {
                 vec![json!("events_goose"), json!("goose")],
                 vec![json!("events_ice"), json!("iceberg")],
                 vec![json!("events_pq"), json!("parquet")],
+                vec![json!("v_events"), json!("view")],
             ]
         );
 
@@ -1001,6 +1003,53 @@ async fn cas_s3_control_plane_multi_format_governance_e2e() {
             cap_err.message
         );
 
+        // OPTIMIZE on non-compactable CAS tables (`goose`, `parquet`), catalog view, and missing table
+        // returns clean format-neutral errors across both `execute_sql` and `optimize_table`.
+        for (tbl, fmt) in [
+            ("lake.analytics.events_goose", "goose"),
+            ("lake.analytics.events_pq", "parquet"),
+        ] {
+            let expected_msg = format!("Table '{tbl}' (format '{fmt}') does not support OPTIMIZE");
+            let sql_err = verify_ctrl
+                .execute_sql(&format!("OPTIMIZE TABLE {tbl}"), None)
+                .unwrap_err();
+            assert_eq!(sql_err.code, ErrorCode::InvalidSql);
+            assert_eq!(sql_err.message, expected_msg);
+
+            let api_err = verify_ctrl
+                .optimize_table(tbl, &Default::default())
+                .unwrap_err();
+            assert_eq!(api_err.code, ErrorCode::InvalidSql);
+            assert_eq!(api_err.message, expected_msg);
+        }
+
+        for view_name in ["lake.analytics.v_events", "system.tables"] {
+            let expected_msg = format!("View '{view_name}' does not support OPTIMIZE");
+            let sql_err = verify_ctrl
+                .execute_sql(&format!("OPTIMIZE TABLE {view_name}"), None)
+                .unwrap_err();
+            assert_eq!(sql_err.code, ErrorCode::InvalidSql);
+            assert_eq!(sql_err.message, expected_msg);
+
+            let api_err = verify_ctrl
+                .optimize_table(view_name, &Default::default())
+                .unwrap_err();
+            assert_eq!(api_err.code, ErrorCode::InvalidSql);
+            assert_eq!(api_err.message, expected_msg);
+        }
+
+        let missing_sql = verify_ctrl
+            .execute_sql("OPTIMIZE TABLE lake.analytics.no_such_table", None)
+            .unwrap_err();
+        assert_eq!(missing_sql.code, ErrorCode::TableNotFound);
+        assert_eq!(missing_sql.message, "Table 'lake.analytics.no_such_table' not found");
+
+        let missing_api = verify_ctrl
+            .optimize_table("lake.analytics.no_such_table", &Default::default())
+            .unwrap_err();
+        assert_eq!(missing_api.code, ErrorCode::TableNotFound);
+        assert_eq!(missing_api.message, "Table 'lake.analytics.no_such_table' not found");
+
         // Unmanaged direct session cannot mutate or drop `gooseflow`-managed generic CAS tables.
         let fence_err = verify_ctrl
             .execute_sql("INSERT INTO lake.analytics.events_pq VALUES (3, 'unmanaged')", None)
@@ -1026,6 +1075,77 @@ async fn cas_s3_control_plane_multi_format_governance_e2e() {
     })
     .await
     .unwrap();
+
+    // Verify HTTP `/api/v1/jobs` surfaces clean human-readable `expected_version = 0` CAS conflict
+    // and format-neutral OPTIMIZE capability error on `goose serve`.
+    let cas_conflict_resp = goose_control::http_post_json(
+        &jobs_url,
+        &json!({
+            "sql": "INSERT INTO lake.analytics.events_ice WITH ('expected_version' = '0') VALUES (99, 'dup')",
+            "write_origin": { "managed": "gooseflow" },
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    let cas_conflict_body: serde_json::Value =
+        serde_json::from_slice(&cas_conflict_resp.body).unwrap();
+    assert_eq!(cas_conflict_body["state"], "FAILED");
+    assert_eq!(cas_conflict_body["error_code"], "cas_conflict");
+    let cas_err_msg = cas_conflict_body["error"].as_str().unwrap();
+    assert!(
+        cas_err_msg.starts_with(
+            "CAS precondition failed: expected empty table (version 0), found version "
+        ),
+        "unexpected CAS conflict message: {cas_err_msg}"
+    );
+    assert!(
+        !cas_err_msg.contains("Some(")
+            && !cas_err_msg.contains("None")
+            && !cas_err_msg.contains("Iceberg"),
+        "raw debug output leaked in CAS conflict message: {cas_err_msg}"
+    );
+
+    let opt_goose_resp = goose_control::http_post_json(
+        &jobs_url,
+        &json!({
+            "sql": "OPTIMIZE TABLE lake.analytics.events_goose",
+            "write_origin": { "managed": "gooseflow" },
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    let opt_goose_body: serde_json::Value = serde_json::from_slice(&opt_goose_resp.body).unwrap();
+    let (opt_code, opt_msg) = if opt_goose_body["state"] == "FAILED" {
+        (
+            opt_goose_body["error_code"].as_str().unwrap(),
+            opt_goose_body["error"].as_str().unwrap(),
+        )
+    } else {
+        (
+            opt_goose_body["error"]["code"].as_str().unwrap(),
+            opt_goose_body["error"]["message"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(opt_code, "invalid_sql", "{opt_goose_body}");
+    assert_eq!(
+        opt_msg,
+        "Table 'lake.analytics.events_goose' (format 'goose') does not support OPTIMIZE"
+    );
+
+    let opt_ice_resp = goose_control::http_post_json(
+        &jobs_url,
+        &json!({
+            "sql": "OPTIMIZE TABLE lake.analytics.events_ice",
+            "write_origin": { "managed": "gooseflow" },
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    let opt_ice_body: serde_json::Value = serde_json::from_slice(&opt_ice_resp.body).unwrap();
+    assert_eq!(opt_ice_body["state"], "SUCCEEDED", "body={opt_ice_body}");
 
     // 3. Managed owner (`gooseflow`) can ALTER PROPERTIES, REGISTER TABLE, query, and DROP TABLE.
     let pq_key = state

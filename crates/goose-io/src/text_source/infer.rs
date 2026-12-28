@@ -27,6 +27,7 @@ use super::csv::CsvCursor;
 use super::csv::CsvRecord;
 use super::csv::csv_columns;
 use super::csv::valid_csv_width;
+use super::jsonl::JsonObject;
 use super::jsonl::json_objects;
 use crate::IoError;
 
@@ -241,41 +242,42 @@ pub(super) fn infer_schema_from_sample(
             let sample = sample.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(sample);
             let mut document = super::document::DocumentRecords::new(sample, json_document);
             let mut bytes = Vec::new();
-            let objects: Box<dyn Iterator<Item = _>> = if json_document {
-                Box::new(std::iter::from_fn(|| {
-                    loop {
-                        match document.next(
-                            &mut bytes,
-                            crate::text_stream::MAX_TEXT_RECORD_BYTES,
-                            truncated,
-                        ) {
-                            Ok(true) => match serde_json::from_slice(&bytes) {
-                                Ok(obj) => return Some(Ok(obj)),
-                                Err(_) if options.ignore_errors => continue,
-                                Err(e) => {
-                                    return Some(Err(IoError::data_corruption(format!(
-                                        "Invalid JSON object: {e}"
-                                    ))
-                                    .into()));
-                                }
-                            },
-                            Ok(false) => return None,
-                            Err(e) => return Some(Err(e)),
+            let objects: Box<dyn Iterator<Item = exn::Result<JsonObject, IoError>>> =
+                if json_document {
+                    Box::new(std::iter::from_fn(|| {
+                        loop {
+                            match document.next(
+                                &mut bytes,
+                                crate::text_stream::MAX_TEXT_RECORD_BYTES,
+                                truncated,
+                            ) {
+                                Ok(true) => match serde_json::from_slice::<JsonObject>(&bytes) {
+                                    Ok(obj) => return Some(Ok(obj)),
+                                    Err(_) if options.ignore_errors => continue,
+                                    Err(e) => {
+                                        return Some(Err(IoError::data_corruption(format!(
+                                            "Invalid JSON object: {e}"
+                                        ))
+                                        .into()));
+                                    }
+                                },
+                                Ok(false) => return None,
+                                Err(e) => return Some(Err(e)),
+                            }
                         }
-                    }
-                }))
-            } else {
-                Box::new(json_objects(sample, options.ignore_errors, truncated))
-            };
+                    }))
+                } else {
+                    Box::new(json_objects(sample, options.ignore_errors, truncated))
+                };
             for obj in objects.take(max_records) {
                 let obj = obj?;
-                for (k, v) in &obj {
-                    let idx = match col_idx_map.get(k) {
+                for (k, v) in obj.0 {
+                    let idx = match col_idx_map.get(&k) {
                         Some(&i) => i,
                         None => {
                             let i = col_order.len();
                             col_order.push(k.clone());
-                            col_idx_map.insert(k.clone(), i);
+                            col_idx_map.insert(k, i);
                             col_types.push(InferredType::Null);
                             col_present_count.push(0);
                             col_has_null.push(records_seen > 0);
@@ -283,10 +285,10 @@ pub(super) fn infer_schema_from_sample(
                         }
                     };
                     col_present_count[idx] += 1;
-                    if *v == InferredType::Null {
+                    if v == InferredType::Null {
                         col_has_null[idx] = true;
                     } else {
-                        col_types[idx] = col_types[idx].merge_for(*v, true);
+                        col_types[idx] = col_types[idx].merge_for(v, true);
                     }
                 }
                 records_seen += 1;

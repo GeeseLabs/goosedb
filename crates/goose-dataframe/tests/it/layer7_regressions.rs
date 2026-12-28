@@ -236,7 +236,11 @@ read_only = false"#,
         .unwrap_err();
     assert_eq!(del_err.code, ErrorCode::InvalidSql);
     let opt_err = ctx.execute_etl_sql("OPTIMIZE TABLE mem_t").unwrap_err();
-    assert_eq!(opt_err.code, ErrorCode::TableNotFound);
+    assert_eq!(opt_err.code, ErrorCode::InvalidSql);
+    assert_eq!(
+        opt_err.message,
+        "Table 'mem_t' (format 'memory') does not support OPTIMIZE"
+    );
     assert_eq!(
         query_i64_col(&mut ctx, "SELECT id FROM lake.default.mem_t"),
         vec![99]
