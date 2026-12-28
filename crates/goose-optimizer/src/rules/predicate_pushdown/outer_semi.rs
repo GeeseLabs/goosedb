@@ -98,7 +98,9 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
     }
 
     let mut steps: Vec<Step<'_>> = Vec::new();
+    let mut pending_projects: Vec<Vec<usize>> = Vec::new();
     let mut join_count = 0usize;
+    let mut base_left = root;
     let mut cur = root;
 
     loop {
@@ -117,6 +119,9 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
                 {
                     break;
                 }
+                for slots in pending_projects.drain(..) {
+                    steps.push(Step::Project(slots));
+                }
                 let join_idx = join_count;
                 join_count += 1;
                 steps.push(Step::LeftJoin {
@@ -127,6 +132,7 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
                     right_schema: rs,
                     condition: cond,
                 });
+                base_left = left;
                 cur = left;
             }
             LogicalPlan::Project { input, exprs, .. } if join_count > 0 => {
@@ -134,7 +140,7 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
                 let Some(slots) = peel_column_project_slots(exprs, &child_schema) else {
                     break;
                 };
-                steps.push(Step::Project(slots));
+                pending_projects.push(slots);
                 cur = input;
             }
             _ => break,
@@ -145,7 +151,7 @@ fn analyze_left_join_chain(root: &LogicalPlan) -> Option<ChainInfo> {
         return None;
     }
 
-    let base_left_len = cur.schema_ref().len();
+    let base_left_len = base_left.schema_ref().len();
     let mut owners: Vec<SlotOwner> = (0..base_left_len).map(SlotOwner::BaseLeft).collect();
     let mut join_equi_keys: Vec<BTreeMap<usize, (usize, DataType)>> =
         vec![BTreeMap::new(); join_count];
@@ -301,20 +307,23 @@ fn plan_is_shareable_deterministic(
 }
 
 #[stacksafe::stacksafe]
-fn max_cte_id_in_plan(plan: &LogicalPlan, acc: &mut u64) {
+fn max_ordinary_cte_id_in_plan(plan: &LogicalPlan, acc: &mut u64) {
+    let record = |id: u64, acc: &mut u64| {
+        if id < goose_ir::recursion::RECURSIVE_CTE_ID_BASE {
+            *acc = (*acc).max(id);
+        }
+    };
     match plan {
         LogicalPlan::WithCtes { ctes, .. } => {
             for cte in ctes {
-                *acc = (*acc).max(cte.id);
+                record(cte.id, acc);
             }
         }
-        LogicalPlan::CteRef { id, .. } => {
-            *acc = (*acc).max(*id);
-        }
+        LogicalPlan::CteRef { id, .. } => record(*id, acc),
         _ => {}
     }
     for child in plan.children() {
-        max_cte_id_in_plan(child, acc);
+        max_ordinary_cte_id_in_plan(child, acc);
     }
 }
 
@@ -529,6 +538,7 @@ pub(super) fn try_derive_outer_disjunctive_semi(
 
     // Inspect target (`base_left` or its inner `Aggregate.input`) and check idempotency.
     let base_left_ref = walk_to_base_left_ref(input, join_count);
+    debug_assert_eq!(base_left_ref.schema_ref().len(), chain.base_left_len);
     let agg_push = aggregate_pushdown_slots(base_left_ref, &common_base_slots);
     let (target_ref, target_slots): (&LogicalPlan, Vec<usize>) =
         if let Some(agg_slots) = agg_push.as_ref() {
@@ -584,10 +594,17 @@ pub(super) fn try_derive_outer_disjunctive_semi(
 
     analysis.forget_subtree(input);
 
-    // Allocate fresh CTE IDs disjoint from enclosing definitions and the current subtree.
-    let mut next_cte_id = definitions.keys().copied().max().unwrap_or(0);
-    max_cte_id_in_plan(input, &mut next_cte_id);
-    next_cte_id = next_cte_id.saturating_add(1);
+    // Advance the process-global CTE allocator past any hand-constructed ordinary CTE IDs in
+    // enclosing definitions or this subtree so sibling branches never collide in CteResults
+    // or InlineCte.
+    let mut max_seen = definitions
+        .keys()
+        .copied()
+        .filter(|&id| id < goose_ir::recursion::RECURSIVE_CTE_ID_BASE)
+        .max()
+        .unwrap_or(0);
+    max_ordinary_cte_id_in_plan(input, &mut max_seen);
+    goose_ir::advance_cte_id_past(max_seen);
 
     let mut new_ctes: Vec<CteDef> = Vec::new();
     let mut union_arms: Vec<LogicalPlan> = Vec::with_capacity(ref_rights.len());
@@ -605,8 +622,7 @@ pub(super) fn try_derive_outer_disjunctive_semi(
                         let cte_id = match right.as_ref() {
                             LogicalPlan::CteRef { id, .. } => *id,
                             _ => {
-                                let id = next_cte_id;
-                                next_cte_id += 1;
+                                let id = goose_ir::next_cte_id();
                                 let r_plan = right.take();
                                 new_ctes.push(CteDef {
                                     materialized: false,

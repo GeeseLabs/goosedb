@@ -580,9 +580,7 @@ fn collect_excluded_wildcard_cols(opts: &ast::WildcardAdditionalOptions) -> Vec<
 }
 
 pub(in crate::binder) fn allocate_cte_id() -> u64 {
-    // Independently bound DataFrame plans can be joined in the same query.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    goose_ir::next_cte_id()
 }
 
 pub(in crate::binder) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result<(), SqlError> {

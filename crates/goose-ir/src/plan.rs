@@ -128,6 +128,25 @@ pub struct CteDef {
     pub plan: LogicalPlan,
 }
 
+static NEXT_CTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate a process-wide unique ordinary CTE identifier.
+///
+/// Independently bound DataFrame plans and optimizer-introduced [`LogicalPlan::WithCtes`]
+/// blocks can coexist inside one query whose physical execution keys `CteResults` by
+/// [`CteDef::id`], so all CTE producers share this single monotonic source.
+pub fn next_cte_id() -> u64 {
+    NEXT_CTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ensure subsequent [`next_cte_id`] calls return values strictly greater than `max_seen`
+/// (ignoring identifiers in the recursive-CTE namespace `>= RECURSIVE_CTE_ID_BASE`).
+pub fn advance_cte_id_past(max_seen: u64) {
+    if max_seen < crate::recursion::RECURSIVE_CTE_ID_BASE {
+        NEXT_CTE_ID.fetch_max(max_seen + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One grouping set inside [`LogicalPlan::Aggregate::grouping_sets`].
 ///
 /// `keys` selects the active (non-nulled) 0-based indices into `group_exprs`

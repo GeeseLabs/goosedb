@@ -33,12 +33,16 @@ use crate::tree::transform_plan_exprs_infallible;
 use crate::tree::transform_plan_up_infallible;
 use crate::types::Schema;
 
+/// Lower bound of the recursive CTE identifier namespace. Ordinary CTE identifiers
+/// allocated via [`crate::next_cte_id`] stay strictly below this threshold.
+pub const RECURSIVE_CTE_ID_BASE: u64 = 1 << 61;
+
 /// Identifier for the recursive definition numbered `sequence`.
 ///
 /// Rules number the CTEs they create upward from the largest identifier they see, and a detached
 /// plan hides the recursive ones. The spacing leaves room so the two never meet.
 pub fn recursive_cte_id(sequence: u64) -> u64 {
-    (1 << 61) + (sequence << 20)
+    RECURSIVE_CTE_ID_BASE + (sequence << 20)
 }
 
 /// Control characters keep the opaque scan apart from any catalog relation.

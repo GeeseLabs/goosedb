@@ -2806,3 +2806,92 @@ fn outer_disjunctive_semi_derives_cte_shared_filter_below_group_by_and_guards_so
         "non-null-rejecting disjunction must not derive outer semi"
     );
 }
+
+#[test]
+fn outer_disjunctive_semi_handles_pruned_and_reordered_project_below_innermost_left_join() {
+    let coalesce_gt_zero = |c: Expr| {
+        Expr::ScalarFunction {
+            func: ScalarFunc::Coalesce,
+            args: vec![c, lit(0i64)],
+            data_type: DataType::Int64,
+        }
+        .gt(lit(0i64))
+    };
+    let build_with_left = |left: LogicalPlan| {
+        let r1 = scan("ws", &["wk", "ws_qty"]);
+        let r2 = scan("cs", &["ck", "cs_qty"]);
+        let j1 = join(left, r1, JoinType::Left, vec![(col("k"), col("wk"))], None);
+        let j2 = join(j1, r2, JoinType::Left, vec![(col("k"), col("ck"))], None);
+        let pred = coalesce_gt_zero(col("ws_qty")).or(coalesce_gt_zero(col("cs_qty")));
+        goose_ir::test_support::bind_test_plan(filter(j2, pred))
+    };
+
+    // Case A: pruned Project(k) over Scan(x, y, k) -> must not panic on slot index 2.
+    let pruned_left = LogicalPlan::Project {
+        input: Box::new(scan("ss", &["x", "y", "k"])),
+        exprs: vec![col("k")],
+        schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+    };
+    let (opt_a, changed_a) = PredicatePushdown
+        .optimize(build_with_left(pruned_left))
+        .unwrap();
+    assert!(changed_a);
+    let tree_a = opt_a.display_tree();
+    assert!(
+        tree_a.contains("Join (LeftSemi): on=[k = __outer_semi_k0]"),
+        "expected LeftSemi on pruned k:\n{tree_a}"
+    );
+    let (opt_a2, changed_a2) = PredicatePushdown.optimize(opt_a.clone()).unwrap();
+    assert!(!changed_a2 && opt_a2 == opt_a);
+
+    // Case B: reordered Project(k, a) over Scan(a, k) -> LeftSemi must bind `k`, never `a`.
+    let reordered_left = LogicalPlan::Project {
+        input: Box::new(scan("ss", &["a", "k"])),
+        exprs: vec![col("k"), col("a")],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+        ]),
+    };
+    let (opt_b, changed_b) = PredicatePushdown
+        .optimize(build_with_left(reordered_left))
+        .unwrap();
+    assert!(changed_b);
+    let tree_b = opt_b.display_tree();
+    assert!(
+        tree_b.contains("Join (LeftSemi): on=[k = __outer_semi_k0]"),
+        "expected LeftSemi on k (not swapped column a):\n{tree_b}"
+    );
+    assert!(!tree_b.contains("on=[a = __outer_semi_k0]"), "{tree_b}");
+
+    // Case C: reordered Project(qty, k) over Aggregate(groupBy=[k], aggr=[SUM(v)]) -> single peel.
+    let agg = LogicalPlan::Aggregate {
+        input: Box::new(scan("ss", &["v", "k"])),
+        group_exprs: vec![col("k")],
+        aggr_exprs: vec![goose_ir::sum(col("v"))],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("qty", DataType::Int64, true),
+        ]),
+    };
+    let reordered_agg = LogicalPlan::Project {
+        input: Box::new(agg),
+        exprs: vec![col("qty"), col("k")],
+        schema: Schema::new(vec![
+            Field::new("qty", DataType::Int64, true),
+            Field::new("k", DataType::Int64, false),
+        ]),
+    };
+    let (opt_c, changed_c) = PredicatePushdown
+        .optimize(build_with_left(reordered_agg))
+        .unwrap();
+    assert!(changed_c);
+    let tree_c = opt_c.display_tree();
+    assert!(
+        tree_c.contains("Join (LeftSemi): on=[k = __outer_semi_k0]")
+            && tree_c.find("Aggregate:") < tree_c.find("Join (LeftSemi)"),
+        "expected LeftSemi pushed below Aggregate on k:\n{tree_c}"
+    );
+}

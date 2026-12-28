@@ -3323,3 +3323,134 @@ fn outer_disjunctive_semi_preserves_null_keys_and_matches_unoptimized() {
         ]
     );
 }
+
+#[test]
+fn outer_disjunctive_semi_project_below_innermost_join_and_sibling_union_branches() {
+    let mut ctx = SessionContext::new();
+    let i64_vals = |xs: &[i64]| xs.iter().copied().map(ScalarValue::Int64).collect();
+
+    // 1. Reordered / pruned projections below innermost LEFT JOIN (both bare scan & Aggregate).
+    let base_schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("unused_x", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]);
+    let right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rv", DataType::Int64, true),
+    ]);
+    // Column `a` (900..903) is disjoint from `k` (1..4); swapping them would drop all rows.
+    ctx.register_memory(
+        "l_wide",
+        base_schema.clone(),
+        vec![row_batch(
+            &base_schema,
+            &[
+                i64_vals(&[901, 902, 903, 904]),
+                i64_vals(&[10, 20, 30, 40]),
+                i64_vals(&[1, 2, 3, 4]),
+            ],
+        )],
+    );
+    ctx.register_memory(
+        "r1_a",
+        right_schema.clone(),
+        vec![row_batch(
+            &right_schema,
+            &[i64_vals(&[1, 3]), i64_vals(&[5, 0])],
+        )],
+    );
+    ctx.register_memory(
+        "r2_a",
+        right_schema.clone(),
+        vec![row_batch(
+            &right_schema,
+            &[i64_vals(&[2, 3]), i64_vals(&[7, 9])],
+        )],
+    );
+    let reordered_sql = "SELECT l.k, l.a, COALESCE(r1.rv, 0) + COALESCE(r2.rv, 0) AS total
+        FROM (SELECT k, a FROM l_wide) l
+        LEFT JOIN r1_a r1 ON l.k = r1.rk
+        LEFT JOIN r2_a r2 ON l.k = r2.rk
+        WHERE COALESCE(r1.rv, 0) > 0 OR COALESCE(r2.rv, 0) > 0
+        ORDER BY l.k";
+    assert_eq!(
+        collect_formatted(&ctx, reordered_sql),
+        [["1", "901", "5"], ["2", "902", "7"], ["3", "903", "9"]]
+    );
+
+    let pruned_agg_sql = "SELECT l.k, l.sa, COALESCE(r1.sv, 0) + COALESCE(r2.sv, 0) AS total
+        FROM (SELECT SUM(a) AS sa, k FROM l_wide GROUP BY k) l
+        LEFT JOIN (SELECT rk, SUM(rv) AS sv FROM r1_a GROUP BY rk) r1 ON l.k = r1.rk
+        LEFT JOIN (SELECT rk, SUM(rv) AS sv FROM r2_a GROUP BY rk) r2 ON l.k = r2.rk
+        WHERE COALESCE(r1.sv, 0) > 0 OR COALESCE(r2.sv, 0) > 0
+        ORDER BY l.k";
+    assert_eq!(
+        collect_formatted(&ctx, pruned_agg_sql),
+        [["1", "901", "5"], ["2", "902", "7"], ["3", "903", "9"]]
+    );
+
+    // 2. Sibling UNION ALL branches: Branch A uses scan-only right arms (inlinable by InlineCte),
+    //    Branch B uses aggregated right arms (materialized in CteResults), alongside a SQL WITH
+    //    CTE. Disjoint keys (1..3 vs 201..203) catch any CTE ID collision in InlineCte or
+    //    CteResults.
+    let l_b_schema = Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("bv", DataType::Int64, false),
+    ]);
+    ctx.register_memory(
+        "l_b",
+        l_b_schema.clone(),
+        vec![row_batch(
+            &l_b_schema,
+            &[i64_vals(&[201, 202, 203, 204]), i64_vals(&[11, 22, 33, 44])],
+        )],
+    );
+    ctx.register_memory(
+        "r1_b",
+        right_schema.clone(),
+        vec![row_batch(
+            &right_schema,
+            &[i64_vals(&[201, 203]), i64_vals(&[100, 300])],
+        )],
+    );
+    ctx.register_memory(
+        "r2_b",
+        right_schema.clone(),
+        vec![row_batch(
+            &right_schema,
+            &[i64_vals(&[202, 203]), i64_vals(&[200, 400])],
+        )],
+    );
+    let sibling_union_sql = "WITH
+        bias AS (SELECT CAST(1000 AS BIGINT) AS delta),
+        agg_l AS (SELECT bk, SUM(bv) AS sbv FROM l_b GROUP BY bk),
+        agg_r1 AS (SELECT rk, SUM(rv) AS srv1 FROM r1_b GROUP BY rk),
+        agg_r2 AS (SELECT rk, SUM(rv) AS srv2 FROM r2_b GROUP BY rk)
+        SELECT tag, k, v FROM (
+            SELECT 'scan_branch' AS tag, l.k AS k, COALESCE(r1.rv, 0) + COALESCE(r2.rv, 0) AS v
+            FROM (SELECT k FROM l_wide) l
+            LEFT JOIN r1_a r1 ON l.k = r1.rk
+            LEFT JOIN r2_a r2 ON l.k = r2.rk
+            WHERE COALESCE(r1.rv, 0) > 0 OR COALESCE(r2.rv, 0) > 0
+            UNION ALL
+            SELECT 'agg_branch' AS tag, l.bk AS k,
+                   l.sbv + COALESCE(r1.srv1, 0) + COALESCE(r2.srv2, 0) + (SELECT delta FROM bias) AS v
+            FROM agg_l l
+            LEFT JOIN agg_r1 r1 ON l.bk = r1.rk
+            LEFT JOIN agg_r2 r2 ON l.bk = r2.rk
+            WHERE COALESCE(r1.srv1, 0) > 0 OR COALESCE(r2.srv2, 0) > 0
+        ) u
+        ORDER BY tag, k";
+    assert_eq!(
+        collect_formatted(&ctx, sibling_union_sql),
+        [
+            ["agg_branch", "201", "1111"],
+            ["agg_branch", "202", "1222"],
+            ["agg_branch", "203", "1733"],
+            ["scan_branch", "1", "5"],
+            ["scan_branch", "2", "7"],
+            ["scan_branch", "3", "9"],
+        ]
+    );
+}
