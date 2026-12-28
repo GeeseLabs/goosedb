@@ -71,6 +71,84 @@ fn computed_grace_drain_leaves_room_for_repeat_output() {
 }
 
 #[test]
+fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
+    use goose_exec::MemoryReservation;
+    use goose_exec::test_utils::memory_pool::MemoryPoolTestExt;
+
+    let pool = MemoryPool::new(8 << 20);
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let collector = GraceBuildCollector::new(
+        vec![col("k")],
+        runtime,
+        OperatorMetrics::new_arc(),
+        Some(pool.clone()),
+        16 * 2048,
+        8,
+    );
+
+    let rows_per_batch = 2048usize;
+    for b in 0..16usize {
+        let base = (b * rows_per_batch) as i64;
+        let ks: Vec<_> = (base..base + rows_per_batch as i64)
+            .map(ScalarValue::Int64)
+            .collect();
+        let vs: Vec<_> = (0..rows_per_batch as i64).map(ScalarValue::Int64).collect();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+            ],
+        )
+        .unwrap();
+        collector.ingest_batch(batch).unwrap();
+    }
+    let GraceBuildOutcome::InMemory {
+        batches,
+        writers,
+        reservation,
+        scratch,
+    } = collector.into_outcome().unwrap()
+    else {
+        panic!("expected collector to stay in memory before drain");
+    };
+    assert!(
+        scratch.bytes() >= writers.preferred_slice_scratch(),
+        "collector must pre-reserve vectorized slice scratch on >= 4 MiB pools"
+    );
+    let mut blocker = MemoryReservation::new(Some(pool.clone()), "PeerOperator");
+    // Occupy remaining headroom leaving 0 bytes free at entry to `drain_grace_build`.
+    let fill = pool.available_bytes();
+    blocker.try_grow(fill).unwrap();
+    assert_eq!(pool.available_bytes(), 0);
+
+    drain_grace_build(&writers, batches, reservation, scratch, 8, &|| Ok(())).unwrap();
+    let readers = writers.finish().unwrap();
+    let mut total_rows = 0usize;
+    let mut total_frames = 0usize;
+    for reader in readers.into_iter().flatten() {
+        total_frames += reader.num_batches();
+        for idx in 0..reader.num_batches() {
+            total_rows += reader.read_batch(idx).unwrap().num_rows;
+        }
+    }
+    assert_eq!(total_rows, 16 * rows_per_batch);
+    // Without vectorized slicing and compact staging, 16 * 2048 rows under 0-byte initial
+    // headroom would explode into thousands of 1-row/64-row frames.
+    assert!(
+        total_frames <= 256,
+        "expected coalesced vectorized spill frames under saturated drain, got {total_frames}"
+    );
+    drop(blocker);
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn aggregate_sink_flush_releases_partition_staging() {
     let pool = MemoryPool::new(16 << 20);
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));

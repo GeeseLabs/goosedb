@@ -550,9 +550,11 @@ pub fn execute(
                     let chunks: Vec<&[RowVector]> = batches.chunks(chunk_size).collect();
                     let kept_lists = run_partition_merge_tasks(chunks, tasks, |chunk| {
                         let mut kept = Vec::new();
+                        let mut local_prefix =
+                            rank_prefix.driver_state(pool.cloned(), &config.fast_paths);
                         for batch in chunk {
                             cancel.check()?;
-                            let reduced = rank_prefix.reduce(emit_eval(batch)?, pool)?;
+                            let reduced = local_prefix.reduce(emit_eval(batch)?, pool)?;
                             if reduced.active_rows() > 0 {
                                 kept.push(if reduced.selection.is_some() {
                                     reduced.compact()
@@ -572,9 +574,10 @@ pub fn execute(
                 }
                 drop(batches);
             } else {
+                let mut local_prefix = rank_prefix.driver_state(pool.cloned(), &config.fast_paths);
                 partials.visit_batches(pool, |b| {
                     cancel.check()?;
-                    let reduced = rank_prefix.reduce(emit_eval(&b)?, pool)?;
+                    let reduced = local_prefix.reduce(emit_eval(&b)?, pool)?;
                     if reduced.active_rows() > 0 {
                         let compact = if reduced.selection.is_some() {
                             reduced.compact()

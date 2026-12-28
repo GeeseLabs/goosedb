@@ -53,6 +53,43 @@ use crate::spill_arbiter::SpillWork;
 const STAGE_ROWS: usize = 2048;
 /// Upper bound on the rows staged for one partition, in bytes.
 const STAGE_BYTES: usize = 512 << 10;
+/// Compact coalescing targets used under tight pool headroom (`available < limit / 4`) so
+/// radix slices still merge into multi-kilobyte frames instead of flooding tiny 64-row frames.
+const COMPACT_STAGE_ROWS: usize = 512;
+const COMPACT_STAGE_BYTES: usize = 64 << 10;
+/// Hard cap on the minimum free pool headroom required for compact staging (`min(limit / 64, 4
+/// MiB)`).
+const COMPACT_HEADROOM_CAP_BYTES: usize = 4 << 20;
+/// Minimum vectorized slice width attempted before backing off on genuine `MemoryLimitExceeded`.
+const MIN_VECTORIZED_SLICE_ROWS: usize = 256;
+/// Preferred prepaid slice width (~18 KiB for 64 partitions) reserved when pool capacity permits.
+const PREFERRED_SLICE_ROWS: usize = 1024;
+/// Minimum bounded pool size (`4 MiB`) before pre-reserving `PREFERRED_SLICE_ROWS` scratch.
+const PREFERRED_SLICE_MIN_POOL_BYTES: usize = 4 << 20;
+
+/// Detached staged slices ready to be concatenated and written outside the partition staging lock,
+/// carrying their memory reservation so pool accounting stays exact until the write completes.
+pub(crate) struct DetachedSpillFlush {
+    staged: Vec<RowVector>,
+    reservation: MemoryReservation,
+}
+
+impl DetachedSpillFlush {
+    pub(crate) fn into_frame(
+        mut self,
+    ) -> exn::Result<Option<(RowVector, MemoryReservation)>, ExecError> {
+        let frame = match self.staged.len() {
+            0 => None,
+            1 => self.staged.pop(),
+            _ => Some(
+                RowVector::concat(Arc::clone(&self.staged[0].schema), &self.staged)
+                    .map_err(ExecError::from_vector)?,
+            ),
+        };
+        drop(self.staged);
+        Ok(frame.map(|frame| (frame, self.reservation)))
+    }
+}
 
 /// One radix partition's spill file and the slices not yet written to it.
 ///
@@ -60,14 +97,17 @@ const STAGE_BYTES: usize = 512 << 10;
 /// and a recursive split leaves about one. Writing each slice as its own frame
 /// multiplies frame headers and index entries, so slices accumulate until they
 /// fill a frame. A pool charges the staged rows, and the partitions of one writer
-/// set stage at most an eighth of its limit. A refused charge writes at once.
+/// set stage at most an eighth of its limit (stepping down to compact 64 KiB
+/// staging under tight headroom). A refused charge writes at once.
 pub struct StagedSpillPartition {
     pub(crate) writer: Option<Box<dyn SpillFileWriter>>,
     staged: Vec<RowVector>,
     staged_rows: usize,
     staged_bytes: usize,
     byte_target: usize,
+    compact_byte_target: usize,
     rows: usize,
+    label: &'static str,
     reservation: MemoryReservation,
 }
 
@@ -77,8 +117,14 @@ pub(crate) type WriteFrame<'a> =
 
 impl StagedSpillPartition {
     pub fn new(pool: Option<Arc<MemoryPool>>, parts: usize, label: &'static str) -> Self {
+        let parts = parts.max(1);
         let byte_target = pool.as_deref().map_or(STAGE_BYTES, |pool| {
-            (pool.limit_bytes() / parts.max(1) / 8).min(STAGE_BYTES)
+            (pool.limit_bytes() / parts / 8).min(STAGE_BYTES)
+        });
+        let compact_byte_target = pool.as_deref().map_or(COMPACT_STAGE_BYTES, |pool| {
+            (pool.limit_bytes() / parts / 32)
+                .min(COMPACT_STAGE_BYTES)
+                .min(byte_target)
         });
         Self {
             writer: None,
@@ -86,7 +132,9 @@ impl StagedSpillPartition {
             staged_rows: 0,
             staged_bytes: 0,
             byte_target,
+            compact_byte_target,
             rows: 0,
+            label,
             reservation: MemoryReservation::new(pool, label),
         }
     }
@@ -94,6 +142,55 @@ impl StagedSpillPartition {
     /// Rows routed to this partition, staged or written.
     pub(crate) fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Stages `rows` and detaches the accumulated slices when a flush is needed so callers
+    /// can perform `RowVector::concat`, `SpillWorkspace` permit acquisition, and frame I/O
+    /// without holding the partition staging mutex.
+    pub(crate) fn stage_or_take(
+        &mut self,
+        rows: RowVector,
+        direct: bool,
+    ) -> exn::Result<Option<DetachedSpillFlush>, ExecError> {
+        let bytes = rows.approx_memory_bytes();
+        let target = (!direct).then(|| self.staging_target(bytes)).flatten();
+        let charged = match target {
+            Some(_) => match self.reservation.try_grow(bytes) {
+                Ok(()) => true,
+                Err(err) if err.code == ErrorCode::MemoryLimitExceeded => false,
+                Err(err) => return Err(err),
+            },
+            None => false,
+        };
+        self.rows += rows.num_rows;
+        self.staged_rows += rows.num_rows;
+        self.staged.push(rows);
+        if charged && let Some((row_cap, byte_cap)) = target {
+            self.staged_bytes += bytes;
+            if self.staged_rows < row_cap && self.staged_bytes < byte_cap {
+                return Ok(None);
+            }
+        }
+        Ok(self.take_detached())
+    }
+
+    /// Detaches any currently staged slices together with their memory reservation.
+    pub(crate) fn take_detached(&mut self) -> Option<DetachedSpillFlush> {
+        if self.staged.is_empty() {
+            return None;
+        }
+        let staged = std::mem::take(&mut self.staged);
+        self.staged_rows = 0;
+        self.staged_bytes = 0;
+        let pool = self.reservation.pool().cloned();
+        let reservation = std::mem::replace(
+            &mut self.reservation,
+            MemoryReservation::new(pool, self.label),
+        );
+        Some(DetachedSpillFlush {
+            staged,
+            reservation,
+        })
     }
 
     /// Stages `rows`. A full frame, a refused charge or `direct` writes them
@@ -104,55 +201,44 @@ impl StagedSpillPartition {
         direct: bool,
         write: &mut WriteFrame<'_>,
     ) -> exn::Result<(), ExecError> {
-        let bytes = rows.approx_memory_bytes();
-        let charged = !direct
-            && self.has_staging_headroom(bytes)
-            && match self.reservation.try_grow(bytes) {
-                Ok(()) => true,
-                Err(err) if err.code == ErrorCode::MemoryLimitExceeded => false,
-                Err(err) => return Err(err),
-            };
-        self.rows += rows.num_rows;
-        self.staged_rows += rows.num_rows;
-        self.staged.push(rows);
-        if charged {
-            self.staged_bytes += bytes;
-            if self.staged_rows < STAGE_ROWS && self.staged_bytes < self.byte_target {
-                return Ok(());
-            }
+        if let Some(flush) = self.stage_or_take(rows, direct)?
+            && let Some((frame, _reservation)) = flush.into_frame()?
+        {
+            write(&mut self.writer, &frame)?;
         }
-        self.flush(write)
+        Ok(())
     }
 
     /// Staging is opportunistic: it borrows up to `limit / 8` across all partitions
-    /// while leaving a quarter of the query pool free, so a join under pressure
-    /// falls back to writing each partition slice directly.
-    fn has_staging_headroom(&self, bytes: usize) -> bool {
-        self.reservation.pool().is_none_or(|pool| {
-            !pool.is_bounded()
-                || pool.available_bytes().saturating_sub(bytes) >= pool.limit_bytes() / 4
-        })
+    /// while leaving a quarter of the query pool free, and falls back to compact
+    /// per-partition staging (`<= 64 KiB`, `512` rows) while at least `min(limit / 64, 4 MiB)`
+    /// remains free so tight-memory spills still coalesce tiny 64-row slices.
+    fn staging_target(&self, bytes: usize) -> Option<(usize, usize)> {
+        let Some(pool) = self.reservation.pool().filter(|p| p.is_bounded()) else {
+            return Some((STAGE_ROWS, self.byte_target));
+        };
+        let remaining = pool.available_bytes().saturating_sub(bytes);
+        let limit = pool.limit_bytes();
+        if remaining >= limit / 4 {
+            Some((STAGE_ROWS, self.byte_target))
+        } else {
+            let compact_floor = (limit / 64).min(COMPACT_HEADROOM_CAP_BYTES);
+            if remaining >= compact_floor && self.compact_byte_target > 0 {
+                Some((COMPACT_STAGE_ROWS, self.compact_byte_target))
+            } else {
+                None
+            }
+        }
     }
 
     /// Writes the staged rows as one frame and releases their charge.
     pub fn flush(&mut self, write: &mut WriteFrame<'_>) -> exn::Result<(), ExecError> {
-        let mut staged = std::mem::take(&mut self.staged);
-        self.staged_rows = 0;
-        self.staged_bytes = 0;
-        let frame = match staged.len() {
-            0 => Ok(None),
-            1 => Ok(staged.pop()),
-            _ => RowVector::concat(Arc::clone(&staged[0].schema), &staged)
-                .map(Some)
-                .map_err(ExecError::from_vector),
-        };
-        drop(staged);
-        let result = frame.and_then(|frame| match frame {
-            Some(frame) => write(&mut self.writer, &frame),
-            None => Ok(()),
-        });
-        self.reservation.clear();
-        result
+        if let Some(flush) = self.take_detached()
+            && let Some((frame, _reservation)) = flush.into_frame()?
+        {
+            write(&mut self.writer, &frame)?;
+        }
+        Ok(())
     }
 }
 
@@ -168,6 +254,7 @@ pub struct GracePartitionWriters {
     spill_runtime: Arc<dyn SpillRuntime>,
     metrics: Arc<OperatorMetrics>,
     pub writers: Vec<Mutex<StagedSpillPartition>>,
+    io_locks: Vec<Mutex<Option<Box<dyn SpillFileWriter>>>>,
     pub seed: u64,
     pub computed_retry_gate: RwLock<()>,
     pub publishing_scratch: RwLock<()>,
@@ -196,6 +283,7 @@ impl GracePartitionWriters {
             spill_runtime,
             metrics,
             writers: Self::partitions(None, parts),
+            io_locks: (0..parts).map(|_| Mutex::new(None)).collect(),
             seed,
             computed_retry_gate: RwLock::new(()),
             publishing_scratch: RwLock::new(()),
@@ -257,6 +345,21 @@ impl GracePartitionWriters {
 
     pub fn min_slice_scratch(&self) -> usize {
         partition_scratch(1, self.writers.len()).saturating_add(size_of::<u32>())
+    }
+
+    /// Vectorized slice scratch covering `PREFERRED_SLICE_ROWS` (about 18 KiB for 64 partitions),
+    /// preventing full-pool spill transitions from collapsing to `len = 1` row per slice.
+    pub fn preferred_slice_scratch(&self) -> usize {
+        partition_scratch(PREFERRED_SLICE_ROWS, self.writers.len())
+            .saturating_add(PREFERRED_SLICE_ROWS.saturating_mul(size_of::<u32>()))
+    }
+
+    pub(crate) fn initial_slice_scratch(&self, pool: &MemoryPool) -> usize {
+        if pool.is_bounded() && pool.limit_bytes() >= PREFERRED_SLICE_MIN_POOL_BYTES {
+            self.preferred_slice_scratch()
+        } else {
+            self.min_slice_scratch()
+        }
     }
 
     #[cfg(feature = "test-utils")]
@@ -423,14 +526,20 @@ impl GracePartitionWriters {
             };
             if let Some(pool) = pool {
                 // Leave room for sibling writers and the next scan morsel, while crediting
-                // the caller's already-reserved `base` permit so full-pool spill transitions
-                // slice in vectorized chunks rather than collapsing to 1 row at a time.
+                // the caller's already-reserved `base` permit and enforcing a non-retry
+                // vectorized row floor so transient zero-headroom pressure never collapses
+                // straight into `len = 1` per-row slicing.
                 let budget = (pool.available_bytes() / self.drivers.saturating_add(2))
                     .saturating_add(base)
                     .max(self.min_slice_scratch());
                 let per_row = size_of::<u64>() + size_of::<u32>() * (1 + usize::from(broadcast));
                 let rows = budget.saturating_sub(partition_scratch(0, parts)) / per_row;
-                len = len.min(rows.max(1));
+                let floor = if retry || pool.limit_bytes() < PREFERRED_SLICE_MIN_POOL_BYTES {
+                    1
+                } else {
+                    MIN_VECTORIZED_SLICE_ROWS
+                };
+                len = len.min(rows.max(floor));
             }
             let mut attempt = || -> exn::Result<_, ExecError> {
                 if len < batch.num_rows && !validated {
@@ -513,6 +622,9 @@ impl GracePartitionWriters {
                     self.total_rows.fetch_add(slice_rows, Ordering::Release);
                     retry = false;
                     start += len;
+                    if step < batch.num_rows {
+                        step = step.saturating_mul(2).min(batch.num_rows);
+                    }
                 }
                 Err(e) if pool.is_some() && e.code == ErrorCode::MemoryLimitExceeded => {
                     if len > 1 {
@@ -555,11 +667,13 @@ impl GracePartitionWriters {
             } else {
                 batch.take(rows)
             };
-            self.writers[part]
-                .lock()
-                .push(sub, direct, &mut |slot, frame| {
-                    self.write_frame(slot, part, frame, work.as_deref_mut())
-                })?;
+            let detached = self.writers[part].lock().stage_or_take(sub, direct)?;
+            if let Some(flush) = detached
+                && let Some((frame, _reservation)) = flush.into_frame()?
+            {
+                let mut io = self.io_locks[part].lock();
+                self.write_frame(&mut io, part, &frame, work.as_deref_mut())?;
+            }
         }
         Ok(())
     }
@@ -575,12 +689,17 @@ impl GracePartitionWriters {
     /// Writes the staged rows and seals every partition, also returning its row count.
     pub fn finish_counted(mut self) -> exn::Result<Vec<CountedPartition>, ExecError> {
         let slots = std::mem::take(&mut self.writers);
+        let io_slots = std::mem::take(&mut self.io_locks);
         let mut readers = Vec::with_capacity(slots.len());
-        for (part, slot) in slots.into_iter().enumerate() {
+        for (part, (slot, io_slot)) in slots.into_iter().zip(io_slots).enumerate() {
             let mut slot = slot.into_inner();
-            slot.flush(&mut |writer, frame| self.write_frame(writer, part, frame, None))?;
-            let reader = slot
-                .writer
+            let mut writer = io_slot.into_inner();
+            if let Some(flush) = slot.take_detached()
+                && let Some((frame, _reservation)) = flush.into_frame()?
+            {
+                self.write_frame(&mut writer, part, &frame, None)?;
+            }
+            let reader = writer
                 .take()
                 .map(|writer| writer.finish().map_err(ExecError::from_io))
                 .transpose()?;
@@ -797,14 +916,37 @@ impl GraceBuildCollector {
                         .saturating_add(self.writers.min_slice_scratch())
                         .saturating_mul(self.writers.drivers),
                 );
-                let keep =
+                let min_keep =
                     if batches.is_empty() && reservation.pool().is_some_and(|p| p.is_bounded()) {
                         self.writers.min_slice_scratch()
                     } else {
                         0
                     };
-                match reservation.try_grow(bytes.saturating_add(headroom).saturating_add(keep)) {
-                    Ok(()) => {
+                let preferred_keep = if min_keep > 0 {
+                    reservation
+                        .pool()
+                        .map_or(min_keep, |p| self.writers.initial_slice_scratch(p))
+                } else {
+                    0
+                };
+                let grown = match reservation.try_grow(
+                    bytes
+                        .saturating_add(headroom)
+                        .saturating_add(preferred_keep),
+                ) {
+                    Ok(()) => Ok(preferred_keep),
+                    Err(err)
+                        if preferred_keep > min_keep
+                            && err.code == ErrorCode::MemoryLimitExceeded =>
+                    {
+                        reservation
+                            .try_grow(bytes.saturating_add(headroom).saturating_add(min_keep))
+                            .map(|()| min_keep)
+                    }
+                    Err(err) => Err(err),
+                };
+                match grown {
+                    Ok(keep) => {
                         scratch.take_charge(reservation, keep)?;
                         reservation.shrink(headroom);
                         seen_allocs.extend(allocations.into_iter().map(|(id, _)| id));

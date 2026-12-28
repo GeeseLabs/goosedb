@@ -38,8 +38,8 @@ use goose_vector::Vector;
 fn pressured_partition_writes_each_frame_immediately() {
     let pool = MemoryPool::new(1 << 20);
     let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
-    // Occupy > 75% of the pool (leaving < 25% headroom) so staging writes immediately.
-    peer.try_grow(pool.limit_bytes() * 3 / 4 + 1).unwrap();
+    // Occupy > 98.4% of the pool (leaving < 1/64 headroom) so staging writes immediately.
+    peer.try_grow(pool.limit_bytes() * 63 / 64 + 1).unwrap();
     let mut partition = StagedSpillPartition::new(Some(pool.clone()), 1, "Staging");
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let mut frames = 0;
@@ -56,6 +56,49 @@ fn pressured_partition_writes_each_frame_immediately() {
         assert_eq!(frames, k);
         assert_eq!(pool.reserved_bytes(), peer.bytes());
     }
+}
+
+#[test]
+fn tight_headroom_partition_coalesces_compact_frames() {
+    let pool = MemoryPool::new(8 << 20);
+    let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
+    // Occupy 80% of the pool (leaving 20% < limit/4, >= limit/16): compact staging must still
+    // coalesce tiny slices instead of flooding one frame per slice.
+    peer.try_grow(pool.limit_bytes() * 4 / 5).unwrap();
+    let mut partition = StagedSpillPartition::new(Some(pool.clone()), 64, "Staging");
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let mut frames = 0usize;
+    let mut total_rows = 0usize;
+    for chunk in 0..16i64 {
+        let vals: Vec<_> = (chunk * 64..(chunk + 1) * 64)
+            .map(ScalarValue::Int64)
+            .collect();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
+        )
+        .unwrap();
+        partition
+            .push(batch, false, &mut |_, frame| {
+                frames += 1;
+                total_rows += frame.num_rows;
+                Ok(())
+            })
+            .unwrap();
+    }
+    partition
+        .flush(&mut |_, frame| {
+            frames += 1;
+            total_rows += frame.num_rows;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(total_rows, 16 * 64);
+    assert!(
+        frames <= 4,
+        "expected compact staging to coalesce 16x64-row slices into <=4 frames, got {frames}"
+    );
+    assert_eq!(pool.reserved_bytes(), peer.bytes());
 }
 
 #[test]

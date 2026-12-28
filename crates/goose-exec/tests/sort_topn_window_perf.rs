@@ -2074,3 +2074,381 @@ fn bench_d2_release_suite() {
         naive_ms / seg_ms
     );
 }
+
+#[test]
+fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() {
+    use goose_exec::FastPath;
+    use goose_exec::FastPathSet;
+    use goose_exec::FastPathSwitches;
+
+    let mut rng = Rng::new(0x5EED_6700_CAFE_BABEu64);
+
+    // 1. Randomized multi-partition differential property tests across RowNumber / Rank / DenseRank
+    //    with heavy ties, NULL partition & order keys, ASC/DESC, NULLS FIRST/LAST, and multi-driver
+    //    parallel streaming.
+    let schema = Schema::new(vec![
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("sub", DataType::Int64, true),
+        Field::new("amt", DataType::Decimal(18, 2), true),
+        Field::new("tie", DataType::Int64, true),
+        Field::new("id", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let categories = [
+        None,
+        Some("Books"),
+        Some("Electronics"),
+        Some("Home"),
+        Some("Music"),
+        Some("Sports"),
+        Some(""),
+    ];
+    let mut batches = Vec::new();
+    let mut next_id = 0i64;
+    for _ in 0..16 {
+        let n = 256usize;
+        let mut cats = Vec::with_capacity(n);
+        let mut subs = Vec::with_capacity(n);
+        let mut amts = Vec::with_capacity(n);
+        let mut ties = Vec::with_capacity(n);
+        let mut ids = Vec::with_capacity(n);
+        for _ in 0..n {
+            cats.push(
+                match categories[(rng.next_u64() as usize) % categories.len()] {
+                    Some(s) => ScalarValue::Utf8(s.to_string()),
+                    None => ScalarValue::Null(DataType::Utf8),
+                },
+            );
+            subs.push(if rng.next_u64().is_multiple_of(5) {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((rng.next_u64() % 4) as i64)
+            });
+            // Heavy ties on `amt` (only 12 distinct values + NULL) to stress tie preservation.
+            amts.push(if rng.next_u64().is_multiple_of(7) {
+                ScalarValue::Null(DataType::Decimal(18, 2))
+            } else {
+                let v = ((rng.next_u64() % 12) as i128 - 5) * 100;
+                ScalarValue::Decimal128(v, 18, 2)
+            });
+            ties.push(if rng.next_u64().is_multiple_of(6) {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((rng.next_u64() % 8) as i64)
+            });
+            ids.push(ScalarValue::Int64(next_id));
+            next_id += 1;
+        }
+        batches.push(
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Utf8, &cats).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &subs).unwrap(),
+                    Vector::from_scalars(&DataType::Decimal(18, 2), &amts).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ties).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+
+    let cases = [
+        // DS67 shape: Utf8 nullable partition, Decimal128 DESC NULLS LAST, RANK() <= 5
+        (
+            WindowFunc::Rank,
+            vec![col("cat")],
+            vec![SortExpr::new(col("amt"), false, false)],
+            5usize,
+        ),
+        // DENSE_RANK() <= 3 with NULLS FIRST ASC and heavy ties
+        (
+            WindowFunc::DenseRank,
+            vec![col("cat")],
+            vec![SortExpr::new(col("amt"), true, true)],
+            3usize,
+        ),
+        // Multi-column PARTITION BY + multi-column ORDER BY with RANK() <= 4
+        (
+            WindowFunc::Rank,
+            vec![col("cat"), col("sub")],
+            vec![
+                SortExpr::new(col("amt"), false, false),
+                SortExpr::new(col("tie"), true, true),
+            ],
+            4usize,
+        ),
+        // Global PARTITION BY () with DENSE_RANK() <= 4
+        (
+            WindowFunc::DenseRank,
+            vec![],
+            vec![SortExpr::new(col("amt"), false, true)],
+            4usize,
+        ),
+        // ROW_NUMBER() <= 5 with unique deterministic tie-breaker (multi-col order)
+        (
+            WindowFunc::RowNumber,
+            vec![col("cat")],
+            vec![
+                SortExpr::new(col("amt"), false, false),
+                SortExpr::new(col("id"), true, false),
+            ],
+            5usize,
+        ),
+        // Single-column ROW_NUMBER() <= 4 over unique order key `id` DESC
+        (
+            WindowFunc::RowNumber,
+            vec![col("cat")],
+            vec![SortExpr::new(col("id"), false, false)],
+            4usize,
+        ),
+    ];
+
+    let config = ExecutionConfig::default().with_num_drivers(4);
+    for (func, part_by, order_by, k) in cases {
+        let expr = WindowExpr {
+            func,
+            args: vec![],
+            partition_by: part_by,
+            order_by,
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        let mut out_fields = schema.fields.clone();
+        out_fields.push(Field::new("rk", DataType::Int64, false));
+        let out_schema = Schema::new(out_fields.into_vec());
+
+        // Slow oracle: FastPath::WindowRankCutoff disabled (raw unpruned WindowExec).
+        let disabled_switches =
+            FastPathSwitches::disabling(FastPathSet::default().with(FastPath::WindowRankCutoff));
+        let prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(k)).unwrap();
+        let mut slow_state = prefix.driver_state(None, &disabled_switches);
+        let mut slow_in = Vec::new();
+        for b in &batches {
+            slow_in.push(slow_state.reduce(b.clone(), None).unwrap());
+        }
+        drop(slow_state);
+        assert_eq!(
+            disabled_switches
+                .selections()
+                .count(FastPath::WindowRankCutoff),
+            0
+        );
+        let slow_batches = execute_batches_with_pool(
+            &slow_in,
+            &schema,
+            std::slice::from_ref(&expr),
+            Some(k),
+            &out_schema,
+            &config,
+            None,
+        )
+        .unwrap();
+        let mut expected = collect_rows(&slow_batches);
+        expected.sort();
+
+        // Fast path: 4 parallel drivers each with a persistent RankPrefixState under bounded pool.
+        let pool = MemoryPool::new(32 << 20);
+        let fast_switches = FastPathSwitches::default();
+        let chunks: Vec<&[RowVector]> = batches.chunks(batches.len().div_ceil(4)).collect();
+        let mut fast_in = Vec::new();
+        let mut fast_kept_rows = 0usize;
+        for chunk in chunks {
+            let mut state = prefix.driver_state(Some(pool.clone()), &fast_switches);
+            for b in chunk {
+                let reduced = state.reduce(b.clone(), Some(&pool)).unwrap();
+                fast_kept_rows += reduced.active_rows();
+                if reduced.active_rows() > 0 {
+                    fast_in.push(reduced);
+                }
+            }
+        }
+        drop(prefix);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(
+            fast_switches.selections().count(FastPath::WindowRankCutoff) > 0,
+            "expected WindowRankCutoff fast path to activate for {func:?}"
+        );
+        let fast_batches = execute_batches_with_pool(
+            &fast_in,
+            &schema,
+            std::slice::from_ref(&expr),
+            Some(k),
+            &out_schema,
+            &config,
+            Some(pool.clone()),
+        )
+        .unwrap();
+        let mut actual = collect_rows(&fast_batches);
+        actual.sort();
+        assert_rows_eq(&actual, &expected);
+        drop(fast_batches);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(
+            fast_kept_rows < 16 * 256,
+            "expected streaming cutoff to prune rows for {func:?}, kept {fast_kept_rows}"
+        );
+    }
+
+    // 2. Single-column ROW_NUMBER() with heavy ties: verify exact `(cat, amt, rk)` multiset
+    //    equivalence and strict pruning across batches.
+    {
+        let expr = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![col("cat")],
+            order_by: vec![SortExpr::new(col("amt"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        let mut out_fields = schema.fields.clone();
+        out_fields.push(Field::new("rk", DataType::Int64, false));
+        let out_schema = Schema::new(out_fields.into_vec());
+        let project_key_rk = |rows: Vec<Vec<ScalarValue>>| {
+            let mut out: Vec<_> = rows
+                .into_iter()
+                .map(|r| vec![r[0].clone(), r[2].clone(), r[5].clone()])
+                .collect();
+            out.sort();
+            out
+        };
+        let slow = execute_batches_with_pool(
+            &batches,
+            &schema,
+            std::slice::from_ref(&expr),
+            Some(5),
+            &out_schema,
+            &config,
+            None,
+        )
+        .unwrap();
+        let prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(5)).unwrap();
+        let switches = FastPathSwitches::default();
+        let mut state = prefix.driver_state(None, &switches);
+        let mut fast_in = Vec::new();
+        let mut kept_rows = 0usize;
+        for b in &batches {
+            let out = state.reduce(b.clone(), None).unwrap();
+            kept_rows += out.active_rows();
+            if out.active_rows() > 0 {
+                fast_in.push(out);
+            }
+        }
+        assert!(
+            kept_rows < 500,
+            "expected single-col ROW_NUMBER with ties to prune aggressively, kept {kept_rows}"
+        );
+        let fast = execute_batches_with_pool(
+            &fast_in,
+            &schema,
+            std::slice::from_ref(&expr),
+            Some(5),
+            &out_schema,
+            &config,
+            None,
+        )
+        .unwrap();
+        assert_rows_eq(
+            &project_key_rk(collect_rows(&fast)),
+            &project_key_rk(collect_rows(&slow)),
+        );
+    }
+
+    // 3. Adversarial monotonically-improving input + > 4,096 partition overflow lossless
+    //    pass-through.
+    {
+        let adv_schema = Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ])
+        .with_global_ids();
+        let expr = WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("p")],
+            order_by: vec![SortExpr::new(col("v"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        let prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(10)).unwrap();
+        let switches = FastPathSwitches::default();
+        let mut state = prefix.driver_state(None, &switches);
+        // Single partition with strictly improving values 0..4096 in one batch: two-pass cutoff
+        // must keep only the top 10 rows instead of all 4096.
+        let ps = vec![ScalarValue::Int64(0); 4096];
+        let vs: Vec<_> = (0..4096i64).map(ScalarValue::Int64).collect();
+        let adv_batch = RowVector::new(
+            Arc::new(adv_schema.clone()),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ps).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+            ],
+        )
+        .unwrap();
+        let reduced = state.reduce(adv_batch, None).unwrap();
+        assert_eq!(reduced.active_rows(), 10);
+
+        // Overflow past MAX_TRACKED_PARTITIONS (4,096): 5,000 distinct partitions must still
+        // pass through losslessly and match WindowExec exactly.
+        let mut ov_batches = Vec::new();
+        for wave in 0..3i64 {
+            let ps: Vec<_> = (0..5000i64).map(ScalarValue::Int64).collect();
+            let vs: Vec<_> = (0..5000i64)
+                .map(|i| ScalarValue::Int64(wave * 10_000 + i))
+                .collect();
+            ov_batches.push(
+                RowVector::new(
+                    Arc::new(adv_schema.clone()),
+                    vec![
+                        Vector::from_scalars(&DataType::Int64, &ps).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let ov_prefix = RankPrefix::new(std::slice::from_ref(&expr), Some(1)).unwrap();
+        let mut ov_state = ov_prefix.driver_state(None, &switches);
+        let mut ov_in = Vec::new();
+        for b in &ov_batches {
+            ov_in.push(ov_state.reduce(b.clone(), None).unwrap());
+        }
+        let ov_out_schema = Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("rk", DataType::Int64, false),
+        ]);
+        let fast = execute_batches_with_pool(
+            &ov_in,
+            &adv_schema,
+            std::slice::from_ref(&expr),
+            Some(1),
+            &ov_out_schema,
+            &config,
+            None,
+        )
+        .unwrap();
+        let slow = execute_batches_with_pool(
+            &ov_batches,
+            &adv_schema,
+            std::slice::from_ref(&expr),
+            Some(1),
+            &ov_out_schema,
+            &config,
+            None,
+        )
+        .unwrap();
+        let mut actual = collect_rows(&fast);
+        let mut expected = collect_rows(&slow);
+        actual.sort();
+        expected.sort();
+        assert_rows_eq(&actual, &expected);
+    }
+}
