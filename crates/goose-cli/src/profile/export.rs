@@ -90,6 +90,12 @@ pub struct Report {
     driver_intervals: Vec<Driver>,
     dropped_intervals: u64,
     window_us: f64,
+    #[serde(skip)]
+    routing_mode: Option<String>,
+    #[serde(skip)]
+    total_rows: Option<usize>,
+    #[serde(skip)]
+    bytes_scanned: Option<u64>,
 }
 
 // Strip plan arguments as well as the statement when sharing a report without SQL.
@@ -155,7 +161,7 @@ fn write_json_report(path: &Path, report: &Report) -> io::Result<()> {
     writeln!(file)
 }
 
-pub(crate) fn operator_report(
+pub fn operator_report(
     path: &Path,
     result: &QueryOutput,
     sql: &str,
@@ -165,21 +171,24 @@ pub(crate) fn operator_report(
     if let Some(root) = &mut profile {
         prepare_tree(root, no_sql, false);
     }
+    let routing_mode = match result.routing_mode {
+        goose_control::RoutingMode::LocalScaleUp => "local",
+        goose_control::RoutingMode::DistributedCluster => "distributed",
+    };
     let report = Report {
         query_id: result.query_id.clone(),
         wall_ms: result.wall_ms,
         profile,
         sql: (!no_sql).then(|| sql.to_owned()),
+        routing_mode: Some(routing_mode.to_owned()),
+        total_rows: Some(result.total_rows),
+        bytes_scanned: Some(result.bytes_scanned),
         ..Report::default()
     };
     if is_json_path(path) {
         return write_json_report(path, &report);
     }
     if is_ndjson_path(path) {
-        let routing_mode = match result.routing_mode {
-            goose_control::RoutingMode::LocalScaleUp => "local",
-            goose_control::RoutingMode::DistributedCluster => "distributed",
-        };
         let doc = report_to_profile_v1(&report, no_sql, Some(routing_mode), Some(sql))?;
         return write_ndjson(path, &doc, profile_v1::DEFAULT_MAX_BYTES);
     }
@@ -316,7 +325,7 @@ pub(crate) fn from_capture_with_budget(
             prepare_tree(root, no_sql, result.capture_id.is_some());
         }
     }
-    let sql = capture_sql(dir, no_sql || svg)?;
+    let sql = capture_sql(dir, no_sql)?;
     let report = Report {
         query_id: summary.query_id,
         sql,
@@ -328,6 +337,9 @@ pub(crate) fn from_capture_with_budget(
         driver_intervals: summary.driver_intervals,
         dropped_intervals,
         window_us,
+        routing_mode: Some("local".to_owned()),
+        total_rows: None,
+        bytes_scanned: None,
     };
     if want_json {
         return write_json_report(path, &report);
@@ -639,6 +651,12 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
 }
 
 pub fn write_report(path: &Path, mut report: Report, svg: bool) -> io::Result<()> {
+    if svg
+        && report.charts.iter().all(|chart| chart.lanes.is_empty())
+        && let Some(root) = &report.profile
+    {
+        report.charts = charts::from_operator_profile(root, report.wall_ms);
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -647,7 +665,19 @@ pub fn write_report(path: &Path, mut report: Report, svg: bool) -> io::Result<()
     loop {
         let mut bytes = Limited { data: Vec::new() };
         let result = if svg {
-            charts::write_svg(&mut bytes, &report.charts, report.memory.as_ref())
+            let summary = charts::SvgSummary {
+                query_id: &report.query_id,
+                wall_ms: report.wall_ms,
+                routing_mode: report.routing_mode.as_deref(),
+                total_rows: report.total_rows,
+                bytes_scanned: report.bytes_scanned,
+                sql: report.sql.as_deref(),
+                operator_count: report
+                    .profile
+                    .as_ref()
+                    .map_or(0, charts::count_profile_nodes),
+            };
+            charts::write_svg(&mut bytes, summary, &report.charts, report.memory.as_ref())
         } else {
             write_html(&mut bytes, &report)
         };
@@ -729,7 +759,12 @@ pub fn oversize_message(report: &Report, svg: bool) -> io::Result<String> {
     for chart in &report.charts {
         let size = if svg {
             let mut count = ByteCount::default();
-            charts::write_svg(&mut count, std::slice::from_ref(chart), None)?;
+            charts::write_svg(
+                &mut count,
+                charts::SvgSummary::default(),
+                std::slice::from_ref(chart),
+                None,
+            )?;
             count.0
         } else {
             json_size(chart)?

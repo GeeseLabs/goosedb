@@ -16,6 +16,7 @@ mod agent_mode_cli;
 mod auth_cli;
 mod cache_cli;
 mod cli_commands;
+mod cli_polish_regressions;
 mod common;
 mod flock_ops_cli;
 mod goose_database_cli;

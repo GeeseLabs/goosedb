@@ -69,8 +69,10 @@ pub enum ArgCompleter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
     Catalogs,
+    Schemas,
     Use,
     Tables,
+    Views,
     Schema,
     Describe,
     Summarize,
@@ -157,6 +159,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         ArgCompleter::None,
     ),
     cmd(
+        CommandId::Schemas,
+        ".schemas",
+        &["\\dn"],
+        CommandCategory::Catalog,
+        ".schemas [pattern]",
+        "List schemas, optionally filtered without regard to case",
+        ArgCompleter::Catalog,
+    ),
+    cmd(
         CommandId::Use,
         ".use",
         &[],
@@ -173,6 +184,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandCategory::Catalog,
         ".tables [pattern]",
         "List tables, optionally filtered without regard to case",
+        ArgCompleter::Table,
+    ),
+    cmd(
+        CommandId::Views,
+        ".views",
+        &["\\dv"],
+        CommandCategory::Catalog,
+        ".views [pattern]",
+        "List views, optionally filtered without regard to case",
         ArgCompleter::Table,
     ),
     cmd(
@@ -217,7 +237,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd(
         CommandId::Connect,
         ".connect",
-        &[],
+        &["\\c"],
         CommandCategory::Workspace,
         ".connect [target|local] [--token <token>|--token-file <path>]",
         "Open a local database or connect to an HTTP coordinator",
@@ -399,7 +419,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd(
         CommandId::Help,
         ".help",
-        &["\\?", "help", "?"],
+        &["\\?", "\\h", "help"],
         CommandCategory::Session,
         ".help [cmd]",
         "Show command help",
@@ -408,10 +428,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd(
         CommandId::Quit,
         ".quit",
-        &["\\q", ".q", "exit", "quit"],
+        &["\\q", ".q", ".exit", "exit", "quit"],
         CommandCategory::Session,
         ".quit",
-        "Exit the session (.q, \\q, exit, quit)",
+        "Exit the session (.q, .exit, \\q, exit, quit)",
         ArgCompleter::None,
     ),
 ];

@@ -1995,20 +1995,36 @@ fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
             .join("\n");
         assert!(output.contains("GOOSE_AI_CMD"), "{output}");
 
-        // Bare `?` in the TUI dispatches `.help` consistently with the line REPL, while
-        // mutating trailing `INSERT INTO` pipelines are rejected by ExplorePipeline.
+        // Bare `?` in the TUI prints the concise AI usage/setup hint (`? <question>` +
+        // `GOOSE_AI_CMD`), while `\?` and `\h` dispatch `.help`.
         app.editor.set_text("?");
         app.handle_key(key(KeyCode::Enter), 12);
-        let help_out: String = app
+        let hint_out: String = app
             .take_pending_scrollback(120)
             .iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            help_out.contains("Catalog & Exploration") && help_out.contains("GOOSE_AI_CMD"),
-            "{help_out}"
+            hint_out.contains("? <question>")
+                && hint_out.contains("GOOSE_AI_CMD")
+                && !hint_out.contains("Catalog & Exploration"),
+            "{hint_out}"
         );
+        for help_alias in ["\\?", "\\h"] {
+            app.editor.set_text(help_alias);
+            app.handle_key(key(KeyCode::Enter), 13);
+            let help_out: String = app
+                .take_pending_scrollback(120)
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                help_out.contains("Catalog & Exploration") && help_out.contains("GOOSE_AI_CMD"),
+                "{help_alias}: {help_out}"
+            );
+        }
         assert!(
             !ExplorePipeline::new("FROM sample.tpch.region INSERT INTO sink").is_explorable(),
             "trailing INSERT INTO DML must not be treated as a read-only explorable query"

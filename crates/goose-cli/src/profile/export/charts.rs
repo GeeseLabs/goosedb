@@ -209,13 +209,233 @@ pub fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
     })
 }
 
+pub fn count_profile_nodes(node: &goose_control::ProfileNodeDto) -> usize {
+    1 + node.children.iter().map(count_profile_nodes).sum::<usize>()
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Builds deterministic operator-level duration and row-throughput charts from an execution
+/// `ProfileNodeDto` tree so static `.svg` exports render visual breakdowns even without thread
+/// timeline trace files (`--connect`, `.perf export`, and multi-statement `--perf-out`).
+pub fn from_operator_profile(
+    root: &goose_control::ProfileNodeDto,
+    query_wall_ms: f64,
+) -> Vec<Chart> {
+    const MAX_SVG_OPERATORS: usize = 48;
+
+    struct FlatOp {
+        index: usize,
+        lane_name: String,
+        raw_operator: String,
+        wall_ms: f64,
+        rows_in: u64,
+        rows_out: u64,
+        bytes_scanned: u64,
+        spilled_bytes: u64,
+    }
+
+    fn walk(
+        node: &goose_control::ProfileNodeDto,
+        pad: goose_ir::display::TreePrefix,
+        out: &mut Vec<FlatOp>,
+    ) {
+        let index = out.len() + 1;
+        let op_clean = single_line(&node.operator);
+        let op_clean = if op_clean.is_empty() {
+            "Operator".to_owned()
+        } else {
+            op_clean
+        };
+        let prefixed = format!("{pad}[{index}] {op_clean}");
+        let m = &node.metrics;
+        let wall_ms = if m.wall_time_ms.is_finite() && m.wall_time_ms > 0.0 {
+            m.wall_time_ms
+        } else {
+            0.0
+        };
+        out.push(FlatOp {
+            index,
+            lane_name: clip_chars(&prefixed, 28),
+            raw_operator: op_clean,
+            wall_ms,
+            rows_in: m.rows_in,
+            rows_out: m.rows_out,
+            bytes_scanned: m.bytes_scanned,
+            spilled_bytes: m.spilled_bytes,
+        });
+        for (i, child) in node.children.iter().enumerate() {
+            walk(child, pad.child(i + 1 == node.children.len()), out);
+        }
+    }
+
+    let mut ops = Vec::new();
+    walk(root, goose_ir::display::TreePrefix::default(), &mut ops);
+    if ops.len() > MAX_SVG_OPERATORS {
+        let mut ranked: Vec<usize> = (0..ops.len()).collect();
+        ranked.sort_by(|&a, &b| {
+            ops[b]
+                .wall_ms
+                .total_cmp(&ops[a].wall_ms)
+                .then_with(|| ops[a].index.cmp(&ops[b].index))
+        });
+        ranked.truncate(MAX_SVG_OPERATORS);
+        ranked.sort_unstable();
+        ops = ranked
+            .into_iter()
+            .map(|idx| {
+                std::mem::replace(
+                    &mut ops[idx],
+                    FlatOp {
+                        index: 0,
+                        lane_name: String::new(),
+                        raw_operator: String::new(),
+                        wall_ms: 0.0,
+                        rows_in: 0,
+                        rows_out: 0,
+                        bytes_scanned: 0,
+                        spilled_bytes: 0,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    let safe_query_ms = if query_wall_ms.is_finite() && query_wall_ms > 0.0 {
+        query_wall_ms
+    } else {
+        0.0
+    };
+    let max_op_ms = ops.iter().map(|op| op.wall_ms).fold(0.0_f64, f64::max);
+    let wall_extent = max_op_ms.max(safe_query_ms).max(0.001);
+
+    let wall_lanes: Vec<Lane> = ops
+        .iter()
+        .map(|op| {
+            let category = if op.spilled_bytes > 0 {
+                "spill"
+            } else if op.bytes_scanned > 0 {
+                "scan"
+            } else {
+                "compute"
+            };
+            let mut detail = format!(
+                "{} · {} → {} rows",
+                op.raw_operator, op.rows_in, op.rows_out
+            );
+            if op.bytes_scanned > 0 {
+                detail.push_str(&format!(
+                    ", scanned {}",
+                    crate::output::bytes(op.bytes_scanned)
+                ));
+            }
+            if op.spilled_bytes > 0 {
+                detail.push_str(&format!(
+                    ", spilled {}",
+                    crate::output::bytes(op.spilled_bytes)
+                ));
+            }
+            Lane {
+                name: op.lane_name.clone(),
+                bars: vec![Bar {
+                    start: 0.0,
+                    width: op.wall_ms,
+                    label: detail,
+                    category: category.to_owned(),
+                    ..Bar::default()
+                }],
+            }
+        })
+        .collect();
+
+    let mut result = vec![Chart {
+        title: "Operator wall time",
+        unit: "ms",
+        extent: wall_extent,
+        lanes: wall_lanes,
+    }];
+
+    let max_rows = ops
+        .iter()
+        .map(|op| op.rows_out.max(op.rows_in))
+        .max()
+        .unwrap_or(0);
+    if max_rows > 0 {
+        let row_extent = ops
+            .iter()
+            .map(|op| op.rows_out)
+            .max()
+            .unwrap_or(0)
+            .max(max_rows)
+            .max(1) as f64;
+        let row_lanes: Vec<Lane> = ops
+            .iter()
+            .map(|op| Lane {
+                name: op.lane_name.clone(),
+                bars: vec![Bar {
+                    start: 0.0,
+                    width: op.rows_out as f64,
+                    label: format!(
+                        "{} · in={} out={} ({:.2} ms)",
+                        op.raw_operator, op.rows_in, op.rows_out, op.wall_ms
+                    ),
+                    category: "rows".to_owned(),
+                    ..Bar::default()
+                }],
+            })
+            .collect();
+        result.push(Chart {
+            title: "Operator output rows",
+            unit: "rows",
+            extent: row_extent,
+            lanes: row_lanes,
+        });
+    }
+
+    result
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SvgSummary<'a> {
+    pub query_id: &'a str,
+    pub wall_ms: f64,
+    pub routing_mode: Option<&'a str>,
+    pub total_rows: Option<usize>,
+    pub bytes_scanned: Option<u64>,
+    pub sql: Option<&'a str>,
+    pub operator_count: usize,
+}
+
 fn xml(text: &str) -> String {
-    text.chars()
-        .filter(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !matches!(
+            ch,
+            '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+        ) {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn fmt_mib(bytes: u64) -> String {
@@ -224,9 +444,23 @@ fn fmt_mib(bytes: u64) -> String {
 
 pub(super) fn write_svg(
     mut out: impl Write,
+    summary: SvgSummary<'_>,
     charts: &[Chart],
     memory: Option<&super::memory::MemoryReport>,
 ) -> io::Result<()> {
+    let active_charts: Vec<&Chart> = charts.iter().filter(|c| !c.lanes.is_empty()).collect();
+    let has_mem = memory.is_some_and(|m| !m.samples.is_empty());
+    let has_body = has_mem || !active_charts.is_empty();
+    let sql_preview = summary
+        .sql
+        .map(single_line)
+        .filter(|s| !s.is_empty())
+        .map(|s| clip_chars(&s, 130));
+
+    let card_inner_h: usize =
+        54 + if sql_preview.is_some() { 20 } else { 0 } + if !has_body { 22 } else { 0 };
+    let header_height = card_inner_h + 22;
+
     let mem_height = memory.map_or(0, |m| {
         if m.samples.is_empty() {
             0
@@ -236,17 +470,72 @@ pub(super) fn write_svg(
             240
         }
     });
-    let height: usize = charts
-        .iter()
-        .map(|chart| 60 + chart.lanes.len() * 22)
-        .sum::<usize>()
+    let height: usize = header_height
+        + active_charts
+            .iter()
+            .map(|chart| 60 + chart.lanes.len() * 22)
+            .sum::<usize>()
         + mem_height;
 
     writeln!(
         out,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 1200 {height}"><title>GooseDB query profile</title><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#18181b">"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" role="img" width="1200" height="{height}" viewBox="0 0 1200 {height}"><title>GooseDB query profile</title><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#18181b">"##
     )?;
-    let mut y = 0;
+    writeln!(
+        out,
+        r##"<rect x="10" y="10" width="1180" height="{card_inner_h}" rx="6" fill="#fafafa" stroke="#e4e4e7"/>"##
+    )?;
+    let wall_ms = if summary.wall_ms.is_finite() && summary.wall_ms >= 0.0 {
+        summary.wall_ms
+    } else {
+        0.0
+    };
+    let mut meta_parts = vec![format!("wall {wall_ms:.2} ms")];
+    if !summary.query_id.is_empty() {
+        meta_parts.insert(0, format!("query {}", summary.query_id));
+    }
+    if let Some(mode) = summary.routing_mode.filter(|m| !m.is_empty()) {
+        meta_parts.push(format!("mode {mode}"));
+    }
+    if summary.operator_count > 0 {
+        meta_parts.push(format!(
+            "{} {}",
+            summary.operator_count,
+            if summary.operator_count == 1 {
+                "operator"
+            } else {
+                "operators"
+            }
+        ));
+    }
+    if let Some(rows) = summary.total_rows {
+        meta_parts.push(format!("{rows} rows"));
+    }
+    if let Some(bytes) = summary.bytes_scanned.filter(|&b| b > 0) {
+        meta_parts.push(format!("scanned {}", crate::output::bytes(bytes)));
+    }
+    writeln!(
+        out,
+        r##"<text x="24" y="34" font-size="16" font-weight="bold">GooseDB Query Profile</text><text x="24" y="53" font-size="12" fill="#52525b">{}</text>"##,
+        xml(&meta_parts.join(" · "))
+    )?;
+    let mut card_y = 53usize;
+    if let Some(sql_line) = &sql_preview {
+        card_y += 20;
+        writeln!(
+            out,
+            r##"<text x="24" y="{card_y}" font-family="monospace" font-size="11" fill="#3f3f46">{}</text>"##,
+            xml(sql_line)
+        )?;
+    }
+    if !has_body {
+        card_y += 22;
+        writeln!(
+            out,
+            r##"<text x="24" y="{card_y}" font-size="12" fill="#71717a">No operator breakdown recorded for this statement.</text>"##
+        )?;
+    }
+    let mut y = header_height;
     if let Some(mem) = memory.filter(|m| !m.samples.is_empty()) {
         y += 30;
         let peak_label = match (mem.sampled_peak_rss_bytes, mem.vm_hwm_bytes) {
@@ -408,14 +697,31 @@ pub(super) fn write_svg(
         }
         y = (plot_y + plot_h + 36.0) as usize;
     }
-    for chart in charts {
+    for chart in active_charts {
         y += 34;
+        let safe_extent = if chart.extent.is_finite() && chart.extent >= 0.0 {
+            chart.extent
+        } else {
+            0.0
+        };
+        let extent_label = if chart.unit == "ms" {
+            format!("{safe_extent:.2}")
+        } else {
+            format!("{safe_extent:.0}")
+        };
         writeln!(
             out,
-            r#"<text x="10" y="{y}" font-size="19">{} · {:.0} {}</text>"#,
-            chart.title, chart.extent, chart.unit
+            r#"<text x="10" y="{y}" font-size="19">{} · {} {}</text>"#,
+            xml(chart.title),
+            xml(&extent_label),
+            xml(chart.unit)
         )?;
         y += 10;
+        let scale = if safe_extent > 0.0 {
+            970.0 / safe_extent
+        } else {
+            0.0
+        };
         for lane in &chart.lanes {
             writeln!(
                 out,
@@ -424,9 +730,27 @@ pub(super) fn write_svg(
                 xml(&lane.name)
             )?;
             for bar in &lane.bars {
-                let scale = 970.0 / chart.extent.max(1.0);
+                let raw_start = if bar.start.is_finite() && bar.start > 0.0 {
+                    bar.start
+                } else {
+                    0.0
+                };
+                let raw_width = if bar.width.is_finite() && bar.width > 0.0 {
+                    bar.width
+                } else {
+                    0.0
+                };
+                let x_off = (raw_start * scale).clamp(0.0, 970.0);
+                let max_bar_w = (970.0 - x_off).max(0.0);
+                let width = if raw_width > 0.0 {
+                    (raw_width * scale).clamp(2.0_f64.min(max_bar_w), max_bar_w)
+                } else {
+                    0.0
+                };
                 let color = match bar.category.as_str() {
                     "compute" => "#247865",
+                    "scan" => "#2563eb",
+                    "rows" => "#0d9488",
                     "spill" => "#a45220",
                     "cpu" => "#b04d29",
                     "heap" => "#7c3aed",
@@ -436,13 +760,12 @@ pub(super) fn write_svg(
                 writeln!(
                     out,
                     r#"<rect x="{:.3}" y="{y}" width="{:.3}" height="18" fill="{color}"><title>{} · {:.2} {}</title></rect>"#,
-                    220.0 + bar.start * scale,
-                    bar.width * scale,
+                    220.0 + x_off,
+                    width,
                     xml(&bar.label),
-                    bar.width,
-                    chart.unit
+                    raw_width,
+                    xml(chart.unit)
                 )?;
-                let width = bar.width * scale;
                 if width >= 65.0 {
                     let label: String = bar
                         .label
@@ -452,7 +775,7 @@ pub(super) fn write_svg(
                     writeln!(
                         out,
                         r##"<text x="{:.3}" y="{}" font-family="monospace" font-size="10" fill="white" pointer-events="none">{}</text>"##,
-                        224.0 + bar.start * scale,
+                        224.0 + x_off,
                         y + 13,
                         xml(&label)
                     )?;

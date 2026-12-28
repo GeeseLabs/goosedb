@@ -27,6 +27,7 @@ fn job(id: &str, compute: Option<&str>, tag: Option<&str>) -> RecentJob {
     RecentJob {
         job_id: id.into(),
         compute: compute.map(Into::into),
+        endpoint: None,
         tag: tag.map(Into::into),
         coordinator_id: Some(format!("coord-{id}")),
         state_id: None,
@@ -284,4 +285,52 @@ fn job_commands_accept_references_and_tags() {
     ] {
         assert!(parse_cli_from(args.iter().copied()).is_err(), "{args:?}");
     }
+}
+
+#[test]
+fn sanitize_endpoint_and_record_redact_credentials_and_keep_adhoc_reference_bare() {
+    assert_eq!(
+        sanitize_endpoint("http://127.0.0.1:8080/"),
+        Some("http://127.0.0.1:8080".into())
+    );
+    assert_eq!(
+        sanitize_endpoint("https://alice:s3cret@coord.example.com:8443/?token=abc#frag"),
+        Some("https://coord.example.com:8443".into())
+    );
+    assert_eq!(
+        sanitize_endpoint("http://[::1]:9090/"),
+        Some("http://[::1]:9090".into())
+    );
+    for rejected in ["", "not-a-url", "s3://bucket/path", "flock://dev"] {
+        assert_eq!(sanitize_endpoint(rejected), None, "{rejected:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent_jobs.jsonl");
+    let adhoc = RecentJob {
+        job_id: "job_01ADHOC".into(),
+        compute: None,
+        endpoint: Some("http://user:topsecret@127.0.0.1:18080/?api_key=leak#frag".into()),
+        tag: Some("my_etl".into()),
+        coordinator_id: Some("coord-1".into()),
+        state_id: None,
+        submitted_at_ms: 42,
+    };
+    assert_eq!(adhoc.reference(), "job_01ADHOC");
+    record(&path, adhoc).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("topsecret") && !raw.contains("leak"), "{raw}");
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(
+        loaded[0].endpoint.as_deref(),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        resolve(&JobSpec::Tag("my_etl".into()), &loaded)
+            .unwrap()
+            .endpoint
+            .as_deref(),
+        Some("http://127.0.0.1:18080")
+    );
 }

@@ -20,7 +20,6 @@ mod local;
 mod workbench;
 
 use std::io;
-use std::io::BufRead;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::io::Write;
@@ -263,9 +262,15 @@ pub(crate) async fn run_sql_with_upload(
         }
         let (reference, state_id) =
             result.map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
+        let endpoint = settings
+            .connection
+            .is_none()
+            .then(|| crate::job_ref::sanitize_endpoint(remote.endpoint()))
+            .flatten();
         let recent = crate::job_ref::RecentJob {
             job_id: reference.id.clone(),
             compute: settings.connection.clone(),
+            endpoint,
             tag: args.tag.clone(),
             coordinator_id: reference.coordinator.clone(),
             state_id: state_id.clone(),
@@ -322,15 +327,7 @@ pub(crate) async fn run_sql_with_upload(
         && script.is_none()
         && target.is_none()
     {
-        let stdin_empty = if stdin_is_tty {
-            true
-        } else {
-            io::stdin()
-                .lock()
-                .fill_buf()
-                .map_err(repl::output_error)?
-                .is_empty()
-        };
+        let stdin_empty = stdin_is_tty || !stdin_has_queued_input();
         if stdin_empty && (!stdout_is_tty || !stdin_is_tty) {
             let scan = crate::local_scan::scan_local_data_files(dir);
             if !scan.files.is_empty() || stdin_is_tty {
@@ -575,17 +572,7 @@ pub(crate) async fn run_sql_with_upload(
             .unwrap_or_else(|_| path.clone());
         let source_sql = crate::cli::file_source_sql(&abs);
         crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
-        let run_preview = if !stdout_is_tty {
-            true
-        } else if !stdin_is_tty {
-            io::stdin()
-                .lock()
-                .fill_buf()
-                .map_err(repl::output_error)?
-                .is_empty()
-        } else {
-            false
-        };
+        let run_preview = !stdin_is_tty || !stdout_is_tty;
         if run_preview {
             let preview_limit =
                 crate::cli::preview_row_limit(settings.max_rows, settings.agent_mode);
@@ -996,4 +983,120 @@ pub(crate) fn local_workspace_posture(
     let root = std::env::current_dir()
         .map_err(|e| CliError::transport(format!("Could not read working directory: {e}")))?;
     Ok(WorkspacePosture::UntrustedProject { root })
+}
+
+/// Checks without consuming bytes whether non-TTY `stdin` supplies piped SQL for a positional
+/// directory target (`goose <directory>`).
+///
+/// Regular files (`< script.sql`), `/dev/null`, and closed empty pipes (`POLLHUP`) resolve in
+/// `0 ms`. Non-regular open pipes wait up to a short `50 ms` budget so concurrent pipeline writers
+/// (`cat script.sql | goose ./warehouse`) do not race startup under CPU load, while open idle
+/// subprocess pipes (`stdin=PIPE`) finish promptly without hanging.
+fn stdin_has_queued_input() -> bool {
+    const PIPE_PROBE_BUDGET_NS: u64 = 50_000_000;
+
+    #[cfg(unix)]
+    {
+        // SAFETY: `st` is zero-initialized before `fstat` writes descriptor metadata for fd 0.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `STDIN_FILENO` is a valid file descriptor index; errors return `-1`.
+        if unsafe { libc::fstat(libc::STDIN_FILENO, &mut st) } == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        {
+            return st.st_size > 0;
+        }
+        let clock = goose_ir::GlobalContext::current();
+        let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+        let ready = loop {
+            let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+            let timeout_ms =
+                (remaining_ns.saturating_add(999_999) / 1_000_000).min(50) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one initialized `pollfd` and `timeout_ms` is bounded to `<=
+            // 50`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc >= 0 {
+                break rc;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted || remaining_ns == 0
+            {
+                break 0;
+            }
+        };
+        if ready <= 0 {
+            return false;
+        }
+        let mut avail: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one `c_int` byte count into `avail` without consuming input.
+        unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut avail) == 0 && avail > 0 }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+
+        const FILE_TYPE_DISK: u32 = 0x0001;
+        const FILE_TYPE_PIPE: u32 = 0x0003;
+        unsafe extern "system" {
+            fn GetFileType(hFile: *mut core::ffi::c_void) -> u32;
+            fn GetFileSizeEx(hFile: *mut core::ffi::c_void, lpFileSize: *mut i64) -> i32;
+            fn PeekNamedPipe(
+                hNamedPipe: *mut core::ffi::c_void,
+                lpBuffer: *mut core::ffi::c_void,
+                nBufferSize: u32,
+                lpBytesRead: *mut u32,
+                lpTotalBytesAvail: *mut u32,
+                lpBytesLeftThisMessage: *mut u32,
+            ) -> i32;
+            fn Sleep(dwMilliseconds: u32);
+        }
+
+        let handle = io::stdin().as_raw_handle();
+        // SAFETY: `handle` is the process stdin handle queried with read-only Win32 metadata calls.
+        match unsafe { GetFileType(handle) } {
+            FILE_TYPE_DISK => {
+                let mut size: i64 = 0;
+                // SAFETY: `size` points to a valid `i64` out-parameter.
+                unsafe { GetFileSizeEx(handle, &mut size) != 0 && size > 0 }
+            }
+            FILE_TYPE_PIPE => {
+                let clock = goose_ir::GlobalContext::current();
+                let deadline_ns = clock.monotonic_ns().saturating_add(PIPE_PROBE_BUDGET_NS);
+                loop {
+                    let mut avail: u32 = 0;
+                    // SAFETY: null buffer with size 0 queries `avail` without reading or blocking.
+                    let ok = unsafe {
+                        PeekNamedPipe(
+                            handle,
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null_mut(),
+                            &mut avail,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        return false;
+                    }
+                    if avail > 0 {
+                        return true;
+                    }
+                    if clock.monotonic_ns() >= deadline_ns {
+                        return false;
+                    }
+                    // SAFETY: sleeps the calling thread for 1 ms within the 50 ms startup budget.
+                    unsafe { Sleep(1) };
+                }
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = PIPE_PROBE_BUDGET_NS;
+        false
+    }
 }

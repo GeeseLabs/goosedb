@@ -216,7 +216,6 @@ pub struct WorkbenchApp {
     pub(super) auto_open_inspector: bool,
     pub(super) cwd: Option<PathBuf>,
     pub should_quit: bool,
-    first_error: Option<exn::Exn<crate::error::CliError>>,
     pub(super) pending_requests: Vec<BackendRequest>,
     pub(super) script_queue: std::collections::VecDeque<ScriptQueueItem>,
     pub(super) script_depth: usize,
@@ -309,7 +308,6 @@ impl WorkbenchApp {
             auto_open_inspector: false,
             cwd: cwd.map(std::path::Path::to_path_buf),
             should_quit: false,
-            first_error: None,
             pending_requests: Vec::new(),
             script_queue: std::collections::VecDeque::new(),
             script_depth: 0,
@@ -422,7 +420,7 @@ impl WorkbenchApp {
     }
 
     pub fn exit_result(self) -> exn::Result<(), crate::error::CliError> {
-        self.first_error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     pub(super) fn has_inflight_request(&self) -> bool {
@@ -596,11 +594,6 @@ impl WorkbenchApp {
             BackendEvent::SqlError(error) => {
                 let interrupted = error.is_interrupted();
                 let message = error.to_string();
-                if !interrupted && self.first_error.is_none() {
-                    let mut reported = (*error).clone();
-                    reported.reported = true;
-                    self.first_error = Some(error.raise(reported));
-                }
                 self.handle_backend_event(
                     BackendEvent::Error {
                         message,

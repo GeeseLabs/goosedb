@@ -148,7 +148,10 @@ pub(crate) fn classify_agent_error(
     }
     if matches!(
         code,
-        ErrorCode::InvalidSql | ErrorCode::AccessDenied | ErrorCode::AuthRequired
+        ErrorCode::InvalidSql
+            | ErrorCode::InvalidRequest
+            | ErrorCode::AccessDenied
+            | ErrorCode::AuthRequired
     ) && let Some(hint) = read_only_hint(message)
     {
         return (code.as_str(), Some(hint));
@@ -175,10 +178,7 @@ pub(crate) fn classify_agent_error(
                 (code.as_str(), Some(GENERIC_INVALID_SQL_HINT))
             }
         }
-        ErrorCode::InvalidRequest => (
-            "invalid_request",
-            Some("Verify the request parameters, JSON payload, or server configuration."),
-        ),
+        ErrorCode::InvalidRequest => ("invalid_request", Some(GENERIC_INVALID_REQUEST_HINT)),
         ErrorCode::TableNotFound => {
             if message.contains("No such file or directory")
                 || message.contains("Cannot access '")
@@ -298,9 +298,14 @@ pub fn format_agent_error(err: &crate::error::CliError) -> String {
     .to_string()
 }
 
-/// Fallback hint for invalid SQL or arguments; too generic to repeat in human output.
+/// Fallback hint for invalid SQL; too generic to repeat in human output.
 const GENERIC_INVALID_SQL_HINT: &str =
     "Verify the SQL statement, arguments, and referenced identifiers.";
+
+/// Fallback hint for invalid CLI arguments, configuration, or request parameters; kept in JSON
+/// agent envelopes and omitted in human output when the error message is already specific.
+const GENERIC_INVALID_REQUEST_HINT: &str =
+    "Verify the command-line arguments, configuration values, or request parameters.";
 
 const SCAN_BUDGET_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
 
@@ -336,7 +341,12 @@ pub fn format_human_error(err: &crate::error::CliError) -> String {
     let (code, _) = classify_agent_error(err.code, first_line, line.is_some());
     let hint = err
         .hint()
-        .filter(|hint| *hint != GENERIC_INVALID_SQL_HINT)
+        .filter(|hint| {
+            !matches!(
+                *hint,
+                GENERIC_INVALID_SQL_HINT | GENERIC_INVALID_REQUEST_HINT
+            )
+        })
         .filter(|_| !err.message.to_ascii_lowercase().contains("hint:"));
     let mut text = format!("error [{code}]: {}", err.message.trim_end());
     if let Some(hint) = hint {

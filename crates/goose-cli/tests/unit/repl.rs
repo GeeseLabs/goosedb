@@ -185,7 +185,7 @@ fn interruption_in_a_piped_catalog_command_stops_the_script() {
 }
 
 #[test]
-fn interactive_errors_are_reported_after_reading_remaining_input() {
+fn interactive_errors_continue_reading_and_exit_cleanly_on_normal_termination() {
     let mut seen = Vec::new();
     let result = run(
         &b".unknown\nSELECT bad; SELECT ok"[..],
@@ -199,8 +199,23 @@ fn interactive_errors_are_reported_after_reading_remaining_input() {
             Ok(None)
         },
     );
-    assert!(result.is_err());
+    assert!(result.is_ok(), "{result:?}");
     assert_eq!(seen, ["SELECT bad", "SELECT ok"]);
+
+    // Non-interactive batch/piped execution still fails on the first error.
+    let batch_err = run(
+        &b"SELECT bad; SELECT ok"[..],
+        Vec::new(),
+        ReplSettings::new(OutputFormat::Table, false, false, false),
+        |sql, _, _| {
+            if sql == "SELECT bad" {
+                return Err(CliError::invalid_arg("bad query").into());
+            }
+            Ok(None)
+        },
+    )
+    .unwrap_err();
+    assert!(batch_err.message.contains("bad query"));
 }
 
 #[test]

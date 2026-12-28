@@ -59,7 +59,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
     let job = match reference {
         Some(reference) => {
             let job = crate::job_ref::lookup(reference)?;
-            select_compute(&mut remote, job.compute.as_deref())?;
+            select_job_target(&mut remote, reference, &job)?;
             Some(job)
         }
         None => None,
@@ -548,24 +548,38 @@ async fn save_job_result(
     settings.report_time(elapsed)
 }
 
-/// Routes a reference to the connection that accepted it unless the caller chose another.
-pub(crate) fn select_compute(
+/// Routes a job reference to its recorded connection or ad-hoc coordinator endpoint.
+///
+/// Named connections (`compute`) reject conflicting `--connect` flags so references like `sg:job_1`
+/// or `@tag` bound to `[connection.sg]` are never silently rerouted, while ad-hoc endpoint URLs
+/// recorded in `recent_jobs.jsonl` act as a default when `--connect` (`-C`) is omitted.
+pub(crate) fn select_job_target(
     remote: &mut ConnectionArgs,
-    compute: Option<&str>,
+    raw_reference: &str,
+    job: &RecentJob,
 ) -> exn::Result<(), CliError> {
-    let Some(compute) = compute else {
+    if let Some(compute) = job.compute.as_deref() {
+        if remote
+            .connect
+            .as_deref()
+            .is_some_and(|selected| selected != compute)
+        {
+            exn::bail!(CliError::invalid_arg(format!(
+                "The job reference belongs to connection '{compute}'. Omit --connect, or pass a bare job ID."
+            )));
+        }
+        remote.connect = Some(compute.to_owned());
         return Ok(());
-    };
-    if remote
-        .connect
-        .as_deref()
-        .is_some_and(|selected| selected != compute)
-    {
-        exn::bail!(CliError::invalid_arg(format!(
-            "The job reference belongs to connection '{compute}'. Omit --connect, or pass a bare job ID."
-        )));
     }
-    remote.connect = Some(compute.to_owned());
+    if remote.connect.is_none()
+        && crate::job_ref::JobSpec::is_reference_syntax(raw_reference)
+        && let Some(endpoint) = job
+            .endpoint
+            .as_deref()
+            .and_then(crate::job_ref::sanitize_endpoint)
+    {
+        remote.connect = Some(endpoint);
+    }
     Ok(())
 }
 
@@ -611,7 +625,11 @@ pub(crate) async fn local_result_file(
     if let Some(path) = cache.get(&job) {
         return Ok(path);
     }
-    let Some(compute) = job.compute.clone() else {
+    let Some(compute) = job.compute.clone().or_else(|| {
+        job.endpoint
+            .as_deref()
+            .and_then(crate::job_ref::sanitize_endpoint)
+    }) else {
         exn::bail!(CliError::invalid_arg(format!(
             "Job result '{}' is not in the local cache. Run goose job result -o <path> or pass its connection first.",
             job.job_id

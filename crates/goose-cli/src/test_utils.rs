@@ -115,6 +115,7 @@ pub mod job_ref {
     pub use crate::job_ref::load;
     pub use crate::job_ref::record;
     pub use crate::job_ref::resolve;
+    pub use crate::job_ref::sanitize_endpoint;
     pub use crate::job_ref::tag_name;
 }
 pub mod flock {
@@ -153,6 +154,7 @@ pub mod profile {
         pub use crate::profile::export::Limited;
         pub use crate::profile::export::Report;
         pub use crate::profile::export::from_capture;
+        pub use crate::profile::export::operator_report;
         pub use crate::profile::export::oversize_message;
         pub use crate::profile::export::write_report;
         pub mod charts {
@@ -161,6 +163,7 @@ pub mod profile {
             pub use crate::profile::export::charts::CpuProfile;
             pub use crate::profile::export::charts::Lane;
             pub use crate::profile::export::charts::flame;
+            pub use crate::profile::export::charts::from_operator_profile;
         }
         pub mod heap {
             pub use crate::profile::export::heap::flame_from_str;
