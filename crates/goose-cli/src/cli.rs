@@ -162,7 +162,7 @@ pub enum Command {
     Worker(Box<WorkerArgs>),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
-    /// Manage shared local Flocks (start, inspect, stop)
+    /// Manage shared local Flocks (up, ls, status, down, profiles)
     #[command(subcommand)]
     Flock(FlockCommand),
     /// Create, check, diff, or reload a Goosefile workspace

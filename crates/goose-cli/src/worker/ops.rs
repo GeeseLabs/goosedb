@@ -28,7 +28,7 @@ use crate::cli::WorkerListArgs;
 use crate::cli::WorkerRemoteArgs;
 use crate::cli::WorkerUndrainArgs;
 use crate::client::Remote;
-use crate::config::client::resolve_coordinator_target;
+use crate::config::client::resolve_admin_coordinator_target;
 use crate::error::CliError;
 
 // UDP connect selects a local route without sending a packet or contacting the coordinator.
@@ -70,7 +70,7 @@ fn resolve_worker_remote(
     remote: &WorkerRemoteArgs,
 ) -> exn::Result<Remote, CliError> {
     let conn_args = remote.to_connection_args(files);
-    let target = resolve_coordinator_target(&conn_args)?.ok_or_else(|| {
+    let target = resolve_admin_coordinator_target(&conn_args)?.ok_or_else(|| {
         CliError::invalid_arg(
             "Worker management commands require a coordinator. Pass --connect (-C) <URL> or configure [client].connect.",
         )

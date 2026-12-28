@@ -158,6 +158,7 @@ fn resolve_connection_state(
     settings: &Settings,
     remote: &crate::cli::ConnectionArgs,
     has_local_catalog: bool,
+    flock_admin: bool,
 ) -> exn::Result<ResolvedConnection, CliError> {
     let file = &settings.file;
     let configured = |section, key| settings.source(section, key).map_or("default", Layer::name);
@@ -183,7 +184,12 @@ fn resolve_connection_state(
         if is_http_target(&target.value) {
             endpoint = Some(target.clone());
         } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
-            let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
+            let lookup = if flock_admin {
+                crate::flock::lookup_live_admin(flock_name)
+            } else {
+                crate::flock::lookup_live(flock_name)
+            };
+            let Some((flock_endpoint, token_file)) = lookup else {
                 exn::bail!(crate::flock::not_running(flock_name));
             };
             named = Some(target.clone());
@@ -222,14 +228,17 @@ fn resolve_connection_state(
             .clone()
             .map(Credential::Inline)
             .or_else(|| remote.token_file.clone().map(Credential::File));
-        let same_env_endpoint = env_connect
-            .as_deref()
-            .filter(|url| is_http_target(url))
-            .map_or(named.is_none(), |url| {
-                endpoint
-                    .as_ref()
-                    .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/'))
-            });
+        let is_flock = named
+            .as_ref()
+            .is_some_and(|n| n.value.starts_with("flock://"));
+        let same_env_endpoint = match env_connect.as_deref() {
+            Some(url) if is_http_target(url) => endpoint
+                .as_ref()
+                .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/')),
+            Some(env_target) if is_flock => named.as_ref().is_some_and(|n| n.value == env_target),
+            Some(_) => false,
+            None => named.is_none() || is_flock,
+        };
         explicit
             .map(|cred| Value::new(cred, "command line"))
             .or_else(|| {
@@ -259,7 +268,17 @@ pub(crate) fn resolve_coordinator_target(
     remote: &crate::cli::ConnectionArgs,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     let settings = Settings::load(&remote.files, false)?;
-    resolve_connection_state(&settings, remote, false)?.into_target()
+    resolve_connection_state(&settings, remote, false, false)?.into_target()
+}
+
+/// Resolves a coordinator target for cluster-admin management commands (`goose worker
+/// list|drain|undrain` and `goose workspace reload`), selecting `admin.token` on local
+/// `flock://<name>` targets unless an explicit `--token*` or `GOOSE_TOKEN*` override was passed.
+pub(crate) fn resolve_admin_coordinator_target(
+    remote: &crate::cli::ConnectionArgs,
+) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+    let settings = Settings::load(&remote.files, false)?;
+    resolve_connection_state(&settings, remote, false, true)?.into_target()
 }
 
 /// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
@@ -309,6 +328,7 @@ impl ClientSettings {
             &settings,
             &opts.remote,
             opts.catalog.is_some() || env_catalog.is_some(),
+            false,
         )?;
 
         let (agent_mode, agent_mode_source) =
