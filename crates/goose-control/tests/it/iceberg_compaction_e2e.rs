@@ -819,3 +819,80 @@ read_only = false
     shutdown.request_shutdown();
     server.await.unwrap();
 }
+
+#[test]
+fn registered_external_iceberg_concurrent_dml_never_regresses_snapshot() {
+    let dir = TestDir::new("reg-dml-monotonic");
+    let table_dir = dir.join("ext_items");
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        num_threads: 2,
+        ..Default::default()
+    });
+    // Create and register an external Iceberg table (lives in `catalog.registrations`).
+    let values: Vec<String> = (1..=40).map(|id| format!("({id})")).collect();
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE ext_items USING ICEBERG LOCATION '{}' AS SELECT * FROM (VALUES {}) AS t(id)",
+                table_dir.display(),
+                values.join(", ")
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        control
+            .execute_sql("SELECT COUNT(*) FROM ext_items", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(40)]]
+    );
+
+    // Run interleaved concurrent DELETE waves on disjoint IDs against the registered external
+    // table; every committed delete must remain visible with strictly monotonic snapshot
+    // refreshes (never overwritten by an older pre-staged snapshot).
+    let mut committed_total = 0i64;
+    for wave in 0..8i64 {
+        let id_a = wave * 2 + 1;
+        let id_b = wave * 2 + 2;
+        let c1 = control.clone();
+        let c2 = control.clone();
+        let (r1, r2) = std::thread::scope(|s| {
+            let h1 = s.spawn(move || {
+                c1.execute_sql(&format!("DELETE FROM ext_items WHERE id = {id_a}"), Some(1))
+            });
+            let h2 = s.spawn(move || {
+                c2.execute_sql(&format!("DELETE FROM ext_items WHERE id = {id_b}"), Some(1))
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        for res in [r1, r2] {
+            match res {
+                Ok(_) => committed_total += 1,
+                Err(err) => assert_eq!(
+                    err.code,
+                    goose_ir::ErrorCode::CasConflict,
+                    "unexpected concurrent DML error on registered table: {err}"
+                ),
+            }
+        }
+        // Inspect the registered table directly (without triggering another write) to confirm
+        // the catalog registration points to the latest committed snapshot.
+        let count = control
+            .execute_sql("SELECT COUNT(*) FROM ext_items", Some(1))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            count,
+            40 - committed_total,
+            "registered Iceberg snapshot regressed after wave {wave}"
+        );
+    }
+    assert!(
+        committed_total >= 8,
+        "expected concurrent deletes to commit"
+    );
+}

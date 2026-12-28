@@ -80,6 +80,9 @@ fn is_iceberg_table_dir(dir: &Path) -> bool {
     if !meta_dir.is_dir() {
         return false;
     }
+    if meta_dir.join("version-hint.text").is_file() {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(&meta_dir) else {
         return false;
     };
@@ -88,7 +91,7 @@ fn is_iceberg_table_dir(dir: &Path) -> bool {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name == "version-hint.text" || name.ends_with(".metadata.json") {
+        if name.ends_with(".metadata.json") {
             return true;
         }
     }

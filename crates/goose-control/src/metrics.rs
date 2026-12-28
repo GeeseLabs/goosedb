@@ -79,32 +79,50 @@ pub(super) fn record_worker_cpu(ns: u64) {
 }
 
 pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilization> {
-    let mut rows = BTreeMap::<String, TenantUtilization>::new();
-    // An active layer takes precedence over an idle observation of an earlier weight.
+    let mut rows = BTreeMap::<String, (TenantUtilization, bool)>::new();
+    // Fold internal `<tenant>:<class>` WFQ scheduling lanes back onto their external `<tenant>`
+    // identity, preferring authoritative external tenant weights over lane-scaled fallbacks.
     fn row<'a>(
-        rows: &'a mut BTreeMap<String, TenantUtilization>,
+        rows: &'a mut BTreeMap<String, (TenantUtilization, bool)>,
         s: &goose_ir::TenantWfqSnapshot,
     ) -> &'a mut TenantUtilization {
-        let r = rows
-            .entry(s.tenant_id.clone())
-            .or_insert_with(|| TenantUtilization {
-                tenant_id: s.tenant_id.clone(),
-                ..Default::default()
-            });
-        if s.active_refs > 0 || !r.active() {
+        let (base_id, lane_class) = crate::WorkloadClass::strip_lane_suffix(&s.tenant_id);
+        let (r, has_external_weight) = rows.entry(base_id.to_owned()).or_insert_with(|| {
+            (
+                TenantUtilization {
+                    tenant_id: base_id.to_owned(),
+                    ..Default::default()
+                },
+                false,
+            )
+        });
+        if let Some(class) = lane_class {
+            if !*has_external_weight && r.weight == 0 {
+                let class_w = u64::from(class.weight());
+                let approx = (u64::from(s.weight)
+                    .saturating_mul(u64::from(goose_ir::tenant::DEFAULT_TENANT_WEIGHT))
+                    .saturating_add(class_w / 2))
+                    / class_w;
+                r.weight = approx.clamp(
+                    u64::from(goose_ir::tenant::MIN_TENANT_WEIGHT),
+                    u64::from(goose_ir::tenant::MAX_TENANT_WEIGHT),
+                );
+            }
+        } else if !*has_external_weight || s.active_refs > 0 || !r.active() {
             r.weight = u64::from(s.weight);
+            *has_external_weight = true;
         }
         r
     }
     for s in goose_io::IoGlobalContext::current().weighted_io.snapshot() {
         let r = row(&mut rows, &s);
-        r.active_io_permits = s.active_refs as u64;
-        r.cumulative_io_bytes = s.total_cost;
+        r.active_io_permits = r.active_io_permits.saturating_add(s.active_refs as u64);
+        r.cumulative_io_bytes = r.cumulative_io_bytes.saturating_add(s.total_cost);
     }
     for s in goose_exec::pool::MorselThreadPool::global().snapshot() {
         let r = row(&mut rows, &s);
-        r.active_cpu_tasks = s.active_refs as u64;
-        r.cumulative_cpu_ms = s.total_cost as f64 / 1_000_000.0;
+        r.active_cpu_tasks = r.active_cpu_tasks.saturating_add(s.active_refs as u64);
+        r.cumulative_cpu_ms += s.total_cost as f64 / 1_000_000.0;
     }
     if let Some(cpu) = goose_ir::GlobalContext::current().extension::<WorkerCpu>() {
         for s in cpu.0.lock().snapshot() {
@@ -114,22 +132,23 @@ pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilizati
     if let Some(pool) = cluster.pool.get() {
         for (s, queued, leased) in pool.tenant_slots() {
             let r = row(&mut rows, &s);
-            r.queued_jobs = queued as u64;
-            r.leased_slots = leased as u64;
+            r.queued_jobs = r.queued_jobs.saturating_add(queued as u64);
+            r.leased_slots = r.leased_slots.saturating_add(leased as u64);
         }
     }
     for s in cluster.tenant_queries.lock().snapshot() {
         let r = row(&mut rows, &s);
-        r.active_queries = s.active_refs as u64;
-        r.cumulative_queries = s.completed_ops;
+        r.active_queries = r.active_queries.saturating_add(s.active_refs as u64);
+        r.cumulative_queries = r.cumulative_queries.saturating_add(s.completed_ops);
     }
-    let weights = rows
-        .values()
+    let mut out: Vec<TenantUtilization> = rows.into_values().map(|(r, _)| r).collect();
+    let weights = out
+        .iter()
         .filter(|r| r.active())
         .map(|r| r.weight)
         .sum::<u64>();
-    for r in rows.values_mut().filter(|r| r.active()) {
+    for r in out.iter_mut().filter(|r| r.active()) {
         r.effective_share_pct = r.weight as f64 * 100.0 / weights as f64;
     }
-    rows.into_values().collect()
+    out
 }

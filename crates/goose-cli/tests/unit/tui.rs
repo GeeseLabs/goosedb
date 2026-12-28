@@ -2084,6 +2084,15 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
     std::fs::write(small_dir.join("notes.txt"), "not a data file").unwrap();
     std::fs::write(outside_dir.join("secret.csv"), "id\n9\n").unwrap();
 
+    // Active Iceberg table with >256 avro/manifest entries in `metadata/` must still be detected
+    // in O(1) via `version-hint.text` before bounded `read_dir` enumeration.
+    let busy_iceberg_meta = small_dir.join("busy_iceberg/metadata");
+    std::fs::create_dir_all(&busy_iceberg_meta).unwrap();
+    for idx in 0..300 {
+        std::fs::write(busy_iceberg_meta.join(format!("snap-{idx:04}.avro")), b"").unwrap();
+    }
+    std::fs::write(busy_iceberg_meta.join("version-hint.text"), b"1").unwrap();
+
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(
@@ -2168,12 +2177,18 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
     assert!(app.catalog.visible);
     assert!(app.catalog.local_files_loaded());
     #[cfg(unix)]
-    assert_eq!(app.catalog.local_file_count(), 2);
+    assert_eq!(app.catalog.local_file_count(), 3);
     #[cfg(not(unix))]
-    assert_eq!(app.catalog.local_file_count(), 1);
+    assert_eq!(app.catalog.local_file_count(), 2);
 
     let (small_files, small_truncated) = WorkbenchApp::scan_local_data_files_for_test(&small_dir);
     assert!(!small_truncated);
+    assert!(
+        small_files
+            .iter()
+            .any(|(rel, kind)| rel == "busy_iceberg" && kind == "iceberg"),
+        "version-hint.text fast-path must detect busy Iceberg table dirs: {small_files:?}"
+    );
     assert!(
         small_files.iter().all(|(rel, _)| !rel.contains("secret")),
         "escaped symlink must stay excluded: {small_files:?}"
@@ -2196,13 +2211,80 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
 
     app.handle_backend_event(
         BackendEvent::CatalogRefreshed {
-            snapshot,
+            snapshot: snapshot.clone(),
             connection_label: "local:memory/default".to_owned(),
             catalogs: vec!["sample".to_owned()],
         },
         40,
     );
     assert_eq!(app.catalog.local_file_count(), before_count + 1);
+
+    // 4. `.cd /dir_B` must update `WorkbenchApp::cwd` so neither hidden-mode Ctrl+B nor DDL
+    //    snapshot sync nor explicit CatalogRefreshed reverts back to the startup directory.
+    let dir_b = base.join("cd_target_dir");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_b.join("dir_b_only.csv"), "id\n7\n").unwrap();
+    struct CwdRestore(std::path::PathBuf);
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _restore_cwd = CwdRestore(std::env::current_dir().unwrap());
+
+    // Start hidden in `small_dir`, `.cd dir_b`, run a DDL sync, then press Ctrl+B and `r`.
+    let mut cd_app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot.clone(),
+        ReplSettings::new(OutputFormat::Table, false, false, true),
+        Some(&small_dir),
+    );
+    cd_app.editor.set_text(&format!(".cd {}", dir_b.display()));
+    cd_app.handle_key(key(KeyCode::Enter), 50);
+    assert!(!cd_app.catalog.visible);
+    assert!(
+        !cd_app.catalog.local_files_loaded(),
+        "`.cd` while hidden must not eagerly scan the new directory"
+    );
+    cd_app.handle_backend_event(
+        BackendEvent::Message {
+            text: "Created table".to_owned(),
+            catalog: Some(snapshot.clone()),
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec!["sample".to_owned()],
+        },
+        55,
+    );
+    cd_app.handle_key(
+        crossterm::event::KeyEvent::new(
+            KeyCode::Char('b'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        60,
+    );
+    assert!(cd_app.catalog.visible);
+    assert!(cd_app.catalog.local_files_loaded());
+    assert_eq!(
+        cd_app.catalog.local_file_count(),
+        1,
+        "opening sidebar after `.cd` + DDL must scan dir_b (1 file), not startup small_dir"
+    );
+    cd_app.handle_backend_event(
+        BackendEvent::CatalogRefreshed {
+            snapshot,
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec!["sample".to_owned()],
+        },
+        65,
+    );
+    assert_eq!(
+        cd_app.catalog.local_file_count(),
+        1,
+        "explicit refresh after `.cd` must keep dir_b instead of reverting to startup small_dir"
+    );
+    drop(_restore_cwd);
 
     std::fs::remove_dir_all(base).unwrap();
 }

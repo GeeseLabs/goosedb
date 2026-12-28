@@ -1343,26 +1343,32 @@ async fn workload_class_weights_reserved_interactive_slots_and_wfq_dequeue_order
             .id(),
         "default:maintain"
     );
-    // Explicit non-default tenant weights scale proportionally (3x default -> 96 / 24 / 3).
+    // Explicit custom tenants also get isolated `<tenant>:<class>` WFQ lanes while scaling WFQ
+    // weights proportionally (3x default -> 96 / 24 / 3), and `strip_lane_suffix` folds every
+    // lane back to its external tenant identifier for telemetry aggregation.
     let priority_tenant = TenantTag::new("acme", 300).unwrap();
+    let acme_interactive = WorkloadClass::Interactive.scheduling_tenant(&priority_tenant);
+    let acme_batch = WorkloadClass::Batch.scheduling_tenant(&priority_tenant);
+    let acme_maintain = WorkloadClass::Maintain.scheduling_tenant(&priority_tenant);
+    assert_eq!(acme_interactive.id(), "acme:interactive");
+    assert_eq!(acme_interactive.weight(), 96);
+    assert_eq!(acme_batch.id(), "acme:batch");
+    assert_eq!(acme_batch.weight(), 24);
+    assert_eq!(acme_maintain.id(), "acme:maintain");
+    assert_eq!(acme_maintain.weight(), 3);
     assert_eq!(
-        WorkloadClass::Interactive
-            .scheduling_tenant(&priority_tenant)
-            .weight(),
-        96
+        WorkloadClass::strip_lane_suffix(acme_interactive.id()),
+        ("acme", Some(WorkloadClass::Interactive))
     );
     assert_eq!(
-        WorkloadClass::Batch
-            .scheduling_tenant(&priority_tenant)
-            .weight(),
-        24
+        WorkloadClass::strip_lane_suffix(acme_batch.id()),
+        ("acme", Some(WorkloadClass::Batch))
     );
     assert_eq!(
-        WorkloadClass::Maintain
-            .scheduling_tenant(&priority_tenant)
-            .weight(),
-        3
+        WorkloadClass::strip_lane_suffix(acme_maintain.id()),
+        ("acme", Some(WorkloadClass::Maintain))
     );
+    assert_eq!(WorkloadClass::strip_lane_suffix("acme"), ("acme", None));
 
     assert_eq!(
         WorkloadClass::for_sql_script("SELECT 1", None, false),
@@ -1492,12 +1498,27 @@ async fn workload_class_weights_reserved_interactive_slots_and_wfq_dequeue_order
         .unwrap();
     assert_eq!(sync_res.rows, vec![vec![serde_json::json!(7)]]);
 
-    // Caller tenant_id/weight in QueryHistory must stay untouched by internal WFQ lane scoping.
+    // Caller tenant_id/weight in QueryHistory and aggregated Prometheus tenant_utilizations must
+    // stay on the external `"default"` tenant (never fragmented into `default:<class>`).
     let latest = control.history.list(1);
     assert_eq!(latest[0].tenant_id, "default");
     assert_eq!(
         latest[0].tenant_weight,
         goose_ir::tenant::DEFAULT_TENANT_WEIGHT
+    );
+    let utilizations = goose_control::metrics::tenant_utilizations(&control.cluster);
+    let summary: Vec<(String, u64)> = utilizations
+        .iter()
+        .map(|row| (row.tenant_id.clone(), row.weight))
+        .collect();
+    assert!(
+        utilizations.iter().all(|row| !row.tenant_id.contains(':')),
+        "internal WFQ lane suffixes must be folded back onto external tenant IDs: {summary:?}"
+    );
+    assert!(
+        utilizations.iter().any(|row| row.tenant_id == "default"
+            && row.weight == u64::from(goose_ir::tenant::DEFAULT_TENANT_WEIGHT)),
+        "external default tenant must keep its base weight in telemetry: {summary:?}"
     );
 
     release.wait();

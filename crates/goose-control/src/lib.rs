@@ -298,10 +298,11 @@ impl WorkloadClass {
 
     /// Derives the WFQ scheduling [`goose_ir::TenantTag`] for `base` in this workload class.
     ///
-    /// Uses a distinct `<tenant>:<class>` lane identifier so concurrent interactive, batch/DML,
-    /// and maintenance work from the same tenant never shares one `vruntime` bucket or overwrites
-    /// another class's weight in [`goose_ir::WfqClock`], while preserving external caller tenant
-    /// identity for authorization, result caching, and query history.
+    /// Uses a distinct `<tenant>:<class>` lane identifier for every tenant so concurrent
+    /// interactive, batch/DML, and maintenance work from the same tenant never shares one
+    /// `vruntime` bucket or overwrites another class's weight in [`goose_ir::WfqClock`]. External
+    /// caller identity is preserved for authorization, result caching, query history, and
+    /// `metrics::tenant_utilizations` telemetry aggregation.
     pub fn scheduling_tenant(self, base: &goose_ir::TenantTag) -> goose_ir::TenantTag {
         let weight = if base.weight() == goose_ir::tenant::DEFAULT_TENANT_WEIGHT {
             self.weight()
@@ -315,17 +316,26 @@ impl WorkloadClass {
                 u64::from(goose_ir::tenant::MAX_TENANT_WEIGHT),
             ) as u32
         };
-        let base_id = base.id();
-        let stripped = base_id
-            .strip_suffix(":interactive")
-            .or_else(|| base_id.strip_suffix(":batch"))
-            .or_else(|| base_id.strip_suffix(":maintain"))
-            .unwrap_or(base_id);
+        let (stripped, _) = Self::strip_lane_suffix(base.id());
         let suffix = self.suffix();
         let max_prefix = goose_ir::tenant::MAX_TENANT_ID_LEN - suffix.len() - 1;
         let prefix = &stripped[..stripped.len().min(max_prefix)];
         let lane_id = format!("{prefix}:{suffix}");
         goose_ir::TenantTag::new(lane_id, weight).unwrap_or_else(|_| base.clone())
+    }
+
+    /// Strips a workload scheduling lane suffix (`:interactive`, `:batch`, `:maintain`) back to
+    /// the external tenant identifier and its [`WorkloadClass`], if present.
+    pub fn strip_lane_suffix(id: &str) -> (&str, Option<Self>) {
+        if let Some(base) = id.strip_suffix(":interactive") {
+            (base, Some(Self::Interactive))
+        } else if let Some(base) = id.strip_suffix(":batch") {
+            (base, Some(Self::Batch))
+        } else if let Some(base) = id.strip_suffix(":maintain") {
+            (base, Some(Self::Maintain))
+        } else {
+            (id, None)
+        }
     }
 
     /// Classifies a SQL script for queue admission prior to full physical planning.
