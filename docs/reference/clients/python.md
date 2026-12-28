@@ -11,7 +11,7 @@ description: Complete Python API reference for pygoose — embedded, remote HTTP
 
 `pygoose.__all__` exports 12 symbols: `Flock`, `GooseError`, `Job`, `QueryResult`, `Relation`, `Session`, `connect`, `dbapi`, `read`, `sql`, `table`, and `version` (plus `pygoose.__version__`).
 
-All engine, parameter, closed-handle, and coordinator errors raise `pygoose.GooseError` (a subclass of `pygoose.dbapi.DatabaseError` and `RuntimeError` exposing `.code`, `.category`, `.hint`, `.suggestions`, `.retryable`, `.next_action`, `.job_id`, and optional HTTP `.status` / `.reason`). Native library resolution checks `GOOSE_LIB_PATH`, bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/` (remote-only installs import cleanly without a native library).
+Engine, closed-handle, and coordinator errors raise `pygoose.GooseError`, a subclass of `pygoose.dbapi.DatabaseError` and `RuntimeError` exposing `.code`, `.category`, `.hint`, `.suggestions`, `.retryable`, `.next_action`, `.job_id`, and optional HTTP `.status` / `.reason`. Client-side parameter validation on `Session.sql`, `Session.submit`, and `Relation` raises `TypeError`, `ValueError`, or `OverflowError`, whereas `pygoose.dbapi.Cursor` maps parameter binding errors to PEP 249 `ProgrammingError` or `DataError`. Native library resolution checks `GOOSE_LIB_PATH`, bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/` (remote-only installs import cleanly without a native library).
 
 | Function | Return Type | Description |
 | --- | --- | --- |
@@ -83,4 +83,4 @@ Returned by `session.submit(...)`. `KeyboardInterrupt` during `wait()` or `resul
 
 ### `pygoose.dbapi` (PEP 249)
 
-Exposes `apilevel = "2.0"`, `threadsafety = 1`, `paramstyle = "numeric_dollar"`, `connect`, `Cursor` (`description`, `arraysize`, `rowcount = -1`, `execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`, `close`), `GooseError`, and the standard PEP 249 exception hierarchy.
+Exposes `apilevel = "2.0"`, `threadsafety = 1`, `paramstyle = "numeric_dollar"`, `connect`, `Cursor` (`description`, `arraysize`, `rowcount = -1`, `execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`, `close`), `GooseError`, and the standard PEP 249 exception hierarchy. `Cursor.execute` and `Cursor.executemany` map placeholder syntax (`?`, `:name`), parameter count or name mismatches, and unsupported parameter types to `ProgrammingError`, and map out-of-range integers, `Decimal` values exceeding 38 digits, and non-finite numeric values to `DataError`.

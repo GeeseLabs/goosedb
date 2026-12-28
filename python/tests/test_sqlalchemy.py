@@ -116,4 +116,13 @@ def test_embedded():
             sa.inspect(conn).get_columns("missing")
         region = sa.Table("region", sa.MetaData(), schema="sample.tpch", autoload_with=conn)
         assert len(conn.execute(sa.select(region)).all()) == 5
+        for params in ((1,), [(1,), (2,)]):
+            with pytest.raises(sa.exc.ProgrammingError) as prog_err:
+                conn.exec_driver_sql("SELECT ?", params)
+            assert isinstance(prog_err.value, sa.exc.DBAPIError)
+            assert isinstance(prog_err.value.orig, pygoose.dbapi.ProgrammingError)
+        with pytest.raises(sa.exc.DataError) as data_err:
+            conn.execute(sa.text("SELECT :x"), {"x": 1 << 100})
+        assert isinstance(data_err.value, sa.exc.DBAPIError)
+        assert isinstance(data_err.value.orig, pygoose.dbapi.DataError)
     engine.dispose()

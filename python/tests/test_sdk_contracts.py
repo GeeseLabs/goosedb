@@ -258,6 +258,166 @@ class UnifiedContractsTest(unittest.TestCase):
             cur.execute("SELECT $1 + 1", [41])
             self.assertEqual(cur.fetchone(), (42,))
 
+    def test_dbapi_cursor_parameter_exceptions_and_session_sql_contracts(self):
+        from decimal import Decimal
+
+        programming_cases = (
+            ("qmark_positional", "SELECT ?", [1], ValueError),
+            ("qmark_empty_seq", "SELECT ?", [], ValueError),
+            ("qmark_mapping", "SELECT ?", {"x": 1}, ValueError),
+            ("qmark_mixed_with_dollar", "SELECT ? + $1", [1], ValueError),
+            ("named_colon", "SELECT :x", {"x": 1}, ValueError),
+            ("numeric_colon", "SELECT :1", [1], ValueError),
+            ("count_too_few", "SELECT $1 + $2", [1], ValueError),
+            ("count_too_many", "SELECT $1", [1, 2], ValueError),
+            ("count_zero_given", "SELECT $1", [], ValueError),
+            ("positional_for_named", "SELECT $x", [1], ValueError),
+            ("str_container", "SELECT $1", "not_a_seq", TypeError),
+            ("bytes_container", "SELECT $1", b"1", TypeError),
+            ("int_container", "SELECT $1", 123, TypeError),
+            ("set_container", "SELECT $1", {1}, TypeError),
+            ("empty_param_name", "SELECT 1", {"": 1}, ValueError),
+            ("invalid_param_name", "SELECT 1", {"bad-name": 1}, ValueError),
+            ("non_str_param_name", "SELECT 1", {1: 1}, ValueError),
+            ("unsupported_value_type", "SELECT $1", [object()], TypeError),
+            ("unsupported_nested_json_type", "SELECT $1", [[object()]], TypeError),
+        )
+        data_cases = (
+            ("int_above_u64_max", "SELECT $1", [1 << 64], OverflowError),
+            ("int_100_bit", "SELECT $1", [1 << 100], OverflowError),
+            ("int_below_i64_min", "SELECT $1", [-(1 << 63) - 1], OverflowError),
+            ("float_nan", "SELECT $1", [float("nan")], ValueError),
+            ("float_pos_inf", "SELECT $1", [float("inf")], ValueError),
+            ("float_neg_inf", "SELECT $1", [float("-inf")], ValueError),
+            ("decimal_nan", "SELECT $1", [Decimal("NaN")], ValueError),
+            ("decimal_snan", "SELECT $1", [Decimal("sNaN")], ValueError),
+            ("decimal_inf", "SELECT $1", [Decimal("Infinity")], ValueError),
+            ("decimal_neg_inf", "SELECT $1", [Decimal("-Infinity")], ValueError),
+            ("decimal_39_int_digits", "SELECT $1", [Decimal("9" * 39)], OverflowError),
+            ("decimal_39_frac_digits", "SELECT $1", [Decimal("0." + "0" * 38 + "1")], OverflowError),
+            ("nested_json_nan", "SELECT $1", [[float("nan")]], ValueError),
+            ("lone_surrogate_str", "SELECT $1", ["\ud800"], ValueError),
+        )
+
+        sessions = []
+        token_calls = 0
+
+        def fail_if_called():
+            nonlocal token_calls
+            token_calls += 1
+            raise RuntimeError("secret-provider-failure")
+
+        remote = dbapi.connect("http://127.0.0.1:9", token=fail_if_called)
+        self.addCleanup(remote.close)
+        sessions.append(("remote", remote))
+        flock_sess = dbapi.connect("flock://analytics", compute={"analytics": remote})
+        self.addCleanup(flock_sess.close)
+        sessions.append(("flock", flock_sess))
+        if goose._ffi.find_library_path() is not None:
+            local = dbapi.connect()
+            self.addCleanup(local.close)
+            sessions.append(("embedded", local))
+
+        for mode, conn in sessions:
+            cur = conn.cursor()
+            self.addCleanup(cur.close)
+            for label, sql, params, raw_exc in programming_cases:
+                with self.subTest(mode=mode, api="sql", case=label):
+                    with self.assertRaises(raw_exc) as raw_ctx:
+                        conn.sql(sql, params)
+                    self.assertNotIsInstance(raw_ctx.exception, dbapi.Error)
+                with self.subTest(mode=mode, api="execute", case=label):
+                    with self.assertRaises(dbapi.ProgrammingError) as exec_ctx:
+                        cur.execute(sql, params)
+                    self.assertIsInstance(exec_ctx.exception, dbapi.DatabaseError)
+                    self.assertIsInstance(exec_ctx.exception, dbapi.Error)
+                    self.assertIsInstance(exec_ctx.exception.__cause__, raw_exc)
+                with self.subTest(mode=mode, api="executemany", case=label):
+                    with self.assertRaises(dbapi.ProgrammingError) as many_ctx:
+                        cur.executemany(sql, [params])
+                    self.assertIsInstance(many_ctx.exception, dbapi.DatabaseError)
+                    self.assertIsInstance(many_ctx.exception.__cause__, raw_exc)
+
+            for label, sql, params, raw_exc in data_cases:
+                if mode != "embedded" and label == "lone_surrogate_str":
+                    pass
+                else:
+                    with self.subTest(mode=mode, api="sql", case=label):
+                        with self.assertRaises(raw_exc) as raw_ctx:
+                            conn.sql(sql, params)
+                        self.assertNotIsInstance(raw_ctx.exception, dbapi.Error)
+                with self.subTest(mode=mode, api="execute", case=label):
+                    with self.assertRaises(dbapi.DataError) as exec_ctx:
+                        cur.execute(sql, params)
+                    self.assertIsInstance(exec_ctx.exception, dbapi.DatabaseError)
+                    self.assertIsInstance(exec_ctx.exception, dbapi.Error)
+                    self.assertIsInstance(exec_ctx.exception.__cause__, raw_exc)
+                with self.subTest(mode=mode, api="executemany", case=label):
+                    with self.assertRaises(dbapi.DataError) as many_ctx:
+                        cur.executemany(sql, [params])
+                    self.assertIsInstance(many_ctx.exception, dbapi.DatabaseError)
+                    self.assertIsInstance(many_ctx.exception.__cause__, raw_exc)
+
+            # Invalid operation types, NUL bytes, and bad executemany outer containers.
+            for bad_op in (None, 123, "SELECT 1\x00"):
+                with self.subTest(mode=mode, bad_op=bad_op):
+                    with self.assertRaises(dbapi.ProgrammingError):
+                        cur.execute(bad_op)
+                    with self.assertRaises(dbapi.ProgrammingError):
+                        cur.executemany(bad_op, [])
+            for bad_seq in ("not_seq_of_seq", b"bytes", {"x": 1}, 123, None, [None]):
+                with self.subTest(mode=mode, bad_seq=bad_seq):
+                    with self.assertRaises(dbapi.ProgrammingError):
+                        cur.executemany("SELECT $1", bad_seq)
+            if mode == "flock":
+                with self.assertRaises(dbapi.ProgrammingError):
+                    cur.execute("   ")
+
+        # Client-side parameter errors on remote/Flock cursors fail before invoking token=callable.
+        self.assertEqual(token_calls, 0)
+        # Valid parameters proceed to transport/auth; token=callable failure stays GooseError (not ProgrammingError/DataError).
+        with remote.cursor() as remote_cur:
+            with self.assertRaises(goose.GooseError) as tok_ctx:
+                remote_cur.execute("SELECT $1", [1])
+            self.assertIsInstance(tok_ctx.exception, dbapi.DatabaseError)
+            self.assertNotIsInstance(tok_ctx.exception, (dbapi.ProgrammingError, dbapi.DataError))
+            self.assertNotIn("secret-provider-failure", str(tok_ctx.exception))
+        self.assertEqual(token_calls, 1)
+
+        if goose._ffi.find_library_path() is not None:
+            # Quoted/commented/dollar-quoted '?' and ':x', casts, slices, and boundary 64-bit/38-digit values succeed.
+            with dbapi.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT '?' AS q, ':x' AS c, $$? :y$$ AS dq, /* ? :z */ $1::BIGINT, $2, $3, $4",
+                    [-(1 << 63), (1 << 64) - 1, Decimal("9" * 38), -0.0],
+                )
+                self.assertEqual(
+                    cur.fetchone(),
+                    ("?", ":x", "? :y", -(1 << 63), (1 << 64) - 1, Decimal("9" * 38), -0.0),
+                )
+                cur.executemany("SELECT $1 AS n", ([1], [2]))
+                self.assertEqual(cur.fetchall(), [])
+
+            # Unrelated ComputeProvider callback exceptions are not misclassified as parameter errors.
+            from contextlib import contextmanager
+            from pygoose.compute import OnDemandCompute
+
+            @contextmanager
+            def broken_factory():
+                raise ValueError("custom compute factory failure")
+                yield  # pragma: no cover
+
+            pool_url = "https://pool.example.com"
+            with OnDemandCompute(broken_factory) as pool, dbapi.connect(
+                workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"',
+                compute={pool_url: pool},
+            ) as routed, routed.cursor() as routed_cur:
+                with self.assertRaises(dbapi.ProgrammingError):
+                    routed_cur.execute("SELECT 1; SELECT $1 FROM prod.t", [1])
+                with self.assertRaisesRegex(ValueError, "custom compute factory failure") as cb_ctx:
+                    routed_cur.execute("SELECT $1 FROM prod.t", [1])
+                self.assertNotIsInstance(cb_ctx.exception, dbapi.Error)
+
     def test_concurrent_close_waits_for_borrow_before_releasing_database(self):
         if goose._ffi.find_library_path() is None:
             self.skipTest("Native library not built")

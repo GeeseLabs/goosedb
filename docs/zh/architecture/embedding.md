@@ -26,5 +26,5 @@ source: /architecture/embedding
 
 ## 代码入口与导航
 
-- `crates/goose-dataframe/src/`（`database.rs`、`context.rs`、`stream.rs`、`ffi.rs`）、`include/goose.h`、`python/`、`sdks/`
+- `crates/goose-dataframe/src/`（`database.rs`、`context.rs`、`stream.rs`、`ffi.rs`）、`crates/goose-dataframe/include/goose.h`、`python/`、`sdks/`
 - **上一章：** [← 13. Coordinator 与 CLI](./coordinator.md) · **下一章：** [15. 安全与多租户隔离 →](./security.md)

@@ -29,8 +29,19 @@ from ._ffi import ArrowArray, ArrowSchema, ArrayPointer, SchemaPointer
 _SQL_TOKEN = re.compile(
     r"""--[^\r\n]*|/\*|(?<!\w)[eE]'(?:\\.|''|[^'\\])*'|(?:'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`)|"""
     r"""(?<![\w$])(?:\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)|::|"""
-    r"""(?<![\w$])\$[a-zA-Z_0-9]+|:[a-zA-Z_][a-zA-Z_0-9]*|:[0-9]+|;|\[|\]"""
+    r"""(?<![\w$])\$[a-zA-Z_0-9]+|:[a-zA-Z_][a-zA-Z_0-9]*|:[0-9]+|\?|;|\[|\]"""
 )
+
+
+class _ParameterDataValueError(ValueError):
+    """Numeric, decimal, or text parameter domain error (PEP 249 DataError)."""
+
+
+def _validate_param_name(name):
+    if not isinstance(name, str) or not name or not name.isascii() or not all(
+        c.isalnum() or c == "_" for c in name
+    ):
+        raise ValueError("parameter names must contain ASCII letters, digits, or underscores")
 
 
 _BLOCK = re.compile(r"/\*|\*/")
@@ -69,7 +80,7 @@ def _tokens(sql):
                 subscripts.append(token == "[" and can_subscript)
             elif token in ("]", ")") and subscripts:
                 subscripts.pop()
-            if token != "::" and token[0] in "$:;" and not (
+            if token != "::" and token[0] in "$:;?" and not (
                 token.startswith(":") and subscripts and subscripts[-1]
             ):
                 yield match
@@ -171,7 +182,7 @@ def _binding(value, remote):
         raise OverflowError("integer parameter exceeds the 64-bit integer range")
     if isinstance(value, Decimal):
         if not value.is_finite():
-            raise ValueError("decimal parameter must be finite")
+            raise _ParameterDataValueError("decimal parameter must be finite")
         _, digits, exponent = value.as_tuple()
         scale = max(-exponent, 0)
         precision = max(len(digits) + max(exponent, 0), scale)
@@ -187,20 +198,35 @@ def _binding(value, remote):
     if isinstance(value, UUID):
         return str(value), "{}"
     if isinstance(value, (list, tuple, dict)):
-        return json.dumps(value, allow_nan=False, separators=(",", ":")), "parse_json({})"
+        try:
+            encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        except ValueError as exc:
+            if "Out of range float" in str(exc):
+                raise _ParameterDataValueError("Non-finite numeric parameter") from exc
+            raise
+        return encoded, "parse_json({})"
+    if isinstance(value, memoryview):
+        memoryview(value)
     if remote and isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value).hex(), "unhex({})"
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError("Non-finite numeric parameter")
+            raise _ParameterDataValueError("Non-finite numeric parameter")
         if remote:
             # Parse the round-trip text directly as DOUBLE, including signed zero.
             return repr(float(value)), "CAST({} AS DOUBLE)"
+        return value, "{}"
+    if value is not None and not isinstance(value, (int, str, bytes, bytearray, memoryview)):
+        raise TypeError(f"unsupported SQL parameter type {type(value).__name__}")
     return value, "{}"
 
 
 def _reject_colon_placeholder(token):
     raise ValueError(f"Colon placeholder '{token}' is not supported; use '${token[1:]}' instead")
+
+
+def _reject_qmark_placeholder():
+    raise ValueError("Question-mark placeholder '?' is not supported; use '$1', '$2', ... instead")
 
 
 def referenced_params(sql, params):
@@ -210,7 +236,9 @@ def referenced_params(sql, params):
     used = set()
     for match in _tokens(sql):
         token = match.group()
-        if token.startswith(":"):
+        if token == "?":
+            _reject_qmark_placeholder()
+        elif token.startswith(":"):
             name = token[1:]
             if name in params or name.isdigit():
                 _reject_colon_placeholder(token)
@@ -227,10 +255,13 @@ def prepare(sql, params, *, remote=False):
         if not isinstance(params, Sequence) or isinstance(params, (str, bytes, bytearray, memoryview)):
             raise TypeError("params must be a mapping or positional sequence")
         params = {str(i): value for i, value in enumerate(params, 1)}
+    else:
+        for name in params:
+            _validate_param_name(name)
     bindings = {name: _binding(value, remote) for name, value in params.items()}
     values = {name: value for name, (value, _) in bindings.items()}
     needs_rewrite = positional or any(wrapper != "{}" for _, wrapper in bindings.values())
-    if not needs_rewrite and ":" not in sql:
+    if not needs_rewrite and ":" not in sql and "?" not in sql:
         return sql, values
     parts = []
     copied = 0
@@ -239,6 +270,8 @@ def prepare(sql, params, *, remote=False):
         token = match.group()
         if token == ";":
             continue
+        if token == "?":
+            _reject_qmark_placeholder()
         name = token[1:]
         if token.startswith(":"):
             if name in bindings or name.isdigit():
@@ -286,10 +319,7 @@ class Parameters:
         schemas, arrays = [], []
         self.buffers = []
         for name, value in params.items():
-            if not isinstance(name, str) or not name or not name.isascii() or not all(
-                c.isalnum() or c == "_" for c in name
-            ):
-                raise ValueError("parameter names must contain ASCII letters, digits, or underscores")
+            _validate_param_name(name)
             fmt, buffers, null_count = _column(value)
             self.buffers.extend(buffers)
             schema = ArrowSchema(format=fmt, name=name.encode("ascii"), flags=2)

@@ -509,9 +509,9 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(cur.fetchall(), [])
             cur.execute("SELECT $2 + $1 AS total", (40, 2))
             self.assertEqual(cur.fetchmany(2), [(42,)])
-            with self.assertRaises(ValueError):
+            with self.assertRaises(goose.dbapi.ProgrammingError):
                 cur.execute("SELECT $1", [])
-            with self.assertRaises(ValueError):
+            with self.assertRaises(goose.dbapi.ProgrammingError):
                 cur.execute("SELECT ?", [1])
 
     @unittest.skipIf(pa is None, "optional pyarrow unavailable")
