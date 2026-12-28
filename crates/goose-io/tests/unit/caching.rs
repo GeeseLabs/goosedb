@@ -175,6 +175,22 @@ fn cache_defaults_fit_small_container_budgets() {
     let host_128g = CacheSettings::for_container(Some(128 << 30));
     assert_eq!(host_128g.cache_memory_bytes, 16 << 30);
     assert_eq!(host_128g.cache_l1_bytes, 6 << 30);
+
+    // Unknown-host (`None`) default keeps L1 conservative so struct-update overrides lowering
+    // only `cache_memory_bytes` (e.g. `96 MiB`) still leave room for both tiers' L2 overhead.
+    let unknown_host = CacheSettings::for_container(None);
+    assert_eq!(unknown_host.cache_memory_bytes, 256 << 20);
+    assert_eq!(unknown_host.cache_l1_bytes, 32 << 20);
+    let compact_override = CacheSettings {
+        cache_disk_bytes: 128 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..unknown_host
+    };
+    let (hot_compact, scan_compact) = compact_override.configs_for(16).unwrap();
+    assert!(
+        hot_compact.minimum_memory_bytes() + scan_compact.minimum_memory_bytes()
+            <= compact_override.cache_memory_bytes
+    );
 }
 
 #[test]

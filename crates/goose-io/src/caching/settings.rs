@@ -127,13 +127,22 @@ impl CacheSettings {
 
     pub(crate) fn for_container(limit: Option<usize>) -> Self {
         // Below 256 MiB allow the two tiers enough room for their worker stacks.
-        let memory = limit.map_or(256 << 20, |n| (n / 8).max((n / 4).min(32 << 20)));
+        // Keep the unknown-host (`None`) default conservative (`32 MiB` L1 out of `256 MiB`)
+        // so callers overriding only `cache_memory_bytes` (e.g. `96 MiB`) via struct-update
+        // syntax `..Default::default()` still leave room for both tiers' L2 fixed overhead.
+        let (memory, l1) = match limit {
+            Some(n) => {
+                let memory = (n / 8).max((n / 4).min(32 << 20));
+                (memory, default_container_l1_bytes(memory))
+            }
+            None => (256 << 20, 32 << 20),
+        };
         let mut settings = Self {
             cache_dir: None,
             cache_dir_detected: false,
             cache_disk_bytes: Self::AUTO_DISK_BYTES,
             cache_memory_bytes: memory,
-            cache_l1_bytes: default_container_l1_bytes(memory),
+            cache_l1_bytes: l1,
             // L1 entries include key and allocation overhead under a 256 KiB cap.
             cache_block_bytes: 128 << 10,
         };
