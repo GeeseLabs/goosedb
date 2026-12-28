@@ -2735,18 +2735,17 @@ fn outer_disjunctive_semi_derives_cte_shared_filter_below_group_by_and_guards_so
         let s = scan(tbl, &[k, v]);
         let g = col(k);
         let sum_v = goose_ir::sum(col(v));
-        let agg = LogicalPlan::Aggregate {
+        LogicalPlan::Aggregate {
             input: Box::new(s),
-            group_exprs: vec![g.clone()],
-            aggr_exprs: vec![sum_v.clone()],
+            group_exprs: vec![g],
+            aggr_exprs: vec![sum_v],
             grouping_sets: vec![],
             default_groups: vec![],
             schema: Schema::new(vec![
                 Field::new(k, DataType::Int64, false),
                 Field::new(qty_alias, DataType::Int64, true),
             ]),
-        };
-        agg
+        }
     };
     let build_chain = |pred_fn: &dyn Fn(Expr, Expr, Expr) -> Expr| {
         let l = agg_arm("ss", "sk", "sq", "ss_qty");
