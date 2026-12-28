@@ -19,7 +19,7 @@ prev:
 
 Lately we've been tightening benchmark reproducibility and physical-work accounting in GooseDB — recording kernel NIC wire bytes, process CPU core-seconds, and peak memory watermarks alongside wall-clock latency on every run. The reason is straightforward: in the cloud, staring at a single wall-clock table makes it remarkably easy to blame the wrong bottleneck. Across three `4 vCPU / 32 GiB` AWS EC2 instances (`i4i.xlarge`, `i7i.xlarge`, and `i8g.xlarge`) running the exact same 22 cold-S3 `TPC-H SF20` queries with zero cache, total CPU time drops by 42.3% (112.08 → 78.86 → 64.71 core-s), yet total wall-clock time drops from 47.42 s to 40.79 s on `i7i` and stops at 40.94 s on `i8g`. **Once the bottleneck moves, faster cores stop paying off.**
 
-Right in the middle of that work, a post from `@BohuTANG` crossed our timeline revisiting a DBTest '26 paper published earlier this year by Viktor Leis's group at TU Munich, *Cloud Analytics Benchmarking: Where We Are, What Is Missing, and Where We Should Go*<sup class="cite"><a href="#ref-1">[1]</a></sup>:
+Right in the middle of that work, a post from [@BohuTANG](https://x.com/BohuTANG) crossed our timeline revisiting a DBTest '26 paper published earlier this year by Viktor Leis's group at TU Munich, *Cloud Analytics Benchmarking: Where We Are, What Is Missing, and Where We Should Go*<sup class="cite"><a href="#ref-1">[1]</a></sup>:
 
 > TUM (Viktor Leis's group) published a DBTest '26 paper comparing open-source @DatabendLabs with Snowflake, Redshift, and Firebolt on TPC-H SF20 (4 vCPUs).
 >
@@ -29,8 +29,8 @@ Right in the middle of that work, a post from `@BohuTANG` crossed our timeline r
 > - Q11 -83% CPU, Q19 -60% CPU
 > - The scan spike was uncompressed scan_bytes; actual S3 read median is 0.94 GiB
 >
-> Paper: doi.org/10.1145/3810991.3811634
-> — `@BohuTANG` on X
+> Paper: [doi.org/10.1145/3810991.3811634](https://doi.org/10.1145/3810991.3811634)
+> — [@BohuTANG](https://x.com/BohuTANG) on X
 
 That fourth note — an apparent scan spike caused by uncompressed logical byte accounting while physical S3 traffic had a 0.94 GiB median — lands right on the central argument of the TUM paper: surface metrics shift across engines, hardware generations, concurrency levels, cache states, and `ELT + BI` pipelines (scans account for roughly half of runtime in `Snowset`<sup class="cite"><a href="#ref-2">[2]</a></sup>, while transformation pipelines account for 54.7% of runtime in `Redset`<sup class="cite"><a href="#ref-3">[3]</a></sup>). After running the paper's full `4 vCPU / 32 GiB` cold-S3 matrix across instances, concurrency levels, and storage layouts, four questions stood out whenever we read — or design — a cloud database benchmark.
 
