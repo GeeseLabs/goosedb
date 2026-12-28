@@ -89,7 +89,15 @@ impl ControlPlane {
         }
         let control = self.clone();
         spawn_blocking(move || {
-            let busy = || control.is_draining() || control.cluster.active_queries() > 0;
+            let _maintain = WorkloadClass::Maintain
+                .scheduling_tenant(&goose_ir::TenantTag::current())
+                .enter();
+            let busy = || {
+                control.is_draining()
+                    || control.cluster.active_queries() > 0
+                    || control.jobs.running_job_count() > 0
+                    || control.jobs.queued_job_count() > 0
+            };
             if busy()
                 || control.jobs.options.read_only
                 || control
@@ -193,15 +201,16 @@ impl ControlPlane {
             ));
         }
         let gate = &snapshot.catalog_update;
-        let _update = loop {
+        // Hold only a shared catalog read guard while resolving table metadata and target
+        // location, then release it before executing compaction so concurrent reads and DML
+        // are never blocked by long-running maintenance I/O.
+        let read_guard = loop {
             if self.is_draining() {
                 exn::bail!(ControlError::cancelled("Coordinator draining"));
             }
             let poll = std::time::Duration::from_millis(10);
-            if let Some(writer) = gate.writer.try_lock_for(poll)
-                && let Some(snapshot) = gate.snapshot.try_write_for(poll)
-            {
-                break (writer, snapshot);
+            if let Some(read) = gate.snapshot.try_read_for(poll) {
+                break read;
             }
         };
         let _active = snapshot.cluster.begin_query();
@@ -216,6 +225,7 @@ impl ControlPlane {
                         Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                     )
                     .map_err(ControlError::from_dataframe)?;
+                drop(read_guard);
                 return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
             }
             Err(err) => return Err(err),
@@ -291,6 +301,7 @@ impl ControlPlane {
                     Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                 )
                 .map_err(ControlError::from_dataframe)?;
+            drop(read_guard);
             return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
         }
         let target = goose_dataframe::context::OptimizeLocation {
@@ -302,6 +313,7 @@ impl ControlPlane {
             location: table.record.location,
             catalog: None,
         };
+        drop(read_guard);
         snapshot.run_optimize(Some(name), &target, options, Some(&self.draining))
     }
 
@@ -383,6 +395,9 @@ impl ControlPlane {
         } else {
             options
         };
+        let _maintain_scope = WorkloadClass::Maintain
+            .scheduling_tenant(&goose_ir::TenantTag::current())
+            .enter();
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
             && !catalog::is_relative_local_sink(&target.location);
@@ -418,8 +433,10 @@ impl ControlPlane {
             result
         };
         if !options.dry_run && (committed || !cancelled()) {
+            let _publish = self.catalog_update.write();
             self.publish_storage_changes(committed.then(|| target.location.clone()));
             let refreshed = self.catalog.refresh_optimized_target(target);
+            drop(_publish);
             match (&result, refreshed) {
                 (Ok(counts), Err(error)) if counts.committed => {
                     log::warn!("OPTIMIZE committed but catalog refresh failed: {error}");
@@ -609,10 +626,12 @@ impl ControlPlane {
                                 .filter_map(|name| self.catalog.get_table(name))
                                 .filter(|record| record.pinned_snapshot_id().is_none())
                                 .collect();
-                            let mut refreshed_records = Vec::new();
+                            let mut staged_refreshes = Vec::new();
                             for record in &unpinned {
                                 match staged.refresh_source(record) {
-                                    Ok(Some(fresh)) => refreshed_records.push(fresh),
+                                    Ok(Some(fresh)) => {
+                                        staged_refreshes.push((record.location.clone(), fresh));
+                                    }
                                     Ok(None) => {}
                                     Err(error) => {
                                         log::warn!(
@@ -622,19 +641,29 @@ impl ControlPlane {
                                     }
                                 }
                             }
-                            if !refreshed_records.is_empty() {
-                                self.catalog
-                                    .install_refreshed_sources(&staged, refreshed_records);
+                            let _publish = self.catalog_update.write();
+                            let to_install: Vec<TableRecord> = staged_refreshes
+                                .into_iter()
+                                .filter(|(expected_loc, fresh)| {
+                                    self.catalog.get_table(&fresh.name).is_some_and(|cur| {
+                                        goose_io::same_storage_location(&cur.location, expected_loc)
+                                    })
+                                })
+                                .map(|(_, fresh)| fresh)
+                                .collect();
+                            if !to_install.is_empty() {
+                                self.catalog.install_refreshed_sources(&staged, to_install);
                             }
                             let mut state = self.catalog.write_state();
                             state.memory_epoch = state.memory_epoch.wrapping_add(1);
                             let refreshed = state.session.refresh_optimized_target(&opt_target);
                             state.session.clear_adhoc_sources();
                             drop(state);
+                            self.publish_storage_changes(Some(outcome.target.location));
+                            drop(_publish);
                             if let Err(error) = refreshed {
                                 log::warn!("{label} committed but catalog refresh failed: {error}");
                             }
-                            self.publish_storage_changes(Some(outcome.target.location));
                         }
                         (schema, batches, label, 0, committed)
                     }

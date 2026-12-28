@@ -2064,3 +2064,145 @@ fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
         );
     }
 }
+
+#[test]
+fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
+    let base = std::env::temp_dir().join(format!("goose-tui-scan-{}", goose_io::new_run_id()));
+    let large_dir = base.join("many_non_data_files");
+    let small_dir = base.join("small_data_dir");
+    let outside_dir = base.join("outside_root");
+    std::fs::create_dir_all(&large_dir).unwrap();
+    std::fs::create_dir_all(&small_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Populate > MAX_LOCAL_SCAN_ENTRIES unrelated files so an unbounded scan would stall.
+    let file_count = WorkbenchApp::MAX_LOCAL_SCAN_ENTRIES_FOR_TEST + 1_000;
+    for idx in 0..file_count {
+        std::fs::write(large_dir.join(format!("blob_{idx:05}.txt")), b"").unwrap();
+    }
+    std::fs::write(small_dir.join("orders.csv"), "id\n1\n").unwrap();
+    std::fs::write(small_dir.join("notes.txt"), "not a data file").unwrap();
+    std::fs::write(outside_dir.join("secret.csv"), "id\n9\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside_dir.join("secret.csv"),
+            small_dir.join("escaped.csv"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            small_dir.join("orders.csv"),
+            small_dir.join("orders_link.csv"),
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let snapshot = local.catalog_snapshot();
+    let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    settings.editor.history_file = None;
+
+    // 1. Default hidden catalog must NEVER scan the working directory at startup or on DDL catalog
+    //    snapshot updates.
+    let mut hidden_app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot.clone(),
+        settings.clone(),
+        Some(&large_dir),
+    );
+    assert!(!hidden_app.catalog.visible);
+    assert!(!hidden_app.catalog.local_files_loaded());
+    hidden_app.handle_backend_event(
+        BackendEvent::Message {
+            text: "Created table".to_owned(),
+            catalog: Some(snapshot.clone()),
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec!["sample".to_owned()],
+        },
+        10,
+    );
+    assert!(!hidden_app.catalog.visible);
+    assert!(
+        !hidden_app.catalog.local_files_loaded(),
+        "DDL snapshot refresh must not scan cwd while Catalog sidebar is hidden"
+    );
+
+    // 2. Direct bounded scan caps visited entries and returns quickly on thousands of files.
+    let started = fastant::Instant::now();
+    let (large_files, truncated) = WorkbenchApp::scan_local_data_files_for_test(&large_dir);
+    let elapsed = started.elapsed();
+    assert!(
+        truncated,
+        "expected entry cap truncation on {file_count} files"
+    );
+    assert!(large_files.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "bounded local scan took unexpectedly long: {elapsed:?}"
+    );
+
+    // 3. Lazy-load on Ctrl+B, skip rescan on unchanged cwd DDL updates, reload on explicit
+    //    CatalogRefreshed, and preserve canonical root symlink containment.
+    let mut app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot.clone(),
+        settings,
+        Some(&small_dir),
+    );
+    assert!(!app.catalog.local_files_loaded());
+    assert_eq!(app.catalog.local_file_count(), 0);
+
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            KeyCode::Char('b'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        20,
+    );
+    assert!(app.catalog.visible);
+    assert!(app.catalog.local_files_loaded());
+    #[cfg(unix)]
+    assert_eq!(app.catalog.local_file_count(), 2);
+    #[cfg(not(unix))]
+    assert_eq!(app.catalog.local_file_count(), 1);
+
+    let (small_files, small_truncated) = WorkbenchApp::scan_local_data_files_for_test(&small_dir);
+    assert!(!small_truncated);
+    assert!(
+        small_files.iter().all(|(rel, _)| !rel.contains("secret")),
+        "escaped symlink must stay excluded: {small_files:?}"
+    );
+
+    // A new file added later is NOT picked up by routine DDL snapshot sync on unchanged cwd,
+    // avoiding redundant disk walks, but IS picked up on explicit CatalogRefreshed.
+    let before_count = app.catalog.local_file_count();
+    std::fs::write(small_dir.join("later.csv"), "id\n2\n").unwrap();
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: "Dropped table".to_owned(),
+            catalog: Some(snapshot.clone()),
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec!["sample".to_owned()],
+        },
+        30,
+    );
+    assert_eq!(app.catalog.local_file_count(), before_count);
+
+    app.handle_backend_event(
+        BackendEvent::CatalogRefreshed {
+            snapshot,
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec!["sample".to_owned()],
+        },
+        40,
+    );
+    assert_eq!(app.catalog.local_file_count(), before_count + 1);
+
+    std::fs::remove_dir_all(base).unwrap();
+}

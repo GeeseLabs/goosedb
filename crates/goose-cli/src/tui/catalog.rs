@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::path::PathBuf;
 
 use ratatui::Frame;
 use ratatui::layout::Constraint;
@@ -91,6 +92,8 @@ pub struct CatalogExplorer {
     rows: Vec<CatalogRow>,
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
+    local_cwd: Option<PathBuf>,
+    local_files_loaded: bool,
     local_files: Vec<(String, String)>,
     snapshot: CatalogSnapshot,
 }
@@ -116,6 +119,8 @@ impl CatalogExplorer {
             rows: Vec::new(),
             selected: 0,
             scroll: 0,
+            local_cwd: None,
+            local_files_loaded: false,
             local_files: Vec::new(),
             snapshot: CatalogSnapshot::default(),
         }
@@ -129,8 +134,46 @@ impl CatalogExplorer {
             }
         }
         self.snapshot = snapshot;
-        self.local_files = cwd.map(discover_local_files).unwrap_or_default();
+        let next_cwd = cwd.map(Path::to_path_buf);
+        if self.local_cwd != next_cwd {
+            self.local_cwd = next_cwd;
+            self.local_files.clear();
+            self.local_files_loaded = false;
+        }
+        // Avoid synchronous directory walks while the sidebar is hidden (the default at TUI
+        // startup) and avoid re-scanning unchanged directories on every DDL catalog refresh.
+        if self.visible && !self.local_files_loaded {
+            self.load_local_files();
+        }
         self.rebuild();
+    }
+
+    pub(crate) fn set_local_files_from_scan(
+        &mut self,
+        cwd: &Path,
+        scan: &crate::local_scan::LocalFilesResponse,
+    ) {
+        self.local_cwd = Some(cwd.to_path_buf());
+        self.local_files = local_files_from_scan(scan);
+        self.local_files_loaded = true;
+        self.rebuild();
+    }
+
+    pub(crate) fn refresh_local_files(&mut self) {
+        self.local_files_loaded = false;
+        if self.visible {
+            self.load_local_files();
+            self.rebuild();
+        }
+    }
+
+    fn load_local_files(&mut self) {
+        self.local_files = self
+            .local_cwd
+            .as_deref()
+            .map(discover_local_files)
+            .unwrap_or_default();
+        self.local_files_loaded = true;
     }
 
     pub(crate) fn set_filter(&mut self, filter: String) {
@@ -140,6 +183,20 @@ impl CatalogExplorer {
 
     pub(crate) fn toggle_visible(&mut self) {
         self.visible = !self.visible;
+        if self.visible && !self.local_files_loaded {
+            self.load_local_files();
+            self.rebuild();
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn local_files_loaded(&self) -> bool {
+        self.local_files_loaded
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn local_file_count(&self) -> usize {
+        self.local_files.len()
     }
 
     #[cfg(feature = "test-utils")]
@@ -642,11 +699,15 @@ impl CatalogExplorer {
     }
 }
 
+fn local_files_from_scan(scan: &crate::local_scan::LocalFilesResponse) -> Vec<(String, String)> {
+    scan.files
+        .iter()
+        .take(30)
+        .map(|entry| (entry.rel_path.clone(), entry.kind.to_ascii_lowercase()))
+        .collect()
+}
+
 fn discover_local_files(dir: &Path) -> Vec<(String, String)> {
     let scan = crate::local_scan::scan_local_data_files(dir);
-    scan.files
-        .into_iter()
-        .take(30)
-        .map(|entry| (entry.rel_path, entry.kind.to_ascii_lowercase()))
-        .collect()
+    local_files_from_scan(&scan)
 }

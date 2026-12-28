@@ -563,3 +563,259 @@ read_only = false
     shutdown.request_shutdown();
     server.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_workload_iceberg_dml_optimize_and_concurrent_short_queries_p99() {
+    let s3 = Arc::new(crate::common::mock_s3::MockS3Server::default());
+    let (addr, shutdown, server) =
+        crate::common::mock_s3::start(Arc::clone(&s3), "mixed-workload", None).await;
+    let workspace = format!(
+        r#"[defaults]
+catalog = "lake"
+
+[auth.s3_lake]
+type = "s3"
+region = "us-east-1"
+endpoint = "http://{addr}"
+url_style = "path"
+access_key_id.literal = "test-ak"
+secret_access_key.literal = "test-sk"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "s3://mixed-workload/warehouse"
+auth = "s3_lake"
+read_only = false
+"#
+    );
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        num_threads: 2,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(goose_control::MemoryJobStore::new(128)),
+        goose_control::JobOptions {
+            max_concurrent_jobs: Some(4),
+            max_queued_jobs: Some(32),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    control
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+
+    control
+        .execute_sql("CREATE TABLE items (id BIGINT, grp BIGINT)", None)
+        .unwrap();
+    for file_idx in 0..6i64 {
+        let base = file_idx * 100;
+        let values: Vec<String> = (base + 1..=base + 100)
+            .map(|id| format!("({id}, {})", id % 10))
+            .collect();
+        control
+            .execute_sql(
+                &format!("INSERT INTO items VALUES {}", values.join(", ")),
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        control
+            .execute_sql("SELECT COUNT(*) FROM items", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(600)]]
+    );
+
+    // Phase A: Pause OPTIMIZE mid-flight during S3 data rewrite and prove that:
+    //  1) the global catalog_update write lock is NOT held during data compaction,
+    //  2) interactive short SELECT queries finish immediately while OPTIMIZE is paused,
+    //  3) concurrent Iceberg v3 DELETE also commits without waiting on OPTIMIZE.
+    let items_data_prefix = s3
+        .keys_with_prefix("warehouse/default/items")
+        .into_iter()
+        .find_map(|key| {
+            key.split_once("/data/")
+                .map(|(root, _)| format!("{root}/data/"))
+        })
+        .expect("items table data prefix");
+    let put = s3.pause_next("PUT", &items_data_prefix);
+    let opt_ctrl = control.clone();
+    let optimize_task = tokio::task::spawn_blocking(move || {
+        opt_ctrl.execute_sql("OPTIMIZE TABLE items WITH (DATA, FORCE)", Some(4))
+    });
+    put.wait().await;
+
+    assert!(
+        !control.is_catalog_update_locked_for_test(),
+        "OPTIMIZE must not hold catalog_update write lock during data rewrite"
+    );
+
+    // 20 concurrent short queries must complete immediately while OPTIMIZE is paused mid-flight.
+    let mut paused_latencies_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let c = control.clone();
+        let elapsed_ms = tokio::task::spawn_blocking(move || {
+            let started = fastant::Instant::now();
+            let res = c
+                .jobs
+                .execute(&c, "SELECT COUNT(*) FROM items", Some(1))
+                .unwrap();
+            assert_eq!(res.rows, vec![vec![json!(600)]]);
+            started.elapsed().as_secs_f64() * 1_000.0
+        })
+        .await
+        .unwrap();
+        paused_latencies_ms.push(elapsed_ms);
+    }
+
+    // Concurrent Iceberg v3 DELETE runs while OPTIMIZE is still paused mid-flight.
+    let del_ctrl = control.clone();
+    tokio::task::spawn_blocking(move || {
+        del_ctrl
+            .execute_sql("DELETE FROM items WHERE id <= 50", Some(4))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let after_del = {
+        let c = control.clone();
+        tokio::task::spawn_blocking(move || {
+            c.execute_sql("SELECT COUNT(*) FROM items", Some(1))
+                .unwrap()
+                .rows
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(after_del, vec![vec![json!(550)]]);
+
+    // Release paused OPTIMIZE: it must either rebase cleanly or report a clean CasConflict,
+    // never corrupting or losing the concurrent DELETE.
+    put.release.set();
+    match optimize_task.await.unwrap() {
+        Ok(_) => {}
+        Err(err) => assert_eq!(
+            err.code,
+            goose_ir::ErrorCode::CasConflict,
+            "unexpected OPTIMIZE error under concurrent DELETE: {err}"
+        ),
+    }
+    let post_phase_a = {
+        let c = control.clone();
+        tokio::task::spawn_blocking(move || {
+            c.execute_sql("SELECT COUNT(*) FROM items", Some(1))
+                .unwrap()
+                .rows
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(post_phase_a, vec![vec![json!(550)]]);
+
+    // Phase B: Sustained concurrent Iceberg v3 DML + OPTIMIZE + foreground interactive short
+    // queries through JobManager, verifying bounded p99 and exact post-workload row count.
+    let stop_writers = Arc::new(AtomicBool::new(false));
+    let dml_ctrl = control.clone();
+    let dml_stop = Arc::clone(&stop_writers);
+    let dml_handle = tokio::task::spawn_blocking(move || {
+        let mut deleted = 0usize;
+        for step in 0..10i64 {
+            if dml_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let target_id = 51 + step;
+            let sql = format!("DELETE FROM items WHERE id = {target_id}");
+            match dml_ctrl.jobs.execute(&dml_ctrl, &sql, Some(4)) {
+                Ok(_) => deleted += 1,
+                Err(err) => assert_eq!(
+                    err.code,
+                    goose_ir::ErrorCode::CasConflict,
+                    "unexpected DML error: {err}"
+                ),
+            }
+        }
+        deleted
+    });
+    let opt_ctrl2 = control.clone();
+    let opt_stop = Arc::clone(&stop_writers);
+    let opt_handle = tokio::task::spawn_blocking(move || {
+        let mut opts = goose_dataframe::context::OptimizeOptions {
+            data: true,
+            ..Default::default()
+        };
+        opts.data_config.force_rewrite_all = true;
+        for _ in 0..4 {
+            if opt_stop.load(Ordering::Acquire) {
+                break;
+            }
+            match opt_ctrl2.optimize_table("lake.default.items", &opts) {
+                Ok(_) => {}
+                Err(err) => assert_eq!(
+                    err.code,
+                    goose_ir::ErrorCode::CasConflict,
+                    "unexpected optimize_table error: {err}"
+                ),
+            }
+        }
+    });
+
+    let mut short_latencies_ms = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let c = control.clone();
+        let (count, ms) = tokio::task::spawn_blocking(move || {
+            let started = fastant::Instant::now();
+            let res = c
+                .jobs
+                .execute(&c, "SELECT COUNT(*) FROM items", Some(1))
+                .unwrap();
+            let count = res.rows[0][0].as_i64().unwrap();
+            (count, started.elapsed().as_secs_f64() * 1_000.0)
+        })
+        .await
+        .unwrap();
+        assert!(
+            (540..=550).contains(&count),
+            "unexpected concurrent row count {count}"
+        );
+        short_latencies_ms.push(ms);
+    }
+    stop_writers.store(true, Ordering::Release);
+    let deleted_in_phase_b = dml_handle.await.unwrap();
+    opt_handle.await.unwrap();
+
+    let final_count = {
+        let c = control.clone();
+        tokio::task::spawn_blocking(move || {
+            c.execute_sql("SELECT COUNT(*) FROM items", Some(1))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(final_count, 550 - deleted_in_phase_b as i64);
+
+    paused_latencies_ms.sort_by(f64::total_cmp);
+    short_latencies_ms.sort_by(f64::total_cmp);
+    let paused_p99 = paused_latencies_ms[(paused_latencies_ms.len() * 99) / 100];
+    let mixed_p99 = short_latencies_ms[(short_latencies_ms.len() * 99) / 100];
+    assert!(
+        paused_p99 < 1_000.0,
+        "paused-OPTIMIZE interactive short-query p99 too high: {paused_p99:.1} ms"
+    );
+    assert!(
+        mixed_p99 < 2_000.0,
+        "mixed-workload interactive short-query p99 too high: {mixed_p99:.1} ms"
+    );
+
+    shutdown.request_shutdown();
+    server.await.unwrap();
+}

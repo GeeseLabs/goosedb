@@ -39,6 +39,7 @@ use crate::ControlPlane;
 use crate::ProfileNodeDto;
 use crate::QueryExecutionResponse;
 use crate::RoutingMode;
+use crate::WorkloadClass;
 use crate::cluster::monotonic_now_ns;
 use crate::now_epoch_ms;
 use crate::planning::QueryPreview;
@@ -512,14 +513,19 @@ impl JobManager {
         if let Some((guard, (control, pins))) = reservation {
             let id = r.job_id.clone();
             let m = self.clone();
-            if let Err(err) = self.exec_pool.submit(Some(id.clone()), move || {
-                let _reservation = (guard, pins);
-                if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
-                    log::debug!("Job {id}: {e}");
-                }
-                drop(_reservation);
-                m.maybe_run_throttled_prune(&control);
-            }) {
+            let workload =
+                WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral);
+            if let Err(err) =
+                self.exec_pool
+                    .submit_with_class(Some(id.clone()), workload, move || {
+                        let _reservation = (guard, pins);
+                        if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
+                            log::debug!("Job {id}: {e}");
+                        }
+                        drop(_reservation);
+                        m.maybe_run_throttled_prune(&control);
+                    })
+            {
                 return Err(ControlError::transport(format!(
                     "Failed to spawn query execution worker: {err}"
                 ))
@@ -556,9 +562,11 @@ impl JobManager {
             .get(&record.job_id)
             .map(|a| (Some(a.flag.clone()), a.deadline))
             .unwrap_or((None, goose_vector::QueryDeadline::current()));
-        let _slot = self
-            .exec_pool
-            .acquire_sync_slot(flag.as_deref(), deadline)?;
+        let workload =
+            WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral);
+        let _slot =
+            self.exec_pool
+                .acquire_sync_slot_with_class(workload, flag.as_deref(), deadline)?;
         let res = self.run(control, &record.job_id, req, max_rows, false);
         drop(_slot);
         drop(_reservation);

@@ -14,6 +14,7 @@
 
 //! Bounded query execution thread pool and isolated control-plane cancel/IO pools.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -24,20 +25,87 @@ use parking_lot::Mutex;
 use super::CANCELLED;
 use super::StopReason;
 use crate::ControlError;
+use crate::WorkloadClass;
+use crate::cluster::monotonic_now_ns;
+
+/// Number of execution slots reserved exclusively for [`WorkloadClass::Interactive`] queries
+/// when total pool concurrency is at least `2`, preventing heavy batch/maintenance jobs from
+/// filling every worker slot and head-of-line blocking short interactive queries.
+pub(crate) fn interactive_reserved_slots(max_workers: usize) -> usize {
+    if max_workers >= 2 {
+        (max_workers / 4).max(1)
+    } else {
+        0
+    }
+}
+
+fn non_interactive_cap(max_workers: usize) -> usize {
+    max_workers.saturating_sub(interactive_reserved_slots(max_workers))
+}
 
 struct QueuedPoolTask {
     seq: u64,
     job_id: Option<String>,
+    class: WorkloadClass,
+    sched_tenant: goose_ir::TenantTag,
     run: Box<dyn FnOnce() + Send + 'static>,
 }
 
 struct QueryPoolQueue {
     next_seq: u64,
-    tasks: std::collections::VecDeque<QueuedPoolTask>,
+    tasks: Vec<QueuedPoolTask>,
+    clock: goose_ir::WfqClock,
     live_workers: usize,
     running_jobs: usize,
+    running_non_interactive: usize,
     sync_waiters: usize,
     closed: bool,
+}
+
+impl QueryPoolQueue {
+    fn can_run(&self, class: WorkloadClass, max_workers: usize) -> bool {
+        if self.running_jobs >= max_workers {
+            return false;
+        }
+        match class {
+            WorkloadClass::Interactive => true,
+            WorkloadClass::Batch | WorkloadClass::Maintain => {
+                self.running_non_interactive < non_interactive_cap(max_workers)
+            }
+        }
+    }
+
+    fn pop_next_eligible(&mut self, max_workers: usize) -> Option<QueuedPoolTask> {
+        let idx = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| self.can_run(task.class, max_workers))
+            .min_by_key(|(_, task)| {
+                (
+                    self.clock.vruntime(task.sched_tenant.id()),
+                    Reverse(task.sched_tenant.weight()),
+                    task.seq,
+                )
+            })
+            .map(|(i, _)| i)?;
+        Some(self.tasks.remove(idx))
+    }
+
+    fn runnable_demand(&self, max_workers: usize) -> usize {
+        let non_interactive_room =
+            non_interactive_cap(max_workers).saturating_sub(self.running_non_interactive);
+        let non_interactive_queued = self
+            .tasks
+            .iter()
+            .filter(|task| task.class != WorkloadClass::Interactive)
+            .count();
+        let interactive_queued = self.tasks.len().saturating_sub(non_interactive_queued);
+        let runnable_queued = non_interactive_queued
+            .min(non_interactive_room)
+            .saturating_add(interactive_queued);
+        self.running_jobs.saturating_add(runnable_queued)
+    }
 }
 
 struct QueryPoolState {
@@ -53,12 +121,21 @@ pub(super) struct QueryExecutionPool {
 
 pub(super) struct SyncExecSlotGuard {
     state: Arc<QueryPoolState>,
+    class: WorkloadClass,
+    sched_tenant: goose_ir::TenantTag,
+    started_ns: u64,
 }
 
 impl Drop for SyncExecSlotGuard {
     fn drop(&mut self) {
+        let elapsed_ms = (monotonic_now_ns().saturating_sub(self.started_ns) / 1_000_000).max(1);
         let mut q = self.state.queue.lock();
         q.running_jobs = q.running_jobs.saturating_sub(1);
+        if self.class != WorkloadClass::Interactive {
+            q.running_non_interactive = q.running_non_interactive.saturating_sub(1);
+        }
+        q.clock.charge(&self.sched_tenant, elapsed_ms);
+        q.clock.deactivate(&self.sched_tenant);
         self.state.wake.notify_all();
     }
 }
@@ -75,9 +152,11 @@ impl QueryExecutionPool {
                 max_workers: max_workers.max(1),
                 queue: Mutex::new(QueryPoolQueue {
                     next_seq: 0,
-                    tasks: std::collections::VecDeque::new(),
+                    tasks: Vec::new(),
+                    clock: goose_ir::WfqClock::new(1_000),
                     live_workers: 0,
                     running_jobs: 0,
+                    running_non_interactive: 0,
                     sync_waiters: 0,
                     closed: false,
                 }),
@@ -91,15 +170,28 @@ impl QueryExecutionPool {
         job_id: Option<String>,
         task: impl FnOnce() + Send + 'static,
     ) -> Result<(), std::io::Error> {
+        self.submit_with_class(job_id, WorkloadClass::Interactive, task)
+    }
+
+    pub(super) fn submit_with_class(
+        &self,
+        job_id: Option<String>,
+        class: WorkloadClass,
+        task: impl FnOnce() + Send + 'static,
+    ) -> Result<(), std::io::Error> {
+        let sched_tenant = class.scheduling_tenant(&goose_ir::TenantTag::current());
         let mut q = self.state.queue.lock();
         q.next_seq = q.next_seq.wrapping_add(1);
         let seq = q.next_seq;
-        q.tasks.push_back(QueuedPoolTask {
+        q.clock.activate(&sched_tenant);
+        q.tasks.push(QueuedPoolTask {
             seq,
             job_id,
+            class,
+            sched_tenant,
             run: Box::new(task),
         });
-        let demand = q.tasks.len().saturating_add(q.running_jobs);
+        let demand = q.runnable_demand(self.state.max_workers);
         let should_spawn = q.live_workers < self.state.max_workers && demand > q.live_workers;
         if should_spawn {
             q.live_workers += 1;
@@ -118,7 +210,10 @@ impl QueryExecutionPool {
                             .tasks
                             .iter()
                             .rposition(|entry| entry.seq == seq)
-                            .and_then(|pos| q.tasks.remove(pos));
+                            .map(|pos| q.tasks.remove(pos));
+                        if let Some(ref task) = removed {
+                            q.clock.deactivate(&task.sched_tenant);
+                        }
                         self.state.wake.notify_all();
                         Some(removed)
                     } else {
@@ -133,7 +228,7 @@ impl QueryExecutionPool {
                 }
             }
         } else {
-            self.state.wake.notify_one();
+            self.state.wake.notify_all();
         }
         Ok(())
     }
@@ -146,7 +241,8 @@ impl QueryExecutionPool {
             .tasks
             .iter()
             .position(|entry| entry.job_id.as_deref() == Some(job_id))?;
-        let removed = q.tasks.remove(pos)?;
+        let removed = q.tasks.remove(pos);
+        q.clock.deactivate(&removed.sched_tenant);
         self.state.wake.notify_all();
         Some(removed.run)
     }
@@ -155,13 +251,16 @@ impl QueryExecutionPool {
         self.state.wake.notify_all();
     }
 
-    pub(super) fn acquire_sync_slot(
+    pub(super) fn acquire_sync_slot_with_class(
         &self,
+        class: WorkloadClass,
         flag: Option<&AtomicBool>,
         deadline: goose_vector::QueryDeadline,
     ) -> exn::Result<SyncExecSlotGuard, ControlError> {
+        let sched_tenant = class.scheduling_tenant(&goose_ir::TenantTag::current());
         let mut q = self.state.queue.lock();
         q.sync_waiters = q.sync_waiters.saturating_add(1);
+        q.clock.activate(&sched_tenant);
         let result = loop {
             if flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                 break Err(ControlError::cancelled(CANCELLED).into());
@@ -169,10 +268,16 @@ impl QueryExecutionPool {
             if deadline.remaining_ms() == Some(0) {
                 break Err(StopReason::Timeout.error().into());
             }
-            if q.running_jobs < self.state.max_workers {
+            if q.can_run(class, self.state.max_workers) {
                 q.running_jobs += 1;
+                if class != WorkloadClass::Interactive {
+                    q.running_non_interactive += 1;
+                }
                 break Ok(SyncExecSlotGuard {
                     state: Arc::clone(&self.state),
+                    class,
+                    sched_tenant: sched_tenant.clone(),
+                    started_ns: monotonic_now_ns(),
                 });
             }
             let wait = deadline
@@ -183,6 +288,9 @@ impl QueryExecutionPool {
             self.state.wake.wait_for(&mut q, wait);
         };
         q.sync_waiters = q.sync_waiters.saturating_sub(1);
+        if result.is_err() {
+            q.clock.deactivate(&sched_tenant);
+        }
         result
     }
 
@@ -191,11 +299,12 @@ impl QueryExecutionPool {
             let task = {
                 let mut q = state.queue.lock();
                 loop {
-                    if q.running_jobs < state.max_workers
-                        && let Some(task) = q.tasks.pop_front()
-                    {
+                    if let Some(task) = q.pop_next_eligible(state.max_workers) {
                         q.running_jobs += 1;
-                        break Some(task.run);
+                        if task.class != WorkloadClass::Interactive {
+                            q.running_non_interactive += 1;
+                        }
+                        break Some(task);
                     }
                     if q.closed && q.tasks.is_empty() {
                         q.live_workers = q.live_workers.saturating_sub(1);
@@ -211,9 +320,18 @@ impl QueryExecutionPool {
             let Some(task) = task else {
                 return;
             };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            let started_ns = monotonic_now_ns();
+            let class = task.class;
+            let sched_tenant = task.sched_tenant;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task.run));
+            let elapsed_ms = (monotonic_now_ns().saturating_sub(started_ns) / 1_000_000).max(1);
             let mut q = state.queue.lock();
             q.running_jobs = q.running_jobs.saturating_sub(1);
+            if class != WorkloadClass::Interactive {
+                q.running_non_interactive = q.running_non_interactive.saturating_sub(1);
+            }
+            q.clock.charge(&sched_tenant, elapsed_ms);
+            q.clock.deactivate(&sched_tenant);
             state.wake.notify_all();
         }
     }
