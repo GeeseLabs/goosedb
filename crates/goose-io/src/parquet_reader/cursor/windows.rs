@@ -127,10 +127,15 @@ impl ParquetMorselCursor {
                         dt,
                     )?,
                 )
-            } else if let Some(chunk) = self.sparse_payload_fetched.get(&col) {
+            } else if let Some(chunk) = self
+                .sparse_payload_fetched
+                .get(&col)
+                .cloned()
+                .or_else(|| self.get_prefetched_sparse_chunk(col))
+            {
                 // Reuse the dictionary and selected page runs across output windows.
                 PayloadColumn::Native {
-                    chunk: chunk.clone(),
+                    chunk,
                     rows: 1,
                     block: None,
                 }

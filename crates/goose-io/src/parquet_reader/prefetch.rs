@@ -155,6 +155,14 @@ pub(crate) const SPARSE_ROW_FACTOR: usize = 16;
 
 pub(crate) const SPARSE_PASS_RATE: f64 = 1.0 / SPARSE_ROW_FACTOR as f64;
 
+/// Surviving page byte ranges and row spans for a `PageIndex`-pruned column prefetched
+/// asynchronously inside [`MorselPrefetchHub`].
+#[derive(Debug, Clone)]
+pub struct SparsePrefetchColumn {
+    pub ranges: Vec<ByteRange>,
+    pub rows: Vec<std::ops::Range<usize>>,
+}
+
 /// Prefetch plan for one unique `(file, row_group)` unit shared by 1 or more sub-RG morsels.
 ///
 /// Planning estimates selectivity from static statistics. Columns it withholds are kept in
@@ -165,7 +173,8 @@ pub struct RgPrefetchPlan {
     pub file_key: String,
     pub file_len: u64,
     /// Deduplicated `(col_idx, byte_start, byte_len)` column chunks to prefetch in one coalesced
-    /// batch.
+    /// batch. When a slot also carries a `SparsePrefetchColumn` entry in the hub, `byte_len` is
+    /// the sum of that column's sparse page lengths.
     pub cols: Vec<(usize, u64, usize)>,
     /// Number of `ParquetMorsel`s referencing this RG slot.
     pub morsel_count: usize,
@@ -185,38 +194,6 @@ pub struct RgPrefetchPlan {
 }
 
 impl RgPrefetchPlan {
-    pub(crate) fn from_column_indices(
-        file_key: String,
-        file_len: u64,
-        rg_meta: &parquet::file::metadata::RowGroupMetaData,
-        col_indices: impl IntoIterator<Item = usize>,
-        morsel_count: usize,
-    ) -> exn::Result<Self, IoError> {
-        Ok(Self {
-            file_key,
-            file_len,
-            cols: Self::column_ranges(rg_meta, col_indices)?,
-            morsel_count,
-            ..Self::default()
-        })
-    }
-
-    pub(crate) fn column_ranges(
-        rg_meta: &parquet::file::metadata::RowGroupMetaData,
-        col_indices: impl IntoIterator<Item = usize>,
-    ) -> exn::Result<Vec<(usize, u64, usize)>, IoError> {
-        col_indices
-            .into_iter()
-            .map(|ci| {
-                let (start, len) = rg_meta.column(ci).byte_range();
-                let len = usize::try_from(len).map_err(|_| {
-                    IoError::data_corruption("Parquet column chunk exceeds addressable size")
-                })?;
-                Ok((ci, start, len))
-            })
-            .collect()
-    }
-
     fn may_fetch(&self) -> bool {
         !(self.cols.is_empty()
             && self.deferred_cols.is_empty()
@@ -382,6 +359,10 @@ pub(crate) mod test_internal {
         pub(super) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
         pub(super) opts: super::ObjectStoreScanOptions,
         pub plans: Vec<super::RgPrefetchPlan>,
+        pub(super) sparse_pages: std::collections::HashMap<
+            usize,
+            std::collections::HashMap<usize, super::SparsePrefetchColumn>,
+        >,
         pub planned_bytes: std::sync::atomic::AtomicU64,
         pub full_planned_bytes: std::sync::atomic::AtomicU64,
         pub(super) slots: Vec<super::RgSlot>,
@@ -674,10 +655,18 @@ impl MorselPrefetchHubInner {
         // Demand reads use the same per-scan & global I/O caps without waiting for the lookahead
         // window.
         let _scan_permit = self.io_sem.acquire(1).await;
-        let ranges: Vec<_> = cols
-            .iter()
-            .map(|&(_, start, len)| ByteRange::new(start, len))
-            .collect();
+        let slot_sparse = self.sparse_pages.get(&slot_id);
+        let mut ranges = Vec::with_capacity(cols.len());
+        let mut entries = Vec::with_capacity(cols.len());
+        for &(col, start, len) in cols {
+            if let Some(sparse) = slot_sparse.and_then(|m| m.get(&col)) {
+                ranges.extend_from_slice(&sparse.ranges);
+                entries.push((col, start, Some(sparse)));
+            } else {
+                ranges.push(ByteRange::new(start, len));
+                entries.push((col, start, None));
+            }
+        }
         if ranges
             .iter()
             .any(|range| range.end().is_none_or(|end| end > plan.file_len))
@@ -705,25 +694,36 @@ impl MorselPrefetchHubInner {
                 resident_bytes,
             ))
         });
-        Ok(cols
-            .iter()
-            .zip(buffers)
-            .map(|(&(col, start, _), bytes)| {
-                let bytes = if charge.is_some() || resident.is_some() {
-                    bytes::Bytes::from_owner(PrefetchedBytes {
-                        data: bytes,
-                        _charge: charge.clone(),
-                        _resident: resident.clone(),
-                    })
-                } else {
-                    bytes
-                };
-                (
-                    col,
-                    ColumnChunkSlice::from_bytes(bytes, start, plan.file_len),
-                )
-            })
-            .collect())
+        let wrap = |bytes: bytes::Bytes| {
+            if charge.is_some() || resident.is_some() {
+                bytes::Bytes::from_owner(PrefetchedBytes {
+                    data: bytes,
+                    _charge: charge.clone(),
+                    _resident: resident.clone(),
+                })
+            } else {
+                bytes
+            }
+        };
+        let mut buffers = buffers.into_iter();
+        let mut chunks = HashMap::with_capacity(entries.len());
+        for (col, start, sparse) in entries {
+            let slice = match sparse {
+                Some(sparse) => {
+                    let page_bufs: Vec<bytes::Bytes> =
+                        buffers.by_ref().take(sparse.ranges.len()).collect();
+                    let data = wrap(super::morsel::join_page_bytes(page_bufs)?);
+                    ColumnChunkSlice::from_bytes(data, 0, plan.file_len)
+                        .with_indexed_rows(sparse.rows.clone())
+                }
+                None => {
+                    let bytes = wrap(buffers.next().expect("validated range batch"));
+                    ColumnChunkSlice::from_bytes(bytes, start, plan.file_len)
+                }
+            };
+            chunks.insert(col, slice);
+        }
+        Ok(chunks)
     }
 
     fn try_slot_locked(
@@ -830,13 +830,32 @@ impl MorselPrefetchHub {
         opts: ObjectStoreScanOptions,
         plans: Vec<RgPrefetchPlan>,
     ) -> Arc<Self> {
-        Self::with_global_io_sem(store, opts, plans, global_io_semaphore())
+        Self::new_deferred_with_sparse(store, opts, plans, HashMap::new())
+    }
+
+    pub(crate) fn new_deferred_with_sparse(
+        store: Arc<dyn ObjectStore>,
+        opts: ObjectStoreScanOptions,
+        plans: Vec<RgPrefetchPlan>,
+        sparse_pages: HashMap<usize, HashMap<usize, SparsePrefetchColumn>>,
+    ) -> Arc<Self> {
+        Self::with_global_io_sem_and_sparse(store, opts, plans, sparse_pages, global_io_semaphore())
     }
 
     pub(crate) fn with_global_io_sem(
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
         plans: Vec<RgPrefetchPlan>,
+        global_io_sem: Arc<Semaphore>,
+    ) -> Arc<Self> {
+        Self::with_global_io_sem_and_sparse(store, opts, plans, HashMap::new(), global_io_sem)
+    }
+
+    fn with_global_io_sem_and_sparse(
+        store: Arc<dyn ObjectStore>,
+        opts: ObjectStoreScanOptions,
+        plans: Vec<RgPrefetchPlan>,
+        sparse_pages: HashMap<usize, HashMap<usize, SparsePrefetchColumn>>,
         global_io_sem: Arc<Semaphore>,
     ) -> Arc<Self> {
         let slots: Vec<RgSlot> = plans.iter().map(|p| RgSlot::new(p.morsel_count)).collect();
@@ -864,6 +883,7 @@ impl MorselPrefetchHub {
             planned_bytes: AtomicU64::new(0),
             full_planned_bytes: AtomicU64::new(0),
             plans,
+            sparse_pages,
             slots,
             cancelled: AtomicBool::new(false),
             speculative_stopped: AtomicBool::new(false),

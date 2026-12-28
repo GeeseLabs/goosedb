@@ -290,3 +290,500 @@ fn mixed_sequential_and_indexed_fallback_preserves_row_alignment() {
         assert_eq!(pairs, expected);
     }
 }
+
+fn write_multi_rg_page_indexed_parquet(
+    path: &std::path::Path,
+    num_rgs: usize,
+    rows_per_page: usize,
+    pages_per_rg: usize,
+) {
+    use parquet::basic::Compression;
+    use parquet::basic::ZstdLevel;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::ByteArrayType;
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(
+        parse_message_type(
+            "message root {
+                REQUIRED INT64 k;
+                REQUIRED BYTE_ARRAY pad_a (UTF8);
+                REQUIRED INT64 val;
+                REQUIRED BYTE_ARRAY pad_b (UTF8);
+                REQUIRED BYTE_ARRAY tag (UTF8);
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(rows_per_page)
+            .set_write_batch_size(rows_per_page)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("k"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("val"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("pad_a"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("pad_b"), false)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("tag"), true)
+            .build(),
+    );
+    let mut writer =
+        SerializedFileWriter::new(std::fs::File::create(path).unwrap(), schema, props).unwrap();
+    let rg_rows = rows_per_page * pages_per_rg;
+    let dict_tags = ["alpha", "beta", "gamma", "delta"];
+    for rg_idx in 0..num_rgs {
+        let mut rg = writer.next_row_group().unwrap();
+        let ks: Vec<i64> = (0..rg_rows as i64).collect();
+        let pad_a: Vec<ByteArray> = (0..rg_rows)
+            .map(|r| ByteArray::from(format!("pad_a_{rg_idx:04}_{r:05}_xxxxxxxxxxxxxxxx").as_str()))
+            .collect();
+        let vals: Vec<i64> = (0..rg_rows)
+            .map(|r| (rg_idx as i64) * 10_000 + r as i64)
+            .collect();
+        let pad_b: Vec<ByteArray> = (0..rg_rows)
+            .map(|r| ByteArray::from(format!("pad_b_{rg_idx:04}_{r:05}_yyyyyyyyyyyyyyyy").as_str()))
+            .collect();
+        let tags: Vec<ByteArray> = (0..rg_rows)
+            .map(|r| ByteArray::from(dict_tags[(rg_idx + r) % dict_tags.len()]))
+            .collect();
+
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<Int64Type>()
+            .write_batch(&ks, None, None)
+            .unwrap();
+        c0.close().unwrap();
+
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<ByteArrayType>()
+            .write_batch(&pad_a, None, None)
+            .unwrap();
+        c1.close().unwrap();
+
+        let mut c2 = rg.next_column().unwrap().unwrap();
+        c2.typed::<Int64Type>()
+            .write_batch(&vals, None, None)
+            .unwrap();
+        c2.close().unwrap();
+
+        let mut c3 = rg.next_column().unwrap().unwrap();
+        c3.typed::<ByteArrayType>()
+            .write_batch(&pad_b, None, None)
+            .unwrap();
+        c3.close().unwrap();
+
+        let mut c4 = rg.next_column().unwrap().unwrap();
+        c4.typed::<ByteArrayType>()
+            .write_batch(&tags, None, None)
+            .unwrap();
+        c4.close().unwrap();
+
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+struct CountingDelayedStore {
+    data: bytes::Bytes,
+    first_pair_sem: Option<parking_lot::Mutex<Arc<asyncband::semaphore::Semaphore>>>,
+    metadata_gets: std::sync::atomic::AtomicUsize,
+    data_gets: std::sync::atomic::AtomicUsize,
+    data_bytes: std::sync::atomic::AtomicU64,
+    inflight_data: std::sync::atomic::AtomicUsize,
+    peak_inflight_data: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingDelayedStore {
+    fn new(data: Vec<u8>, require_concurrent_pair: bool) -> Self {
+        Self {
+            data: bytes::Bytes::from(data),
+            first_pair_sem: require_concurrent_pair.then(|| {
+                parking_lot::Mutex::new(Arc::new(asyncband::semaphore::Semaphore::new(0)))
+            }),
+            metadata_gets: std::sync::atomic::AtomicUsize::new(0),
+            data_gets: std::sync::atomic::AtomicUsize::new(0),
+            data_bytes: std::sync::atomic::AtomicU64::new(0),
+            inflight_data: std::sync::atomic::AtomicUsize::new(0),
+            peak_inflight_data: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.metadata_gets.store(0, Ordering::SeqCst);
+        self.data_gets.store(0, Ordering::SeqCst);
+        self.data_bytes.store(0, Ordering::SeqCst);
+        self.inflight_data.store(0, Ordering::SeqCst);
+        self.peak_inflight_data.store(0, Ordering::SeqCst);
+        if let Some(sem) = &self.first_pair_sem {
+            *sem.lock() = Arc::new(asyncband::semaphore::Semaphore::new(0));
+        }
+    }
+}
+
+impl goose_io::ObjectStore for CountingDelayedStore {
+    fn file_len<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<u64, goose_io::IoError>> {
+        let len = self.data.len() as u64;
+        Box::pin(async move { Ok(len) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<bytes::Bytes, goose_io::IoError>> {
+        self.get_with_hint(key, start, len, goose_io::CacheHint::ScanColumn)
+    }
+
+    fn get_with_hint<'a>(
+        &'a self,
+        _key: &'a str,
+        start: u64,
+        len: usize,
+        hint: goose_io::CacheHint,
+    ) -> goose_io::object_store::BoxFuture<'a, exn::Result<bytes::Bytes, goose_io::IoError>> {
+        use std::sync::atomic::Ordering;
+        let data = self.data.clone();
+        let sem = self.first_pair_sem.as_ref().map(|m| Arc::clone(&m.lock()));
+        Box::pin(async move {
+            let s = start as usize;
+            let e = s + len;
+            match hint {
+                goose_io::CacheHint::HotMetadata => {
+                    self.metadata_gets.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {
+                    let seq = self.data_gets.fetch_add(1, Ordering::SeqCst);
+                    self.data_bytes.fetch_add(len as u64, Ordering::SeqCst);
+                    let cur = self.inflight_data.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak_inflight_data.fetch_max(cur, Ordering::SeqCst);
+                    if let Some(sem) = sem {
+                        if seq == 0 {
+                            sem.acquire(1).await.forget();
+                        } else if seq == 1 {
+                            sem.release(1);
+                        }
+                    }
+                    self.inflight_data.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Ok(data.slice(s..e))
+        })
+    }
+}
+
+fn drain_table_scan(
+    table: &goose_io::ParquetTableSource,
+    projection: Option<&[usize]>,
+    filters: &[goose_ir::Expr],
+    morsel_size: usize,
+    batch_size: usize,
+    max_window_bytes: usize,
+) -> Vec<(i64, i64, String)> {
+    use goose_ir::ScalarValue;
+    use goose_vector::MorselPoll;
+    use goose_vector::TableSource;
+
+    let (morsels, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            projection,
+            filters,
+            morsel_size,
+        ))
+        .unwrap();
+    table.arm_morsels(&morsels);
+    let mut rows = Vec::new();
+    for m in &morsels {
+        let mut cursor = table
+            .open_morsel_cursor(m, batch_size, max_window_bytes)
+            .unwrap()
+            .unwrap();
+        loop {
+            match cursor.poll_next_batch().unwrap() {
+                MorselPoll::Batch(batch) => {
+                    let batch = batch.compact();
+                    for r in 0..batch.num_rows {
+                        let ScalarValue::Int64(k) = batch.column(0).get_scalar(r) else {
+                            panic!("expected k Int64");
+                        };
+                        let ScalarValue::Int64(v) = batch.column(1).get_scalar(r) else {
+                            panic!("expected val Int64");
+                        };
+                        let ScalarValue::Utf8(tag) = batch.column(2).get_scalar(r) else {
+                            panic!("expected tag Utf8");
+                        };
+                        rows.push((k, v, tag));
+                    }
+                }
+                MorselPoll::PendingIo { .. } => std::thread::yield_now(),
+                MorselPoll::Done => break,
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn async_prefetch_coalesced_matches_naive_serial_with_page_index_and_daemon_cache() {
+    use goose_io::ObjectStore;
+    use goose_io::ObjectStoreScanMode;
+    use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parity_page_index.parquet");
+    write_multi_rg_page_indexed_parquet(&path, 40, 20, 8);
+    let raw = std::fs::read(&path).unwrap();
+
+    let open_table = |mode: ObjectStoreScanMode, max_prefetch_bytes: usize| {
+        let mut table = ParquetTableSource::open("parity_pi", vec![path.clone()]).unwrap();
+        let store = Arc::new(CountingDelayedStore::new(raw.clone(), false));
+        for file in table.files_mut() {
+            *file.tail_bytes_mut() = None;
+        }
+        *table.object_store_mut() = Some(store as Arc<dyn ObjectStore>);
+        *table.object_store_opts_mut() = ObjectStoreScanOptions {
+            mode,
+            io_concurrency: 8,
+            prefetch_morsels: 16,
+            max_prefetch_bytes,
+            ..Default::default()
+        };
+        table
+    };
+
+    let async_table = open_table(ObjectStoreScanMode::AsyncPrefetchCoalesced, 16 << 20);
+    let serial_table = open_table(ObjectStoreScanMode::NaiveSerial, 16 << 20);
+    let proj = [0usize, 2, 4];
+
+    // Sequential queries on the SAME `async_table` simulate `goose serve` daemon reusing
+    // `cf.index_cache`:
+    // 1. Unselective bailout (populates `bounds[k]` for RGs 0..16, leaves `data_pages` empty).
+    // 2. Dense partial page pruning (7/8 pages survive -> whole-chunk hub prefetch, non-empty
+    //    cache).
+    // 3. Sparse page pruning (2/8 pages survive -> sparse-page hub prefetch, dict-encoded tag).
+    // 4. Disjoint multi-run page pruning (`k IN (10, 130)` -> multiple morsel runs per RG).
+    // 5. Multi-window tight `max_window_bytes` over both dense and sparse page pruning.
+    // 6. Warm daemon repeats of dense and sparse queries.
+    let queries: Vec<(Vec<Expr>, usize, usize)> = vec![
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(0)))],
+            160,
+            usize::MAX,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(20)))],
+            160,
+            usize::MAX,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(120)))],
+            160,
+            usize::MAX,
+        ),
+        (
+            vec![Expr::InList {
+                expr: Box::new(col("k")),
+                list: vec![
+                    Expr::Literal(ScalarValue::Int64(10)),
+                    Expr::Literal(ScalarValue::Int64(130)),
+                ],
+                negated: false,
+            }],
+            64,
+            usize::MAX,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(20)))],
+            64,
+            512,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(120)))],
+            64,
+            512,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(20)))],
+            160,
+            usize::MAX,
+        ),
+        (
+            vec![col("k").gte(Expr::Literal(ScalarValue::Int64(120)))],
+            160,
+            usize::MAX,
+        ),
+    ];
+
+    for (idx, (filters, morsel_size, max_window_bytes)) in queries.iter().enumerate() {
+        let got = drain_table_scan(
+            &async_table,
+            Some(&proj),
+            filters,
+            *morsel_size,
+            32,
+            *max_window_bytes,
+        );
+        let expected = drain_table_scan(
+            &serial_table,
+            Some(&proj),
+            filters,
+            *morsel_size,
+            32,
+            *max_window_bytes,
+        );
+        assert_eq!(got, expected, "parity mismatch on query #{idx}");
+    }
+
+    // Tight metadata prefetch budget forces multi-wave bulk prefetch without losing parity.
+    let tight_budget_table = open_table(ObjectStoreScanMode::AsyncPrefetchCoalesced, 4096);
+    let tight_filters = vec![col("k").gte(Expr::Literal(ScalarValue::Int64(120)))];
+    let got_tight = drain_table_scan(
+        &tight_budget_table,
+        Some(&proj),
+        &tight_filters,
+        160,
+        32,
+        usize::MAX,
+    );
+    let exp_tight = drain_table_scan(
+        &serial_table,
+        Some(&proj),
+        &tight_filters,
+        160,
+        32,
+        usize::MAX,
+    );
+    assert_eq!(got_tight, exp_tight);
+}
+
+#[test]
+fn cold_s3_page_index_coalesces_metadata_waves_and_keeps_async_hub_active() {
+    use std::sync::atomic::Ordering;
+
+    use goose_io::ObjectStore;
+    use goose_io::ObjectStoreScanMode;
+    use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use goose_ir::col;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rtt_bound_page_index.parquet");
+    let num_rgs = 48usize;
+    let rows_per_page = 40usize;
+    let pages_per_rg = 8usize;
+    write_multi_rg_page_indexed_parquet(&path, num_rgs, rows_per_page, pages_per_rg);
+    let raw = std::fs::read(&path).unwrap();
+
+    let store = Arc::new(CountingDelayedStore::new(raw, true));
+    let mut table = ParquetTableSource::open("rtt_pi", vec![path]).unwrap();
+    for file in table.files_mut() {
+        *file.tail_bytes_mut() = None;
+    }
+    *table.object_store_mut() = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+    *table.object_store_opts_mut() = ObjectStoreScanOptions {
+        mode: ObjectStoreScanMode::AsyncPrefetchCoalesced,
+        io_concurrency: 8,
+        prefetch_morsels: 16,
+        max_prefetch_bytes: 16 << 20,
+        ..Default::default()
+    };
+    let proj = [0usize, 2, 4];
+
+    // Query 1: unselective predicate bails out after 16 RGs (1 coalesced probe wave).
+    store.reset();
+    let q1 = drain_table_scan(
+        &table,
+        Some(&proj),
+        &[col("k").gte(Expr::Literal(ScalarValue::Int64(0)))],
+        320,
+        64,
+        usize::MAX,
+    );
+    assert_eq!(q1.len(), num_rgs * rows_per_page * pages_per_rg);
+    let q1_meta_gets = store.metadata_gets.load(Ordering::SeqCst);
+    assert!(
+        q1_meta_gets <= 4,
+        "expected <= 4 coalesced metadata GETs on bailout probe wave, got {q1_meta_gets}"
+    );
+
+    // Query 2: dense partial page pruning (`pages.is_some()` on all 48 RGs) AFTER Query 1
+    // already populated `index_cache` for RGs 0..16 (daemon mode!). Must coalesce missing
+    // metadata into <= 8 GETs (not 96+ serial GETs) AND run `MorselPrefetchHub` concurrently.
+    store.reset();
+    let q2 = drain_table_scan(
+        &table,
+        Some(&proj),
+        &[col("k").gte(Expr::Literal(ScalarValue::Int64(40)))],
+        320,
+        64,
+        usize::MAX,
+    );
+    assert_eq!(q2.len(), num_rgs * rows_per_page * (pages_per_rg - 1));
+    let q2_meta_gets = store.metadata_gets.load(Ordering::SeqCst);
+    let q2_peak_inflight = store.peak_inflight_data.load(Ordering::SeqCst);
+    let q2_data_bytes = store.data_bytes.load(Ordering::SeqCst);
+    assert!(
+        q2_meta_gets <= 8,
+        "daemon non-empty index_cache regressed to {q2_meta_gets} metadata GETs for {num_rgs} RGs"
+    );
+    assert!(
+        q2_peak_inflight >= 2,
+        "expected MorselPrefetchHub async overlap (>= 2 in-flight data GETs) when pages.is_some(), got {q2_peak_inflight}"
+    );
+
+    // Query 3: warm daemon repeat of Query 2 hits `index_cache` 100% with 0 metadata GETs.
+    store.reset();
+    let q3 = drain_table_scan(
+        &table,
+        Some(&proj),
+        &[col("k").gte(Expr::Literal(ScalarValue::Int64(40)))],
+        320,
+        64,
+        usize::MAX,
+    );
+    assert_eq!(q3, q2);
+    assert_eq!(
+        store.metadata_gets.load(Ordering::SeqCst),
+        0,
+        "warm index_cache should issue 0 metadata GETs"
+    );
+
+    // Query 4: sparse page pruning (1/8 pages survive -> sparse hub prefetch) stays async
+    // and transfers strictly fewer wire bytes than dense prefetch.
+    store.reset();
+    let q4 = drain_table_scan(
+        &table,
+        Some(&proj),
+        &[col("k").gte(Expr::Literal(ScalarValue::Int64(280)))],
+        320,
+        64,
+        usize::MAX,
+    );
+    assert_eq!(q4.len(), num_rgs * rows_per_page);
+    let q4_peak_inflight = store.peak_inflight_data.load(Ordering::SeqCst);
+    let q4_data_bytes = store.data_bytes.load(Ordering::SeqCst);
+    assert!(
+        q4_peak_inflight >= 2,
+        "expected async MorselPrefetchHub overlap on sparse page prefetch, got {q4_peak_inflight}"
+    );
+    assert!(
+        q4_data_bytes < q2_data_bytes,
+        "expected sparse hub prefetch ({q4_data_bytes} B) < dense ({q2_data_bytes} B)"
+    );
+}

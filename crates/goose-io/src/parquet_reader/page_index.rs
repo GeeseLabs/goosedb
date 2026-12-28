@@ -77,6 +77,24 @@ impl PageIndexCache {
         self.0.is_empty()
     }
 
+    pub(crate) fn collect_missing_ranges(
+        &self,
+        file: &IndexFile<'_>,
+        rg_idx: usize,
+        predicates: &[(usize, Vec<EarlyPredicate>)],
+        projection: &[usize],
+        probe: &PageIndexProbeState,
+        out: &mut Vec<ByteRange>,
+    ) {
+        let index = goose_parquet::pruning::IndexFile {
+            metadata: file.metadata,
+            file_schema: file.leaf_schema.unwrap_or(file.file_schema),
+            file_size: file.file_size,
+        };
+        self.0
+            .collect_missing_ranges(&index, rg_idx, predicates, projection, probe, out);
+    }
+
     pub fn plan(
         &self,
         file: &IndexFile<'_>,
@@ -217,38 +235,109 @@ async fn read_ranges_hot(
     Ok(output)
 }
 
+/// Maximum gap bridged between adjacent metadata index blocks (e.g., skipping
+/// unprojected columns' ~200 B `ColumnIndex`/`OffsetIndex` entries in the Parquet
+/// page-index section) without pulling in multi-megabyte data pages.
+const MAX_METADATA_GAP_BYTES: usize = 16 * 1024;
+
 impl IndexFile<'_> {
-    /// Fetch one bounded wave of surviving groups. Gaps can contain data
-    /// pages or disabled indexes, so only merge touching metadata ranges.
-    pub(super) fn prefetch_regions(
+    /// Prefetches the longest prefix of `groups` whose coalesced metadata spans fit
+    /// within `budget`, returning the exclusive end row-group index covered by this wave.
+    /// Gaps up to `MAX_METADATA_GAP_BYTES` (bounded by `options.max_gap_bytes`) are
+    /// coalesced so contiguous page-index sections collapse into a handful of range GETs
+    /// instead of thousands of tiny per-column requests.
+    pub(super) fn prefetch_wave(
         &mut self,
         store: &Arc<dyn ObjectStore>,
-        ranges: &[ByteRange],
+        wave_start: usize,
+        scan_end: usize,
+        groups: &[(usize, Vec<ByteRange>)],
         mut options: CoalesceOptions,
-        mut budget: usize,
-    ) -> exn::Result<(), IoError> {
+        budget: usize,
+    ) -> exn::Result<usize, IoError> {
         self.regions.clear();
-        options.max_gap_bytes = 0;
+        if groups.is_empty() {
+            return Ok(scan_end);
+        }
+        options.max_gap_bytes = options.max_gap_bytes.min(MAX_METADATA_GAP_BYTES);
         let tail_start = self
             .file_size
             .saturating_sub(self.tail_bytes.map_or(0, |t| t.len() as u64));
-        let missing = ranges
-            .iter()
-            .copied()
-            .filter(|r| r.start < tail_start)
-            .collect::<Vec<_>>();
-        let (spans, _, _) = plan_coalesced_spans(&missing, options)?;
-        let requests = spans
-            .into_iter()
-            .filter_map(|span| {
+
+        let plan_prefix = |count: usize| -> exn::Result<(Vec<ByteRange>, usize), IoError> {
+            let missing: Vec<ByteRange> = groups[..count]
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter().copied())
+                .filter(|r| r.start < tail_start)
+                .collect();
+            if missing.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            let (spans, _, _) = plan_coalesced_spans(&missing, options)?;
+            let mut reqs = Vec::with_capacity(spans.len());
+            let mut total = 0usize;
+            for span in spans {
                 if span.end > self.file_size {
-                    return None;
+                    continue;
                 }
-                let len = usize::try_from(span.end - span.start).ok()?;
-                budget = budget.checked_sub(len)?;
-                Some(ByteRange::new(span.start, len))
-            })
-            .collect::<Vec<_>>();
+                let Ok(len) = usize::try_from(span.end - span.start) else {
+                    continue;
+                };
+                total = total.saturating_add(len);
+                reqs.push(ByteRange::new(span.start, len));
+            }
+            Ok((reqs, total))
+        };
+
+        let (full_reqs, full_bytes) = plan_prefix(groups.len())?;
+        let (requests, wave_end) = if full_bytes <= budget {
+            (full_reqs, scan_end)
+        } else {
+            // Binary-search the largest non-empty prefix of `groups` that fits in `budget`
+            // so no row group in `[wave_start..wave_end)` is truncated into serial fallback GETs.
+            let mut lo = 0usize;
+            let mut hi = groups.len();
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (_, mid_bytes) = plan_prefix(mid)?;
+                if mid_bytes <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == 0 {
+                // Even the first group exceeds `budget`: fetch as many of its spans as fit
+                // and advance past that group so planning always makes forward progress.
+                let (first_reqs, _) = plan_prefix(1)?;
+                let mut rem = budget;
+                let capped = first_reqs
+                    .into_iter()
+                    .take_while(|r| {
+                        if let Some(next) = rem.checked_sub(r.len) {
+                            rem = next;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .collect();
+                let next_rg = groups
+                    .get(1)
+                    .map_or(scan_end, |(rg, _)| (*rg).min(scan_end))
+                    .max(wave_start.saturating_add(1))
+                    .min(scan_end);
+                (capped, next_rg)
+            } else {
+                let (reqs, _) = plan_prefix(lo)?;
+                let next_rg = groups[lo].0.max(wave_start.saturating_add(1)).min(scan_end);
+                (reqs, next_rg)
+            }
+        };
+
+        if requests.is_empty() {
+            return Ok(wave_end);
+        }
         let width = goose_vector::io_scheduler::HostIoScheduler::current()
             .object_capacity()
             .clamp(1, 128);
@@ -270,7 +359,7 @@ impl IndexFile<'_> {
                 Err(_) => break,
             }
         }
-        Ok(())
+        Ok(wave_end)
     }
 }
 
