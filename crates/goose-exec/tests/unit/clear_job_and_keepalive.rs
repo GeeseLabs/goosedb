@@ -327,6 +327,201 @@ fn shuffle_partition_store_multi_group_spilled_fetch_evicts_and_propagates_oom_w
 }
 
 #[test]
+fn shuffle_partition_store_replay_waits_for_inflight_owned_span_release() {
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use goose_exec::MemoryPool;
+    use goose_exec::MemoryReservation;
+    use goose_exec::distributed::partition_store::FetchChunkRequest;
+    use goose_exec::distributed::partition_store::FetchStatus;
+    use goose_exec::distributed::partition_store::ShufflePartitionStore;
+    use goose_io::DiskSpillRuntime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let spill = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let pool = MemoryPool::new(64 * 1024);
+    let store = ShufflePartitionStore::new(Arc::clone(&pool), false);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let job_id = 7103u64;
+
+    let writer = store
+        .begin_attempt(job_id, 1, 0, 2, Some(spill.clone()), cancelled.clone())
+        .unwrap();
+    let c0 = Arc::new(vec![0xAAu8; 16 * 1024]);
+    let c1 = Arc::new(vec![0xBBu8; 16 * 1024]);
+    writer.append_wire(0, Arc::clone(&c0)).unwrap();
+    writer.append_wire(1, Arc::clone(&c1)).unwrap();
+    assert!(
+        store
+            .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
+            .unwrap()
+            > 0
+    );
+    let table = writer.seal().unwrap();
+
+    // Pin 40 KiB of the 64 KiB pool so only one 16 KiB `OwnedSpan` fits in the remaining 24 KiB.
+    let mut pinned = MemoryReservation::new(Some(Arc::clone(&pool)), "PinnedPoolHeadroom");
+    pinned.try_grow(40 * 1024).unwrap();
+
+    // Fetch partition 0 first: `ReplayLease` drops on return (`active == 0`), leaving only the
+    // returned `OwnedSpan` (`active_spans == 1`) holding 16 KiB in `pool` (8 KiB free).
+    let resp0 = store
+        .fetch_chunks(FetchChunkRequest {
+            job_id,
+            exchange_id: 1,
+            attempt_id: 1,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: table.partition_bytes[0],
+            max_bytes: 16 * 1024,
+            wait_ms: 0,
+            pipelined: false,
+        })
+        .unwrap();
+    assert_eq!(resp0.status, FetchStatus::Eof);
+    assert_eq!(&resp0.chunks[0][..], c0.as_slice());
+
+    // Thread 2 requests partition 1 (16 KiB > 8 KiB free) while `resp0`'s `OwnedSpan` is held
+    // for 180 ms (past the legacy 100 ms `MAX_TRANSIENT_WAITS` cliff). It must stay blocked on
+    // `replays.changed` (neither succeeding nor OOMing) and succeed once `resp0` drops.
+    let start_barrier = Arc::new(Barrier::new(2));
+    let b2 = Arc::clone(&start_barrier);
+    let store2 = Arc::clone(&store);
+    let end1 = table.partition_bytes[1];
+    let (res1_tx, res1_rx) = mpsc::channel();
+    let fetcher = std::thread::spawn(move || {
+        b2.wait();
+        let res = store2.fetch_chunks(FetchChunkRequest {
+            job_id,
+            exchange_id: 1,
+            attempt_id: 1,
+            partition_id: 1,
+            byte_offset: 0,
+            end_offset: end1,
+            max_bytes: 16 * 1024,
+            wait_ms: 0,
+            pipelined: false,
+        });
+        let _ = res1_tx.send(res);
+    });
+
+    start_barrier.wait();
+    assert!(
+        matches!(
+            res1_rx.recv_timeout(Duration::from_millis(180)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "concurrent replay must remain waiting on inflight OwnedSpan past legacy 100 ms cliff"
+    );
+    drop(resp0);
+
+    let resp1 = res1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("fetcher must wake and complete once OwnedSpan drops")
+        .expect("concurrent replay must wait for inflight OwnedSpan release instead of OOMing");
+    fetcher.join().unwrap();
+    assert_eq!(resp1.status, FetchStatus::Eof);
+    assert_eq!(&resp1.chunks[0][..], c1.as_slice());
+    drop(resp1);
+
+    // Part (b): 25 sequential small `OwnedSpan` releases (> legacy `MAX_PEER_REPLAY_WAITS = 20`)
+    // advancing `state.epoch` must reset `stalled_waits` so a waiting larger replay succeeds
+    // once the final blocking span releases.
+    let writer_b = store
+        .begin_attempt(job_id, 2, 0, 2, Some(spill.clone()), cancelled.clone())
+        .unwrap();
+    let big = Arc::new(vec![0xCCu8; 16 * 1024]);
+    let small = Arc::new(vec![0xDDu8; 4 * 1024]);
+    writer_b.append_wire(0, Arc::clone(&big)).unwrap();
+    writer_b.append_wire(1, Arc::clone(&small)).unwrap();
+    assert!(
+        store
+            .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
+            .unwrap()
+            > 0
+    );
+    let table_b = writer_b.seal().unwrap();
+
+    // Hold one 16 KiB `OwnedSpan` blocking `big`, while churning 25 small 4 KiB `OwnedSpan`s
+    // in the remaining 8 KiB headroom to advance `epoch` 25+ times before dropping the blocker.
+    let blocker = store
+        .fetch_chunks(FetchChunkRequest {
+            job_id,
+            exchange_id: 2,
+            attempt_id: 2,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: table_b.partition_bytes[0],
+            max_bytes: 16 * 1024,
+            wait_ms: 0,
+            pipelined: false,
+        })
+        .unwrap();
+    let b_churn = Arc::new(Barrier::new(2));
+    let b_churn2 = Arc::clone(&b_churn);
+    let store_big = Arc::clone(&store);
+    let end_big = table_b.partition_bytes[0];
+    let (big_tx, big_rx) = mpsc::channel();
+    let big_waiter = std::thread::spawn(move || {
+        b_churn2.wait();
+        let res = store_big.fetch_chunks(FetchChunkRequest {
+            job_id,
+            exchange_id: 2,
+            attempt_id: 2,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: end_big,
+            max_bytes: 16 * 1024,
+            wait_ms: 0,
+            pipelined: false,
+        });
+        let _ = big_tx.send(res);
+    });
+    b_churn.wait();
+    for _ in 0..25 {
+        let s = store
+            .fetch_chunks(FetchChunkRequest {
+                job_id,
+                exchange_id: 2,
+                attempt_id: 2,
+                partition_id: 1,
+                byte_offset: 0,
+                end_offset: table_b.partition_bytes[1],
+                max_bytes: 4 * 1024,
+                wait_ms: 0,
+                pipelined: false,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                big_rx.recv_timeout(Duration::from_millis(8)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "big replay must not prematurely OOM while peer OwnedSpans advance epoch"
+        );
+        drop(s);
+    }
+    drop(blocker);
+
+    let big_resp = big_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("big replay must wake and complete once blocker drops")
+        .expect("progressing epoch updates must not falsely exhaust stalled_waits");
+    big_waiter.join().unwrap();
+    assert_eq!(big_resp.status, FetchStatus::Eof);
+    assert_eq!(&big_resp.chunks[0][..], big.as_slice());
+    drop(big_resp);
+
+    store.clear_job(job_id);
+    drop(pinned);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn consume_once_overlapped_spill_and_direct_s3_upload_preserve_readability_and_drain_on_clear_job()
 {
     use std::sync::Arc;
