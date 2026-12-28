@@ -344,14 +344,14 @@ impl Report {
             }
         };
         let truncated = self.relations.iter().any(|r| r.stats_truncated);
-        writeln!(
-            out,
-            "{}  ({})",
-            self.target,
-            count(self.row_count, truncated)
-        )?;
+        let top_target = if self.target == "-" {
+            "stdin"
+        } else {
+            self.target.as_str()
+        };
+        writeln!(out, "{top_target}  ({})", count(self.row_count, truncated))?;
         for relation in &self.relations {
-            if self.relations.len() != 1 || relation.name != self.target {
+            if self.relations.len() != 1 || relation.name != top_target {
                 writeln!(
                     out,
                     "{}  ({})",

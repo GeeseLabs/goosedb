@@ -35,6 +35,19 @@ use crate::error::CliError;
 pub const STDIN_SNIFF_PREFIX_BYTES: usize = 64 * 1024;
 /// Upper bound on stdin bytes staged for data queries (matches `goose-io`'s 64 MiB stdin cap).
 pub const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Actionable hint shown when a command or SQL query attempts to read an empty piped stdin stream.
+pub const EMPTY_STDIN_HINT: &str = "Ensure the upstream command writes header or rows to stdout, or pass an explicit file or table.";
+
+/// Formats the diagnostic message when piped stdin has zero data bytes.
+pub fn empty_stdin_message(target: &str, byte_len: usize) -> String {
+    if byte_len == 0 {
+        format!("Piped stdin is empty (0 bytes); cannot infer schema for '{target}'")
+    } else {
+        format!(
+            "Piped stdin is empty (whitespace only, {byte_len} bytes); cannot infer schema for '{target}'"
+        )
+    }
+}
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 const GOOSE_MAGIC: &[u8; 8] = b"GOOSEDB1";
@@ -769,22 +782,35 @@ fn read_all_bounded(
     }
 }
 
+/// Result of attempting to stage piped stdin for a query referencing `_` or `stdin`.
+pub enum StdinStageOutcome {
+    /// Non-empty data staged to a temporary file.
+    Staged(StagedStdin),
+    /// Stdin reached EOF with zero data bytes (either 0 bytes or UTF-8 whitespace/BOM only).
+    Empty { byte_len: usize },
+}
+
 /// Sniffs and stages piped stdin for bare `cmd | goose` (Case B).
 pub fn sniff_bare_stdin(
     explicit: Option<InputFormatArg>,
     memory_limit: Option<usize>,
 ) -> exn::Result<BareStdinOutcome, CliError> {
-    let limit = effective_stdin_limit(memory_limit);
-    let mut stdin = io::stdin().lock();
     if explicit == Some(InputFormatArg::Sql) {
         return Ok(BareStdinOutcome::Sql { prefix: Vec::new() });
     }
-    if let Some(arg) = explicit
-        && let Some(fmt) = StdinDataFormat::from_input_format(arg)
+    if explicit
+        .and_then(StdinDataFormat::from_input_format)
+        .is_some()
     {
-        let staged = write_staged_file(&[], Some(&mut stdin), fmt, limit)?;
-        return Ok(BareStdinOutcome::Data(staged));
+        return match stage_stdin_data_with_status(explicit, memory_limit)? {
+            StdinStageOutcome::Staged(staged) => Ok(BareStdinOutcome::Data(staged)),
+            StdinStageOutcome::Empty { byte_len } => {
+                exn::bail!(CliError::invalid_arg(empty_stdin_message("_", byte_len)))
+            }
+        };
     }
+    let limit = effective_stdin_limit(memory_limit);
+    let mut stdin = io::stdin().lock();
     let sniff_cap = STDIN_SNIFF_PREFIX_BYTES.min(limit.saturating_add(1));
     let (prefix, has_more) =
         read_prefix_exact(&mut stdin, sniff_cap).map_err(crate::repl::output_error)?;
@@ -824,55 +850,97 @@ pub fn sniff_bare_stdin(
     }
 }
 
-/// Stages piped stdin as data for Case A (`cmd | goose "FROM _"`), returning `Ok(None)` when
-/// stdin is empty (e.g. `/dev/null`) and no explicit data `--input-format` was requested so
-/// warehouse tables named `"stdin"` or `"_"` remain unaffected.
-pub fn stage_stdin_data_if_present(
+/// Stages piped stdin as data for Case A (`cmd | goose "FROM _"`), distinguishing non-empty data
+/// from an empty/whitespace-only stream so callers can preserve real warehouse tables named `"_"`
+/// or `"stdin"` while emitting a clear diagnostic if lookup fails with `Table '_' not found`.
+pub fn stage_stdin_data_with_status(
     explicit: Option<InputFormatArg>,
     memory_limit: Option<usize>,
-) -> exn::Result<Option<StagedStdin>, CliError> {
+) -> exn::Result<StdinStageOutcome, CliError> {
     let limit = effective_stdin_limit(memory_limit);
     let mut stdin = io::stdin().lock();
-    if let Some(arg) = explicit
-        && let Some(fmt) = StdinDataFormat::from_input_format(arg)
-    {
-        return write_staged_file(&[], Some(&mut stdin), fmt, limit).map(Some);
-    }
     let sniff_cap = STDIN_SNIFF_PREFIX_BYTES.min(limit.saturating_add(1));
     let (prefix, has_more) =
         read_prefix_exact(&mut stdin, sniff_cap).map_err(crate::repl::output_error)?;
     if prefix.is_empty() {
-        return Ok(None);
+        return Ok(StdinStageOutcome::Empty { byte_len: 0 });
     }
-    if is_compressed_magic(&prefix) {
-        let full = if has_more {
-            read_all_bounded(prefix, &mut stdin, limit)?
-        } else {
-            prefix
-        };
-        let fmt = classify_data_bytes(&full, false, explicit)?;
-        return write_staged_file(&full, None, fmt, limit).map(Some);
+    let explicit_fmt = explicit.and_then(StdinDataFormat::from_input_format);
+    let is_binary_magic = prefix.starts_with(PARQUET_MAGIC) || prefix.starts_with(GOOSE_MAGIC);
+    if !is_binary_magic
+        && !matches!(
+            explicit_fmt,
+            Some(StdinDataFormat::Parquet | StdinDataFormat::Goose)
+        )
+    {
+        if is_compressed_magic(&prefix) {
+            let full = if has_more {
+                read_all_bounded(prefix, &mut stdin, limit)?
+            } else {
+                prefix
+            };
+            let (decompressed, truncated) = decompress_text_prefix(&full)?;
+            if !truncated
+                && std::str::from_utf8(&decompressed)
+                    .is_ok_and(|text| strip_bom_and_ws(text).is_empty())
+            {
+                return Ok(StdinStageOutcome::Empty {
+                    byte_len: decompressed.len(),
+                });
+            }
+            let fmt = match explicit_fmt {
+                Some(fmt) => fmt,
+                None => classify_text_as_data(&decompressed, truncated)?,
+            };
+            return write_staged_file(&full, None, fmt, limit).map(StdinStageOutcome::Staged);
+        }
+        if std::str::from_utf8(&prefix).is_ok_and(|text| strip_bom_and_ws(text).is_empty()) {
+            let full = if has_more {
+                read_all_bounded(prefix, &mut stdin, limit)?
+            } else {
+                prefix
+            };
+            if std::str::from_utf8(&full).is_ok_and(|text| strip_bom_and_ws(text).is_empty()) {
+                return Ok(StdinStageOutcome::Empty {
+                    byte_len: full.len(),
+                });
+            }
+            let fmt = match explicit_fmt {
+                Some(fmt) => fmt,
+                None => classify_data_bytes(&full, false, explicit)?,
+            };
+            return write_staged_file(&full, None, fmt, limit).map(StdinStageOutcome::Staged);
+        }
     }
     let inspect_len = if has_more {
         prefix.len().saturating_sub(1)
     } else {
         prefix.len()
     };
-    let fmt = classify_data_bytes(&prefix[..inspect_len], has_more, explicit)?;
+    let fmt = match explicit_fmt {
+        Some(fmt) => fmt,
+        None => classify_data_bytes(&prefix[..inspect_len], has_more, explicit)?,
+    };
     write_staged_file(
         &prefix,
         has_more.then_some(&mut stdin as &mut dyn Read),
         fmt,
         limit,
     )
-    .map(Some)
+    .map(StdinStageOutcome::Staged)
 }
 
-/// Stages piped stdin as data for `inspect -` and `convert -` (errors if stdin is empty).
+/// Stages piped stdin as data for `inspect -` and `copy -` (errors cleanly if stdin is empty).
 pub fn stage_stdin_data(
     explicit: Option<InputFormatArg>,
     memory_limit: Option<usize>,
 ) -> exn::Result<StagedStdin, CliError> {
-    stage_stdin_data_if_present(explicit, memory_limit)?
-        .ok_or_else(|| CliError::invalid_arg("Stdin is empty").into())
+    match stage_stdin_data_with_status(explicit, memory_limit)? {
+        StdinStageOutcome::Staged(staged) => Ok(staged),
+        StdinStageOutcome::Empty { byte_len } => {
+            exn::bail!(CliError::invalid_arg(empty_stdin_message(
+                "stdin", byte_len
+            )))
+        }
+    }
 }

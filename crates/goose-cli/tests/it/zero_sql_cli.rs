@@ -491,10 +491,163 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
     let dash_f = pipe_bytes(root, &["-f", "-"], b"a,b\n1,2\n");
     assert!(!dash_f.status.success(), "-f - must parse stdin as SQL");
 
-    // Empty stdin exits 0 cleanly.
+    // Bare empty stdin exits 0 cleanly, while queries not referencing `_`/`stdin` also succeed
+    // cleanly when stdin is `/dev/null` or closed EOF (CI / cron / subprocess safety).
     let empty_stdin = pipe_bytes(root, &[], b"");
     assert!(empty_stdin.status.success());
     assert!(empty_stdin.stdout.is_empty());
+
+    let closed_non_stdin_sql = pipe_bytes(root, &["SELECT 1 AS ok", "--format", "jsonl"], b"");
+    assert!(
+        closed_non_stdin_sql.status.success(),
+        "{}",
+        String::from_utf8_lossy(&closed_non_stdin_sql.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&closed_non_stdin_sql.stdout),
+        vec![json!({"ok": 1})]
+    );
+
+    #[cfg(unix)]
+    {
+        let dev_null = fs::File::open("/dev/null").unwrap();
+        let null_out = goose(root)
+            .args(["SELECT 1 AS ok", "--format", "jsonl"])
+            .stdin(Stdio::from(dev_null))
+            .output()
+            .unwrap();
+        assert!(
+            null_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&null_out.stderr)
+        );
+        assert_eq!(parse_jsonl(&null_out.stdout), vec![json!({"ok": 1})]);
+    }
+
+    // CTEs and real warehouse tables named `_` or `stdin` still succeed when stdin is empty.
+    let cte_empty = pipe_bytes(
+        root,
+        &[
+            "WITH _ AS (SELECT 7 AS v) SELECT v FROM _",
+            "--format",
+            "jsonl",
+        ],
+        b"",
+    );
+    assert!(
+        cte_empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cte_empty.stderr)
+    );
+    assert_eq!(parse_jsonl(&cte_empty.stdout), vec![json!({"v": 7})]);
+
+    let wh_stdin = root.join("wh_stdin");
+    fs::create_dir(&wh_stdin).unwrap();
+    run_ok(
+        root,
+        &[
+            "sql",
+            "--catalog",
+            wh_stdin.to_str().unwrap(),
+            "-c",
+            "CREATE TABLE stdin AS SELECT 19 AS k",
+        ],
+    );
+    let wh_empty = pipe_bytes(
+        root,
+        &[
+            "--catalog",
+            wh_stdin.to_str().unwrap(),
+            "SELECT k FROM stdin",
+            "--format",
+            "jsonl",
+        ],
+        b"",
+    );
+    assert!(
+        wh_empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wh_empty.stderr)
+    );
+    assert_eq!(parse_jsonl(&wh_empty.stdout), vec![json!({"k": 19})]);
+
+    // Unrelated missing table with empty stdin still reports the missing table name accurately.
+    let unrelated_missing = pipe_bytes(root, &["SELECT * FROM no_such_tbl JOIN _ ON true"], b"");
+    assert!(!unrelated_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&unrelated_missing.stderr)
+            .contains("Table 'no_such_tbl' not found"),
+        "{}",
+        String::from_utf8_lossy(&unrelated_missing.stderr)
+    );
+
+    // Empty / whitespace-only piped stdin when `_` or `stdin` IS referenced (plus `inspect -`
+    // and `copy - ...`) emits a clear empty-stdin message and hint in human and JSON modes.
+    const EXPECTED_HINT: &str = "Ensure the upstream command writes header or rows to stdout, or pass an explicit file or table.";
+    for (args, input, expected_msg) in [
+        (
+            &["SELECT * FROM _"][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for '_'",
+        ),
+        (
+            &["SELECT * FROM stdin"][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for 'stdin'",
+        ),
+        (
+            &["--input-format", "csv", "SELECT * FROM _"][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for '_'",
+        ),
+        (
+            &["SELECT * FROM _"][..],
+            &b"  \n\t\n"[..],
+            "Piped stdin is empty (whitespace only, 5 bytes); cannot infer schema for '_'",
+        ),
+        (
+            &["inspect", "-"][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for 'stdin'",
+        ),
+        (
+            &["copy", "-", "empty_out.parquet"][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for 'stdin'",
+        ),
+        (
+            &[
+                "copy",
+                "-",
+                "empty_tbl",
+                "--catalog",
+                wh_stdin.to_str().unwrap(),
+            ][..],
+            &b""[..],
+            "Piped stdin is empty (0 bytes); cannot infer schema for 'stdin'",
+        ),
+    ] {
+        let out = pipe_bytes(root, args, input);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let err_txt = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err_txt.contains(expected_msg)
+                && err_txt.contains(EXPECTED_HINT)
+                && !err_txt.contains("SHOW TABLES"),
+            "{args:?} stderr:\n{err_txt}"
+        );
+    }
+
+    let agent_empty = pipe_bytes(root, &["--agent", "SELECT * FROM _"], b"");
+    assert!(!agent_empty.status.success());
+    let agent_err: Value = serde_json::from_slice(&agent_empty.stderr).unwrap();
+    assert_eq!(
+        agent_err["error"]["message"],
+        "Piped stdin is empty (0 bytes); cannot infer schema for '_'"
+    );
+    assert_eq!(agent_err["error"]["hint"], EXPECTED_HINT);
+    assert_eq!(agent_err["error"]["line"], 1);
+    assert_eq!(agent_err["error"]["column"], 15);
 
     // Explicit --input-format sql combined with a SQL argument fails cleanly.
     let conflict = pipe_bytes(root, &["--input-format", "sql", "-c", "SELECT 1"], b"1,2\n");
@@ -629,7 +782,34 @@ SELECT 7, CAST(NULL AS BIGINT), 0, 0.0, 'x'
     // Empty string is NOT whitespace_padded.
     assert!(e_schema[4]["diagnostics"].as_array().unwrap().is_empty());
 
-    // 3. Stdin inspect (`inspect -`) for JSONL and Parquet.
+    // 3. Stdin inspect (`inspect -`) for text, JSONL, and Parquet (single header line in human
+    //    mode).
+    let stdin_text = pipe_bytes(root, &["inspect", "-"], b"id,amount\n1,42.5\n");
+    assert!(
+        stdin_text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_text.stderr)
+    );
+    let stdin_lines: Vec<&str> = std::str::from_utf8(&stdin_text.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        stdin_lines.first().copied(),
+        Some("stdin  (1 rows)"),
+        "{stdin_lines:?}"
+    );
+    assert!(
+        stdin_lines
+            .get(1)
+            .is_some_and(|line| line.starts_with("  id ")),
+        "expected column line directly after single header, got: {stdin_lines:?}"
+    );
+    assert!(
+        !stdin_lines.iter().any(|line| line.starts_with("-  (")),
+        "unexpected duplicate `-  (...)` header: {stdin_lines:?}"
+    );
+
     let stdin_json = pipe_bytes(
         root,
         &["inspect", "-", "--format", "json"],
@@ -1563,6 +1743,32 @@ fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging()
     let stdin_doc: Value = serde_json::from_slice(&staged_stdin_insp.stdout).unwrap();
     assert_eq!(stdin_doc["target"], "-");
     assert_eq!(stdin_doc["row_count"], 2);
+
+    let staged_stdin_txt = pipe_bytes(
+        root,
+        &["inspect", "--config", cfg, "-C", "srv", "-"],
+        b"id,amount\n1,42.5\n",
+    );
+    assert!(
+        staged_stdin_txt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged_stdin_txt.stderr)
+    );
+    let remote_lines: Vec<&str> = std::str::from_utf8(&staged_stdin_txt.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        remote_lines.first().copied(),
+        Some("stdin  (1 rows)"),
+        "{remote_lines:?}"
+    );
+    assert!(
+        remote_lines
+            .get(1)
+            .is_some_and(|line| line.starts_with("  id ")),
+        "{remote_lines:?}"
+    );
 
     // 3. `goose diff -C srv` across identical remote relations (exit 0), differing remote relations
     //    (exit 1), and local-file vs remote-relation via staged upload!

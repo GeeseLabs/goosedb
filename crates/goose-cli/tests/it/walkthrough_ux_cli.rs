@@ -64,10 +64,21 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
             && top_help
                 .contains("SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1")
             && top_help.contains("SELECT * FROM _ WHERE latency_ms > 20")
+            && top_help.contains("Manage shared local Flocks (up, ls, status, down, profiles)")
+            && !top_help.contains("(start, inspect, stop)")
             && top_help.contains("Web Console")
             && !top_help.contains("Web workbench")
             && !top_help.contains("AGGREGATE "),
         "top-level --help:\n{top_help}"
+    );
+
+    let flock = goose(&home.0).args(["flock", "--help"]).output().unwrap();
+    assert!(flock.status.success());
+    let flock_help = String::from_utf8(flock.stdout).unwrap();
+    assert!(
+        flock_help.contains("Manage shared local Flocks (up, ls, status, down, profiles)")
+            && !flock_help.contains("(start, inspect, stop)"),
+        "flock --help:\n{flock_help}"
     );
 
     let sql = goose(&home.0).args(["sql", "--help"]).output().unwrap();
@@ -76,6 +87,8 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
     assert!(
         sql_help.contains("SELECT r_name FROM sample.tpch.region ORDER BY r_name")
             && sql_help.contains("--write-origin")
+            && sql_help.contains("Writer identity for remote table mutations and maintenance")
+            && !sql_help.contains("remote Iceberg mutations")
             && sql_help.contains("--idempotency-key")
             && !sql_help.contains("AGGREGATE "),
         "sql --help:\n{sql_help}"

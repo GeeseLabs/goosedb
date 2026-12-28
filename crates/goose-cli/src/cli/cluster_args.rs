@@ -33,6 +33,7 @@ use super::TableJsonFormat;
 use crate::config::ByteSize;
 use crate::config::DurationSecs;
 
+/// Manage shared local Flocks (up, ls, status, down, profiles)
 #[derive(Debug, Subcommand)]
 pub enum FlockCommand {
     /// List recommended physical Flock node sizes or validate a local capacity request

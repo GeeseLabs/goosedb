@@ -256,41 +256,22 @@ fn reload_remote(
     agent: bool,
     files: &crate::cli::ConfigFiles,
 ) -> exn::Result<String, CliError> {
-    let explicit_credential = token.is_some()
-        || token_file.is_some()
-        || crate::config::non_empty_env("GOOSE_TOKEN").is_some()
-        || crate::config::non_empty_env("GOOSE_TOKEN_FILE").is_some();
-
-    let env_connect = crate::config::non_empty_env("GOOSE_CONNECT");
-    let target_hint = connect.or(env_connect.as_deref());
-    let remote = if let Some(flock_name) = target_hint.and_then(|u| u.strip_prefix("flock://"))
-        && !explicit_credential
-    {
-        let (endpoint, admin_token_file) = crate::flock::lookup_live_admin(flock_name)
-            .ok_or_else(|| crate::flock::not_running(flock_name))?;
-        let admin_token = crate::config::read_token(&admin_token_file)?;
-        crate::client::Remote::from_target(&crate::config::CoordinatorTarget {
-            endpoint,
-            token: Some(admin_token),
-        })?
-    } else {
-        let remote_args = crate::cli::ConnectionArgs {
-            files: crate::cli::ConfigFiles {
-                config: files.config.clone(),
-                no_config: files.no_config,
-            },
-            connect: connect.map(str::to_owned),
-            token: token.map(str::to_owned),
-            token_file: token_file.map(Path::to_path_buf),
-        };
-        let target = crate::config::client::resolve_coordinator_target(&remote_args)?
-            .ok_or_else(|| {
-                CliError::invalid_arg(
-                    "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
-                )
-            })?;
-        crate::client::Remote::from_target(&target)?
+    let remote_args = crate::cli::ConnectionArgs {
+        files: crate::cli::ConfigFiles {
+            config: files.config.clone(),
+            no_config: files.no_config,
+        },
+        connect: connect.map(str::to_owned),
+        token: token.map(str::to_owned),
+        token_file: token_file.map(Path::to_path_buf),
     };
+    let target = crate::config::client::resolve_admin_coordinator_target(&remote_args)?
+        .ok_or_else(|| {
+            CliError::invalid_arg(
+                "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
+            )
+        })?;
+    let remote = crate::client::Remote::from_target(&target)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
