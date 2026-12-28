@@ -181,6 +181,33 @@ impl S3CasCommit {
             _ => false,
         };
         if !matches {
+            if policy.expected_snapshot.is_checked() {
+                match &previous {
+                    Some(loaded) => {
+                        let table_loc = loaded
+                            .metadata
+                            .json()
+                            .get("location")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim_end_matches('/'))
+                            .unwrap_or_default();
+                        if table_loc == canonical
+                            && let Ok(latest) = goose_metadata(loaded)
+                        {
+                            crate::iceberg::writer::prepare::validate_expected_snapshot_id(
+                                Some(&latest),
+                                policy.expected_snapshot,
+                            )?;
+                        }
+                    }
+                    None => {
+                        crate::iceberg::writer::prepare::validate_expected_snapshot_id(
+                            None,
+                            policy.expected_snapshot,
+                        )?;
+                    }
+                }
+            }
             exn::bail!(IoError::cas_conflict(
                 "Iceberg catalog table changed since binding"
             ));

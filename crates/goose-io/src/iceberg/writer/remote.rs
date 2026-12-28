@@ -491,6 +491,14 @@ impl IcebergTableWriter {
                         }
                         retain_worker_files(worker_uris(), &mut uploads);
                         uploaded_data_artifacts.keys = uploads;
+                        if options.expected_version.is_checked()
+                            && let Ok(latest) = commit.load_latest_existing()
+                        {
+                            super::prepare::validate_expected_snapshot_id(
+                                latest.as_ref().map(|(_, _, meta)| meta),
+                                options.expected_version,
+                            )?;
+                        }
                         if rebase {
                             return Err(err.raise(IoError::cas_conflict(format!(
                                 "Iceberg append to '{}' lost {max_attempts} commit attempts to \
@@ -640,6 +648,19 @@ impl IcebergTableWriter {
                         retain_worker_files(worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;
+                    if options.expected_version.is_checked() {
+                        let latest = match &catalog {
+                            Some(CatalogCommit::Rest(rest)) => rest.load_latest_existing(),
+                            None => find_latest_metadata_location_in_store(&store, &base_uri),
+                            Some(CatalogCommit::S3Cas(_)) => Ok(None),
+                        };
+                        if let Ok(latest) = latest {
+                            super::prepare::validate_expected_snapshot_id(
+                                latest.as_ref().map(|(_, _, meta)| meta),
+                                options.expected_version,
+                            )?;
+                        }
+                    }
                     return Err(error);
                 }
                 RemoteMetadataPublish::DefiniteNotCommitted(error) => {

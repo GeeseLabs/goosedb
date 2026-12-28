@@ -321,12 +321,39 @@ type = "cas"
          VALUES (2, 'ice2')"
     ))
     .unwrap();
+    let snap_rows_after = query_rows(
+        &ctx,
+        "SELECT snapshot_id FROM iceberg_snapshots('lake.sales.ice_orders') ORDER BY committed_at DESC",
+    );
+    let ScalarValue::Int64(snap2) = snap_rows_after[0][0] else {
+        panic!("expected snap2");
+    };
     let stale_err = ctx
         .execute_etl_sql(&format!(
             "INSERT INTO lake.sales.ice_orders WITH (expected_version = {snap1}) VALUES (3, 'stale')"
         ))
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::CasConflict);
+    assert_eq!(
+        stale_err.message,
+        format!("CAS precondition failed: expected version {snap1}, found version {snap2}")
+    );
+    let empty_cas_err = ctx
+        .execute_etl_sql(
+            "INSERT INTO lake.sales.ice_orders WITH (expected_version = '0') VALUES (3, 'stale0')",
+        )
+        .unwrap_err();
+    assert_eq!(empty_cas_err.code, ErrorCode::CasConflict);
+    assert_eq!(
+        empty_cas_err.message,
+        format!("CAS precondition failed: expected empty table (version 0), found version {snap2}")
+    );
+    for msg in [&stale_err.message, &empty_cas_err.message] {
+        assert!(
+            !msg.contains("Some(") && !msg.contains("None") && !msg.contains("Iceberg"),
+            "unexpected raw CAS conflict format: {msg}"
+        );
+    }
 
     for (tbl, fmt) in [
         ("lake.sales.pq_orders", "parquet"),
@@ -457,4 +484,191 @@ type = "cas"
             .join("_catalog/tables/sales/gs_orders.json")
             .exists()
     );
+}
+
+#[test]
+fn optimize_format_neutral_capability_and_missing_errors_across_catalogs_mounts_views_and_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("cas_wh");
+    let dir_mount = dir.path().join("dir_mount");
+    let ext = dir.path().join("ext");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    std::fs::create_dir_all(&dir_mount).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+
+    // Seed directory mount files (parquet, goose, csv, tsv, jsonl) + workspace `[tables]` files.
+    let ws_pq = ext.join("ws_customers.parquet");
+    let ws_jsonl = ext.join("ws_events.jsonl");
+    let ws_goose = ext.join("ws_metrics.goose");
+    {
+        let mut seed = SessionContext::new();
+        seed.execute_etl_sql(&format!(
+            "COPY (SELECT 1::BIGINT AS id) TO '{}' WITH (FORMAT PARQUET)",
+            dir_mount.join("m_pq.parquet").display()
+        ))
+        .unwrap();
+        seed.execute_etl_sql(&format!(
+            "COPY (SELECT 1::BIGINT AS id) TO '{}' WITH (FORMAT GOOSE)",
+            dir_mount.join("m_gs.goose").display()
+        ))
+        .unwrap();
+        seed.execute_etl_sql(&format!(
+            "COPY (SELECT 1::BIGINT AS id) TO '{}' WITH (FORMAT PARQUET)",
+            ws_pq.display()
+        ))
+        .unwrap();
+        seed.execute_etl_sql(&format!(
+            "COPY (SELECT 1::BIGINT AS id) TO '{}' WITH (FORMAT GOOSE)",
+            ws_goose.display()
+        ))
+        .unwrap();
+    }
+    std::fs::write(dir_mount.join("m_csv.csv"), "id\n1\n").unwrap();
+    std::fs::write(dir_mount.join("m_tsv.tsv"), "id\n1\n").unwrap();
+    std::fs::write(dir_mount.join("m_jsonl.jsonl"), "{\"id\":1}\n").unwrap();
+    std::fs::write(&ws_jsonl, "{\"id\":1}\n").unwrap();
+
+    let ws_toml = format!(
+        r#"version = 1
+[defaults]
+catalog = "lake.core"
+
+[catalogs.lake]
+type = "cas"
+uri = "{}"
+read_only = false
+
+[catalogs.files]
+type = "directory"
+uri = "{}"
+read_only = false
+
+[tables.ws_pq]
+uri = "{}"
+format = "parquet"
+
+[tables.ws_jsonl]
+uri = "{}"
+format = "jsonl"
+
+[tables.ws_goose]
+uri = "{}"
+format = "goose"
+
+[views.ws_view]
+sql = "SELECT id FROM ws_pq"
+"#,
+        warehouse.to_string_lossy().replace('\\', "/"),
+        dir_mount.to_string_lossy().replace('\\', "/"),
+        ws_pq.to_string_lossy().replace('\\', "/"),
+        ws_jsonl.to_string_lossy().replace('\\', "/"),
+        ws_goose.to_string_lossy().replace('\\', "/"),
+    );
+
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace_text(&ws_toml, TrustPosture::TrustedHost)
+        .unwrap();
+
+    // Create CAS catalog tables (Iceberg, Goose, Parquet, CSV, JSONL), CAS catalog view, temp
+    // table, temp view, and registered sample source.
+    ctx.execute_etl_sql("CREATE TABLE lake.core.ice_events (id BIGINT); INSERT INTO lake.core.ice_events VALUES (1); INSERT INTO lake.core.ice_events VALUES (2)").unwrap();
+    ctx.execute_etl_sql("CREATE TABLE lake.core.gs_events USING goose AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TABLE lake.core.pq_customers USING parquet AS SELECT 1::BIGINT AS id",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "REGISTER TABLE lake.core.csv_logs USING csv LOCATION '{}'",
+        dir_mount.join("m_csv.csv").display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "REGISTER TABLE lake.core.jsonl_logs USING jsonl LOCATION '{}'",
+        dir_mount.join("m_jsonl.jsonl").display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("CREATE VIEW lake.core.v_events AS SELECT id FROM lake.core.ice_events")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE tmp_items AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP VIEW tmp_view AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    let sample_src = goose_sample::SampleMountSpec::for_dataset(
+        goose_sample::SampleDataset::parse("tpch").unwrap(),
+    )
+    .open("reg_sample", "region")
+    .unwrap();
+    ctx.register_table("reg_sample", std::sync::Arc::new(sample_src));
+
+    // 1. Positive control: Iceberg table in `type = "cas"` catalog compacts cleanly.
+    ctx.execute_etl_sql("OPTIMIZE TABLE lake.core.ice_events WITH (DATA, FORCE)")
+        .unwrap();
+
+    // 2. Non-compactable formats across CAS catalog, directory mount, workspace `[tables]`, memory,
+    //    and sample return `ErrorCode::InvalidSql` with format-neutral capability message.
+    for (target, expected_fmt) in [
+        ("lake.core.gs_events", "goose"),
+        ("gs_events", "goose"),
+        ("lake.core.pq_customers", "parquet"),
+        ("lake.core.csv_logs", "csv"),
+        ("lake.core.jsonl_logs", "jsonl"),
+        ("files.m_pq", "parquet"),
+        ("files.m_gs", "goose"),
+        ("files.m_csv", "csv"),
+        ("files.m_tsv", "tsv"),
+        ("files.m_jsonl", "jsonl"),
+        ("ws_pq", "parquet"),
+        ("ws_jsonl", "jsonl"),
+        ("ws_goose", "goose"),
+        ("tmp_items", "memory"),
+        ("reg_sample", "sample"),
+    ] {
+        for verb in ["OPTIMIZE TABLE", "OPTIMIZE"] {
+            let err = ctx
+                .execute_etl_sql(&format!("{verb} {target}"))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidSql, "{verb} {target}: {err}");
+            assert_eq!(
+                err.message,
+                format!("Table '{target}' (format '{expected_fmt}') does not support OPTIMIZE"),
+                "{verb} {target}"
+            );
+        }
+    }
+
+    // 3. Views (CAS catalog view, temp view, workspace `[views]`, system view) return `View
+    //    '<name>' does not support OPTIMIZE`.
+    for view_target in [
+        "lake.core.v_events",
+        "v_events",
+        "tmp_view",
+        "ws_view",
+        "system.tables",
+    ] {
+        let err = ctx
+            .execute_etl_sql(&format!("OPTIMIZE TABLE {view_target}"))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{view_target}: {err}");
+        assert_eq!(
+            err.message,
+            format!("View '{view_target}' does not support OPTIMIZE")
+        );
+    }
+
+    // 4. Missing tables return format-neutral `Table '<target>' not found` (`TableNotFound`) with
+    //    zero "Iceberg" bias.
+    for missing in [
+        "lake.core.missing_tbl",
+        "missing_in_default",
+        "files.no_such_file",
+        "unattached.ns.parquet",
+    ] {
+        let err = ctx
+            .execute_etl_sql(&format!("OPTIMIZE TABLE {missing}"))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TableNotFound, "{missing}: {err}");
+        assert_eq!(err.message, format!("Table '{missing}' not found"));
+        assert!(!err.message.contains("Iceberg"));
+    }
 }

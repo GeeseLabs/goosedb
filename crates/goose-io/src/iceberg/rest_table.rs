@@ -495,6 +495,18 @@ impl RestCommit {
             _ => false,
         };
         if !bound {
+            if policy.expected_snapshot.is_checked()
+                && match (&previous, &target.base) {
+                    (_, None) => true,
+                    (Some(loaded), Some((uuid, _))) => loaded.metadata.table_uuid == *uuid,
+                    (None, Some(_)) => true,
+                }
+            {
+                super::writer::prepare::validate_expected_snapshot_id(
+                    previous.as_ref().map(|loaded| &loaded.metadata),
+                    policy.expected_snapshot,
+                )?;
+            }
             exn::bail!(IoError::cas_conflict(
                 "Iceberg catalog table changed since binding"
             ));

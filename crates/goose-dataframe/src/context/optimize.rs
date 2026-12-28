@@ -286,19 +286,18 @@ impl SessionContext {
             Some(ContextTarget::Name(parts)) => {
                 let name = parts.join(".");
                 return self.resolve_named_optimize_target(&name)?.ok_or_else(|| {
-                    DataFrameError::table_not_found("No Iceberg table matches OPTIMIZE target")
-                        .into()
+                    DataFrameError::table_not_found(format!("Table '{name}' not found")).into()
                 });
             }
             None => exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE requires an Iceberg table target"
+                "OPTIMIZE requires a table target"
             )),
         };
         self.validate_maintain_location(&location)?;
-        if goose_io::goose_db::is_goose_location(&location) {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
-            ));
+        if let Some(fmt) = non_iceberg_location_format(&location) {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Table '{location}' (format '{fmt}') does not support OPTIMIZE"
+            )));
         }
         let credentials = self.credentials_for_location(&location).map_err(io)?;
         Ok(OptimizeLocation {
@@ -471,10 +470,11 @@ pub fn execute_optimize_target_with_cancel(
     } else {
         options
     };
-    if target.format == SinkFormat::Goose {
-        exn::bail!(DataFrameError::invalid_sql(
-            "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
-        ));
+    if target.format != SinkFormat::Iceberg {
+        exn::bail!(DataFrameError::invalid_sql(format!(
+            "Format '{}' does not support OPTIMIZE",
+            target.format.as_str()
+        )));
     }
     if location.trim_end_matches('/').ends_with(".json") {
         exn::bail!(DataFrameError::invalid_sql(
@@ -599,6 +599,22 @@ pub fn execute_optimize_target_with_cancel(
         *committed |= counts.committed;
     }
     Ok(counts)
+}
+
+fn non_iceberg_location_format(location: &str) -> Option<&'static str> {
+    if goose_io::goose_db::is_goose_location(location) {
+        return Some("goose");
+    }
+    let clean = location.split(['?', '#']).next().unwrap_or(location);
+    let (_, ext) = clean.trim_end_matches('/').rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "parquet" => Some("parquet"),
+        "avro" => Some("avro"),
+        "csv" => Some("csv"),
+        "tsv" => Some("tsv"),
+        "jsonl" | "ndjson" => Some("jsonl"),
+        _ => None,
+    }
 }
 
 fn maintenance_cancelled(cancel: Option<&AtomicBool>) -> bool {

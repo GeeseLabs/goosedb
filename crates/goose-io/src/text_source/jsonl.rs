@@ -129,13 +129,65 @@ pub(super) fn format_jsonl_error(
     }
 }
 
+#[derive(Debug)]
+pub(super) struct JsonObject(pub(super) Vec<(String, super::infer::InferredType)>);
+
+impl<'de> serde::Deserialize<'de> for JsonObject {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct JsonObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for JsonObjectVisitor {
+            type Value = JsonObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut fields: Vec<(String, super::infer::InferredType)> =
+                    Vec::with_capacity(map.size_hint().unwrap_or(0).min(64));
+                let mut index: Option<std::collections::HashMap<String, usize>> = None;
+                while let Some((key, ty)) =
+                    map.next_entry::<String, super::infer::InferredType>()?
+                {
+                    if let Some(idx_map) = &mut index {
+                        if let Some(&pos) = idx_map.get(&key) {
+                            fields[pos].1 = ty;
+                        } else {
+                            let pos = fields.len();
+                            idx_map.insert(key.clone(), pos);
+                            fields.push((key, ty));
+                        }
+                    } else if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
+                        *slot = ty;
+                    } else {
+                        if fields.len() == 16 {
+                            let mut idx_map = std::collections::HashMap::with_capacity(32);
+                            for (pos, (k, _)) in fields.iter().enumerate() {
+                                idx_map.insert(k.clone(), pos);
+                            }
+                            idx_map.insert(key.clone(), fields.len());
+                            index = Some(idx_map);
+                        }
+                        fields.push((key, ty));
+                    }
+                }
+                Ok(JsonObject(fields))
+            }
+        }
+
+        de.deserialize_map(JsonObjectVisitor)
+    }
+}
+
 pub(super) fn json_objects(
     data: &[u8],
     ignore_errors: bool,
     truncated: bool,
-) -> impl Iterator<
-    Item = exn::Result<std::collections::BTreeMap<String, super::infer::InferredType>, IoError>,
-> + '_ {
+) -> impl Iterator<Item = exn::Result<JsonObject, IoError>> + '_ {
     super::document::sequence(
         data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data),
         truncated,

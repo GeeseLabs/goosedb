@@ -18,12 +18,12 @@
 
 use std::sync::Arc;
 
-use goose_io::GooseTableSource;
 use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::rest_table::RestTable;
+use goose_io::iceberg::s3_cas_catalog::CatalogTableEntry;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::mounts::MountKind;
@@ -37,9 +37,6 @@ use super::directory_table_id;
 use super::location_within_directory;
 use crate::DataFrameError;
 use crate::context::SessionContext;
-
-const GOOSE_IMMUTABLE_OPTIMIZE_MSG: &str =
-    "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table";
 
 /// Resolution contract for [`SessionContext::resolve_iceberg_target`].
 #[derive(Clone, Copy, Debug)]
@@ -227,9 +224,25 @@ impl SessionContext {
         let _context = self.enter_context();
         let io = DataFrameError::from_io;
 
+        // Built-in metadata views (system.*, information_schema.*).
+        if matches!(mode, IcebergTargetMode::MaintainOptimize)
+            && crate::context::is_builtin_metadata_table(name)
+            && crate::context::information_schema::InformationView::named(name).is_some()
+        {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "View '{name}' does not support OPTIMIZE"
+            )));
+        }
+
         // Match SELECT / CLONE / DROP / ALTER precedence: session-registered tables shadow mounts.
         if let Some(source) = self.registered_source(name) {
             return self.resolve_iceberg_source_target(name, source, true, mode);
+        }
+
+        if matches!(mode, IcebergTargetMode::MaintainOptimize) && self.view_schema(name).is_some() {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "View '{name}' does not support OPTIMIZE"
+            )));
         }
 
         if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
@@ -261,6 +274,29 @@ impl SessionContext {
                         .load_iceberg_catalog_entry(mount, namespace, table)
                         .map_err(io)?
                     else {
+                        let credentials =
+                            self.mount_credentials(mount, &mount.source).map_err(io)?;
+                        let catalog =
+                            S3CasCatalogAdapter::open(&mount.source, credentials).map_err(io)?;
+                        let id = directory_table_id(namespace, table);
+                        if let Some(CatalogTableEntry::Generic(loaded)) = catalog
+                            .load_table_entry(&id.namespace, &id.name)
+                            .map_err(io)?
+                        {
+                            return Err(unsupported_format_error(
+                                name,
+                                &loaded.pointer.format,
+                                mode,
+                            )
+                            .into());
+                        }
+                        if matches!(mode, IcebergTargetMode::MaintainOptimize)
+                            && catalog.view_exists(&id.namespace, &id.name).map_err(io)?
+                        {
+                            exn::bail!(DataFrameError::invalid_sql(format!(
+                                "View '{name}' does not support OPTIMIZE"
+                            )));
+                        }
                         return Ok(None);
                     };
                     let LoadedCatalogBackend::S3Cas {
@@ -312,6 +348,16 @@ impl SessionContext {
                         .load_iceberg_catalog_entry(mount, namespace, table)
                         .map_err(io)?
                     else {
+                        if matches!(mode, IcebergTargetMode::MaintainOptimize)
+                            && let Some(store) = self.view_store(mount).map_err(io)?
+                        {
+                            let id = directory_table_id(namespace, table);
+                            if store.load(&id).map_err(io)?.is_some() {
+                                exn::bail!(DataFrameError::invalid_sql(format!(
+                                    "View '{name}' does not support OPTIMIZE"
+                                )));
+                            }
+                        }
                         return Ok(None);
                     };
                     let LoadedCatalogBackend::Rest { rest, grants } = entry.backend else {
@@ -358,9 +404,7 @@ impl SessionContext {
                     let Some(source) = source else {
                         return Ok(None);
                     };
-                    let Some(iceberg) = self.downcast_iceberg_target(name, &source, mode)? else {
-                        return Ok(None);
-                    };
+                    let iceberg = self.downcast_iceberg_target(name, &source, mode)?;
                     let table_loc = iceberg.table_location().to_owned();
                     let meta_loc = iceberg
                         .metadata_location()
@@ -403,11 +447,22 @@ impl SessionContext {
                         pinned_snapshot_id: None,
                     }));
                 }
-                MountKind::Sample => {}
+                MountKind::Sample => {
+                    let Some(resolved) = self
+                        .inspect_mount_table(&mount.alias, namespace, table, name)
+                        .map_err(io)?
+                    else {
+                        return Ok(None);
+                    };
+                    let _ = self.downcast_iceberg_target(name, &resolved.source, mode)?;
+                    return Ok(None);
+                }
             }
         }
 
-        if let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)? {
+        if !matches!(mode, IcebergTargetMode::MaintainOptimize)
+            && let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)?
+        {
             return self.resolve_iceberg_source_target(name, source, false, mode);
         }
         Ok(None)
@@ -421,34 +476,20 @@ impl SessionContext {
         mode: IcebergTargetMode<'_>,
     ) -> exn::Result<Option<ResolvedIcebergTarget>, DataFrameError> {
         let io = DataFrameError::from_io;
-        if registered {
-            match mode {
-                IcebergTargetMode::WriteDml { op, .. }
-                    if self
-                        .registered_target(name)
-                        .is_some_and(|t| t.format != SinkFormat::Iceberg) =>
-                {
-                    let fmt = self.registered_target(name).map_or_else(
-                        || goose_io::source_format_name(source.as_ref()).to_owned(),
-                        |t| t.format.as_str().to_owned(),
-                    );
-                    exn::bail!(DataFrameError::invalid_sql(format!(
-                        "Table '{name}' (format '{fmt}') does not support row-level {op}"
-                    )));
-                }
-                IcebergTargetMode::MaintainOptimize
-                    if self
-                        .registered_target(name)
-                        .is_some_and(|t| t.format == SinkFormat::Goose) =>
-                {
-                    exn::bail!(DataFrameError::invalid_sql(GOOSE_IMMUTABLE_OPTIMIZE_MSG));
-                }
-                _ => {}
-            }
+        if registered
+            && let Some(target) = self
+                .registered_target(name)
+                .filter(|t| t.format != SinkFormat::Iceberg)
+        {
+            let src_fmt = goose_io::source_format_name(source.as_ref());
+            let fmt = if src_fmt == "external" {
+                target.format.as_str()
+            } else {
+                src_fmt
+            };
+            return Err(unsupported_format_error(name, fmt, mode).into());
         }
-        let Some(iceberg) = self.downcast_iceberg_target(name, &source, mode)? else {
-            return Ok(None);
-        };
+        let iceberg = self.downcast_iceberg_target(name, &source, mode)?;
         if registered && self.registered_target(name).is_none() {
             match mode {
                 IcebergTargetMode::WriteDml {
@@ -570,30 +611,12 @@ impl SessionContext {
         name: &str,
         source: &'a Arc<dyn TableSource>,
         mode: IcebergTargetMode<'_>,
-    ) -> exn::Result<Option<&'a IcebergTableSource>, DataFrameError> {
+    ) -> exn::Result<&'a IcebergTableSource, DataFrameError> {
         if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
-            return Ok(Some(iceberg));
+            return Ok(iceberg);
         }
-        match mode {
-            IcebergTargetMode::ReadClone => {
-                let fmt = goose_io::source_format_name(source.as_ref());
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "Table '{name}' (format '{fmt}') does not support CLONE"
-                )))
-            }
-            IcebergTargetMode::WriteDml { op, .. } => {
-                let fmt = goose_io::source_format_name(source.as_ref());
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "Table '{name}' (format '{fmt}') does not support row-level {op}"
-                )))
-            }
-            IcebergTargetMode::MaintainOptimize => {
-                if source.as_any().is::<GooseTableSource>() {
-                    exn::bail!(DataFrameError::invalid_sql(GOOSE_IMMUTABLE_OPTIMIZE_MSG));
-                }
-                Ok(None)
-            }
-        }
+        let fmt = goose_io::source_format_name(source.as_ref());
+        Err(unsupported_format_error(name, fmt, mode).into())
     }
 
     fn check_clone_filter(
@@ -658,5 +681,19 @@ impl SessionContext {
             }
         }
         Ok(())
+    }
+}
+
+fn unsupported_format_error(name: &str, fmt: &str, mode: IcebergTargetMode<'_>) -> DataFrameError {
+    match mode {
+        IcebergTargetMode::ReadClone => DataFrameError::invalid_sql(format!(
+            "Table '{name}' (format '{fmt}') does not support CLONE"
+        )),
+        IcebergTargetMode::WriteDml { op, .. } => DataFrameError::invalid_sql(format!(
+            "Table '{name}' (format '{fmt}') does not support row-level {op}"
+        )),
+        IcebergTargetMode::MaintainOptimize => DataFrameError::invalid_sql(format!(
+            "Table '{name}' (format '{fmt}') does not support OPTIMIZE"
+        )),
     }
 }

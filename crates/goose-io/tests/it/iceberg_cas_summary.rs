@@ -105,6 +105,23 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     std::fs::create_dir_all(&staging).unwrap();
     let schema = sample_schema();
 
+    // 0. Requiring a non-zero version on an empty / absent table formats human-readably.
+    let f_nonempty_req = stage_parquet(&staging, "part-nonempty-req.parquet", &[1], &["a"]);
+    let empty_err = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f_nonempty_req],
+        IcebergCommitMode::Overwrite,
+        &SinkOptions::default().with_expected_version(CommitPrecondition::RequireVersion(42)),
+    )
+    .unwrap_err();
+    assert_eq!(empty_err.code, ErrorCode::CasConflict);
+    assert_eq!(
+        empty_err.message,
+        "CAS precondition failed: expected version 42, found empty table (version 0)"
+    );
+
     // 1. Initial commit on non-existent table requires expected_snapshot_id = None.
     let f1 = stage_parquet(&staging, "part-1.parquet", &[1, 2], &["a", "b"]);
     let opts1 = SinkOptions::default()
@@ -149,6 +166,13 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
     assert_eq!(
+        err.message,
+        format!(
+            "CAS precondition failed: expected empty table (version 0), found version {}",
+            res1.snapshot_id
+        )
+    );
+    assert_eq!(
         load_local_metadata(&table_dir).current_snapshot_id,
         Some(res1.snapshot_id)
     );
@@ -166,6 +190,14 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
+    assert_eq!(
+        err.message,
+        format!(
+            "CAS precondition failed: expected version {}, found version {}",
+            res1.snapshot_id + 999,
+            res1.snapshot_id
+        )
+    );
 
     // 4. Matching expected_snapshot_id appends and updates custom summary properties.
     let f2 = stage_parquet(&staging, "part-2.parquet", &[3, 4, 5], &["c", "d", "e"]);
@@ -1238,6 +1270,33 @@ async fn s3_cas_catalog_expected_snapshot_survives_compaction_and_rejects_append
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::CasConflict);
+        assert_eq!(
+            err.message,
+            format!(
+                "CAS precondition failed: expected version {}, found version {}",
+                s2.snapshot_id, s3.snapshot_id
+            )
+        );
+        // Also verify stale binding (bound_at_s2) against S3-CAS head s3 formats cleanly without
+        // Some/None/Iceberg.
+        let stale_bound_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+            &location,
+            &schema,
+            &[],
+            &[stage_parquet(&staging, "c5.parquet", &[7], &["g"])],
+            SinkWriteMode::Append,
+            &bound_at_s2,
+            &creds,
+        )
+        .unwrap_err();
+        assert_eq!(stale_bound_err.code, ErrorCode::CasConflict);
+        assert_eq!(
+            stale_bound_err.message,
+            format!(
+                "CAS precondition failed: expected version {}, found version {}",
+                s2.snapshot_id, s3.snapshot_id
+            )
+        );
     })
     .await
     .unwrap();

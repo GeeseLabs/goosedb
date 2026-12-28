@@ -417,10 +417,27 @@ async fn conflicting_commits_rebase_or_fail_without_damage() {
             }))]);
             let (_, metadata) = lake.catalog.table("sales", "t").unwrap();
             let current = metadata["current-snapshot-id"].to_string();
-            client.fails(&sql.replace("$current", &current), ErrorCode::CasConflict);
+            let msg = client.fails(&sql.replace("$current", &current), ErrorCode::CasConflict);
+            if sql.contains("expected_snapshot_id") {
+                assert!(
+                    msg.starts_with(&format!(
+                        "CAS precondition failed: expected version {current}, found version "
+                    )) && !msg.contains("Some(")
+                        && !msg.contains("None")
+                        && !msg.contains("Iceberg"),
+                    "unexpected REST CAS precondition conflict message: {msg}"
+                );
+            }
             assert_eq!(lake.catalog.take_commits(), 1 + rival_commits, "{sql}");
             assert_eq!(rival.ids("lake.sales.t"), expected, "{sql}");
         }
+        assert_eq!(
+            client.fails(
+                "OPTIMIZE TABLE lake.sales.missing_tbl",
+                ErrorCode::TableNotFound
+            ),
+            "Table 'lake.sales.missing_tbl' not found"
+        );
 
         // A conflict that never clears ends after a bounded number of commits.
         seed(&client, &lake);
