@@ -40,6 +40,7 @@ use goose_sql::TABLE_FUNCTIONS;
 use super::SessionContext;
 use super::information_schema::MetadataScanScope;
 use super::information_schema::relation_coordinates;
+use super::runtime::MetadataScanKind;
 use super::sandbox::SessionSettingRow;
 use crate::DataFrameError;
 
@@ -76,48 +77,21 @@ pub(super) fn views_rows(
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let text = ScalarValue::Utf8;
-    let mut rows = Vec::new();
-    for m in
-        ctx.runtime.mounts().catalogs().filter(|m| {
-            ctx.visible_mount(m) && scope.catalog.as_deref().is_none_or(|c| m.alias == c)
-        })
-    {
-        let ns_filter = scope.schema.as_deref().map(|s| s.replace('.', "\x1f"));
-        let entries = match ctx.catalog_views(&m.alias, ns_filter.as_deref()) {
-            Ok(entries) => entries,
-            Err(err)
-                if scope.schema.is_some() && err.code == goose_ir::ErrorCode::TableNotFound =>
-            {
-                continue;
-            }
-            Err(err) if scope.catalog.is_some() => return Err(err),
-            Err(_) => continue,
+    let metadata = ctx.catalog_metadata_scoped(
+        scope.catalog.as_deref(),
+        scope.schema.as_deref(),
+        MetadataScanKind::ViewsOnly,
+    )?;
+    let mut rows = Vec::with_capacity(metadata.views.len());
+    for parts in metadata.views {
+        let Some((catalog, namespace, table, _)) = relation_coordinates(ctx, &parts) else {
+            continue;
         };
-        for (view_name, ns) in entries {
-            if !ns.is_empty() {
-                rows.push(vec![
-                    text(m.alias.clone()),
-                    text(ns.replace('\x1f', ".")),
-                    text(view_name),
-                ]);
-            }
-        }
-    }
-    if scope.catalog.as_deref().is_none_or(|c| c == "memory") {
-        let metadata =
-            ctx.catalog_metadata_scoped(Some("memory"), scope.schema.as_deref(), false)?;
-        for (parts, _schema) in metadata.tables {
-            let Some((catalog, namespace, table, path)) = relation_coordinates(ctx, &parts) else {
-                continue;
-            };
-            if path.is_empty() && ctx.view_schema(table).is_some() {
-                rows.push(vec![
-                    text(catalog.to_owned()),
-                    text(namespace),
-                    text(table.to_owned()),
-                ]);
-            }
-        }
+        rows.push(vec![
+            text(catalog.to_owned()),
+            text(namespace),
+            text(table.to_owned()),
+        ]);
     }
     Ok(rows)
 }
@@ -159,6 +133,9 @@ pub(super) fn table_format_and_read_only(
         return ("custom".into(), ctx.is_read_only());
     };
     let read_only = ctx.is_read_only() || mount.read_only;
+    if is_view {
+        return ("view".into(), read_only);
+    }
     let format = match mount.kind {
         MountKind::IcebergRest => "iceberg".into(),
         MountKind::Iceberg => {
@@ -284,9 +261,15 @@ pub(super) fn table_properties_rows(
         }
     }
 
-    let metadata =
-        ctx.catalog_metadata_scoped(scope.catalog.as_deref(), scope.schema.as_deref(), true)?;
+    let metadata = ctx.catalog_metadata_scoped(
+        scope.catalog.as_deref(),
+        scope.schema.as_deref(),
+        MetadataScanKind::WithSchemas,
+    )?;
     for (parts, _schema) in metadata.tables {
+        if metadata.views.contains(&parts) {
+            continue;
+        }
         let Some((catalog, schema_name, table, path)) = relation_coordinates(ctx, &parts) else {
             continue;
         };

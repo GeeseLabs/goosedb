@@ -232,6 +232,12 @@ impl SessionContext {
             .ok_or_else(|| DataFrameError::table_not_found("Database is not attached"))?;
         let mut names = BTreeSet::new();
         if let Some(store) = self.view_store(mount).map_err(DataFrameError::from_io)? {
+            if ns.is_some_and(|n| n.split('\x1f').any(str::is_empty)) {
+                return Ok(Vec::new());
+            }
+            if matches!(&store, Store::Rest(c) if c.is_s3_tables()) {
+                return Ok(Vec::new());
+            }
             let ids = match &store {
                 Store::Cas(c) if ns.is_none() => {
                     c.list_all_views().map_err(DataFrameError::from_io)?
@@ -252,8 +258,11 @@ impl SessionContext {
                             Store::Cas(c) => c.list_views(&parts),
                             Store::Rest(c) => {
                                 let c = c.clone();
-                                goose_io::run_io(async move { c.list_views(&n).await })
-                                    .map(|ids| ids.into_iter().map(|id| id.name).collect())
+                                match goose_io::run_io(async move { c.list_views(&n).await }) {
+                                    Ok(ids) => Ok(ids.into_iter().map(|id| id.name).collect()),
+                                    Err(e) if optional_endpoint(&e) => Ok(Vec::new()),
+                                    Err(e) => Err(e),
+                                }
                             }
                         }
                         .map_err(DataFrameError::from_io)?;
@@ -264,7 +273,8 @@ impl SessionContext {
             };
             for (parts, name) in ids {
                 let n = parts.join("\x1f");
-                if self.visible_table(&format!("{db}.{}.{name}", parts.join("."))) {
+                let qualified = format!("{db}.{}.{name}", parts.join("."));
+                if self.visible_in_mount(mount, &qualified) {
                     names.insert((name, n));
                 }
             }
@@ -425,65 +435,85 @@ impl SessionContext {
             self.memory_relation_leaf(name)
                 .filter(|leaf| self.runtime.temp_views.contains_key(*leaf))
         };
-        let (child, sql, metadata) = if let Some(key) = temp_key
+        if let Some(key) = temp_key
             && let Some(view) = self.runtime.temp_views.get(key)
         {
-            (
-                self.view_scope(key, view.database.clone(), view.namespace.clone(), false)?,
-                view.sql.clone(),
-                None,
-            )
-        } else {
-            let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
-                return Ok(None);
-            };
-            if self
-                .resolve_adhoc_uri_source_checked(name)
-                .map_err(DataFrameError::from_io)?
-                .is_some()
-            {
-                return Ok(None);
-            }
-            let Some(store) = self.view_store(m).map_err(DataFrameError::from_io)? else {
-                return Ok(None);
-            };
-            let id = directory_table_id(ns, leaf);
-            let Some((md, _)) = store.load(&id).map_err(DataFrameError::from_io)? else {
-                return Ok(None);
-            };
-            if !self.visible_table(name) {
-                exn::bail!(DataFrameError::access_denied("View access denied"));
-            }
-            let ver = md
-                .current_version()
-                .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
-            let sql = match (md.sql_for_dialect("goose"), ver.representations.as_slice()) {
-                (Some(sql), _) => sql,
-                (None, [ViewRepresentation::Sql { sql, .. }]) => sql,
-                _ => exn::bail!(DataFrameError::invalid_sql(format!(
-                    "Ambiguous view dialects: {:?}",
-                    ver.representations
-                        .iter()
-                        .map(|ViewRepresentation::Sql { dialect, .. }| dialect)
-                        .collect::<Vec<_>>()
-                ))),
-            };
-            let key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
-            let child = self.view_scope(
-                &key,
-                Some(
-                    ver.default_catalog
-                        .clone()
-                        .unwrap_or_else(|| m.alias.clone()),
-                ),
-                Some(ver.default_namespace.join("\x1f")),
-                true,
-            )?;
-            (child, sql.to_owned(), Some(md))
+            let child =
+                self.view_scope(key, view.database.clone(), view.namespace.clone(), false)?;
+            return self.finish_bound_view_plan(name, &child, &view.sql, None, Some(key));
+        }
+        let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
+            return Ok(None);
         };
-        let mut plan = child.checked_view_plan(name, &sql, metadata.is_none())?;
+        if self
+            .resolve_adhoc_uri_source_checked(name)
+            .map_err(DataFrameError::from_io)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        self.resolve_catalog_view_plan(m, ns, leaf, name)
+    }
+
+    pub(in crate::context) fn resolve_catalog_view_plan(
+        &self,
+        m: &MountSpec,
+        ns: Option<&str>,
+        leaf: &str,
+        display_name: &str,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        let Some(store) = self.view_store(m).map_err(DataFrameError::from_io)? else {
+            return Ok(None);
+        };
+        let id = directory_table_id(ns, leaf);
+        let Some((md, _)) = store.load(&id).map_err(DataFrameError::from_io)? else {
+            return Ok(None);
+        };
+        let qualified = format!("{}.{}.{leaf}", m.alias, id.namespace.join("."));
+        if !self.visible_table(display_name) || !self.visible_in_mount(m, &qualified) {
+            exn::bail!(DataFrameError::access_denied("View access denied"));
+        }
+        let ver = md
+            .current_version()
+            .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
+        let sql = match (md.sql_for_dialect("goose"), ver.representations.as_slice()) {
+            (Some(sql), _) => sql.to_owned(),
+            (None, [ViewRepresentation::Sql { sql, .. }]) => sql.clone(),
+            _ => exn::bail!(DataFrameError::invalid_sql(format!(
+                "Ambiguous view dialects: {:?}",
+                ver.representations
+                    .iter()
+                    .map(|ViewRepresentation::Sql { dialect, .. }| dialect)
+                    .collect::<Vec<_>>()
+            ))),
+        };
+        let key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
+        let default_catalog = ver
+            .default_catalog
+            .as_deref()
+            .filter(|cat| self.runtime.mounts.resolve(cat).is_some())
+            .unwrap_or(&m.alias)
+            .to_owned();
+        let child = self.view_scope(
+            &key,
+            Some(default_catalog),
+            Some(ver.default_namespace.join("\x1f")),
+            true,
+        )?;
+        self.finish_bound_view_plan(display_name, &child, &sql, Some(md), None)
+    }
+
+    fn finish_bound_view_plan(
+        &self,
+        name: &str,
+        child: &Self,
+        sql: &str,
+        metadata: Option<ViewMetadata>,
+        temp_key: Option<&str>,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        let mut plan = child.checked_view_plan(name, sql, metadata.is_none())?;
         if metadata.is_none() {
-            child.expand_workspace_views(&mut plan, &SqlBinder::new(&child))?;
+            child.expand_workspace_views(&mut plan, &SqlBinder::new(child))?;
         }
         child.expand_dynamic_views(&mut plan)?;
         let plan = child.qualify_view_scans(plan);

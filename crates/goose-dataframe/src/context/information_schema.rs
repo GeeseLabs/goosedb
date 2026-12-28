@@ -32,6 +32,7 @@ use goose_sample::SampleDataset;
 use super::SessionContext;
 use super::TableStorageOwnership;
 use super::metadata::format_ir_data_type;
+use super::runtime::MetadataScanKind;
 use super::runtime::rows_batch;
 use crate::DataFrameError;
 
@@ -319,55 +320,19 @@ fn tables_or_views_rows(
     scope: &MetadataScanScope,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let text = ScalarValue::Utf8;
-    let mut rows = Vec::new();
-    // Each mount is resolved under this caller's location and credential policy.
-    for m in
-        ctx.runtime.mounts().catalogs().filter(|m| {
-            ctx.visible_mount(m) && scope.catalog.as_deref().is_none_or(|c| m.alias == c)
-        })
-    {
-        // Match catalog_metadata: one unavailable mount must not hide the rest.
-        let ns_filter = scope.schema.as_deref().map(|s| s.replace('.', "\x1f"));
-        let entries = match ctx.catalog_views(&m.alias, ns_filter.as_deref()) {
-            Ok(entries) => entries,
-            Err(err)
-                if scope.schema.is_some() && err.code == goose_ir::ErrorCode::TableNotFound =>
-            {
-                continue;
-            }
-            Err(err) if views_only && scope.catalog.is_some() => return Err(err),
-            Err(_) => continue,
-        };
-        for (n, ns) in entries {
-            if !ns.is_empty() {
-                let mut row = vec![
-                    text(m.alias.clone()),
-                    text(ns.replace('\x1f', ".")),
-                    text(n),
-                    text("VIEW".into()),
-                ];
-                if include_system_columns {
-                    row.push(text("view".into()));
-                    row.push(ScalarValue::Boolean(ctx.is_read_only() || m.read_only));
-                }
-                rows.push(row);
-            }
-        }
-    }
-    let catalog_filter = if views_only {
-        match scope.catalog.as_deref() {
-            None | Some("memory") => Some("memory"),
-            Some(_) => return Ok(rows),
-        }
+    let kind = if views_only {
+        MetadataScanKind::ViewsOnly
     } else {
-        scope.catalog.as_deref()
+        MetadataScanKind::RelationsOnly
     };
-    let metadata = ctx.catalog_metadata_scoped(catalog_filter, scope.schema.as_deref(), false)?;
+    let metadata =
+        ctx.catalog_metadata_scoped(scope.catalog.as_deref(), scope.schema.as_deref(), kind)?;
+    let mut rows = Vec::with_capacity(metadata.tables.len());
     for (parts, _schema) in metadata.tables {
         let Some((catalog, namespace, table, path)) = relation_coordinates(ctx, &parts) else {
             continue;
         };
-        let is_view = path.is_empty() && ctx.view_schema(table).is_some();
+        let is_view = metadata.views.contains(&parts);
         if views_only && !is_view {
             continue;
         }
@@ -375,7 +340,8 @@ fn tables_or_views_rows(
             .is_empty()
             .then(|| ctx.registered_target(table))
             .flatten();
-        let temporary = path.is_empty()
+        let temporary = !is_view
+            && path.is_empty()
             && target
                 .as_ref()
                 .is_some_and(|t| t.format == goose_ir::SinkFormat::Memory);
@@ -415,8 +381,11 @@ fn columns_rows(
 ) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
     let text = ScalarValue::Utf8;
     let mut rows = Vec::new();
-    let metadata =
-        ctx.catalog_metadata_scoped(scope.catalog.as_deref(), scope.schema.as_deref(), true)?;
+    let metadata = ctx.catalog_metadata_scoped(
+        scope.catalog.as_deref(),
+        scope.schema.as_deref(),
+        MetadataScanKind::WithSchemas,
+    )?;
     for (parts, schema) in metadata.tables {
         let Some((catalog, namespace, table, _)) = relation_coordinates(ctx, &parts) else {
             continue;

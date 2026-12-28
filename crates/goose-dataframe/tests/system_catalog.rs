@@ -456,6 +456,16 @@ sql = "SELECT id, 'SECRET_WS_VIEW_SQL_MARKER' AS tag FROM files.dir_pq"
         "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, data_type, is_nullable FROM information_schema.columns ORDER BY 1, 2, 3, 5",
     );
     assert_eq!(sys_cols, info_cols);
+    for row in &sys_cols {
+        for cell in row {
+            if let ScalarValue::Utf8(s) = cell {
+                assert!(
+                    !s.contains("SECRET_") && !s.to_ascii_uppercase().contains("SELECT"),
+                    "system.columns leaked view SQL text: {s}"
+                );
+            }
+        }
+    }
     let orders_cols = query_rows(
         &mut ctx,
         "SELECT column_name, ordinal_position, data_type, is_nullable FROM system.columns WHERE catalog_name = 'lake' AND schema_name = 'analytics' AND table_name = 'orders' ORDER BY ordinal_position",
@@ -474,6 +484,27 @@ sql = "SELECT id, 'SECRET_WS_VIEW_SQL_MARKER' AS tag FROM files.dir_pq"
                 ScalarValue::Int64(2),
                 utf8("VARCHAR"),
                 utf8("YES"),
+            ],
+        ]
+    );
+    let curated_view_cols = query_rows(
+        &mut ctx,
+        "SELECT column_name, ordinal_position, data_type, is_nullable FROM system.columns WHERE catalog_name = 'lake' AND schema_name = 'analytics' AND table_name = 'curated_orders' ORDER BY ordinal_position",
+    );
+    assert_eq!(
+        curated_view_cols,
+        vec![
+            vec![
+                utf8("order_id"),
+                ScalarValue::Int64(1),
+                utf8("BIGINT"),
+                utf8("NO"),
+            ],
+            vec![
+                utf8("marker"),
+                ScalarValue::Int64(2),
+                utf8("VARCHAR"),
+                utf8("NO"),
             ],
         ]
     );
@@ -1218,5 +1249,970 @@ read_only = true
             "SELECT * FROM information_schema.schemata WHERE catalog_name = 'no_such_cat'"
         )
         .is_empty()
+    );
+}
+
+struct MockRestCatalogServer {
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockRestCatalogServer {
+    fn start(routes: BTreeMap<String, (u16, String)>) -> Self {
+        use std::io::Read;
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 65536 {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&req);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = routes
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| (404, r#"{"error":{"message":"not found","type":"NoSuchObjectException","code":404}}"#.to_owned()));
+                let resp = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for MockRestCatalogServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn persisted_catalog_views_populate_columns_and_catalog_metadata_across_cas_iceberg_and_rest() {
+    let root = tempfile::tempdir().unwrap();
+    let cas_dir = root.path().join("cas_warehouse");
+    let ice_dir = root.path().join("ice_warehouse");
+    let rest_backing_dir = root.path().join("rest_backing");
+    std::fs::create_dir_all(&cas_dir).unwrap();
+    std::fs::create_dir_all(&ice_dir).unwrap();
+    std::fs::create_dir_all(&rest_backing_dir).unwrap();
+
+    // Seed real Iceberg table + view metadata in `rest_backing` so our mock `iceberg_rest` server
+    // serves spec-exact TableMetadata and ViewMetadata payloads without hand-rolled JSON drift.
+    let mut rest_seed = SessionContext::new();
+    apply_toml(
+        &mut rest_seed,
+        &format!(
+            r#"[catalogs.rest_cat]
+type = "cas"
+uri = "{}"
+read_only = false
+"#,
+            escaped_path(&rest_backing_dir)
+        ),
+    );
+    rest_seed
+        .execute_etl_sql("CREATE SCHEMA rest_cat.analytics")
+        .unwrap();
+    rest_seed
+        .execute_etl_sql(
+            "CREATE TABLE rest_cat.analytics.rest_orders (order_id BIGINT NOT NULL, amount DECIMAL(18, 2)) USING ICEBERG",
+        )
+        .unwrap();
+    rest_seed
+        .execute_etl_sql(
+            "CREATE VIEW rest_cat.analytics.v_rest (oid, gross_amount) AS SELECT order_id, amount FROM rest_orders",
+        )
+        .unwrap();
+    rest_seed
+        .execute_etl_sql(
+            "CREATE VIEW rest_cat.analytics.v_rest_broken AS SELECT order_id FROM rest_orders",
+        )
+        .unwrap();
+
+    let rest_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        rest_backing_dir.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let rest_tbl = rest_adapter
+        .load_table(&["analytics".into()], "rest_orders")
+        .unwrap()
+        .unwrap();
+    let rest_tbl_meta_loc = escaped_path(std::path::Path::new(&rest_tbl.pointer.metadata_location));
+    let v_rest_json =
+        std::fs::read_to_string(rest_backing_dir.join("_catalog/views/analytics/v_rest.json"))
+            .unwrap();
+    let v_rest_broken_json = std::fs::read_to_string(
+        rest_backing_dir.join("_catalog/views/analytics/v_rest_broken.json"),
+    )
+    .unwrap()
+    .replace("rest_orders", "missing_rest_table");
+
+    let rest_server = MockRestCatalogServer::start(BTreeMap::from([
+        (
+            "/v1/config".into(),
+            (200, r#"{"defaults":{},"overrides":{}}"#.into()),
+        ),
+        (
+            "/v1/namespaces".into(),
+            (200, r#"{"namespaces":[["analytics"]]}"#.into()),
+        ),
+        (
+            "/v1/namespaces/analytics/tables".into(),
+            (
+                200,
+                r#"{"identifiers":[{"namespace":["analytics"],"name":"rest_orders"}]}"#.into(),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/tables/rest_orders".into(),
+            (
+                200,
+                format!(r#"{{"metadata-location":"{rest_tbl_meta_loc}"}}"#),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/views".into(),
+            (
+                200,
+                r#"{"identifiers":[{"namespace":["analytics"],"name":"v_rest"},{"namespace":["analytics"],"name":"v_rest_broken"}]}"#.into(),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/views/v_rest".into(),
+            (
+                200,
+                format!(
+                    r#"{{"metadata-location":"{}/_catalog/views/analytics/v_rest.json","metadata":{v_rest_json}}}"#,
+                    escaped_path(&rest_backing_dir)
+                ),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/views/v_rest_broken".into(),
+            (
+                200,
+                format!(
+                    r#"{{"metadata-location":"{}/_catalog/views/analytics/v_rest_broken.json","metadata":{v_rest_broken_json}}}"#,
+                    escaped_path(&rest_backing_dir)
+                ),
+            ),
+        ),
+    ]));
+
+    // A second REST catalog returning HTTP 501 on `/views` must still expose its tables cleanly.
+    let no_views_rest_server = MockRestCatalogServer::start(BTreeMap::from([
+        (
+            "/v1/config".into(),
+            (200, r#"{"defaults":{},"overrides":{}}"#.into()),
+        ),
+        (
+            "/v1/namespaces".into(),
+            (200, r#"{"namespaces":[["analytics"]]}"#.into()),
+        ),
+        (
+            "/v1/namespaces/analytics/tables".into(),
+            (
+                200,
+                r#"{"identifiers":[{"namespace":["analytics"],"name":"rest_orders"}]}"#.into(),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/tables/rest_orders".into(),
+            (
+                200,
+                format!(r#"{{"metadata-location":"{rest_tbl_meta_loc}"}}"#),
+            ),
+        ),
+        (
+            "/v1/namespaces/analytics/views".into(),
+            (
+                501,
+                r#"{"error":{"message":"views unsupported","type":"UnsupportedOperationException","code":501}}"#.into(),
+            ),
+        ),
+    ]));
+
+    let ws_toml = format!(
+        r#"[catalogs.cas_cat]
+type = "cas"
+uri = "{}"
+read_only = false
+
+[catalogs.ice_cat]
+type = "iceberg"
+uri = "{}"
+read_only = false
+
+[catalogs.rest_cat]
+type = "iceberg_rest"
+uri = "{}"
+read_only = true
+
+[catalogs.rest_noviews]
+type = "iceberg_rest"
+uri = "{}"
+read_only = true
+"#,
+        escaped_path(&cas_dir),
+        escaped_path(&ice_dir),
+        rest_server.base_url(),
+        no_views_rest_server.base_url(),
+    );
+
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    session
+        .apply_workspace(
+            &WorkspaceSpec::parse(&ws_toml).unwrap(),
+            TrustPosture::TrustedHost,
+        )
+        .unwrap();
+
+    for setup_sql in [
+        "CREATE SCHEMA cas_cat.analytics",
+        "CREATE TABLE cas_cat.analytics.events (id BIGINT NOT NULL, note VARCHAR) USING ICEBERG",
+        // Extreme scalars (> 2^53, i64::MIN, ±0.0/NaN/Inf float casts, empty string,
+        // DECIMAL(38,10), LIST, STRUCT)
+        "CREATE VIEW cas_cat.analytics.v_typed AS SELECT \
+            id, \
+            note, \
+            CAST(9007199254740993 AS BIGINT) AS big_exact, \
+            CAST(-9223372036854775808 AS BIGINT) AS min_i64, \
+            CAST('NaN' AS DOUBLE) AS nan_f64, \
+            CAST('-0.0' AS DOUBLE) AS neg_zero, \
+            CAST('Infinity' AS DOUBLE) AS pos_inf, \
+            CAST(12.3456789012 AS DECIMAL(38, 10)) AS hi_dec, \
+            DATE '2026-01-01' AS d_col, \
+            TIMESTAMP '2026-01-01 00:00:00' AS ts_col, \
+            '' AS empty_str, \
+            CAST(NULL AS VARCHAR) AS always_null, \
+            [id, 1] AS id_list, \
+            json_object('k', id) AS id_obj \
+         FROM cas_cat.analytics.events",
+        "CREATE VIEW cas_cat.analytics.v_evolving AS SELECT * FROM analytics.events",
+        "ALTER TABLE cas_cat.analytics.events ADD COLUMN extra DOUBLE",
+        "CREATE SCHEMA ice_cat.core",
+        "CREATE VIEW ice_cat.core.v_cross (event_id, cross_extra) AS SELECT id, extra FROM cas_cat.analytics.v_evolving",
+    ] {
+        session
+            .query(setup_sql, &[])
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+    }
+
+    let run = |s: &goose_dataframe::Session, sql: &str| -> Vec<Vec<ScalarValue>> {
+        let batches = s.query(sql, &[]).unwrap().collect_with_profile().unwrap().0;
+        let mut out = Vec::new();
+        for b in &batches {
+            for r in 0..b.num_rows {
+                out.push(b.get_row(r));
+            }
+        }
+        out
+    };
+
+    // 1. system.columns and information_schema.columns match 1:1 across all catalogs and views.
+    let sys_cols = run(
+        &session,
+        "SELECT catalog_name, schema_name, table_name, column_name, ordinal_position, data_type, is_nullable \
+         FROM system.columns ORDER BY 1, 2, 3, 5",
+    );
+    let info_cols = run(
+        &session,
+        "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, data_type, is_nullable \
+         FROM information_schema.columns ORDER BY 1, 2, 3, 5",
+    );
+    assert_eq!(sys_cols, info_cols);
+
+    // 2. Evolved `SELECT *` view reflects `ALTER TABLE ... ADD COLUMN extra DOUBLE` live in both
+    //    system.columns and cross-catalog aliased view `ice_cat.core.v_cross`.
+    assert_eq!(
+        run(
+            &session,
+            "SELECT column_name, ordinal_position, data_type, is_nullable FROM system.columns \
+             WHERE catalog_name = 'cas_cat' AND schema_name = 'analytics' AND table_name = 'v_evolving' \
+             ORDER BY ordinal_position"
+        ),
+        vec![
+            vec![
+                utf8("id"),
+                ScalarValue::Int64(1),
+                utf8("BIGINT"),
+                utf8("NO")
+            ],
+            vec![
+                utf8("note"),
+                ScalarValue::Int64(2),
+                utf8("VARCHAR"),
+                utf8("YES")
+            ],
+            vec![
+                utf8("extra"),
+                ScalarValue::Int64(3),
+                utf8("DOUBLE"),
+                utf8("YES")
+            ],
+        ]
+    );
+    assert_eq!(
+        run(
+            &session,
+            "SELECT column_name, ordinal_position, data_type, is_nullable FROM system.columns \
+             WHERE catalog_name = 'ice_cat' AND schema_name = 'core' AND table_name = 'v_cross' \
+             ORDER BY ordinal_position"
+        ),
+        vec![
+            vec![
+                utf8("event_id"),
+                ScalarValue::Int64(1),
+                utf8("BIGINT"),
+                utf8("NO")
+            ],
+            vec![
+                utf8("cross_extra"),
+                ScalarValue::Int64(2),
+                utf8("DOUBLE"),
+                utf8("YES")
+            ],
+        ]
+    );
+
+    // 3. `type = "iceberg_rest"` persisted view `v_rest` resolves columns while `v_rest_broken`
+    //    degrades to 0 column rows without failing, and `rest_noviews` (HTTP 501 on `/views`) still
+    //    exposes `rest_orders` columns cleanly.
+    assert_eq!(
+        run(
+            &session,
+            "SELECT column_name, ordinal_position, data_type, is_nullable FROM system.columns \
+             WHERE catalog_name = 'rest_cat' AND schema_name = 'analytics' AND table_name = 'v_rest' \
+             ORDER BY ordinal_position"
+        ),
+        vec![
+            vec![
+                utf8("oid"),
+                ScalarValue::Int64(1),
+                utf8("BIGINT"),
+                utf8("NO")
+            ],
+            vec![
+                utf8("gross_amount"),
+                ScalarValue::Int64(2),
+                utf8("DECIMAL(18,2)"),
+                utf8("YES"),
+            ],
+        ]
+    );
+    assert!(
+        run(
+            &session,
+            "SELECT * FROM system.columns WHERE catalog_name = 'rest_cat' AND table_name = 'v_rest_broken'"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        run(
+            &session,
+            "SELECT COUNT(*) FROM system.columns WHERE catalog_name = 'rest_noviews' AND table_name = 'rest_orders'"
+        ),
+        vec![vec![ScalarValue::Int64(2)]]
+    );
+
+    // 4. `Session::catalog_metadata()` (backing `CatalogSnapshot::local`) includes persisted views
+    //    and matches `DESCRIBE <catalog>.<schema>.<view>` 1:1.
+    let meta = session.catalog_metadata();
+    for (parts, fq) in [
+        (
+            vec![
+                "cas_cat".to_owned(),
+                "analytics".to_owned(),
+                "v_typed".to_owned(),
+            ],
+            "cas_cat.analytics.v_typed",
+        ),
+        (
+            vec![
+                "cas_cat".to_owned(),
+                "analytics".to_owned(),
+                "v_evolving".to_owned(),
+            ],
+            "cas_cat.analytics.v_evolving",
+        ),
+        (
+            vec![
+                "ice_cat".to_owned(),
+                "core".to_owned(),
+                "v_cross".to_owned(),
+            ],
+            "ice_cat.core.v_cross",
+        ),
+        (
+            vec![
+                "rest_cat".to_owned(),
+                "analytics".to_owned(),
+                "v_rest".to_owned(),
+            ],
+            "rest_cat.analytics.v_rest",
+        ),
+    ] {
+        let schema = meta
+            .tables
+            .get(&parts)
+            .unwrap_or_else(|| panic!("CatalogMetadata missing persisted view {fq}"));
+        let described = run(&session, &format!("DESCRIBE {fq}"));
+        let from_meta: Vec<Vec<ScalarValue>> = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                vec![
+                    utf8(&f.name),
+                    utf8(&f.data_type.sql_name()),
+                    ScalarValue::Boolean(f.nullable),
+                    ScalarValue::Boolean(false),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            from_meta, described,
+            "CatalogMetadata vs DESCRIBE mismatch for {fq}"
+        );
+    }
+
+    // Nested multi-level namespace view (`["org", "finance"]` -> `schema_name = "org.finance"`)
+    // resolves columns under both unscoped and `schema_name = 'org.finance'` scoped scans.
+    let cas_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        cas_dir.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    cas_adapter
+        .ensure_namespace_path(&["org".into(), "finance".into()])
+        .unwrap();
+    let nested_spec_schema =
+        goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
+            Field::new("nested_id", DataType::Int64, false),
+        ]))
+        .unwrap();
+    cas_adapter
+        .create_view(
+            &["org".into(), "finance".into()],
+            "v_nested",
+            goose_io::iceberg::CreateViewRequest::new(
+                nested_spec_schema,
+                vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+                    "SELECT id FROM analytics.events",
+                )],
+                vec!["org".into(), "finance".into()],
+                1_700_000_000_000,
+            )
+            .with_default_catalog("cas_cat"),
+        )
+        .unwrap();
+    assert_eq!(
+        run(
+            &session,
+            "SELECT schema_name, column_name, data_type, is_nullable FROM system.columns \
+             WHERE catalog_name = 'cas_cat' AND schema_name = 'org.finance' AND table_name = 'v_nested'"
+        ),
+        vec![vec![
+            utf8("org.finance"),
+            utf8("nested_id"),
+            utf8("BIGINT"),
+            utf8("NO"),
+        ]]
+    );
+    assert!(session.catalog_metadata().tables.contains_key(&vec![
+        "cas_cat".into(),
+        "org".into(),
+        "finance".into(),
+        "v_nested".into(),
+    ]));
+
+    // 5. Re-mounting `cas_warehouse` under a different catalog alias (`remounted_lake`) still
+    //    resolves views whose stored `default-catalog` was `"cas_cat"`.
+    let remount_session = db.session(Default::default()).unwrap();
+    let remount_toml = format!(
+        r#"[catalogs.remounted_lake]
+type = "cas"
+uri = "{}"
+read_only = true
+"#,
+        escaped_path(&cas_dir)
+    );
+    remount_session
+        .apply_workspace(
+            &WorkspaceSpec::parse(&remount_toml).unwrap(),
+            TrustPosture::TrustedHost,
+        )
+        .unwrap();
+    assert_eq!(
+        run(
+            &remount_session,
+            "SELECT COUNT(*) FROM system.columns WHERE catalog_name = 'remounted_lake' AND table_name = 'v_evolving'"
+        ),
+        vec![vec![ScalarValue::Int64(3)]]
+    );
+    // `v_typed` hardcoded `cas_cat.analytics.events` in its SQL, so without `cas_cat` attached it
+    // degrades cleanly to 0 column rows instead of failing the metadata scan.
+    assert_eq!(
+        run(
+            &remount_session,
+            "SELECT COUNT(*) FROM system.columns WHERE catalog_name = 'remounted_lake' AND table_name = 'v_typed'"
+        ),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+    assert_eq!(
+        remount_session
+            .catalog_metadata()
+            .tables
+            .get(&vec![
+                "remounted_lake".into(),
+                "analytics".into(),
+                "v_evolving".into()
+            ])
+            .map(Schema::len),
+        Some(3)
+    );
+}
+
+#[test]
+fn persisted_catalog_views_survive_cycles_corruption_security_invoker_and_shadowing() {
+    let root = tempfile::tempdir().unwrap();
+    let cas_a_dir = root.path().join("cas_a");
+    let cas_b_dir = root.path().join("cas_b");
+    std::fs::create_dir_all(&cas_a_dir).unwrap();
+    std::fs::create_dir_all(&cas_b_dir).unwrap();
+
+    let mut ctx = SessionContext::new();
+    let ws = format!(
+        r#"[catalogs.cas_a]
+type = "cas"
+uri = "{}"
+read_only = false
+
+[catalogs.cas_b]
+type = "cas"
+uri = "{}"
+read_only = false
+"#,
+        escaped_path(&cas_a_dir),
+        escaped_path(&cas_b_dir),
+    );
+    apply_toml(&mut ctx, &ws);
+
+    for sql in [
+        "CREATE SCHEMA cas_a.analytics",
+        "CREATE SCHEMA cas_b.analytics",
+        "CREATE TABLE cas_a.analytics.healthy_base (id BIGINT NOT NULL, label VARCHAR) USING ICEBERG",
+        "CREATE TABLE cas_a.analytics.ephemeral_base (x BIGINT) USING ICEBERG",
+        "CREATE TABLE cas_a.analytics.secret_salaries (emp_id BIGINT NOT NULL, salary DECIMAL(12, 2)) USING ICEBERG",
+        "CREATE VIEW cas_a.analytics.v_healthy AS SELECT id, label, 'PUBLIC_OK' AS tag FROM cas_a.analytics.healthy_base",
+        "CREATE VIEW cas_a.analytics.v_dropped AS SELECT x FROM cas_a.analytics.ephemeral_base",
+        "DROP TABLE cas_a.analytics.ephemeral_base",
+        "CREATE VIEW cas_a.analytics.v_upstream AS SELECT 1 AS a, 2 AS b",
+        "CREATE VIEW cas_a.analytics.v_pinned_mismatch (c1, c2) AS SELECT * FROM cas_a.analytics.v_upstream",
+        "CREATE OR REPLACE VIEW cas_a.analytics.v_upstream AS SELECT 1 AS a, 2 AS b, 3 AS c",
+        "CREATE VIEW cas_a.analytics.v_over_secret AS SELECT emp_id, 'CLASSIFIED_VIEW_SQL_MARKER_777' AS probe FROM cas_a.analytics.secret_salaries",
+        "CREATE VIEW cas_a.analytics.v_direct_denied AS SELECT id, 'DENIED_VIEW_SQL_MARKER_888' AS probe FROM cas_a.analytics.healthy_base",
+        "CREATE VIEW cas_a.analytics.shared_v AS SELECT CAST(42 AS BIGINT) AS cat_a_col",
+        "CREATE VIEW cas_b.analytics.shared_v AS SELECT 'from_b' AS cat_b_col, true AS b_flag",
+        "CREATE TEMP VIEW shared_v AS SELECT CAST(3.5 AS DOUBLE) AS temp_col",
+    ] {
+        ctx.execute_etl_sql(sql).unwrap();
+    }
+
+    // Inject adversarial / corrupted persisted views directly into `cas_a` (`_catalog`):
+    // self-cycle, 2-cycle, 3-cycle, 70-deep chain (> 64 limit), invalid SQL, empty SQL, DML SQL,
+    // type error SQL, ambiguous non-goose dialects, and truncated raw JSON bytes on disk.
+    let adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        cas_a_dir.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let spec_schema =
+        goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+        ]))
+        .unwrap();
+    let inject_view = |name: &str, reps: Vec<goose_io::iceberg::ViewRepresentation>| {
+        let req = goose_io::iceberg::CreateViewRequest::new(
+            spec_schema.clone(),
+            reps,
+            vec!["analytics".into()],
+            1_700_000_000_000,
+        )
+        .with_default_catalog("cas_a");
+        adapter
+            .create_view(&["analytics".into()], name, req)
+            .unwrap();
+    };
+
+    use goose_io::iceberg::ViewRepresentation;
+    inject_view(
+        "v_self",
+        vec![ViewRepresentation::goose_sql(
+            "SELECT * FROM cas_a.analytics.v_self",
+        )],
+    );
+    inject_view(
+        "v_cyc_a",
+        vec![ViewRepresentation::goose_sql(
+            "SELECT * FROM cas_a.analytics.v_cyc_b",
+        )],
+    );
+    inject_view(
+        "v_cyc_b",
+        vec![ViewRepresentation::goose_sql(
+            "SELECT * FROM cas_a.analytics.v_cyc_a",
+        )],
+    );
+    inject_view(
+        "v_c1",
+        vec![ViewRepresentation::goose_sql("SELECT * FROM v_c2")],
+    );
+    inject_view(
+        "v_c2",
+        vec![ViewRepresentation::goose_sql("SELECT * FROM v_c3")],
+    );
+    inject_view(
+        "v_c3",
+        vec![ViewRepresentation::goose_sql("SELECT * FROM v_c1")],
+    );
+
+    inject_view(
+        "v_bad_syntax",
+        vec![ViewRepresentation::goose_sql(
+            "SELECT FROM WHERE SECRET_CORRUPT_SQL_999",
+        )],
+    );
+    inject_view("v_empty_sql", vec![ViewRepresentation::goose_sql("   ")]);
+    inject_view(
+        "v_dml_sql",
+        vec![ViewRepresentation::goose_sql(
+            "DELETE FROM cas_a.analytics.healthy_base",
+        )],
+    );
+    inject_view(
+        "v_type_err",
+        vec![ViewRepresentation::goose_sql(
+            "SELECT 1 + 'not_a_number' AS n",
+        )],
+    );
+    inject_view(
+        "v_ambiguous_dialect",
+        vec![
+            ViewRepresentation::Sql {
+                dialect: "spark".into(),
+                sql: "SELECT 1 AS n".into(),
+            },
+            ViewRepresentation::Sql {
+                dialect: "trino".into(),
+                sql: "SELECT 1 AS n".into(),
+            },
+        ],
+    );
+    std::fs::write(
+        cas_a_dir.join("_catalog/views/analytics/v_truncated_json.json"),
+        b"{\"format-version\": 1, \"broken",
+    )
+    .unwrap();
+
+    // 1. Unfiltered metadata scans succeed without panic or stack overflow; broken/cyclic/corrupt
+    //    views emit 0 rows in `system.columns` & `information_schema.columns`, while healthy views
+    //    across `memory`, `cas_a`, and `cas_b` retain all columns!
+    let all_cols = query_rows(
+        &mut ctx,
+        "SELECT catalog_name, schema_name, table_name, column_name, ordinal_position, data_type, is_nullable \
+         FROM system.columns ORDER BY 1, 2, 3, 5",
+    );
+    assert_eq!(
+        all_cols,
+        query_rows(
+            &mut ctx,
+            "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, data_type, is_nullable \
+             FROM information_schema.columns ORDER BY 1, 2, 3, 5"
+        )
+    );
+    for broken in [
+        "v_dropped",
+        "v_pinned_mismatch",
+        "v_self",
+        "v_cyc_a",
+        "v_cyc_b",
+        "v_c1",
+        "v_c2",
+        "v_c3",
+        "v_bad_syntax",
+        "v_empty_sql",
+        "v_dml_sql",
+        "v_type_err",
+        "v_ambiguous_dialect",
+        "v_truncated_json",
+    ] {
+        assert!(
+            !all_cols.iter().any(|r| r[2] == utf8(broken)),
+            "broken view '{broken}' must not emit unresolvable columns in system.columns"
+        );
+    }
+    assert!(
+        all_cols
+            .iter()
+            .any(|r| r[0] == utf8("cas_a") && r[2] == utf8("v_healthy") && r[3] == utf8("tag"))
+    );
+
+    // 2. Shadowing precedence & multi-catalog isolation (`shared_v` in memory, cas_a, and cas_b),
+    //    even across `USE` context switches and empty/malformed `schema_name` pushdown filters.
+    for use_target in ["USE cas_a.analytics", "USE cas_b.analytics", "USE memory"] {
+        ctx.execute_etl_sql(use_target).unwrap();
+        let shared = query_rows(
+            &mut ctx,
+            "SELECT catalog_name, schema_name, column_name, data_type FROM system.columns \
+             WHERE table_name = 'shared_v' ORDER BY 1, 2, ordinal_position",
+        );
+        assert_eq!(
+            shared,
+            vec![
+                vec![
+                    utf8("cas_a"),
+                    utf8("analytics"),
+                    utf8("cat_a_col"),
+                    utf8("BIGINT")
+                ],
+                vec![
+                    utf8("cas_b"),
+                    utf8("analytics"),
+                    utf8("cat_b_col"),
+                    utf8("VARCHAR")
+                ],
+                vec![
+                    utf8("cas_b"),
+                    utf8("analytics"),
+                    utf8("b_flag"),
+                    utf8("BOOLEAN")
+                ],
+                vec![
+                    utf8("memory"),
+                    utf8("default"),
+                    utf8("temp_col"),
+                    utf8("DOUBLE")
+                ],
+            ],
+            "context `{use_target}` altered persisted view columns"
+        );
+    }
+    for empty_filter in ["", ".bad", "analytics..sub"] {
+        assert!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT * FROM system.columns WHERE catalog_name = 'cas_a' AND schema_name = '{empty_filter}'"
+                )
+            )
+            .is_empty()
+        );
+        assert!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT * FROM system.views WHERE catalog_name = 'cas_a' AND schema_name = '{empty_filter}'"
+                )
+            )
+            .is_empty()
+        );
+    }
+
+    // 3. `SECURITY INVOKER` & `catalog_filter` privacy + read-only session enforcement: Deny base
+    //    table `secret_salaries` and direct view `v_direct_denied`.
+    let mut invoker = ctx.fork();
+    invoker.set_catalog_filter(|name, _mount, _loc, _scan| {
+        !name.ends_with("secret_salaries") && !name.ends_with("v_direct_denied")
+    });
+    invoker
+        .execute_etl_sql("SET sandbox_read_only = true")
+        .unwrap();
+
+    // Verify healthy views remain visible with `read_only = true` in `system.tables` and full
+    // columns in `system.columns` / `CatalogMetadata`, while `v_over_secret` (invoker denied on
+    // underlying table) and `v_direct_denied` expose ZERO columns and ZERO SQL markers anywhere.
+    let invoker_cols = query_rows(&mut invoker, "SELECT * FROM system.columns");
+    let invoker_views = query_rows(&mut invoker, "SELECT * FROM system.views");
+    let invoker_tables = query_rows(&mut invoker, "SELECT * FROM system.tables");
+    assert!(
+        invoker_cols
+            .iter()
+            .any(|r| r[0] == utf8("cas_a") && r[2] == utf8("v_healthy"))
+    );
+    assert!(!invoker_cols.iter().any(|r| r[2] == utf8("v_over_secret")
+        || r[2] == utf8("secret_salaries")
+        || r[2] == utf8("v_direct_denied")));
+    assert!(
+        !invoker_views
+            .iter()
+            .any(|r| r[2] == utf8("v_direct_denied"))
+    );
+    assert!(invoker_tables.contains(&vec![
+        utf8("cas_a"),
+        utf8("analytics"),
+        utf8("v_healthy"),
+        utf8("VIEW"),
+        utf8("view"),
+        ScalarValue::Boolean(true),
+    ]));
+
+    for rows in [&invoker_cols, &invoker_views, &invoker_tables] {
+        for row in rows {
+            for cell in row {
+                if let ScalarValue::Utf8(s) = cell {
+                    for forbidden in [
+                        "CLASSIFIED_VIEW_SQL_MARKER_777",
+                        "DENIED_VIEW_SQL_MARKER_888",
+                        "SECRET_CORRUPT_SQL_999",
+                    ] {
+                        assert!(!s.contains(forbidden), "metadata leaked view SQL: {s}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Even after `USE cas_a.analytics`, both qualified and unqualified `SELECT` / `DESCRIBE` on
+    // `v_over_secret` and `v_direct_denied` fail with `AccessDenied` and leak zero view SQL.
+    invoker.execute_etl_sql("USE cas_a.analytics").unwrap();
+    for denied_sql in [
+        "SELECT * FROM cas_a.analytics.v_over_secret",
+        "DESCRIBE cas_a.analytics.v_over_secret",
+        "SELECT * FROM v_over_secret",
+        "DESCRIBE v_over_secret",
+        "SELECT * FROM cas_a.analytics.v_direct_denied",
+        "DESCRIBE cas_a.analytics.v_direct_denied",
+        "SELECT * FROM v_direct_denied",
+        "DESCRIBE v_direct_denied",
+    ] {
+        let err = invoker.execute_etl_sql(denied_sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "`{denied_sql}`: {err}");
+        let msg = format!("{err:?}");
+        for forbidden in [
+            "CLASSIFIED_VIEW_SQL_MARKER_777",
+            "DENIED_VIEW_SQL_MARKER_888",
+            "secret_salaries",
+        ] {
+            assert!(
+                !msg.contains(forbidden),
+                "`{denied_sql}` error leaked '{forbidden}': {msg}"
+            );
+        }
+    }
+
+    let invoker_db = Database::from_context(invoker);
+    let invoker_session = invoker_db.session(Default::default()).unwrap();
+    let invoker_meta = invoker_session.catalog_metadata();
+    assert!(invoker_meta.tables.contains_key(&vec![
+        "cas_a".into(),
+        "analytics".into(),
+        "v_healthy".into()
+    ]));
+    assert!(!invoker_meta.tables.contains_key(&vec![
+        "cas_a".into(),
+        "analytics".into(),
+        "v_over_secret".into()
+    ]));
+    assert!(!invoker_meta.tables.contains_key(&vec![
+        "cas_a".into(),
+        "analytics".into(),
+        "v_direct_denied".into()
+    ]));
+
+    // 4. Excessive nesting (> 64 view depth) in a dedicated catalog degrades cleanly without
+    //    overflowing the 2 MiB test thread stack while still resolving shallow views in the chain.
+    let deep_dir = root.path().join("cas_deep");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    let mut deep_ctx = SessionContext::new();
+    apply_toml(
+        &mut deep_ctx,
+        &format!(
+            "[catalogs.deep]\ntype = \"cas\"\nuri = \"{}\"\nread_only = false\n",
+            escaped_path(&deep_dir)
+        ),
+    );
+    deep_ctx.execute_etl_sql("CREATE SCHEMA deep.s").unwrap();
+    deep_ctx
+        .execute_etl_sql("CREATE TABLE deep.s.base (n BIGINT NOT NULL) USING ICEBERG")
+        .unwrap();
+    let deep_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        deep_dir.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let deep_view = |name: &str, sql: String| {
+        let req = goose_io::iceberg::CreateViewRequest::new(
+            spec_schema.clone(),
+            vec![ViewRepresentation::goose_sql(sql)],
+            vec!["s".into()],
+            1_700_000_000_000,
+        )
+        .with_default_catalog("deep");
+        deep_adapter.create_view(&["s".into()], name, req).unwrap();
+    };
+    deep_view("v_66", "SELECT n FROM deep.s.base".into());
+    for idx in (0..66).rev() {
+        deep_view(
+            &format!("v_{idx}"),
+            format!("SELECT n FROM deep.s.v_{}", idx + 1),
+        );
+    }
+    let deep_cols = query_rows(
+        &mut deep_ctx,
+        "SELECT table_name, column_name FROM system.columns WHERE catalog_name = 'deep'",
+    );
+    assert!(
+        !deep_cols.iter().any(|r| r[0] == utf8("v_0")),
+        "v_0 (> 64 nesting hops) must degrade cleanly with 0 columns"
+    );
+    assert!(
+        deep_cols.contains(&vec![utf8("v_66"), utf8("n")]),
+        "shallow view in the same catalog must still resolve"
     );
 }

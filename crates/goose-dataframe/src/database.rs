@@ -188,6 +188,7 @@ impl SessionOptions {
 pub struct CatalogMetadata {
     pub databases: Vec<String>,
     pub tables: std::collections::BTreeMap<Vec<String>, Schema>,
+    pub(crate) views: std::collections::BTreeSet<Vec<String>>,
 }
 
 pub struct Database {
