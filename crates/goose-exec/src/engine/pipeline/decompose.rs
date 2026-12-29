@@ -651,12 +651,14 @@ fn assemble_pipeline<'plan>(
                 left,
                 join_type,
                 on,
+                filter,
                 ..
             } = node
             else {
                 return false;
             };
             let keyless_infallible_skip = on.is_empty()
+                && filter.is_none()
                 && empty_right_means_empty_output(*join_type)
                 && !plan_may_error(left)
                 && !plan_is_volatile_or_oneshot(left);
