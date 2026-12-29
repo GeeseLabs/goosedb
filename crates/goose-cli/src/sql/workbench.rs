@@ -46,6 +46,135 @@ struct WorkbenchSqlOpts {
     explain: bool,
     table_pattern: Option<String>,
     plan_only: bool,
+    allow_meta: bool,
+}
+
+/// Whether `stmt` is an execution-bearing `EXPLAIN ANALYZE` / `EXPLAIN (... ANALYZE ...)`, which
+/// must be rejected in plan-only (`F6`) mode.
+pub fn is_explain_analyze(stmt: &str) -> bool {
+    let Some(rest) = repl::lexer::strip_leading_ws_and_comments(stmt) else {
+        return false;
+    };
+    let Some(after_explain) = rest
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("EXPLAIN"))
+        .and_then(|_| rest.get(7..))
+        .filter(|r| r.is_empty() || !r.chars().next().unwrap().is_alphanumeric())
+    else {
+        return false;
+    };
+    let Some(mut tail) = repl::lexer::strip_leading_ws_and_comments(after_explain) else {
+        return false;
+    };
+    if let Some(inner) = tail.strip_prefix('(') {
+        let Some(first) = repl::lexer::strip_leading_ws_and_comments(inner) else {
+            return false;
+        };
+        let first_end = first
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(first.len());
+        let first_word = &first[..first_end];
+        if first.starts_with('(')
+            || matches!(
+                first_word.to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "VALUES" | "FROM" | "TABLE"
+            )
+        {
+            return false;
+        }
+        // Scan bare option keywords inside `EXPLAIN (...)`, skipping quoted strings and comments.
+        let mut cursor = first;
+        while !cursor.is_empty() {
+            let Some(next) = repl::lexer::strip_leading_ws_and_comments(cursor) else {
+                return false;
+            };
+            cursor = next;
+            let Some(ch) = cursor.chars().next() else {
+                break;
+            };
+            match ch {
+                ')' => break,
+                '\'' | '"' => {
+                    let quote = ch;
+                    let mut chars = cursor[1..].char_indices();
+                    let mut closed = cursor.len();
+                    while let Some((idx, c)) = chars.next() {
+                        if c == quote {
+                            if chars.as_str().starts_with(quote) {
+                                chars.next();
+                            } else {
+                                closed = 1 + idx + quote.len_utf8();
+                                break;
+                            }
+                        }
+                    }
+                    cursor = &cursor[closed..];
+                }
+                c if c.is_alphanumeric() || c == '_' => {
+                    let end = cursor
+                        .find(|c: char| !c.is_alphanumeric() && c != '_')
+                        .unwrap_or(cursor.len());
+                    if cursor[..end].eq_ignore_ascii_case("ANALYZE") {
+                        return true;
+                    }
+                    cursor = &cursor[end..];
+                }
+                _ => cursor = &cursor[ch.len_utf8()..],
+            }
+        }
+        return false;
+    }
+    while !tail.is_empty() {
+        let word_end = tail
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(tail.len());
+        let word = &tail[..word_end];
+        if word.eq_ignore_ascii_case("ANALYZE") {
+            return true;
+        }
+        if !matches!(
+            word.to_ascii_uppercase().as_str(),
+            "VERBOSE"
+                | "LOGICAL"
+                | "PHYSICAL"
+                | "OPTIMIZED"
+                | "EXECUTION"
+                | "FORMAT"
+                | "TEXT"
+                | "JSON"
+                | "DOT"
+                | "TREE"
+                | "COSTS"
+                | "STATS"
+                | "ALL"
+        ) {
+            break;
+        }
+        let Some(next) = repl::lexer::strip_leading_ws_and_comments(&tail[word_end..]) else {
+            break;
+        };
+        tail = next;
+    }
+    false
+}
+
+fn validate_workbench_statement(
+    stmt: &str,
+    plan_only: bool,
+    allow_meta: bool,
+) -> exn::Result<(), CliError> {
+    if plan_only && is_explain_analyze(stmt) {
+        exn::bail!(CliError::invalid_arg(
+            "EXPLAIN ANALYZE executes the query and cannot run in plan-only mode (F6)"
+        ));
+    }
+    if !allow_meta && repl::lexer::looks_like_inline_meta(stmt) {
+        exn::bail!(CliError::new(
+            goose_ir::ErrorCode::InvalidSql,
+            "Enter a dot or backslash command on its own line",
+        ));
+    }
+    Ok(())
 }
 
 fn execute_workbench_sql(
@@ -60,6 +189,7 @@ fn execute_workbench_sql(
         explain,
         table_pattern,
         plan_only,
+        allow_meta,
     } = opts;
     let run_single = |conn: &mut Connection,
                       stmt: &str,
@@ -68,6 +198,7 @@ fn execute_workbench_sql(
         if cancel.load(Ordering::Acquire) {
             exn::bail!(CliError::interrupted());
         }
+        validate_workbench_statement(stmt, plan_only, allow_meta)?;
         let effective_sql = if plan_only
             && !repl::first_sql_word(stmt).is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"))
         {
@@ -78,7 +209,9 @@ fn execute_workbench_sql(
         match conn {
             Connection::Local { sql: local, .. } => {
                 let mut msg_buf = Vec::new();
-                if !plan_only && local.edit_workspace(&effective_sql, &mut msg_buf)? {
+                let eff_meta = effective_sql.trim_start().starts_with(['.', '\\']);
+                let allow_edit = allow_meta || (!plan_only && !eff_meta);
+                if allow_edit && local.edit_workspace(&effective_sql, &mut msg_buf)? {
                     return Ok(Some((None, String::from_utf8_lossy(&msg_buf).into_owned())));
                 }
                 if let Some((mut remote, remote_sql)) = local.remote(&effective_sql)? {
@@ -128,6 +261,20 @@ fn execute_workbench_sql(
     };
 
     let items = repl::lexer::split_workbench_statements(sql);
+    if allow_meta && items.len() > 1 {
+        return crate::tui::app::BackendEvent::Error {
+            message: "Meta-command cannot be combined with additional SQL statements".to_owned(),
+            interrupted: false,
+        };
+    }
+    for item in &items {
+        if let Err(err) = validate_workbench_statement(item.sql, plan_only, allow_meta) {
+            return crate::tui::app::BackendEvent::Error {
+                message: err.to_string(),
+                interrupted: false,
+            };
+        }
+    }
     let mut catalog_dirty = false;
     let invalidate = |conn: &mut Connection| match conn {
         Connection::Local { sql, .. } => sql.invalidate_catalog(),
@@ -310,6 +457,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     explain,
                     table_pattern,
                     plan_only,
+                    allow_meta,
                 } => execute_workbench_sql(
                     &mut conn,
                     &sql,
@@ -317,6 +465,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                         explain,
                         table_pattern,
                         plan_only,
+                        allow_meta,
                     },
                     &cancel,
                     &prog_tx,
@@ -388,6 +537,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
     }
 
     fn cancel(&mut self) {
+        self.pending.clear();
         self.cancel_flag.store(true, Ordering::Release);
         self.cancel_notify.set();
         self.active_ai_child.kill();

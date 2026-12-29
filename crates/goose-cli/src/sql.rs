@@ -46,6 +46,8 @@ use self::copy_upload::stage;
 use self::copy_upload::stage_typed_csv_as_parquet;
 use self::copy_upload::upload_commit_idempotency_key;
 pub use self::local::LocalSql;
+#[cfg(feature = "test-utils")]
+pub use self::workbench::is_explain_analyze;
 use self::workbench::run_interactive_repl;
 use self::workbench::run_interactive_repl_with_startup;
 use crate::cli::ExploreTarget;

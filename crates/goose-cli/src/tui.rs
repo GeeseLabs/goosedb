@@ -742,11 +742,11 @@ pub(crate) fn run_with_startup(
         if app.take_cancel_request() {
             driver.cancel();
         }
-        for req in app.drain_requests() {
-            driver.dispatch(req);
-        }
         if app.should_quit || termination_signaled() {
             break 'main Ok(());
+        }
+        for req in app.drain_requests() {
+            driver.dispatch(req);
         }
     };
 

@@ -94,6 +94,7 @@ pub enum BackendRequest {
         explain: bool,
         table_pattern: Option<String>,
         plan_only: bool,
+        allow_meta: bool,
     },
     Connect {
         args: String,
@@ -199,8 +200,22 @@ pub(crate) struct LayoutHitbox {
 }
 
 pub(super) enum ScriptQueueItem {
-    Entry(String),
+    Meta {
+        text: String,
+        plan_only: bool,
+    },
+    Sql {
+        sql: String,
+        expanded: bool,
+        plan_only: bool,
+    },
     PopDepth,
+}
+
+impl ScriptQueueItem {
+    pub(super) fn is_meta(&self) -> bool {
+        matches!(self, Self::Meta { .. })
+    }
 }
 
 pub struct WorkbenchApp {
@@ -224,6 +239,11 @@ pub struct WorkbenchApp {
     pub(super) detected_theme: ThemeKind,
     pub last_sql: String,
     pub(super) last_output: Option<Arc<QueryOutput>>,
+    /// A `.connect` is running. Once it succeeds, connection-bound result state is cleared.
+    pub(super) pending_connect: bool,
+    /// A context switch (`.connect`, `.use`, or `USE ...`) is running; if it fails, queued
+    /// follow-up statements must abort instead of executing against the previous target.
+    pub(super) pending_context_switch: bool,
     pub explore: ExplorePipeline,
     pub(super) explore_rollback: Option<ExplorePipeline>,
     pub(super) pending_explore_dispatch: bool,
@@ -231,8 +251,12 @@ pub struct WorkbenchApp {
     pub(super) cwd: Option<PathBuf>,
     pub should_quit: bool,
     pub(super) pending_requests: Vec<BackendRequest>,
+    /// Whether a background catalog refresh is currently queued or running on the driver.
+    pub(super) pending_refresh: bool,
     pub(super) script_queue: std::collections::VecDeque<ScriptQueueItem>,
-    pub(super) script_depth: usize,
+    /// Per-nesting-depth failure flag for active `.read` scripts; `script_failed.len()` is the
+    /// active `.read` depth, so a parent SQL error does not poison an inner child script's exit.
+    pub(super) script_failed: Vec<bool>,
     pub(super) pending_force_expanded: bool,
     pub(super) pending_meta_suffix: Option<String>,
     pub(super) cancel_requested: bool,
@@ -326,6 +350,8 @@ impl WorkbenchApp {
             detected_theme: theme_kind,
             last_sql: String::new(),
             last_output: None,
+            pending_connect: false,
+            pending_context_switch: false,
             explore: ExplorePipeline::default(),
             explore_rollback: None,
             pending_explore_dispatch: false,
@@ -333,8 +359,9 @@ impl WorkbenchApp {
             cwd: cwd.map(std::path::Path::to_path_buf),
             should_quit: false,
             pending_requests: Vec::new(),
+            pending_refresh: false,
             script_queue: std::collections::VecDeque::new(),
-            script_depth: 0,
+            script_failed: Vec::new(),
             pending_force_expanded: false,
             pending_meta_suffix: None,
             cancel_requested: false,
@@ -447,8 +474,17 @@ impl WorkbenchApp {
         Ok(())
     }
 
+    pub(super) fn script_depth(&self) -> usize {
+        self.script_failed.len()
+    }
+
+    pub(super) fn clear_script_state(&mut self) {
+        self.script_queue.clear();
+        self.script_failed.clear();
+    }
+
     pub(super) fn has_inflight_request(&self) -> bool {
-        self.is_running() || !self.pending_requests.is_empty()
+        self.is_running() || self.pending_refresh || !self.pending_requests.is_empty()
     }
 
     fn record_query_output(&mut self, record: QueryOutputRecord, now_ns: u64) {
@@ -560,8 +596,7 @@ impl WorkbenchApp {
                     self.status = StatusKind::Error;
                     self.status_detail = "Error".to_owned();
                     self.transcript.finish_running(body);
-                    self.script_queue.clear();
-                    self.script_depth = 0;
+                    self.clear_script_state();
                 } else {
                     self.transcript.push_intermediate(body);
                 }
@@ -693,6 +728,8 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.pending_meta_suffix = None;
+                self.pending_connect = false;
+                self.pending_context_switch = false;
                 self.sync_catalog(connection_label, catalogs, catalog);
                 self.record_query_output(
                     QueryOutputRecord {
@@ -715,10 +752,31 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
+                self.pending_context_switch = false;
                 self.pending_explore_dispatch = false;
                 self.explore_rollback = None;
                 self.auto_open_inspector = false;
                 self.session.once = None;
+                if std::mem::take(&mut self.pending_connect) {
+                    self.last_output = None;
+                    self.last_sql.clear();
+                    self.grid = ResultGrid::empty();
+                    self.plan = PlanView::default();
+                    self.profile = ProfileView::default();
+                    self.explore = ExplorePipeline::default();
+                    self.explore_rollback = None;
+                    if matches!(
+                        self.modal,
+                        Some(
+                            Modal::Inspector { .. }
+                                | Modal::CellInspector { .. }
+                                | Modal::Export { .. }
+                                | Modal::ColumnFilter { .. }
+                        )
+                    ) {
+                        self.modal = None;
+                    }
+                }
                 let suffix = self.pending_meta_suffix.take();
                 self.sync_catalog(connection_label, catalogs, catalog);
                 self.status = StatusKind::Ready;
@@ -752,15 +810,17 @@ impl WorkbenchApp {
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
                 self.pending_meta_suffix = None;
+                let was_connect = std::mem::take(&mut self.pending_connect);
+                let was_context_switch = std::mem::take(&mut self.pending_context_switch);
                 self.pending_explore_dispatch = false;
+                self.pending_refresh = false;
                 self.auto_open_inspector = false;
                 if let Some(prev) = self.explore_rollback.take() {
                     self.explore = prev;
                 }
                 self.session.once = None;
                 if interrupted {
-                    self.script_queue.clear();
-                    self.script_depth = 0;
+                    self.clear_script_state();
                     self.status = StatusKind::Cancelled;
                     self.status_detail = "Cancelled".to_owned();
                     self.transcript.finish_running(TurnBody::Cancelled);
@@ -768,7 +828,14 @@ impl WorkbenchApp {
                     self.status = StatusKind::Error;
                     self.status_detail = "Error".to_owned();
                     self.transcript.finish_running(TurnBody::Error(message));
-                    self.pump_script_queue(now_ns);
+                    if self.script_failed.is_empty() || was_connect || was_context_switch {
+                        self.clear_script_state();
+                    } else {
+                        if let Some(failed) = self.script_failed.last_mut() {
+                            *failed = true;
+                        }
+                        self.pump_script_queue(now_ns);
+                    }
                 }
             }
             BackendEvent::CatalogRefreshed {
@@ -776,6 +843,7 @@ impl WorkbenchApp {
                 connection_label,
                 catalogs,
             } => {
+                self.pending_refresh = false;
                 self.catalog.refresh_local_files();
                 self.sync_catalog(connection_label, catalogs, Some(snapshot));
                 self.status_detail = "Catalog refreshed".to_owned();

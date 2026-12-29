@@ -37,6 +37,63 @@ use crate::tui::explore::FilterOp;
 use crate::tui::theme::ThemeKind;
 use crate::tui::transcript::TurnBody;
 
+struct SqlDispatchOptions {
+    table_pattern: Option<String>,
+    plan_only: bool,
+    force_expanded: bool,
+    allow_meta: bool,
+    is_context_switch: bool,
+    trailing_output: Option<String>,
+}
+
+/// Splits a script into structured commands and SQL statements to run one after another.
+fn script_items(script: &str, plan_only: bool) -> Vec<ScriptQueueItem> {
+    split_script_entries(script)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            ScriptEntry::Meta(text) => Some(ScriptQueueItem::Meta { text, plan_only }),
+            ScriptEntry::Sql { range, expanded } => {
+                let sql = script[range].trim();
+                (!sql.is_empty()).then(|| ScriptQueueItem::Sql {
+                    sql: sql.to_owned(),
+                    expanded,
+                    plan_only,
+                })
+            }
+        })
+        .collect()
+}
+
+/// Whether executing `spec` with `value` mutates external state, connections, files, or session
+/// context and must therefore be blocked in plan-only (`F6`) mode.
+fn is_side_effecting_in_plan_only(spec: &registry::CommandSpec, value: &str) -> bool {
+    match spec.id {
+        CommandId::Use | CommandId::Once | CommandId::Cd | CommandId::Quit | CommandId::Clear => {
+            true
+        }
+        CommandId::Connect | CommandId::Output | CommandId::Perf => !value.is_empty(),
+        CommandId::Workspace => {
+            !value.is_empty()
+                && !value
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case("show"))
+        }
+        CommandId::Config => value
+            .split_whitespace()
+            .next()
+            .is_some_and(|sub| sub.eq_ignore_ascii_case("export")),
+        CommandId::Set => value
+            .split_once(|c: char| c == '=' || c.is_whitespace())
+            .is_some_and(|(key, _)| {
+                registry::lookup_setting(key.trim())
+                    .is_some_and(|s| matches!(s.key, "history_file" | "history_size"))
+            }),
+        CommandId::History => value.eq_ignore_ascii_case("clear"),
+        _ => false,
+    }
+}
+
 impl WorkbenchApp {
     pub fn submit_editor(&mut self, plan_only: bool, now_ns: u64) {
         if self.has_inflight_request() {
@@ -48,21 +105,50 @@ impl WorkbenchApp {
         if trimmed.is_empty() {
             return;
         }
-        let is_meta = registry::is_meta(trimmed);
-        let quit = is_meta
-            && registry::lookup_command(&registry::parse(trimmed).0)
-                .is_some_and(|spec| spec.id == CommandId::Quit);
-        if !quit && history::should_persist_history(&raw) {
+        let entries = script_items(trimmed, plan_only);
+        let is_single_quit = matches!(
+            entries.as_slice(),
+            [ScriptQueueItem::Meta { text, .. }]
+                if registry::lookup_command(&registry::parse(text).0)
+                    .is_some_and(|spec| spec.id == CommandId::Quit)
+        );
+        let persistable = !is_single_quit
+            && history::should_persist_history(&raw)
+            && entries.iter().all(|item| match item {
+                ScriptQueueItem::Meta { text, .. } => history::should_persist_history(text),
+                ScriptQueueItem::Sql { sql, .. } => history::should_persist_history(sql),
+                ScriptQueueItem::PopDepth => true,
+            });
+        if persistable {
             self.history.add(trimmed);
         }
         let submitted = trimmed.to_owned();
         self.editor.clear();
-        if is_meta {
-            self.handle_meta_command(&submitted, now_ns);
-            return;
-        }
         if let Some(prompt) = ai::parse_ai_prompt(&submitted) {
             self.handle_ai_prompt(&submitted, prompt, now_ns);
+            return;
+        }
+        let has_inline_meta = entries.iter().any(|item| match item {
+            ScriptQueueItem::Sql { sql, .. } => crate::repl::lexer::split_workbench_statements(sql)
+                .iter()
+                .any(|stmt| crate::repl::lexer::looks_like_inline_meta(stmt.sql)),
+            _ => false,
+        });
+        if entries.iter().any(ScriptQueueItem::is_meta) || has_inline_meta {
+            if entries.len() != 1 || has_inline_meta {
+                self.push_meta_error(
+                    &submitted,
+                    "Run dot-commands separately from SQL statements",
+                );
+                return;
+            }
+            let Some(ScriptQueueItem::Meta { text, plan_only }) = entries.into_iter().next() else {
+                unreachable!();
+            };
+            self.handle_meta_command(&text, plan_only, now_ns);
+            if self.status != StatusKind::Error && !self.script_queue.is_empty() {
+                self.pump_script_queue(now_ns);
+            }
             return;
         }
         self.dispatch_sql(&submitted, None, plan_only, now_ns);
@@ -117,14 +203,28 @@ impl WorkbenchApp {
         }
     }
 
-    fn handle_meta_command(&mut self, text: &str, now_ns: u64) {
-        let quiet_script = self.script_depth > 0 && !self.session.settings.echo;
+    fn handle_meta_command(&mut self, text: &str, plan_only: bool, now_ns: u64) {
+        let quiet_script = self.script_depth() > 0 && !self.session.settings.echo;
         let echo_text =
-            if quiet_script || (self.script_depth > 0 && !history::safe_to_echo_sql(text)) {
+            if quiet_script || (self.script_depth() > 0 && !history::safe_to_echo_sql(text)) {
                 ""
             } else {
                 text
             };
+        let (command, value) = registry::parse(text);
+        let parsed_spec = registry::lookup_command(&command);
+        if plan_only
+            && let Some(spec) = parsed_spec
+            && is_side_effecting_in_plan_only(spec, value)
+        {
+            self.push_meta_error(
+                echo_text,
+                format!("{} cannot run in plan-only mode (F6)", spec.name),
+            );
+            return;
+        }
+        let is_context_switch = parsed_spec
+            .is_some_and(|spec| matches!(spec.id, CommandId::Use | CommandId::Workspace));
         let plan = match self.session.plan_meta(text, &mut self.history) {
             Ok(plan) => plan,
             Err(err) => {
@@ -138,6 +238,7 @@ impl WorkbenchApp {
             }
             MetaPlan::Clear => {
                 self.transcript.clear();
+                self.status = StatusKind::Ready;
                 self.status_detail = "Cleared".to_owned();
             }
             MetaPlan::Connect(None) => {
@@ -150,6 +251,8 @@ impl WorkbenchApp {
             MetaPlan::Connect(Some(args)) => {
                 self.transcript.push_running(echo_text.to_owned());
                 self.start_running(now_ns, "Connecting…");
+                self.pending_connect = true;
+                self.pending_context_switch = true;
                 self.pending_requests.push(BackendRequest::Connect { args });
             }
             MetaPlan::RunSql {
@@ -157,60 +260,59 @@ impl WorkbenchApp {
                 table_pattern,
                 trailing_output,
             } => {
+                // Read-only bare `.workspace` / `.settings` print workspace state rather than SQL;
+                // reject trailing statements so F6 plan-only mode cannot be bypassed.
+                let is_meta_sql = registry::is_meta(&sql);
+                if is_meta_sql && crate::repl::lexer::split_workbench_statements(&sql).len() > 1 {
+                    self.push_meta_error(
+                        echo_text,
+                        "Meta-command cannot be combined with additional SQL statements",
+                    );
+                    return;
+                }
+                let meta_plan_only = plan_only && !is_meta_sql;
                 self.dispatch_sql_with_echo(
                     echo_text,
                     &sql,
-                    table_pattern,
-                    false,
-                    trailing_output,
+                    SqlDispatchOptions {
+                        table_pattern,
+                        plan_only: meta_plan_only,
+                        force_expanded: false,
+                        allow_meta: is_meta_sql,
+                        is_context_switch,
+                        trailing_output,
+                    },
                     now_ns,
                 );
             }
             MetaPlan::ReadScript { path, display_arg } => {
-                if self.script_depth >= MAX_READ_DEPTH {
+                if self.script_depth() >= MAX_READ_DEPTH {
                     self.push_meta_error(
                         echo_text,
                         format!(".read nesting depth exceeded (max {MAX_READ_DEPTH})"),
                     );
-                    self.script_queue.clear();
-                    self.script_depth = 0;
+                    self.clear_script_state();
                     return;
                 }
                 match read_script(&path) {
                     Ok(script) => {
-                        let items: Vec<String> = split_script_entries(&script)
-                            .into_iter()
-                            .filter_map(|entry| match entry {
-                                ScriptEntry::Meta(line) => Some(line),
-                                ScriptEntry::Sql { range, expanded } => {
-                                    let stmt = script[range].trim();
-                                    if stmt.is_empty() {
-                                        None
-                                    } else if expanded {
-                                        Some(format!("{stmt}\\G"))
-                                    } else {
-                                        Some(stmt.to_owned())
-                                    }
-                                }
-                            })
-                            .collect();
+                        let items = script_items(&script, plan_only);
                         if !quiet_script {
                             self.transcript.push_completed(
                                 echo_text.to_owned(),
                                 TurnBody::Message(format!("Reading {display_arg}")),
                             );
                         }
-                        self.script_depth += 1;
+                        self.status = StatusKind::Ready;
+                        self.script_failed.push(false);
                         self.script_queue.push_front(ScriptQueueItem::PopDepth);
                         for item in items.into_iter().rev() {
-                            self.script_queue.push_front(ScriptQueueItem::Entry(item));
+                            self.script_queue.push_front(item);
                         }
-                        self.pump_script_queue(now_ns);
                     }
                     Err(err) => {
                         self.push_meta_error(echo_text, err.to_string());
-                        self.script_queue.clear();
-                        self.script_depth = 0;
+                        self.clear_script_state();
                     }
                 }
             }
@@ -304,36 +406,68 @@ impl WorkbenchApp {
         plan_only: bool,
         now_ns: u64,
     ) {
-        self.dispatch_sql_with_echo(sql, sql, table_pattern, plan_only, None, now_ns);
+        self.dispatch_sql_with_echo(
+            sql,
+            sql,
+            SqlDispatchOptions {
+                table_pattern,
+                plan_only,
+                force_expanded: false,
+                allow_meta: false,
+                is_context_switch: false,
+                trailing_output: None,
+            },
+            now_ns,
+        );
     }
 
     pub(super) fn pump_script_queue(&mut self, now_ns: u64) {
         while !self.has_inflight_request() && !self.should_quit {
             let Some(item) = self.script_queue.pop_front() else {
-                self.script_depth = 0;
+                self.clear_script_state();
                 return;
             };
             match item {
                 ScriptQueueItem::PopDepth => {
-                    self.script_depth = self.script_depth.saturating_sub(1);
-                }
-                ScriptQueueItem::Entry(next) => {
-                    if registry::is_meta(&next) {
-                        self.handle_meta_command(&next, now_ns);
-                        if self.status == StatusKind::Error {
-                            self.script_queue.clear();
-                            self.script_depth = 0;
-                            return;
-                        }
-                    } else {
-                        let echo = if self.session.settings.echo && history::safe_to_echo_sql(&next)
-                        {
-                            next.as_str()
-                        } else {
-                            ""
-                        };
-                        self.dispatch_sql_with_echo(echo, &next, None, false, None, now_ns);
+                    let frame_failed = self.script_failed.pop().unwrap_or(false);
+                    if frame_failed && !self.script_queue.is_empty() {
+                        self.clear_script_state();
+                        return;
                     }
+                }
+                ScriptQueueItem::Meta { text, plan_only } => {
+                    self.handle_meta_command(&text, plan_only, now_ns);
+                    if self.status == StatusKind::Error {
+                        self.clear_script_state();
+                        return;
+                    }
+                }
+                ScriptQueueItem::Sql {
+                    sql,
+                    expanded,
+                    plan_only,
+                } => {
+                    // Entries of the editor itself show like any other submission.
+                    let echo = if self.script_depth() == 0
+                        || (self.session.settings.echo && history::safe_to_echo_sql(&sql))
+                    {
+                        sql.as_str()
+                    } else {
+                        ""
+                    };
+                    self.dispatch_sql_with_echo(
+                        echo,
+                        &sql,
+                        SqlDispatchOptions {
+                            table_pattern: None,
+                            plan_only,
+                            force_expanded: expanded,
+                            allow_meta: false,
+                            is_context_switch: false,
+                            trailing_output: None,
+                        },
+                        now_ns,
+                    );
                 }
             }
         }
@@ -343,19 +477,30 @@ impl WorkbenchApp {
         &mut self,
         echo: &str,
         sql: &str,
-        table_pattern: Option<String>,
-        plan_only: bool,
-        trailing_output: Option<String>,
+        opts: SqlDispatchOptions,
         now_ns: u64,
     ) {
         if self.has_inflight_request() {
             self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
             return;
         }
+        let SqlDispatchOptions {
+            table_pattern,
+            plan_only,
+            force_expanded,
+            allow_meta,
+            is_context_switch,
+            trailing_output,
+        } = opts;
         self.pending_meta_suffix = trailing_output;
-        self.pending_force_expanded = crate::repl::lexer::split_workbench_statements(sql)
-            .last()
-            .is_some_and(|stmt| stmt.expanded);
+        let statements = crate::repl::lexer::split_workbench_statements(sql);
+        self.pending_context_switch = is_context_switch
+            || statements.iter().any(|stmt| {
+                crate::workspace::is_use_statement(stmt.sql)
+                    || (!allow_meta && crate::repl::lexer::looks_like_inline_meta(stmt.sql))
+            });
+        self.pending_force_expanded =
+            force_expanded || statements.last().is_some_and(|stmt| stmt.expanded);
         self.transcript.push_running(echo.to_owned());
         self.start_running(
             now_ns,
@@ -371,6 +516,7 @@ impl WorkbenchApp {
             explain,
             table_pattern,
             plan_only,
+            allow_meta,
         });
     }
 

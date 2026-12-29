@@ -373,5 +373,67 @@ fn repl_read_enforces_depth_16_recursion_guard_while_allowing_sequential_reads()
     .unwrap();
     assert_eq!(count, 18);
 
+    // Line-mode `.read` aborts remaining SQL after a failed `USE` context switch (including `#`
+    // and `//` declaration comment prefixes) and rejects inline backslash commands (`\c`).
+    for (idx, body) in [
+        "/* switch */ USE missing\nDROP TABLE users;\n",
+        "# header\nUSE missing;\nDROP TABLE users;\n",
+        "// header\nUSE missing;\nDROP TABLE users;\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad_use = dir.join(format!("bad_use_{idx}.sql"));
+        std::fs::write(&bad_use, body).unwrap();
+        let mut seen_sql = Vec::new();
+        let err = run(
+            format!(".read {}\n", bad_use.display()).as_bytes(),
+            Vec::new(),
+            ReplSettings::new(OutputFormat::Table, false, false, false),
+            |sql, _, _| {
+                seen_sql.push(sql.to_owned());
+                if sql.to_ascii_uppercase().contains("USE") {
+                    return Err(api::error::CliError::invalid_arg("unknown catalog").into());
+                }
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("unknown catalog"), "{}", err.message);
+        assert_eq!(
+            seen_sql.len(),
+            1,
+            "DROP TABLE must not run after failed USE in .read ({body:?}): {seen_sql:?}"
+        );
+    }
+
+    let inline_c = dir.join("inline_c.sql");
+    std::fs::write(
+        &inline_c,
+        "SELECT 1; /* note */ \\c other.goose; DROP TABLE users;\n",
+    )
+    .unwrap();
+    let mut inline_seen = Vec::new();
+    let err = run(
+        format!(".read {}\n", inline_c.display()).as_bytes(),
+        Vec::new(),
+        ReplSettings::new(OutputFormat::Table, false, false, false),
+        |sql, _, _| {
+            inline_seen.push(sql.to_owned());
+            Ok(None)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("own line"),
+        "inline \\c must be rejected before executor: {}",
+        err.message
+    );
+    assert_eq!(
+        inline_seen,
+        ["SELECT 1"],
+        "rejected inline \\c must abort follow-up DROP TABLE: {inline_seen:?}"
+    );
+
     std::fs::remove_dir_all(dir).unwrap();
 }

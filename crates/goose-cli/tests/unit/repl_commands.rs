@@ -111,6 +111,69 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert!(is_complete("SELECT $body$nested $$ ; still open$body$;"));
     assert!(!is_complete("SELECT $body$unclosed;"));
 
+    // Backtick identifiers, where a doubled backtick stands for itself
+    for sql in ["SELECT `a;b`;", "SELECT `it's`;", "SELECT `a``;b`;"] {
+        assert_eq!(split_statements(sql).len(), 1, "{sql}");
+        assert!(is_complete(sql), "{sql}");
+    }
+    assert!(!is_complete("SELECT `a;"));
+
+    // `E'...'` strings, where a backslash escapes the quote
+    assert!(is_complete(r"SELECT E'it\'s;';"));
+    assert!(!is_complete(r"SELECT e'it\'s;'"));
+    assert_eq!(split_statements(r"SELECT E'foo\\'; SELECT 2;").len(), 2);
+    // Elsewhere a backslash is an ordinary character, and `e` can end a name.
+    assert_eq!(
+        split_statements(r"SELECT 'foo\'; SELECT type'\'; SELECT 3;").len(),
+        3
+    );
+
+    // Parameters and names with `$` start no dollar-quoted string, and nothing inside one ends it
+    assert!(is_complete("SELECT $tag$ $amount ; $$ $tag$;"));
+    assert_eq!(
+        split_statements("SELECT $amount, a$b$; SELECT b$b$;").len(),
+        2
+    );
+    // EOF right after a `$name` parameter must never panic when checking for a dollar-quote tag.
+    assert_eq!(split_statements("SELECT $amount").len(), 1);
+    assert!(!is_complete("SELECT $amount"));
+    assert_eq!(split_statements(r"SELECT $e'x\'; SELECT 2;").len(), 2);
+    assert_eq!(split_statements("SELECT 1 -- note\r; SELECT 2;").len(), 2);
+    // Bare CR ends line comments in `is_only_ws_or_comments` and `is_complete`.
+    assert_eq!(split_statements("-- note\rSELECT 1; SELECT 2;").len(), 2);
+    assert!(!is_complete("SELECT 1; -- note\rSELECT 2"));
+    // Unicode dollar-quote tags and Unicode whitespace separators match `goose-parser`.
+    assert!(is_complete("SELECT $é$a;b$é$;"));
+    assert_eq!(split_statements("SELECT $é$a;b$é$;").len(), 1);
+    assert!(!is_complete("SELECT $é$a;b$é$"));
+    assert_eq!(split_statements("SELECT\u{00A0}$$a;b$$;").len(), 1);
+    // Mixed SQL + standalone meta-command batches complete cleanly, while trailing SQL does not.
+    assert!(is_complete("SELECT 1;\n.timer off"));
+    assert!(is_complete("SELECT 1;\n-- note\n.timer off"));
+    assert!(is_complete("SELECT 1;\n/* note */\n.timer off"));
+    assert!(is_complete("SELECT 1; /* first\nsecond */\n.timer off"));
+    assert!(!is_complete("SELECT 1;\n/* note */ .output report.txt"));
+    assert!(!is_complete("SELECT 1;\n/* unclosed"));
+    assert!(is_complete("-- note\n.timer on"));
+    assert!(is_complete("/* note */\n.timer on"));
+    assert!(is_complete("SELECT 1;\n.nullvalue it's"));
+    assert!(!is_complete("-- comment only\n"));
+    assert!(is_complete(".timer on\n.mode json"));
+    assert!(!is_complete(".timer on\nSELECT 1"));
+    assert!(!is_complete(".timer on\nUSE sample\nDELETE FROM users"));
+    assert!(is_complete("USE memory -- example; DROP TABLE users;"));
+    assert!(is_complete(
+        ".timer on\nUSE sample\nDELETE FROM users\nWHERE id = 1;"
+    ));
+    assert!(is_complete(
+        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users;"
+    ));
+    assert!(!is_complete(
+        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users"
+    ));
+    assert!(!is_complete("SELECT 1;\n.timer off\nSELECT 2"));
+    assert!(is_complete("SELECT 1;\n.timer off\nSELECT 2;"));
+
     // Line comments & nested block comments containing semicolons
     assert!(!is_complete("SELECT 1 -- ; not a terminator"));
     assert!(is_complete("SELECT 1; -- trailing comment"));
@@ -144,4 +207,43 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_and_splits() {
     assert!(script[slices[1].range.clone()].trim().contains("$$c;d$$"));
     assert!(!slices[2].expanded);
     assert!(script[slices[2].range.clone()].trim().ends_with("SELECT 3"));
+
+    // Commented declarations, multiline declarations, backtick-quoted declarations, and Unicode
+    // prefixes agree between `is_complete` and `split_workbench_statements`.
+    assert!(is_complete("/* note */ USE memory\nSELECT 1;"));
+    let commented_decl =
+        api::repl::lexer::split_workbench_statements("/* note */ USE memory\nSELECT 1;");
+    assert_eq!(commented_decl.len(), 2, "{commented_decl:?}");
+    assert!(commented_decl[0].is_declaration);
+    assert_eq!(commented_decl[0].sql, "USE memory");
+    assert_eq!(commented_decl[1].sql, "SELECT 1");
+
+    let multiline_decl = api::repl::lexer::split_workbench_statements("USE\nmemory;\nSELECT 1;");
+    assert_eq!(multiline_decl.len(), 2, "{multiline_decl:?}");
+    assert!(multiline_decl[0].is_declaration);
+    assert_eq!(multiline_decl[0].sql, "USE\nmemory;");
+    assert_eq!(multiline_decl[1].sql, "SELECT 1");
+
+    let backtick_decl = api::repl::lexer::split_workbench_statements("USE `a--b`\nSELECT 1;");
+    assert_eq!(backtick_decl.len(), 2, "{backtick_decl:?}");
+    assert!(backtick_decl[0].is_declaration);
+    assert_eq!(backtick_decl[0].sql, "USE `a--b`");
+    assert_eq!(backtick_decl[1].sql, "SELECT 1");
+
+    // Repeated multibyte UTF-8 input near byte 6 and repeated `#;` without newlines stay linear.
+    let unicode_batch = "abcdeé;".repeat(256);
+    assert!(is_complete(&unicode_batch));
+    let hash_batch = "#;".repeat(1024);
+    assert!(is_complete(&hash_batch));
+
+    // Mid-batch declarations agree between `is_complete` and `split_workbench_statements`.
+    let mid_decl_sql = "SELECT 1;\nUSE memory\nSELECT 2;";
+    assert!(is_complete(mid_decl_sql));
+    let mid_decl = api::repl::lexer::split_workbench_statements(mid_decl_sql);
+    assert_eq!(mid_decl.len(), 3, "{mid_decl:?}");
+    assert!(!mid_decl[0].is_declaration);
+    assert!(mid_decl[1].is_declaration);
+    assert_eq!(mid_decl[1].sql, "USE memory");
+    assert!(!mid_decl[2].is_declaration);
+    assert_eq!(mid_decl[2].sql, "SELECT 2");
 }

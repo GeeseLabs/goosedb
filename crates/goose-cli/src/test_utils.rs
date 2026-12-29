@@ -239,6 +239,7 @@ pub mod repl {
         pub use crate::repl::lexer::ends_with_expanded_terminator;
         pub use crate::repl::lexer::is_complete;
         pub use crate::repl::lexer::split_statements;
+        pub use crate::repl::lexer::split_workbench_statements;
         pub use crate::repl::lexer::strip_expanded_terminator;
     }
     pub mod helper {
@@ -271,6 +272,7 @@ pub mod serve {
 }
 pub mod sql {
     pub use crate::sql::LocalSql;
+    pub use crate::sql::is_explain_analyze;
     pub use crate::sql::open_connection_cancellable;
 }
 pub mod stdin_sniff {
@@ -285,6 +287,7 @@ pub mod stdin_sniff {
 }
 pub mod tui {
     pub use crate::tui::PanicHookGuard;
+    pub use crate::tui::ai::extract_generated_sql;
     pub use crate::tui::app::BackendEvent;
     pub use crate::tui::app::BackendRequest;
     pub use crate::tui::app::FocusPane;

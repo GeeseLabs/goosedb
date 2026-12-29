@@ -269,7 +269,7 @@ pub(crate) fn build_schema_json(prompt: &str, catalog: &str, snapshot: &CatalogS
 }
 
 /// Strips optional markdown code fences and validates that stdout contains one SQL statement.
-pub(crate) fn extract_generated_sql(raw: &str) -> exn::Result<String, CliError> {
+pub fn extract_generated_sql(raw: &str) -> exn::Result<String, CliError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         exn::bail!(CliError::invalid_arg(
@@ -305,7 +305,12 @@ pub(crate) fn extract_generated_sql(raw: &str) -> exn::Result<String, CliError> 
             "AI command returned empty SQL output"
         ));
     }
-    if registry::is_meta(unfenced) || is_ai_prompt(unfenced) {
+    if registry::is_meta(unfenced)
+        || is_ai_prompt(unfenced)
+        || crate::repl::split_script_entries(unfenced)
+            .iter()
+            .any(|entry| matches!(entry, crate::repl::ScriptEntry::Meta(_)))
+    {
         exn::bail!(CliError::invalid_arg(
             "AI command must return a SQL statement, not a REPL command"
         ));
@@ -335,12 +340,35 @@ pub(crate) fn extract_generated_sql(raw: &str) -> exn::Result<String, CliError> 
             "AI command returned empty SQL output"
         ));
     }
-    if registry::is_meta(stmt) || is_ai_prompt(stmt) {
+    if is_ai_prompt(stmt)
+        || lexer::looks_like_inline_meta(stmt)
+        || crate::repl::split_script_entries(stmt)
+            .iter()
+            .any(|entry| matches!(entry, crate::repl::ScriptEntry::Meta(_)))
+    {
         exn::bail!(CliError::invalid_arg(
             "AI command must return a SQL statement, not a REPL command"
         ));
     }
-    Ok(format!("{stmt};"))
+    let exec_stmts = lexer::split_workbench_statements(stmt);
+    if exec_stmts.len() != 1 {
+        exn::bail!(CliError::invalid_arg(format!(
+            "AI command returned {} statements; expected a single SQL statement",
+            exec_stmts.len()
+        )));
+    }
+    let normalized = format!("{stmt};");
+    if lexer::is_complete(&normalized) {
+        Ok(normalized)
+    } else {
+        let terminated = format!("{stmt}\n;");
+        if !lexer::is_complete(&terminated) {
+            exn::bail!(CliError::invalid_arg(
+                "AI command returned an incomplete SQL statement"
+            ));
+        }
+        Ok(terminated)
+    }
 }
 
 /// Runs the configured AI command (`ai_cmd` override, `GOOSE_AI_CMD`, or `[client].ai_cmd`)

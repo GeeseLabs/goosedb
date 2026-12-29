@@ -27,6 +27,7 @@ use super::EXPORT_FORMATS;
 use super::FocusPane;
 use super::InspectorTab;
 use super::Modal;
+use super::StatusKind;
 use super::WorkbenchApp;
 use crate::repl::ident::expand_path;
 use crate::repl::lexer::is_complete;
@@ -34,6 +35,7 @@ use crate::tui::catalog::CatalogAction;
 use crate::tui::explore::FILTER_OPS;
 use crate::tui::grid::GridClick;
 use crate::tui::modals::replace_extension;
+use crate::tui::transcript::TurnBody;
 
 impl WorkbenchApp {
     pub fn handle_paste(&mut self, text: &str) {
@@ -68,22 +70,50 @@ impl WorkbenchApp {
     pub fn handle_key(&mut self, key: KeyEvent, now_ns: u64) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Ctrl+Q always exits immediately.
+        // Ctrl+Q always exits immediately without dispatching unsent queued requests.
         if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
-            if self.is_running() {
+            if self.is_running() || self.pending_refresh {
                 self.cancel_requested = true;
             }
+            self.pending_requests.clear();
+            self.clear_script_state();
             self.should_quit = true;
             return;
         }
 
         // Ctrl+C cancels running query, closes modal/completion, clears prompt, or double-exits.
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
-            if self.is_running() {
-                self.cancel_requested = true;
+            if self.is_running() || self.pending_refresh {
+                let was_running = self.is_running();
+                let had_unsent = !self.pending_requests.is_empty();
+                self.clear_script_state();
                 self.auto_open_inspector = false;
-                self.status_detail = "Cancelling…".to_owned();
                 self.last_interrupt_empty = false;
+                if had_unsent {
+                    self.pending_requests.clear();
+                    self.pending_refresh = false;
+                    if was_running {
+                        self.live.stop();
+                        self.run_started_ns = None;
+                        self.pending_force_expanded = false;
+                        self.pending_meta_suffix = None;
+                        self.pending_connect = false;
+                        self.pending_context_switch = false;
+                        self.pending_explore_dispatch = false;
+                        if let Some(prev) = self.explore_rollback.take() {
+                            self.explore = prev;
+                        }
+                        self.session.once = None;
+                        self.status = StatusKind::Cancelled;
+                        self.status_detail = "Cancelled".to_owned();
+                        self.transcript.finish_running(TurnBody::Cancelled);
+                    } else {
+                        self.status_detail = "Cancelled".to_owned();
+                    }
+                } else {
+                    self.cancel_requested = true;
+                    self.status_detail = "Cancelling…".to_owned();
+                }
                 return;
             }
             if self.modal.take().is_some() {
@@ -653,6 +683,7 @@ impl WorkbenchApp {
                     self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
                     return;
                 }
+                self.pending_refresh = true;
                 self.pending_requests.push(BackendRequest::RefreshCatalog);
                 self.status_detail = "Refreshing catalog…".to_owned();
             }
