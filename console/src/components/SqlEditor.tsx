@@ -1,7 +1,8 @@
-import { completionTables } from "../lib/sql";
+import { completionTables, quotedCompletionRange } from "../lib/sql";
+import { quoteIdent, quoteSingleIdent } from "../lib/format";
 import { autocompletion, closeCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
+import { catalogHasRootSchema, isLocalMemoryRelation, quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
 import { PostgreSQL, schemaCompletionSource, sql } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
@@ -92,15 +93,38 @@ function buildSqlSchema(catalog: CatalogView | null): Record<string, string[]> {
   return schema;
 }
 
+function applyQuotedCompletion(rendered: string) {
+  return (view: EditorView, _completion: Completion, from: number, to: number) => {
+    const range = quotedCompletionRange(view.state.doc.toString(), from, to);
+    view.dispatch({
+      changes: { from: range.from, to: range.to, insert: rendered },
+      selection: { anchor: range.from + rendered.length },
+    });
+  };
+}
+
+function normalizeCompletionLabel(label: string, rawNames: Set<string>): string {
+  if (rawNames.has(label)) return label;
+  if (label.length >= 2 && label.startsWith('"') && label.endsWith('"')) {
+    return label.slice(1, -1).replaceAll('""', '"');
+  }
+  return label;
+}
+
 function buildSqlExtensions(catalog: CatalogView | null) {
   const seenTables = new Set<string>();
+  const rawSchemaNames = new Set<string>();
   const tableOptions: Completion[] = [];
   const catTypeByName = new Map((catalog?.catalogs ?? []).map((c) => [c.catalog_name, c.catalog_type]));
   for (const t of catalog?.tables ?? []) {
+    rawSchemaNames.add(t.name);
+    if (t.table_name) rawSchemaNames.add(t.table_name);
+    for (const part of t.name.split(".")) rawSchemaNames.add(part);
+    for (const f of t.schema_fields) rawSchemaNames.add(f.name);
     const shortName = t.table_name || (t.name.split(".").pop() ?? t.name);
-    const isMemoryDefault =
-      t.catalog_name.toLowerCase() === "memory" &&
-      (!t.schema_name || t.schema_name.toLowerCase() === "default");
+    const catType = catTypeByName.get(t.catalog_name) ?? "custom";
+    const meta = { tableType: t.table_type, format: t.format || t.kind };
+    const isMemoryDefault = isLocalMemoryRelation(t.catalog_name, catType, t.schema_name, meta);
     const label = isMemoryDefault ? shortName : t.name;
     const key = label.toLowerCase();
     if (seenTables.has(key)) continue;
@@ -109,14 +133,16 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       ? [shortName]
       : relationPartsForSystemEntry(
           t.catalog_name,
-          catTypeByName.get(t.catalog_name) ?? "custom",
+          catType,
           t.schema_name,
           t.table_name,
+          catalogHasRootSchema(catalog, t.catalog_name),
+          meta,
         );
     const isSample = t.kind === "sample" || t.catalog_name.toLowerCase() === "sample";
     tableOptions.push({
       label,
-      apply: quoteRelation(label, parts),
+      apply: applyQuotedCompletion(quoteRelation(label, parts)),
       detail: (t.format || t.kind).toLowerCase(),
       type: "class",
       boost: isSample ? 70 : 95,
@@ -130,10 +156,12 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       const word = context.matchBefore(/[\w$]+/);
 
       const docText = context.state.doc.toString();
-      const beforeCursor = docText.slice(0, word?.from ?? context.pos);
-      const qualifier = beforeCursor.match(/([\w$]+)\.$/)?.[1];
-      if (!word && !qualifier && !context.explicit) return null;
-      const afterTableKw = /\b(?:from|join)\s+$/i.test(beforeCursor);
+      const beforeWord = docText.slice(0, word?.from ?? context.pos);
+      const beforeToken = beforeWord.endsWith('"') ? beforeWord.slice(0, -1) : beforeWord;
+      const qualifierMatch = beforeToken.match(/(?:"((?:""|[^"\n])+)"|([\w$]+))\.$/);
+      const qualifier = qualifierMatch?.[1]?.replaceAll('""', '"') ?? qualifierMatch?.[2];
+      if (!word && !qualifier && !beforeWord.endsWith('"') && !context.explicit) return null;
+      const afterTableKw = /\b(?:from|join)\s+$/i.test(beforeToken);
 
       if (afterTableKw) {
         return tableOptions.length
@@ -161,6 +189,7 @@ function buildSqlExtensions(catalog: CatalogView | null) {
             seen.add(key);
             options.push({
               label: f.name,
+              apply: applyQuotedCompletion(quoteSingleIdent(f.name)),
               detail: `${f.data_type.toLowerCase()} · ${source}`,
               type: "property",
               boost: 95,
@@ -177,6 +206,7 @@ function buildSqlExtensions(catalog: CatalogView | null) {
             seen.add(key);
             options.push({
               label: f.name,
+              apply: applyQuotedCompletion(quoteSingleIdent(f.name)),
               detail: `${shortTable} · ${f.data_type.toLowerCase()}`,
               type: "property",
               boost: isSample ? 20 : 65,
@@ -191,15 +221,26 @@ function buildSqlExtensions(catalog: CatalogView | null) {
 
   return [
     catalogSource,
-    // Prefer the catalog entry with storage details over a second bare table name.
+    // Prefer the catalog entry with storage details and apply consistent SQL identifier quoting.
     PostgreSQL.language.data.of({
       autocomplete: async (context: CompletionContext) => {
         const result = await schemaSource(context);
-        if (!result || !/\b(?:from|join)\s+$/i.test(context.state.sliceDoc(0, result.from))) return result;
-        return {
-          ...result,
-          options: result.options.filter((option) => !seenTables.has(option.label.toLowerCase())),
-        };
+        if (!result) return null;
+        const afterTable = /\b(?:from|join)\s+"?$/i.test(context.state.sliceDoc(0, result.from));
+        const options = result.options
+          .filter((option) => !(afterTable && seenTables.has(option.label.toLowerCase())))
+          .map((option) => {
+            const raw = normalizeCompletionLabel(option.label, rawSchemaNames);
+            return {
+              ...option,
+              apply: applyQuotedCompletion(
+                option.type === "type" || option.type === "class"
+                  ? quoteIdent(raw)
+                  : quoteSingleIdent(raw),
+              ),
+            };
+          });
+        return options.length ? { ...result, options } : null;
       },
     }),
     sql({ dialect: PostgreSQL, upperCaseKeywords: true }),

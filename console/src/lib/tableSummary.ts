@@ -1,4 +1,4 @@
-import { fmtBytes, fmtNum, quoteIdent } from "./format.ts";
+import { fmtBytes, fmtNum, quoteIdent, quoteSingleIdent } from "./format.ts";
 import type { CatalogEntry, CatalogView, FieldDto, JobRecord, SchemaEntry, TableRecord } from "../types.ts";
 
 export const AUTO_PROFILE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
@@ -58,6 +58,7 @@ export interface TableSummaryTarget {
   fq: string;
   namespace: string;
   catalogName?: string;
+  catalogType?: string;
   schemaName?: string;
   tableName?: string;
   relationParts?: string[];
@@ -187,8 +188,12 @@ export function escapeSqlLiteral(val: string): string {
   return `'${val.replaceAll("'", "''")}'`;
 }
 
-function quoteSingleIdent(part: string): string {
-  return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(part) ? part : `"${part.replaceAll('"', '""')}"`;
+export function isParquetPath(path: string): boolean {
+  return /\.(?:parquet|parq|pq)$/i.test(path);
+}
+
+export function buildReadParquetSql(path: string): string {
+  return `SELECT * FROM read_parquet(${escapeSqlLiteral(path)}) LIMIT 100;`;
 }
 
 export function quoteRelation(fq: string, parts?: string[]): string {
@@ -198,20 +203,78 @@ export function quoteRelation(fq: string, parts?: string[]): string {
   return quoteIdent(fq);
 }
 
+/** Whether tables of this catalog type always belong to a named schema, even `default`. */
+export function hasNamedSchemas(catalogType: string): boolean {
+  return catalogType === "cas" || catalogType === "iceberg" || catalogType === "iceberg_rest";
+}
+
+/** Whether `system.schemas` advertises an explicit empty-string root schema for `catalogName`. */
+export function catalogHasRootSchema(
+  catalog: Pick<CatalogView, "schemas"> | null | undefined,
+  catalogName: string,
+): boolean {
+  return catalog?.schemas.some((s) => s.catalog_name === catalogName && s.schema_name === "") ?? false;
+}
+
+/**
+ * Whether `schemaName` represents the catalog's implicit root namespace and should be omitted
+ * from qualified table names. For directory catalogs, `"default"` is implicit only when no
+ * explicit `""` root schema is advertised; when `""` is present, `"default"` is a physical
+ * subdirectory (`files.default.t` != `files.t`).
+ */
+export function isImplicitDefaultSchema(
+  catalogType: string,
+  schemaName: string,
+  hasRootSchema = false,
+): boolean {
+  if (hasNamedSchemas(catalogType)) return false;
+  if (catalogType === "directory") {
+    return schemaName === "" || (!hasRootSchema && schemaName === "default");
+  }
+  return schemaName === "" || schemaName.toLowerCase() === "default";
+}
+
+export interface RelationEntryMeta {
+  tableType?: string;
+  format?: string;
+}
+
+/**
+ * Whether an entry reported under `catalogName` is a built-in memory-catalog object (including
+ * local temporary tables and session views even when a user mounts an external catalog named
+ * `"memory"`).
+ */
+export function isLocalMemoryRelation(
+  catalogName: string,
+  catalogType: string,
+  schemaName: string,
+  meta?: RelationEntryMeta,
+): boolean {
+  const isDefaultSchema = schemaName === "" || schemaName.toLowerCase() === "default";
+  if (!isDefaultSchema) return false;
+  if (catalogType === "memory") return true;
+  if (catalogName.toLowerCase() !== "memory") return false;
+  const upperType = meta?.tableType?.toUpperCase();
+  const lowerFmt = meta?.format?.toLowerCase();
+  if (upperType === "LOCAL TEMPORARY" || lowerFmt === "memory") return true;
+  return catalogType === "directory" && (upperType === "VIEW" || lowerFmt === "view");
+}
+
 export function relationPartsForSystemEntry(
   catalogName: string,
   catalogType: string,
   schemaName: string,
   tableName: string,
+  hasRootSchema = false,
+  meta?: RelationEntryMeta,
 ): string[] {
-  const isDefaultSchema = schemaName === "" || schemaName.toLowerCase() === "default";
-  if (catalogName.toLowerCase() === "memory" && isDefaultSchema) {
+  if (isLocalMemoryRelation(catalogName, catalogType, schemaName, meta)) {
     return [tableName];
   }
-  if (isDefaultSchema && catalogType !== "iceberg" && catalogType !== "iceberg_rest") {
+  if (isImplicitDefaultSchema(catalogType, schemaName, hasRootSchema)) {
     return [catalogName, tableName];
   }
-  if (catalogType === "iceberg" || catalogType === "iceberg_rest") {
+  if (hasNamedSchemas(catalogType)) {
     const ns = schemaName ? schemaName.replaceAll(".", "\x1f") : "default";
     return [catalogName, ns, tableName];
   }
@@ -224,8 +287,10 @@ export function qualifiedNameForSystemEntry(
   catalogType: string,
   schemaName: string,
   tableName: string,
+  hasRootSchema = false,
+  meta?: RelationEntryMeta,
 ): string {
-  return relationPartsForSystemEntry(catalogName, catalogType, schemaName, tableName).join(".");
+  return relationPartsForSystemEntry(catalogName, catalogType, schemaName, tableName, hasRootSchema, meta).join(".");
 }
 
 export function storageBadgeForUri(uri: string | null | undefined): StorageSchemeBadge | null {
@@ -506,7 +571,7 @@ export function parseCatalogDiscoveryRows(columns: string[], rows: unknown[][]):
 
     const identityKey = `${catalogName}\0${schemaName}\0${tableName}`;
     const existing = tableMap.get(identityKey);
-    const fq = qualifiedNameForSystemEntry(catalogName, catalogType, schemaName, tableName);
+    const hasRootSchema = schemaSet.has(`${catalogName}\0`);
 
     if (entryKind === "table") {
       const tableType = asNullableString(row[typeIdx]) ?? "BASE TABLE";
@@ -515,6 +580,10 @@ export function parseCatalogDiscoveryRows(columns: string[], rows: unknown[][]):
       const isView = tableType.toUpperCase() === "VIEW" || rawFormat === "view";
       const isTemp = tableType.toUpperCase() === "LOCAL TEMPORARY";
       const kind = isView ? "view" : isTemp ? "temp" : rawFormat;
+      const fq = qualifiedNameForSystemEntry(catalogName, catalogType, schemaName, tableName, hasRootSchema, {
+        tableType,
+        format: isView ? "view" : rawFormat,
+      });
       tableMap.set(identityKey, {
         name: fq,
         catalog_name: catalogName,
@@ -527,6 +596,10 @@ export function parseCatalogDiscoveryRows(columns: string[], rows: unknown[][]):
         schema_fields: existing?.schema_fields ?? [],
       });
     } else if (!existing) {
+      const fq = qualifiedNameForSystemEntry(catalogName, catalogType, schemaName, tableName, hasRootSchema, {
+        tableType: "VIEW",
+        format: "view",
+      });
       tableMap.set(identityKey, {
         name: fq,
         catalog_name: catalogName,
@@ -833,7 +906,7 @@ export { columnTypeGlyph } from "./format.ts";
 export function buildTableDefinitionSql(
   target: Pick<
     TableSummaryTarget,
-    "fq" | "relationParts" | "kind" | "format" | "tableType" | "location" | "partitionBy" | "formatVersion"
+    "fq" | "relationParts" | "catalogType" | "kind" | "format" | "tableType" | "location" | "partitionBy" | "formatVersion"
   >,
   fields: { name: string; dataType: string; nullable?: boolean; partitionKey?: boolean }[],
   properties?: TablePropertyRow[],
@@ -876,18 +949,47 @@ export function buildTableDefinitionSql(
   ) {
     lines.push(`USING ${fmtUpper}`);
   }
+  const genericCasFormats = new Set(["parquet", "goose", "csv", "tsv", "jsonl", "avro"]);
+  const isGenericCas =
+    (target.catalogType === undefined || target.catalogType === "cas") &&
+    genericCasFormats.has((target.format ?? target.kind).toLowerCase());
+  const internalPartitionProp = isGenericCas
+    ? properties?.find((p) => p.key === "goose.partition_columns")
+    : undefined;
+  let decodedPartitionProp: string[] | null = null;
+  if (internalPartitionProp) {
+    try {
+      const parsed: unknown = JSON.parse(internalPartitionProp.value);
+      if (Array.isArray(parsed) && parsed.every((v): v is string => typeof v === "string" && v.length > 0)) {
+        decodedPartitionProp = parsed;
+      }
+    } catch {
+      decodedPartitionProp = null;
+    }
+  }
+  const describedPartitions = fields.filter((f) => f.partitionKey).map((f) => f.name);
+  // Prefer ordered partition metadata over unordered DESCRIBE membership flags.
   const derivedPartitions =
     target.partitionBy.length > 0
       ? target.partitionBy
-      : fields.filter((f) => f.partitionKey).map((f) => f.name);
+      : decodedPartitionProp && decodedPartitionProp.length > 0
+        ? decodedPartitionProp
+        : describedPartitions;
   if (derivedPartitions.length > 0) {
     lines.push(`PARTITION BY (${derivedPartitions.map(quoteSingleIdent).join(", ")})`);
   }
   if (target.location) {
     lines.push(`LOCATION ${escapeSqlLiteral(target.location)}`);
   }
-  if (properties && properties.length > 0) {
-    const propLines = properties.map((p) => `  ${escapeSqlLiteral(p.key)} = ${escapeSqlLiteral(p.value)}`);
+  // Suppress internal `goose.partition_columns` only for generic CAS tables when PARTITION BY represents it.
+  const suppressInternalPartition =
+    isGenericCas &&
+    derivedPartitions.length > 0 &&
+    (decodedPartitionProp !== null || target.partitionBy.length > 0 || describedPartitions.length > 0);
+  const declared =
+    properties?.filter((p) => !(suppressInternalPartition && p.key === "goose.partition_columns")) ?? [];
+  if (declared.length > 0) {
+    const propLines = declared.map((p) => `  ${escapeSqlLiteral(p.key)} = ${escapeSqlLiteral(p.value)}`);
     lines.push(`WITH (\n${propLines.join(",\n")}\n)`);
   }
   if (target.formatVersion != null) {

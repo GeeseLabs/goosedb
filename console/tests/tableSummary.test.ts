@@ -9,6 +9,7 @@ import {
   buildIcebergSnapshotsSql,
   buildIcebergTimeTravelSql,
   buildPreviewSql,
+  buildReadParquetSql,
   buildSummarizeSql,
   buildSystemColumnsSql,
   buildTableDefinitionSql,
@@ -20,6 +21,7 @@ import {
   getCachedTableSummary,
   invalidateTableSummaryCache,
   isIcebergTarget,
+  isParquetPath,
   parseCatalogDiscoveryRows,
   parseDescribeRows,
   parseIcebergFilesSummaryRows,
@@ -28,6 +30,8 @@ import {
   parseSummarizeRows,
   parseSystemColumnsRows,
   parseTablePropertiesRows,
+  quoteRelation,
+  relationPartsForSystemEntry,
   shouldAutoProfileTable,
   storageSchemeForTarget,
   tableSummaryCacheKey,
@@ -426,4 +430,107 @@ test("system.* and iceberg_* builders/parsers preserve >2^53 snapshot IDs, UTC t
     buildIcebergOptimizeSql("lake.sales.events"),
     "OPTIMIZE TABLE lake.sales.events WITH (DATA, MANIFESTS);",
   );
+});
+
+test("relation names quote mixed case and keywords, and preserve named-schema catalogs", () => {
+  for (const type of ["cas", "iceberg", "iceberg_rest"]) {
+    assert.deepEqual(relationPartsForSystemEntry("lake", type, "default", "t"), ["lake", "default", "t"]);
+    assert.deepEqual(relationPartsForSystemEntry("lake", type, "", "t"), ["lake", "default", "t"]);
+    const mixed = relationPartsForSystemEntry("lake", type, "Sales", "UpperIce");
+    assert.deepEqual(mixed, ["lake", "Sales", "UpperIce"]);
+    assert.equal(quoteRelation("unused", mixed), 'lake."Sales"."UpperIce"');
+    const nested = relationPartsForSystemEntry("lake", type, "a.B c", "UpperIce");
+    assert.deepEqual(nested, ["lake", "a\x1fB c", "UpperIce"]);
+    assert.equal(quoteRelation("unused", nested), 'lake."a\x1fB c"."UpperIce"');
+  }
+  assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "", "t", true), ["raw", "t"]);
+  assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "default", "t", true), ["raw", "default", "t"]);
+  assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "default", "t", false), ["raw", "t"]);
+  // Exact-case "default" only: a physical Default/ directory stays qualified.
+  assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "Default", "t", false), ["raw", "Default", "t"]);
+  assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "a.b", "t", false), ["raw", "a", "b", "t"]);
+  assert.deepEqual(relationPartsForSystemEntry("memory", "memory", "default", "t"), ["t"]);
+  // An external mount named "memory" keeps its qualifier for mount tables, while local temp/views stay unqualified.
+  assert.deepEqual(
+    relationPartsForSystemEntry("memory", "directory", "default", "t", false, { tableType: "BASE TABLE", format: "parquet" }),
+    ["memory", "t"],
+  );
+  assert.deepEqual(
+    relationPartsForSystemEntry("memory", "directory", "default", "tmp_t", false, { tableType: "LOCAL TEMPORARY", format: "memory" }),
+    ["tmp_t"],
+  );
+  assert.deepEqual(
+    relationPartsForSystemEntry("memory", "directory", "default", "local_v", false, { tableType: "VIEW", format: "view" }),
+    ["local_v"],
+  );
+  assert.deepEqual(relationPartsForSystemEntry("memory", "cas", "default", "t"), ["memory", "default", "t"]);
+  assert.equal(quoteRelation("lake.default.Select"), 'lake."default"."Select"');
+  assert.equal(quoteRelation("ignored", ["odd.tbl", 'a"b', "order"]), '"odd.tbl"."a""b"."order"');
+
+  // Directory discovery disambiguates root vs default/ subdirectory via system.schemas' "" marker.
+  const dirCatalog = parseCatalogDiscoveryRows(
+    ["entry_kind", "catalog_name", "schema_name", "relation_name", "rel_type", "format", "read_only"],
+    [
+      ["catalog", "plain", "", "", "directory", "directory", true],
+      ["schema", "plain", "default", "", "SCHEMA", "", false],
+      ["table", "plain", "default", "root_tbl", "BASE TABLE", "parquet", true],
+      ["catalog", "mixed", "", "", "directory", "directory", true],
+      ["schema", "mixed", "", "", "SCHEMA", "", false],
+      ["schema", "mixed", "default", "", "SCHEMA", "", false],
+      ["table", "mixed", "", "t", "BASE TABLE", "parquet", true],
+      ["table", "mixed", "default", "t", "BASE TABLE", "parquet", true],
+    ],
+  );
+  assert.deepEqual(
+    dirCatalog.tables.map((t) => t.name),
+    ["plain.root_tbl", "mixed.t", "mixed.default.t"],
+  );
+});
+
+test("table definitions decode and omit the internal partition property", () => {
+  const target = { fq: "lake.s.t", kind: "csv", format: "csv", partitionBy: ["Day"] };
+  const fields = [{ name: "Day", dataType: "DATE" }];
+  const internal = { key: "goose.partition_columns", value: '["Day"]' };
+  assert.equal(
+    buildTableDefinitionSql(target, fields, [internal]),
+    'CREATE TABLE lake.s.t (\n  "Day" DATE\n)\nUSING CSV\nPARTITION BY ("Day");',
+  );
+  // Even when Preview opened before Definition (empty partitionBy/partitionKey), decode the property.
+  const previewOnly = { fq: "lake.s.t", kind: "csv", format: "csv", partitionBy: [] as string[] };
+  assert.equal(
+    buildTableDefinitionSql(previewOnly, fields, [{ key: "goose.partition_columns", value: '["Day","Region"]' }]),
+    'CREATE TABLE lake.s.t (\n  "Day" DATE\n)\nUSING CSV\nPARTITION BY ("Day", "Region");',
+  );
+  // Ordered partition metadata takes precedence over unordered DESCRIBE partitionKey flags.
+  const orderedFields = [
+    { name: "a", dataType: "INT64", partitionKey: true },
+    { name: "b", dataType: "INT64", partitionKey: true },
+  ];
+  assert.equal(
+    buildTableDefinitionSql(previewOnly, orderedFields, [{ key: "goose.partition_columns", value: '["b","a"]' }]),
+    "CREATE TABLE lake.s.t (\n  a INT64,\n  b INT64\n)\nUSING CSV\nPARTITION BY (b, a);",
+  );
+  // Iceberg and custom-driver properties named goose.partition_columns are preserved verbatim.
+  for (const customTarget of [
+    { fq: "lake.s.ice", catalogType: "iceberg", kind: "iceberg", format: "iceberg", partitionBy: [] as string[] },
+    { fq: "lake.s.plug", catalogType: "cas", kind: "custom_driver", format: "custom_driver", partitionBy: [] as string[] },
+    { fq: "local_csv", catalogType: "memory", kind: "csv", format: "csv", partitionBy: [] as string[] },
+  ]) {
+    const customSql = buildTableDefinitionSql(
+      customTarget,
+      [{ name: "id", dataType: "INT64" }],
+      [{ key: "goose.partition_columns", value: '["id"]' }],
+    );
+    assert.ok(!customSql.includes("PARTITION BY"), `${customTarget.fq}: ${customSql}`);
+    assert.ok(customSql.includes("'goose.partition_columns' = '[\"id\"]'"), `${customTarget.fq}: ${customSql}`);
+  }
+  const sql = buildTableDefinitionSql(target, fields, [internal, { key: "owner", value: "o'k" }]);
+  assert.ok(sql.endsWith("WITH (\n  'owner' = 'o''k'\n);"), sql);
+  assert.ok(!sql.includes("goose.partition_columns"), sql);
+});
+
+test("file previews escape paths and recognize every Parquet extension", () => {
+  assert.equal(buildReadParquetSql("/it's/a.pq"), "SELECT * FROM read_parquet('/it''s/a.pq') LIMIT 100;");
+  for (const path of ["a.parquet", "a.PARQUET", "a.parq", "s3://b/a.Pq"]) assert.ok(isParquetPath(path), path);
+  for (const path of ["a.csv", "a.parquet.gz", "parquet", "apq"]) assert.ok(!isParquetPath(path), path);
 });

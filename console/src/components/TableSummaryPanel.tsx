@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteIdent } from "../lib/format";
+import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteSingleIdent } from "../lib/format";
 import {
   buildDescribeSql,
   buildFullScanEstimateSql,
@@ -1024,7 +1024,7 @@ export function TableSummaryPanel({
                         </span>
                         <button
                           className="ts-col-name-btn"
-                          title={`Click to insert ${quoteIdent(f.name)} at cursor`}
+                          title={`Click to insert ${quoteSingleIdent(f.name)} at cursor`}
                           onClick={() => onInsertColumn(f.name)}
                         >
                           {f.name}
@@ -1100,7 +1100,7 @@ export function TableSummaryPanel({
                           </span>
                           <button
                             className="ts-col-name-btn"
-                            title={`Click to insert ${quoteIdent(col.columnName)} at cursor`}
+                            title={`Click to insert ${quoteSingleIdent(col.columnName)} at cursor`}
                             onClick={() => onInsertColumn(col.columnName)}
                           >
                             {col.columnName}
@@ -1361,7 +1361,7 @@ export function TableSummaryPanel({
                           <td>
                             <button
                               className="ts-col-name-btn"
-                              title={`Click to insert ${quoteIdent(f.name)} at cursor`}
+                              title={`Click to insert ${quoteSingleIdent(f.name)} at cursor`}
                               onClick={() => onInsertColumn(f.name)}
                             >
                               {f.name}
