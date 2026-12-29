@@ -19,6 +19,7 @@ mod client;
 mod completions;
 mod config;
 mod copy;
+mod dataset;
 mod diagnostic;
 mod diff;
 mod drilldown;

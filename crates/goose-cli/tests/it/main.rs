@@ -18,6 +18,7 @@ mod cache_cli;
 mod cli_commands;
 mod cli_polish_regressions;
 mod common;
+mod dataset_dirs_cli;
 mod flock_ops_cli;
 mod goose_database_cli;
 mod idle_exit_cli;

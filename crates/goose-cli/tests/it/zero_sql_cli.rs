@@ -1107,7 +1107,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let show_tbl_sql = String::from_utf8(show_tbl_out.stdout).unwrap();
     assert_eq!(
         show_tbl_sql.trim(),
-        "CREATE TABLE \"orders_copy\" AS SELECT * FROM \"orders\" WHERE amount > 10 LIMIT 5;",
+        "CREATE TABLE \"orders_copy\" AS SELECT * FROM \"orders\" WHERE (\namount > 10\n) LIMIT 5;",
     );
 
     // `--show-sql` prints runnable COPY SQL and exits 0.
@@ -2147,6 +2147,13 @@ fn completions_cli_all_shells_and_broken_pipe() {
         let out = run_ok(root, &["completions", shell]);
         let script = String::from_utf8(out.stdout).unwrap();
         assert!(script.contains("goose") && script.contains("copy") && script.contains("diff"));
+        // Fish completes every file.
+        for extension in goose_cli::test_utils::dataset::DATA_FILE_EXTENSIONS {
+            assert!(
+                shell == "fish" || script.contains(extension),
+                "{shell}: {extension}"
+            );
+        }
     }
 
     #[cfg(unix)]

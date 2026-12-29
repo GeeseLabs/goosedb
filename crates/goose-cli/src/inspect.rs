@@ -15,7 +15,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -34,6 +33,8 @@ use serde_json::Value;
 use crate::cli::ConnectionArgs;
 use crate::cli::InputFormatArg;
 use crate::cli::OutputFormat;
+use crate::dataset;
+use crate::dataset::Dataset;
 use crate::error::CliError;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
@@ -668,55 +669,6 @@ async fn scan(
     })
 }
 
-pub(crate) fn reader(path: &Path) -> Option<&'static str> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    let clean = lower
-        .strip_suffix(".gz")
-        .or_else(|| lower.strip_suffix(".zst"))
-        .unwrap_or(&lower);
-    match Path::new(clean).extension()?.to_str()? {
-        "parquet" | "pq" => Some("read_parquet"),
-        "csv" => Some("read_csv"),
-        "tsv" => Some("read_tsv"),
-        "json" | "jsonl" | "ndjson" => Some("read_jsonl"),
-        "goose" => Some("read_goose"),
-        _ => None,
-    }
-}
-
-fn files(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
-    if !root.is_dir() {
-        return Ok(vec![root.to_owned()]);
-    }
-    let mut dirs = vec![root.to_owned()];
-    let mut paths = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if crate::local_scan::should_skip_entry_name(&entry.file_name()) {
-                continue;
-            }
-            if kind.is_dir() {
-                dirs.push(entry.path());
-            } else if kind.is_file() && reader(&entry.path()).is_some() {
-                paths.push(entry.path());
-            }
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
-pub(crate) fn uri_reader(uri: &str) -> Option<&'static str> {
-    let without_fragment = uri.split('#').next().unwrap_or(uri);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    reader(Path::new(without_query))
-}
-
 fn format_show_sql(source: &str, sample: u32, max_scan_rows: usize) -> String {
     let summarize = if max_scan_rows == 0 {
         format!("SUMMARIZE {source};")
@@ -750,7 +702,8 @@ fn write_report(report: &Report, format: OutputFormat) -> exn::Result<(), CliErr
     .map_err(Into::into)
 }
 
-pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
+pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
+    args.target = dataset::normalize_file_uri(&args.target)?;
     let format = args.format.unwrap_or(if args.agent {
         OutputFormat::Json
     } else {
@@ -768,17 +721,10 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
 
     let is_remote = args.target != "-"
         && (goose_io::is_remote_uri(&args.target) || goose_io::is_sample_uri(&args.target));
-    if args.target != "-" {
-        let glob_target = if is_remote {
-            args.target.split('?').next().unwrap_or(&args.target)
-        } else {
-            args.target.as_str()
-        };
-        if glob_target.contains(['*', '?', '[']) {
-            exn::bail!(CliError::invalid_arg(
-                "Expected a local path, remote URI, or workspace relation without glob characters"
-            ));
-        }
+    if args.target != "-" && dataset::has_glob_chars(&args.target) {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a local path, remote URI, or workspace relation without glob characters"
+        ));
     }
 
     let target = Path::new(&args.target);
@@ -820,6 +766,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 .with_workspace(spec)?;
 
             let mut _staged_stdin = None;
+            let mut _packed_upload = None;
             let mut inputs = BTreeMap::new();
             let mut explicit_upload_fmt = None;
             let (relation_name, report_target, source_sql) = if args.target == "-" {
@@ -842,20 +789,25 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                         args.target
                     )));
                 }
-                let _ = reader(target)
-                    .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
-                inputs.insert("__goose_inspect".to_owned(), args.target.clone());
+                let data = Dataset::file(target)?;
+                if data.reader == "read_avro" {
+                    let packed = data.pack()?;
+                    explicit_upload_fmt = Some("goose");
+                    inputs.insert(
+                        "__goose_inspect".to_owned(),
+                        packed.path().to_string_lossy().into_owned(),
+                    );
+                    _packed_upload = Some(packed);
+                } else {
+                    inputs.insert("__goose_inspect".to_owned(), args.target.clone());
+                }
                 (
                     args.target.clone(),
                     args.target.clone(),
                     "__goose_inspect".to_owned(),
                 )
             } else if is_remote {
-                let quoted = args.target.replace('\'', "''");
-                let source = match uri_reader(&args.target) {
-                    Some(function) => format!("{function}('{quoted}')"),
-                    None => format!("'{quoted}'"),
-                };
+                let source = dataset::uri_sql(&args.target);
                 let redacted = goose_io::redact_uri(&args.target);
                 (redacted.clone(), redacted, source)
             } else {
@@ -951,45 +903,35 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
     let max_scan_rows = args.max_scan_rows;
     let mut relations = Vec::new();
     if local_exists {
-        let discovered = files(target)
-            .map_err(|e| CliError::invalid_arg(format!("Cannot list inspection target: {e}")))?;
-        if args.show_sql {
-            let mut blocks = Vec::new();
-            for file in discovered {
-                let function = reader(&file)
-                    .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
-                let name = file
-                    .to_str()
-                    .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 path"))?;
-                let quoted = name.replace('\'', "''");
-                blocks.push(format_show_sql(
-                    &format!("{function}('{quoted}')"),
-                    args.sample,
-                    max_scan_rows,
-                ));
+        let discovered = if target.is_dir() {
+            let mut found = dataset::discover(target)?;
+            // A warehouse holds tables that are read by name. They do not hide its other data.
+            for data in found.extract_if(.., |data| data.path != target && data.needs_catalog()) {
+                crate::output::stderr_line(format_args!(
+                    "Skipped '{}': query this Iceberg table through its catalog.",
+                    data.path.display()
+                ))?;
             }
+            found
+        } else {
+            vec![Dataset::file(target)?]
+        };
+        if args.show_sql {
+            let blocks = discovered
+                .iter()
+                .map(|data| Ok(format_show_sql(&data.sql()?, args.sample, max_scan_rows)))
+                .collect::<exn::Result<Vec<_>, CliError>>()?;
             return crate::output::stdout_line(format_args!("{}", blocks.join("\n\n")));
         }
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
         let mut runner = QueryRunner::Local(db);
-        for file in discovered {
-            let function = reader(&file)
-                .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
-            let name = file
-                .to_str()
-                .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 path"))?;
-            if !file.is_file() || name.contains(['*', '?', '[']) {
-                exn::bail!(CliError::invalid_arg(
-                    "Expected a regular file without glob characters"
-                ));
-            }
-            let quoted = name.replace('\'', "''");
+        for data in discovered {
             relations.push(
                 scan(
                     &mut runner,
-                    name.to_owned(),
-                    &format!("{function}('{quoted}')"),
+                    data.path.to_string_lossy().into_owned(),
+                    &data.sql()?,
                     &mut remaining,
                     max_scan_rows,
                     agent_bounds,
@@ -999,11 +941,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         }
     } else {
         let source = if is_remote {
-            let quoted = args.target.replace('\'', "''");
-            match uri_reader(&args.target) {
-                Some(function) => format!("{function}('{quoted}')"),
-                None => format!("'{quoted}'"),
-            }
+            dataset::uri_sql(&args.target)
         } else {
             crate::repl::quote_table(&args.target)?
         };

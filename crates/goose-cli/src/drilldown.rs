@@ -232,7 +232,7 @@ pub(crate) fn add_inputs(
             .to_str()
             .filter(|name| !goose_io::contains_glob(name) && path.is_file())
             .ok_or_else(|| CliError::invalid_arg("Expected a regular local input file"))?;
-        let reader = crate::inspect::reader(&path)
+        let reader = crate::dataset::reader(name)
             .ok_or_else(|| CliError::invalid_arg("Unsupported input format"))?;
         let file = name.replace('\'', "''");
         let source = format!("{reader}('{file}')");

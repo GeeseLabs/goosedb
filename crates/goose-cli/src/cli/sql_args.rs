@@ -14,7 +14,6 @@
 
 //! Argument definitions for `sql`, `copy`, and `ui` commands plus agent-mode detection.
 
-use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -65,26 +64,24 @@ pub enum CopyFormat {
 }
 
 impl CopyFormat {
-    pub fn from_location(location: &str) -> Option<Self> {
-        let without_fragment = location.split('#').next().unwrap_or(location);
-        let without_query = without_fragment
-            .split('?')
-            .next()
-            .unwrap_or(without_fragment);
-        let lower = without_query.to_ascii_lowercase();
-        let clean = lower
-            .strip_suffix(".gz")
-            .or_else(|| lower.strip_suffix(".zst"))
-            .unwrap_or(&lower);
-        match Path::new(clean).extension()?.to_str()? {
+    fn from_format_name(name: &str) -> Option<Self> {
+        match name {
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
             "json" => Some(Self::Json),
-            "jsonl" | "ndjson" => Some(Self::Jsonl),
-            "parquet" | "pq" => Some(Self::Parquet),
+            "jsonl" => Some(Self::Jsonl),
+            "parquet" => Some(Self::Parquet),
             "goose" => Some(Self::Goose),
             _ => None,
         }
+    }
+
+    pub fn from_location(location: &str) -> Option<Self> {
+        Self::from_format_name(crate::dataset::format_name(location)?)
+    }
+
+    pub fn from_destination(location: &str) -> Option<Self> {
+        Self::from_format_name(crate::dataset::output_format_name(location)?)
     }
 
     pub fn is_binary(self) -> bool {
@@ -110,6 +107,18 @@ impl CopyFormat {
             Self::Parquet => "read_parquet",
             Self::Goose => "read_goose",
         }
+    }
+
+    pub(crate) fn from_reader_fn(function: &str) -> Option<Self> {
+        [
+            Self::Csv,
+            Self::Tsv,
+            Self::Jsonl,
+            Self::Parquet,
+            Self::Goose,
+        ]
+        .into_iter()
+        .find(|format| format.reader_fn() == function)
     }
 
     pub(crate) fn to_input_format(self) -> InputFormatArg {
