@@ -103,7 +103,10 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
             .as_deref()
             .and_then(|k| keyed(index, &job.tenant_id, Some(&job.owner_subject), k))
     {
-        if prior.payload_hash != job.payload_hash {
+        if !super::payload_hashes_compatible(
+            prior.payload_hash.as_deref(),
+            job.payload_hash.as_deref(),
+        ) {
             return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
         }
         if !prior.can_rebind() {
@@ -313,14 +316,15 @@ impl ObjectStoreJobStore {
                     exn::bail!(ControlError::internal("Invalid bound job ID"));
                 }
                 let prior = self.read_job(&binding.job_id)?;
-                if binding.payload_hash != job.payload_hash
-                    && prior.as_ref().is_some_and(|p| {
-                        p.job_id == binding.job_id
-                            && p.tenant_id == job.tenant_id
-                            && p.owner_subject == job.owner_subject
-                            && p.idempotency_key == job.idempotency_key
-                    })
-                {
+                if !super::payload_hashes_compatible(
+                    binding.payload_hash.as_deref(),
+                    job.payload_hash.as_deref(),
+                ) && prior.as_ref().is_some_and(|p| {
+                    p.job_id == binding.job_id
+                        && p.tenant_id == job.tenant_id
+                        && p.owner_subject == job.owner_subject
+                        && p.idempotency_key == job.idempotency_key
+                }) {
                     return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
                 }
                 if !prior.is_some_and(|prior| {
@@ -328,8 +332,14 @@ impl ObjectStoreJobStore {
                         && prior.tenant_id == job.tenant_id
                         && prior.owner_subject == job.owner_subject
                         && prior.idempotency_key == job.idempotency_key
-                        && prior.payload_hash == binding.payload_hash
-                        && binding.payload_hash == job.payload_hash
+                        && super::payload_hashes_compatible(
+                            prior.payload_hash.as_deref(),
+                            binding.payload_hash.as_deref(),
+                        )
+                        && super::payload_hashes_compatible(
+                            binding.payload_hash.as_deref(),
+                            job.payload_hash.as_deref(),
+                        )
                         && prior.can_rebind()
                 }) {
                     break;

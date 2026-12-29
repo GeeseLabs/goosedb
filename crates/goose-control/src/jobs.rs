@@ -318,66 +318,46 @@ impl JobManager {
         for statement in goose_sql::split_sql_statements(&req.sql) {
             goose_sql::parse_context_sql(&statement).map_err(ControlError::from_sql)?;
         }
-        let mut hash = None;
-        if req.idempotency_key.is_some() {
-            let mut h = blake3::Hasher::new();
-            let fingerprint = req
-                .workspace
-                .as_ref()
-                .cloned()
-                .unwrap_or_default()
-                .canonical_digest();
-            serde_json::to_writer(
-                &mut h,
-                &(
-                    &req.sql,
-                    &req.params,
-                    fingerprint,
-                    req.limits.timeout_ms,
-                    req.limits.memory_limit,
-                    req.limits.max_scan_bytes,
-                    normalize_result_mode(req.result_mode.as_deref()),
-                    &req.inputs,
-                ),
-            )
-            .map_err(|e| ControlError::internal(e.to_string()))?;
-            if req.read_only {
-                h.update(b"read_only:1");
+        let has_uploads = req.inputs.values().any(|v| v.starts_with("upload:"));
+        let raw_hash = req
+            .idempotency_key
+            .is_some()
+            .then(|| request_payload_hash(req, &req.inputs))
+            .transpose()?;
+        let content_hash = if req.idempotency_key.is_some() {
+            if has_uploads {
+                Some(
+                    self.uploads
+                        .by_content(control, &req.inputs)
+                        .and_then(|inputs| request_payload_hash(req, &inputs)),
+                )
+            } else {
+                raw_hash.clone().map(Ok)
             }
-            if req.ephemeral {
-                h.update(b"ephemeral:1");
-            }
-            // The label alone cannot distinguish a managed owner named "adhoc".
-            let kind = match &req.write_origin {
-                goose_ir::WriteOriginWire::Adhoc => 0,
-                goose_ir::WriteOriginWire::Managed(_) => 1,
-                goose_ir::WriteOriginWire::Override => 2,
+        } else {
+            None
+        };
+        let hash_matches = |existing: &JobRecord,
+                            content_hash: &Option<exn::Result<String, ControlError>>|
+         -> bool {
+            let Some(raw) = raw_hash.as_deref() else {
+                return existing.payload_hash.is_none();
             };
-            let label = req.write_origin.label();
-            h.update(&[kind]);
-            h.update(&(label.len() as u64).to_le_bytes());
-            h.update(label.as_bytes());
-            if let Some(mode) = req.stage_execution_mode {
-                h.update(mode.as_str().as_bytes());
-            }
-            if let Some(limit) = req.limits.max_recursion_depth {
-                h.update(b"max_recursion_depth");
-                h.update(&limit.to_le_bytes());
-            }
-            if let Some(limit) = req.limits.max_inflight_reads {
-                h.update(b"max_inflight_reads");
-                h.update(&limit.get().to_le_bytes());
-            }
-            hash = Some(h.finalize().to_hex().to_string());
-        }
+            let content = content_hash.as_ref().and_then(|res| res.as_deref().ok());
+            payload_hash_matches(existing.payload_hash.as_deref(), content, raw)
+        };
         let read_limits =
             control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?;
-        let replay = |existing: JobRecord| {
-            if existing.payload_hash != hash {
+        let replay =
+            |existing: JobRecord, content_hash: Option<exn::Result<String, ControlError>>| {
+                if hash_matches(&existing, &content_hash) {
+                    return Ok((existing, None));
+                }
+                if let Some(Err(err)) = content_hash {
+                    return Err(err);
+                }
                 exn::bail!(ControlError::conflict(IDEMPOTENCY_MISMATCH));
-            }
-            Ok((existing, None))
-        };
+            };
         // Exhausting an epoch's sequence writes the lease, so issue the ID before
         // taking the active lock.
         let id = match &self.lease {
@@ -398,9 +378,9 @@ impl JobManager {
                 self.hot
                     .find_for_owner(req.tenant.id(), &control.principal.subject, key)
                 && !(self.results.remote.is_some() && existing.publication_uncertain)
-                && (!existing.can_rebind() || existing.payload_hash != hash)
+                && (!existing.can_rebind() || !hash_matches(&existing, &content_hash))
             {
-                return replay(existing);
+                return replay(existing, content_hash);
             }
         }
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
@@ -482,19 +462,23 @@ impl JobManager {
             && let Some(existing) =
                 self.store
                     .find_for_owner(req.tenant.id(), &job.owner_subject, key)
-            && (!existing.can_rebind() || existing.payload_hash != hash)
+            && (!existing.can_rebind() || !hash_matches(&existing, &content_hash))
         {
-            if existing.payload_hash != hash {
-                return replay(existing);
+            if !hash_matches(&existing, &content_hash) {
+                return replay(existing, content_hash);
             }
             if existing.publication_uncertain {
                 exn::bail!(ControlError::transport(
                     "Cannot reconcile prior job publication state"
                 ));
             }
-            return replay(existing);
+            return replay(existing, content_hash);
         }
-        job.payload_hash = hash;
+        job.payload_hash = match (content_hash.transpose()?, raw_hash) {
+            (Some(content), Some(raw)) if has_uploads => Some(format!("{content}|{raw}")),
+            (Some(content), _) => Some(content),
+            (None, _) => None,
+        };
         let deadline_scope = deadline.enter();
         let deadline = goose_vector::QueryDeadline::current();
         let mut active = self.active.lock();
@@ -954,5 +938,87 @@ impl JobManager {
         req: JobRequest,
     ) -> exn::Result<bool, ControlError> {
         Ok(self.dry_run(control, req)?.read_only)
+    }
+}
+
+fn request_payload_hash(
+    req: &JobRequest,
+    inputs: &std::collections::BTreeMap<String, String>,
+) -> exn::Result<String, ControlError> {
+    let mut h = blake3::Hasher::new();
+    let fingerprint = req
+        .workspace
+        .as_ref()
+        .cloned()
+        .unwrap_or_default()
+        .canonical_digest();
+    serde_json::to_writer(
+        &mut h,
+        &(
+            &req.sql,
+            &req.params,
+            fingerprint,
+            req.limits.timeout_ms,
+            req.limits.memory_limit,
+            req.limits.max_scan_bytes,
+            normalize_result_mode(req.result_mode.as_deref()),
+            inputs,
+        ),
+    )
+    .map_err(|e| ControlError::internal(e.to_string()))?;
+    if req.read_only {
+        h.update(b"read_only:1");
+    }
+    if req.ephemeral {
+        h.update(b"ephemeral:1");
+    }
+    // The label alone cannot distinguish a managed owner named "adhoc".
+    let kind = match &req.write_origin {
+        goose_ir::WriteOriginWire::Adhoc => 0,
+        goose_ir::WriteOriginWire::Managed(_) => 1,
+        goose_ir::WriteOriginWire::Override => 2,
+    };
+    let label = req.write_origin.label();
+    h.update(&[kind]);
+    h.update(&(label.len() as u64).to_le_bytes());
+    h.update(label.as_bytes());
+    if let Some(mode) = req.stage_execution_mode {
+        h.update(mode.as_str().as_bytes());
+    }
+    if let Some(limit) = req.limits.max_recursion_depth {
+        h.update(b"max_recursion_depth");
+        h.update(&limit.to_le_bytes());
+    }
+    if let Some(limit) = req.limits.max_inflight_reads {
+        h.update(b"max_inflight_reads");
+        h.update(&limit.get().to_le_bytes());
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+fn split_payload_hash(stored: &str) -> (&str, Option<&str>) {
+    stored
+        .split_once('|')
+        .map_or((stored, Some(stored)), |(content, raw)| {
+            (content, Some(raw))
+        })
+}
+
+fn payload_hash_matches(existing: Option<&str>, content_hex: Option<&str>, raw_hex: &str) -> bool {
+    let Some(stored) = existing else {
+        return false;
+    };
+    let (stored_content, stored_raw) = split_payload_hash(stored);
+    match content_hex {
+        Some(content) => stored_content == content,
+        None => stored_raw == Some(raw_hex),
+    }
+}
+
+pub(super) fn payload_hashes_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => split_payload_hash(a).0 == split_payload_hash(b).0,
+        (None, None) => true,
+        _ => false,
     }
 }
