@@ -231,9 +231,12 @@ class RemoteSession(Session):
         endpoint = f"{self._endpoint.scheme}://{self._endpoint.netloc}{self._endpoint.path}"
         return f"RemoteSession({endpoint!r}, read_only={self._read_only!r}, tenant_id={self._tenant_id!r})"
 
-    def __enter__(self):
+    def _check_open(self):
         if self._closed:
             raise GooseError("Remote session is closed")
+
+    def __enter__(self):
+        self._check_open()
         return self
 
     def __exit__(self, *args):
@@ -241,8 +244,7 @@ class RemoteSession(Session):
 
     def register(self, name, source):
         """Stage a local file or Arrow producer for subsequent queries on this session."""
-        if self._closed:
-            raise GooseError("Remote session is closed")
+        self._check_open()
         if not isinstance(name, str) or len(name) > 64 or not _WORD.fullmatch(name):
             raise ValueError("Invalid input name")
         name = name.lower()
@@ -284,6 +286,7 @@ class RemoteSession(Session):
         self._closed = True
 
     def fork(self, *, workspace=None, tenant_id=None, read_only: bool = False):
+        self._check_open()
         if not isinstance(read_only, bool):
             raise TypeError("Expected read_only to be a bool")
         with_options = copy.copy(self)
@@ -293,16 +296,16 @@ class RemoteSession(Session):
         with_options._read_only = self._read_only or read_only
         if tenant_id is not None:
             with_options._tenant_id = tenant_id
-        if self._closed:
-            raise GooseError("Remote session is closed")
         return with_options
 
     session = fork
 
     def apply_workspace(self, workspace):
+        self._check_open()
         self._workspace = workspace_spec(workspace)
 
     def mount(self, name, kind, uri, **options):
+        self._check_open()
         if not isinstance(name, str) or not _WORD.fullmatch(name):
             raise ValueError("Invalid mount name")
         if not isinstance(kind, str) or not _WORD.fullmatch(kind) or not isinstance(uri, str):
@@ -318,6 +321,7 @@ class RemoteSession(Session):
         }
 
     def unmount(self, name):
+        self._check_open()
         if not isinstance(name, str) or not _WORD.fullmatch(name):
             raise ValueError("Invalid mount name")
         if not isinstance(self._workspace, dict) or name.lower() not in self._workspace.get("catalogs", {}):

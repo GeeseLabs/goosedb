@@ -30,8 +30,7 @@ source: /guide/recipes/governance-and-sharing
 
 ```sh
 # 以受管流水线身份创建包含原始敏感字段的核心底表
-GOOSE_TOKEN="$(cat /run/secrets/gooseflow.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/gooseflow.token --write-origin managed:gooseflow "
 CREATE TABLE IF NOT EXISTS curated.core.customers (
   customer_id BIGINT NOT NULL,
   tenant_region VARCHAR NOT NULL,
@@ -65,8 +64,7 @@ ORDER BY catalog_name, schema_name, table_name;
 在面向业务团队的 `shared` Catalog 中发布持久化脱敏视图，让分析师直接查询安全投影，而无需授予原始敏感底表的访问权。`cas`（`iceberg`）与 `iceberg_rest` Catalog 中的持久化视图遵循 Apache Iceberg View Spec v1 存储元数据，并以 `SECURITY INVOKER` 语义实时绑定执行。
 
 ```sh
-GOOSE_TOKEN="$(cat /run/secrets/gooseflow.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/gooseflow.token --write-origin managed:gooseflow "
 CREATE OR REPLACE VIEW shared.finance.eu_customers_masked AS
 SELECT
   customer_id,
@@ -82,7 +80,7 @@ WHERE tenant_region = 'eu-central'
 
 持久化脱敏视图提供两项安全保障：
 
-1. **零视图定义泄露**：执行 `SHOW VIEWS`、查询 `system.views` 或 `information_schema.views` 时，仅返回 `(catalog_name, schema_name, view_name)` 元组，绝不向客户端或 BI 驱动暴露原始视图 SQL 文本、哈希逻辑或行过滤条件。
+1. **零视图定义泄露**：三类视图自省接口均只返回元数据名称，绝不向客户端或 BI 驱动暴露原始视图 SQL 文本、哈希逻辑或行过滤条件（其中 `SHOW VIEWS` 返回 `(view_name, schema_name)`，`system.views` 返回 `(catalog_name, schema_name, view_name)`，`information_schema.views` 返回 `(table_catalog, table_schema, table_name, table_type)`）。
 2. **动态类型绑定与防篡改**：每次查询均按 Iceberg 字段 ID 实时绑定上游表最新列类型；使用 `--write-origin managed:gooseflow` 创建的视图同样受 `goose.managed_by` 保护，防止即席会话覆盖脱敏逻辑。
 
 ```sql
@@ -164,7 +162,8 @@ limits = { timeout = "15s", max_scan = "2GiB" }
 
 ```sh
 goose workspace check /etc/goose/Goosefile.toml --profile finance --show --format json
-goose workspace diff /etc/goose/Goosefile.toml /etc/goose/Goosefile.toml --profile support
+goose workspace check /etc/goose/Goosefile.toml --profile support --show
+goose workspace diff /etc/goose/Goosefile.prev.toml /etc/goose/Goosefile.toml --profile support
 ```
 
 ## 4. 在五段式 `goose.toml` 中落地多主体 RBAC

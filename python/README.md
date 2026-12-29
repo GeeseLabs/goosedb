@@ -73,7 +73,7 @@ with engine.connect() as conn:
 engine.dispose()
 ```
 
-Use `goosedb:///path/to/Goosefile.toml` for a relative workspace or four slashes for an absolute path. Mounted schemas appear as `catalog.schema`.
+Use `goosedb:///path/to/Goosefile.toml` for a relative workspace or four slashes for an absolute path. Mounted schemas appear as `catalog.schema` (including nested Iceberg namespaces such as `lake.a.b`).
 
 A host selects HTTP (`goosedb://db:8080/` or `goosedb+http://db:8080/`). For authenticated connections use `goosedb+https://db:8443/` and pass `connect_args={"token": provider}` with a callable returning the credential. A token query parameter is also accepted. Keep the original URL private because URL parsers can print query values before the dialect runs.
 
@@ -95,7 +95,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
         print(pool.describe())
 ```
 
-`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `workers` (default `0`) sets the static worker count and `idle_secs` sets the idle shutdown timeout. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_session, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Session` for local joins.
+`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `workers` (default `0`) sets the static worker count and `idle_secs` sets the idle shutdown timeout. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")` (which attaches with reader credentials, exposing `session.read_only == True`). Use `job.to_local(local_session, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Session` for local joins.
 
 ## Local `Session`, `Goosefile.toml` & Forking
 

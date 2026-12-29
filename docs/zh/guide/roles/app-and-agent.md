@@ -32,7 +32,9 @@ goose sql --format json "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMI
 goose inspect ./dataset/ --format json --sample 5
 
 # 直接通过 stdio 向兼容 MCP 的 AI Agent 暴露受限只读查询工具
-goose mcp -w ./Goosefile.toml
+# 桌面端宿主（如 Claude Desktop / Cursor）请传绝对路径 `/absolute/path/to/Goosefile.toml`；
+# 省略 `--workspace` 时会尝试当前目录发现，未找到则以纯内存工作区启动
+goose mcp -w /absolute/path/to/Goosefile.toml
 goose mcp -C "$GOOSE_CONNECT" --token-file /run/secrets/agent-token
 ```
 
@@ -56,14 +58,25 @@ JOB_ID=$(curl -fsS -X POST "$GOOSE_CONNECT/api/v1/jobs" \
     "limits": { "timeout_ms": 15000 }
   }' | python3 -c 'import sys, json; print(json.load(sys.stdin)["job_id"])')
 
-# 2. 长轮询直至终态（SUCCEEDED / FAILED / CANCELLED）
-curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000"
+# 2. 循环长轮询直至终态（SUCCEEDED / FAILED / CANCELLED）
+while true; do
+  STATUS_JSON=$(curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+    "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000")
+  STATE=$(printf '%s' "$STATUS_JSON" | python3 -c 'import sys, json; print(json.load(sys.stdin)["state"])')
+  case "$STATE" in
+    SUCCEEDED|FAILED|CANCELLED) break ;;
+  esac
+done
 
-# 3. 拉取无损 NDJSON（或传 Accept: application/vnd.apache.arrow.stream 拉取 Arrow IPC）
-curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  -H "Accept: application/x-ndjson" \
-  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
+# 3. 仅在 SUCCEEDED 时拉取无损 NDJSON（失败或取消则输出错误详情）
+if [ "$STATE" = "SUCCEEDED" ]; then
+  curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+    -H "Accept: application/x-ndjson" \
+    "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
+else
+  printf '%s\n' "$STATUS_JSON" >&2
+  exit 1
+fi
 ```
 
 若大结果集需要边算边流而不经过 Coordinator 全量物化，设置 `"result_mode": "stream_arrow"` 并拉取 `/results`：Coordinator 会在作业终态提交前扣留 Arrow 结束标记，防止客户端把中途失败误判为正常结束。

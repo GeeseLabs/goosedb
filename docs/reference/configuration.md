@@ -166,7 +166,7 @@ Client authentication, worker cluster credentials, JWT/OIDC verification, and pe
 | --- | --- | --- |
 | `token_file` / `token` | `path` / `string` | Single static client Bearer credential (prefer `token_file` with mode `0600`). |
 | `cluster_token_file` / `cluster_token_files` | `path` / `path[]` | Shared secret file(s) authenticating `/api/v1/internal/worker/*` and direct worker TCP RPCs (supports multi-line / multi-file dual-key rotation; first key is primary). |
-| `[[auth.tokens]]` | array of tables | Scoped static principals: `sha256` (64-hex digest) or `token`, `subject`, `tenant` (default `"default"`), `roles` (`string[]`, including `"managed-writer:<owner>"`), `scopes` (`query:read`, `query:maintain`, `query:write`, `workspace:override`, `metrics:read`, `cluster:admin`), and optional `quota = { max_memory, max_timeout, max_scan, max_concurrency }`. |
+| `[[auth.tokens]]` | array of tables | Scoped static principals: `sha256` (64-hex digest) or `token`, `subject`, `tenant` (default `"default"`), `roles` (`string[]`, including `"managed-writer:<owner>"`), `scopes` (`query:read`, `query:maintain`, `query:write`, `workspace:override`, `notebook:read`, `notebook:write`, `metrics:read`, `cluster:admin`), and optional `quota = { max_memory, max_timeout, max_scan, max_concurrency }`. |
 | `hmac_secret_file` / `hmac_secret` | `path` / `string` | Shared secret verifying `HS256` client JWTs, paired with optional `hmac_issuer` and `hmac_audience`. |
 | `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri` | `string` | OIDC / JWKS settings verifying `RS256` / `ES256` client JWTs. |
 | `tenant_claim` | `string` | JWT claim mapped to the request's `Principal.tenant` label. |

@@ -89,7 +89,6 @@ pub struct RenderOptions {
     /// Report statement errors as single-line JSON envelopes instead of human text.
     pub json_errors: bool,
     pub(crate) max_rows: usize,
-    pub(crate) max_rows_explicit: bool,
     pub max_width: usize,
     pub max_col_width: Option<usize>,
     pub headers: bool,
@@ -188,7 +187,6 @@ impl RenderOptions {
             agent_table: false,
             json_errors: false,
             max_rows: 0,
-            max_rows_explicit: false,
             max_width: 0,
             max_col_width: None,
             headers: true,

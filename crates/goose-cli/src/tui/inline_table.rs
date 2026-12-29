@@ -34,7 +34,6 @@ use crate::tui::telemetry::render_profile_tree;
 use crate::tui::telemetry::total_operator_ms;
 use crate::tui::theme::Theme;
 
-const DEFAULT_INLINE_ROWS: usize = 20;
 const MIN_WATERFILL_COL_W: usize = 4;
 
 #[derive(Clone)]
@@ -63,13 +62,7 @@ impl InlineTable {
         include_profile: bool,
         show_timing: bool,
     ) -> Self {
-        let cap = if options.max_rows == 0 {
-            0
-        } else if options.max_rows_explicit {
-            options.max_rows
-        } else {
-            options.max_rows.min(DEFAULT_INLINE_ROWS)
-        };
+        let cap = options.max_rows;
         let use_formatted = options.format != crate::cli::OutputFormat::Table
             || options.ascii
             || options.expanded == crate::config::ExpandedMode::On;

@@ -73,7 +73,7 @@ top_orders.write("./top_orders.parquet")
 
 ### 与 Arrow、Polars 和 pandas 交换数据
 
-运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)` 持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
+运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。在本地嵌入式会话上，既可以用 `db.register(name, obj)` 零序列化导入并持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量（远端 HTTP 会话则使用 `db.register(name, source)`：本地文件路径直接流式上传且不依赖 `pyarrow`，上传 DataFrame 或 Arrow 对象时需安装 `pyarrow` 并序列化为 Arrow IPC 上传）：
 
 ```python
 import polars as pl
@@ -194,7 +194,7 @@ with pygoose.connect(
         stage_execution_mode="interactive",
     )
 
-    # 长轮询等待完成（在 wait 期间按下 Ctrl-C 会自动向 Coordinator 请求取消作业）
+    # 长轮询等待完成（在 wait 期间按下 Ctrl-C 会在重新抛出前同步尽力发送 DELETE 取消请求，不保证服务端必然取消）
     job.wait(timeout=15)
 
     print(

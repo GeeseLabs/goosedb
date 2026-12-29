@@ -61,20 +61,6 @@ pub fn new_run_id() -> String {
     format!("{:x}-{:x}-{}", std::process::id(), nanos, seq)
 }
 
-/// Check the canonical representation produced by `new_run_id`. Caller-supplied
-/// staging IDs can be more permissive and do not establish dataset ownership.
-pub(crate) fn is_generated_run_id(id: &str) -> bool {
-    let Some((pid, rest)) = id.split_once('-') else {
-        return false;
-    };
-    let Some((nanos, seq)) = rest.split_once('-') else {
-        return false;
-    };
-    u32::from_str_radix(pid, 16).is_ok_and(|n| format!("{n:x}") == pid)
-        && u64::from_str_radix(nanos, 16).is_ok_and(|n| format!("{n:x}") == nanos)
-        && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
-}
-
 pub(crate) fn validate_sink_run_id(run_id: &str) -> exn::Result<(), IoError> {
     if run_id.is_empty()
         || run_id.len() > 128

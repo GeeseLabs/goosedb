@@ -136,7 +136,7 @@ goose job wait "$job_id"
 curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```
 
-作业的 `needed_workers` 描述本次需求，`progress.pool_wait_ms` 记录在资源池中排队等待槽位的耗时。集群响应中的 `metrics` 汇总健康/排空 Worker 数量、活跃/排队查询数与总核数。详见[作业字段](../../../reference/api/protocols-and-console.md)。
+作业的 `needed_workers` 描述本次需求，`progress.pool_wait_ms` 记录等待获取 Worker 租约的耗时（排查 Coordinator 准入排队延迟请查看 `job.queue_ms` 或提交/启动时间戳）。集群响应中的 `metrics` 汇总健康/排空 Worker 数量、活跃/排队查询数与总核数。详见[作业字段](../../../reference/api/protocols-and-console.md)。
 
 ## 连接 PostgreSQL 客户端
 
@@ -151,8 +151,8 @@ PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst la
 
 - 该端口不提供 TLS，token 以明文传输。远程客户端请使用私有网络或 TLS 隧道。
 - 查询可以放在 `BEGIN`、`COMMIT`、`ROLLBACK` 之间，但每条查询读取各自的快照。事务块内的写语句无法回滚，因此会报错；写入时请在驱动中启用 autocommit。
-- `SET statement_timeout` 和 `SET default_transaction_read_only` 会生效，其他会话设置仅为兼容而接受，不影响查询结果。
-- 提供只读的 `system.*`（`catalogs`、`schemas`、`tables`、`views`、`columns`、`table_properties`、`settings`、`functions`）与 ANSI `information_schema.{schemata, tables, views, columns}` 视图，同时支持 `SHOW` 与 `DESCRIBE`。不提供 `pg_catalog` 系统表（仅响应 `version()`、`current_database()`、`current_schema()`、`current_user` 等基础连接探测），因此依赖 `pg_catalog` 的客户端结构浏览器仍可能为空或报错。
+- `SET statement_timeout`、`SET default_transaction_read_only` 与 `SET search_path`（设置未限定表名的主 Schema）会生效，其他会话设置仅为兼容而接受，不影响查询结果。
+- 提供只读的 `system.*`（`catalogs`、`schemas`、`tables`、`views`、`columns`、`table_properties`、`settings`、`functions`）与 ANSI `information_schema.{schemata, tables, views, columns}` 视图，同时支持 `SHOW` 与 `DESCRIBE`。此外还提供部分 `pg_catalog` 兼容视图：`pg_namespace`、`pg_type`、`pg_class`、`pg_attribute`、`pg_tables`、`pg_views` 与 `pg_am` 返回真实元数据，`pg_index`、`pg_description`、`pg_attrdef`、`pg_constraint` 作为空兼容视图提供，并响应 `version()`、`current_database()`、`current_schema()`、`current_user` 等连接探测；查询未实现的 `pg_catalog` 视图仍会报错。
 - `UINT64` 列以 `NUMERIC` 发送，`VARIANT` 列以 `JSON` 发送。`TIMESTAMP` 不带时区，值为 UTC。
 
 ## 静态池路由与生命周期参数

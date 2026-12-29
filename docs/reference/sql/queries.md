@@ -153,21 +153,38 @@ See [Functions — Window Functions](./functions.md#window-functions) for suppor
 
 ### `PIVOT` & `UNPIVOT`
 
-`PIVOT` and `UNPIVOT` can run as top-level statements or inside a `FROM` subquery. Dynamic `PIVOT ... ON col IN (ANY)` discovers distinct pivot values at execution time (up to `1,024` generated columns; `dry_run` previews require an explicit `IN (...)` value list):
+`PIVOT` and `UNPIVOT` support both **top-level simplified statements** and **SQL-standard `FROM ... PIVOT (...)` / `UNPIVOT (...)` clauses**. Dynamic `PIVOT` (`IN (ANY)`, or omitting `IN (...)` in top-level `PIVOT`) discovers distinct pivot values at execution time (up to `1,024` generated columns; `dry_run` previews and workspace views require an explicit `IN (...)` value list):
 
 ```sql
+-- Top-level simplified PIVOT / UNPIVOT (single ON key / single USING aggregate / single VALUE column)
 PIVOT sales
 ON quarter IN ('Q1', 'Q2', 'Q3', 'Q4')
 USING SUM(revenue)
 GROUP BY region
 ORDER BY region;
 
+-- Omitting IN (...) discovers pivot columns dynamically
+PIVOT sales
+ON quarter
+USING SUM(revenue)
+GROUP BY region;
+
 UNPIVOT quarterly_sales
 ON q1, q2, q3, q4
 INTO NAME quarter VALUE revenue;
+
+-- SQL-standard FROM-clause PIVOT / UNPIVOT (also supports IN (ANY) and IN (SELECT ...))
+SELECT *
+FROM sales
+PIVOT (SUM(revenue) FOR quarter IN ('Q1', 'Q2', 'Q3', 'Q4'))
+ORDER BY region;
+
+SELECT *
+FROM quarterly_sales
+UNPIVOT (revenue FOR quarter IN (q1, q2, q3, q4));
 ```
 
-`UNPIVOT` omits `NULL` value rows by default; add `INCLUDE NULLS` before `ON` (or after the `INTO` clause) to retain them.
+`UNPIVOT` omits `NULL` value rows by default; add `INCLUDE NULLS` before `ON` (or after the `INTO` clause) in top-level `UNPIVOT`, or `UNPIVOT INCLUDE NULLS (...)` in `FROM`-clause `UNPIVOT`, to retain them.
 
 ### `UNNEST`
 

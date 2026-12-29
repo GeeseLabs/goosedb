@@ -740,8 +740,9 @@ fn inline_table_renders_rounded_box_waterfill_head_tail_elision_and_empty_state(
     let _ = app.take_pending_scrollback(100);
     let cancel = AtomicBool::new(false);
 
-    // 1. 30-row result uses head + `·` elision + tail preview inside rounded box borders.
-    let sql = "SELECT i AS id, 'row_value_with_extra_description_beyond_32_chars_' || CAST(i AS VARCHAR) AS note FROM generate_series(1, 30) s(i) ORDER BY i;";
+    // 1. 50-row result uses head + `·` elision + tail preview inside rounded box borders (default
+    //    cap is 40).
+    let sql = "SELECT i AS id, 'row_value_with_extra_description_beyond_32_chars_' || CAST(i AS VARCHAR) AS note FROM generate_series(1, 50) s(i) ORDER BY i;";
     let output = Arc::new(
         local
             .execute(sql.trim_end_matches(';'), true, &cancel)
@@ -776,10 +777,10 @@ fn inline_table_renders_rounded_box_waterfill_head_tail_elision_and_empty_state(
         "water-filling should not artificially cap wide column at 32 chars:\n{rendered}"
     );
     assert!(
-        rendered.contains("row_value_with_extra_description_beyond_32_chars_30"),
+        rendered.contains("row_value_with_extra_description_beyond_32_chars_50"),
         "tail preview should include last row:\n{rendered}"
     );
-    assert!(rendered.contains("30 rows (showing 20)"), "{rendered}");
+    assert!(rendered.contains("50 rows (showing 40)"), "{rendered}");
     assert!(rendered.contains("·"), "{rendered}");
 
     // 2. 0-row result renders centered `(0 rows)` cleanly inside rounded frame.
@@ -2493,5 +2494,71 @@ fn tui_perf_export_handles_one_shot_arming_immediate_post_query_export_and_error
         std::fs::read_to_string(&immediate_html).unwrap(),
         "IMMEDIATE_SENTINEL",
         "immediate .perf export must not leave profile_export sticky"
+    );
+}
+
+#[test]
+fn inline_tui_honors_configured_max_rows_without_20_row_cap() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let cancel = AtomicBool::new(false);
+    let sql = "SELECT i AS n FROM range(35) t(i)";
+    let out = Arc::new(local.execute(sql, false, &cancel).unwrap());
+
+    let run_with_max_rows = |override_max_rows: Option<usize>| -> String {
+        let mut settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+        settings.editor.history_file = None;
+        let mut app = WorkbenchApp::new(
+            "local:memory/default".to_owned(),
+            "local".to_owned(),
+            vec!["sample".to_owned()],
+            local.catalog_snapshot(),
+            settings,
+            None,
+        );
+        if let Some(limit) = override_max_rows {
+            app.editor.set_text(&format!(".maxrows {limit}"));
+            app.handle_key(key(KeyCode::Enter), 5);
+        }
+        let _ = app.take_pending_scrollback(120);
+        app.handle_backend_event(
+            BackendEvent::QueryFinished {
+                sql: sql.to_owned(),
+                output: Arc::clone(&out),
+                table_pattern: None,
+                plan_only: false,
+                catalog: None,
+                connection_label: app.connection_label.clone(),
+                catalogs: app.catalogs.clone(),
+            },
+            10,
+        );
+        app.take_pending_scrollback(120)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Default TTY preview cap is 40 rows: a 35-row result must render all 35 rows inline.
+    let text40 = run_with_max_rows(None);
+    assert!(
+        text40.contains("34"),
+        "expected all 35 rows (0..34):\n{text40}"
+    );
+    assert!(
+        !text40.contains("omitted"),
+        "35-row result must not be capped at 20 rows:\n{text40}"
+    );
+
+    // Configured max_rows = 30 renders 30 rows rather than being truncated to 20.
+    let text30 = run_with_max_rows(Some(30));
+    assert!(
+        text30.contains("35 rows (showing 30)"),
+        "expected 30 of 35 rows rendered:\n{text30}"
+    );
+    assert!(
+        text30.contains("·"),
+        "expected head/tail elision marker when 35 rows capped at 30:\n{text30}"
     );
 }

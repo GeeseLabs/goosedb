@@ -45,11 +45,11 @@ goose --perf-out report.html "CALL sample_query('tpch', 9)"
 | `goose diff` | Compare schemas, summaries, and keyed or multiset rows across two files, URIs, or catalog relations (`0` identical, `1` diff, `2` error). |
 | `goose completions` | Emit static completion scripts for `bash`, `zsh`, `fish`, or `powershell`. |
 | `goose mcp` | Run the stdio MCP (`2025-03-26` / `2024-11-05`) server exposing 8 bounded catalog, plan, and SQL tools. |
-| `goose ui` | Start a loopback-only local Web Console on `127.0.0.1` (`--watch` hot-reloads `Goosefile.toml`). |
+| `goose ui` | Start a loopback-only local Web Console on `127.0.0.1` (`-w ./Goosefile.toml --watch` hot-reloads an explicit `Goosefile.toml`). |
 | `goose serve` | Start the stateless HTTP/1.1 coordinator (`/api/v1/*`, `/metrics`, optional `--pg-port`, and embedded Web Console). |
 | `goose worker` | Join a coordinator as a stateless execution worker (`--join`) or manage registered workers (`list`, `drain`, `undrain`). |
 | `goose job` | List (`ls`), inspect (`show`), wait on (`wait`), read/export (`result`), or cancel (`cancel`) remote coordinator jobs. |
-| `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `-C flock://<name>`. |
+| `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `-C flock://<name>` (ordinary attachment uses read-only reader credentials). |
 | `goose workspace` | Initialize (`init`), validate/inspect (`check`), compare (`diff`), or reload (`reload`) a [`Goosefile.toml`](./workspace-dsl.md). |
 
 ## Global Flags
@@ -58,7 +58,7 @@ goose --perf-out report.html "CALL sample_query('tpch', 9)"
 | --- | --- | --- | --- |
 | `--config <FILE>` | `GOOSE_CONFIG` (`GOOSE_SERVER_CONFIG` on `serve`/`worker`) | `~/.config/goose/goose.toml` | Explicit TOML configuration file applied after user `goose.toml`. |
 | `--no-config` | `GOOSE_NO_CONFIG=1` | `false` | Skip implicit user `goose.toml` (explicit `--config`, `GOOSE_*`, and CLI flags still apply). |
-| `-C`, `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Coordinator target: `http(s)://URL`, `flock://<name>`, or named `[connection.<name>]` (conflicts with `--catalog`). |
+| `-C`, `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Coordinator target: `http(s)://URL`, `flock://<name>`, or named `[connection.<name>]` (conflicts with `--catalog`; `goose mcp` requires explicit `-C`/`--connect` rather than `GOOSE_CONNECT` or `[client].connect`). |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer credential for remote coordinator calls (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | Path to Bearer credential file (conflicts with `--token`; keep mode `0600` on Unix). |
 | `--log-level <LEVEL>` | `GOOSE_LOG_LEVEL` | Silent (`warn` + execution info on `serve`/`worker`) | Minimum stderr diagnostic level: `error`, `warn`, `info`, `debug`, or `trace`. |
@@ -86,7 +86,7 @@ goose sql [CATALOG_OR_FILE] [SQL] [OPTIONS]
 | `--detach` | — | — | `false` | Submit a remote job asynchronously and print its reference (`--format json` prints `{job_id, coordinator_id, ref}`). |
 | `--tag <NAME>` | — | — | none | With `--detach`, record the job in local history as `@<NAME>`. |
 | `--coordinator-id <ID>` | — | — | none | Pin remote submission and `--input` lookups to a specific coordinator ID (`409` on mismatch). |
-| `--write-origin <ORIGIN>` | — | — | `adhoc` | Remote writer authority: `adhoc`, `override`, or `managed:<owner>` (requires `--connect`). |
+| `--write-origin <ORIGIN>` | — | — | `adhoc` | Writer authority for local or remote statements: `adhoc`, `override`, or `managed:<owner>`. |
 | `--idempotency-key <KEY>` | — | — | none | Idempotency key for a single remote SQL statement (requires `--connect`). |
 | `--format <FMT>` | — | `GOOSE_FORMAT` | `table` | `table`, `markdown` (`md`), `csv`, `tsv`, `json`, or `jsonl` (`ndjson`). |
 | `-x`, `--expanded` | — | — | `false` | Render vertical key-value record cards. |
@@ -108,18 +108,18 @@ goose sql [CATALOG_OR_FILE] [SQL] [OPTIONS]
 
 ### `goose inspect`, `goose copy` & `goose diff`
 
-- **`goose inspect <TARGET> [--sample N] [--max-scan-rows N] [--format FMT] [--agent] [--show-sql]`**: Profiles a file, directory, `stdin` (`-`), URI, or local/remote catalog relation (accepts `-w`/`--profile` and `-C`/`--connect` with `--token*`, running `ephemeral: true` `/api/v1/query` calls and staging local files or `stdin` automatically when `-C` is set). Reports column SQL types, null counts/fractions, min/max, `distinct_count`, `top_values` (when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
-- **`goose copy <SRC> <DST>`**: Copies or converts across files, URIs, `stdin`/`stdout` (`-`), and local/remote catalog tables. Accepts `--from-format`, `--to-format`, `--overwrite`, `--append`, `--compression`, `--delimiter`, `--no-header`, `--where <EXPR>`, `--limit <N>`, `--force`, `--show-sql`, `-w`/`--profile`/`--catalog`, and `-C`/`--token*`.
-- **`goose diff <LEFT> <RIGHT>`**: Compares schema (`DESCRIBE`), summary deltas, and keyed (`--key col1,col2`) or multiset (`EXCEPT ALL`) row differences (`--limit N`, `--format table|json`, `--agent`, `--show-sql`, `-w`/`--profile`, and `-C`/`--connect` with `--token*`, staging any local file side via `/api/v1/uploads` when comparing against a remote relation). Exits `0` when identical, `1` when differences exist, and `2` on error.
+- **`goose inspect <TARGET> [--sample N] [--max-scan-rows N] [--format FMT] [--agent] [--show-sql]`**: Profiles a file (`.parquet`, `.pq`, `.csv`, `.tsv`, `.json`, `.jsonl`/`.ndjson`, `.goose`, plus `.gz`/`.zst` text), directory, `stdin` (`-`), URI, or local/remote catalog relation (accepts `-w`/`--profile` and `-C`/`--connect` with `--token*`, running `ephemeral: true` `/api/v1/query` calls and staging local files or `stdin` automatically when `-C` is set). Scans up to `--max-scan-rows` rows per relation (`100,000` by default; `0` for complete statistics) and reports column SQL types, null counts/fractions, min/max, `distinct_count`, `top_values` (when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
+- **`goose copy <SRC> <DST>`**: Copies or converts across files (`.parquet`/`.pq`, `.csv`, `.tsv`, `.json` local/stdout array, `.jsonl`/`.ndjson`, `.goose`), URIs, `stdin`/`stdout` (`-`), and local/remote catalog tables. Accepts `--from-format`, `--to-format`, `--overwrite`, `--append`, `--compression`, `--delimiter`, `--no-header`, `--where <EXPR>`, `--limit <N>`, `--force`, `--show-sql`, `-w`/`--profile`/`--catalog`, and `-C`/`--token*`. File destinations emit `OVERWRITE false` unless `--overwrite` is passed; remote JSON array output is unsupported (use `.jsonl` / `--to-format jsonl`).
+- **`goose diff <LEFT> <RIGHT>`**: Compares schema (`DESCRIBE`), summary deltas, and keyed (`--key col1,col2`, verifying uniqueness on both sides) or multiset (`EXCEPT ALL`) row differences across files (including `.pq`), URIs, or catalog relations (`--limit N`, `--format table|json`, `--agent`, `--show-sql`, `-w`/`--profile`, and `-C`/`--connect` with `--token*`, staging any local file side via `/api/v1/uploads` when comparing against a remote relation). Exits `0` when identical, `1` when differences exist, and `2` on error.
 
 ### `goose mcp`
 
-Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdout` (read-only by default; pass `--allow-writes` to permit DDL/DML in `query`). Bounds output with `--max-rows` (default `100`, `1..=1,000`), `--max-output-bytes` (default `32,768`), and `--max-scan-bytes`:
+Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdout` (read-only by default; pass `--allow-writes` to permit DDL/DML in `query`). Remote mode requires an explicit `-C`/`--connect` flag (`goose mcp` does not inherit `GOOSE_CONNECT` or `[client].connect` and exposes no `--no-workspace` flag). Bounds output with `--max-rows` (default `100`, `1..=1,000`), `--max-output-bytes` (default `32,768`), and `--max-scan-bytes`:
 
 | MCP Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `workspace_status` | `{}` | Reports `local` or `remote` mode, active catalog/schema, read-only posture, and active byte/row limits. |
-| `list_catalogs` | `{}` | Lists visible catalogs (`system.catalogs`). |
+| `workspace_status` | `{}` | Reports `source` (`"Goosefile"`, `"memory"`, or `"remote"`), `profile`, `read_only`, `catalogs` (each with `name`, `kind`, `read_only`, `is_default`), `truncated`, and active `max_scan_bytes`, `max_rows`, and `max_output_bytes` limits. |
+| `list_catalogs` | `{}` | Lists visible `catalogs` (`name`, `kind`, `read_only`, `is_default`) and `schemas` (`SHOW SCHEMAS`). |
 | `list_tables` | `{catalog?, schema?, pattern?}` | Lists visible tables and views filtered by catalog, schema, or `LIKE` pattern. |
 | `describe_table` | `{table, sample_rows?}` | Returns column names, SQL types, nullability, and `0..=5` preview rows. |
 | `summarize_table` | `{table, max_scan_rows?}` | Computes 12-column `SUMMARIZE` statistics over `table` (optional sample cap `1..=10,000,000`). |
@@ -127,9 +127,9 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | `explain_query` | `{sql}` | Returns the logical and physical `EXPLAIN` plan for a single read-only query. |
 | `query` | `{sql}` | Executes one SQL statement (read-only unless `--allow-writes`) and returns bounded rows and types. |
 
-## `goose serve` & `goose ui`
+## `goose serve`
 
-`goose serve` never auto-discovers `./Goosefile.toml`; pass `-w FILE` (`s3://...` remote `Goosefile.toml` supported with `--watch` and optional `GOOSE_WORKSPACE_AUTH_FILE`) or set `[server].workspace`. Non-loopback `--http` addresses require client authentication, `--dev-token`, or `--insecure-no-auth`. `goose ui` is a loopback preset (`127.0.0.1`) with `--open` enabled.
+`goose serve` never auto-discovers `./Goosefile.toml`; pass `-w FILE` (`s3://...` remote `Goosefile.toml` supported with `--watch` and optional `GOOSE_WORKSPACE_AUTH_FILE`) or set `[server].workspace`. Non-loopback `--http` addresses require client authentication, `--dev-token`, or `--insecure-no-auth`.
 
 | Flag | Env Var | `goose.toml` Key | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -163,6 +163,24 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | `--idle-exit <DUR>` | `GOOSE_IDLE_EXIT` | `[server].idle_exit` | none | Cleanly exit after being idle with zero active jobs for `<DUR>`. |
 | `--open` | — | — | `false` | Open the Web Console in the default browser after binding. |
 
+## `goose ui`
+
+`goose ui [PATH]` launches a loopback-only (`127.0.0.1`) local Web Console and opens the browser automatically when a desktop session is detected. Like `goose serve`, `goose ui` does not auto-discover `./Goosefile.toml`; pass `-w ./Goosefile.toml` (or set `GOOSE_WORKSPACE` / `[server].workspace`) when using `--watch`.
+
+| Flag | Env Var | `goose.toml` Key | Default | Description |
+| --- | --- | --- | --- | --- |
+| `[PATH]` | — | — | Current directory | Positional local directory or data file mounted in the workbench (conflicts with `--catalog`). |
+| `--catalog <URI>` | — | — | none | Local warehouse directory, `:memory:`, or remote catalog URI (conflicts with `[PATH]`). |
+| `-w`, `--workspace <FILE>` | `GOOSE_WORKSPACE` | `[server].workspace` | none | Explicit `Goosefile.toml` path or URI (required for `--watch` hot reload). |
+| `--profile <NAME>` | `GOOSE_PROFILE` | — | none | Activate `[profiles.<name>]` overlay in the loaded `Goosefile.toml`. |
+| `--port <PORT>` | — | — | `8080` (or free port) | Loopback TCP port on `127.0.0.1`; omitting `--port` tries `8080` and falls back to an ephemeral port. |
+| `--no-open` | — | — | `false` | Suppress automatic browser launch after startup. |
+| `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Start the local workbench in read-only mode. |
+| `--watch` | — | — | `false` | Poll the explicitly configured workspace file and hot-reload on change (`SIGHUP` also reloads on Unix). |
+| `--threads <N>` | `GOOSE_THREADS` | `[execution].threads` | Host/cgroup CPUs | Morsel execution driver thread count. |
+| `--memory-limit <SIZE>` | `GOOSE_MEMORY_LIMIT` | `[execution].memory_limit` | `80%` of RAM `M` | Per-query execution `MemoryPool` cap. |
+| `--scratch-dir <DIR>` | `GOOSE_SCRATCH_DIR` | `[execution].scratch_dir` | none | Optional local scratch directory for disk spill (`goose ui` does not accept `--cache-dir`). |
+
 ## `goose worker`, `goose job`, `goose flock` & `goose workspace`
 
 ### `goose worker`
@@ -177,7 +195,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | Command | Options & Behavior |
 | --- | --- |
 | `goose flock profiles` | Lists recommended physical per-node presets (`dev`, `small`, `medium`, `large`) and validates `--node-size`, `--threads`, `--memory-limit`, `--workers` against host capacity (`--format table\|json`). |
-| `goose flock up <NAME>` | Starts a background local Flock under `$GOOSE_FLOCK_DIR` (default `~/.local/state/goose/flocks`) with `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit`, `-w`, `--pg-port`. |
+| `goose flock up <NAME>` | Starts a background local Flock with state resolved in order: `$GOOSE_FLOCK_DIR`, `$XDG_STATE_HOME/goose/flocks`, `$HOME/.local/state/goose/flocks`, then the system temporary directory (`--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit`, `-w`, `--pg-port`). |
 | `goose flock ls \| status <NAME> \| down <NAME>` | Lists running local Flocks, inspects coordinator/worker health, or drains and stops `<NAME>`. |
 | `goose job ls \| show <REF> \| wait <REF> \| cancel <REF>` | Lists or manages remote jobs (`<REF>` accepts `job_...`, `<connection>:<job_id>`, `@last`, or `@<tag>`; `ls` and `show` accept `--format table\|json` honoring `GOOSE_FORMAT`, `goose.toml` `[client].format`, TTY, and `--agent`; `-v`/`--verbose` includes plans and profiles). Local SQL can also query cached results via `job('<REF>')`. |
 | `goose job result <REF>` | Streams, paginates (`--limit`, `--offset`), or exports (`-o <PATH>`) results for a `SUCCEEDED` job. |
@@ -199,8 +217,8 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | Exit Code | Condition |
 | --- | --- |
 | `0` | Success, `--help` / `--version`, or downstream broken pipe (such as `\| head`). |
-| `1` | SQL, authentication, configuration, transport, or `workspace check` error, or differences found by `goose diff`. |
-| `2` | CLI flag parse error, unreadable workspace file, or `goose diff` usage/runtime failure. |
+| `1` | SQL, authentication, configuration, transport, or `workspace check` error (including unreadable workspace files), or differences found by `goose diff`. |
+| `2` | CLI flag parse error or `goose diff` usage/runtime failure. |
 | `130` | Interrupted by `SIGINT` (`Ctrl-C`) during non-interactive execution. |
 
 ## Interactive REPL & TUI Data Explorer
@@ -208,5 +226,5 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 Running `goose` or `goose sql` on a TTY opens the inline TUI REPL (preserving native terminal scrollback):
 
 - **Dot-commands**: `.help` (`?`, `\?`), `.catalogs` (`\l`), `.use <cat[.ns]>`, `.tables [pat]` (`\dt`), `.schema [tbl]` (`\d`), `.describe <tbl>`, `.summarize <tbl>`, `.settings [key]`, `.workspace [show|init|load|save|reset]`, `.format [fmt]` (`.mode`), `.expanded [off|on|auto]` (`\x`), `.maxrows [N|off]`, `.nullvalue [str]`, `.headers [on|off]`, `.timing [on|off]` (`.timer`, `\timing`), `.echo [on|off]`, `.explain [on|off]`, `.perf [on|off|export [--no-sql] <file>]`, `.set [key [val]]`, `.connect [target|local]`, `.output [path|stdout]`, `.once <path>`, `.read <path>` (`\i`), `.history [N|clear]`, `.cd [path]`, `.clear`, and `.quit` (`.exit`, `\q`).
-- **Inline TUI Data Explorer (`Ctrl+O` / `F2`, or `goose <file>`)**: Compiles interactive grid actions into undoable SQL queries — `f` column filter, `=` match highlighted cell, `s` (or header click) cycle sort, `g` group-by top-50 count (`SELECT col, COUNT(*) AS count FROM ... GROUP BY col ORDER BY count DESC LIMIT 50`), `n` cycle `IS NOT NULL` / `IS NULL`, `S` toggle `SUMMARIZE`, `u` / `Backspace` undo, `e` load compiled SQL into prompt editor, `x` / `Ctrl+S` export, and `Ctrl+B` Catalog & Schema Explorer.
+- **Inline TUI Data Explorer (`Ctrl+O` / `F2`, or `goose <file>`)**: Compiles interactive grid actions into undoable SQL queries — `f` column filter, `=` match highlighted cell, `s` cycle sort (column-header click is available in the mouse-enabled alternate-screen fallback), `g` group-by top-50 count (`SELECT col, COUNT(*) AS count FROM ... GROUP BY col ORDER BY count DESC LIMIT 50`), `n` cycle `IS NOT NULL` / `IS NULL`, `S` toggle `SUMMARIZE`, `u` / `Backspace` undo, `e` load compiled SQL into prompt editor, `x` / `Ctrl+S` export, and `Ctrl+B` Catalog & Schema Explorer.
 - **Optional `? <question>` AI hook**: Pipes a `<= 16 KiB` schema-only JSON prompt (zero row data or credentials) to `$GOOSE_AI_CMD` and places the returned SQL into the prompt editor for review without auto-executing.

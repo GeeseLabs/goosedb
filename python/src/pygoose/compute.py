@@ -191,7 +191,7 @@ class _ManagedCliFlock:
             token = Path(record["reader_token_file"]).read_text(encoding="utf-8").strip()
         except OSError as exc:
             raise GooseError(f"Cannot read token for local Flock {self.name!r}: {exc}") from exc
-        return RemoteSession(record["endpoint"], token=token or None)
+        return RemoteSession(record["endpoint"], token=token or None, read_only=True)
 
     def acquire(self) -> RemoteSession:
         record = _read_cli_flock_record(self.name)
@@ -239,7 +239,7 @@ class FlockSession(Session):
             if compute is not None:
                 raise ValueError("A Flock object already specifies its compute binding")
             self.name, self._target = flock.name, flock
-        self._read_only = read_only
+        self._read_only = read_only or isinstance(self._target, _ManagedCliFlock)
         self._resources = ExitStack()
         self._closed = False
         self._last_job = None

@@ -39,8 +39,8 @@ Send `POST /api/v1/cluster/reload` with an admin bearer token and an empty body 
 Loopback `--http` (`127.0.0.1`, `::1`, `localhost`) runs unauthenticated with `Host`, `Origin`, and `415` defenses. Non-loopback `--http` fails startup unless configured with one exclusive mode:
 
 1. **Client AuthN mode** via CLI/env or `--config` TOML (`[auth]`):
-   - **Single static token**: `--token` or `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting all six scopes.
-   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, optional `tenant` (defaults to `"default"` when omitted), `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts any subset of the six scopes below. `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
+   - **Single static token**: `--token` or `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting all eight operator scopes.
+   - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, optional `tenant` (defaults to `"default"` when omitted), `token` or 64-hex `sha256` (no empty or duplicate digests), optional `roles`, `scopes`, and optional `quota`. `scopes` accepts any subset of the eight scopes below. `scopes = []` grants zero permissions, while omitting `scopes` intersects `roles` or grants full scopes when `roles` is empty.
    - **HMAC (`HS256`) / OIDC + JWKS (`RS256`, `ES256`)**: Configure `[auth].hmac_secret*` (`>= 32` B) with `hmac_issuer`/`hmac_audience` (`GOOSE_HMAC_*`), or `oidc_jwks_uri`, `oidc_issuer`, and `oidc_audience` (`GOOSE_OIDC_*`). Rejects `alg: none`, `crit`, and `b64`, and caches JWKS keys (`300 s` TTL, `5 s` refresh cooldown, `256 KiB` / `128`-key cap). Validates `iss`, `aud`, `exp`/`nbf` (`60 s` skew), `sub`, `tenant_claim` (`GOOSE_TENANT_CLAIM`, default `"tenant"`, failing closed if missing), `roles`/`scope`/`scp`, and optional quota claims.
 2. **`--dev-token`**: Prints one ephemeral 256-bit Bearer token to `stderr` only.
 3. **`--insecure-no-auth`** (`GOOSE_INSECURE_NO_AUTH=true`): Allows unauthenticated non-loopback traffic with a `WARN` banner.
@@ -70,6 +70,8 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | `query:maintain` | Run statement-level `OPTIMIZE` compaction and table maintenance (including on `goose.managed_by` tables when paired with role `managed-writer:<owner>`) without granting general DML/DDL writes |
 | `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `CLONE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
 | `workspace:override` | Supply a non-empty workspace when submitting a job or `dry_run` query |
+| `notebook:read` | Reserved notebook read scope accepted in static/JWT scope lists (no dedicated HTTP notebook route exposed in `1.0`) |
+| `notebook:write` | Reserved notebook write scope accepted in static/JWT scope lists (no dedicated HTTP notebook route exposed in `1.0`) |
 | `metrics:read` | Read Prometheus `GET /metrics` without requiring `cluster:admin` |
 | `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots, drain, and undrain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, `override` writes, and `X-Goose-Tenant*` headers |
 

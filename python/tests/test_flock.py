@@ -129,6 +129,26 @@ class BindingTest(unittest.TestCase):
         with self.assertRaisesRegex(pygoose.GooseError, "--node-size"):
             compute._ManagedCliFlock("nonexistent-flock").acquire()
 
+    def test_managed_cli_flock_reports_read_only_posture(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "reader.token"
+            token_file.write_text("reader-secret\n", encoding="utf-8")
+            record = {
+                "endpoint": "http://127.0.0.1:18080",
+                "reader_token_file": str(token_file),
+                "coordinator_id": "coord-1",
+            }
+            with patch.object(compute, "_read_cli_flock_record", return_value=record):
+                with pygoose.connect(flock="analytics") as db:
+                    self.assertTrue(db.read_only)
+                    with db.fork(read_only=False) as child:
+                        self.assertTrue(child.read_only)
+                opened = compute._ManagedCliFlock("analytics").acquire()
+                self.assertTrue(opened.read_only)
+                opened.close()
+
 
 class LocalFlockTest(unittest.TestCase):
     @classmethod

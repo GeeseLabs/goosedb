@@ -9,19 +9,32 @@ Data engineers own freshness, table layout, cost, and pipeline SLAs. GooseDB let
 
 ## 1. Daily Incremental Ingestion Into Iceberg v3
 
-Mount your Iceberg warehouse (directory catalog on S3 or Iceberg REST catalog) in `Goosefile.toml`, then run idempotent incremental loads:
+Mount your Iceberg warehouse (directory catalog on S3 or Iceberg REST catalog) in `Goosefile.toml`. For **idempotent** daily ingestion that survives retries without duplicating rows, upsert on a unique `event_id` with `MERGE INTO` (plain `INSERT INTO` is strictly append-only and duplicates rows if re-run against unchanged landing data):
 
 ```sql
--- Append today's landing Parquet files into a partitioned Iceberg v3 table
-INSERT INTO lake.silver.events
-SELECT
-  event_id,
-  CAST(event_ts AS TIMESTAMP) AS event_ts,
-  CAST(event_ts AS DATE) AS event_date,
-  service,
-  amount
-FROM landing.raw_events
-WHERE event_date = DATE '2026-12-24';
+-- Idempotent daily upsert into a partitioned Iceberg v3 table (safe to re-run)
+MERGE INTO lake.silver.events AS dst
+USING (
+  SELECT
+    event_id,
+    CAST(event_ts AS TIMESTAMP) AS event_ts,
+    CAST(event_ts AS DATE) AS event_date,
+    service,
+    amount
+  FROM landing.raw_events
+  WHERE event_date = DATE '2026-12-24'
+) AS src
+ON dst.event_id = src.event_id
+WHEN MATCHED THEN UPDATE SET
+  event_ts = src.event_ts,
+  event_date = src.event_date,
+  service = src.service,
+  amount = src.amount
+WHEN NOT MATCHED THEN INSERT (event_id, event_ts, event_date, service, amount)
+VALUES (src.event_id, src.event_ts, src.event_date, src.service, src.amount);
+
+-- Use plain INSERT INTO only for strictly append-only batches with non-overlapping inputs:
+-- INSERT INTO lake.silver.events SELECT ... FROM landing.raw_events WHERE ...;
 ```
 
 Need atomic upserts, row-level corrections, or partition replacement? Writable Iceberg v2/v3 tables support `MERGE INTO`, `UPDATE`, `DELETE` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables with automatic rebase across disjoint concurrent commits), `INSERT OVERWRITE`, and zero-copy `CREATE TABLE ... CLONE` for isolated staging branches. Verify output parity across pipeline runs with `goose diff before.parquet after.parquet --key event_id`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.

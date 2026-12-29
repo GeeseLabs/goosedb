@@ -272,6 +272,8 @@ class UnifiedContractsTest(unittest.TestCase):
             ("count_too_many", "SELECT $1", [1, 2], ValueError),
             ("count_zero_given", "SELECT $1", [], ValueError),
             ("positional_for_named", "SELECT $x", [1], ValueError),
+            ("missing_named_param", "SELECT $wanted", {"other": 1}, ValueError),
+            ("missing_named_param_second", "SELECT $a + $wanted", {"a": 1}, ValueError),
             ("str_container", "SELECT $1", "not_a_seq", TypeError),
             ("bytes_container", "SELECT $1", b"1", TypeError),
             ("int_container", "SELECT $1", 123, TypeError),
@@ -369,9 +371,22 @@ class UnifiedContractsTest(unittest.TestCase):
                 with self.subTest(mode=mode, bad_seq=bad_seq):
                     with self.assertRaises(dbapi.ProgrammingError):
                         cur.executemany("SELECT $1", bad_seq)
+            with self.subTest(mode=mode, case="missing_named_no_params"):
+                with self.assertRaises(dbapi.ProgrammingError):
+                    cur.execute("SELECT $wanted")
             if mode == "flock":
                 with self.assertRaises(dbapi.ProgrammingError):
                     cur.execute("   ")
+
+        # Closed remote sessions reject workspace mutations consistently with register()/fork().
+        with goose.connect("http://127.0.0.1:9") as closed_remote:
+            closed_remote.mount("demo", "sample", "tpch")
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            closed_remote.apply_workspace({})
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            closed_remote.mount("other", "sample", "tpch")
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            closed_remote.unmount("demo")
 
         # Client-side parameter errors on remote/Flock cursors fail before invoking token=callable.
         self.assertEqual(token_calls, 0)

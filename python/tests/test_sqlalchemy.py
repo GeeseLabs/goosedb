@@ -75,7 +75,7 @@ class Result:
 def test_cursor_and_inspection():
     results = {
         "SELECT $1 + $2": [(7,)],
-        "SHOW SCHEMAS": [("memory", "default"), ("lake", "sales")],
+        "SHOW SCHEMAS": [("memory", "default"), ("lake", "sales"), ("lake", "a.b")],
         "SHOW TABLES": [("orders", "sales"), ("v_orders", "sales")],
         "SHOW VIEWS": [("v_orders", "sales")],
         'DESCRIBE "orders"': [("id", "BIGINT", False, False)],
@@ -86,6 +86,9 @@ def test_cursor_and_inspection():
             ("tags", "ARRAY<VARCHAR>", True, False),
             ("doc", "VARIANT", True, False),
         ],
+        'SHOW TABLES FROM "lake"."a.b"': [("nested_tbl", "a.b"), ("nested_view", "a.b")],
+        'SHOW VIEWS FROM "lake"."a.b"': [("nested_view", "a.b")],
+        'DESCRIBE "lake"."a.b"."nested_tbl"': [("id", "BIGINT", False, False)],
     }
     engine = sa.create_engine("goosedb://db")
     with patch.object(RemoteSession, "sql", side_effect=lambda q, p: Result(results[q])) as sql:
@@ -94,7 +97,7 @@ def test_cursor_and_inspection():
             sql.assert_called_once_with("SELECT $1 + $2", (3, 4))
         inspector = sa.inspect(engine)
         schema = "lake.sales"
-        assert inspector.get_schema_names() == ["default", schema]
+        assert inspector.get_schema_names() == ["default", "lake.a.b", schema]
         assert inspector.get_table_names("default") == ["orders"]
         assert inspector.get_view_names("default") == ["v_orders"]
         assert inspector.has_table("orders", "default")
@@ -103,6 +106,9 @@ def test_cursor_and_inspection():
         assert inspector.get_view_names(schema) == ["v"]
         assert inspector.has_table("v", schema)
         assert not inspector.has_table("missing", schema)
+        assert inspector.get_table_names("lake.a.b") == ["nested_tbl"]
+        assert inspector.get_view_names("lake.a.b") == ["nested_view"]
+        assert [c["name"] for c in inspector.get_columns("nested_tbl", "lake.a.b")] == ["id"]
         price, tags, doc = inspector.get_columns('a"b', schema)
         assert not price["nullable"] and (price["type"].precision, price["type"].scale) == (10, 2)
         assert tags["nullable"] and isinstance(tags["type"].item_type, sa.String)

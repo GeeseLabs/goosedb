@@ -319,9 +319,6 @@ pub(crate) async fn run_sql_with_upload(
     mode.render.show_types = settings.show_types;
     mode.render.max_col_width = settings.max_col_width;
     mode.render.float_digits = settings.float_digits;
-    if args.options.max_rows.is_some() {
-        mode.render.max_rows_explicit = true;
-    }
     let mut dir_piped_sql_prefix: Option<Vec<u8>> = None;
     if let Some(ExploreTarget::Dir(ref dir)) = args.explore_target
         && script.is_none()

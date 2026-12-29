@@ -1467,6 +1467,43 @@ read_only = false
     let exp_json_doc: Value = serde_json::from_slice(&exp_json_chk.stdout).unwrap();
     assert!(exp_json_doc["note"].is_null(), "{exp_json_doc}");
 
+    // `workspace check` honors `GOOSE_PROFILE` and `GOOSE_WORKSPACE` when CLI flags are omitted,
+    // while explicit CLI flags retain precedence.
+    let bad_env_profile = goose(root)
+        .env("GOOSE_PROFILE", "missing_profile")
+        .args(["workspace", "check", "-w", "Goosefile.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_env_profile.status.success(),
+        "GOOSE_PROFILE=missing_profile must fail workspace check"
+    );
+    let alt_ws = root.join("alt_env.toml");
+    fs::write(
+        &alt_ws,
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"directory\"\nuri = \"./data\"\nread_only = false\n[profiles.ro]\ndefaults = { read_only = true }\n",
+    )
+    .unwrap();
+    let env_ws_chk = goose(root)
+        .env("GOOSE_WORKSPACE", &alt_ws)
+        .env("GOOSE_PROFILE", "ro")
+        .args(["workspace", "check", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        env_ws_chk.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_ws_chk.stderr)
+    );
+    let env_ws_doc: Value = serde_json::from_slice(&env_ws_chk.stdout).unwrap();
+    assert!(env_ws_doc["note"].is_null(), "{env_ws_doc}");
+    assert!(
+        env_ws_doc["file"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("alt_env.toml")),
+        "{env_ws_doc}"
+    );
+
     let bad_type_ws = root.join("bad_type.toml");
     fs::write(
         &bad_type_ws,
