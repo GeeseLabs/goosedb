@@ -39,17 +39,17 @@ The rule behind the split: **the engine core never touches the outside world.** 
 
 - **`goose-common`**: the single host/runtime boundary (`GlobalContext`, `SimRuntime`), SIMD dispatch boundary, and shared utilities.
 - **`goose-types`**, **`goose-variant`**, **`goose-value`**: logical data types, semi-structured `Variant` values, and scalar value/comparison semantics.
-- **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics (re-exporting `GlobalContext` and `runtime` from `goose-common`).
+- **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics.
 - **`goose-vector`**: columnar data in memory — aligned buffers, string views, selection masks, spill workspace — plus the traits through which the engine reads and writes data. The traits are defined here so that the engine can call storage without depending on it.
-- **`goose-function`**: every scalar, aggregate and window function, with its type rules. Kept separate so the binder and the executor use one registry.
+- **`goose-function`**: every scalar, aggregate and window function, with its type rules and shared scalar/cast semantics.
 - **`goose-optimizer`**: logical rewrites and join ordering. It sees plans and statistics only.
-- **`goose-parser`**: SQL lexer, parser, and AST.
-- **[`goose-exec`](crates/goose-exec/src/lib.rs)** builds the [physical plan](crates/goose-exec/src/planner.rs) and runs it through the [local engine](crates/goose-exec/src/engine.rs) or [distributed coordinator](crates/goose-exec/src/distributed.rs). Both paths share the scheduler, memory accounting and spill handling.
+- **`goose-parser`**: SQL lexer, parser, and AST (usable directly by `goose-sql`, `goose-control`, and `goose-cli`).
+- **[`goose-exec`](crates/goose-exec/src/lib.rs)** builds the [physical plan](crates/goose-exec/src/planner.rs) and runs it through the [local engine](crates/goose-exec/src/engine.rs) or [distributed coordinator](crates/goose-exec/src/distributed.rs). Both paths share the scheduler, memory accounting, and spill handling, and may depend directly on pure in-memory `goose-format` for native wire/column codecs.
 
 **SQL front end, codecs, and edge (talks to the world):**
 
 - **`goose-sql`**: SQL binder and type-checker built on `goose-parser` and `goose-function`.
-- **`goose-format`**: portable metadata (`rkyv`), column encodings, and pruning indexes for native `.goose` files.
+- **`goose-format`**: portable metadata (`rkyv`), column encodings, and pruning indexes for native `.goose` files (pure in-memory CPU codec, zero I/O or async runtime dependencies).
 - **`goose-parquet`**: reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
 - **`goose-sample`**: bundled sample datasets and sample URI resolution.
 - **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON/Avro and the native `.goose` format; object stores through OpenDAL; the cache and spill runtime; credentials and authentication; the workspace file (`Goosefile`, with JSON Schema generation gated behind optional `workspace-schema`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, codecs, and `goose-sample`, but never the parser, planner, or executor.
