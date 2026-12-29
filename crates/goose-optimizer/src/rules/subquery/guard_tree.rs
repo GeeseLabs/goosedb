@@ -23,13 +23,16 @@ use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::UnaryOp;
 use goose_ir::col_ref;
 use goose_ir::count_star;
 use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_up;
 
 use super::Rewrite;
 use super::conditional;
@@ -39,6 +42,7 @@ use super::restore;
 use crate::algebra::Scope;
 use crate::algebra::expr_is_infallible_folded;
 use crate::algebra::expr_with_subqueries_infallible;
+use crate::algebra::is_guaranteed_single_row;
 use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::support::bindings::wrap_filter;
 
@@ -148,6 +152,583 @@ fn left_semi(left: LogicalPlan, right: LogicalPlan, keys: Vec<(Expr, Expr)>) -> 
         condition: goose_ir::join_condition(keys, None),
         schema,
     }
+}
+
+fn left_anti(left: LogicalPlan, right: LogicalPlan, keys: Vec<(Expr, Expr)>) -> LogicalPlan {
+    let schema = left.schema();
+    LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
+        condition: goose_ir::join_condition(keys, None),
+        schema,
+    }
+}
+
+fn signed_bounds(dt: &DataType) -> Option<(i128, i128)> {
+    match dt {
+        DataType::Int8 => Some((i8::MIN as i128, i8::MAX as i128)),
+        DataType::Int16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        DataType::Int32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        DataType::Int64 => Some((i64::MIN as i128, i64::MAX as i128)),
+        _ => None,
+    }
+}
+
+fn unsigned_max(dt: &DataType) -> Option<u128> {
+    match dt {
+        DataType::UInt8 => Some(u8::MAX as u128),
+        DataType::UInt16 => Some(u16::MAX as u128),
+        DataType::UInt32 => Some(u32::MAX as u128),
+        DataType::UInt64 => Some(u64::MAX as u128),
+        _ => None,
+    }
+}
+
+fn signed_literal_value(expr: &Expr, dt: &DataType) -> Option<i128> {
+    let Expr::Literal(val) = expr else {
+        return None;
+    };
+    match (dt, val) {
+        (DataType::Int8, ScalarValue::Int8(v)) => Some(*v as i128),
+        (DataType::Int16, ScalarValue::Int16(v)) => Some(*v as i128),
+        (DataType::Int32, ScalarValue::Int32(v)) => Some(*v as i128),
+        (DataType::Int64, ScalarValue::Int64(v)) => Some(*v as i128),
+        _ => None,
+    }
+}
+
+fn unsigned_literal_value(expr: &Expr, dt: &DataType) -> Option<u128> {
+    let Expr::Literal(val) = expr else {
+        return None;
+    };
+    match (dt, val) {
+        (DataType::UInt8, ScalarValue::UInt8(v)) => Some(*v as u128),
+        (DataType::UInt16, ScalarValue::UInt16(v)) => Some(*v as u128),
+        (DataType::UInt32, ScalarValue::UInt32(v)) => Some(*v as u128),
+        (DataType::UInt64, ScalarValue::UInt64(v)) => Some(*v as u128),
+        _ => None,
+    }
+}
+
+fn signed_literal_expr(dt: &DataType, v: i128) -> Expr {
+    match dt {
+        DataType::Int8 => lit(v as i8),
+        DataType::Int16 => lit(v as i16),
+        DataType::Int32 => lit(v as i32),
+        DataType::Int64 => lit(v as i64),
+        _ => unreachable!("non-signed integer type"),
+    }
+}
+
+fn unsigned_literal_expr(dt: &DataType, v: u128) -> Expr {
+    match dt {
+        DataType::UInt8 => lit(v as u8),
+        DataType::UInt16 => lit(v as u16),
+        DataType::UInt32 => lit(v as u32),
+        DataType::UInt64 => lit(v as u64),
+        _ => unreachable!("non-unsigned integer type"),
+    }
+}
+
+fn combine_or(mut parts: Vec<Expr>) -> Expr {
+    if parts.is_empty() {
+        return lit(false);
+    }
+    let first = parts.remove(0);
+    parts.into_iter().fold(first, Expr::or)
+}
+
+/// Returns a pure, infallible Boolean expression over `schema` that evaluates to `TRUE` iff
+/// evaluating `expr` on a row will raise a runtime error (and `FALSE` or `NULL` otherwise, so
+/// `Filter(pred)` selects exactly the failing rows).
+///
+/// Returns `None` when `expr`'s failure condition cannot be expressed infallibly.
+pub fn checked_expr_error_predicate(expr: &Expr, schema: &Schema) -> Option<Expr> {
+    if expr_is_infallible_folded(expr, schema, true) {
+        return Some(lit(false));
+    }
+    match expr {
+        Expr::UnaryExpr {
+            op: UnaryOp::Neg,
+            expr: inner,
+            data_type,
+        } => {
+            let (min, _) = signed_bounds(data_type)?;
+            if !expr_is_infallible_folded(inner, schema, true)
+                || inner.data_type(schema).ok().as_ref() != Some(data_type)
+            {
+                return None;
+            }
+            let pred = (**inner).clone().eq(signed_literal_expr(data_type, min));
+            debug_assert!(expr_is_infallible_folded(&pred, schema, true));
+            Some(pred)
+        }
+        Expr::BinaryExpr {
+            left,
+            op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
+            right,
+            data_type,
+        } => {
+            if let Some((min, max)) = signed_bounds(data_type) {
+                let pred = if let Some(c) = signed_literal_value(right, data_type) {
+                    if !expr_is_infallible_folded(left, schema, true)
+                        || left.data_type(schema).ok().as_ref() != Some(data_type)
+                    {
+                        return None;
+                    }
+                    signed_op_const_overflow((**left).clone(), *op, c, false, data_type, min, max)
+                } else {
+                    let c = signed_literal_value(left, data_type)?;
+                    if !expr_is_infallible_folded(right, schema, true)
+                        || right.data_type(schema).ok().as_ref() != Some(data_type)
+                    {
+                        return None;
+                    }
+                    signed_op_const_overflow((**right).clone(), *op, c, true, data_type, min, max)
+                };
+                debug_assert!(expr_is_infallible_folded(&pred, schema, true));
+                return Some(pred);
+            }
+            if let Some(max) = unsigned_max(data_type) {
+                let pred = if let Some(c) = unsigned_literal_value(right, data_type) {
+                    if !expr_is_infallible_folded(left, schema, true)
+                        || left.data_type(schema).ok().as_ref() != Some(data_type)
+                    {
+                        return None;
+                    }
+                    unsigned_op_const_overflow((**left).clone(), *op, c, false, data_type, max)
+                } else {
+                    let c = unsigned_literal_value(left, data_type)?;
+                    if !expr_is_infallible_folded(right, schema, true)
+                        || right.data_type(schema).ok().as_ref() != Some(data_type)
+                    {
+                        return None;
+                    }
+                    unsigned_op_const_overflow((**right).clone(), *op, c, true, data_type, max)
+                };
+                debug_assert!(expr_is_infallible_folded(&pred, schema, true));
+                return Some(pred);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn signed_op_const_overflow(
+    x: Expr,
+    op: BinaryOp,
+    c: i128,
+    const_on_left: bool,
+    dt: &DataType,
+    min: i128,
+    max: i128,
+) -> Expr {
+    let mut parts = Vec::new();
+    match op {
+        BinaryOp::Add => {
+            if c > 0 {
+                let limit = max - c;
+                if limit < max {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Gt,
+                        signed_literal_expr(dt, limit),
+                    ));
+                }
+            } else if c < 0 {
+                let limit = min - c;
+                if limit > min {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Lt,
+                        signed_literal_expr(dt, limit),
+                    ));
+                }
+            }
+        }
+        BinaryOp::Sub if !const_on_left => {
+            // x - c overflows iff x - c < min (c > 0) or x - c > max (c < 0).
+            if c > 0 {
+                let limit = min + c;
+                if limit > min {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Lt,
+                        signed_literal_expr(dt, limit),
+                    ));
+                }
+            } else if c < 0 {
+                let limit = max + c;
+                if limit < max {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Gt,
+                        signed_literal_expr(dt, limit),
+                    ));
+                }
+            }
+        }
+        BinaryOp::Sub => {
+            // c - x overflows iff c - x < min (x > c - min) or c - x > max (x < c - max).
+            let hi = c - min;
+            if hi < max {
+                parts.push(goose_ir::binary(
+                    x.clone(),
+                    BinaryOp::Gt,
+                    signed_literal_expr(dt, hi),
+                ));
+            }
+            let lo = c - max;
+            if lo > min {
+                parts.push(goose_ir::binary(
+                    x,
+                    BinaryOp::Lt,
+                    signed_literal_expr(dt, lo),
+                ));
+            }
+        }
+        BinaryOp::Mul => {
+            if c == -1 {
+                parts.push(x.eq(signed_literal_expr(dt, min)));
+            } else if c > 1 {
+                let hi = max / c;
+                if hi < max {
+                    parts.push(goose_ir::binary(
+                        x.clone(),
+                        BinaryOp::Gt,
+                        signed_literal_expr(dt, hi),
+                    ));
+                }
+                let lo = min / c;
+                if lo > min {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Lt,
+                        signed_literal_expr(dt, lo),
+                    ));
+                }
+            } else if c < -1 {
+                let lo = max / c;
+                if lo > min {
+                    parts.push(goose_ir::binary(
+                        x.clone(),
+                        BinaryOp::Lt,
+                        signed_literal_expr(dt, lo),
+                    ));
+                }
+                let hi = min / c;
+                if hi < max {
+                    parts.push(goose_ir::binary(
+                        x,
+                        BinaryOp::Gt,
+                        signed_literal_expr(dt, hi),
+                    ));
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    combine_or(parts)
+}
+
+fn unsigned_op_const_overflow(
+    x: Expr,
+    op: BinaryOp,
+    c: u128,
+    const_on_left: bool,
+    dt: &DataType,
+    max: u128,
+) -> Expr {
+    match op {
+        BinaryOp::Add => {
+            if c == 0 {
+                lit(false)
+            } else {
+                goose_ir::binary(x, BinaryOp::Gt, unsigned_literal_expr(dt, max - c))
+            }
+        }
+        BinaryOp::Sub if !const_on_left => {
+            if c == 0 {
+                lit(false)
+            } else {
+                goose_ir::binary(x, BinaryOp::Lt, unsigned_literal_expr(dt, c))
+            }
+        }
+        BinaryOp::Sub => {
+            if c == max {
+                lit(false)
+            } else {
+                goose_ir::binary(x, BinaryOp::Gt, unsigned_literal_expr(dt, c))
+            }
+        }
+        BinaryOp::Mul => {
+            if c <= 1 {
+                lit(false)
+            } else {
+                goose_ir::binary(x, BinaryOp::Gt, unsigned_literal_expr(dt, max / c))
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+struct PreparedCheckedTop {
+    shared_base: LogicalPlan,
+    distinct: bool,
+    top_limit: Option<usize>,
+    project_expr: Expr,
+    project_field: Field,
+    output_field: Field,
+    out_field: Field,
+}
+
+enum PreparedLazyEval {
+    Infallible {
+        sub2_proj: Box<LogicalPlan>,
+        out_field: Field,
+    },
+    CheckedTop(Box<PreparedCheckedTop>),
+}
+
+impl PreparedLazyEval {
+    fn out_field(&self) -> &Field {
+        match self {
+            Self::Infallible { out_field, .. } => out_field,
+            Self::CheckedTop(top) => &top.out_field,
+        }
+    }
+}
+
+struct CheckedTopSpec {
+    err_pred: Expr,
+    distinct: bool,
+    top_limit: Option<usize>,
+    project_expr: Expr,
+    project_field: Field,
+    output_field: Field,
+    base_in: LogicalPlan,
+}
+
+enum LazyScalarKind {
+    /// Internally infallible: only >1 row can fail (e.g. `SELECT DISTINCT d_month_seq FROM ...`).
+    Infallible,
+    /// Infallible inner `base_in`, topped only by a checked projection (and optional empty-agg
+    /// `Aggregate` / `Limit(skip=0)`) whose error condition is exactly captured by `err_pred`
+    /// over `base_in`'s schema (e.g. `SELECT DISTINCT d_month_seq + 1 FROM ...`).
+    CheckedTop(Box<CheckedTopSpec>),
+}
+
+fn classify_lazy_scalar(sub: &LogicalPlan, scope: &mut Scope) -> Option<LazyScalarKind> {
+    if sub.schema().len() != 1 {
+        return None;
+    }
+    if plan_is_infallible_subquery_mut(sub, scope) {
+        return Some(LazyScalarKind::Infallible);
+    }
+
+    let mut cur = sub;
+    let mut top_limit = None;
+    if let LogicalPlan::Limit { input, skip, fetch } = cur {
+        if *skip != 0 {
+            return None;
+        }
+        top_limit = *fetch;
+        cur = input;
+    }
+
+    let output_field = cur.schema().field(0).clone();
+    let (distinct, project_expr, project_field, base_in) = match cur {
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            aggr_exprs,
+            grouping_sets,
+            ..
+        } if aggr_exprs.is_empty() && grouping_sets.is_empty() && group_exprs.len() == 1 => {
+            if let LogicalPlan::Project {
+                input: proj_in,
+                exprs,
+                schema: proj_schema,
+            } = input.as_ref()
+                && exprs.len() == 1
+                && matches!(
+                    &group_exprs[0],
+                    Expr::Column { id, .. } if *id == proj_schema.field(0).id
+                )
+            {
+                (
+                    true,
+                    exprs[0].clone(),
+                    proj_schema.field(0).clone(),
+                    proj_in.as_ref(),
+                )
+            } else {
+                (
+                    true,
+                    group_exprs[0].clone(),
+                    output_field.clone(),
+                    input.as_ref(),
+                )
+            }
+        }
+        LogicalPlan::Project {
+            input: proj_in,
+            exprs,
+            schema: proj_schema,
+        } if exprs.len() == 1 => (
+            false,
+            exprs[0].clone(),
+            proj_schema.field(0).clone(),
+            proj_in.as_ref(),
+        ),
+        _ => return None,
+    };
+
+    if !plan_is_infallible_subquery_mut(base_in, scope) {
+        return None;
+    }
+    let err_pred = checked_expr_error_predicate(&project_expr, &base_in.schema())?;
+    Some(LazyScalarKind::CheckedTop(Box::new(CheckedTopSpec {
+        err_pred,
+        distinct,
+        top_limit,
+        project_expr,
+        project_field,
+        output_field,
+        base_in: base_in.clone(),
+    })))
+}
+
+/// Inspects an uncorrelated `IN` or `EXISTS` subquery (`subquery`) and returns all nested
+/// uncorrelated scalar subqueries that can be guarded lazily iff every other expression and
+/// operator in `subquery` is infallible.
+fn collect_nested_lazy_scalars(
+    subquery: &LogicalPlan,
+    scope: &mut Scope,
+) -> Option<Vec<(LogicalPlan, LazyScalarKind)>> {
+    let mut collected: Vec<(LogicalPlan, LazyScalarKind)> = Vec::new();
+    let mut ok = true;
+
+    fn scrub_expr(
+        expr: Expr,
+        scope: &mut Scope,
+        collected: &mut Vec<(LogicalPlan, LazyScalarKind)>,
+        ok: &mut bool,
+    ) -> Expr {
+        transform_expr_up(expr, &mut |mut node| {
+            if !*ok {
+                return Ok(Transformed::no(node));
+            }
+            match &mut node {
+                Expr::ScalarSubquery(sub) => {
+                    if is_guaranteed_single_row(sub) && plan_is_infallible_subquery_mut(sub, scope)
+                    {
+                        let out_dt = sub.schema().field(0).data_type.clone();
+                        return Ok(Transformed::yes(Expr::OuterColumn {
+                            id: goose_ir::next_column_id(),
+                            qualifier: None,
+                            name: "__lazy_scalar_probe".to_string(),
+                            data_type: out_dt,
+                            nullable: true,
+                            depth: 1,
+                        }));
+                    }
+                    if has_parent_reference(sub) {
+                        *ok = false;
+                        return Ok(Transformed::no(node));
+                    }
+                    let Some(kind) = classify_lazy_scalar(sub, scope) else {
+                        *ok = false;
+                        return Ok(Transformed::no(node));
+                    };
+                    let out_dt = sub.schema().field(0).data_type.clone();
+                    collected.push(((**sub).clone(), kind));
+                    // Replace with an opaque outer column of the subquery's exact type (never a
+                    // `NULL` literal) so `ConstantFolding` inside `expr_is_infallible_folded`
+                    // cannot fold enclosing fallible operations (`1 / sub`, `CAST(sub AS INT)`,
+                    // `sub + 1`, `CASE WHEN sub IS NULL THEN 1 ELSE 1/0 END`) into constants.
+                    Ok(Transformed::yes(Expr::OuterColumn {
+                        id: goose_ir::next_column_id(),
+                        qualifier: None,
+                        name: "__lazy_scalar_probe".to_string(),
+                        data_type: out_dt,
+                        nullable: true,
+                        depth: 1,
+                    }))
+                }
+                Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                    *ok = false;
+                    Ok(Transformed::no(node))
+                }
+                _ => Ok(Transformed::no(node)),
+            }
+        })
+        .map(|t| t.data)
+        .unwrap_or_else(|_| {
+            *ok = false;
+            lit(false)
+        })
+    }
+
+    fn scrub_plan(
+        plan: LogicalPlan,
+        scope: &mut Scope,
+        collected: &mut Vec<(LogicalPlan, LazyScalarKind)>,
+        ok: &mut bool,
+    ) -> LogicalPlan {
+        transform_plan_up(plan, &mut |mut node| {
+            if !*ok {
+                return Ok(Transformed::no(node));
+            }
+            let mut changed = false;
+            match &mut node {
+                LogicalPlan::Filter { predicate, .. } => {
+                    if predicate.any_expr(&mut is_subquery) {
+                        *predicate = scrub_expr(predicate.take(), scope, collected, ok);
+                        changed = true;
+                    }
+                }
+                LogicalPlan::Project { exprs, .. } => {
+                    for e in exprs {
+                        if e.any_expr(&mut is_subquery) {
+                            *e = scrub_expr(e.take(), scope, collected, ok);
+                            changed = true;
+                        }
+                    }
+                }
+                LogicalPlan::Join { condition, .. } => {
+                    if let Some(cond) = condition
+                        && cond.any_expr(&mut is_subquery)
+                    {
+                        *cond = scrub_expr(cond.take(), scope, collected, ok);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            Ok(if changed {
+                Transformed::yes(node)
+            } else {
+                Transformed::no(node)
+            })
+        })
+        .map(|t| t.data)
+        .unwrap_or_else(|_| {
+            *ok = false;
+            LogicalPlan::Values {
+                schema: Schema::new(vec![]),
+                rows: vec![],
+            }
+        })
+    }
+
+    let scrubbed = scrub_plan(subquery.clone(), scope, &mut collected, &mut ok);
+    if !ok || collected.is_empty() {
+        return None;
+    }
+    plan_is_infallible_subquery_mut(&scrubbed, scope).then_some(collected)
 }
 
 /// How `try_lift_with_non_cross_guard` can lift a filter's first fallible
@@ -630,80 +1211,83 @@ impl Rewrite {
         Ok((projected, fields.remove(0)))
     }
 
-    /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
-    /// equi-join or single-table predicates followed by one fallible uncorrelated scalar/IN
-    /// subquery conjunct (and any remaining infallible conjuncts) without introducing a
-    /// multi-table `Cross` join.
-    pub(super) fn try_lift_with_non_cross_guard(
+    fn one_row_true(&mut self) -> LogicalPlan {
+        let field =
+            Field::new(self.fresh(), DataType::Boolean, false).with_id(goose_ir::next_column_id());
+        LogicalPlan::Values {
+            schema: Schema::new(vec![field]),
+            rows: vec![vec![ScalarValue::Boolean(true)]],
+        }
+    }
+
+    fn rebuild_checked_top(
         &mut self,
-        input: &mut LogicalPlan,
-        conjuncts: &[Expr],
-        original: &Schema,
-        filter_safe_ctes: &mut Scope,
-    ) -> Result<Option<LogicalPlan>, IrError> {
-        let Some(plain_len) = conjuncts.iter().position(|e| e.any_expr(&mut is_subquery)) else {
-            return Ok(None);
+        input: LogicalPlan,
+        distinct: bool,
+        top_limit: Option<usize>,
+        project_expr: &Expr,
+        project_field: &Field,
+        output_field: &Field,
+    ) -> LogicalPlan {
+        let fresh_proj = Field::new(
+            self.fresh(),
+            project_field.data_type.clone(),
+            project_field.nullable,
+        )
+        .with_id(goose_ir::next_column_id());
+        let mut plan = LogicalPlan::Project {
+            input: Box::new(input),
+            exprs: vec![project_expr.clone()],
+            schema: Schema::new(vec![fresh_proj.clone()]),
         };
-        let (leading_plain, rest) = conjuncts.split_at(plain_len);
-        if !leading_plain
-            .iter()
-            .all(|e| expr_is_infallible_folded(e, original, true))
-        {
-            return Ok(None);
-        }
-        if rest[1..]
-            .iter()
-            .any(|e| !expr_with_subqueries_infallible(e, original, filter_safe_ctes))
-        {
-            return Ok(None);
-        }
-        let target = &rest[0];
-        let Some(kind) = UncorrelatedConjunctKind::classify(target, original) else {
-            return Ok(None);
-        };
-
-        let mut all_scalars_infallible = matches!(kind, UncorrelatedConjunctKind::Scalar);
-        let mut scalar_count = 0usize;
-        if all_scalars_infallible {
-            target.any_expr(&mut |node| {
-                if let Expr::ScalarSubquery(sub) = node {
-                    scalar_count += 1;
-                    if !plan_is_infallible_subquery_mut(sub, filter_safe_ctes) {
-                        all_scalars_infallible = false;
-                        return true;
-                    }
-                }
-                false
-            });
-        }
-
-        if all_scalars_infallible && scalar_count >= 1 {
-            // Every scalar subquery in `target` is internally infallible: only >1 row can
-            // error. Keep `permission`'s helper CTEs scoped inside `permission` and evaluate
-            // each `LIMIT 2` subquery first so the common `COUNT(*) <= 1` path skips the
-            // outer join-tree existence check completely.
-            let saved_lifted = std::mem::take(&mut self.lifted_ctes);
-            let perm_opt =
-                self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?;
-            let perm_ctes = std::mem::replace(&mut self.lifted_ctes, saved_lifted);
-            let Some(mut permission) = perm_opt else {
-                return Ok(None);
+        if distinct {
+            let fresh_out = Field::new(
+                self.fresh(),
+                output_field.data_type.clone(),
+                output_field.nullable,
+            )
+            .with_id(goose_ir::next_column_id());
+            plan = LogicalPlan::Aggregate {
+                input: Box::new(plan),
+                group_exprs: vec![col_ref(&fresh_proj)],
+                aggr_exprs: vec![],
+                grouping_sets: vec![],
+                default_groups: vec![],
+                schema: Schema::new(vec![fresh_out]),
             };
-            if !perm_ctes.is_empty() {
-                permission = super::super::inline_cte::wrap_or_merge_ctes(permission, perm_ctes);
-            }
+        }
+        if let Some(fetch) = top_limit {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                skip: 0,
+                fetch: Some(fetch),
+            };
+        }
+        LogicalPlan::Limit {
+            input: Box::new(plan),
+            skip: 0,
+            fetch: Some(2),
+        }
+    }
 
-            let mut prepared: Vec<(LogicalPlan, LogicalPlan, LogicalPlan)> =
-                Vec::with_capacity(scalar_count);
-            let mut placeholders: Vec<Field> = Vec::with_capacity(scalar_count);
-            let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
-                let Expr::ScalarSubquery(sub) = &mut node else {
-                    return Ok(Transformed::no(node));
-                };
+    /// Prepares a lazily-guarded scalar subquery probe.
+    ///
+    /// Returns `(sub_ok, sub_fail, eval_source)`:
+    /// - `sub_ok`: 1 row (`true`) iff the subquery is proven error-free AND returns `<= 1` row;
+    /// - `sub_fail`: 1 row (`true`) iff the subquery would error or return `> 1` row;
+    /// - `eval_source`: either a precomputed infallible `sub2_proj` (`Ok`) or a `CheckedTop` recipe
+    ///   (`Err`) whose real evaluation must be gated by `effective_perm`.
+    fn prepare_lazy_scalar(
+        &mut self,
+        sub: LogicalPlan,
+        kind: LazyScalarKind,
+    ) -> Result<(LogicalPlan, LogicalPlan, PreparedLazyEval), IrError> {
+        match kind {
+            LazyScalarKind::Infallible => {
                 if sub.schema().len() != 1 {
                     return Err(one_column_error());
                 }
-                let planned = self.plan_unshared(sub.take())?;
+                let planned = self.plan_unshared(sub)?;
                 let mut sub2 = LogicalPlan::Limit {
                     input: Box::new(planned),
                     skip: 0,
@@ -752,75 +1336,372 @@ impl Rewrite {
                 let (sub2_proj, mut sub2_fields) =
                     self.project_fresh_cols(sub2, std::slice::from_ref(&out_orig));
                 let out_field = sub2_fields.remove(0).with_nullable(true);
-                prepared.push((sub2_proj, sub_ok, sub_multi));
-                placeholders.push(out_field.clone());
-                Ok(Transformed::yes(col_ref(&out_field)))
-            })?
-            .data;
+                Ok((
+                    sub_ok,
+                    sub_multi,
+                    PreparedLazyEval::Infallible {
+                        sub2_proj: Box::new(sub2_proj),
+                        out_field,
+                    },
+                ))
+            }
+            LazyScalarKind::CheckedTop(spec) => {
+                let CheckedTopSpec {
+                    err_pred,
+                    distinct,
+                    top_limit,
+                    project_expr,
+                    project_field,
+                    output_field,
+                    base_in,
+                } = *spec;
+                let mut shared_base = self.plan_unshared(base_in)?;
+                self.share_outer(&mut shared_base);
+                let mut err_probe =
+                    self.limit_one_true(wrap_filter(shared_base.clone(), vec![err_pred]));
+                self.share_outer(&mut err_probe);
+                // Block `project_expr` when any input row would overflow so the cardinality probe
+                // is 100% infallible even on overflowing inputs.
+                let safe_base = left_anti(shared_base.clone(), err_probe.clone(), Vec::new());
+                let safe_sub2 = self.rebuild_checked_top(
+                    safe_base,
+                    distinct,
+                    top_limit,
+                    &project_expr,
+                    &project_field,
+                    &output_field,
+                );
+                let cnt_field = Field::new(self.fresh(), DataType::Int64, false)
+                    .with_id(goose_ir::next_column_id());
+                let cnt_agg = LogicalPlan::Aggregate {
+                    input: Box::new(safe_sub2),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![count_star()],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                    schema: Schema::new(vec![cnt_field.clone()]),
+                };
+                let multi_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let cnt_multi = LogicalPlan::Project {
+                    input: Box::new(wrap_filter(
+                        cnt_agg,
+                        vec![goose_ir::binary(
+                            col_ref(&cnt_field),
+                            BinaryOp::Gt,
+                            lit(1_i64),
+                        )],
+                    )),
+                    exprs: vec![lit(true)],
+                    schema: Schema::new(vec![multi_field]),
+                };
+                let fail_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let mut sub_fail = LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Union {
+                        inputs: vec![err_probe, cnt_multi],
+                        schema: Schema::new(vec![fail_field]),
+                    }),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                self.share_outer(&mut sub_fail);
+                let one_row = self.one_row_true();
+                let sub_ok = left_anti(one_row, sub_fail.clone(), Vec::new());
+                let out_field = Field::new(self.fresh(), output_field.data_type.clone(), true)
+                    .with_id(goose_ir::next_column_id());
+                Ok((
+                    sub_ok,
+                    sub_fail,
+                    PreparedLazyEval::CheckedTop(Box::new(PreparedCheckedTop {
+                        shared_base,
+                        distinct,
+                        top_limit,
+                        project_expr,
+                        project_field,
+                        output_field,
+                        out_field,
+                    })),
+                ))
+            }
+        }
+    }
 
-            // If multiple infallible scalar subqueries appear in one conjunct, evaluate
-            // `permission` at most once (gated by whether ANY subquery returned >1 row) so
-            // `permission`'s local `WithCtes` is never duplicated.
-            let (shared_perm, mut single_perm) = if prepared.len() > 1 {
+    fn build_scoped_permission(
+        &mut self,
+        input: &LogicalPlan,
+        leading_plain: &[Expr],
+        filter_safe_ctes: &mut Scope,
+    ) -> Result<Option<LogicalPlan>, IrError> {
+        let saved_lifted = std::mem::take(&mut self.lifted_ctes);
+        let perm_opt = self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?;
+        let perm_ctes = std::mem::replace(&mut self.lifted_ctes, saved_lifted);
+        Ok(perm_opt.map(|mut permission| {
+            if !perm_ctes.is_empty() {
+                permission = super::super::inline_cte::wrap_or_merge_ctes(permission, perm_ctes);
+            }
+            permission
+        }))
+    }
+
+    /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
+    /// equi-join or single-table predicates followed by one fallible uncorrelated scalar/IN
+    /// subquery conjunct (and any remaining infallible conjuncts) without introducing a
+    /// multi-table `Cross` join.
+    pub(super) fn try_lift_with_non_cross_guard(
+        &mut self,
+        input: &mut LogicalPlan,
+        conjuncts: &[Expr],
+        original: &Schema,
+        filter_safe_ctes: &mut Scope,
+    ) -> Result<Option<LogicalPlan>, IrError> {
+        let Some(plain_len) = conjuncts.iter().position(|e| e.any_expr(&mut is_subquery)) else {
+            return Ok(None);
+        };
+        let (leading_plain, rest) = conjuncts.split_at(plain_len);
+        if !leading_plain
+            .iter()
+            .all(|e| expr_is_infallible_folded(e, original, true))
+        {
+            return Ok(None);
+        }
+        if rest[1..]
+            .iter()
+            .any(|e| !expr_with_subqueries_infallible(e, original, filter_safe_ctes))
+        {
+            return Ok(None);
+        }
+        let target = &rest[0];
+        let Some(kind) = UncorrelatedConjunctKind::classify(target, original) else {
+            return Ok(None);
+        };
+
+        // Fast-path 1: `Scalar` conjunct whose scalar subqueries are all lazily guardable
+        // (`Infallible` like DS06 or `CheckedTop` checked arithmetic like DS54).
+        if matches!(kind, UncorrelatedConjunctKind::Scalar) {
+            let mut scalar_kinds = Vec::new();
+            let mut all_lazy = true;
+            target.any_expr(&mut |node| {
+                if let Expr::ScalarSubquery(sub) = node {
+                    match classify_lazy_scalar(sub, filter_safe_ctes) {
+                        Some(lazy_kind) => scalar_kinds.push(lazy_kind),
+                        None => {
+                            all_lazy = false;
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if all_lazy && !scalar_kinds.is_empty() {
+                let Some(permission) =
+                    self.build_scoped_permission(input, leading_plain, filter_safe_ctes)?
+                else {
+                    return Ok(None);
+                };
+                let mut kind_iter = scalar_kinds.into_iter();
+                let mut prepared = Vec::with_capacity(kind_iter.len());
+                let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
+                    let Expr::ScalarSubquery(sub) = &mut node else {
+                        return Ok(Transformed::no(node));
+                    };
+                    let lazy_kind = kind_iter.next().expect("matched scalar count");
+                    let (sub_ok, sub_fail, eval) =
+                        self.prepare_lazy_scalar(sub.take(), lazy_kind)?;
+                    let out_field = eval.out_field().clone();
+                    prepared.push((sub_ok, sub_fail, eval));
+                    Ok(Transformed::yes(col_ref(&out_field)))
+                })?
+                .data;
+
+                // If multiple lazily-guarded scalar subqueries appear in one conjunct, evaluate
+                // `permission` at most once (gated by whether ANY subquery may fail) so
+                // `permission`'s local `WithCtes` is never duplicated.
+                let (shared_perm, mut single_perm) = if prepared.len() > 1 {
+                    let any_field = Field::new(self.fresh(), DataType::Boolean, false)
+                        .with_id(goose_ir::next_column_id());
+                    let any_fail = LogicalPlan::Limit {
+                        input: Box::new(LogicalPlan::Union {
+                            inputs: prepared.iter().map(|(_, f, _)| f.clone()).collect(),
+                            schema: Schema::new(vec![any_field]),
+                        }),
+                        skip: 0,
+                        fetch: Some(1),
+                    };
+                    let mut gated = left_semi(permission, any_fail, Vec::new());
+                    self.share_outer(&mut gated);
+                    (Some(gated), None)
+                } else {
+                    (None, Some(permission))
+                };
+
+                let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+                for (sub_ok, sub_fail, eval) in prepared {
+                    let perm_source = match &shared_perm {
+                        Some(shared) => shared.clone(),
+                        None => single_perm.take().expect("single permission consumed once"),
+                    };
+                    let perm_gated = left_semi(perm_source, sub_fail, Vec::new());
+                    let perm_field = Field::new(self.fresh(), DataType::Boolean, false)
+                        .with_id(goose_ir::next_column_id());
+                    let mut effective_perm = LogicalPlan::Limit {
+                        input: Box::new(LogicalPlan::Union {
+                            inputs: vec![sub_ok, perm_gated],
+                            schema: Schema::new(vec![perm_field.clone()]),
+                        }),
+                        skip: 0,
+                        fetch: Some(1),
+                    };
+                    let (perm_left, sub_right, out_field) = match eval {
+                        PreparedLazyEval::Infallible {
+                            sub2_proj,
+                            out_field,
+                        } => (effective_perm, *sub2_proj, out_field),
+                        PreparedLazyEval::CheckedTop(top) => {
+                            let PreparedCheckedTop {
+                                shared_base,
+                                distinct,
+                                top_limit,
+                                project_expr,
+                                project_field,
+                                output_field,
+                                out_field,
+                            } = *top;
+                            self.share_outer(&mut effective_perm);
+                            let perm_orig = effective_perm.schema().field(0).clone();
+                            let (perm_left, _) = self.project_fresh_cols(
+                                effective_perm.clone(),
+                                std::slice::from_ref(&perm_orig),
+                            );
+                            let guarded_base = left_semi(shared_base, effective_perm, Vec::new());
+                            let real_sub2 = self.rebuild_checked_top(
+                                guarded_base,
+                                distinct,
+                                top_limit,
+                                &project_expr,
+                                &project_field,
+                                &output_field,
+                            );
+                            let real_orig = real_sub2.schema().field(0).clone();
+                            let real_proj = LogicalPlan::Project {
+                                input: Box::new(real_sub2),
+                                exprs: vec![col_ref(&real_orig)],
+                                schema: Schema::new(vec![out_field.clone()]),
+                            };
+                            (perm_left, real_proj, out_field)
+                        }
+                    };
+                    let left_field = perm_left.schema().field(0).clone();
+                    let single = LogicalPlan::Join {
+                        left: Box::new(perm_left),
+                        right: Box::new(sub_right),
+                        kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                        condition: None,
+                        schema: Schema::new(vec![left_field, out_field.clone()]),
+                    };
+                    let scalar_row = LogicalPlan::Project {
+                        input: Box::new(single),
+                        exprs: vec![col_ref(&out_field)],
+                        schema: Schema::new(vec![out_field.clone()]),
+                    };
+                    let mut merged_fields = base.schema().fields.into_vec();
+                    merged_fields.push(out_field);
+                    base = LogicalPlan::Join {
+                        left: Box::new(base.take()),
+                        right: Box::new(scalar_row),
+                        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                        condition: None,
+                        schema: Schema::new(merged_fields),
+                    };
+                }
+                base = wrap_filter(base, vec![rewritten]);
+                for expr in rest[1..].iter().cloned() {
+                    base = self.lift_filter_conjunct(base, expr)?;
+                }
+                self.changed = true;
+                return Ok(Some(restore(base, original.clone())));
+            }
+        }
+
+        // Fast-path 2: `IN` / `EXISTS` conjunct whose subquery is infallible except for nested
+        // uncorrelated lazy scalar subqueries (e.g. DS58 `d_date IN (SELECT ... WHERE w = (SELECT
+        // ...))`). Keep `permission`'s helper CTEs scoped inside `effective_perm` so the
+        // common safe path skips the outer fact-table existence check completely.
+        let nested_lazy = match kind {
+            UncorrelatedConjunctKind::In { subquery, .. }
+            | UncorrelatedConjunctKind::Exists { subquery, .. } => {
+                collect_nested_lazy_scalars(subquery, filter_safe_ctes)
+            }
+            UncorrelatedConjunctKind::Scalar => None,
+        };
+        if let Some(nested_scalars) = nested_lazy {
+            let Some(permission) =
+                self.build_scoped_permission(input, leading_plain, filter_safe_ctes)?
+            else {
+                return Ok(None);
+            };
+            let mut probes = Vec::with_capacity(nested_scalars.len());
+            for (inner_sub, lazy_kind) in nested_scalars {
+                let (sub_ok, sub_fail, _) = self.prepare_lazy_scalar(inner_sub, lazy_kind)?;
+                probes.push((sub_ok, sub_fail));
+            }
+            let (all_ok, any_fail) = if probes.len() == 1 {
+                probes.pop().expect("single probe")
+            } else {
                 let any_field = Field::new(self.fresh(), DataType::Boolean, false)
                     .with_id(goose_ir::next_column_id());
-                let any_multi = LogicalPlan::Limit {
+                let mut any_fail = LogicalPlan::Limit {
                     input: Box::new(LogicalPlan::Union {
-                        inputs: prepared.iter().map(|(_, _, m)| m.clone()).collect(),
+                        inputs: probes.into_iter().map(|(_, f)| f).collect(),
                         schema: Schema::new(vec![any_field]),
                     }),
                     skip: 0,
                     fetch: Some(1),
                 };
-                let mut gated = left_semi(permission, any_multi, Vec::new());
-                self.share_outer(&mut gated);
-                (Some(gated), None)
-            } else {
-                (None, Some(permission))
+                self.share_outer(&mut any_fail);
+                let one_row = self.one_row_true();
+                let all_ok = left_anti(one_row, any_fail.clone(), Vec::new());
+                (all_ok, any_fail)
             };
+            let perm_gated = left_semi(permission, any_fail, Vec::new());
+            let perm_field = Field::new(self.fresh(), DataType::Boolean, false)
+                .with_id(goose_ir::next_column_id());
+            let mut effective_perm = LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Union {
+                    inputs: vec![all_ok, perm_gated],
+                    schema: Schema::new(vec![perm_field]),
+                }),
+                skip: 0,
+                fetch: Some(1),
+            };
+            self.share_outer(&mut effective_perm);
 
             let mut base = wrap_filter(input.take(), leading_plain.to_vec());
-            for ((sub2_proj, sub_ok, sub_multi), out_field) in
-                prepared.into_iter().zip(placeholders)
-            {
-                let perm_source = match &shared_perm {
-                    Some(shared) => shared.clone(),
-                    None => single_perm.take().expect("single permission consumed once"),
-                };
-                let perm_gated = left_semi(perm_source, sub_multi, Vec::new());
-                let perm_field = Field::new(self.fresh(), DataType::Boolean, false)
-                    .with_id(goose_ir::next_column_id());
-                let effective_perm = LogicalPlan::Limit {
-                    input: Box::new(LogicalPlan::Union {
-                        inputs: vec![sub_ok, perm_gated],
-                        schema: Schema::new(vec![perm_field.clone()]),
-                    }),
-                    skip: 0,
-                    fetch: Some(1),
-                };
-                let single = LogicalPlan::Join {
-                    left: Box::new(effective_perm),
-                    right: Box::new(sub2_proj),
-                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
-                    condition: None,
-                    schema: Schema::new(vec![perm_field, out_field.clone()]),
-                };
-                let scalar_row = LogicalPlan::Project {
-                    input: Box::new(single),
-                    exprs: vec![col_ref(&out_field)],
-                    schema: Schema::new(vec![out_field.clone()]),
-                };
-                let mut merged_fields = base.schema().fields.into_vec();
-                merged_fields.push(out_field);
-                base = LogicalPlan::Join {
-                    left: Box::new(base.take()),
-                    right: Box::new(scalar_row),
-                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                    condition: None,
-                    schema: Schema::new(merged_fields),
-                };
+            match kind {
+                UncorrelatedConjunctKind::In { probe, subquery } => {
+                    let (rhs, field) = self.plan_permitted(subquery.clone(), &effective_perm)?;
+                    base = left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]);
+                }
+                UncorrelatedConjunctKind::Exists { subquery, negated } => {
+                    let planned = self.plan_unshared(subquery.clone())?;
+                    let guarded = self.guard_evaluation_with_permission(planned, effective_perm)?;
+                    let rhs = self.limit_one_true(guarded);
+                    let join_type = if negated {
+                        JoinType::LeftAnti
+                    } else {
+                        JoinType::LeftSemi
+                    };
+                    let base_schema = base.schema();
+                    base = LogicalPlan::Join {
+                        left: Box::new(base),
+                        right: Box::new(rhs),
+                        kind: goose_ir::JoinKind::Regular(join_type),
+                        condition: None,
+                        schema: base_schema,
+                    };
+                }
+                UncorrelatedConjunctKind::Scalar => unreachable!(),
             }
-            base = wrap_filter(base, vec![rewritten]);
             for expr in rest[1..].iter().cloned() {
                 base = self.lift_filter_conjunct(base, expr)?;
             }

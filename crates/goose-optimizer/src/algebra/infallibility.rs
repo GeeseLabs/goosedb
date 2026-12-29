@@ -644,7 +644,7 @@ pub(crate) fn plan_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &mut
 }
 
 #[stacksafe::stacksafe]
-fn is_guaranteed_single_row(plan: &LogicalPlan) -> bool {
+pub(crate) fn is_guaranteed_single_row(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Aggregate {
             group_exprs,

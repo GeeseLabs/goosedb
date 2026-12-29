@@ -823,7 +823,7 @@ pub(in crate::engine) fn empty_left_means_empty_output(join_type: JoinType) -> b
 
 /// Whether a join with 0 right (build) rows is guaranteed to produce 0 output rows.
 #[inline]
-pub(in crate::engine) fn empty_right_means_empty_output(join_type: JoinType) -> bool {
+pub(crate) fn empty_right_means_empty_output(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Inner
@@ -999,7 +999,7 @@ fn scan_is_statically_non_empty(
 }
 
 #[stacksafe::stacksafe]
-pub(in crate::engine) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
+pub(crate) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
     let is_non_det = |e: &goose_ir::Expr| !e.is_deterministic();
     match plan {
         PhysicalPlan::ExchangeSource { .. } => true,
@@ -1096,7 +1096,7 @@ pub(in crate::engine) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> boo
 }
 
 #[stacksafe::stacksafe]
-pub(in crate::engine) fn plan_may_error(plan: &PhysicalPlan) -> bool {
+pub(crate) fn plan_may_error(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan { spec } => {
             let schema = &spec.schema;

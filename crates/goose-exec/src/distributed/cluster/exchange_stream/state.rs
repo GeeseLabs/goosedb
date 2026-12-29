@@ -290,6 +290,21 @@ impl<'a> StageExchanges<'a> {
         self.completed_exchanges.lock().insert(exchange_id, info);
     }
 
+    /// Returns `true` when `exchange_id` has completed execution and is confirmed to contain zero
+    /// output rows (either via TCP `completed_exchanges` or local in-process `exchange_profiles`).
+    pub(in crate::distributed::cluster) fn exchange_is_known_empty(
+        &self,
+        exchange_id: u64,
+    ) -> bool {
+        if let Some(ce) = self.completed_exchanges.lock().get(&exchange_id) {
+            return ce.total_rows == 0;
+        }
+        self.exchange_profiles
+            .lock()
+            .get(&exchange_id)
+            .is_some_and(|profile| profile.metrics.rows_out == 0)
+    }
+
     pub fn record_object_store_exchange(&self, exchange_id: u64) {
         self.object_store_exchanges.lock().insert(exchange_id);
     }

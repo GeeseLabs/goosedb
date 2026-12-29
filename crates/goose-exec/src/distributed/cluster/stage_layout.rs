@@ -156,7 +156,7 @@ impl Layouts {
                 self.publish(id, &partition, input);
                 Ok(())
             };
-        let layout = self.walk(plan, workers, &mut repair)?;
+        let (layout, _) = self.walk(plan, workers, &mut repair)?;
         if layout == Distribution::Broadcast {
             repair(
                 plan,
@@ -182,7 +182,7 @@ impl Layouts {
             bool,
             bool,
         ) -> Result<(), DistributedError>,
-    ) -> Result<Distribution, DistributedError> {
+    ) -> Result<(Distribution, bool), DistributedError> {
         if let P::ExchangeSource {
             exchange_id,
             schema,
@@ -197,13 +197,23 @@ impl Layouts {
                 .ok_or_else(|| {
                     DistributedError::internal(format!("Missing exchange layout {exchange_id}"))
                 })?;
-            return Ok(match producer_schema {
+            let dist = match producer_schema {
                 Some(ref producer) => dist.remap_for_consumer(producer, schema),
                 None => dist,
-            });
+            };
+            return Ok((dist, false));
         }
         if matches!(plan, P::OrderedProducer { .. }) {
-            return Ok(Distribution::Single);
+            return Ok((Distribution::Single, false));
+        }
+        if matches!(
+            plan,
+            P::EmptyRelation {
+                produce_one_row: false,
+                ..
+            }
+        ) {
+            return Ok((Distribution::Any, true));
         }
         // Prefix-pruned partial rollup prunes levels `0..spec.complete_levels`
         // locally in-place, so its Expand input must be hash-partitioned by the
@@ -212,6 +222,7 @@ impl Layouts {
             mode: HashAggMode::RollupPrunedPartial(spec),
             input,
             group_exprs,
+            default_groups,
             ..
         } = plan
             && let P::Expand {
@@ -220,7 +231,7 @@ impl Layouts {
                 ..
             } = input.as_mut()
         {
-            let in_dist = self.walk(expand_in, workers, repair)?;
+            let (in_dist, in_empty) = self.walk(expand_in, workers, repair)?;
             let common: Vec<goose_ir::Expr> = (0..group_exprs.len())
                 .filter(|&i| {
                     spec.complete_levels > 0
@@ -239,7 +250,8 @@ impl Layouts {
             } else {
                 Partitioning::Hash(common, workers)
             };
-            if !in_dist.colocates(&expand_in.schema_ref(), &req_part, true) {
+            let empty_safe = in_empty && default_groups.is_empty();
+            if !empty_safe && !in_dist.colocates(&expand_in.schema_ref(), &req_part, true) {
                 repair(
                     expand_in,
                     req_part,
@@ -248,13 +260,17 @@ impl Layouts {
                     false,
                 )?;
             }
-            return Ok(Distribution::Any);
+            return Ok((Distribution::Any, empty_safe));
         }
         let mut children = Vec::new();
+        let mut child_empty = Vec::new();
         let mut status = Ok(());
         plan.for_each_child_mut(|p| {
             if status.is_ok() {
-                status = self.walk(p, workers, repair).map(|d| children.push(d));
+                status = self.walk(p, workers, repair).map(|(d, empty)| {
+                    children.push(d);
+                    child_empty.push(empty);
+                });
             }
         });
         status?;
@@ -276,14 +292,15 @@ impl Layouts {
         };
         let unary = input_layout_requirement(plan, workers);
         if let Some((part, subset, operator)) = unary {
+            let empty_safe = child_empty[0] && !emits_rows_on_empty_input(plan);
             let input = plan.unary_input_mut().expect("unary partition requirement");
-            if !children[0].colocates(&input.schema_ref(), &part, subset) {
+            if !empty_safe && !children[0].colocates(&input.schema_ref(), &part, subset) {
                 enforce(&mut children, 0, input, part, operator, false)?;
             }
         } else {
             match &mut *plan {
                 P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
-                    return Ok(Distribution::Broadcast);
+                    return Ok((Distribution::Broadcast, child_empty[0]));
                 }
                 P::Union { inputs, .. } => {
                     for (i, input) in inputs.iter_mut().enumerate() {
@@ -306,6 +323,7 @@ impl Layouts {
                         join_keys,
                         broadcast_right,
                         broadcast_left,
+                        empty_build_emits_zero,
                         exact_key_types,
                         partitioned_mark_in,
                     ) = match plan {
@@ -334,6 +352,13 @@ impl Layouts {
                                     | JoinType::Cross
                                     | JoinType::RightSemi
                             ),
+                            matches!(
+                                join_type,
+                                JoinType::Inner
+                                    | JoinType::LeftSemi
+                                    | JoinType::Right
+                                    | JoinType::RightSemi
+                            ),
                             *join_type == JoinType::LeftMarkIn,
                             crate::planner::can_partition_uncorrelated_mark_in(
                                 *join_type,
@@ -344,18 +369,27 @@ impl Layouts {
                         ),
                         P::AsofJoin {
                             left, right, on, ..
-                        } => (left, right, on.as_slice(), true, false, false, false),
+                        } => (left, right, on.as_slice(), true, false, false, false, false),
                         _ => unreachable!(),
                     };
                     let l = &children[0];
                     let r = &children[1];
+                    let empty_join_safe = match (child_empty[0], child_empty[1]) {
+                        (true, true) => true,
+                        (true, false) => *r != Distribution::Broadcast || broadcast_right,
+                        (false, true) => *l != Distribution::Broadcast || empty_build_emits_zero,
+                        (false, false) => false,
+                    };
                     let broadcast = (*r == Distribution::Broadcast
                         && *l != Distribution::Broadcast
                         && broadcast_right)
                         || (*l == Distribution::Broadcast
                             && *r != Distribution::Broadcast
                             && broadcast_left);
-                    if !(broadcast || l == &Distribution::Single && r == &Distribution::Single) {
+                    if !(empty_join_safe
+                        || broadcast
+                        || l == &Distribution::Single && r == &Distribution::Single)
+                    {
                         let jt = if exact_key_types {
                             JoinType::LeftMarkIn
                         } else {
@@ -410,8 +444,59 @@ impl Layouts {
                 _ => {}
             }
         }
-        Ok(distribution_from_children(plan, |i, _| children[i].clone()))
+        let out_empty = match plan {
+            P::Filter { .. }
+            | P::Project { .. }
+            | P::Sort { .. }
+            | P::TopN { .. }
+            | P::Limit { .. }
+            | P::Distinct { .. }
+            | P::Window { .. }
+            | P::Expand { .. } => child_empty[0],
+            P::HashAgg { .. } => child_empty[0] && !emits_rows_on_empty_input(plan),
+            P::Union { .. } => child_empty.iter().all(|&e| e),
+            P::HashJoin { join_type, .. } => match join_type {
+                JoinType::Inner | JoinType::LeftSemi => child_empty[0] || child_empty[1],
+                JoinType::Left | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn => {
+                    child_empty[0]
+                }
+                JoinType::Right | JoinType::RightSemi => child_empty[1],
+                JoinType::Full => child_empty[0] && child_empty[1],
+                _ => false,
+            },
+            P::AsofJoin { .. } => child_empty[0],
+            _ => false,
+        };
+        let first_non_empty = matches!(plan, P::Union { .. })
+            .then(|| {
+                children
+                    .iter()
+                    .zip(&child_empty)
+                    .find_map(|(d, &e)| (!e).then(|| d.clone()))
+            })
+            .flatten();
+        let dist = distribution_from_children(plan, |i, _| {
+            if child_empty[i] {
+                first_non_empty
+                    .clone()
+                    .unwrap_or_else(|| children[i].clone())
+            } else {
+                children[i].clone()
+            }
+        });
+        Ok((dist, out_empty))
     }
+}
+
+fn emits_rows_on_empty_input(plan: &P) -> bool {
+    matches!(
+        plan,
+        P::HashAgg {
+            group_exprs,
+            default_groups,
+            ..
+        } if group_exprs.is_empty() || !default_groups.is_empty()
+    )
 }
 
 /// Compile `plan` into its stage DAG and verify that every stage fragment and

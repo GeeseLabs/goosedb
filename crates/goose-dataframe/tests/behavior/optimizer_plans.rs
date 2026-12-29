@@ -594,3 +594,673 @@ fn case_projected_multi_distinct_exits_expand_on_low_ndv_decimal_parquet() {
     assert!(matches!(rows[0][2], ScalarValue::Int64(n) if n > 0));
     assert!(matches!(rows[0][5], ScalarValue::Int64(n) if n > 0));
 }
+
+#[test]
+fn ds54_ds58_and_distributed_ds06_short_circuit_fact_scans_and_preserve_errors() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    fn collect_rows(ctx: &mut SessionContext, sql: &str) -> Result<Vec<Vec<ScalarValue>>, String> {
+        match ctx.execute_etl_sql(sql) {
+            Ok(SqlOutput::Rows { batches, .. }) => Ok(batches
+                .iter()
+                .flat_map(|b| {
+                    let c = b.compact();
+                    (0..c.num_rows).map(move |r| c.get_row(r))
+                })
+                .collect()),
+            Ok(other) => Err(format!("unexpected output: {other:?}")),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    for workers in [1usize, 4usize] {
+        let cfg = if workers == 1 {
+            ExecutionConfig::default()
+        } else {
+            ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            })
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_a (a_k INT, a_tag VARCHAR)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE fact_s (f_ak INT, f_dk INT, val INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_d (d_k INT, d_seq INT, d_yr INT, d_wk INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_a VALUES (1, 'ok')")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_s VALUES (1, 10, 42), (1, 11, 58)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "INSERT INTO dim_d VALUES (10, 100, 1998, 7), (11, 101, 1999, 7), (12, 103, 1999, 8)",
+        )
+        .unwrap();
+
+        // 1. DS06 shape (infallible scalar): on BOTH workers=1 and distributed workers=4, `fact_s`
+        //    must be scanned ONLY ONCE (zero guard-stage pre-scans, zero LeftMark).
+        let ds06_sql = "SELECT val FROM dim_a, fact_s, dim_d \
+                        WHERE a_k = f_ak AND f_dk = d_k \
+                          AND d_seq = (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 1998) \
+                        ORDER BY val";
+        let SqlOutput::Explain(profile_06) = ctx
+            .execute_etl_sql(&format!("EXPLAIN ANALYZE {ds06_sql}"))
+            .unwrap()
+        else {
+            panic!("expected EXPLAIN ANALYZE");
+        };
+        assert_eq!(
+            profile_06.matches("MorselScanExec (fact_s)").count(),
+            1,
+            "workers={workers} DS06 must scan fact_s exactly once (zero guard stage):\n{profile_06}"
+        );
+        assert!(
+            !profile_06.contains("LeftMark"),
+            "workers={workers} DS06 must skip LeftMark guard completely:\n{profile_06}"
+        );
+        assert_eq!(
+            collect_rows(&mut ctx, ds06_sql).unwrap(),
+            vec![vec![ScalarValue::Int32(42)]]
+        );
+
+        // 2. DS54 shape (checked arithmetic `d_seq + 1` and `d_seq + 3` in BETWEEN): `fact_s`
+        //    scanned ONLY ONCE on BOTH workers=1 and distributed workers=4!
+        let ds54_sql = "SELECT val FROM dim_a, fact_s, dim_d \
+                        WHERE a_k = f_ak AND f_dk = d_k \
+                          AND d_seq BETWEEN \
+                              (SELECT DISTINCT d_seq + 1 FROM dim_d WHERE d_yr = 1998) AND \
+                              (SELECT DISTINCT d_seq + 3 FROM dim_d WHERE d_yr = 1998) \
+                        ORDER BY val";
+        let SqlOutput::Explain(profile_54) = ctx
+            .execute_etl_sql(&format!("EXPLAIN ANALYZE {ds54_sql}"))
+            .unwrap()
+        else {
+            panic!("expected EXPLAIN ANALYZE");
+        };
+        assert_eq!(
+            profile_54.matches("MorselScanExec (fact_s)").count(),
+            1,
+            "workers={workers} DS54 must scan fact_s exactly once (zero guard stage):\n{profile_54}"
+        );
+        assert!(
+            !profile_54.contains("LeftMark"),
+            "workers={workers} DS54 must skip LeftMark guard completely:\n{profile_54}"
+        );
+        assert_eq!(
+            collect_rows(&mut ctx, ds54_sql).unwrap(),
+            vec![vec![ScalarValue::Int32(58)]]
+        );
+
+        // 3. DS58 shape (nested uncorrelated scalar inside IN & EXISTS): `fact_s` scanned ONLY ONCE
+        //    on BOTH workers=1 and distributed workers=4!
+        let ds58_sql = "SELECT val FROM dim_a, fact_s, dim_d \
+                        WHERE a_k = f_ak \
+                          AND d_k IN (SELECT d_k FROM dim_d WHERE d_wk = (SELECT d_wk FROM dim_d WHERE d_yr = 1998)) \
+                          AND f_dk = d_k \
+                        ORDER BY val";
+        let SqlOutput::Explain(profile_58) = ctx
+            .execute_etl_sql(&format!("EXPLAIN ANALYZE {ds58_sql}"))
+            .unwrap()
+        else {
+            panic!("expected EXPLAIN ANALYZE");
+        };
+        assert_eq!(
+            profile_58.matches("MorselScanExec (fact_s)").count(),
+            1,
+            "workers={workers} DS58 must scan fact_s exactly once (zero guard stage):\n{profile_58}"
+        );
+        assert!(
+            !profile_58.contains("LeftMark"),
+            "workers={workers} DS58 must skip LeftMark guard completely:\n{profile_58}"
+        );
+        assert_eq!(
+            collect_rows(&mut ctx, ds58_sql).unwrap(),
+            vec![vec![ScalarValue::Int32(42)], vec![ScalarValue::Int32(58)],]
+        );
+
+        // 4. Overflow soundness for DS54 (`i64::MAX + 1` on BIGINT, matching TPC-DS `d_month_seq`):
+        //    - non-empty outer -> MUST raise overflow error;
+        //    - all-FALSE outer -> MUST return 0 rows with ZERO error;
+        //    - UNKNOWN (`NULL = NULL`) outer -> MUST raise overflow error!
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_ovf (d_k INT, d_seq BIGINT, d_yr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_ovf VALUES (10, 9223372036854775807, 1998)")
+            .unwrap();
+        let ovf_fire = "SELECT val FROM dim_a, fact_s, dim_d \
+                        WHERE a_k = f_ak AND f_dk = d_k \
+                          AND d_seq = (SELECT DISTINCT d_seq + 1 FROM dim_ovf WHERE d_yr = 1998)";
+        assert!(
+            collect_rows(&mut ctx, ovf_fire).is_err(),
+            "workers={workers}: DS54 overflow must fire when outer is non-empty"
+        );
+        let ovf_false = "SELECT val FROM dim_a, fact_s, dim_d \
+                         WHERE a_k = f_ak AND f_dk = d_k AND a_tag = 'nope' \
+                           AND d_seq = (SELECT DISTINCT d_seq + 1 FROM dim_ovf WHERE d_yr = 1998)";
+        assert_eq!(
+            collect_rows(&mut ctx, ovf_false).unwrap(),
+            Vec::<Vec<ScalarValue>>::new(),
+            "workers={workers}: DS54 overflow must be suppressed when outer is all-FALSE"
+        );
+        ctx.execute_etl_sql("CREATE TEMP TABLE null_l (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE null_r (k INT, seq INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO null_l VALUES (NULL)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO null_r VALUES (NULL, 1)")
+            .unwrap();
+        let ovf_unknown = "SELECT seq FROM null_l, null_r \
+                           WHERE null_l.k = null_r.k \
+                             AND null_r.seq = (SELECT DISTINCT d_seq + 1 FROM dim_ovf WHERE d_yr = 1998)";
+        assert!(
+            collect_rows(&mut ctx, ovf_unknown).is_err(),
+            "workers={workers}: DS54 overflow must fire on 3VL UNKNOWN outer predicate"
+        );
+
+        // 5. >1-row soundness for DS58 & EXISTS/NOT EXISTS on both workers=1 and workers=4!
+        ctx.execute_etl_sql("INSERT INTO dim_d VALUES (13, 105, 1998, 9)")
+            .unwrap();
+        let ds58_err = collect_rows(&mut ctx, ds58_sql)
+            .expect_err("DS58 >1 row inner scalar must error when outer is non-empty");
+        assert!(
+            ds58_err.contains("more than one row"),
+            "workers={workers}: unexpected DS58 error: {ds58_err}"
+        );
+        let ds58_false = "SELECT val FROM dim_a, fact_s, dim_d \
+                          WHERE a_k = f_ak AND a_tag = 'nope' \
+                            AND d_k IN (SELECT d_k FROM dim_d WHERE d_wk = (SELECT d_wk FROM dim_d WHERE d_yr = 1998)) \
+                            AND f_dk = d_k";
+        assert_eq!(
+            collect_rows(&mut ctx, ds58_false).unwrap(),
+            Vec::<Vec<ScalarValue>>::new(),
+            "workers={workers}: DS58 >1 row must be suppressed when outer is all-FALSE"
+        );
+        let ds58_unknown = "SELECT seq FROM null_l, null_r \
+                            WHERE null_l.k = null_r.k \
+                              AND null_r.seq IN (SELECT d_k FROM dim_d WHERE d_wk = (SELECT d_wk FROM dim_d WHERE d_yr = 1998))";
+        assert!(
+            collect_rows(&mut ctx, ds58_unknown).is_err(),
+            "workers={workers}: DS58 >1 row must fire on 3VL UNKNOWN outer predicate"
+        );
+    }
+}
+
+#[test]
+fn randomized_uncorrelated_scalar_guard_matches_strict_3vl_oracle() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    // Seeded deterministic differential fuzzer covering:
+    // - outer join states: empty, all-FALSE, 3VL UNKNOWN (NULL keys), matching rows;
+    // - inner subquery states: 0 rows, 1 safe row, 1 overflow row (i32::MAX / i32::MIN), 2 distinct
+    //   rows, 2 duplicate rows (DISTINCT collapses to 1), NULL rows;
+    // - query families: DS06 scalar, DS54 checked-arithmetic (+1 / -1 / *2 / -x), DS58 IN with
+    //   nested scalar, EXISTS / NOT EXISTS with nested scalar.
+    let mut seed: u64 = 0x5EED_0054_0058_0006;
+    let mut next_u64 = || -> u64 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    fn opt_eq_3vl(a: Option<i32>, b: Option<i32>) -> Option<bool> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x == y),
+            _ => None,
+        }
+    }
+
+    fn sql_opt_i32(v: Option<i32>) -> String {
+        v.map_or_else(|| "NULL".to_owned(), |n| n.to_string())
+    }
+
+    for case_idx in 0..48usize {
+        let a_len = (next_u64() % 3) as usize;
+        let b_len = (next_u64() % 3) as usize;
+        let sub_len = (next_u64() % 4) as usize;
+        let pool: [Option<i32>; 7] = [
+            None,
+            Some(1),
+            Some(2),
+            Some(10),
+            Some(i32::MAX),
+            Some(i32::MIN),
+            Some(i32::MAX - 1),
+        ];
+
+        let mut a_rows = Vec::with_capacity(a_len);
+        for _ in 0..a_len {
+            let k = pool[(next_u64() % 4) as usize];
+            a_rows.push(k);
+        }
+        let mut b_rows = Vec::with_capacity(b_len);
+        for _ in 0..b_len {
+            let k = pool[(next_u64() % 4) as usize];
+            let v = pool[(next_u64() % 4) as usize];
+            b_rows.push((k, v));
+        }
+        let mut s_rows = Vec::with_capacity(sub_len);
+        for _ in 0..sub_len {
+            let s = pool[(next_u64() as usize) % pool.len()];
+            s_rows.push(s);
+        }
+
+        // Reference 3VL permission: exists (a, b) where (a.k = b.k) is NOT FALSE (i.e. TRUE or
+        // UNKNOWN).
+        let mut outer_not_false = false;
+        let mut matching_b_vals = Vec::new();
+        for &ak in &a_rows {
+            for &(bk, bv) in &b_rows {
+                match opt_eq_3vl(ak, bk) {
+                    Some(true) => {
+                        outer_not_false = true;
+                        matching_b_vals.push(bv);
+                    }
+                    None => {
+                        outer_not_false = true;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
+
+        let family = case_idx % 4;
+        // Compute oracle result: Ok(sorted output Option<i32>) or Err(()).
+        let (sql, expected): (String, Result<Vec<Option<i32>>, ()>) = match family {
+            0 => {
+                // DS54: SELECT DISTINCT s + CAST(1 AS INT) FROM s (stays Int32 so i32::MAX
+                // overflows)
+                let sql = "SELECT b.v FROM a, b WHERE a.k = b.k AND b.v = (SELECT DISTINCT s + CAST(1 AS INT) FROM s) ORDER BY b.v NULLS LAST".to_owned();
+                let eval: Result<Vec<Option<i32>>, ()> = if !outer_not_false {
+                    Ok(Vec::new())
+                } else {
+                    let mut vals: Vec<Option<i32>> = Vec::new();
+                    let mut err = false;
+                    for &sv in &s_rows {
+                        match sv {
+                            None => {
+                                if !vals.contains(&None) {
+                                    vals.push(None);
+                                }
+                            }
+                            Some(x) => match x.checked_add(1) {
+                                Some(y) => {
+                                    if !vals.contains(&Some(y)) {
+                                        vals.push(Some(y));
+                                    }
+                                }
+                                None => {
+                                    err = true;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    if err || vals.len() > 1 {
+                        Err(())
+                    } else {
+                        let scalar = vals.first().copied().flatten();
+                        let mut out: Vec<Option<i32>> = matching_b_vals
+                            .iter()
+                            .copied()
+                            .filter(|&bv| opt_eq_3vl(bv, scalar) == Some(true))
+                            .collect();
+                        out.sort();
+                        Ok(out)
+                    }
+                };
+                (sql, eval)
+            }
+            1 => {
+                // DS54: SELECT s * CAST(2 AS INT) FROM s (no DISTINCT, stays Int32 so i32::MAX
+                // overflows)
+                let sql = "SELECT b.v FROM a, b WHERE a.k = b.k AND b.v = (SELECT s * CAST(2 AS INT) FROM s) ORDER BY b.v NULLS LAST".to_owned();
+                let eval: Result<Vec<Option<i32>>, ()> = if !outer_not_false {
+                    Ok(Vec::new())
+                } else {
+                    let mut vals: Vec<Option<i32>> = Vec::new();
+                    let mut err = false;
+                    for &sv in &s_rows {
+                        match sv {
+                            None => vals.push(None),
+                            Some(x) => match x.checked_mul(2) {
+                                Some(y) => vals.push(Some(y)),
+                                None => {
+                                    err = true;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    if err || vals.len() > 1 {
+                        Err(())
+                    } else {
+                        let scalar = vals.first().copied().flatten();
+                        let mut out: Vec<Option<i32>> = matching_b_vals
+                            .iter()
+                            .copied()
+                            .filter(|&bv| opt_eq_3vl(bv, scalar) == Some(true))
+                            .collect();
+                        out.sort();
+                        Ok(out)
+                    }
+                };
+                (sql, eval)
+            }
+            2 => {
+                // DS58: IN subquery with nested uncorrelated scalar subquery
+                let sql = "SELECT b.v FROM a, b WHERE a.k = b.k AND b.v IN (SELECT s FROM d WHERE s = (SELECT s FROM s)) ORDER BY b.v NULLS LAST".to_owned();
+                let eval: Result<Vec<Option<i32>>, ()> = if !outer_not_false {
+                    Ok(Vec::new())
+                } else if s_rows.len() > 1 {
+                    Err(())
+                } else {
+                    let scalar = s_rows.first().copied().flatten();
+                    // d has rows [Some(1), Some(2), Some(10), None].
+                    let d_vals = [Some(1), Some(2), Some(10), None];
+                    let in_set: Vec<Option<i32>> = d_vals
+                        .iter()
+                        .copied()
+                        .filter(|&dv| opt_eq_3vl(dv, scalar) == Some(true))
+                        .collect();
+                    let mut out: Vec<Option<i32>> = matching_b_vals
+                        .iter()
+                        .copied()
+                        .filter(|&bv| in_set.iter().any(|&iv| opt_eq_3vl(bv, iv) == Some(true)))
+                        .collect();
+                    out.sort();
+                    Ok(out)
+                };
+                (sql, eval)
+            }
+            _ => {
+                // NOT EXISTS with nested uncorrelated scalar subquery
+                let sql = "SELECT b.v FROM a, b WHERE a.k = b.k AND NOT EXISTS (SELECT 1 FROM d WHERE s = (SELECT s FROM s)) ORDER BY b.v NULLS LAST".to_owned();
+                let eval: Result<Vec<Option<i32>>, ()> = if !outer_not_false {
+                    Ok(Vec::new())
+                } else if s_rows.len() > 1 {
+                    Err(())
+                } else {
+                    let scalar = s_rows.first().copied().flatten();
+                    let d_vals = [Some(1), Some(2), Some(10), None];
+                    let any_match = d_vals
+                        .iter()
+                        .any(|&dv| opt_eq_3vl(dv, scalar) == Some(true));
+                    if any_match {
+                        Ok(Vec::new())
+                    } else {
+                        let mut out = matching_b_vals.clone();
+                        out.sort();
+                        Ok(out)
+                    }
+                };
+                (sql, eval)
+            }
+        };
+
+        for workers in [1usize, 4usize] {
+            // Run workers=4 on every 4th case to keep test runtime fast while covering all 4
+            // families.
+            if workers == 4 && case_idx % 4 != (case_idx / 4) % 4 {
+                continue;
+            }
+            let cfg = if workers == 1 {
+                ExecutionConfig::default()
+            } else {
+                ExecutionConfig::default().with_execution_mode(
+                    ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    },
+                )
+            };
+            let mut ctx = SessionContext::with_config(cfg);
+            ctx.execute_etl_sql("CREATE TEMP TABLE a (k INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE b (k INT, v INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s (s INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE d (s INT)").unwrap();
+            ctx.execute_etl_sql("INSERT INTO d VALUES (1), (2), (10), (NULL)")
+                .unwrap();
+            if !a_rows.is_empty() {
+                let vals = a_rows
+                    .iter()
+                    .map(|&k| format!("({})", sql_opt_i32(k)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx.execute_etl_sql(&format!("INSERT INTO a VALUES {vals}"))
+                    .unwrap();
+            }
+            if !b_rows.is_empty() {
+                let vals = b_rows
+                    .iter()
+                    .map(|&(k, v)| format!("({}, {})", sql_opt_i32(k), sql_opt_i32(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx.execute_etl_sql(&format!("INSERT INTO b VALUES {vals}"))
+                    .unwrap();
+            }
+            if !s_rows.is_empty() {
+                let vals = s_rows
+                    .iter()
+                    .map(|&s| format!("({})", sql_opt_i32(s)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx.execute_etl_sql(&format!("INSERT INTO s VALUES {vals}"))
+                    .unwrap();
+            }
+
+            let actual = ctx.execute_etl_sql(&sql);
+            match (&expected, actual) {
+                (Err(()), Err(_)) => {}
+                (Ok(exp_vals), Ok(SqlOutput::Rows { batches, .. })) => {
+                    let mut got: Vec<Option<i32>> = batches
+                        .iter()
+                        .flat_map(|b| {
+                            let c = b.compact();
+                            (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                                ScalarValue::Int32(n) => Some(n),
+                                ScalarValue::Null(_) => None,
+                                other => panic!("unexpected scalar: {other:?}"),
+                            })
+                        })
+                        .collect();
+                    got.sort();
+                    assert_eq!(
+                        got, *exp_vals,
+                        "case={case_idx} workers={workers} a={a_rows:?} b={b_rows:?} s={s_rows:?} sql={sql}"
+                    );
+                }
+                (exp, act) => {
+                    panic!(
+                        "Fast != Slow mismatch! case={case_idx} workers={workers} a={a_rows:?} b={b_rows:?} s={s_rows:?} sql={sql}\nexpected={exp:?}\nactual={act:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_lazy_scalar_rejects_fallible_wrappers_when_outer_is_empty() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+
+    // All 6 queries have a 2-table outer join (`a, b WHERE a.k = b.k`) so
+    // `try_lift_with_non_cross_guard` invokes `collect_nested_lazy_scalars`. Each subquery
+    // wraps a nested uncorrelated scalar subquery in an expression that would falsely fold to a
+    // harmless constant if scrubbed with `NULL` instead of an opaque `OuterColumn`.
+    let cases: [(&str, &str); 6] = [
+        (
+            "IN div-by-zero wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = 1 / (SELECT x FROM s_zero))",
+        ),
+        (
+            "EXISTS bad-cast wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM d WHERE d.v = CAST((SELECT txt FROM s_bad) AS INT))",
+        ),
+        (
+            "IN checked-add overflow wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = (SELECT x FROM s_max) + CAST(1 AS INT))",
+        ),
+        (
+            "EXISTS IS-NOT-NULL short-circuit wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM d WHERE ((SELECT x FROM s_one) IS NOT NULL) AND (1 / 0 = 1))",
+        ),
+        (
+            "IN CASE-IS-NULL short-circuit wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = CASE WHEN (SELECT x FROM s_one) IS NULL THEN 1 ELSE 1 / 0 END)",
+        ),
+        (
+            "NOT EXISTS div-by-zero wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND NOT EXISTS (SELECT 1 FROM d WHERE d.v = 1 / (SELECT x FROM s_zero))",
+        ),
+    ];
+
+    // Test three outer states:
+    // - `0`: empty table `a`, non-empty `b` -> 0 rows, 0 error
+    // - `1`: non-empty `a=(1)`, `b=(2)` (disjoint join -> all-FALSE) -> 0 rows, 0 error
+    // - `2`: matching `a=(1)`, `b=(1)` -> MUST raise runtime error
+    for workers in [1usize, 4usize] {
+        for mode in [0u8, 1u8, 2u8] {
+            let cfg = if workers == 1 {
+                ExecutionConfig::default()
+            } else {
+                ExecutionConfig::default().with_execution_mode(
+                    ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    },
+                )
+            };
+            let mut ctx = SessionContext::with_config(cfg);
+            ctx.execute_etl_sql("CREATE TEMP TABLE a (k INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE b (k INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE d (k INT, v INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_zero (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_bad (txt VARCHAR)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_max (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_one (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO d VALUES (1, 1), (2, 2)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_zero VALUES (0)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_bad VALUES ('not-an-int')")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_max VALUES (2147483647)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_one VALUES (1)").unwrap();
+            match mode {
+                0 => {
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (1)").unwrap();
+                }
+                1 => {
+                    ctx.execute_etl_sql("INSERT INTO a VALUES (1)").unwrap();
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (2)").unwrap();
+                }
+                _ => {
+                    ctx.execute_etl_sql("INSERT INTO a VALUES (1)").unwrap();
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (1)").unwrap();
+                }
+            }
+
+            for (name, sql) in cases {
+                let res = ctx.execute_etl_sql(sql);
+                if mode < 2 {
+                    let SqlOutput::Rows { batches, .. } = res.unwrap_or_else(|e| {
+                        let explain = ctx.execute_etl_sql(&format!("EXPLAIN {sql}")).ok();
+                        panic!(
+                            "empty/disjoint outer (mode={mode}) must NOT error for {name} (workers={workers}): {e}\nEXPLAIN={explain:?}"
+                        )
+                    }) else {
+                        panic!("expected rows for {name}");
+                    };
+                    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+                    assert_eq!(total_rows, 0, "{name} mode={mode} workers={workers}");
+                } else {
+                    assert!(
+                        res.is_err(),
+                        "matching outer MUST error for {name} (workers={workers}), got {res:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distributed_shared_cte_reused_across_empty_gate_and_ungated_branch_preserves_rows() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let mut ctx = SessionContext::with_config(cfg);
+    ctx.execute_etl_sql("CREATE TEMP TABLE fact (k INT, v INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE gate_dim (k INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE dim_sel (m INT)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO fact VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO gate_dim VALUES (99)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO dim_sel VALUES (1)")
+        .unwrap();
+
+    // Shared CTE `c` is consumed both behind an empty uncorrelated scalar gate AND in an
+    // un-gated sibling branch, plus a global scalar aggregate over an empty-gated query.
+    let sql_union = "\
+        WITH c AS (SELECT k, SUM(v) AS sv FROM fact GROUP BY k) \
+        SELECT k, sv FROM c WHERE k = (SELECT m FROM dim_sel WHERE m = 999) \
+        UNION ALL \
+        SELECT k, sv FROM c \
+        ORDER BY k";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql_union).unwrap() else {
+        panic!("expected rows");
+    };
+    let rows: Vec<(i32, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| {
+                let row = c.get_row(r);
+                let ScalarValue::Int32(k) = row[0] else {
+                    panic!("expected Int32");
+                };
+                let ScalarValue::Int64(sv) = row[1] else {
+                    panic!("expected Int64");
+                };
+                (k, sv)
+            })
+        })
+        .collect();
+    assert_eq!(rows, vec![(1, 10), (2, 20), (3, 30), (4, 40)]);
+
+    // Global scalar aggregate over an empty-gated query must produce exactly 1 row `(0)` on
+    // workers=4 (never 4 duplicated rows).
+    let sql_count = "SELECT COUNT(*) FROM fact WHERE k = (SELECT m FROM dim_sel WHERE m = 999)";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql_count).unwrap() else {
+        panic!("expected rows");
+    };
+    let counts: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                ScalarValue::Int64(n) => n,
+                other => panic!("unexpected scalar: {other:?}"),
+            })
+        })
+        .collect();
+    assert_eq!(counts, vec![0]);
+}

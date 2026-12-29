@@ -373,6 +373,10 @@ impl FragmentSources {
                 }
                 Readers::source(*exchange_id, singles, replicas)
             }
+            PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                ..
+            } => Readers::Single,
             PhysicalPlan::Scan { .. }
             | PhysicalPlan::Values { .. }
             | PhysicalPlan::EmptyRelation { .. } => {

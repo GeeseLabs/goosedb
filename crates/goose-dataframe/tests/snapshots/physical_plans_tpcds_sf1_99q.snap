@@ -1,6 +1,5 @@
 ---
 source: crates/goose-dataframe/tests/behavior/real_stats_plans.rs
-assertion_line: 361
 ---
 == DS01
 WITH customer_total_return AS
@@ -8530,150 +8529,207 @@ WithCtesExec
 │           │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 12), (d_year = 1998)]
 │           └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
 ├─ SharedCteExec 2:
-│  └─ ProjectExec
-│     └─ MorselScanExec: store projection=[s_county, s_state]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 3:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
-│     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
-│     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
-│     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
-│     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
-│     │        │  │  │  │  │  │  │  ├─ ProjectExec
-│     │        │  │  │  │  │  │  │  │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
-│     │        │  │  │  │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │  │  │  │     └─ CteRefExec 2
-│     │        │  │  │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │  │  │     └─ FilterExec
-│     │        │  │  │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │  │     └─ FilterExec
-│     │        │  │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │     └─ CteRefExec 2
-│     │        │  │  │  └─ ProjectExec
-│     │        │  │  │     └─ CteRefExec 2
-│     │        │  │  └─ LimitExec: skip=0, fetch=1
-│     │        │  │     └─ ProjectExec
-│     │        │  │        └─ FilterExec
-│     │        │  │           └─ CteRefExec 2
-│     │        │  └─ LimitExec: skip=0, fetch=1
-│     │        │     └─ ProjectExec
-│     │        │        └─ FilterExec
-│     │        │           └─ ProjectExec
-│     │        │              └─ CteRefExec 2
-│     │        └─ LimitExec: skip=0, fetch=1
-│     │           └─ ProjectExec
-│     │              └─ FilterExec
-│     │                 └─ ProjectExec
-│     │                    └─ CteRefExec 2
-│     └─ LimitExec: skip=0, fetch=1
-│        └─ ProjectExec
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ProjectExec
+│        └─ FilterExec
 │           └─ CteRefExec 2
 ├─ SharedCteExec 4:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
-│     │        │  ├─ ProjectExec
-│     │        │  │  └─ CteRefExec 1
-│     │        │  └─ ProjectExec
-│     │        │     └─ CteRefExec 3
-│     │        └─ LimitExec: skip=0, fetch=1
-│     │           └─ ProjectExec
-│     │              └─ FilterExec
-│     │                 └─ CteRefExec 3
-│     └─ LimitExec: skip=0, fetch=1
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ CteRefExec 3
 │        └─ ProjectExec
-│           └─ CteRefExec 3
+│           └─ FilterExec
+│              └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+│                 └─ LimitExec: skip=0, fetch=2
+│                    └─ HashAggExec (Single): keys=[__subquery_45], aggs=[]
+│                       └─ ProjectExec
+│                          └─ HashJoinExec (LeftAnti): on=[], build=right
+│                             ├─ CteRefExec 2
+│                             └─ ProjectExec
+│                                └─ CteRefExec 3
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 6:
 │  └─ LimitExec: skip=0, fetch=1
 │     └─ ProjectExec
-│        └─ HashJoinExec (LeftSemi): on=[], build=right
-│           ├─ ProjectExec
-│           │  └─ FilterExec
-│           │     └─ HashJoinExec (LeftMark): on=[], build=right
-│           │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
-│           │        │  ├─ HashJoinExec (LeftSemi): on=[], build=right
-│           │        │  │  ├─ ProjectExec
-│           │        │  │  │  └─ FilterExec
-│           │        │  │  │     └─ HashJoinExec (LeftMark): on=[], build=right
-│           │        │  │  │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
-│           │        │  │  │        │  ├─ ProjectExec
-│           │        │  │  │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
-│           │        │  │  │        │  └─ ProjectExec
-│           │        │  │  │        │     └─ CteRefExec 4
-│           │        │  │  │        └─ LimitExec: skip=0, fetch=1
-│           │        │  │  │           └─ ProjectExec
-│           │        │  │  │              └─ FilterExec
-│           │        │  │  │                 └─ CteRefExec 4
-│           │        │  │  └─ LimitExec: skip=0, fetch=1
-│           │        │  │     └─ ProjectExec
-│           │        │  │        └─ CteRefExec 4
-│           │        │  └─ ProjectExec
-│           │        │     └─ CteRefExec 5
-│           │        └─ LimitExec: skip=0, fetch=1
-│           │           └─ ProjectExec
-│           │              └─ FilterExec
-│           │                 └─ CteRefExec 5
-│           └─ LimitExec: skip=0, fetch=1
-│              └─ ProjectExec
-│                 └─ CteRefExec 5
+│        └─ FilterExec
+│           └─ CteRefExec 5
 ├─ SharedCteExec 7:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ CteRefExec 6
+│        └─ ProjectExec
+│           └─ FilterExec
+│              └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+│                 └─ LimitExec: skip=0, fetch=2
+│                    └─ HashAggExec (Single): keys=[__subquery_53], aggs=[]
+│                       └─ ProjectExec
+│                          └─ HashJoinExec (LeftAnti): on=[], build=right
+│                             ├─ CteRefExec 5
+│                             └─ ProjectExec
+│                                └─ CteRefExec 6
+├─ SharedCteExec 8:
 │  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ HashJoinExec (LeftSemi): on=[], build=right
-│     │  ├─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
-│     │  └─ ProjectExec
-│     │     └─ CteRefExec 6
-│     └─ ProjectExec
-│        └─ CteRefExec 6
+│     ├─ WithCtesExec
+│     │  ├─ SharedCteExec 9:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: store projection=[s_county, s_state]
+│     │  ├─ SharedCteExec 10:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
+│     │  │     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
+│     │  │     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
+│     │  │     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
+│     │  │     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
+│     │  │     │        │  │  │  │  │  │  │  ├─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │  │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
+│     │  │     │        │  │  │  │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │     └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │     └─ FilterExec
+│     │  │     │        │  │  │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │  │     └─ FilterExec
+│     │  │     │        │  │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │     └─ CteRefExec 9
+│     │  │     │        │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │     └─ CteRefExec 9
+│     │  │     │        │  │  └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │  │     └─ ProjectExec
+│     │  │     │        │  │        └─ FilterExec
+│     │  │     │        │  │           └─ CteRefExec 9
+│     │  │     │        │  └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │     └─ ProjectExec
+│     │  │     │        │        └─ FilterExec
+│     │  │     │        │           └─ ProjectExec
+│     │  │     │        │              └─ CteRefExec 9
+│     │  │     │        └─ LimitExec: skip=0, fetch=1
+│     │  │     │           └─ ProjectExec
+│     │  │     │              └─ FilterExec
+│     │  │     │                 └─ ProjectExec
+│     │  │     │                    └─ CteRefExec 9
+│     │  │     └─ LimitExec: skip=0, fetch=1
+│     │  │        └─ ProjectExec
+│     │  │           └─ CteRefExec 9
+│     │  ├─ SharedCteExec 11:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
+│     │  │     │        │  ├─ ProjectExec
+│     │  │     │        │  │  └─ CteRefExec 1
+│     │  │     │        │  └─ ProjectExec
+│     │  │     │        │     └─ CteRefExec 10
+│     │  │     │        └─ LimitExec: skip=0, fetch=1
+│     │  │     │           └─ ProjectExec
+│     │  │     │              └─ FilterExec
+│     │  │     │                 └─ CteRefExec 10
+│     │  │     └─ LimitExec: skip=0, fetch=1
+│     │  │        └─ ProjectExec
+│     │  │           └─ CteRefExec 10
+│     │  ├─ SharedCteExec 12:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│     │  └─ Body:
+│     │     └─ LimitExec: skip=0, fetch=1
+│     │        └─ ProjectExec
+│     │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │              ├─ ProjectExec
+│     │              │  └─ FilterExec
+│     │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
+│     │              │        │  ├─ HashJoinExec (LeftSemi): on=[], build=right
+│     │              │        │  │  ├─ ProjectExec
+│     │              │        │  │  │  └─ FilterExec
+│     │              │        │  │  │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │              │        │  │  │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
+│     │              │        │  │  │        │  ├─ ProjectExec
+│     │              │        │  │  │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
+│     │              │        │  │  │        │  └─ ProjectExec
+│     │              │        │  │  │        │     └─ CteRefExec 11
+│     │              │        │  │  │        └─ LimitExec: skip=0, fetch=1
+│     │              │        │  │  │           └─ ProjectExec
+│     │              │        │  │  │              └─ FilterExec
+│     │              │        │  │  │                 └─ CteRefExec 11
+│     │              │        │  │  └─ LimitExec: skip=0, fetch=1
+│     │              │        │  │     └─ ProjectExec
+│     │              │        │  │        └─ CteRefExec 11
+│     │              │        │  └─ ProjectExec
+│     │              │        │     └─ CteRefExec 12
+│     │              │        └─ LimitExec: skip=0, fetch=1
+│     │              │           └─ ProjectExec
+│     │              │              └─ FilterExec
+│     │              │                 └─ CteRefExec 12
+│     │              └─ LimitExec: skip=0, fetch=1
+│     │                 └─ ProjectExec
+│     │                    └─ CteRefExec 12
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ UnionExec
+│           ├─ CteRefExec 4
+│           └─ CteRefExec 7
+├─ SharedCteExec 13:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ HashJoinExec (LeftAnti): on=[], build=right
+│        │  ├─ ValuesExec: 1 rows
+│        │  └─ ProjectExec
+│        │     └─ CteRefExec 4
+│        └─ HashJoinExec (LeftSemi): on=[], build=right
+│           ├─ CteRefExec 8
+│           └─ ProjectExec
+│              └─ CteRefExec 4
+├─ SharedCteExec 14:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ HashJoinExec (LeftAnti): on=[], build=right
+│        │  ├─ ValuesExec: 1 rows
+│        │  └─ ProjectExec
+│        │     └─ CteRefExec 7
+│        └─ HashJoinExec (LeftSemi): on=[], build=right
+│           ├─ CteRefExec 8
+│           └─ ProjectExec
+│              └─ CteRefExec 7
 └─ Body:
    └─ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, segment_base ASC NULLS LAST]
       └─ ProjectExec
          └─ HashAggExec (Single): keys=[segment], aggs=[COUNT(*)]
             └─ ProjectExec
                └─ HashAggExec (Single): keys=[c_customer_sk], aggs=[SUM(ss_ext_sales_price)]
-                  └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_44 AND __subquery_46), pruned_cols=(0+2), build=right
+                  └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_51 AND __subquery_59), pruned_cols=(0+2), build=right
                      ├─ HashJoinExec (Cross): on=[], build=right
                      │  ├─ ProjectExec
                      │  │  └─ HashJoinExec (Single): on=[], build=right
                      │  │     ├─ ProjectExec
-                     │  │     │  └─ CteRefExec 6
-                     │  │     └─ LimitExec: skip=0, fetch=2
-                     │  │        └─ ProjectExec
-                     │  │           └─ HashJoinExec (LeftSemi): on=[], build=right
-                     │  │              ├─ HashAggExec (Single): keys=[d_month_seq + 1], aggs=[]
-                     │  │              │  └─ HashJoinExec (LeftSemi): on=[], build=right
-                     │  │              │     ├─ ProjectExec
-                     │  │              │     │  └─ CteRefExec 7
-                     │  │              │     └─ ProjectExec
-                     │  │              │        └─ CteRefExec 6
+                     │  │     │  └─ CteRefExec 13
+                     │  │     └─ ProjectExec
+                     │  │        └─ LimitExec: skip=0, fetch=2
+                     │  │           └─ HashAggExec (Single): keys=[__subquery_63], aggs=[]
                      │  │              └─ ProjectExec
-                     │  │                 └─ CteRefExec 6
+                     │  │                 └─ HashJoinExec (LeftSemi): on=[], build=right
+                     │  │                    ├─ CteRefExec 2
+                     │  │                    └─ ProjectExec
+                     │  │                       └─ CteRefExec 13
                      │  └─ ProjectExec
                      │     └─ HashJoinExec (Single): on=[], build=right
                      │        ├─ ProjectExec
-                     │        │  └─ CteRefExec 6
-                     │        └─ LimitExec: skip=0, fetch=2
-                     │           └─ ProjectExec
-                     │              └─ HashJoinExec (LeftSemi): on=[], build=right
-                     │                 ├─ HashAggExec (Single): keys=[d_month_seq + 3], aggs=[]
-                     │                 │  └─ HashJoinExec (LeftSemi): on=[], build=right
-                     │                 │     ├─ ProjectExec
-                     │                 │     │  └─ CteRefExec 7
-                     │                 │     └─ ProjectExec
-                     │                 │        └─ CteRefExec 6
+                     │        │  └─ CteRefExec 14
+                     │        └─ ProjectExec
+                     │           └─ LimitExec: skip=0, fetch=2
+                     │              └─ HashAggExec (Single): keys=[__subquery_67], aggs=[]
                      │                 └─ ProjectExec
-                     │                    └─ CteRefExec 6
+                     │                    └─ HashJoinExec (LeftSemi): on=[], build=right
+                     │                       ├─ CteRefExec 5
+                     │                       └─ ProjectExec
+                     │                          └─ CteRefExec 14
                      └─ HashJoinExec (Inner): on=[d_date_sk = ss_sold_date_sk], pruned_cols=(1+2), build=right
                         ├─ MorselScanExec: date_dim projection=[d_date_sk, d_month_seq]
                         └─ HashJoinExec (Inner): on=[ss_customer_sk = c_customer_sk], pruned_cols=(2+1), build=right
@@ -8704,156 +8760,248 @@ WithCtesExec
 │                    └─ ShuffleExchangeExec: Broadcast
 │                       └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
 ├─ SharedCteExec 2:
-│  └─ ProjectExec
-│     └─ MorselScanExec: store projection=[s_county, s_state]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 3:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
-│     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
-│     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
-│     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
-│     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
-│     │        │  │  │  │  │  │  │  ├─ ShuffleExchangeExec: Hash([__subquery_5], 4)
-│     │        │  │  │  │  │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │  │  │  │  │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
-│     │        │  │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_10], 4)
-│     │        │  │  │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_13], 4)
-│     │        │  │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │  │        └─ FilterExec
-│     │        │  │  │  │  │  │           └─ CteRefExec 2
-│     │        │  │  │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │        └─ FilterExec
-│     │        │  │  │  │  │           └─ CteRefExec 2
-│     │        │  │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │     └─ ProjectExec
-│     │        │  │  │        └─ CteRefExec 2
-│     │        │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │     └─ LimitExec: skip=0, fetch=1
-│     │        │  │        └─ ShuffleExchangeExec: Single
-│     │        │  │           └─ LimitExec: skip=0, fetch=1
-│     │        │  │              └─ ProjectExec
-│     │        │  │                 └─ FilterExec
-│     │        │  │                    └─ CteRefExec 2
-│     │        │  └─ ShuffleExchangeExec: Broadcast
-│     │        │     └─ LimitExec: skip=0, fetch=1
-│     │        │        └─ ShuffleExchangeExec: Single
-│     │        │           └─ LimitExec: skip=0, fetch=1
-│     │        │              └─ ProjectExec
-│     │        │                 └─ FilterExec
-│     │        │                    └─ ProjectExec
-│     │        │                       └─ CteRefExec 2
-│     │        └─ ShuffleExchangeExec: Broadcast
-│     │           └─ LimitExec: skip=0, fetch=1
-│     │              └─ ShuffleExchangeExec: Single
-│     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    └─ ProjectExec
-│     │                       └─ FilterExec
-│     │                          └─ ProjectExec
-│     │                             └─ CteRefExec 2
-│     └─ ShuffleExchangeExec: Broadcast
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
-│           └─ ShuffleExchangeExec: Single
-│              └─ LimitExec: skip=0, fetch=1
-│                 └─ ProjectExec
-│                    └─ CteRefExec 2
+│           └─ ProjectExec
+│              └─ FilterExec
+│                 └─ CteRefExec 2
 ├─ SharedCteExec 4:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
-│     │        │  ├─ ProjectExec
-│     │        │  │  └─ CteRefExec 1
-│     │        │  └─ ShuffleExchangeExec: Hash([__subquery_28], 4)
-│     │        │     └─ ProjectExec
-│     │        │        └─ CteRefExec 3
-│     │        └─ ShuffleExchangeExec: Broadcast
-│     │           └─ LimitExec: skip=0, fetch=1
-│     │              └─ ShuffleExchangeExec: Single
-│     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    └─ ProjectExec
-│     │                       └─ FilterExec
-│     │                          └─ CteRefExec 3
-│     └─ ShuffleExchangeExec: Broadcast
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
-│           └─ ShuffleExchangeExec: Single
-│              └─ LimitExec: skip=0, fetch=1
-│                 └─ ProjectExec
-│                    └─ CteRefExec 3
+│           └─ UnionExec
+│              ├─ CteRefExec 3
+│              └─ ProjectExec
+│                 └─ FilterExec
+│                    └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│                       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│                          └─ LimitExec: skip=0, fetch=2
+│                             └─ ShuffleExchangeExec: Single
+│                                └─ LimitExec: skip=0, fetch=2
+│                                   └─ HashAggExec (Final): keys=[__subquery_45], aggs=[]
+│                                      └─ ShuffleExchangeExec: Hash([__subquery_45], 4)
+│                                         └─ HashAggExec (Partial): keys=[__subquery_45], aggs=[]
+│                                            └─ ProjectExec
+│                                               └─ HashJoinExec (LeftAnti): on=[], build=right
+│                                                  ├─ CteRefExec 2
+│                                                  └─ ShuffleExchangeExec: Broadcast
+│                                                     └─ ProjectExec
+│                                                        └─ CteRefExec 3
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 6:
 │  └─ LimitExec: skip=0, fetch=1
 │     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
 │           └─ ProjectExec
-│              └─ HashJoinExec (LeftSemi): on=[], build=right
-│                 ├─ ProjectExec
-│                 │  └─ FilterExec
-│                 │     └─ HashJoinExec (LeftMark): on=[], build=right
-│                 │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
-│                 │        │  ├─ ShuffleExchangeExec: Hash([__subquery_3], 4)
-│                 │        │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
-│                 │        │  │     ├─ ProjectExec
-│                 │        │  │     │  └─ FilterExec
-│                 │        │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│                 │        │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
-│                 │        │  │     │        │  ├─ ProjectExec
-│                 │        │  │     │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
-│                 │        │  │     │        │  └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │     │        │     └─ ProjectExec
-│                 │        │  │     │        │        └─ CteRefExec 4
-│                 │        │  │     │        └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │     │           └─ LimitExec: skip=0, fetch=1
-│                 │        │  │     │              └─ ShuffleExchangeExec: Single
-│                 │        │  │     │                 └─ LimitExec: skip=0, fetch=1
-│                 │        │  │     │                    └─ ProjectExec
-│                 │        │  │     │                       └─ FilterExec
-│                 │        │  │     │                          └─ CteRefExec 4
-│                 │        │  │     └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │        └─ LimitExec: skip=0, fetch=1
-│                 │        │  │           └─ ShuffleExchangeExec: Single
-│                 │        │  │              └─ LimitExec: skip=0, fetch=1
-│                 │        │  │                 └─ ProjectExec
-│                 │        │  │                    └─ CteRefExec 4
-│                 │        │  └─ ShuffleExchangeExec: Hash([__subquery_38], 4)
-│                 │        │     └─ ProjectExec
-│                 │        │        └─ CteRefExec 5
-│                 │        └─ ShuffleExchangeExec: Broadcast
-│                 │           └─ LimitExec: skip=0, fetch=1
-│                 │              └─ ShuffleExchangeExec: Single
-│                 │                 └─ LimitExec: skip=0, fetch=1
-│                 │                    └─ ProjectExec
-│                 │                       └─ FilterExec
-│                 │                          └─ CteRefExec 5
-│                 └─ ShuffleExchangeExec: Broadcast
-│                    └─ LimitExec: skip=0, fetch=1
-│                       └─ ShuffleExchangeExec: Single
-│                          └─ LimitExec: skip=0, fetch=1
-│                             └─ ProjectExec
-│                                └─ CteRefExec 5
+│              └─ FilterExec
+│                 └─ CteRefExec 5
 ├─ SharedCteExec 7:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ CteRefExec 6
+│              └─ ProjectExec
+│                 └─ FilterExec
+│                    └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│                       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│                          └─ LimitExec: skip=0, fetch=2
+│                             └─ ShuffleExchangeExec: Single
+│                                └─ LimitExec: skip=0, fetch=2
+│                                   └─ HashAggExec (Final): keys=[__subquery_53], aggs=[]
+│                                      └─ ShuffleExchangeExec: Hash([__subquery_53], 4)
+│                                         └─ HashAggExec (Partial): keys=[__subquery_53], aggs=[]
+│                                            └─ ProjectExec
+│                                               └─ HashJoinExec (LeftAnti): on=[], build=right
+│                                                  ├─ CteRefExec 5
+│                                                  └─ ShuffleExchangeExec: Broadcast
+│                                                     └─ ProjectExec
+│                                                        └─ CteRefExec 6
+├─ SharedCteExec 8:
 │  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ HashJoinExec (LeftSemi): on=[], build=right
-│     │  ├─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
-│     │  └─ ShuffleExchangeExec: Broadcast
-│     │     └─ ProjectExec
-│     │        └─ CteRefExec 6
+│     ├─ WithCtesExec
+│     │  ├─ SharedCteExec 9:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: store projection=[s_county, s_state]
+│     │  ├─ SharedCteExec 10:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
+│     │  │     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
+│     │  │     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
+│     │  │     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
+│     │  │     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
+│     │  │     │        │  │  │  │  │  │  │  ├─ ShuffleExchangeExec: Hash([__subquery_5], 4)
+│     │  │     │        │  │  │  │  │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │  │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
+│     │  │     │        │  │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_10], 4)
+│     │  │     │        │  │  │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_13], 4)
+│     │  │     │        │  │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │        └─ FilterExec
+│     │  │     │        │  │  │  │  │  │           └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │        └─ FilterExec
+│     │  │     │        │  │  │  │  │           └─ CteRefExec 9
+│     │  │     │        │  │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │     └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │  │        └─ ShuffleExchangeExec: Single
+│     │  │     │        │  │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │  │              └─ ProjectExec
+│     │  │     │        │  │                 └─ FilterExec
+│     │  │     │        │  │                    └─ CteRefExec 9
+│     │  │     │        │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │     └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │        └─ ShuffleExchangeExec: Single
+│     │  │     │        │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │              └─ ProjectExec
+│     │  │     │        │                 └─ FilterExec
+│     │  │     │        │                    └─ ProjectExec
+│     │  │     │        │                       └─ CteRefExec 9
+│     │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │              └─ ShuffleExchangeExec: Single
+│     │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │  │     │                    └─ ProjectExec
+│     │  │     │                       └─ FilterExec
+│     │  │     │                          └─ ProjectExec
+│     │  │     │                             └─ CteRefExec 9
+│     │  │     └─ ShuffleExchangeExec: Broadcast
+│     │  │        └─ LimitExec: skip=0, fetch=1
+│     │  │           └─ ShuffleExchangeExec: Single
+│     │  │              └─ LimitExec: skip=0, fetch=1
+│     │  │                 └─ ProjectExec
+│     │  │                    └─ CteRefExec 9
+│     │  ├─ SharedCteExec 11:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
+│     │  │     │        │  ├─ ProjectExec
+│     │  │     │        │  │  └─ CteRefExec 1
+│     │  │     │        │  └─ ShuffleExchangeExec: Hash([__subquery_28], 4)
+│     │  │     │        │     └─ ProjectExec
+│     │  │     │        │        └─ CteRefExec 10
+│     │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │              └─ ShuffleExchangeExec: Single
+│     │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │  │     │                    └─ ProjectExec
+│     │  │     │                       └─ FilterExec
+│     │  │     │                          └─ CteRefExec 10
+│     │  │     └─ ShuffleExchangeExec: Broadcast
+│     │  │        └─ LimitExec: skip=0, fetch=1
+│     │  │           └─ ShuffleExchangeExec: Single
+│     │  │              └─ LimitExec: skip=0, fetch=1
+│     │  │                 └─ ProjectExec
+│     │  │                    └─ CteRefExec 10
+│     │  ├─ SharedCteExec 12:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│     │  └─ Body:
+│     │     └─ LimitExec: skip=0, fetch=1
+│     │        └─ ShuffleExchangeExec: Single
+│     │           └─ LimitExec: skip=0, fetch=1
+│     │              └─ ProjectExec
+│     │                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │                    ├─ ProjectExec
+│     │                    │  └─ FilterExec
+│     │                    │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │                    │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
+│     │                    │        │  ├─ ShuffleExchangeExec: Hash([__subquery_3], 4)
+│     │                    │        │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │                    │        │  │     ├─ ProjectExec
+│     │                    │        │  │     │  └─ FilterExec
+│     │                    │        │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │                    │        │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
+│     │                    │        │  │     │        │  ├─ ProjectExec
+│     │                    │        │  │     │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
+│     │                    │        │  │     │        │  └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │     │        │     └─ ProjectExec
+│     │                    │        │  │     │        │        └─ CteRefExec 11
+│     │                    │        │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │     │              └─ ShuffleExchangeExec: Single
+│     │                    │        │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │     │                    └─ ProjectExec
+│     │                    │        │  │     │                       └─ FilterExec
+│     │                    │        │  │     │                          └─ CteRefExec 11
+│     │                    │        │  │     └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │        └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │           └─ ShuffleExchangeExec: Single
+│     │                    │        │  │              └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │                 └─ ProjectExec
+│     │                    │        │  │                    └─ CteRefExec 11
+│     │                    │        │  └─ ShuffleExchangeExec: Hash([__subquery_38], 4)
+│     │                    │        │     └─ ProjectExec
+│     │                    │        │        └─ CteRefExec 12
+│     │                    │        └─ ShuffleExchangeExec: Broadcast
+│     │                    │           └─ LimitExec: skip=0, fetch=1
+│     │                    │              └─ ShuffleExchangeExec: Single
+│     │                    │                 └─ LimitExec: skip=0, fetch=1
+│     │                    │                    └─ ProjectExec
+│     │                    │                       └─ FilterExec
+│     │                    │                          └─ CteRefExec 12
+│     │                    └─ ShuffleExchangeExec: Broadcast
+│     │                       └─ LimitExec: skip=0, fetch=1
+│     │                          └─ ShuffleExchangeExec: Single
+│     │                             └─ LimitExec: skip=0, fetch=1
+│     │                                └─ ProjectExec
+│     │                                   └─ CteRefExec 12
 │     └─ ShuffleExchangeExec: Broadcast
-│        └─ ProjectExec
-│           └─ CteRefExec 6
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ ShuffleExchangeExec: Single
+│              └─ LimitExec: skip=0, fetch=1
+│                 └─ UnionExec
+│                    ├─ CteRefExec 4
+│                    └─ CteRefExec 7
+├─ SharedCteExec 13:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ HashJoinExec (LeftAnti): on=[], build=right
+│              │  ├─ ValuesExec: 1 rows
+│              │  └─ ShuffleExchangeExec: Broadcast
+│              │     └─ ProjectExec
+│              │        └─ CteRefExec 4
+│              └─ HashJoinExec (LeftSemi): on=[], build=right
+│                 ├─ CteRefExec 8
+│                 └─ ShuffleExchangeExec: Broadcast
+│                    └─ ProjectExec
+│                       └─ CteRefExec 4
+├─ SharedCteExec 14:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ HashJoinExec (LeftAnti): on=[], build=right
+│              │  ├─ ValuesExec: 1 rows
+│              │  └─ ShuffleExchangeExec: Broadcast
+│              │     └─ ProjectExec
+│              │        └─ CteRefExec 7
+│              └─ HashJoinExec (LeftSemi): on=[], build=right
+│                 ├─ CteRefExec 8
+│                 └─ ShuffleExchangeExec: Broadcast
+│                    └─ ProjectExec
+│                       └─ CteRefExec 7
 └─ Body:
    └─ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, segment_base ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
@@ -8865,53 +9013,45 @@ WithCtesExec
                         └─ HashAggExec (Final): keys=[c_customer_sk], aggs=[SUM(ss_ext_sales_price)]
                            └─ ShuffleExchangeExec: Hash([c_customer_sk], 4)
                               └─ HashAggExec (Partial): keys=[c_customer_sk], aggs=[SUM(ss_ext_sales_price)]
-                                 └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_44 AND __subquery_46), pruned_cols=(0+2), build=right
+                                 └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_51 AND __subquery_59), pruned_cols=(0+2), build=right
                                     ├─ HashJoinExec (Cross): on=[], build=right
                                     │  ├─ ProjectExec
                                     │  │  └─ HashJoinExec (Single): on=[], build=right
                                     │  │     ├─ ProjectExec
-                                    │  │     │  └─ CteRefExec 6
+                                    │  │     │  └─ CteRefExec 13
                                     │  │     └─ ShuffleExchangeExec: Broadcast
-                                    │  │        └─ LimitExec: skip=0, fetch=2
-                                    │  │           └─ ShuffleExchangeExec: Single
-                                    │  │              └─ LimitExec: skip=0, fetch=2
-                                    │  │                 └─ ProjectExec
-                                    │  │                    └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │  │                       ├─ HashAggExec (Final): keys=[d_month_seq + 1], aggs=[]
-                                    │  │                       │  └─ ShuffleExchangeExec: Hash([d_month_seq + 1], 4)
-                                    │  │                       │     └─ HashAggExec (Partial): keys=[d_month_seq + 1], aggs=[]
-                                    │  │                       │        └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │  │                       │           ├─ ProjectExec
-                                    │  │                       │           │  └─ CteRefExec 7
-                                    │  │                       │           └─ ShuffleExchangeExec: Broadcast
-                                    │  │                       │              └─ ProjectExec
-                                    │  │                       │                 └─ CteRefExec 6
-                                    │  │                       └─ ShuffleExchangeExec: Broadcast
-                                    │  │                          └─ ProjectExec
-                                    │  │                             └─ CteRefExec 6
+                                    │  │        └─ ProjectExec
+                                    │  │           └─ LimitExec: skip=0, fetch=2
+                                    │  │              └─ ShuffleExchangeExec: Single
+                                    │  │                 └─ LimitExec: skip=0, fetch=2
+                                    │  │                    └─ HashAggExec (Final): keys=[__subquery_63], aggs=[]
+                                    │  │                       └─ ShuffleExchangeExec: Hash([__subquery_63], 4)
+                                    │  │                          └─ HashAggExec (Partial): keys=[__subquery_63], aggs=[]
+                                    │  │                             └─ ProjectExec
+                                    │  │                                └─ HashJoinExec (LeftSemi): on=[], build=right
+                                    │  │                                   ├─ CteRefExec 2
+                                    │  │                                   └─ ShuffleExchangeExec: Broadcast
+                                    │  │                                      └─ ProjectExec
+                                    │  │                                         └─ CteRefExec 13
                                     │  └─ ShuffleExchangeExec: Broadcast
                                     │     └─ ProjectExec
                                     │        └─ HashJoinExec (Single): on=[], build=right
                                     │           ├─ ProjectExec
-                                    │           │  └─ CteRefExec 6
+                                    │           │  └─ CteRefExec 14
                                     │           └─ ShuffleExchangeExec: Broadcast
-                                    │              └─ LimitExec: skip=0, fetch=2
-                                    │                 └─ ShuffleExchangeExec: Single
-                                    │                    └─ LimitExec: skip=0, fetch=2
-                                    │                       └─ ProjectExec
-                                    │                          └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │                             ├─ HashAggExec (Final): keys=[d_month_seq + 3], aggs=[]
-                                    │                             │  └─ ShuffleExchangeExec: Hash([d_month_seq + 3], 4)
-                                    │                             │     └─ HashAggExec (Partial): keys=[d_month_seq + 3], aggs=[]
-                                    │                             │        └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │                             │           ├─ ProjectExec
-                                    │                             │           │  └─ CteRefExec 7
-                                    │                             │           └─ ShuffleExchangeExec: Broadcast
-                                    │                             │              └─ ProjectExec
-                                    │                             │                 └─ CteRefExec 6
-                                    │                             └─ ShuffleExchangeExec: Broadcast
-                                    │                                └─ ProjectExec
-                                    │                                   └─ CteRefExec 6
+                                    │              └─ ProjectExec
+                                    │                 └─ LimitExec: skip=0, fetch=2
+                                    │                    └─ ShuffleExchangeExec: Single
+                                    │                       └─ LimitExec: skip=0, fetch=2
+                                    │                          └─ HashAggExec (Final): keys=[__subquery_67], aggs=[]
+                                    │                             └─ ShuffleExchangeExec: Hash([__subquery_67], 4)
+                                    │                                └─ HashAggExec (Partial): keys=[__subquery_67], aggs=[]
+                                    │                                   └─ ProjectExec
+                                    │                                      └─ HashJoinExec (LeftSemi): on=[], build=right
+                                    │                                         ├─ CteRefExec 5
+                                    │                                         └─ ShuffleExchangeExec: Broadcast
+                                    │                                            └─ ProjectExec
+                                    │                                               └─ CteRefExec 14
                                     └─ ShuffleExchangeExec: Broadcast
                                        └─ HashJoinExec (Inner): on=[d_date_sk = ss_sold_date_sk], pruned_cols=(1+2), build=right
                                           ├─ MorselScanExec: date_dim projection=[d_date_sk, d_month_seq]
@@ -8947,156 +9087,248 @@ WithCtesExec
 │                    └─ ShuffleExchangeExec: Broadcast
 │                       └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
 ├─ SharedCteExec 2:
-│  └─ ProjectExec
-│     └─ MorselScanExec: store projection=[s_county, s_state]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 3:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
-│     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
-│     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
-│     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
-│     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
-│     │        │  │  │  │  │  │  │  ├─ ShuffleExchangeExec: Hash([__subquery_5], 16)
-│     │        │  │  │  │  │  │  │  │  └─ ProjectExec
-│     │        │  │  │  │  │  │  │  │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
-│     │        │  │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_10], 16)
-│     │        │  │  │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_13], 16)
-│     │        │  │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │  │        └─ FilterExec
-│     │        │  │  │  │  │  │           └─ CteRefExec 2
-│     │        │  │  │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │  │        └─ FilterExec
-│     │        │  │  │  │  │           └─ CteRefExec 2
-│     │        │  │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │  │     └─ ProjectExec
-│     │        │  │  │  │        └─ CteRefExec 2
-│     │        │  │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │  │     └─ ProjectExec
-│     │        │  │  │        └─ CteRefExec 2
-│     │        │  │  └─ ShuffleExchangeExec: Broadcast
-│     │        │  │     └─ LimitExec: skip=0, fetch=1
-│     │        │  │        └─ ShuffleExchangeExec: Single
-│     │        │  │           └─ LimitExec: skip=0, fetch=1
-│     │        │  │              └─ ProjectExec
-│     │        │  │                 └─ FilterExec
-│     │        │  │                    └─ CteRefExec 2
-│     │        │  └─ ShuffleExchangeExec: Broadcast
-│     │        │     └─ LimitExec: skip=0, fetch=1
-│     │        │        └─ ShuffleExchangeExec: Single
-│     │        │           └─ LimitExec: skip=0, fetch=1
-│     │        │              └─ ProjectExec
-│     │        │                 └─ FilterExec
-│     │        │                    └─ ProjectExec
-│     │        │                       └─ CteRefExec 2
-│     │        └─ ShuffleExchangeExec: Broadcast
-│     │           └─ LimitExec: skip=0, fetch=1
-│     │              └─ ShuffleExchangeExec: Single
-│     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    └─ ProjectExec
-│     │                       └─ FilterExec
-│     │                          └─ ProjectExec
-│     │                             └─ CteRefExec 2
-│     └─ ShuffleExchangeExec: Broadcast
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
-│           └─ ShuffleExchangeExec: Single
-│              └─ LimitExec: skip=0, fetch=1
-│                 └─ ProjectExec
-│                    └─ CteRefExec 2
+│           └─ ProjectExec
+│              └─ FilterExec
+│                 └─ CteRefExec 2
 ├─ SharedCteExec 4:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ ProjectExec
-│     │  └─ FilterExec
-│     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
-│     │        │  ├─ ProjectExec
-│     │        │  │  └─ CteRefExec 1
-│     │        │  └─ ShuffleExchangeExec: Hash([__subquery_28], 16)
-│     │        │     └─ ProjectExec
-│     │        │        └─ CteRefExec 3
-│     │        └─ ShuffleExchangeExec: Broadcast
-│     │           └─ LimitExec: skip=0, fetch=1
-│     │              └─ ShuffleExchangeExec: Single
-│     │                 └─ LimitExec: skip=0, fetch=1
-│     │                    └─ ProjectExec
-│     │                       └─ FilterExec
-│     │                          └─ CteRefExec 3
-│     └─ ShuffleExchangeExec: Broadcast
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
-│           └─ ShuffleExchangeExec: Single
-│              └─ LimitExec: skip=0, fetch=1
-│                 └─ ProjectExec
-│                    └─ CteRefExec 3
+│           └─ UnionExec
+│              ├─ CteRefExec 3
+│              └─ ProjectExec
+│                 └─ FilterExec
+│                    └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│                       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│                          └─ LimitExec: skip=0, fetch=2
+│                             └─ ShuffleExchangeExec: Single
+│                                └─ LimitExec: skip=0, fetch=2
+│                                   └─ HashAggExec (Final): keys=[__subquery_45], aggs=[]
+│                                      └─ ShuffleExchangeExec: Hash([__subquery_45], 16)
+│                                         └─ HashAggExec (Partial): keys=[__subquery_45], aggs=[]
+│                                            └─ ProjectExec
+│                                               └─ HashJoinExec (LeftAnti): on=[], build=right
+│                                                  ├─ CteRefExec 2
+│                                                  └─ ShuffleExchangeExec: Broadcast
+│                                                     └─ ProjectExec
+│                                                        └─ CteRefExec 3
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ├─ SharedCteExec 6:
 │  └─ LimitExec: skip=0, fetch=1
 │     └─ ShuffleExchangeExec: Single
 │        └─ LimitExec: skip=0, fetch=1
 │           └─ ProjectExec
-│              └─ HashJoinExec (LeftSemi): on=[], build=right
-│                 ├─ ProjectExec
-│                 │  └─ FilterExec
-│                 │     └─ HashJoinExec (LeftMark): on=[], build=right
-│                 │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
-│                 │        │  ├─ ShuffleExchangeExec: Hash([__subquery_3], 16)
-│                 │        │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
-│                 │        │  │     ├─ ProjectExec
-│                 │        │  │     │  └─ FilterExec
-│                 │        │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
-│                 │        │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
-│                 │        │  │     │        │  ├─ ProjectExec
-│                 │        │  │     │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
-│                 │        │  │     │        │  └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │     │        │     └─ ProjectExec
-│                 │        │  │     │        │        └─ CteRefExec 4
-│                 │        │  │     │        └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │     │           └─ LimitExec: skip=0, fetch=1
-│                 │        │  │     │              └─ ShuffleExchangeExec: Single
-│                 │        │  │     │                 └─ LimitExec: skip=0, fetch=1
-│                 │        │  │     │                    └─ ProjectExec
-│                 │        │  │     │                       └─ FilterExec
-│                 │        │  │     │                          └─ CteRefExec 4
-│                 │        │  │     └─ ShuffleExchangeExec: Broadcast
-│                 │        │  │        └─ LimitExec: skip=0, fetch=1
-│                 │        │  │           └─ ShuffleExchangeExec: Single
-│                 │        │  │              └─ LimitExec: skip=0, fetch=1
-│                 │        │  │                 └─ ProjectExec
-│                 │        │  │                    └─ CteRefExec 4
-│                 │        │  └─ ShuffleExchangeExec: Hash([__subquery_38], 16)
-│                 │        │     └─ ProjectExec
-│                 │        │        └─ CteRefExec 5
-│                 │        └─ ShuffleExchangeExec: Broadcast
-│                 │           └─ LimitExec: skip=0, fetch=1
-│                 │              └─ ShuffleExchangeExec: Single
-│                 │                 └─ LimitExec: skip=0, fetch=1
-│                 │                    └─ ProjectExec
-│                 │                       └─ FilterExec
-│                 │                          └─ CteRefExec 5
-│                 └─ ShuffleExchangeExec: Broadcast
-│                    └─ LimitExec: skip=0, fetch=1
-│                       └─ ShuffleExchangeExec: Single
-│                          └─ LimitExec: skip=0, fetch=1
-│                             └─ ProjectExec
-│                                └─ CteRefExec 5
+│              └─ FilterExec
+│                 └─ CteRefExec 5
 ├─ SharedCteExec 7:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ CteRefExec 6
+│              └─ ProjectExec
+│                 └─ FilterExec
+│                    └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│                       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│                          └─ LimitExec: skip=0, fetch=2
+│                             └─ ShuffleExchangeExec: Single
+│                                └─ LimitExec: skip=0, fetch=2
+│                                   └─ HashAggExec (Final): keys=[__subquery_53], aggs=[]
+│                                      └─ ShuffleExchangeExec: Hash([__subquery_53], 16)
+│                                         └─ HashAggExec (Partial): keys=[__subquery_53], aggs=[]
+│                                            └─ ProjectExec
+│                                               └─ HashJoinExec (LeftAnti): on=[], build=right
+│                                                  ├─ CteRefExec 5
+│                                                  └─ ShuffleExchangeExec: Broadcast
+│                                                     └─ ProjectExec
+│                                                        └─ CteRefExec 6
+├─ SharedCteExec 8:
 │  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ HashJoinExec (LeftSemi): on=[], build=right
-│     │  ├─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
-│     │  └─ ShuffleExchangeExec: Broadcast
-│     │     └─ ProjectExec
-│     │        └─ CteRefExec 6
+│     ├─ WithCtesExec
+│     │  ├─ SharedCteExec 9:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: store projection=[s_county, s_state]
+│     │  ├─ SharedCteExec 10:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  ├─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_19], build=right
+│     │  │     │        │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_17], build=right
+│     │  │     │        │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_6 = __subquery_15], build=right
+│     │  │     │        │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_13], build=right
+│     │  │     │        │  │  │  │  │  │  ├─ HashJoinExec (LeftMark): on=[__subquery_5 = __subquery_10, __subquery_6 = __subquery_11], build=right
+│     │  │     │        │  │  │  │  │  │  │  ├─ ShuffleExchangeExec: Hash([__subquery_5], 16)
+│     │  │     │        │  │  │  │  │  │  │  │  └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │  │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_county, ca_state]
+│     │  │     │        │  │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_10], 16)
+│     │  │     │        │  │  │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  │  └─ ShuffleExchangeExec: Hash([__subquery_13], 16)
+│     │  │     │        │  │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │  │        └─ FilterExec
+│     │  │     │        │  │  │  │  │  │           └─ CteRefExec 9
+│     │  │     │        │  │  │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │  │        └─ FilterExec
+│     │  │     │        │  │  │  │  │           └─ CteRefExec 9
+│     │  │     │        │  │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │  │     └─ ProjectExec
+│     │  │     │        │  │  │        └─ CteRefExec 9
+│     │  │     │        │  │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │  │     └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │  │        └─ ShuffleExchangeExec: Single
+│     │  │     │        │  │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │  │              └─ ProjectExec
+│     │  │     │        │  │                 └─ FilterExec
+│     │  │     │        │  │                    └─ CteRefExec 9
+│     │  │     │        │  └─ ShuffleExchangeExec: Broadcast
+│     │  │     │        │     └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │        └─ ShuffleExchangeExec: Single
+│     │  │     │        │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │        │              └─ ProjectExec
+│     │  │     │        │                 └─ FilterExec
+│     │  │     │        │                    └─ ProjectExec
+│     │  │     │        │                       └─ CteRefExec 9
+│     │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │              └─ ShuffleExchangeExec: Single
+│     │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │  │     │                    └─ ProjectExec
+│     │  │     │                       └─ FilterExec
+│     │  │     │                          └─ ProjectExec
+│     │  │     │                             └─ CteRefExec 9
+│     │  │     └─ ShuffleExchangeExec: Broadcast
+│     │  │        └─ LimitExec: skip=0, fetch=1
+│     │  │           └─ ShuffleExchangeExec: Single
+│     │  │              └─ LimitExec: skip=0, fetch=1
+│     │  │                 └─ ProjectExec
+│     │  │                    └─ CteRefExec 9
+│     │  ├─ SharedCteExec 11:
+│     │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │  │     ├─ ProjectExec
+│     │  │     │  └─ FilterExec
+│     │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_1 = __subquery_28], build=right
+│     │  │     │        │  ├─ ProjectExec
+│     │  │     │        │  │  └─ CteRefExec 1
+│     │  │     │        │  └─ ShuffleExchangeExec: Hash([__subquery_28], 16)
+│     │  │     │        │     └─ ProjectExec
+│     │  │     │        │        └─ CteRefExec 10
+│     │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │  │     │              └─ ShuffleExchangeExec: Single
+│     │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │  │     │                    └─ ProjectExec
+│     │  │     │                       └─ FilterExec
+│     │  │     │                          └─ CteRefExec 10
+│     │  │     └─ ShuffleExchangeExec: Broadcast
+│     │  │        └─ LimitExec: skip=0, fetch=1
+│     │  │           └─ ShuffleExchangeExec: Single
+│     │  │              └─ LimitExec: skip=0, fetch=1
+│     │  │                 └─ ProjectExec
+│     │  │                    └─ CteRefExec 10
+│     │  ├─ SharedCteExec 12:
+│     │  │  └─ ProjectExec
+│     │  │     └─ MorselScanExec: date_dim projection=[d_date_sk]
+│     │  └─ Body:
+│     │     └─ LimitExec: skip=0, fetch=1
+│     │        └─ ShuffleExchangeExec: Single
+│     │           └─ LimitExec: skip=0, fetch=1
+│     │              └─ ProjectExec
+│     │                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │                    ├─ ProjectExec
+│     │                    │  └─ FilterExec
+│     │                    │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │                    │        ├─ HashJoinExec (LeftMark): on=[__subquery_3 = __subquery_38], build=right
+│     │                    │        │  ├─ ShuffleExchangeExec: Hash([__subquery_3], 16)
+│     │                    │        │  │  └─ HashJoinExec (LeftSemi): on=[], build=right
+│     │                    │        │  │     ├─ ProjectExec
+│     │                    │        │  │     │  └─ FilterExec
+│     │                    │        │  │     │     └─ HashJoinExec (LeftMark): on=[], build=right
+│     │                    │        │  │     │        ├─ HashJoinExec (LeftMark): on=[__subquery_2 = __subquery_33], build=right
+│     │                    │        │  │     │        │  ├─ ProjectExec
+│     │                    │        │  │     │        │  │  └─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk]
+│     │                    │        │  │     │        │  └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │     │        │     └─ ProjectExec
+│     │                    │        │  │     │        │        └─ CteRefExec 11
+│     │                    │        │  │     │        └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │     │           └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │     │              └─ ShuffleExchangeExec: Single
+│     │                    │        │  │     │                 └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │     │                    └─ ProjectExec
+│     │                    │        │  │     │                       └─ FilterExec
+│     │                    │        │  │     │                          └─ CteRefExec 11
+│     │                    │        │  │     └─ ShuffleExchangeExec: Broadcast
+│     │                    │        │  │        └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │           └─ ShuffleExchangeExec: Single
+│     │                    │        │  │              └─ LimitExec: skip=0, fetch=1
+│     │                    │        │  │                 └─ ProjectExec
+│     │                    │        │  │                    └─ CteRefExec 11
+│     │                    │        │  └─ ShuffleExchangeExec: Hash([__subquery_38], 16)
+│     │                    │        │     └─ ProjectExec
+│     │                    │        │        └─ CteRefExec 12
+│     │                    │        └─ ShuffleExchangeExec: Broadcast
+│     │                    │           └─ LimitExec: skip=0, fetch=1
+│     │                    │              └─ ShuffleExchangeExec: Single
+│     │                    │                 └─ LimitExec: skip=0, fetch=1
+│     │                    │                    └─ ProjectExec
+│     │                    │                       └─ FilterExec
+│     │                    │                          └─ CteRefExec 12
+│     │                    └─ ShuffleExchangeExec: Broadcast
+│     │                       └─ LimitExec: skip=0, fetch=1
+│     │                          └─ ShuffleExchangeExec: Single
+│     │                             └─ LimitExec: skip=0, fetch=1
+│     │                                └─ ProjectExec
+│     │                                   └─ CteRefExec 12
 │     └─ ShuffleExchangeExec: Broadcast
-│        └─ ProjectExec
-│           └─ CteRefExec 6
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ ShuffleExchangeExec: Single
+│              └─ LimitExec: skip=0, fetch=1
+│                 └─ UnionExec
+│                    ├─ CteRefExec 4
+│                    └─ CteRefExec 7
+├─ SharedCteExec 13:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ HashJoinExec (LeftAnti): on=[], build=right
+│              │  ├─ ValuesExec: 1 rows
+│              │  └─ ShuffleExchangeExec: Broadcast
+│              │     └─ ProjectExec
+│              │        └─ CteRefExec 4
+│              └─ HashJoinExec (LeftSemi): on=[], build=right
+│                 ├─ CteRefExec 8
+│                 └─ ShuffleExchangeExec: Broadcast
+│                    └─ ProjectExec
+│                       └─ CteRefExec 4
+├─ SharedCteExec 14:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=1
+│           └─ UnionExec
+│              ├─ HashJoinExec (LeftAnti): on=[], build=right
+│              │  ├─ ValuesExec: 1 rows
+│              │  └─ ShuffleExchangeExec: Broadcast
+│              │     └─ ProjectExec
+│              │        └─ CteRefExec 7
+│              └─ HashJoinExec (LeftSemi): on=[], build=right
+│                 ├─ CteRefExec 8
+│                 └─ ShuffleExchangeExec: Broadcast
+│                    └─ ProjectExec
+│                       └─ CteRefExec 7
 └─ Body:
    └─ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, segment_base ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
@@ -9108,53 +9340,45 @@ WithCtesExec
                         └─ HashAggExec (Final): keys=[c_customer_sk], aggs=[SUM(ss_ext_sales_price)]
                            └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
                               └─ HashAggExec (Partial): keys=[c_customer_sk], aggs=[SUM(ss_ext_sales_price)]
-                                 └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_44 AND __subquery_46), pruned_cols=(0+2), build=right
+                                 └─ RangeJoinExec (Cross): on=[], filter=(d_month_seq BETWEEN __subquery_51 AND __subquery_59), pruned_cols=(0+2), build=right
                                     ├─ HashJoinExec (Cross): on=[], build=right
                                     │  ├─ ProjectExec
                                     │  │  └─ HashJoinExec (Single): on=[], build=right
                                     │  │     ├─ ProjectExec
-                                    │  │     │  └─ CteRefExec 6
+                                    │  │     │  └─ CteRefExec 13
                                     │  │     └─ ShuffleExchangeExec: Broadcast
-                                    │  │        └─ LimitExec: skip=0, fetch=2
-                                    │  │           └─ ShuffleExchangeExec: Single
-                                    │  │              └─ LimitExec: skip=0, fetch=2
-                                    │  │                 └─ ProjectExec
-                                    │  │                    └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │  │                       ├─ HashAggExec (Final): keys=[d_month_seq + 1], aggs=[]
-                                    │  │                       │  └─ ShuffleExchangeExec: Hash([d_month_seq + 1], 16)
-                                    │  │                       │     └─ HashAggExec (Partial): keys=[d_month_seq + 1], aggs=[]
-                                    │  │                       │        └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │  │                       │           ├─ ProjectExec
-                                    │  │                       │           │  └─ CteRefExec 7
-                                    │  │                       │           └─ ShuffleExchangeExec: Broadcast
-                                    │  │                       │              └─ ProjectExec
-                                    │  │                       │                 └─ CteRefExec 6
-                                    │  │                       └─ ShuffleExchangeExec: Broadcast
-                                    │  │                          └─ ProjectExec
-                                    │  │                             └─ CteRefExec 6
+                                    │  │        └─ ProjectExec
+                                    │  │           └─ LimitExec: skip=0, fetch=2
+                                    │  │              └─ ShuffleExchangeExec: Single
+                                    │  │                 └─ LimitExec: skip=0, fetch=2
+                                    │  │                    └─ HashAggExec (Final): keys=[__subquery_63], aggs=[]
+                                    │  │                       └─ ShuffleExchangeExec: Hash([__subquery_63], 16)
+                                    │  │                          └─ HashAggExec (Partial): keys=[__subquery_63], aggs=[]
+                                    │  │                             └─ ProjectExec
+                                    │  │                                └─ HashJoinExec (LeftSemi): on=[], build=right
+                                    │  │                                   ├─ CteRefExec 2
+                                    │  │                                   └─ ShuffleExchangeExec: Broadcast
+                                    │  │                                      └─ ProjectExec
+                                    │  │                                         └─ CteRefExec 13
                                     │  └─ ShuffleExchangeExec: Broadcast
                                     │     └─ ProjectExec
                                     │        └─ HashJoinExec (Single): on=[], build=right
                                     │           ├─ ProjectExec
-                                    │           │  └─ CteRefExec 6
+                                    │           │  └─ CteRefExec 14
                                     │           └─ ShuffleExchangeExec: Broadcast
-                                    │              └─ LimitExec: skip=0, fetch=2
-                                    │                 └─ ShuffleExchangeExec: Single
-                                    │                    └─ LimitExec: skip=0, fetch=2
-                                    │                       └─ ProjectExec
-                                    │                          └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │                             ├─ HashAggExec (Final): keys=[d_month_seq + 3], aggs=[]
-                                    │                             │  └─ ShuffleExchangeExec: Hash([d_month_seq + 3], 16)
-                                    │                             │     └─ HashAggExec (Partial): keys=[d_month_seq + 3], aggs=[]
-                                    │                             │        └─ HashJoinExec (LeftSemi): on=[], build=right
-                                    │                             │           ├─ ProjectExec
-                                    │                             │           │  └─ CteRefExec 7
-                                    │                             │           └─ ShuffleExchangeExec: Broadcast
-                                    │                             │              └─ ProjectExec
-                                    │                             │                 └─ CteRefExec 6
-                                    │                             └─ ShuffleExchangeExec: Broadcast
-                                    │                                └─ ProjectExec
-                                    │                                   └─ CteRefExec 6
+                                    │              └─ ProjectExec
+                                    │                 └─ LimitExec: skip=0, fetch=2
+                                    │                    └─ ShuffleExchangeExec: Single
+                                    │                       └─ LimitExec: skip=0, fetch=2
+                                    │                          └─ HashAggExec (Final): keys=[__subquery_67], aggs=[]
+                                    │                             └─ ShuffleExchangeExec: Hash([__subquery_67], 16)
+                                    │                                └─ HashAggExec (Partial): keys=[__subquery_67], aggs=[]
+                                    │                                   └─ ProjectExec
+                                    │                                      └─ HashJoinExec (LeftSemi): on=[], build=right
+                                    │                                         ├─ CteRefExec 5
+                                    │                                         └─ ShuffleExchangeExec: Broadcast
+                                    │                                            └─ ProjectExec
+                                    │                                               └─ CteRefExec 14
                                     └─ ShuffleExchangeExec: Broadcast
                                        └─ HashJoinExec (Inner): on=[d_date_sk = ss_sold_date_sk], pruned_cols=(1+2), build=right
                                           ├─ MorselScanExec: date_dim projection=[d_date_sk, d_month_seq]
@@ -9715,80 +9939,131 @@ LIMIT 100
 ---- physical plan, workers=1
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 2:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ LimitExec: skip=0, fetch=1
-│     │  └─ ProjectExec
-│     │     └─ HashJoinExec (LeftSemi): on=[], build=right
-│     │        ├─ ProjectExec
-│     │        │  └─ FilterExec
-│     │        │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
-│     │        │        │  ├─ ProjectExec
-│     │        │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
-│     │        │        │  └─ ProjectExec
-│     │        │        │     └─ CteRefExec 1
-│     │        │        └─ LimitExec: skip=0, fetch=1
-│     │        │           └─ ProjectExec
-│     │        │              └─ FilterExec
-│     │        │                 └─ CteRefExec 1
-│     │        └─ LimitExec: skip=0, fetch=1
-│     │           └─ ProjectExec
-│     │              └─ CteRefExec 1
-│     └─ LimitExec: skip=0, fetch=1
-│        └─ MorselScanExec: date_dim projection=[], limit=1
+│  └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+│     └─ CteRefExec 1
 ├─ SharedCteExec 3:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
-├─ SharedCteExec 4:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ LimitExec: skip=0, fetch=1
-│     │  └─ ProjectExec
-│     │     └─ HashJoinExec (LeftSemi): on=[], build=right
-│     │        ├─ ProjectExec
-│     │        │  └─ FilterExec
-│     │        │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_11 = __subquery_14], build=right
-│     │        │        │  ├─ ProjectExec
-│     │        │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
-│     │        │        │  └─ ProjectExec
-│     │        │        │     └─ CteRefExec 3
-│     │        │        └─ LimitExec: skip=0, fetch=1
-│     │        │           └─ ProjectExec
-│     │        │              └─ FilterExec
-│     │        │                 └─ CteRefExec 3
-│     │        └─ LimitExec: skip=0, fetch=1
-│     │           └─ ProjectExec
-│     │              └─ CteRefExec 3
-│     └─ LimitExec: skip=0, fetch=1
-│        └─ MorselScanExec: date_dim projection=[], limit=1
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ ProjectExec
+│        │  └─ FilterExec
+│        │     └─ CteRefExec 2
+│        └─ HashJoinExec (LeftSemi): on=[], build=right
+│           ├─ WithCtesExec
+│           │  ├─ SharedCteExec 4:
+│           │  │  └─ ProjectExec
+│           │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│           │  └─ Body:
+│           │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        ├─ LimitExec: skip=0, fetch=1
+│           │        │  └─ ProjectExec
+│           │        │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        │        ├─ ProjectExec
+│           │        │        │  └─ FilterExec
+│           │        │        │     └─ HashJoinExec (LeftMark): on=[], build=right
+│           │        │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
+│           │        │        │        │  ├─ ProjectExec
+│           │        │        │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
+│           │        │        │        │  └─ ProjectExec
+│           │        │        │        │     └─ CteRefExec 4
+│           │        │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │        │           └─ ProjectExec
+│           │        │        │              └─ FilterExec
+│           │        │        │                 └─ CteRefExec 4
+│           │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │           └─ ProjectExec
+│           │        │              └─ CteRefExec 4
+│           │        └─ LimitExec: skip=0, fetch=1
+│           │           └─ MorselScanExec: date_dim projection=[], limit=1
+│           └─ ProjectExec
+│              └─ FilterExec
+│                 └─ CteRefExec 2
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 6:
-│  └─ HashJoinExec (LeftSemi): on=[], build=right
-│     ├─ LimitExec: skip=0, fetch=1
-│     │  └─ ProjectExec
-│     │     └─ HashJoinExec (LeftSemi): on=[], build=right
-│     │        ├─ ProjectExec
-│     │        │  └─ FilterExec
-│     │        │     └─ HashJoinExec (LeftMark): on=[], build=right
-│     │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_22 = __subquery_25], build=right
-│     │        │        │  ├─ ProjectExec
-│     │        │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
-│     │        │        │  └─ ProjectExec
-│     │        │        │     └─ CteRefExec 5
-│     │        │        └─ LimitExec: skip=0, fetch=1
-│     │        │           └─ ProjectExec
-│     │        │              └─ FilterExec
-│     │        │                 └─ CteRefExec 5
-│     │        └─ LimitExec: skip=0, fetch=1
-│     │           └─ ProjectExec
-│     │              └─ CteRefExec 5
-│     └─ LimitExec: skip=0, fetch=1
-│        └─ MorselScanExec: date_dim projection=[], limit=1
+│  └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+│     └─ CteRefExec 5
+├─ SharedCteExec 7:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ ProjectExec
+│        │  └─ FilterExec
+│        │     └─ CteRefExec 6
+│        └─ HashJoinExec (LeftSemi): on=[], build=right
+│           ├─ WithCtesExec
+│           │  ├─ SharedCteExec 8:
+│           │  │  └─ ProjectExec
+│           │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│           │  └─ Body:
+│           │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        ├─ LimitExec: skip=0, fetch=1
+│           │        │  └─ ProjectExec
+│           │        │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        │        ├─ ProjectExec
+│           │        │        │  └─ FilterExec
+│           │        │        │     └─ HashJoinExec (LeftMark): on=[], build=right
+│           │        │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_16 = __subquery_19], build=right
+│           │        │        │        │  ├─ ProjectExec
+│           │        │        │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
+│           │        │        │        │  └─ ProjectExec
+│           │        │        │        │     └─ CteRefExec 8
+│           │        │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │        │           └─ ProjectExec
+│           │        │        │              └─ FilterExec
+│           │        │        │                 └─ CteRefExec 8
+│           │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │           └─ ProjectExec
+│           │        │              └─ CteRefExec 8
+│           │        └─ LimitExec: skip=0, fetch=1
+│           │           └─ MorselScanExec: date_dim projection=[], limit=1
+│           └─ ProjectExec
+│              └─ FilterExec
+│                 └─ CteRefExec 6
+├─ SharedCteExec 9:
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
+├─ SharedCteExec 10:
+│  └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+│     └─ CteRefExec 9
+├─ SharedCteExec 11:
+│  └─ LimitExec: skip=0, fetch=1
+│     └─ UnionExec
+│        ├─ ProjectExec
+│        │  └─ FilterExec
+│        │     └─ CteRefExec 10
+│        └─ HashJoinExec (LeftSemi): on=[], build=right
+│           ├─ WithCtesExec
+│           │  ├─ SharedCteExec 12:
+│           │  │  └─ ProjectExec
+│           │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│           │  └─ Body:
+│           │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        ├─ LimitExec: skip=0, fetch=1
+│           │        │  └─ ProjectExec
+│           │        │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│           │        │        ├─ ProjectExec
+│           │        │        │  └─ FilterExec
+│           │        │        │     └─ HashJoinExec (LeftMark): on=[], build=right
+│           │        │        │        ├─ HashJoinExec (LeftMark): on=[__subquery_32 = __subquery_35], build=right
+│           │        │        │        │  ├─ ProjectExec
+│           │        │        │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
+│           │        │        │        │  └─ ProjectExec
+│           │        │        │        │     └─ CteRefExec 12
+│           │        │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │        │           └─ ProjectExec
+│           │        │        │              └─ FilterExec
+│           │        │        │                 └─ CteRefExec 12
+│           │        │        └─ LimitExec: skip=0, fetch=1
+│           │        │           └─ ProjectExec
+│           │        │              └─ CteRefExec 12
+│           │        └─ LimitExec: skip=0, fetch=1
+│           │           └─ MorselScanExec: date_dim projection=[], limit=1
+│           └─ ProjectExec
+│              └─ FilterExec
+│                 └─ CteRefExec 10
 └─ Body:
    └─ TopNExec: fetch=100, [item_id ASC NULLS FIRST, ss_item_rev ASC NULLS FIRST]
       └─ ProjectExec
@@ -9801,12 +10076,12 @@ WithCtesExec
                │        └─ HashAggExec (Partial): keys=[ss_item_sk], aggs=[SUM(ss_ext_sales_price)]
                │           └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                │              ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price]
-               │              └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_10], pruned_cols=(1+0), build=right
+               │              └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_15], pruned_cols=(1+0), build=right
                │                 ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                │                 └─ ProjectExec
                │                    └─ HashJoinExec (LeftSemi): on=[], build=right
                │                       ├─ HashJoinExec (LeftSemi): on=[], build=right
-               │                       │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_9], pruned_cols=(1+0), build=right
+               │                       │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_14], pruned_cols=(1+0), build=right
                │                       │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                │                       │  │  └─ HashJoinExec (Single): on=[], build=right
                │                       │  │     ├─ EmptyRelationExec: one_row=true
@@ -9815,11 +10090,11 @@ WithCtesExec
                │                       │  │           └─ HashJoinExec (LeftSemi): on=[], build=right
                │                       │  │              ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                │                       │  │              └─ ProjectExec
-               │                       │  │                 └─ CteRefExec 2
+               │                       │  │                 └─ CteRefExec 3
                │                       │  └─ ProjectExec
-               │                       │     └─ CteRefExec 2
+               │                       │     └─ CteRefExec 3
                │                       └─ ProjectExec
-               │                          └─ CteRefExec 2
+               │                          └─ CteRefExec 3
                └─ HashJoinExec (Inner): on=[item_id = item_id], pruned_cols=(2+1), build=right
                   ├─ ProjectExec
                   │  └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(cs_ext_sales_price)]
@@ -9828,12 +10103,12 @@ WithCtesExec
                   │        └─ HashAggExec (Partial): keys=[cs_item_sk], aggs=[SUM(cs_ext_sales_price)]
                   │           └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                   │              ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price]
-                  │              └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_21], pruned_cols=(1+0), build=right
+                  │              └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_31], pruned_cols=(1+0), build=right
                   │                 ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                   │                 └─ ProjectExec
                   │                    └─ HashJoinExec (LeftSemi): on=[], build=right
                   │                       ├─ HashJoinExec (LeftSemi): on=[], build=right
-                  │                       │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_20], pruned_cols=(1+0), build=right
+                  │                       │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_30], pruned_cols=(1+0), build=right
                   │                       │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                   │                       │  │  └─ HashJoinExec (Single): on=[], build=right
                   │                       │  │     ├─ EmptyRelationExec: one_row=true
@@ -9842,11 +10117,11 @@ WithCtesExec
                   │                       │  │           └─ HashJoinExec (LeftSemi): on=[], build=right
                   │                       │  │              ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                   │                       │  │              └─ ProjectExec
-                  │                       │  │                 └─ CteRefExec 4
+                  │                       │  │                 └─ CteRefExec 7
                   │                       │  └─ ProjectExec
-                  │                       │     └─ CteRefExec 4
+                  │                       │     └─ CteRefExec 7
                   │                       └─ ProjectExec
-                  │                          └─ CteRefExec 4
+                  │                          └─ CteRefExec 7
                   └─ ProjectExec
                      └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(ws_ext_sales_price)]
                         └─ HashJoinExec (Inner): on=[i_item_sk = ws_item_sk], pruned_cols=(1+1), build=right
@@ -9854,12 +10129,12 @@ WithCtesExec
                            └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[SUM(ws_ext_sales_price)]
                               └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                                  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price]
-                                 └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_32], pruned_cols=(1+0), build=right
+                                 └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_47], pruned_cols=(1+0), build=right
                                     ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                                     └─ ProjectExec
                                        └─ HashJoinExec (LeftSemi): on=[], build=right
                                           ├─ HashJoinExec (LeftSemi): on=[], build=right
-                                          │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_31], pruned_cols=(1+0), build=right
+                                          │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_46], pruned_cols=(1+0), build=right
                                           │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                                           │  │  └─ HashJoinExec (Single): on=[], build=right
                                           │  │     ├─ EmptyRelationExec: one_row=true
@@ -9868,127 +10143,199 @@ WithCtesExec
                                           │  │           └─ HashJoinExec (LeftSemi): on=[], build=right
                                           │  │              ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                                           │  │              └─ ProjectExec
-                                          │  │                 └─ CteRefExec 6
+                                          │  │                 └─ CteRefExec 11
                                           │  └─ ProjectExec
-                                          │     └─ CteRefExec 6
+                                          │     └─ CteRefExec 11
                                           └─ ProjectExec
-                                             └─ CteRefExec 6
+                                             └─ CteRefExec 11
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 2:
-│  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 1
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 1
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 1
-│        └─ ShuffleExchangeExec: Broadcast
-│           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 1
 ├─ SharedCteExec 3:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
-├─ SharedCteExec 4:
 │  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_11 = __subquery_14], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 3
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 3
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 3
-│        └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
 │           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 2
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 4:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 4
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 4
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 4
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 2
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 6:
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 5
+├─ SharedCteExec 7:
 │  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_22 = __subquery_25], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 5
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 5
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 5
-│        └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
 │           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 6
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 8:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_16 = __subquery_19], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 8
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 8
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 8
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 6
+├─ SharedCteExec 9:
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
+├─ SharedCteExec 10:
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 9
+├─ SharedCteExec 11:
+│  └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
+│           └─ LimitExec: skip=0, fetch=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 10
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 12:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_32 = __subquery_35], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 12
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 12
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 12
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 10
 └─ Body:
    └─ TopNExec: fetch=100, [item_id ASC NULLS FIRST, ss_item_rev ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
@@ -10006,13 +10353,13 @@ WithCtesExec
                      │                 └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                      │                    ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price]
                      │                    └─ ShuffleExchangeExec: Broadcast
-                     │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_10], pruned_cols=(1+0), build=right
+                     │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_15], pruned_cols=(1+0), build=right
                      │                          ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                      │                          └─ ShuffleExchangeExec: Broadcast
                      │                             └─ ProjectExec
                      │                                └─ HashJoinExec (LeftSemi): on=[], build=right
                      │                                   ├─ HashJoinExec (LeftSemi): on=[], build=right
-                     │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_9], pruned_cols=(1+0), build=right
+                     │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_14], pruned_cols=(1+0), build=right
                      │                                   │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                      │                                   │  │  └─ ShuffleExchangeExec: Broadcast
                      │                                   │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10025,11 +10372,11 @@ WithCtesExec
                      │                                   │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                      │                                   │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                      │                                   │  │                          └─ ProjectExec
-                     │                                   │  │                             └─ CteRefExec 2
+                     │                                   │  │                             └─ CteRefExec 3
                      │                                   │  └─ ProjectExec
-                     │                                   │     └─ CteRefExec 2
+                     │                                   │     └─ CteRefExec 3
                      │                                   └─ ProjectExec
-                     │                                      └─ CteRefExec 2
+                     │                                      └─ CteRefExec 3
                      └─ HashJoinExec (Inner): on=[item_id = item_id], pruned_cols=(2+1), build=right
                         ├─ ProjectExec
                         │  └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(cs_ext_sales_price)]
@@ -10041,13 +10388,13 @@ WithCtesExec
                         │                 └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                         │                    ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price]
                         │                    └─ ShuffleExchangeExec: Broadcast
-                        │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_21], pruned_cols=(1+0), build=right
+                        │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_31], pruned_cols=(1+0), build=right
                         │                          ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                         │                          └─ ShuffleExchangeExec: Broadcast
                         │                             └─ ProjectExec
                         │                                └─ HashJoinExec (LeftSemi): on=[], build=right
                         │                                   ├─ HashJoinExec (LeftSemi): on=[], build=right
-                        │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_20], pruned_cols=(1+0), build=right
+                        │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_30], pruned_cols=(1+0), build=right
                         │                                   │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                         │                                   │  │  └─ ShuffleExchangeExec: Broadcast
                         │                                   │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10060,11 +10407,11 @@ WithCtesExec
                         │                                   │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                         │                                   │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                         │                                   │  │                          └─ ProjectExec
-                        │                                   │  │                             └─ CteRefExec 4
+                        │                                   │  │                             └─ CteRefExec 7
                         │                                   │  └─ ProjectExec
-                        │                                   │     └─ CteRefExec 4
+                        │                                   │     └─ CteRefExec 7
                         │                                   └─ ProjectExec
-                        │                                      └─ CteRefExec 4
+                        │                                      └─ CteRefExec 7
                         └─ ProjectExec
                            └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(ws_ext_sales_price)]
                               └─ ShuffleExchangeExec: Hash([i_item_id], 4)
@@ -10075,13 +10422,13 @@ WithCtesExec
                                           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                                              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price]
                                              └─ ShuffleExchangeExec: Broadcast
-                                                └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_32], pruned_cols=(1+0), build=right
+                                                └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_47], pruned_cols=(1+0), build=right
                                                    ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                                                    └─ ShuffleExchangeExec: Broadcast
                                                       └─ ProjectExec
                                                          └─ HashJoinExec (LeftSemi): on=[], build=right
                                                             ├─ HashJoinExec (LeftSemi): on=[], build=right
-                                                            │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_31], pruned_cols=(1+0), build=right
+                                                            │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_46], pruned_cols=(1+0), build=right
                                                             │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                                                             │  │  └─ ShuffleExchangeExec: Broadcast
                                                             │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10094,127 +10441,199 @@ WithCtesExec
                                                             │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                                                             │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                                                             │  │                          └─ ProjectExec
-                                                            │  │                             └─ CteRefExec 6
+                                                            │  │                             └─ CteRefExec 11
                                                             │  └─ ProjectExec
-                                                            │     └─ CteRefExec 6
+                                                            │     └─ CteRefExec 11
                                                             └─ ProjectExec
-                                                               └─ CteRefExec 6
+                                                               └─ CteRefExec 11
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 2:
-│  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 1
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 1
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 1
-│        └─ ShuffleExchangeExec: Broadcast
-│           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 1
 ├─ SharedCteExec 3:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
-├─ SharedCteExec 4:
 │  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_11 = __subquery_14], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 3
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 3
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 3
-│        └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
 │           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 2
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 4:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_0 = __subquery_3], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: store_sales projection=[ss_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 4
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 4
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 4
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 2
 ├─ SharedCteExec 5:
-│  └─ ProjectExec
-│     └─ MorselScanExec: item projection=[i_item_sk]
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
 ├─ SharedCteExec 6:
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 5
+├─ SharedCteExec 7:
 │  └─ ShuffleExchangeExec: Broadcast
-│     └─ HashJoinExec (LeftSemi): on=[], build=right
-│        ├─ LimitExec: skip=0, fetch=1
-│        │  └─ ShuffleExchangeExec: Single
-│        │     └─ LimitExec: skip=0, fetch=1
-│        │        └─ ProjectExec
-│        │           └─ HashJoinExec (LeftSemi): on=[], build=right
-│        │              ├─ ProjectExec
-│        │              │  └─ FilterExec
-│        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
-│        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_22 = __subquery_25], build=right
-│        │              │        │  ├─ ProjectExec
-│        │              │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
-│        │              │        │  └─ ShuffleExchangeExec: Broadcast
-│        │              │        │     └─ ProjectExec
-│        │              │        │        └─ CteRefExec 5
-│        │              │        └─ ShuffleExchangeExec: Broadcast
-│        │              │           └─ LimitExec: skip=0, fetch=1
-│        │              │              └─ ShuffleExchangeExec: Single
-│        │              │                 └─ LimitExec: skip=0, fetch=1
-│        │              │                    └─ ProjectExec
-│        │              │                       └─ FilterExec
-│        │              │                          └─ CteRefExec 5
-│        │              └─ ShuffleExchangeExec: Broadcast
-│        │                 └─ LimitExec: skip=0, fetch=1
-│        │                    └─ ShuffleExchangeExec: Single
-│        │                       └─ LimitExec: skip=0, fetch=1
-│        │                          └─ ProjectExec
-│        │                             └─ CteRefExec 5
-│        └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
 │           └─ LimitExec: skip=0, fetch=1
-│              └─ ShuffleExchangeExec: Single
-│                 └─ LimitExec: skip=0, fetch=1
-│                    └─ MorselScanExec: date_dim projection=[], limit=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 6
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 8:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_16 = __subquery_19], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: catalog_sales projection=[cs_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 8
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 8
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 8
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 6
+├─ SharedCteExec 9:
+│  └─ LimitExec: skip=0, fetch=2
+│     └─ ShuffleExchangeExec: Single
+│        └─ LimitExec: skip=0, fetch=2
+│           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
+├─ SharedCteExec 10:
+│  └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+│     └─ ShuffleExchangeExec: Single
+│        └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+│           └─ CteRefExec 9
+├─ SharedCteExec 11:
+│  └─ ShuffleExchangeExec: Broadcast
+│     └─ LimitExec: skip=0, fetch=1
+│        └─ ShuffleExchangeExec: Single
+│           └─ LimitExec: skip=0, fetch=1
+│              └─ UnionExec
+│                 ├─ ProjectExec
+│                 │  └─ FilterExec
+│                 │     └─ CteRefExec 10
+│                 └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    ├─ WithCtesExec
+│                    │  ├─ SharedCteExec 12:
+│                    │  │  └─ ProjectExec
+│                    │  │     └─ MorselScanExec: item projection=[i_item_sk]
+│                    │  └─ Body:
+│                    │     └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        ├─ LimitExec: skip=0, fetch=1
+│                    │        │  └─ ShuffleExchangeExec: Single
+│                    │        │     └─ LimitExec: skip=0, fetch=1
+│                    │        │        └─ ProjectExec
+│                    │        │           └─ HashJoinExec (LeftSemi): on=[], build=right
+│                    │        │              ├─ ProjectExec
+│                    │        │              │  └─ FilterExec
+│                    │        │              │     └─ HashJoinExec (LeftMark): on=[], build=right
+│                    │        │              │        ├─ HashJoinExec (LeftMark): on=[__subquery_32 = __subquery_35], build=right
+│                    │        │              │        │  ├─ ProjectExec
+│                    │        │              │        │  │  └─ MorselScanExec: web_sales projection=[ws_item_sk]
+│                    │        │              │        │  └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │        │     └─ ProjectExec
+│                    │        │              │        │        └─ CteRefExec 12
+│                    │        │              │        └─ ShuffleExchangeExec: Broadcast
+│                    │        │              │           └─ LimitExec: skip=0, fetch=1
+│                    │        │              │              └─ ShuffleExchangeExec: Single
+│                    │        │              │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │              │                    └─ ProjectExec
+│                    │        │              │                       └─ FilterExec
+│                    │        │              │                          └─ CteRefExec 12
+│                    │        │              └─ ShuffleExchangeExec: Broadcast
+│                    │        │                 └─ LimitExec: skip=0, fetch=1
+│                    │        │                    └─ ShuffleExchangeExec: Single
+│                    │        │                       └─ LimitExec: skip=0, fetch=1
+│                    │        │                          └─ ProjectExec
+│                    │        │                             └─ CteRefExec 12
+│                    │        └─ ShuffleExchangeExec: Broadcast
+│                    │           └─ LimitExec: skip=0, fetch=1
+│                    │              └─ ShuffleExchangeExec: Single
+│                    │                 └─ LimitExec: skip=0, fetch=1
+│                    │                    └─ MorselScanExec: date_dim projection=[], limit=1
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ ProjectExec
+│                          └─ FilterExec
+│                             └─ CteRefExec 10
 └─ Body:
    └─ TopNExec: fetch=100, [item_id ASC NULLS FIRST, ss_item_rev ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
@@ -10232,13 +10651,13 @@ WithCtesExec
                      │                 └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                      │                    ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price]
                      │                    └─ ShuffleExchangeExec: Broadcast
-                     │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_10], pruned_cols=(1+0), build=right
+                     │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_15], pruned_cols=(1+0), build=right
                      │                          ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                      │                          └─ ShuffleExchangeExec: Broadcast
                      │                             └─ ProjectExec
                      │                                └─ HashJoinExec (LeftSemi): on=[], build=right
                      │                                   ├─ HashJoinExec (LeftSemi): on=[], build=right
-                     │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_9], pruned_cols=(1+0), build=right
+                     │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_14], pruned_cols=(1+0), build=right
                      │                                   │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                      │                                   │  │  └─ ShuffleExchangeExec: Broadcast
                      │                                   │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10251,11 +10670,11 @@ WithCtesExec
                      │                                   │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                      │                                   │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                      │                                   │  │                          └─ ProjectExec
-                     │                                   │  │                             └─ CteRefExec 2
+                     │                                   │  │                             └─ CteRefExec 3
                      │                                   │  └─ ProjectExec
-                     │                                   │     └─ CteRefExec 2
+                     │                                   │     └─ CteRefExec 3
                      │                                   └─ ProjectExec
-                     │                                      └─ CteRefExec 2
+                     │                                      └─ CteRefExec 3
                      └─ HashJoinExec (Inner): on=[item_id = item_id], pruned_cols=(2+1), build=right
                         ├─ ProjectExec
                         │  └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(cs_ext_sales_price)]
@@ -10267,13 +10686,13 @@ WithCtesExec
                         │                 └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                         │                    ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price]
                         │                    └─ ShuffleExchangeExec: Broadcast
-                        │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_21], pruned_cols=(1+0), build=right
+                        │                       └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_31], pruned_cols=(1+0), build=right
                         │                          ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                         │                          └─ ShuffleExchangeExec: Broadcast
                         │                             └─ ProjectExec
                         │                                └─ HashJoinExec (LeftSemi): on=[], build=right
                         │                                   ├─ HashJoinExec (LeftSemi): on=[], build=right
-                        │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_20], pruned_cols=(1+0), build=right
+                        │                                   │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_30], pruned_cols=(1+0), build=right
                         │                                   │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                         │                                   │  │  └─ ShuffleExchangeExec: Broadcast
                         │                                   │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10286,11 +10705,11 @@ WithCtesExec
                         │                                   │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                         │                                   │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                         │                                   │  │                          └─ ProjectExec
-                        │                                   │  │                             └─ CteRefExec 4
+                        │                                   │  │                             └─ CteRefExec 7
                         │                                   │  └─ ProjectExec
-                        │                                   │     └─ CteRefExec 4
+                        │                                   │     └─ CteRefExec 7
                         │                                   └─ ProjectExec
-                        │                                      └─ CteRefExec 4
+                        │                                      └─ CteRefExec 7
                         └─ ProjectExec
                            └─ HashAggExec (Final): keys=[i_item_id], aggs=[SUM(ws_ext_sales_price)]
                               └─ ShuffleExchangeExec: Hash([i_item_id], 16)
@@ -10301,13 +10720,13 @@ WithCtesExec
                                           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                                              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price]
                                              └─ ShuffleExchangeExec: Broadcast
-                                                └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_32], pruned_cols=(1+0), build=right
+                                                └─ HashJoinExec (LeftSemi): on=[d_date = __subquery_47], pruned_cols=(1+0), build=right
                                                    ├─ MorselScanExec: date_dim projection=[d_date_sk, d_date]
                                                    └─ ShuffleExchangeExec: Broadcast
                                                       └─ ProjectExec
                                                          └─ HashJoinExec (LeftSemi): on=[], build=right
                                                             ├─ HashJoinExec (LeftSemi): on=[], build=right
-                                                            │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_31], pruned_cols=(1+0), build=right
+                                                            │  ├─ HashJoinExec (Inner): on=[d_week_seq = __subquery_46], pruned_cols=(1+0), build=right
                                                             │  │  ├─ MorselScanExec: date_dim projection=[d_date, d_week_seq]
                                                             │  │  └─ ShuffleExchangeExec: Broadcast
                                                             │  │     └─ HashJoinExec (Single): on=[], build=right
@@ -10320,11 +10739,11 @@ WithCtesExec
                                                             │  │                       └─ HashJoinExec (LeftSemi): on=[], build=right
                                                             │  │                          ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_date = DATE '2000-01-03')]
                                                             │  │                          └─ ProjectExec
-                                                            │  │                             └─ CteRefExec 6
+                                                            │  │                             └─ CteRefExec 11
                                                             │  └─ ProjectExec
-                                                            │     └─ CteRefExec 6
+                                                            │     └─ CteRefExec 11
                                                             └─ ProjectExec
-                                                               └─ CteRefExec 6
+                                                               └─ CteRefExec 11
 
 == DS59
 WITH wss AS

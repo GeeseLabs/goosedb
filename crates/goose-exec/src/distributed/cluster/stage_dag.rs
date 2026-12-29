@@ -61,6 +61,13 @@ pub struct StageSpec {
     pub observed_limit: Option<f64>,
     pub promote_from: Option<usize>,
     pub on_decline: Option<Alternate>,
+    /// Optional upstream stage whose 0-row output guarantees this stage's output is never needed
+    /// (e.g. the probe subgraph of a keyless `LeftSemi` guard whose right trigger emitted 0 rows).
+    pub gate_by: Option<usize>,
+    /// Whether downstream stages depend on this stage's exact row count as a `gate_by` trigger;
+    /// forces materialization so the scheduler observes exact row counts before releasing gated
+    /// stages.
+    pub is_gate: bool,
 }
 
 #[derive(Default)]
@@ -82,6 +89,8 @@ impl StageSpec {
             && !self.track_null_key
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
+            && self.gate_by.is_none()
+            && !self.is_gate
     }
 
     fn can_pipeline(&self) -> bool {
@@ -168,7 +177,7 @@ pub enum Output {
 }
 
 impl Inputs {
-    fn prepare(
+    pub fn prepare(
         &self,
         plan: &mut PhysicalPlan,
         outputs: &[Output],
@@ -222,11 +231,25 @@ impl Inputs {
                     }
                     *ordinal += 1;
                 }
-                PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+                PhysicalPlan::ExchangeSource {
+                    exchange_id,
+                    schema,
+                    ..
+                } => {
                     if let Some(Output::Inline(fragment, inline_blooms)) =
                         ctx.candidates.get(exchange_id).map(|&i| &ctx.outputs[i])
                     {
-                        *p = fragment.clone();
+                        let mut inlined = fragment.clone();
+                        // Preserve consumer-remapped ColumnIds (e.g. shared `CteRef` consumers)
+                        // when replacing an ExchangeSource with a skipped gated EmptyRelation.
+                        if let PhysicalPlan::EmptyRelation {
+                            schema: empty_schema,
+                            ..
+                        } = &mut inlined
+                        {
+                            *empty_schema = schema.clone();
+                        }
+                        *p = inlined;
                         blooms.extend(inline_blooms.iter().cloned());
                     }
                 }
@@ -297,6 +320,7 @@ pub struct StageDag {
     pub local_ctes: Vec<PhysicalCteDef>,
     pub scan_edges: HashMap<usize, Vec<(usize, u32, usize, FilterKind)>>,
     pub composite_scan_edges: HashMap<usize, Vec<CompositeScanEdgeEntry>>,
+    pub active_gate: Option<usize>,
 }
 
 pub enum Definition {

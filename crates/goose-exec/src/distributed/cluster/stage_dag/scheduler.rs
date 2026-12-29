@@ -210,12 +210,14 @@ impl StageDag {
                     .map(|edge| edge.producer),
             );
             deps.extend(stage.promote_from);
+            deps.extend(stage.gate_by);
             deps.sort_unstable();
             deps.dedup();
             for &dep in &deps {
                 debug_assert!(dep < i);
                 let optional = self.stages[dep].observed_limit.is_some()
                     && stage.promote_from != Some(dep)
+                    && stage.gate_by != Some(dep)
                     && !stage.inputs.data.contains(&dep);
                 downstream[dep].push((i, optional));
             }
@@ -260,6 +262,8 @@ impl StageDag {
                 incoming: [0; MAX_STAGES],
                 dispatched: 0,
             });
+        let stage_exchanges: Vec<u64> = self.stages.iter().map(|stage| stage.exchange).collect();
+        let mut stage_empty = vec![false; self.stages.len()];
         let mut outputs = Vec::from_iter((0..self.stages.len()).map(|_| Output::Materialized));
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         // The first failure stops sibling stages on the workers at once. Without it, the
@@ -321,6 +325,20 @@ impl StageDag {
                     };
                     state.check_aborted()?;
                     let mut stage = stages[i].take().expect("one dispatch per stage");
+                    if let Some(gate) = stage.gate_by
+                        && stage_empty[gate]
+                    {
+                        outputs[i] = Output::Inline(
+                            PhysicalPlan::EmptyRelation {
+                                produce_one_row: false,
+                                schema: stage.plan.schema(),
+                            },
+                            Vec::new(),
+                        );
+                        stage_empty[i] = true;
+                        release(i, Some(&outputs[i]), None, &mut ready);
+                        continue;
+                    }
                     let enabled = observe(&stage, &outputs);
                     if !enabled {
                         let fallback = stage.on_decline.take();
@@ -382,6 +400,17 @@ impl StageDag {
                             .prepare(&mut stage.plan, &outputs, inline, state.catalog);
                     if ready.is_empty() && running == 0 {
                         outputs[i] = execute(stage, enabled, scan_blooms)?;
+                        stage_empty[i] = state.exchange_is_known_empty(stage_exchanges[i])
+                            || matches!(
+                                &outputs[i],
+                                Output::Inline(
+                                    PhysicalPlan::EmptyRelation {
+                                        produce_one_row: false,
+                                        ..
+                                    },
+                                    _
+                                )
+                            );
                         release(i, Some(&outputs[i]), None, &mut ready);
                         continue;
                     }
@@ -409,6 +438,17 @@ impl StageDag {
                         running_heavy -= 1;
                     }
                     outputs[i] = result?;
+                    stage_empty[i] = state.exchange_is_known_empty(stage_exchanges[i])
+                        || matches!(
+                            &outputs[i],
+                            Output::Inline(
+                                PhysicalPlan::EmptyRelation {
+                                    produce_one_row: false,
+                                    ..
+                                },
+                                _
+                            )
+                        );
                     release(i, Some(&outputs[i]), None, &mut ready);
                 }
             }
