@@ -1264,3 +1264,719 @@ fn distributed_shared_cte_reused_across_empty_gate_and_ungated_branch_preserves_
         .collect();
     assert_eq!(counts, vec![0]);
 }
+
+#[test]
+fn inner_empty_join_short_circuits_under_outer_permission_cte() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    let extract_count = |ctx: &mut SessionContext, sql: &str| -> Result<i64, String> {
+        match ctx.execute_etl_sql(sql) {
+            Ok(SqlOutput::Rows { batches, .. }) => {
+                let mut counts: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let c = b.compact();
+                        (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                            ScalarValue::Int64(n) => n,
+                            other => panic!("unexpected scalar: {other:?}"),
+                        })
+                    })
+                    .collect();
+                assert_eq!(counts.len(), 1, "expected 1 count row for {sql}");
+                Ok(counts.remove(0))
+            }
+            Ok(_) => panic!("expected rows for {sql}"),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    for workers in [1usize, 4usize] {
+        let cfg = if workers == 1 {
+            ExecutionConfig::default()
+        } else {
+            ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            })
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.execute_etl_sql("CREATE TEMP TABLE outer_t (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE outer_b (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE sub_zero (sk INT, sval INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE sub_one (sk INT, sval INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE sub_two (sval INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_t VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_b VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO sub_one VALUES (1, 10)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO sub_two VALUES (10), (20)")
+            .unwrap();
+
+        // 1. Bare NOT EXISTS over empty `sub_zero` returns 1.
+        assert_eq!(
+            extract_count(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_t o \
+                 WHERE NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sval = (SELECT sval FROM sub_two))"
+            ),
+            Ok(1),
+            "workers={workers} bare NOT EXISTS"
+        );
+
+        // 2. Leading outer predicate injects outer permission CTE; empty `sub_zero` must still
+        //    short-circuit the inner scalar subquery without raising a cardinality error.
+        assert_eq!(
+            extract_count(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_t o \
+                 WHERE o.k = 1 AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sval = (SELECT sval FROM sub_two))"
+            ),
+            Ok(1),
+            "workers={workers} outer predicate + NOT EXISTS over empty sub_zero"
+        );
+
+        // 3. Multi-table outer join with guard_tree permission CTE + empty `sub_zero`.
+        assert_eq!(
+            extract_count(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_t o, outer_b b \
+                 WHERE o.k = b.k AND NOT EXISTS (SELECT 1 FROM sub_zero t WHERE t.sval = (SELECT sval FROM sub_two))"
+            ),
+            Ok(1),
+            "workers={workers} multi-table outer + NOT EXISTS over empty sub_zero"
+        );
+
+        // 4. Statically empty inner input (`WHERE 1 = 0`) + outer predicate.
+        assert_eq!(
+            extract_count(
+                &mut ctx,
+                "SELECT COUNT(*) FROM outer_t o \
+                 WHERE o.k = 1 AND NOT EXISTS (SELECT 1 FROM sub_one t WHERE 1 = 0 AND t.sval = (SELECT sval FROM sub_two))"
+            ),
+            Ok(1),
+            "workers={workers} statically empty inner input"
+        );
+
+        // 5. User-defined MATERIALIZED CTE inside scalar subquery over empty table.
+        assert_eq!(
+            extract_count(
+                &mut ctx,
+                "WITH s AS MATERIALIZED (SELECT sval FROM sub_two) \
+                 SELECT COUNT(*) FROM sub_zero t WHERE t.sval = (SELECT sval FROM s)"
+            ),
+            Ok(0),
+            "workers={workers} user MATERIALIZED CTE over empty sub_zero"
+        );
+
+        // 6. Negative: when inner table is non-empty (`sub_one`), the 2-row scalar subquery MUST
+        //    still raise a cardinality error.
+        let err = extract_count(
+            &mut ctx,
+            "SELECT COUNT(*) FROM outer_t o \
+             WHERE o.k = 1 AND NOT EXISTS (SELECT 1 FROM sub_one t WHERE t.sval = (SELECT sval FROM sub_two))",
+        )
+        .expect_err("non-empty inner relation must still raise cardinality error");
+        assert!(
+            err.contains("more than one row") || err.contains("Scalar subquery"),
+            "workers={workers} unexpected error: {err}"
+        );
+
+        // 7. Negative 3VL preservation: when outer_t has NULL (`o.k = b.k` is UNKNOWN),
+        //    guard_tree's independent 3VL permission CTE must still fire the cardinality error.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE outer_t (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO outer_t VALUES (NULL)")
+            .unwrap();
+        let err = extract_count(
+            &mut ctx,
+            "SELECT COUNT(*) FROM outer_t o, outer_b b \
+             WHERE o.k = b.k AND b.k = (SELECT sval FROM sub_two)",
+        )
+        .expect_err("3VL UNKNOWN AND cardinality error must still fail");
+        assert!(
+            err.contains("more than one row") || err.contains("Scalar subquery"),
+            "workers={workers} unexpected 3VL error: {err}"
+        );
+    }
+}
+
+#[test]
+fn chained_non_cross_subquery_guards_preserve_3vl_and_avoid_cartesian() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(chained_non_cross_subquery_guards_preserve_3vl_and_avoid_cartesian_inner)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn chained_non_cross_subquery_guards_preserve_3vl_and_avoid_cartesian_inner() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    let run_count = |ctx: &mut SessionContext, sql: &str| -> Result<i64, String> {
+        match ctx.execute_etl_sql(sql) {
+            Ok(SqlOutput::Rows { batches, .. }) => {
+                let mut counts: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let c = b.compact();
+                        (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                            ScalarValue::Int64(n) => n,
+                            other => panic!("unexpected scalar: {other:?}"),
+                        })
+                    })
+                    .collect();
+                assert_eq!(counts.len(), 1, "expected 1 count row for {sql}");
+                Ok(counts.remove(0))
+            }
+            Ok(_) => panic!("expected rows for {sql}"),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    let chained_sql = "\
+        SELECT COUNT(*) FROM fact_big f, dim_big d \
+        WHERE f.k = d.dk \
+          AND d.dseq >= (SELECT DISTINCT dseq + 1 FROM dim_big WHERE dyr = 1998) \
+          AND d.dseq <= (SELECT DISTINCT dseq + 3 FROM dim_big WHERE dyr = 1999)";
+    let cast_sql = "\
+        SELECT COUNT(*) FROM fact_big f, dim_big d \
+        WHERE f.k = d.dk \
+          AND CAST(d.dseq AS INT) = (SELECT DISTINCT dseq + 1 FROM dim_big WHERE dyr = 1998)";
+
+    for workers in [1usize, 4usize] {
+        let cfg = if workers == 1 {
+            ExecutionConfig::default()
+        } else {
+            ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            })
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.execute_etl_sql("CREATE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+
+        // 1. Happy path: both subqueries return 1 row (`11` and `13`), matching rows with dseq in
+        //    [11, 13] (`11`, `12`, `13` -> count 3).
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1), (2), (3), (4)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "INSERT INTO dim_big VALUES \
+             (1, 10, 1998), (2, 11, 2000), (3, 12, 2000), (4, 13, 2000), (5, 10, 1999)",
+        )
+        .unwrap();
+        assert_eq!(run_count(&mut ctx, chained_sql), Ok(3));
+        assert_eq!(run_count(&mut ctx, cast_sql), Ok(1));
+
+        // Plan check: chained query has zero Cartesian `Cross` joins between fact_big and dim_big.
+        let plan_sql = format!("EXPLAIN {chained_sql}");
+        let SqlOutput::Explain(explain) = ctx.execute_etl_sql(&plan_sql).unwrap() else {
+            panic!("expected explain output");
+        };
+        assert!(
+            !explain.contains("Join (Cross)") && !explain.contains("HashJoinExec (Cross)"),
+            "chained non-cross guard must not fall back to Cartesian Cross join:\n{explain}"
+        );
+
+        // 2. Disjoint outer join (all FALSE) + both subqueries return >1 row -> 0 rows, no error.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (99)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "INSERT INTO dim_big VALUES (1, 10, 1998), (2, 20, 1998), (3, 30, 1999), (4, 40, 1999)",
+        )
+        .unwrap();
+        assert_eq!(run_count(&mut ctx, chained_sql), Ok(0));
+        assert_eq!(run_count(&mut ctx, cast_sql), Ok(0));
+
+        // 3. First subquery succeeds (`dseq >= 101` is FALSE for all matching rows) while second
+        //    subquery has 2 rows -> 3VL short-circuit must return 0 rows, no error.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "INSERT INTO dim_big VALUES (1, 50, 2000), (2, 100, 1998), (3, 10, 1999), (4, 20, 1999)",
+        )
+        .unwrap();
+        assert_eq!(run_count(&mut ctx, chained_sql), Ok(0));
+
+        // 4. First subquery succeeds (`101`), matching row has `d.dseq IS NULL` (`NULL >= 101` is
+        //    UNKNOWN), and second subquery has 2 rows -> 3VL UNKNOWN AND error MUST fail!
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, NULL, 2000)")
+            .unwrap();
+        let err = run_count(&mut ctx, chained_sql).expect_err(
+            "3VL UNKNOWN from first scalar conjunct must still trigger second subquery error",
+        );
+        assert!(
+            err.contains("more than one row") || err.contains("Scalar subquery"),
+            "workers={workers} unexpected error: {err}"
+        );
+
+        // 5. Checked CAST overflow on NOT NULL join keys lifts without Cross join and still raises
+        //    an error on matching overflow rows.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT NOT NULL)")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "CREATE OR REPLACE TEMP TABLE dim_big (dk INT NOT NULL, dseq BIGINT, dyr INT)",
+        )
+        .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, 5000000000, 2000), (2, 10, 1998)")
+            .unwrap();
+        let SqlOutput::Explain(cast_explain) =
+            ctx.execute_etl_sql(&format!("EXPLAIN {cast_sql}")).unwrap()
+        else {
+            panic!("expected explain output");
+        };
+        assert!(
+            !cast_explain.contains("Join (Cross)")
+                && !cast_explain.contains("HashJoinExec (Cross)"),
+            "NOT NULL join keys checked-cast guard must avoid Cross join:\n{cast_explain}"
+        );
+        assert!(
+            run_count(&mut ctx, cast_sql).is_err(),
+            "workers={workers} CAST(d.dseq AS INT) overflow on matching row must error"
+        );
+    }
+}
+
+#[test]
+fn subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit_inner)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn subquery_guard_3vl_unknown_and_symmetric_empty_join_short_circuit_inner() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    let run_count = |ctx: &mut SessionContext, sql: &str| -> Result<i64, String> {
+        match ctx.execute_etl_sql(sql) {
+            Ok(SqlOutput::Rows { batches, .. }) => {
+                let mut counts: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let c = b.compact();
+                        (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                            ScalarValue::Int64(n) => n,
+                            other => panic!("unexpected scalar: {other:?}"),
+                        })
+                    })
+                    .collect();
+                assert_eq!(counts.len(), 1, "expected 1 count row for {sql}");
+                Ok(counts.remove(0))
+            }
+            Ok(_) => panic!("expected rows for {sql}"),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    for workers in [1usize, 4usize] {
+        let cfg = if workers == 1 {
+            ExecutionConfig::default()
+        } else {
+            ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedInProcess {
+                num_workers: workers,
+            })
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.execute_etl_sql("CREATE TEMP TABLE one_row (x INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE two_rows (x INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO one_row VALUES (1)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO two_rows VALUES (1), (2)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TEMP TABLE dim_big (dk INT, dseq BIGINT, dyr INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (NULL)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO dim_big VALUES (1, 10, 1998)")
+            .unwrap();
+
+        // 1. Nullable join key `f.k = NULL` makes `f.k = d.dk` UNKNOWN: fallible outer cast
+        //    conjunct must NOT bypass the 3VL permission CTE and suppress a 2-row scalar error.
+        let nullable_cast_scalar_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND CAST(d.dseq AS INT) = (SELECT x FROM two_rows)";
+        let err = run_count(&mut ctx, nullable_cast_scalar_sql).expect_err(
+            "nullable f.k = NULL must keep 3VL permission guard and raise 2-row scalar error",
+        );
+        assert!(
+            err.contains("more than one row") || err.contains("Scalar subquery"),
+            "workers={workers} unexpected error: {err}"
+        );
+
+        // 2. Two scalar subqueries in ONE conjunct sharing a permission CTE `P`: when `f.k = NULL`
+        //    makes `f.k = d.dk` UNKNOWN (0 rows from inner join, 1 row from `P`), the second scalar
+        //    subquery `two_rows` MUST NOT be short-circuited!
+        let dual_scalar_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND (SELECT x FROM one_row) + (SELECT x FROM two_rows) > d.dseq";
+        let dual_err = run_count(&mut ctx, dual_scalar_sql).expect_err(
+            "shared permission CTE on UNKNOWN row must still evaluate second scalar subquery",
+        );
+        assert!(
+            dual_err.contains("more than one row") || dual_err.contains("Scalar subquery"),
+            "workers={workers} unexpected error: {dual_err}"
+        );
+
+        // 3. COALESCE argument-level short-circuiting must not evaluate an unreachable second
+        //    scalar subquery when the first argument is non-NULL.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_big (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_big VALUES (1)")
+            .unwrap();
+        let coalesce_sql = "\
+            SELECT COUNT(*) FROM fact_big f, dim_big d \
+            WHERE f.k = d.dk \
+              AND COALESCE((SELECT x FROM one_row), (SELECT x FROM two_rows)) = 1 \
+              AND f.k = (SELECT x FROM one_row)";
+        assert_eq!(run_count(&mut ctx, coalesce_sql), Ok(1));
+
+        // 4. Symmetric RIGHT JOIN empty-right short-circuiting works on both 1-worker and 4-worker
+        //    distributed execution.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE sub_zero (sk INT)")
+            .unwrap();
+        let right_join_sql = "\
+            SELECT COUNT(*) FROM \
+              (SELECT k FROM fact_big WHERE k = (SELECT x FROM two_rows)) l \
+            RIGHT JOIN sub_zero r ON l.k = r.sk";
+        assert_eq!(run_count(&mut ctx, right_join_sql), Ok(0));
+
+        // 5. Empty outer table short-circuits: (a) `IN (SELECT ... WHERE d.dyr = 1998 AND d.dk =
+        //    (SELECT x FROM two_rows))` whose inner permission CTE is hoisted to the top-level
+        //    `WithCtes`; (b) keyed `IN` with a non-`Single` fallible division; (c) user `WITH s AS
+        //    MATERIALIZED` fallible CTE; (d) upper `RIGHT JOIN sub_zero` above a nested fallible
+        //    `LEFT JOIN` + `Single`; (e) nested distributed gate reusing an ungated `shared` CTE.
+        let nested_in_sql = "\
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN (SELECT d.dk FROM dim_big d WHERE d.dyr = 1998 AND d.dk = (SELECT x FROM two_rows))";
+        assert_eq!(run_count(&mut ctx, nested_in_sql), Ok(0));
+
+        let keyed_div_in_sql = "\
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN (SELECT 1 / (x - 1) FROM one_row)";
+        assert_eq!(run_count(&mut ctx, keyed_div_in_sql), Ok(0));
+
+        let user_mat_cte_sql = "\
+            WITH s AS MATERIALIZED (SELECT 0 AS z) \
+            SELECT COUNT(*) FROM sub_zero t JOIN (SELECT 1 / z AS v FROM s) u ON t.sk = u.v";
+        assert_eq!(run_count(&mut ctx, user_mat_cte_sql), Ok(0));
+
+        let stacked_right_join_sql = "\
+            SELECT COUNT(*) FROM \
+              (SELECT f.k FROM fact_big f \
+               LEFT JOIN (SELECT 1 / (x - 1) AS v FROM one_row) u ON f.k = u.v \
+               WHERE f.k = (SELECT x FROM two_rows)) l \
+            RIGHT JOIN sub_zero r ON l.k = r.sk";
+        assert_eq!(run_count(&mut ctx, stacked_right_join_sql), Ok(0));
+
+        let nested_shared_cte_gate_sql = "\
+            WITH shared AS MATERIALIZED (SELECT 1 AS k) \
+            SELECT SUM(c) FROM ( \
+              SELECT COUNT(*) AS c FROM shared \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero e \
+              LEFT JOIN ( \
+                SELECT s.k FROM shared s \
+                LEFT JOIN (SELECT 1 / (x - 1) AS v FROM one_row) bad ON s.k = bad.v \
+              ) inner_q ON e.sk = inner_q.k \
+            ) q";
+        assert_eq!(run_count(&mut ctx, nested_shared_cte_gate_sql), Ok(1));
+
+        // 6. Volatile derived table leaf (`RANDOM()`) must NOT enter the non-cross guard rewrite
+        //    (which would evaluate `RANDOM()` twice across base and permission trees).
+        let volatile_leaf_sql = "\
+            SELECT COUNT(*) FROM (SELECT k, RANDOM() AS r FROM fact_big) f, dim_big d \
+            WHERE f.k = d.dk \
+              AND f.r >= 0.0 \
+              AND d.dseq >= (SELECT x FROM one_row)";
+        let SqlOutput::Explain(volatile_plan) = ctx
+            .execute_etl_sql(&format!("EXPLAIN {volatile_leaf_sql}"))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let logical_section = volatile_plan
+            .split("== Physical Plan ==")
+            .next()
+            .unwrap_or(&volatile_plan);
+        assert_eq!(
+            logical_section.matches("RANDOM()").count(),
+            1,
+            "workers={workers} volatile RANDOM() must not be duplicated into a permission CTE:\n{logical_section}"
+        );
+        assert_eq!(run_count(&mut ctx, volatile_leaf_sql), Ok(1));
+
+        // 7. Edge-case short-circuit and 3VL guard regressions: (a) Direct RIGHT JOIN (`hi == 0`)
+        //    over a fallible Scan predicate short-circuits cleanly without underflowing
+        //    `empty_run_end`; (b) 3VL UNKNOWN outer join followed by EXISTS with a fallible filter
+        //    (`Cross(input, CteRef(P))`) still raises division-by-zero; (c) Filtered empty scan
+        //    INNER JOIN fallible broadcast subquery short-circuits; (d) Sibling gated branches
+        //    sharing a fallible materialized CTE preserve gating on both branches in distributed
+        //    execution; (e) Nested 2-table IN subquery with inner EXISTS fallible filter still
+        //    short-circuits under empty outer input; (f) User materialized Boolean CTE crossed with
+        //    fallible scan under empty outer join short-circuits; (g) Chained materialized scalar
+        //    subqueries under NULL outer join preserve 3VL error semantics; (h) Nested sibling
+        //    empty gates inside a non-empty outer gate keep independent gating; (i) Transitive
+        //    fallible CTE chains preserve sibling gating; (j) Filtered empty scan INNER JOIN
+        //    materialized fallible broadcast CTE short-circuits.
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE sub_one (sk INT, sval INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO sub_one VALUES (1, 10)")
+            .unwrap();
+        let direct_right_join_sql = "\
+            SELECT COUNT(*) FROM \
+              (SELECT sk FROM sub_one WHERE 1 / (sval - 10) = 1) l \
+            RIGHT JOIN sub_zero r ON l.sk = r.sk";
+        assert_eq!(run_count(&mut ctx, direct_right_join_sql), Ok(0));
+
+        ctx.execute_etl_sql("CREATE OR REPLACE TEMP TABLE fact_null (k INT)")
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO fact_null VALUES (NULL)")
+            .unwrap();
+        let exists_fallible_unknown_sql = "\
+            SELECT COUNT(*) FROM fact_null f, dim_big d \
+            WHERE f.k = d.dk \
+              AND EXISTS (SELECT 1 FROM one_row WHERE 1 / (x - 1) = 1)";
+        let exists_err = run_count(&mut ctx, exists_fallible_unknown_sql)
+            .expect_err("UNKNOWN outer join must still evaluate EXISTS fallible filter");
+        assert!(
+            exists_err.contains("Division by zero"),
+            "workers={workers} expected Division by zero from EXISTS fallible filter, got: {exists_err}"
+        );
+
+        let filtered_empty_broadcast_sql = "\
+            SELECT COUNT(*) FROM \
+              (SELECT sk FROM sub_one WHERE sk = 999) l \
+            JOIN (SELECT 1 / (x - 1) AS v FROM one_row) r ON l.sk = r.v";
+        assert_eq!(run_count(&mut ctx, filtered_empty_broadcast_sql), Ok(0));
+
+        let sibling_gated_shared_cte_sql = "\
+            WITH bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row) \
+            SELECT SUM(c) FROM ( \
+              SELECT COUNT(*) AS c FROM sub_zero a JOIN bad ON a.sk = bad.v \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero b JOIN bad ON b.sk = bad.v \
+            ) q";
+        assert_eq!(run_count(&mut ctx, sibling_gated_shared_cte_sql), Ok(0));
+
+        let nested_two_table_in_exists_sql = "\
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN ( \
+              SELECT d.dk FROM sub_one f, dim_big d \
+              WHERE f.sk = d.dk \
+                AND EXISTS (SELECT 1 FROM one_row WHERE 1 / (x - 1) = 1) \
+            )";
+        assert_eq!(run_count(&mut ctx, nested_two_table_in_exists_sql), Ok(0));
+
+        let user_bool_cte_cross_sql = "\
+            WITH flag_cte AS MATERIALIZED (SELECT true AS flag) \
+            SELECT COUNT(*) FROM sub_zero t \
+            JOIN (SELECT 1 / (x - 1) AS v FROM one_row CROSS JOIN flag_cte) u ON t.sk = u.v";
+        assert_eq!(run_count(&mut ctx, user_bool_cte_cross_sql), Ok(0));
+
+        let chained_scalar_unknown_sql = "\
+            SELECT COUNT(*) FROM fact_null f, dim_big d \
+            WHERE f.k = d.dk \
+              AND f.k = (SELECT x FROM two_rows) \
+              AND d.dk = (SELECT x FROM two_rows)";
+        let chained_err = run_count(&mut ctx, chained_scalar_unknown_sql).expect_err(
+            "UNKNOWN outer join must still evaluate chained materialized scalar subqueries",
+        );
+        assert!(
+            chained_err.contains("more than one row") || chained_err.contains("Scalar subquery"),
+            "workers={workers} expected scalar cardinality error, got: {chained_err}"
+        );
+
+        let nested_sibling_gates_sql = "\
+            WITH bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row) \
+            SELECT COUNT(*) FROM (SELECT sk FROM sub_one WHERE sval = 10) outer_g \
+            JOIN ( \
+              SELECT COUNT(*) AS c FROM sub_zero a JOIN bad ON a.sk = bad.v \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero b JOIN bad ON b.sk = bad.v \
+            ) inner_q ON outer_g.sk = inner_q.c";
+        assert_eq!(run_count(&mut ctx, nested_sibling_gates_sql), Ok(0));
+
+        let transitive_bad_cte_sql = "\
+            WITH inner_bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row), \
+                 outer_bad AS MATERIALIZED (SELECT v FROM inner_bad) \
+            SELECT SUM(c) FROM ( \
+              SELECT COUNT(*) AS c FROM sub_zero a JOIN outer_bad ON a.sk = outer_bad.v \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero b JOIN outer_bad ON b.sk = outer_bad.v \
+            ) q";
+        assert_eq!(run_count(&mut ctx, transitive_bad_cte_sql), Ok(0));
+
+        let filtered_empty_broadcast_cte_sql = "\
+            WITH bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row) \
+            SELECT COUNT(*) FROM (SELECT sk FROM sub_one WHERE sk = 999) l \
+            JOIN bad ON l.sk = bad.v";
+        assert_eq!(run_count(&mut ctx, filtered_empty_broadcast_cte_sql), Ok(0));
+
+        // Chained semi-joins over a deterministic materialized CTE must keep probing higher
+        // fallible joins in the same spine after the first join yields 0 rows.
+        let chained_cte_semi_sql = "\
+            WITH cte_one AS MATERIALIZED (SELECT 1 AS k FROM one_row) \
+            SELECT COUNT(*) FROM ( \
+              SELECT c.k FROM cte_one c WHERE c.k IN (SELECT 1 / (x - 2) FROM one_row) \
+            ) q WHERE q.k IN (SELECT 1 / (x - 1) FROM one_row)";
+        assert_eq!(run_count(&mut ctx, chained_cte_semi_sql), Ok(0));
+
+        // User materialized CTEs inside EXISTS must never be mistaken for optimizer permission
+        // guards when an enclosing outer join input is empty.
+        let user_ok_cte_exists_sql = "\
+            WITH ok_cte AS MATERIALIZED (SELECT 1 AS k) \
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN (SELECT 1 / (x - 1) FROM one_row WHERE EXISTS (SELECT 1 FROM ok_cte))";
+        assert_eq!(run_count(&mut ctx, user_ok_cte_exists_sql), Ok(0));
+
+        let user_bad_cte_exists_sql = "\
+            WITH bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row) \
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN (SELECT x FROM one_row WHERE EXISTS (SELECT 1 FROM bad))";
+        assert_eq!(run_count(&mut ctx, user_bad_cte_exists_sql), Ok(0));
+
+        // User materialized CTEs (even with a forged `__subquery_0` Boolean alias or a fallible
+        // `__subquery_0` projection) must never be mistaken for optimizer permission guards when
+        // an enclosing outer join input is empty.
+        let user_forged_perm_alias_sql = "\
+            WITH fake_perm AS MATERIALIZED (SELECT true AS __subquery_0) \
+            SELECT COUNT(*) FROM sub_zero t \
+            JOIN (SELECT 1 / (x - 1) AS v FROM one_row CROSS JOIN fake_perm) u ON t.sk = u.v";
+        assert_eq!(run_count(&mut ctx, user_forged_perm_alias_sql), Ok(0));
+
+        let user_fallible_forged_perm_sql = "\
+            WITH fake_perm AS MATERIALIZED ( \
+              SELECT (1 / (a.x - 1) = 1) AS __subquery_0 \
+              FROM one_row a JOIN one_row b ON a.x = b.x LIMIT 1 \
+            ) \
+            SELECT COUNT(*) FROM sub_zero t \
+            JOIN (SELECT 1 / (x - 1) AS v FROM one_row CROSS JOIN fake_perm) u ON t.sk = u.v";
+        assert_eq!(run_count(&mut ctx, user_fallible_forged_perm_sql), Ok(0));
+
+        // Even an infallible join + LIMIT 1 user CTE aliasing `true AS __subquery_0` lacks
+        // optimizer permission-CTE provenance and must still short-circuit under an empty outer
+        // join.
+        let user_infallible_join_forged_perm_sql = "\
+            WITH fake_perm AS MATERIALIZED ( \
+              SELECT true AS __subquery_0 \
+              FROM one_row a JOIN one_row b ON a.x = b.x LIMIT 1 \
+            ) \
+            SELECT COUNT(*) FROM sub_zero t \
+            JOIN (SELECT 1 / (x - 1) AS v FROM one_row CROSS JOIN fake_perm) u ON t.sk = u.v";
+        assert_eq!(
+            run_count(&mut ctx, user_infallible_join_forged_perm_sql),
+            Ok(0)
+        );
+
+        // Ordinary two-table EXISTS (0-column Limit(1, HashJoin)) and EXISTS joining a fallible
+        // user CTE must never be mistaken for a `guard_tree` permission CTE under empty outer
+        // inputs.
+        let two_table_exists_empty_outer_sql = "\
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN ( \
+              SELECT 1 / (x - 1) FROM one_row \
+              WHERE EXISTS (SELECT 1 FROM dim_big a JOIN dim_big b ON a.dk = b.dk) \
+            )";
+        assert_eq!(run_count(&mut ctx, two_table_exists_empty_outer_sql), Ok(0));
+
+        let user_bad_cte_join_exists_sql = "\
+            WITH bad AS MATERIALIZED (SELECT 1 / (x - 1) AS v FROM one_row) \
+            SELECT COUNT(*) FROM sub_zero t \
+            WHERE t.sk IN ( \
+              SELECT x FROM one_row \
+              WHERE EXISTS (SELECT 1 FROM bad JOIN one_row ON true) \
+            )";
+        assert_eq!(run_count(&mut ctx, user_bad_cte_join_exists_sql), Ok(0));
+
+        // Transitive volatile shared CTEs (`inner_v -> outer_v`) across 3 sibling runtime-gated
+        // branches: consuming both `RANDOM()` outputs prevents projection pruning, and widening
+        // `outer_v` must also widen `inner_v`'s already-disjunctive gate so branch 3 observes its
+        // rows instead of silently reading an empty exchange.
+        let three_branch_transitive_volatile_sql = "\
+            WITH inner_v AS MATERIALIZED ( \
+              SELECT 1 / x AS v, RANDOM() AS r FROM one_row \
+            ), \
+            outer_v AS MATERIALIZED ( \
+              SELECT 1 / v AS v, r + RANDOM() AS r2 FROM inner_v WHERE r >= 0.0 \
+            ) \
+            SELECT SUM(c) FROM ( \
+              SELECT COUNT(*) AS c FROM sub_zero a JOIN outer_v ON a.sk = outer_v.v WHERE outer_v.r2 >= 0.0 \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero b JOIN inner_v ON b.sk = inner_v.v WHERE inner_v.r >= 0.0 \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM (SELECT sk FROM sub_one WHERE sval = 10) c \
+                JOIN outer_v ON c.sk = outer_v.v WHERE outer_v.r2 >= 0.0 \
+            ) q";
+        assert_eq!(
+            run_count(&mut ctx, three_branch_transitive_volatile_sql),
+            Ok(1)
+        );
+
+        // Scalar-to-IN chain under NULL outer join must preserve the transitive permission CTE and
+        // still raise division-by-zero for the fallible IN subquery.
+        let scalar_to_in_unknown_sql = "\
+            SELECT COUNT(*) FROM fact_null f, dim_big d \
+            WHERE f.k = d.dk \
+              AND f.k = (SELECT x FROM one_row) \
+              AND d.dk IN (SELECT 1 / (x - 1) FROM one_row)";
+        let scalar_to_in_err = run_count(&mut ctx, scalar_to_in_unknown_sql)
+            .expect_err("UNKNOWN scalar-to-IN chain must still evaluate fallible IN subquery");
+        assert!(
+            scalar_to_in_err.contains("Division by zero"),
+            "workers={workers} expected Division by zero from scalar-to-IN chain, got: {scalar_to_in_err}"
+        );
+
+        // Chained semi-joins over a volatile leaf (`RANDOM()`) must continue short-circuiting
+        // higher fallible joins after an intermediate semi-join eliminates all rows.
+        let volatile_chained_semi_sql = "\
+            SELECT COUNT(*) FROM ( \
+              SELECT k FROM (SELECT k, RANDOM() AS r FROM fact_big) v \
+              WHERE v.r >= 0.0 AND v.k IN (SELECT 1 / (x - 2) FROM one_row) \
+            ) q WHERE q.k IN (SELECT 1 / (x - 1) FROM one_row)";
+        assert_eq!(run_count(&mut ctx, volatile_chained_semi_sql), Ok(0));
+
+        // Volatile fallible shared CTE across sibling empty gates uses a single disjunctive gate
+        // so it is skipped when all sibling gates are empty.
+        let volatile_sibling_gated_cte_sql = "\
+            WITH vbad AS MATERIALIZED (SELECT RANDOM() AS r, 1 / (x - 1) AS v FROM one_row) \
+            SELECT SUM(c) FROM ( \
+              SELECT COUNT(*) AS c FROM sub_zero a JOIN vbad ON a.sk = vbad.v AND vbad.r >= 0.0 \
+              UNION ALL \
+              SELECT COUNT(*) AS c FROM sub_zero b JOIN vbad ON b.sk = vbad.v AND vbad.r >= 0.0 \
+            ) q";
+        assert_eq!(run_count(&mut ctx, volatile_sibling_gated_cte_sql), Ok(0));
+    }
+}

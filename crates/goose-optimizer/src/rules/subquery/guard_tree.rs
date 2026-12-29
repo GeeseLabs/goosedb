@@ -777,6 +777,17 @@ impl<'a> UncorrelatedConjunctKind<'a> {
             | Expr::InSubquery { .. }
             | Expr::Case { .. }
             | Expr::OuterColumn { .. } => true,
+            Expr::ScalarFunction {
+                func: goose_ir::ScalarFunc::Coalesce,
+                args,
+                ..
+            } if args
+                .iter()
+                .skip(1)
+                .any(|arg| arg.any_expr(&mut is_subquery)) =>
+            {
+                true
+            }
             Expr::BinaryExpr { op, .. } => op.is_logical(),
             _ => false,
         });
@@ -804,8 +815,148 @@ impl<'a> UncorrelatedConjunctKind<'a> {
     }
 }
 
+/// Checks whether `expr` is an uncorrelated scalar-subquery conjunct whose outer wrapper
+/// expression may itself be fallible (e.g. `CAST(d.dseq AS INT) = (SELECT ...)`).
+///
+/// Only permitted as the final fallible conjunct in `try_lift_with_non_cross_guard`, where no
+/// later fallible conjunct depends on `UNKNOWN` rows dropped by `leading_plain`.
+fn is_uncorrelated_scalar_with_fallible_outer(expr: &Expr) -> bool {
+    let mut saw_scalar = false;
+    let blocked = expr.any_expr(&mut |node| match node {
+        Expr::ScalarSubquery(sub) => {
+            saw_scalar = true;
+            has_parent_reference(sub) || sub.schema().fields.len() != 1
+        }
+        Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Case { .. }
+        | Expr::OuterColumn { .. } => true,
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Coalesce,
+            args,
+            ..
+        } if args
+            .iter()
+            .skip(1)
+            .any(|arg| arg.any_expr(&mut is_subquery)) =>
+        {
+            true
+        }
+        Expr::BinaryExpr { op, .. } => op.is_logical(),
+        _ => false,
+    });
+    saw_scalar && !blocked
+}
+
+fn expr_contains_volatile(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| {
+        matches!(
+            node,
+            Expr::ScalarFunction { func, .. } if !func.is_deterministic()
+        )
+    })
+}
+
+/// Validates that `leading_plain` over `leaves` forms an acyclic forest of 1- or 2-key
+/// equi-joins with unique bound `ColumnId`s.
+fn join_forest_is_acyclic(
+    leaves: &[LogicalPlan],
+    leading_plain: &[Expr],
+    col_to_leaf: &HashMap<ColumnId, usize>,
+) -> bool {
+    let mut edge_map: BTreeMap<(usize, usize), Vec<(ColumnId, ColumnId)>> = BTreeMap::new();
+    for pred in leading_plain {
+        let Some(touched) = referenced_leaves(pred, col_to_leaf) else {
+            return false;
+        };
+        match touched.as_slice() {
+            [] | [_] => {}
+            [_, _] => {
+                let Expr::BinaryExpr {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                    ..
+                } = pred
+                else {
+                    return false;
+                };
+                let (
+                    Expr::Column {
+                        id: id_l,
+                        data_type: dt_l,
+                        ..
+                    },
+                    Expr::Column {
+                        id: id_r,
+                        data_type: dt_r,
+                        ..
+                    },
+                ) = (left.as_ref(), right.as_ref())
+                else {
+                    return false;
+                };
+                if dt_l != dt_r {
+                    return false;
+                }
+                let (u, v) = (col_to_leaf[id_l], col_to_leaf[id_r]);
+                let (edge, pair) = if u < v {
+                    ((u, v), (*id_l, *id_r))
+                } else {
+                    ((v, u), (*id_r, *id_l))
+                };
+                let entry = edge_map.entry(edge).or_default();
+                if !entry.contains(&pair) {
+                    entry.push(pair);
+                }
+                if entry.len() > 2 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let n = leaves.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, v) in edge_map.keys().copied() {
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    let mut seen = vec![false; n];
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        let mut stack = vec![(start, usize::MAX)];
+        seen[start] = true;
+        while let Some((u, parent)) = stack.pop() {
+            for &v in &adj[u] {
+                if v == parent {
+                    continue;
+                }
+                if seen[v] {
+                    return false;
+                }
+                seen[v] = true;
+                stack.push((v, u));
+            }
+        }
+    }
+    true
+}
+
 fn one_column_error() -> IrError {
     IrError::invalid_sql("Subquery requires exactly one output column")
+}
+
+struct ScalarChainRefinement {
+    scalar_ctes: Vec<(LogicalPlan, Field)>,
+    rewritten: Expr,
+}
+
+struct LiftedNonCrossConjunct {
+    base: LogicalPlan,
+    refinement: Option<ScalarChainRefinement>,
 }
 
 impl Rewrite {
@@ -867,28 +1018,30 @@ impl Rewrite {
     }
 
     /// Builds a `0..=1` row permission plan (with 1 non-null `Boolean` column `true`)
-    /// that is non-empty iff there exists a tuple in the cross product of `input`'s
-    /// base leaves where all `leading_plain` predicates evaluate to `NOT FALSE`
-    /// (`TRUE` or `UNKNOWN`), using only linear-time semi/mark equi-joins (zero `Cross` joins).
+    /// that is non-empty iff there exists a tuple in the cross product of `leaves`
+    /// where all `leading_plain` predicates evaluate to `NOT FALSE` (`TRUE` or `UNKNOWN`),
+    /// using only linear-time semi/mark equi-joins (zero `Cross` joins).
     ///
-    /// Returns `Ok(None)` if `input` / `leading_plain` is not an acyclic forest of
-    /// 1- or 2-key equi-joins over `>= 2` infallible leaves.
-    fn exists_not_false_join_tree(
+    /// Returns `Ok(None)` if `leaves` / `leading_plain` is not an acyclic forest of
+    /// 1- or 2-key equi-joins over `>= 2` leaves.
+    fn exists_not_false_join_tree_from_leaves(
         &mut self,
-        input: &LogicalPlan,
+        leaves: &[LogicalPlan],
         leading_plain: &[Expr],
         safe_ctes: &mut Scope,
+        verify_infallible: bool,
     ) -> Result<Option<LogicalPlan>, IrError> {
-        let mut leaves = Vec::new();
-        flatten_cross_leaves(input, &mut leaves);
         if leaves.len() < 2 {
             return Ok(None);
         }
-        for leaf in &leaves {
-            if !plan_is_infallible_subquery_mut(leaf, safe_ctes) {
-                return Ok(None);
+        if verify_infallible {
+            for leaf in leaves {
+                if !plan_is_infallible_subquery_mut(leaf, safe_ctes) {
+                    return Ok(None);
+                }
             }
         }
+        let leaves = leaves.to_vec();
 
         let mut col_to_leaf: HashMap<ColumnId, usize> = HashMap::new();
         let mut col_to_field: HashMap<ColumnId, Field> = HashMap::new();
@@ -1296,7 +1449,7 @@ impl Rewrite {
                 self.share_outer(&mut sub2);
                 let cnt_field = Field::new(self.fresh(), DataType::Int64, false)
                     .with_id(goose_ir::next_column_id());
-                let cnt_agg = LogicalPlan::Aggregate {
+                let mut cnt_agg = LogicalPlan::Aggregate {
                     input: Box::new(sub2.clone()),
                     group_exprs: vec![],
                     aggr_exprs: vec![count_star()],
@@ -1304,6 +1457,7 @@ impl Rewrite {
                     default_groups: vec![],
                     schema: Schema::new(vec![cnt_field.clone()]),
                 };
+                self.share_permission_outer(&mut cnt_agg);
                 let ok_field = Field::new(self.fresh(), DataType::Boolean, false)
                     .with_id(goose_ir::next_column_id());
                 let sub_ok = LogicalPlan::Project {
@@ -1427,14 +1581,20 @@ impl Rewrite {
         }
     }
 
-    fn build_scoped_permission(
+    fn build_scoped_permission_from_leaves(
         &mut self,
-        input: &LogicalPlan,
+        leaves: &[LogicalPlan],
         leading_plain: &[Expr],
         filter_safe_ctes: &mut Scope,
+        verify_infallible: bool,
     ) -> Result<Option<LogicalPlan>, IrError> {
         let saved_lifted = std::mem::take(&mut self.lifted_ctes);
-        let perm_opt = self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?;
+        let perm_opt = self.exists_not_false_join_tree_from_leaves(
+            leaves,
+            leading_plain,
+            filter_safe_ctes,
+            verify_infallible,
+        )?;
         let perm_ctes = std::mem::replace(&mut self.lifted_ctes, saved_lifted);
         Ok(perm_opt.map(|mut permission| {
             if !perm_ctes.is_empty() {
@@ -1444,38 +1604,70 @@ impl Rewrite {
         }))
     }
 
-    /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
-    /// equi-join or single-table predicates followed by one fallible uncorrelated scalar/IN
-    /// subquery conjunct (and any remaining infallible conjuncts) without introducing a
-    /// multi-table `Cross` join.
-    pub(super) fn try_lift_with_non_cross_guard(
+    /// Refines `leaf` with a single-leaf scalar predicate `rewritten` (`NOT FALSE` semantics)
+    /// referencing already-guarded 1-row scalar CTEs `scalar_ctes`, preserving `leaf`'s original
+    /// schema and `ColumnId`s so subsequent permission trees stay acyclic without `Cross` joins.
+    fn refine_guard_leaf(
         &mut self,
-        input: &mut LogicalPlan,
-        conjuncts: &[Expr],
-        original: &Schema,
-        filter_safe_ctes: &mut Scope,
-    ) -> Result<Option<LogicalPlan>, IrError> {
-        let Some(plain_len) = conjuncts.iter().position(|e| e.any_expr(&mut is_subquery)) else {
-            return Ok(None);
-        };
-        let (leading_plain, rest) = conjuncts.split_at(plain_len);
-        if !leading_plain
-            .iter()
-            .all(|e| expr_is_infallible_folded(e, original, true))
-        {
-            return Ok(None);
+        leaf: LogicalPlan,
+        scalar_ctes: &[(LogicalPlan, Field)],
+        rewritten: &Expr,
+    ) -> Result<LogicalPlan, IrError> {
+        let orig_schema = leaf.schema();
+        let mut plan = leaf;
+        let mut remap: HashMap<ColumnId, Field> = HashMap::with_capacity(scalar_ctes.len());
+        for (scalar_cte, out_field) in scalar_ctes {
+            let cte_orig = scalar_cte.schema().field(0).clone();
+            let (fresh_scalar, mut fresh_fields) =
+                self.project_fresh_cols(scalar_cte.clone(), std::slice::from_ref(&cte_orig));
+            let fresh_field = fresh_fields.remove(0).with_nullable(out_field.nullable);
+            remap.insert(out_field.id, fresh_field.clone());
+            let mut merged_fields = plan.schema().fields.into_vec();
+            merged_fields.push(fresh_field);
+            plan = LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(fresh_scalar),
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                condition: None,
+                schema: Schema::new(merged_fields),
+            };
         }
-        if rest[1..]
-            .iter()
-            .any(|e| !expr_with_subqueries_infallible(e, original, filter_safe_ctes))
-        {
-            return Ok(None);
-        }
-        let target = &rest[0];
-        let Some(kind) = UncorrelatedConjunctKind::classify(target, original) else {
-            return Ok(None);
-        };
+        let remapped = transform_expr_up(rewritten.clone(), &mut |node| {
+            if let Expr::Column { id, .. } = &node
+                && let Some(fresh) = remap.get(id)
+            {
+                return Ok(Transformed::yes(col_ref(fresh)));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data;
+        let plan_schema = plan.schema();
+        let filtered = wrap_filter(plan, vec![not_false_expr(remapped, &plan_schema)]);
+        Ok(restore(filtered, orig_schema))
+    }
 
+    /// Lifts one uncorrelated subquery conjunct (`Scalar`, `In`, or `Exists`) onto `base` using
+    /// a non-cross permission tree built from `(guard_leaves, guard_plain)`.
+    ///
+    /// When `share_scalars_for_chain` is `true`, each 1-row scalar row plan is shared via a CTE
+    /// and returned alongside the rewritten outer predicate so the caller can refine a single
+    /// guard leaf for subsequent fallible conjuncts.
+    #[stacksafe::stacksafe]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries mutable rewrite state, base plan, conjunct, and guard forest"
+    )]
+    fn lift_one_non_cross_conjunct(
+        &mut self,
+        mut base: LogicalPlan,
+        target: &Expr,
+        kind: UncorrelatedConjunctKind<'_>,
+        guard_leaves: &[LogicalPlan],
+        guard_plain: &[Expr],
+        verify_infallible: bool,
+        share_scalars_for_chain: bool,
+        filter_safe_ctes: &mut Scope,
+    ) -> Result<Option<LiftedNonCrossConjunct>, IrError> {
         // Fast-path 1: `Scalar` conjunct whose scalar subqueries are all lazily guardable
         // (`Infallible` like DS06 or `CheckedTop` checked arithmetic like DS54).
         if matches!(kind, UncorrelatedConjunctKind::Scalar) {
@@ -1494,8 +1686,12 @@ impl Rewrite {
                 false
             });
             if all_lazy && !scalar_kinds.is_empty() {
-                let Some(permission) =
-                    self.build_scoped_permission(input, leading_plain, filter_safe_ctes)?
+                let Some(permission) = self.build_scoped_permission_from_leaves(
+                    guard_leaves,
+                    guard_plain,
+                    filter_safe_ctes,
+                    verify_infallible,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -1529,13 +1725,13 @@ impl Rewrite {
                         fetch: Some(1),
                     };
                     let mut gated = left_semi(permission, any_fail, Vec::new());
-                    self.share_outer(&mut gated);
+                    self.share_permission_outer(&mut gated);
                     (Some(gated), None)
                 } else {
                     (None, Some(permission))
                 };
 
-                let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+                let mut shared_scalars = Vec::new();
                 for (sub_ok, sub_fail, eval) in prepared {
                     let perm_source = match &shared_perm {
                         Some(shared) => shared.clone(),
@@ -1567,7 +1763,7 @@ impl Rewrite {
                                 output_field,
                                 out_field,
                             } = *top;
-                            self.share_outer(&mut effective_perm);
+                            self.share_permission_outer(&mut effective_perm);
                             let perm_orig = effective_perm.schema().field(0).clone();
                             let (perm_left, _) = self.project_fresh_cols(
                                 effective_perm.clone(),
@@ -1599,11 +1795,15 @@ impl Rewrite {
                         condition: None,
                         schema: Schema::new(vec![left_field, out_field.clone()]),
                     };
-                    let scalar_row = LogicalPlan::Project {
+                    let mut scalar_row = LogicalPlan::Project {
                         input: Box::new(single),
                         exprs: vec![col_ref(&out_field)],
                         schema: Schema::new(vec![out_field.clone()]),
                     };
+                    if share_scalars_for_chain {
+                        self.share_outer(&mut scalar_row);
+                        shared_scalars.push((scalar_row.clone(), out_field.clone()));
+                    }
                     let mut merged_fields = base.schema().fields.into_vec();
                     merged_fields.push(out_field);
                     base = LogicalPlan::Join {
@@ -1614,12 +1814,12 @@ impl Rewrite {
                         schema: Schema::new(merged_fields),
                     };
                 }
-                base = wrap_filter(base, vec![rewritten]);
-                for expr in rest[1..].iter().cloned() {
-                    base = self.lift_filter_conjunct(base, expr)?;
-                }
-                self.changed = true;
-                return Ok(Some(restore(base, original.clone())));
+                base = wrap_filter(base, vec![rewritten.clone()]);
+                let refinement = share_scalars_for_chain.then_some(ScalarChainRefinement {
+                    scalar_ctes: shared_scalars,
+                    rewritten,
+                });
+                return Ok(Some(LiftedNonCrossConjunct { base, refinement }));
             }
         }
 
@@ -1635,8 +1835,12 @@ impl Rewrite {
             UncorrelatedConjunctKind::Scalar => None,
         };
         if let Some(nested_scalars) = nested_lazy {
-            let Some(permission) =
-                self.build_scoped_permission(input, leading_plain, filter_safe_ctes)?
+            let Some(permission) = self.build_scoped_permission_from_leaves(
+                guard_leaves,
+                guard_plain,
+                filter_safe_ctes,
+                verify_infallible,
+            )?
             else {
                 return Ok(None);
             };
@@ -1674,9 +1878,8 @@ impl Rewrite {
                 skip: 0,
                 fetch: Some(1),
             };
-            self.share_outer(&mut effective_perm);
+            self.share_permission_outer(&mut effective_perm);
 
-            let mut base = wrap_filter(input.take(), leading_plain.to_vec());
             match kind {
                 UncorrelatedConjunctKind::In { probe, subquery } => {
                     let (rhs, field) = self.plan_permitted(subquery.clone(), &effective_perm)?;
@@ -1702,23 +1905,26 @@ impl Rewrite {
                 }
                 UncorrelatedConjunctKind::Scalar => unreachable!(),
             }
-            for expr in rest[1..].iter().cloned() {
-                base = self.lift_filter_conjunct(base, expr)?;
-            }
-            self.changed = true;
-            return Ok(Some(restore(base, original.clone())));
+            return Ok(Some(LiftedNonCrossConjunct {
+                base,
+                refinement: None,
+            }));
         }
 
-        let Some(mut permission) =
-            self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?
+        let Some(mut permission) = self.exists_not_false_join_tree_from_leaves(
+            guard_leaves,
+            guard_plain,
+            filter_safe_ctes,
+            verify_infallible,
+        )?
         else {
             return Ok(None);
         };
-        self.share_outer(&mut permission);
+        self.share_permission_outer(&mut permission);
 
-        let mut base = wrap_filter(input.take(), leading_plain.to_vec());
         match kind {
             UncorrelatedConjunctKind::Scalar => {
+                let mut shared_scalars = Vec::new();
                 let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
                     let Expr::ScalarSubquery(sub) = &mut node else {
                         return Ok(Transformed::no(node));
@@ -1735,11 +1941,15 @@ impl Rewrite {
                         condition: None,
                         schema: Schema::new(vec![perm_fields[0].clone(), out_field.clone()]),
                     };
-                    let scalar_row = LogicalPlan::Project {
+                    let mut scalar_row = LogicalPlan::Project {
                         input: Box::new(single),
                         exprs: vec![col_ref(&out_field)],
                         schema: Schema::new(vec![out_field.clone()]),
                     };
+                    if share_scalars_for_chain {
+                        self.share_outer(&mut scalar_row);
+                        shared_scalars.push((scalar_row.clone(), out_field.clone()));
+                    }
                     let mut merged_fields = base.schema().fields.into_vec();
                     merged_fields.push(out_field.clone());
                     base = LogicalPlan::Join {
@@ -1752,11 +1962,20 @@ impl Rewrite {
                     Ok(Transformed::yes(col_ref(&out_field)))
                 })?
                 .data;
-                base = wrap_filter(base, vec![rewritten]);
+                base = wrap_filter(base, vec![rewritten.clone()]);
+                let refinement = share_scalars_for_chain.then_some(ScalarChainRefinement {
+                    scalar_ctes: shared_scalars,
+                    rewritten,
+                });
+                Ok(Some(LiftedNonCrossConjunct { base, refinement }))
             }
             UncorrelatedConjunctKind::In { probe, subquery } => {
                 let (rhs, field) = self.plan_permitted(subquery.clone(), &permission)?;
                 base = left_semi(base, rhs, vec![(probe.clone(), col_ref(&field))]);
+                Ok(Some(LiftedNonCrossConjunct {
+                    base,
+                    refinement: None,
+                }))
             }
             UncorrelatedConjunctKind::Exists { subquery, negated } => {
                 let planned = self.plan_unshared(subquery.clone())?;
@@ -1775,10 +1994,183 @@ impl Rewrite {
                     condition: None,
                     schema: base_schema,
                 };
+                Ok(Some(LiftedNonCrossConjunct {
+                    base,
+                    refinement: None,
+                }))
+            }
+        }
+    }
+
+    /// Attempts to lift a `Filter` whose leading conjuncts (possibly empty) are infallible plain
+    /// equi-join or single-table predicates followed by one or more fallible uncorrelated
+    /// scalar/IN/EXISTS subquery conjuncts (and any remaining infallible conjuncts) without
+    /// introducing a multi-table `Cross` join.
+    #[stacksafe::stacksafe]
+    pub(super) fn try_lift_with_non_cross_guard(
+        &mut self,
+        input: &mut LogicalPlan,
+        conjuncts: &[Expr],
+        original: &Schema,
+        filter_safe_ctes: &mut Scope,
+    ) -> Result<Option<LogicalPlan>, IrError> {
+        let Some(plain_len) = conjuncts.iter().position(|e| e.any_expr(&mut is_subquery)) else {
+            return Ok(None);
+        };
+        let (leading_plain, rest) = conjuncts.split_at(plain_len);
+        if !leading_plain
+            .iter()
+            .all(|e| expr_is_infallible_folded(e, original, true) && !expr_contains_volatile(e))
+        {
+            return Ok(None);
+        }
+        let Some(last_fallible_idx) = rest
+            .iter()
+            .rposition(|e| !expr_with_subqueries_infallible(e, original, filter_safe_ctes))
+        else {
+            return Ok(None);
+        };
+
+        // Pre-validate the leaf forest and the entire chain `rest[0..=last_fallible_idx]` before
+        // taking `input` or emitting any lifted CTEs.
+        let mut guard_leaves = Vec::new();
+        flatten_cross_leaves(input, &mut guard_leaves);
+        if guard_leaves.len() < 2 {
+            return Ok(None);
+        }
+        for leaf in &guard_leaves {
+            if !plan_is_infallible_subquery_mut(leaf, filter_safe_ctes)
+                || leaf.volatility() == goose_ir::Volatility::Volatile
+            {
+                return Ok(None);
+            }
+        }
+        let mut col_to_leaf: HashMap<ColumnId, usize> = HashMap::new();
+        for (idx, leaf) in guard_leaves.iter().enumerate() {
+            for field in &leaf.schema().fields {
+                if !field.id.is_bound() || col_to_leaf.insert(field.id, idx).is_some() {
+                    return Ok(None);
+                }
             }
         }
 
-        for expr in rest[1..].iter().cloned() {
+        enum Step<'a> {
+            Plain(&'a Expr),
+            Subquery {
+                expr: &'a Expr,
+                kind: UncorrelatedConjunctKind<'a>,
+                refine_leaf: Option<usize>,
+            },
+        }
+
+        let mut all_plain: Vec<Expr> = leading_plain.to_vec();
+        let mut steps: Vec<Step<'_>> = Vec::with_capacity(last_fallible_idx + 1);
+        for (i, expr) in rest[..=last_fallible_idx].iter().enumerate() {
+            let is_last = i == last_fallible_idx;
+            if !expr.any_expr(&mut is_subquery) {
+                if !expr_is_infallible_folded(expr, original, true) || expr_contains_volatile(expr)
+                {
+                    return Ok(None);
+                }
+                all_plain.push(expr.clone());
+                steps.push(Step::Plain(expr));
+                continue;
+            }
+            let kind = match UncorrelatedConjunctKind::classify(expr, original) {
+                Some(kind) => kind,
+                None if is_last
+                    && is_uncorrelated_scalar_with_fallible_outer(expr)
+                    && steps.iter().all(|s| matches!(s, Step::Plain(_)))
+                    && all_plain.iter().all(|p| !p.nullable(original)) =>
+                {
+                    UncorrelatedConjunctKind::Scalar
+                }
+                None => return Ok(None),
+            };
+            let refine_leaf = if is_last {
+                None
+            } else {
+                // Only deterministic `Scalar` conjuncts whose outer columns touch at most one
+                // leaf can refine a single leaf for subsequent fallible conjuncts without
+                // duplicating volatile evaluations or adding Cross joins.
+                if !matches!(kind, UncorrelatedConjunctKind::Scalar) || expr_contains_volatile(expr)
+                {
+                    return Ok(None);
+                }
+                let Some(touched) = referenced_leaves(expr, &col_to_leaf) else {
+                    return Ok(None);
+                };
+                match touched.as_slice() {
+                    [] => Some(0),
+                    [u] => Some(*u),
+                    _ => return Ok(None),
+                }
+            };
+            steps.push(Step::Subquery {
+                expr,
+                kind,
+                refine_leaf,
+            });
+        }
+        if !join_forest_is_acyclic(&guard_leaves, &all_plain, &col_to_leaf) {
+            return Ok(None);
+        }
+
+        let mut guard_plain: Vec<Expr> = leading_plain.to_vec();
+        let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+        let mut refined_any_leaf = false;
+        for step in steps {
+            match step {
+                Step::Plain(expr) => {
+                    guard_plain.push(expr.clone());
+                    base = wrap_filter(base, vec![expr.clone()]);
+                }
+                Step::Subquery {
+                    expr,
+                    kind,
+                    refine_leaf,
+                } => {
+                    let Some(LiftedNonCrossConjunct {
+                        base: next_base,
+                        refinement,
+                    }) = self.lift_one_non_cross_conjunct(
+                        base,
+                        expr,
+                        kind,
+                        &guard_leaves,
+                        &guard_plain,
+                        !refined_any_leaf,
+                        refine_leaf.is_some(),
+                        filter_safe_ctes,
+                    )?
+                    else {
+                        unreachable!("pre-validated join forest must build permission tree");
+                    };
+                    base = next_base;
+                    if let (
+                        Some(leaf_idx),
+                        Some(ScalarChainRefinement {
+                            scalar_ctes,
+                            rewritten,
+                        }),
+                    ) = (refine_leaf, refinement)
+                    {
+                        let leaf = std::mem::replace(
+                            &mut guard_leaves[leaf_idx],
+                            LogicalPlan::Values {
+                                schema: Schema::new(vec![]),
+                                rows: vec![],
+                            },
+                        );
+                        guard_leaves[leaf_idx] =
+                            self.refine_guard_leaf(leaf, &scalar_ctes, &rewritten)?;
+                        refined_any_leaf = true;
+                    }
+                }
+            }
+        }
+
+        for expr in rest[last_fallible_idx + 1..].iter().cloned() {
             base = self.lift_filter_conjunct(base, expr)?;
         }
         self.changed = true;
