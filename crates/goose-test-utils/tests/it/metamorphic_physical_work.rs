@@ -387,7 +387,8 @@ fn schema_o1_index_matches_linear_semantics_and_invalidates_on_mutation() {
         }
         fields.push(f);
     }
-    // Add duplicate name and dotted column name to verify earliest-index precedence.
+    // Add duplicate name and dotted column name to verify earliest-index precedence
+    // and that a qualified lookup never matches a dotted name.
     fields.push(
         Field::nullable("col_5", DataType::Int64)
             .with_qualifier("dup")
@@ -405,7 +406,7 @@ fn schema_o1_index_matches_linear_semantics_and_invalidates_on_mutation() {
     assert_eq!(schema.index_of_id(ColumnId(200)), Some(64));
     assert_eq!(schema.index_of_column(Some("dup"), "col_5"), Some(64));
     assert_eq!(schema.index_of_column(Some("t1"), "col_6"), Some(6));
-    assert_eq!(schema.index_of_column(Some("t2"), "special"), Some(65));
+    assert_eq!(schema.index_of_column(Some("t2"), "special"), Some(66));
     assert_eq!(
         schema.required_indices(&HashSet::from([ColumnId(10), ColumnId(202), ColumnId(1)])),
         vec![0, 9, 66]

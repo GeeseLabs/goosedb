@@ -74,23 +74,45 @@ fn scan_rebinding_preserves_layout_and_predicates() {
 }
 
 #[test]
-fn qualifier_clearing_project_is_kept_when_it_would_shadow_dotted_column() {
-    let raw = Schema::new(vec![
+fn qualifier_clearing_project_ignores_literal_dotted_column_and_protects_qualified_match() {
+    let dotted_raw = Schema::new(vec![
         Field::new("x", DataType::Int64, true).with_qualifier("q"),
         Field::new("q.x", DataType::Int64, true),
     ])
     .with_global_ids();
-    let input = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", raw.clone()));
-    let mut cleared = raw.clone();
-    cleared.fields[0].qualifier = None;
-    let plan = LogicalPlan::Project {
-        input: Box::new(input),
-        exprs: raw.fields.iter().map(col_ref).collect(),
-        schema: cleared,
+    let dotted_input =
+        LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", dotted_raw.clone()));
+    let mut dotted_cleared = dotted_raw.clone();
+    dotted_cleared.fields[0].qualifier = None;
+    let dotted_plan = LogicalPlan::Project {
+        input: Box::new(dotted_input.clone()),
+        exprs: dotted_raw.fields.iter().map(col_ref).collect(),
+        schema: dotted_cleared,
     };
     assert_eq!(
-        RedundantElimination.optimize(plan.clone()).unwrap(),
-        (plan, false)
+        RedundantElimination.optimize(dotted_plan).unwrap(),
+        (dotted_input, true)
+    );
+
+    let qualified_raw = Schema::new(vec![
+        Field::new("x", DataType::Int64, true).with_qualifier("q"),
+        Field::new("x", DataType::Int64, true).with_qualifier("q"),
+    ])
+    .with_global_ids();
+    let qualified_input =
+        LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", qualified_raw.clone()));
+    let mut qualified_cleared = qualified_raw.clone();
+    qualified_cleared.fields[0].qualifier = None;
+    let qualified_plan = LogicalPlan::Project {
+        input: Box::new(qualified_input),
+        exprs: qualified_raw.fields.iter().map(col_ref).collect(),
+        schema: qualified_cleared,
+    };
+    assert_eq!(
+        RedundantElimination
+            .optimize(qualified_plan.clone())
+            .unwrap(),
+        (qualified_plan, false)
     );
 }
 

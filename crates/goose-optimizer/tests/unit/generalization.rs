@@ -270,6 +270,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
 }
 #[test]
 fn shared_windows_and_sets_bind_self_join_columns_by_position() {
+    let id = |side: &str| col(format!("{side}.id"));
     let make = |l: &str, r: &str, wrong: bool| {
         let base = scan("items", &["id"]);
         let a = project_named(base.clone(), vec![(col("id"), format!("{l}.id"))]);
@@ -278,10 +279,10 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             a,
             b,
             JoinType::Inner,
-            vec![(qualified_col(l, "id"), qualified_col(r, "id"))],
-            Some(qualified_col(if wrong { r } else { l }, "id").gt(lit(0i64))),
+            vec![(id(l), id(r))],
+            Some(id(if wrong { r } else { l }).gt(lit(0i64))),
         );
-        let projection = project_named(inner, vec![(qualified_col(l, "id"), "k")]);
+        let projection = project_named(inner, vec![(id(l), "k")]);
         let win = WindowExpr {
             func: WindowFunc::Rank,
             args: vec![],
@@ -670,11 +671,11 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
             ab.clone(),
             c.clone(),
             JoinType::Inner,
-            vec![(key, qualified_col("c", "k"))],
+            vec![(key, col("c.k"))],
             filter,
         )
     };
-    let orig = make(qualified_col("a", "k"), Some(col("a.v").lt(col("c.k"))));
+    let orig = make(col("a.k"), Some(col("a.v").lt(col("c.k"))));
     let out = goose_optimizer::test_utils::outer::rewrite(orig.clone());
     assert!(out.transformed);
     assert_eq!(out.data.schema(), orig.schema());

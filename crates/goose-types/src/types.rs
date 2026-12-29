@@ -433,7 +433,6 @@ struct SchemaIndex {
     by_name: HashMap<Box<str>, usize>,
     by_id: ColumnIdIndex,
     by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>>,
-    has_dotted_names: bool,
 }
 
 impl SchemaIndex {
@@ -444,7 +443,6 @@ impl SchemaIndex {
             bound: 0,
         };
         let mut by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>> = HashMap::new();
-        let mut has_dotted_names = false;
         for (i, field) in fields.iter().enumerate() {
             by_name.entry(field.name.as_str().into()).or_insert(i);
             by_id.insert(field.id, i);
@@ -455,15 +453,11 @@ impl SchemaIndex {
                     .entry(field.name.as_str().into())
                     .or_insert(i);
             }
-            if field.name.contains('.') {
-                has_dotted_names = true;
-            }
         }
         Self {
             by_name,
             by_id,
             by_qualified,
-            has_dotted_names,
         }
     }
 
@@ -476,21 +470,7 @@ impl SchemaIndex {
     }
 
     fn index_of_qualified(&self, qualifier: &str, name: &str) -> Option<usize> {
-        let direct = self
-            .by_qualified
-            .get(qualifier)
-            .and_then(|cols| cols.get(name))
-            .copied();
-        let dotted = if self.has_dotted_names {
-            let full = format!("{qualifier}.{name}");
-            self.by_name.get(full.as_str()).copied()
-        } else {
-            None
-        };
-        match (direct, dotted) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.by_qualified.get(qualifier)?.get(name).copied()
     }
 }
 
@@ -838,18 +818,18 @@ impl Schema {
         self.index_of_column(qualifier, name)
     }
 
+    /// Position of the first column named `name` whose qualifier is exactly `qualifier`, or of the
+    /// first column named `name` when no qualifier is given. A dot in a column name is an
+    /// ordinary character: `"a.b"` is never the column `b` of `a`.
     pub fn index_of_column(&self, qualifier: Option<&str>, name: &str) -> Option<usize> {
         if let Some(q) = qualifier {
             if let Some(index) = self.fields.get_index() {
                 return index.index_of_qualified(q, name);
             }
-            return self.fields.iter().position(|f| {
-                (f.qualifier.as_deref() == Some(q) && f.name == name)
-                    || f.name
-                        .strip_prefix(q)
-                        .and_then(|rest| rest.strip_prefix('.'))
-                        == Some(name)
-            });
+            return self
+                .fields
+                .iter()
+                .position(|f| f.qualifier.as_deref() == Some(q) && f.name == name);
         }
         self.index_of(name)
     }

@@ -261,7 +261,7 @@ mod case_tests {
     fn masked_case_binds_qualified_columns_with_dots_before_gathering() {
         let ty = DataType::Int64;
         let schema = Arc::new(Schema::new(vec![
-            Field::new("q.a.b", ty.clone(), false),
+            Field::new("a.b", ty.clone(), false).with_qualifier("q"),
             Field::new("a.b", ty.clone(), false),
         ]));
         let values = |a: i64, b: i64| Vector::from_scalars(&ty, &[a.into(), b.into()]).unwrap();
