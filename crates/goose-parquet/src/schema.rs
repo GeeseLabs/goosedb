@@ -15,7 +15,11 @@
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
 use goose_vector::IoError;
+use goose_vector::Vector;
 use parquet::basic::ConvertedType;
 use parquet::basic::LogicalType;
 use parquet::basic::TimeUnit;
@@ -265,6 +269,16 @@ pub(crate) fn int96_to_micros(words: &[u32]) -> exn::Result<i64, IoError> {
         .map_err(|_| IoError::overflow("Parquet INT96 timestamp exceeds microsecond range").into())
 }
 
+/// Converts one PLAIN `INT96` value: nanoseconds since midnight, then the Julian day.
+pub(crate) fn int96_bytes_to_micros(bytes: [u8; 12]) -> exn::Result<i64, IoError> {
+    let (words, _) = bytes.as_chunks::<4>();
+    int96_to_micros(&[
+        u32::from_le_bytes(words[0]),
+        u32::from_le_bytes(words[1]),
+        u32::from_le_bytes(words[2]),
+    ])
+}
+
 pub fn uuid_text(bytes: &[u8]) -> exn::Result<[u8; 36], IoError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     if bytes.len() != 16 {
@@ -351,46 +365,89 @@ impl ScalarEncoding {
         }
     }
 
-    pub fn decode_i64(self, value: i64) -> exn::Result<ScalarValue, IoError> {
-        Ok(match self {
-            Self::TimestampMillis => ScalarValue::TimestampMicros(checked_timestamp_millis(value)?),
-            Self::TimestampNanos => ScalarValue::TimestampMicros(value.div_euclid(1_000)),
-            Self::TimeMillis => ScalarValue::Int64(checked_time_millis(value)?),
-            Self::TimeMicros => ScalarValue::Int64(checked_time_micros(value)?),
-            Self::TimeNanos => ScalarValue::Int64(checked_time_nanos(value)?),
-            _ => exn::bail!(IoError::data_corruption(
+    /// Logical Goose type produced by this converted Parquet encoding.
+    #[inline]
+    pub(crate) const fn target_type(self) -> DataType {
+        match self {
+            Self::TimestampMillis | Self::TimestampNanos | Self::Int96 => DataType::TimestampMicros,
+            Self::TimeMillis | Self::TimeMicros | Self::TimeNanos => DataType::Int64,
+            Self::Uuid => DataType::Utf8,
+            Self::Float16 => DataType::Float32,
+        }
+    }
+
+    /// Rejects incompatible requested types before converting stored lanes.
+    #[inline]
+    pub(crate) fn check_target_type(self, dt: &DataType) -> exn::Result<(), IoError> {
+        let expected = self.target_type();
+        if *dt != expected {
+            exn::bail!(IoError::data_corruption(format!(
+                "Parquet converted scalar type mismatch: expected {expected}, got {dt}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Microseconds of one stored temporal value, since the epoch or since midnight.
+    #[inline]
+    pub(crate) fn micros(self, value: i64) -> exn::Result<i64, IoError> {
+        match self {
+            Self::TimestampMillis => checked_timestamp_millis(value),
+            Self::TimestampNanos => Ok(value.div_euclid(1_000)),
+            Self::TimeMillis => checked_time_millis(value),
+            Self::TimeMicros => checked_time_micros(value),
+            Self::TimeNanos => checked_time_nanos(value),
+            Self::Int96 | Self::Uuid | Self::Float16 => exn::bail!(IoError::data_corruption(
                 "Unexpected Parquet temporal encoding"
             )),
+        }
+    }
+
+    pub fn decode_i64(self, value: i64) -> exn::Result<ScalarValue, IoError> {
+        let micros = self.micros(value)?;
+        Ok(match self {
+            Self::TimestampMillis | Self::TimestampNanos => ScalarValue::TimestampMicros(micros),
+            _ => ScalarValue::Int64(micros),
         })
     }
 
     pub fn decode(self, bytes: &[u8]) -> exn::Result<ScalarValue, IoError> {
-        if bytes.len() != self.width() {
-            exn::bail!(IoError::data_corruption(
-                "Invalid converted Parquet scalar width"
-            ));
+        let width = || IoError::data_corruption("Invalid converted Parquet scalar width");
+        macro_rules! lane {
+            () => {
+                bytes.try_into().map_err(|_| width())?
+            };
         }
         Ok(match self {
             Self::TimestampMillis | Self::TimestampNanos | Self::TimeMicros | Self::TimeNanos => {
-                self.decode_i64(i64::from_le_bytes(bytes.try_into().unwrap()))?
+                self.decode_i64(i64::from_le_bytes(lane!()))?
             }
-            Self::TimeMillis => {
-                self.decode_i64(i64::from(i32::from_le_bytes(bytes.try_into().unwrap())))?
+            Self::TimeMillis => self.decode_i64(i64::from(i32::from_le_bytes(lane!())))?,
+            Self::Int96 => ScalarValue::TimestampMicros(int96_bytes_to_micros(lane!())?),
+            Self::Uuid => {
+                if bytes.len() != self.width() {
+                    exn::bail!(width());
+                }
+                ScalarValue::Utf8(
+                    String::from_utf8(uuid_text(bytes)?.to_vec()).expect("hex is ASCII"),
+                )
             }
-            Self::Int96 => {
-                let words = [
-                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[8..].try_into().unwrap()),
-                ];
-                ScalarValue::TimestampMicros(int96_to_micros(&words)?)
-            }
-            Self::Uuid => ScalarValue::Utf8(
-                String::from_utf8(uuid_text(bytes)?.to_vec()).expect("hex is ASCII"),
-            ),
-            Self::Float16 => ScalarValue::Float32(float16_to_f32(u16::from_le_bytes(
-                bytes.try_into().unwrap(),
-            ))),
+            Self::Float16 => ScalarValue::Float32(float16_to_f32(u16::from_le_bytes(lane!()))),
         })
     }
+}
+
+/// Wraps microsecond lanes in the logical type of a converted temporal column.
+pub(crate) fn micros_vector(
+    dt: &DataType,
+    values: AlignedBuffer<i64>,
+    nulls: Option<Bitmap>,
+) -> exn::Result<Vector, IoError> {
+    Ok(Vector::Flat(match dt {
+        DataType::TimestampMicros => FlatVector::TimestampMicros { values, nulls },
+        DataType::Int64 => FlatVector::Int64 { values, nulls },
+        other => exn::bail!(IoError::data_corruption(format!(
+            "Parquet temporal storage cannot decode to {other}"
+        ))),
+    }))
 }

@@ -476,6 +476,18 @@ pub fn decode_plain_or_rle_page(
     dt: &DataType,
     col_meta: &ColumnChunkMetaData,
 ) -> exn::Result<Vector, IoError> {
+    if parsed.encoding != Encoding::RLE
+        && let Some(encoding) = crate::schema::scalar_encoding(col_meta.column_descr())?
+    {
+        return super::plain::decode_converted_page(
+            encoding,
+            parsed.values_buf,
+            parsed.non_null_count,
+            parsed.valid_bm.as_ref(),
+            parsed.page_rows,
+            dt,
+        );
+    }
     let dense = if parsed.encoding == Encoding::RLE {
         decode_rle_bool_values(parsed.values_buf, parsed.non_null_count)?
     } else {
