@@ -418,6 +418,22 @@ impl JobManager {
         }
         {
             let session = &mut control.catalog.write_state().session;
+            if let Some(ref selected) = req.session_namespace {
+                let db = selected.catalog.as_deref().unwrap_or("memory").to_owned();
+                let ns = if db.eq_ignore_ascii_case("memory") {
+                    None
+                } else {
+                    selected
+                        .schema
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                        .map(str::to_owned)
+                };
+                let _ = session.execute_context_statement(goose_sql::ContextStatement::Use {
+                    database: db,
+                    namespace: ns,
+                });
+            }
             session.set_write_origin(req.write_origin.clone());
             session.set_commit_idempotency_key(
                 req.idempotency_key
@@ -589,7 +605,7 @@ impl JobManager {
         let mut j = self
             .hot
             .get(id)
-            .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
+            .ok_or_else(|| ControlError::not_found("Unknown job"))?;
         a.observe_pool_wait(&mut j.progress);
         mutate(a, &mut j);
         self.hot.update(&j)
@@ -649,7 +665,7 @@ impl JobManager {
             let mut r = self
                 .hot
                 .get(id)
-                .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
+                .ok_or_else(|| ControlError::not_found("Unknown job"))?;
             let Some(a) = active.get(id) else {
                 let code = r
                     .error_code
@@ -767,6 +783,15 @@ impl JobManager {
             let final_sandbox = control.catalog.read_session().sandbox();
             out.lock().merge(final_sandbox);
         }
+        if result.is_ok()
+            && let Some(out) = &req.session_namespace_out
+        {
+            let rt = control.catalog.read_session().runtime_context();
+            *out.lock() = super::types::SessionNamespace {
+                catalog: rt.database().map(str::to_owned),
+                schema: rt.namespace().map(str::to_owned),
+            };
+        }
         // Roll back saved batches only while they are known to be unpublished.
         struct Publication<'a> {
             results: &'a Results,
@@ -795,7 +820,7 @@ impl JobManager {
         let mut r = self
             .hot
             .get(id)
-            .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
+            .ok_or_else(|| ControlError::not_found("Unknown job"))?;
         if deadline.remaining_ms() == Some(0) {
             a.reason.get_or_insert(StopReason::Timeout);
         }

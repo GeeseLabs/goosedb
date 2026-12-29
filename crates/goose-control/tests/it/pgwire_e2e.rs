@@ -1243,7 +1243,8 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         ("SHOW transaction_isolation", "read committed"),
         ("show transaction isolation level", "read committed"),
         ("SHOW standard_conforming_strings;", "on"),
-        ("SELECT current_schema()", "main"),
+        ("SHOW search_path", "default"),
+        ("SELECT current_schema()", "default"),
         ("/* probe */ SELECT pg_catalog.current_database()", "ada"),
     ] {
         let replies = client.query(sql).await;
@@ -1262,7 +1263,7 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
     let multi_rows = rows(&multi);
     assert_eq!(multi_rows.len(), 1);
     assert_eq!(multi_rows[0][0], "ada");
-    assert_eq!(multi_rows[0][1], "main");
+    assert_eq!(multi_rows[0][1], "default");
     assert!(
         multi_rows[0][2].starts_with("PostgreSQL 15.0 (GooseDB "),
         "{multi_rows:?}"
@@ -1271,7 +1272,7 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         .query("SELECT pg_catalog.current_database() AS db, current_schema() s, current_user AS \"User\"")
         .await;
     assert_eq!(kinds(&aliased), ['T', 'D', 'C', 'Z']);
-    assert_eq!(rows(&aliased), [["ada", "main", "ada"]]);
+    assert_eq!(rows(&aliased), [["ada", "default", "ada"]]);
     let desc = &aliased[0].body;
     assert_eq!(i16::from_be_bytes([desc[0], desc[1]]), 3);
     assert!(desc.windows(3).any(|w| w == b"db\0"));
@@ -1708,6 +1709,403 @@ async fn pgwire_disconnect_during_submit_cancels_submitted_job_without_orphan() 
             "disconnected PGWire client left an orphaned active job"
         );
         tokio::task::yield_now().await;
+    }
+
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pgwire_bi_schema_search_path_quoted_gucs_datestyle_and_show_all() {
+    // 1. Default memory session: current_schema() and search_path are "default" (never "main") and
+    //    `SELECT * FROM <current_schema>.<table>` resolves registered memory tables.
+    let mem_control = open_plane();
+    let mem_schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "id",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let mem_batch = goose_vector::RowVector::new(
+        Arc::new(mem_schema.clone()),
+        vec![
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int64,
+                &[goose_ir::ScalarValue::Int64(7)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    mem_control.catalog.register_custom_table(
+        "mem_items",
+        Arc::new(goose_io::MemoryTableSource::new(
+            "mem_items",
+            mem_schema,
+            vec![mem_batch],
+        )),
+    );
+    let mem_server = Server::start(mem_control).await;
+    let mut mem_client = mem_server.client().await;
+    assert_eq!(
+        rows(&mem_client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+    assert_eq!(
+        rows(&mem_client.query("SHOW search_path").await),
+        [["default"]]
+    );
+    assert_eq!(
+        rows(&mem_client.query("SHOW \"search_path\"").await),
+        [["default"]]
+    );
+    assert_eq!(
+        rows(&mem_client.query("SELECT id FROM default.mem_items").await),
+        [["7"]]
+    );
+    assert_eq!(
+        rows(
+            &mem_client
+                .query("SELECT id FROM \"default\".mem_items")
+                .await
+        ),
+        [["7"]]
+    );
+    mem_server.shutdown.request_shutdown();
+    mem_server.task.await.unwrap().unwrap();
+
+    // 2. Workspace with `[defaults] catalog = "lake.analytics"` + `USE` + `SET [LOCAL]
+    //    search_path`.
+    let dir = TestDir::new("pgwire-bi-schema");
+    let wh_uri = goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
+    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        r#"[defaults]
+catalog = "lake.analytics"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "{wh_uri}"
+read_only = false
+"#
+    ))
+    .unwrap();
+    let control = plane(
+        ControlPlaneConfig {
+            allow_local_paths: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    control.reload_workspace(None, Some(&ws)).unwrap();
+    for setup_sql in [
+        "CREATE SCHEMA lake.analytics",
+        "CREATE SCHEMA lake.staging",
+        "CREATE SCHEMA lake.default",
+        "CREATE TABLE lake.analytics.orders (id BIGINT)",
+        "INSERT INTO lake.analytics.orders VALUES (101)",
+        "CREATE TABLE lake.staging.orders (id BIGINT)",
+        "INSERT INTO lake.staging.orders VALUES (202)",
+        "CREATE TABLE lake.default.root_tbl (id BIGINT)",
+        "INSERT INTO lake.default.root_tbl VALUES (303)",
+    ] {
+        control
+            .session_overlay()
+            .execute_sql(setup_sql, None)
+            .unwrap();
+    }
+
+    let server = Server::start(control).await;
+    let mut client = server.client().await;
+
+    // Fresh session inherits `[defaults].catalog = "lake.analytics"`.
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["analytics"]]
+    );
+    assert_eq!(
+        rows(&client.query("SHOW search_path").await),
+        [["analytics"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["101"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM analytics.orders").await),
+        [["101"]]
+    );
+
+    // Extended query protocol Describe + Execute also resolves against active session schema.
+    let ext_replies = client
+        .batch(&[
+            parse("q_ord", "SELECT id FROM orders WHERE id = $1", &[]),
+            describe('S', "q_ord"),
+            bind("q_ord", &[Some(b"101")], false),
+            execute(0),
+            sync(),
+        ])
+        .await;
+    assert_eq!(rows(&ext_replies), [["101"]], "{ext_replies:?}");
+
+    // `SET search_path` (including `$user` skip and multi-arg list) aligns `current_schema()`,
+    // `SHOW search_path`, and SQL table resolution.
+    client
+        .query("SET \"search_path\" TO \"$user\", 'staging', 'default'")
+        .await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["staging"]]
+    );
+    assert_eq!(
+        rows(&client.query("SHOW \"search_path\"").await),
+        [["\"$user\", staging, default"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["202"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM staging.orders").await),
+        [["202"]]
+    );
+
+    // Explicitly setting `search_path = 'default'` overrides `[defaults].catalog =
+    // "lake.analytics"`.
+    client.query("SET search_path = 'default'").await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+    assert_eq!(rows(&client.query("SHOW search_path").await), [["default"]]);
+    assert_eq!(
+        rows(&client.query("SELECT id FROM root_tbl").await),
+        [["303"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM default.root_tbl").await),
+        [["303"]]
+    );
+
+    // `SET LOCAL search_path` scopes to the transaction block and rolls back cleanly.
+    client
+        .query("BEGIN; SET LOCAL \"search_path\" = 'staging'")
+        .await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["staging"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["202"]]
+    );
+    client.query("ROLLBACK").await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+
+    // `RESET "search_path"` restores the session's `[defaults].catalog` schema (`analytics`).
+    client.query("RESET \"search_path\"").await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["analytics"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["101"]]
+    );
+
+    // `USE` updates the stateful PGWire session catalog & schema; failed `USE` preserves state.
+    let use_staging = client.query("USE lake.staging").await;
+    assert_eq!(rows(&use_staging), [["lake", "staging"]]);
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["staging"]]
+    );
+    assert_eq!(rows(&client.query("SHOW search_path").await), [["staging"]]);
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["202"]]
+    );
+
+    let bad_use = client.query("USE no_such_catalog.foo").await;
+    assert!(bad_use.iter().any(|r| r.kind == 'E'), "{bad_use:?}");
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["staging"]]
+    );
+
+    let use_lake = client.query("USE lake").await;
+    assert_eq!(rows(&use_lake), [["lake", "default"]]);
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM root_tbl").await),
+        [["303"]]
+    );
+
+    let use_mem = client.query("USE memory").await;
+    assert_eq!(rows(&use_mem), [["memory", "default"]]);
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["default"]]
+    );
+
+    // `DISCARD ALL` restores the server baseline (`lake.analytics`).
+    client.query("DISCARD ALL").await;
+    assert_eq!(
+        rows(&client.query("SELECT current_schema()").await),
+        [["analytics"]]
+    );
+    assert_eq!(
+        rows(&client.query("SELECT id FROM orders").await),
+        [["101"]]
+    );
+
+    // 3. Multi-argument `DateStyle` + double-quoted GUC identifiers (`SET`, `SHOW`, `RESET`).
+    for (set_sql, expected) in [
+        ("SET DateStyle = 'ISO', 'MDY'", "ISO, MDY"),
+        ("SET DateStyle TO 'ISO', 'DMY'", "ISO, DMY"),
+        ("SET \"DateStyle\" = 'ISO', 'YMD'", "ISO, YMD"),
+        ("SET \"DateStyle\" = 'MDY', 'ISO'", "ISO, MDY"),
+        ("SET \"DateStyle\" = 'ISO, DMY'", "ISO, DMY"),
+        ("SET DateStyle = 'YMD'", "ISO, YMD"),
+        ("SET DateStyle = 'ISO'", "ISO, YMD"),
+    ] {
+        let replies = client.query(set_sql).await;
+        assert!(
+            !replies.iter().any(|r| r.kind == 'E'),
+            "{set_sql}: {replies:?}"
+        );
+        assert_eq!(
+            rows(&client.query("SHOW \"DateStyle\"").await),
+            [[expected]],
+            "{set_sql}"
+        );
+    }
+    // Negative DateStyle & search_path boundary matrix: rejected with 22023 without mutating state.
+    for invalid_set in [
+        "SET DateStyle = 'Postgres'",
+        "SET DateStyle = 'Postgres', 'MDY'",
+        "SET DateStyle = 'SQL', 'DMY'",
+        "SET DateStyle = 'German', 'DMY'",
+        "SET DateStyle = 'ISO', 'BOGUS'",
+        "SET DateStyle = 'ISO', 'MDY', 'DMY'",
+        "SET DateStyle = ''",
+        "SET DateStyle = 'ISO', ''",
+        "SET search_path = '\"\"'",
+        "SET search_path = 'analytics', ''",
+    ] {
+        let replies = client.query(invalid_set).await;
+        assert_eq!(sqlstate(&replies), "22023", "{invalid_set}: {replies:?}");
+    }
+    assert_eq!(
+        rows(&client.query("SHOW \"DateStyle\"").await),
+        [["ISO, YMD"]]
+    );
+    let reset_ds = client.query("RESET \"DateStyle\"").await;
+    assert!(
+        reset_ds
+            .iter()
+            .any(|r| r.kind == 'S' && r.text() == "DateStyle=ISO, MDY"),
+        "{reset_ds:?}"
+    );
+    assert_eq!(rows(&client.query("SHOW DateStyle").await), [["ISO, MDY"]]);
+
+    let set_tz = client.query("SET \"TimeZone\" = 'UTC'").await;
+    assert!(!set_tz.iter().any(|r| r.kind == 'E'));
+    assert_eq!(rows(&client.query("SHOW \"TimeZone\"").await), [["UTC"]]);
+    assert!(
+        !client
+            .query("RESET \"TimeZone\"")
+            .await
+            .iter()
+            .any(|r| r.kind == 'E')
+    );
+
+    let set_app = client.query("SET \"application_name\" = 'DBeaver'").await;
+    assert!(
+        set_app
+            .iter()
+            .any(|r| r.kind == 'S' && r.text() == "application_name=DBeaver"),
+        "{set_app:?}"
+    );
+    assert_eq!(
+        rows(&client.query("SHOW \"application_name\"").await),
+        [["DBeaver"]]
+    );
+    // Single-quoted `'DEFAULT'` is a literal string value, whereas unquoted `DEFAULT` resets.
+    client.query("SET \"application_name\" = 'DEFAULT'").await;
+    assert_eq!(
+        rows(&client.query("SHOW \"application_name\"").await),
+        [["DEFAULT"]]
+    );
+    client.query("SET \"application_name\" = DEFAULT").await;
+    assert_eq!(
+        rows(&client.query("SHOW \"application_name\"").await),
+        [[""]]
+    );
+    client.query("SET \"application_name\" = 'DBeaver'").await;
+
+    // 4. `SHOW ALL` returns `(name, setting, description)` across simple and extended protocols.
+    client.query("BEGIN READ ONLY").await;
+    let show_all = client.query("/* BI probe */ SHOW ALL;").await;
+    assert_eq!(
+        show_all[0].columns(),
+        ["name:25:-1:0", "setting:25:-1:0", "description:25:-1:0"]
+    );
+    let all_rows = rows(&show_all);
+    assert!(all_rows.len() >= 19, "{all_rows:?}");
+    let by_name: std::collections::BTreeMap<&str, (&str, &str)> = all_rows
+        .iter()
+        .map(|r| {
+            assert_eq!(r.len(), 3);
+            assert!(!r[0].is_empty() && !r[2].is_empty(), "{r:?}");
+            (r[0].as_str(), (r[1].as_str(), r[2].as_str()))
+        })
+        .collect();
+    assert_eq!(by_name.get("DateStyle").map(|v| v.0), Some("ISO, MDY"));
+    assert_eq!(by_name.get("TimeZone").map(|v| v.0), Some("UTC"));
+    assert_eq!(
+        by_name.get("application_name").map(|v| v.0),
+        Some("DBeaver")
+    );
+    assert_eq!(by_name.get("search_path").map(|v| v.0), Some("analytics"));
+    assert_eq!(
+        by_name.get("transaction_read_only").map(|v| v.0),
+        Some("on")
+    );
+    assert_eq!(
+        show_all
+            .iter()
+            .find(|r| r.kind == 'C')
+            .map(Reply::text)
+            .as_deref(),
+        Some("SHOW")
+    );
+
+    let ext_show_all = client
+        .batch(&[
+            parse("all_gucs", "SHOW ALL", &[]),
+            describe('S', "all_gucs"),
+            bind("all_gucs", &[], false),
+            execute(0),
+            sync(),
+        ])
+        .await;
+    assert_eq!(rows(&ext_show_all), all_rows);
+    client.query("ROLLBACK").await;
+
+    // 5. Double-quoted GUC names cannot bypass monotonic session sandbox restrictions.
+    client.query("SET sandbox_read_only = true").await;
+    for bypass in [
+        "SET \"sandbox_read_only\" = false",
+        "RESET \"sandbox_read_only\"",
+        "SET \"default_transaction_read_only\" = 'off'",
+    ] {
+        let denied = client.query(bypass).await;
+        assert_eq!(sqlstate(&denied), "42501", "{bypass}: {denied:?}");
     }
 
     server.shutdown.request_shutdown();

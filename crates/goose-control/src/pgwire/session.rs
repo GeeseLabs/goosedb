@@ -34,9 +34,11 @@ use super::Registration;
 use super::Shared;
 use super::cancel_job;
 use super::commands::Command;
+use super::commands::DEFINITIONS;
 use super::commands::Probe;
 use super::commands::Settings;
 use super::commands::TRANSACTION_READ_ONLY;
+use super::commands::primary_schema_from_search_path;
 use super::prepare::Access;
 use super::prepare::check_formats;
 use super::prepare::unknown_portal;
@@ -66,6 +68,7 @@ use crate::http_server::jobs::failed_job_error;
 use crate::http_server::jobs::spawn_chunk_producer;
 use crate::jobs::PageError;
 use crate::jobs::ResultData;
+use crate::jobs::SessionNamespace;
 use crate::jobs::live::ResultChunk;
 
 /// Statements or portals one session may keep.
@@ -186,6 +189,8 @@ pub(super) struct Session<'a> {
     plane: Option<ControlPlane>,
     /// Connection-level monotonic session sandbox (never relaxed by ROLLBACK/RESET/DISCARD).
     sandbox: goose_dataframe::context::SessionSandbox,
+    /// Stateful `(catalog, schema)` selected via SQL `USE` in this PGWire session.
+    session_use: Option<SessionNamespace>,
     pub(super) statements: HashMap<String, Prepared>,
     pub(super) portals: HashMap<String, Portal>,
     /// Extended-protocol messages are ignored after an error until the next Sync.
@@ -202,6 +207,7 @@ impl<'a> Session<'a> {
             transaction: TransactionState::Idle,
             plane: None,
             sandbox: goose_dataframe::context::SessionSandbox::default(),
+            session_use: None,
             statements: HashMap::new(),
             portals: HashMap::new(),
             skip_to_sync: false,
@@ -548,6 +554,7 @@ impl<'a> Session<'a> {
                 }
                 self.statements.clear();
                 self.portals.clear();
+                self.session_use = None;
                 self.reset_settings()?;
             }
             Command::Deallocate(None) => self.statements.clear(),
@@ -556,15 +563,16 @@ impl<'a> Session<'a> {
                     return Err(unknown_statement().into());
                 }
             }
-            Command::Show(_) | Command::Constant(_) => {
-                let values = self.probe_row(command);
-                self.wire.send(b'D', |out| {
-                    out.extend_from_slice(&(values.len() as i16).to_be_bytes());
-                    for value in values {
-                        out.extend_from_slice(&(value.len() as i32).to_be_bytes());
-                        out.extend_from_slice(value.as_bytes());
-                    }
-                });
+            Command::Show(_) | Command::ShowAll | Command::Constant(_) => {
+                for values in self.probe_rows(command) {
+                    self.wire.send(b'D', |out| {
+                        out.extend_from_slice(&(values.len() as i16).to_be_bytes());
+                        for value in values {
+                            out.extend_from_slice(&(value.len() as i32).to_be_bytes());
+                            out.extend_from_slice(value.as_bytes());
+                        }
+                    });
+                }
             }
             Command::Nothing(_) | Command::TypeLookup => {}
         }
@@ -586,6 +594,58 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    fn default_catalog_and_schema(&self) -> (Option<String>, String) {
+        if let Some(selected) = &self.session_use {
+            return (
+                selected.catalog.clone(),
+                selected
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+            );
+        }
+        let baseline = self.shared.control.baseline();
+        let rt = &baseline.runtime;
+        if rt.database().is_some() || rt.namespace().is_some() || rt.workspace().is_some() {
+            return (
+                rt.database().map(str::to_owned),
+                rt.namespace().unwrap_or("default").to_owned(),
+            );
+        }
+        let session_rt = self.shared.control.catalog.read_session().runtime_context();
+        (
+            session_rt.database().map(str::to_owned),
+            session_rt.namespace().unwrap_or("default").to_owned(),
+        )
+    }
+
+    fn active_search_path(&self) -> String {
+        match self.client.settings.explicit("search_path") {
+            Some(explicit) => explicit.to_owned(),
+            None => self.default_catalog_and_schema().1,
+        }
+    }
+
+    fn active_schema(&self) -> String {
+        match self.client.settings.explicit("search_path") {
+            Some(explicit) => primary_schema_from_search_path(explicit, &self.client.user),
+            None => self.default_catalog_and_schema().1,
+        }
+    }
+
+    fn setting_value(&self, name: &str) -> String {
+        match name {
+            TRANSACTION_READ_ONLY => {
+                let read_only = self.is_read_only_transaction()
+                    || self.client.settings.read_only
+                    || self.sandbox.read_only;
+                if read_only { "on" } else { "off" }.to_owned()
+            }
+            "search_path" => self.active_search_path(),
+            other => self.client.settings.get(other).to_owned(),
+        }
+    }
+
     fn probe_value(&self, probe: Probe) -> String {
         match probe {
             Probe::Version => format!(
@@ -593,25 +653,31 @@ impl<'a> Session<'a> {
                 self.client.settings.get("server_version")
             ),
             Probe::Database => self.client.database.clone(),
-            Probe::Schema => "main".to_owned(),
+            Probe::Schema => self.active_schema(),
             Probe::User => self.client.user.clone(),
             Probe::Unlock => String::new(),
         }
     }
 
-    fn probe_row(&self, command: &Command) -> Vec<String> {
+    fn probe_rows(&self, command: &Command) -> Vec<Vec<String>> {
         match command {
-            Command::Show(TRANSACTION_READ_ONLY) => {
-                let read_only = self.is_read_only_transaction()
-                    || self.client.settings.read_only
-                    || self.sandbox.read_only;
-                vec![if read_only { "on" } else { "off" }.to_owned()]
-            }
-            Command::Show(name) => vec![self.client.settings.get(name).to_owned()],
-            Command::Constant(probes) => probes
+            Command::Show(name) => vec![vec![self.setting_value(name)]],
+            Command::ShowAll => DEFINITIONS
                 .iter()
-                .map(|col| self.probe_value(col.probe))
+                .map(|def| {
+                    vec![
+                        def.name.to_owned(),
+                        self.setting_value(def.name),
+                        def.description.to_owned(),
+                    ]
+                })
                 .collect(),
+            Command::Constant(probes) => vec![
+                probes
+                    .iter()
+                    .map(|col| self.probe_value(col.probe))
+                    .collect(),
+            ],
             _ => Vec::new(),
         }
     }
@@ -698,12 +764,18 @@ impl<'a> Session<'a> {
         request.params = params;
         request.read_only = refusal.is_some() || self.sandbox.read_only;
         request.sandbox = self.sandbox;
-        if matches!(
-            goose_sql::parse_context_sql(sql),
-            Ok(Some(goose_sql::ContextStatement::SetSandbox(
-                goose_sql::SandboxUpdate::Lock(true)
-            )))
-        ) {
+        let stripped = goose_sql::strip_leading_sql_comments(sql);
+        if stripped.len() <= 2048
+            && stripped
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("SET"))
+            && matches!(
+                goose_sql::parse_context_sql(stripped),
+                Ok(Some(goose_sql::ContextStatement::SetSandbox(
+                    goose_sql::SandboxUpdate::Lock(true)
+                )))
+            )
+        {
             self.freeze_persistent_settings_into(&mut request.sandbox);
         }
         request.limits.timeout_ms = self
@@ -722,7 +794,29 @@ impl<'a> Session<'a> {
             .into_iter()
             .chain(self.sandbox.max_recursion_depth)
             .min();
+        if self.session_use.is_some() || self.client.settings.explicit("search_path").is_some() {
+            let (catalog, _) = self.default_catalog_and_schema();
+            let schema = self.active_schema();
+            let namespace =
+                (!schema.is_empty() && !schema.eq_ignore_ascii_case("default")).then_some(schema);
+            request.session_namespace = Some(SessionNamespace {
+                catalog,
+                schema: namespace,
+            });
+        }
         request
+    }
+
+    fn absorb_use(&mut self, selected: SessionNamespace) {
+        self.session_use = Some(selected);
+        self.client.settings.clear_explicit("search_path");
+        if let TransactionState::InBlock {
+            persistent: Some(persistent),
+            ..
+        } = &mut self.transaction
+        {
+            persistent.clear_explicit("search_path");
+        }
     }
 
     fn absorb_sandbox(&mut self, updated: goose_dataframe::context::SessionSandbox) {
@@ -752,8 +846,20 @@ impl<'a> Session<'a> {
         let plane = self.plane().await?;
         let mut refusal = self.write_refusal(&plane);
         let sandbox_out = Arc::new(parking_lot::Mutex::new(self.sandbox));
+        let stripped = goose_sql::strip_leading_sql_comments(sql);
+        let has_use = stripped.len() <= 2048
+            && stripped
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("USE"))
+            && matches!(
+                goose_sql::parse_context_sql(stripped),
+                Ok(Some(goose_sql::ContextStatement::Use { .. }))
+            );
+        let namespace_out =
+            has_use.then(|| Arc::new(parking_lot::Mutex::new(SessionNamespace::default())));
         let mut request = self.request(refusal.as_ref(), sql, params);
         request.sandbox_out = Some(sandbox_out.clone());
+        request.session_namespace_out = namespace_out.clone();
         enum SubmitCancelState {
             Pending,
             Bound(String),
@@ -862,6 +968,10 @@ impl<'a> Session<'a> {
                 return Err(PgError::cancelled().into());
             }
             return Err(PgError::from(&failed_job_error(&job, "Query failed")).into());
+        }
+        if let Some(namespace_out) = namespace_out {
+            let selected = namespace_out.lock().clone();
+            self.absorb_use(selected);
         }
         let columns = match access {
             Access::Read => {

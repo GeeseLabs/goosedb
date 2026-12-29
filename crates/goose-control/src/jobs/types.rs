@@ -114,6 +114,14 @@ pub(crate) fn normalize_result_mode(mode: Option<&str>) -> Option<&str> {
     }
 }
 
+/// Stateful `(catalog, schema)` selection propagated across requests on a stateful session.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionNamespace {
+    pub catalog: Option<String>,
+    pub schema: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "JobEnvelope")]
 pub struct JobRequest {
@@ -143,6 +151,14 @@ pub struct JobRequest {
     #[doc(hidden)]
     #[serde(skip)]
     pub sandbox_out: Option<Arc<parking_lot::Mutex<goose_dataframe::context::SessionSandbox>>>,
+    /// Stateful session `(catalog, schema)` inherited from PGWire (`USE` / `SET search_path`).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub session_namespace: Option<SessionNamespace>,
+    /// Optional out-slot receiving the overlay session's `(catalog, schema)` after execution.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub session_namespace_out: Option<Arc<parking_lot::Mutex<SessionNamespace>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

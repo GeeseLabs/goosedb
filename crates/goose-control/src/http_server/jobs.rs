@@ -510,6 +510,9 @@ pub(super) async fn route(
                 .await
                 {
                     Ok(j) => HttpOut::json(200, &control.jobs.live_record(j)),
+                    Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {
+                        HttpOut::not_found(&e.message)
+                    }
                     Err(e) => HttpOut::error(&e),
                 }
             }

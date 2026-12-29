@@ -330,7 +330,8 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "l1_hits",
         "l2_hits",
         "l2_misses",
-        "read_goose('/data/app.goose', 'events')",
+        "read_goose('/data/events.goose')",
+        "Read .goose File",
         "FROM system.tables",
         "data-template",
         "fragment_attempts",
@@ -356,6 +357,10 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
     assert!(
         !html.contains("sys.cluster_metrics"),
         "console.html must not reference non-existent sys.cluster_metrics"
+    );
+    assert!(
+        !html.contains("read_goose('/data/app.goose'") && !html.contains("Read Goose DB"),
+        "console.html must not contain legacy two-argument read_goose container template"
     );
     assert!(
         !html.contains("/api/v1/internal/worker/"),
