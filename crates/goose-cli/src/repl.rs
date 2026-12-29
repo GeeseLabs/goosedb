@@ -431,89 +431,100 @@ pub(crate) enum MetaPlan {
     },
 }
 
-/// Splits a script into ordered dot-command lines and SQL statements, preserving exact byte
-/// ranges into `script` for SQL statements so error diagnostics point at the source file.
+/// Splits a script into ordered dot-command lines and SQL statements in a single O(N) forward
+/// pass, preserving exact byte ranges into `script` for SQL statements so error diagnostics point
+/// at the source file.
 pub(crate) fn split_script_entries(script: &str) -> Vec<ScriptEntry> {
     let mut entries = Vec::new();
-    let mut pending_start: Option<usize> = None;
     let mut pos = 0usize;
     let total_len = script.len();
-    for line in script.split_inclusive('\n') {
-        let line_start = pos;
-        pos += line.len();
-        let eof = pos == total_len;
-        if pending_start.is_none() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("--") {
-                continue;
+    let mut at_line_start = true;
+    let mut decl_probe = lexer::DeclarationProbe::new();
+
+    while pos < total_len {
+        let rest = &script[pos..];
+        let trimmed_rest = match lexer::strip_leading_ws_and_comments(rest) {
+            Some(s) => s,
+            None => {
+                // Unterminated block comment: forward verbatim so SQL reports the syntax error.
+                let lead = rest.len() - rest.trim_start().len();
+                let trim_len = rest.trim().len();
+                if trim_len > 0 {
+                    entries.push(ScriptEntry::Sql {
+                        range: pos + lead..pos + lead + trim_len,
+                        expanded: false,
+                    });
+                }
+                break;
             }
-            if registry::is_meta(trimmed) {
-                entries.push(ScriptEntry::Meta(trimmed.to_owned()));
-                continue;
-            }
-            pending_start = Some(line_start);
+        };
+        let skipped = &rest[..rest.len() - trimmed_rest.len()];
+        at_line_start = lexer::is_at_line_start_after(skipped, at_line_start);
+        pos = total_len - trimmed_rest.len();
+        if pos >= total_len {
+            break;
         }
-        let start = pending_start.unwrap();
-        let mut cursor = start;
-        let window = &script[cursor..pos];
-        if crate::workspace::is_declaration(window) {
-            let consumed = lexer::declaration_prefix(window, eof);
+
+        let rest = &script[pos..];
+        if at_line_start {
+            let first_line = lexer::split_lines_inclusive(rest).next().unwrap_or(rest);
+            let first_trimmed = first_line.trim();
+            if registry::is_meta(first_trimmed) {
+                entries.push(ScriptEntry::Meta(first_trimmed.to_owned()));
+                pos += first_line.len();
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        if decl_probe.is_declaration_at(script, pos) {
+            let consumed = lexer::declaration_prefix(rest, true);
             if consumed > 0 {
-                let raw = &script[cursor..cursor + consumed];
+                let raw = &script[pos..pos + consumed];
                 let lead = raw.len() - raw.trim_start().len();
                 let trim_len = raw.trim().len();
                 if trim_len > 0 {
                     entries.push(ScriptEntry::Sql {
-                        range: cursor + lead..cursor + lead + trim_len,
+                        range: pos + lead..pos + lead + trim_len,
                         expanded: false,
                     });
                 }
-                cursor += consumed;
+                at_line_start = raw.ends_with(['\n', '\r']);
+                pos += consumed;
+                continue;
             }
         }
-        if cursor == start || !crate::workspace::is_declaration(&script[cursor..pos]) {
-            let rest = &script[cursor..pos];
-            if lexer::ends_with_expanded_terminator(rest) {
-                let lead = rest.len() - rest.trim_start().len();
-                let trimmed = rest.trim();
-                let (sql, _) = lexer::strip_expanded_terminator(trimmed);
-                let sql_len = sql.trim_end().len();
-                if sql_len > 0 {
+
+        let mut scanner = lexer::SqlScanner::new(rest);
+        match scanner.next_terminator() {
+            Some(ev) => {
+                let (end, expanded) = match ev {
+                    lexer::ScanEvent::Semicolon(end) => (end, false),
+                    lexer::ScanEvent::Expanded(end) => (end, true),
+                };
+                let body = &rest[..end];
+                if !lexer::is_only_ws_or_comments(body) {
+                    let lead = body.len() - body.trim_start().len();
+                    let trim_len = body.trim().len();
                     entries.push(ScriptEntry::Sql {
-                        range: cursor + lead..cursor + lead + sql_len,
-                        expanded: true,
+                        range: pos + lead..pos + lead + trim_len,
+                        expanded,
                     });
                 }
-                cursor = pos;
-            } else {
-                let (stmts, consumed) = split_sql_prefix(rest, eof);
-                if consumed > 0 {
-                    let consumed_slice = &script[cursor..cursor + consumed];
-                    for range in split_sql_statement_ranges(consumed_slice) {
-                        entries.push(ScriptEntry::Sql {
-                            range: cursor + range.start..cursor + range.end,
-                            expanded: false,
-                        });
-                    }
-                    let _ = stmts;
-                    cursor += consumed;
-                }
+                pos += scanner.pos;
+                at_line_start = false;
             }
-        }
-        let remaining = &script[cursor..pos];
-        if remaining.trim().is_empty() {
-            pending_start = None;
-        } else {
-            pending_start = Some(cursor);
-        }
-    }
-    if let Some(start) = pending_start {
-        let rest = &script[start..total_len];
-        for slice in lexer::split_statements(rest) {
-            entries.push(ScriptEntry::Sql {
-                range: start + slice.range.start..start + slice.range.end,
-                expanded: slice.expanded,
-            });
+            None => {
+                if !lexer::is_only_ws_or_comments(rest) {
+                    let lead = rest.len() - rest.trim_start().len();
+                    let trim_len = rest.trim().len();
+                    entries.push(ScriptEntry::Sql {
+                        range: pos + lead..pos + lead + trim_len,
+                        expanded: false,
+                    });
+                }
+                break;
+            }
         }
     }
     entries
@@ -627,8 +638,10 @@ impl Session {
         let raw = &source[range.clone()];
         let trimmed = raw.trim();
         let start = range.start + raw.len() - raw.trim_start().len();
-        if trimmed.starts_with('.') {
-            exn::bail!(CliError::invalid_arg("Enter a dot command on its own line"));
+        if lexer::looks_like_inline_meta(trimmed) {
+            exn::bail!(CliError::invalid_arg(
+                "Enter a dot or backslash command on its own line"
+            ));
         }
         let (sql, force_expanded) = lexer::strip_expanded_terminator(trimmed);
         let sql = sql.trim_end();
@@ -1026,6 +1039,9 @@ impl Session {
                             }
                         }
                         ScriptEntry::Sql { range, expanded } => {
+                            let stmt_text = &script[range.clone()];
+                            let abort_on_err = crate::workspace::is_use_statement(stmt_text)
+                                || lexer::looks_like_inline_meta(stmt_text);
                             let saved_expanded = self.settings.render.expanded;
                             if expanded {
                                 self.settings.render.expanded = crate::config::ExpandedMode::On;
@@ -1040,6 +1056,9 @@ impl Session {
                             self.settings.render.expanded = saved_expanded;
                             if let Err(error) = result {
                                 record_error(&mut first, error, self.settings.render.json_errors)?;
+                                if abort_on_err {
+                                    break;
+                                }
                             }
                         }
                     }

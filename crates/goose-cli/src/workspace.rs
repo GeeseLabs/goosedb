@@ -315,15 +315,44 @@ fn session_input(mut text: &str) -> &str {
     text
 }
 
+pub(crate) fn is_declaration_keyword(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    // Bounded O(1) prefix check on ASCII keyword bytes so multibyte UTF-8 characters near the
+    // prefix boundary can never trigger a fallback scan over the full suffix.
+    for kw in [b"use".as_slice(), b"set".as_slice(), b"unset".as_slice()] {
+        if bytes.len() >= kw.len()
+            && bytes[..kw.len()].eq_ignore_ascii_case(kw)
+            && rest[kw.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_declaration(text: &str) -> bool {
-    session_input(text)
-        .split_whitespace()
-        .next()
-        .is_some_and(|w| {
-            ["use", "set", "unset"]
-                .iter()
-                .any(|k| w.eq_ignore_ascii_case(k))
-        })
+    is_declaration_keyword(session_input(text))
+}
+
+/// Whether `stmt` starts with a `USE` context switch after skipping leading whitespace, SQL
+/// comments (`--`, `/* ... */`), and declaration line comments (`#`, `//`).
+pub(crate) fn is_use_statement(stmt: &str) -> bool {
+    let mut rest = stmt;
+    loop {
+        let after_sql = crate::repl::lexer::strip_leading_ws_and_comments(rest).unwrap_or(rest);
+        let after_decl = session_input(after_sql);
+        if after_decl.len() == rest.len() {
+            break;
+        }
+        rest = after_decl;
+    }
+    let bytes = rest.as_bytes();
+    bytes.len() >= 3
+        && bytes[..3].eq_ignore_ascii_case(b"use")
+        && rest[3..].chars().next().is_none_or(char::is_whitespace)
 }
 
 /// Save only reusable configuration. A literal must never become a file
