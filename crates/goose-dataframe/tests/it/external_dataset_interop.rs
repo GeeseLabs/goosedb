@@ -1266,7 +1266,7 @@ fn issue_1206_sql_array_constructor_copy_to_append_and_empty_hive_first_export()
     );
     assert!(!path_only_dir.join("p=not_an_int").exists());
 
-    // Mixed directory with an unparseable non-null path value on a PathOnlyHive file fails closed.
+    // Mixed directory with an unparsable non-null path value on a PathOnlyHive file fails closed.
     let bad_mixed_read = root.join("mixed_bad_hive_value");
     write_parquet_via_sql(
         &bad_mixed_read.join("p=abc/part-0.parquet"),
@@ -1283,7 +1283,7 @@ fn issue_1206_sql_array_constructor_copy_to_append_and_empty_hive_first_export()
     ));
     assert!(
         bad_read.is_err(),
-        "Mixed PathOnlyHive directory with unparseable non-null path value must fail closed"
+        "Mixed PathOnlyHive directory with unparsable non-null path value must fail closed"
     );
 
     // 5. Symlinked sidecar inside overwrite target is rejected fail-closed.
