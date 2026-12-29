@@ -248,8 +248,17 @@ impl ControlPlane {
                 }
             }
         }
+        let session_runtime = if baseline
+            .runtime
+            .database()
+            .is_some_and(|catalog| !overlay.may_show_catalog_in(&baseline.runtime, catalog))
+        {
+            Arc::new(baseline.runtime.without_default_database())
+        } else {
+            baseline.runtime.clone()
+        };
         overlay.catalog = self.catalog.fork_for_session(
-            baseline.runtime.clone(),
+            session_runtime,
             catalog::SessionPolicyOverlay {
                 local_roots: &permitted_local_roots,
                 excluded_local_roots: &excluded_local_roots,

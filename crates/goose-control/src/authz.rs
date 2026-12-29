@@ -282,6 +282,22 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Whether the caller may learn the names inside the catalog mounted as `alias` under
+    /// `runtime`.
+    pub(super) fn may_show_catalog_in(
+        &self,
+        runtime: &goose_dataframe::internal::RuntimeContext,
+        alias: &str,
+    ) -> bool {
+        let mount = runtime.mounts().get(alias);
+        let location = mount.map(|m| m.source.as_str());
+        if mount.is_some_and(|m| m.check_caller(self.caller.as_ref()).is_err()) {
+            return false;
+        }
+        self.authorize_table(TableAccess::Show, alias, Some(alias), location)
+            .is_ok()
+    }
+
     pub(super) fn authorize_workspace(
         &self,
         spec: &WorkspaceSpec,
