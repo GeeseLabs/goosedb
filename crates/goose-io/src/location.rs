@@ -19,8 +19,10 @@ use std::path::PathBuf;
 use crate::IoError;
 use crate::TableSource;
 use crate::credentials::StorageCredentials;
+use crate::dataset_layout::DatasetEntryKind;
 use crate::dataset_layout::ancestor_has_existing_dataset;
 use crate::dataset_layout::classify_relative_entry;
+use crate::dataset_layout::destructive_entry_error;
 use crate::dataset_layout::is_benign_folder_marker;
 use crate::dataset_layout::is_goose_owned_dataset_file;
 use crate::dataset_layout::is_hive_partition_dir;
@@ -54,6 +56,362 @@ fn native_component(name: &str) -> bool {
     is_native_goose_component(name)
 }
 
+/// A storage location in canonical form. Two spellings of one place compare equal: `s3a://` and
+/// `s3n://` URIs become `s3://`, local paths and `file://` URIs become resolved `file://` URIs,
+/// and trailing slashes are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StorageLocation(String);
+
+impl StorageLocation {
+    pub fn parse(location: &str) -> exn::Result<Self, IoError> {
+        let canonical = if crate::is_remote_uri(location) {
+            crate::canonicalize_remote_uri(location)?
+        } else {
+            let path =
+                crate::LocalPathPolicy::resolve_path(&crate::local_path_from_location(location)?)?;
+            crate::iceberg::metadata::path_to_file_uri(&path)?
+        };
+        Ok(Self(canonical.trim_end_matches('/').to_owned()))
+    }
+
+    /// Like [`Self::parse`], but the only remote locations accepted are S3 URIs, which catalog
+    /// pointers require for conditional writes.
+    pub fn parse_s3_warehouse(location: &str) -> exn::Result<Self, IoError> {
+        if crate::is_remote_uri(location)
+            && !crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri(location)
+        {
+            exn::bail!(IoError::invalid_sql(
+                "Iceberg catalog requires an s3:// warehouse URI"
+            ));
+        }
+        Self::parse(location)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_remote(&self) -> bool {
+        crate::is_remote_uri(&self.0)
+    }
+
+    /// The path of this location below `parent`, or `None` when it is not strictly inside.
+    pub(crate) fn relative_to(&self, parent: &Self) -> Option<&str> {
+        self.0
+            .strip_prefix(parent.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
+    }
+
+    /// Whether this location lies strictly inside `parent`.
+    pub fn is_child_of(&self, parent: &Self) -> bool {
+        self.relative_to(parent).is_some()
+    }
+
+    /// Whether both locations name the same table, ignoring which version directory holds it.
+    pub(crate) fn same_generic_root(&self, location: &str) -> bool {
+        Self::parse(location)
+            .is_ok_and(|other| strip_version_suffix(&other.0) == strip_version_suffix(&self.0))
+    }
+
+    /// Whether `location` is another spelling of this one. An unreadable spelling never matches.
+    pub(crate) fn matches(&self, location: &str) -> bool {
+        Self::parse(location).is_ok_and(|other| other == *self)
+    }
+}
+
+impl std::fmt::Display for StorageLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<StorageLocation> for String {
+    fn from(location: StorageLocation) -> Self {
+        location.0
+    }
+}
+
+/// Drops the `-v-<run_id>` a versioned overwrite appended. A user may also name a directory
+/// `x-v-y`, so the ID must be one this engine generates, or follow a generated table UUID.
+fn strip_version_suffix(location: &str) -> &str {
+    let leaf = location.rfind('/').map_or(0, |slash| slash + 1);
+    let Some(split) = location[leaf..].rfind("-v-") else {
+        return location;
+    };
+    let (base, run_id) = (&location[..leaf + split], &location[leaf + split + 3..]);
+    let owned = crate::dataset_layout::is_generated_run_id(run_id)
+        || (crate::iceberg::s3_cas_catalog::strip_uuid_v4_suffix(base) != base
+            && crate::sink::validate_sink_run_id(run_id).is_ok());
+    if owned && split > 0 { base } else { location }
+}
+
+/// What removing a table did to its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    /// The caller asked to keep the files.
+    NotRequested,
+    /// Every file of the table was removed.
+    Purged { files_deleted: usize },
+}
+
+/// Drops a text codec suffix, so `part.csv.gz` classifies like `part.csv`.
+fn without_text_codec<'a>(name: &'a str, extension: &str) -> &'a str {
+    if !matches!(extension, "csv" | "tsv" | "jsonl" | "json") {
+        return name;
+    }
+    match name.rsplit_once('.') {
+        Some((stem, codec))
+            if codec.eq_ignore_ascii_case("gz") || codec.eq_ignore_ascii_case("zst") =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+/// Extensions of the data files of a dataset in `format`.
+fn dataset_extensions(format: &str) -> Vec<String> {
+    let format = format.trim().to_ascii_lowercase();
+    match format.as_str() {
+        "jsonl" | "ndjson" | "json" => vec!["jsonl".into(), "json".into()],
+        "parquet" | "goose" | "csv" | "tsv" | "avro" => vec![format],
+        _ => crate::IoGlobalContext::current()
+            .format_registry()
+            .get(&format)
+            .map(|driver| {
+                std::iter::once(driver.sink_file_extension())
+                    .chain(driver.extensions().iter().copied())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![format]),
+    }
+}
+
+fn classify_dataset_member(
+    relative: &str,
+    is_dir: bool,
+    byte_len: u64,
+    extensions: &[String],
+) -> DatasetEntryKind {
+    let leaf = relative.rsplit('/').next().unwrap_or(relative);
+    if leaf.ends_with("$folder$") && !is_benign_folder_marker(leaf, is_dir, byte_len) {
+        return DatasetEntryKind::ForeignUnknown;
+    }
+    let mut kind = DatasetEntryKind::ForeignUnknown;
+    for extension in extensions {
+        kind = classify_relative_entry(without_text_codec(relative, extension), is_dir, extension);
+        if !kind.blocks_destructive_write() {
+            break;
+        }
+    }
+    kind
+}
+
+/// The entries of a dataset directory, each of which its table owns or may sweep.
+#[derive(Debug, Default)]
+pub(crate) struct DatasetInventory {
+    root: String,
+    files: Vec<String>,
+    dirs: Vec<String>,
+}
+
+impl DatasetInventory {
+    /// Lists `location` without changing anything. One entry that does not belong to a dataset
+    /// in `format` fails the whole inventory.
+    pub(crate) fn validate(
+        location: &str,
+        format: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let policy = credentials.location_policy();
+        policy.check_read_path(location)?;
+        policy.check_write_path(location)?;
+        let extensions = dataset_extensions(format);
+        if crate::is_remote_uri(location) {
+            Self::validate_remote(location, &extensions, credentials)
+        } else {
+            Self::validate_local(location, &extensions, credentials)
+        }
+    }
+
+    fn validate_remote(
+        location: &str,
+        extensions: &[String],
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let root = String::from(StorageLocation::parse(location)?);
+        let prefix = format!("{root}/");
+        let store = crate::OpenDalObjectStore::from_uri(&root, credentials.clone())?;
+        let mut inventory = Self {
+            root: root.clone(),
+            ..Self::default()
+        };
+        let (st, uri) = (store.clone(), root.clone());
+        let entries = match crate::run_io(async move { st.list_entries(&uri, true).await }) {
+            Ok(entries) => entries,
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let relative = entry.uri.strip_prefix(&prefix).ok_or_else(|| {
+                IoError::cas_conflict("Listed object is outside the table directory")
+            })?;
+            inventory.admit(
+                relative,
+                &entry.uri,
+                entry.is_dir,
+                entry.content_length,
+                extensions,
+                credentials,
+            )?;
+        }
+        // A table may also be one object, which is never listed below itself.
+        if inventory.files.is_empty()
+            && inventory.dirs.is_empty()
+            && has_extension(&root, extensions)
+        {
+            let uri = root.clone();
+            if crate::run_io(async move { store.object_exists(&uri).await })? {
+                inventory.files.push(root);
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn validate_local(
+        location: &str,
+        extensions: &[String],
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let path = crate::local_path_from_location(location)?;
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(local_access_error(&path, e).into()),
+        };
+        let display = |path: &Path| -> exn::Result<String, IoError> {
+            Ok(path.to_str().ok_or_else(unowned)?.to_owned())
+        };
+        let mut inventory = Self {
+            root: display(&path)?,
+            ..Self::default()
+        };
+        if meta.is_file() && has_extension(&inventory.root, extensions) {
+            inventory.files.push(inventory.root.clone());
+            return Ok(inventory);
+        }
+        if !meta.is_dir() {
+            exn::bail!(destructive_entry_error(
+                DatasetEntryKind::ForeignUnknown,
+                &inventory.root
+            ));
+        }
+        let mut pending = vec![path.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in crate::local_io::read_dir(&dir).map_err(|e| local_access_error(&dir, e))? {
+                let entry = entry.map_err(|e| local_access_error(&dir, e))?;
+                let child = entry.path();
+                let kind = entry
+                    .file_type()
+                    .map_err(|e| local_access_error(&child, e))?;
+                let key = display(&child)?;
+                if !kind.is_file() && !kind.is_dir() {
+                    exn::bail!(destructive_entry_error(
+                        DatasetEntryKind::ForeignUnknown,
+                        &key
+                    ));
+                }
+                let byte_len = if kind.is_file() {
+                    entry
+                        .metadata()
+                        .map_err(|e| local_access_error(&child, e))?
+                        .len()
+                } else {
+                    0
+                };
+                let relative = display(child.strip_prefix(&path).map_err(|_| unowned())?)?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                inventory.admit(
+                    &relative,
+                    &key,
+                    kind.is_dir(),
+                    byte_len,
+                    extensions,
+                    credentials,
+                )?;
+                if kind.is_dir() {
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn admit(
+        &mut self,
+        relative: &str,
+        key: &str,
+        is_dir: bool,
+        byte_len: u64,
+        extensions: &[String],
+        credentials: &StorageCredentials,
+    ) -> exn::Result<(), IoError> {
+        let kind = classify_dataset_member(relative, is_dir, byte_len, extensions);
+        if kind.blocks_destructive_write() {
+            exn::bail!(destructive_entry_error(kind, &crate::redact_uri(key)));
+        }
+        credentials.location_policy().check_write_path(key)?;
+        if is_dir {
+            self.dirs.push(key.to_owned());
+        } else {
+            self.files.push(key.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Deletes the listed files, then the directories they leave empty. Anything that arrived
+    /// since the inventory stays, together with its parents.
+    pub(crate) fn delete(
+        mut self,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<usize, IoError> {
+        if crate::is_remote_uri(&self.root) {
+            let store = crate::OpenDalObjectStore::from_uri(&self.root, credentials.clone())?;
+            crate::sink::lock::delete_remote_objects(&store, &self.files, false)?;
+        } else if !self.root.is_empty() {
+            delete_location_files(&self.files, credentials)?;
+            self.dirs.push(self.root.clone());
+            // A child path is longer than its parent.
+            self.dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+            for dir in &self.dirs {
+                match std::fs::remove_dir(dir) {
+                    Err(e)
+                        if !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::DirectoryNotEmpty
+                                | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        return Err(local_access_error(Path::new(dir), e).into());
+                    }
+                    _ => {}
+                }
+            }
+            invalidate_local_snapshots(&self.root);
+        }
+        Ok(self.files.len())
+    }
+}
+
+fn has_extension(location: &str, extensions: &[String]) -> bool {
+    extensions
+        .iter()
+        .any(|ext| dataset_filename(without_text_codec(location, ext), ext))
+}
+
 /// The writer escapes embedded '=' characters and preserves empty values and dots.
 pub fn hive_partition(dir: &str) -> bool {
     is_hive_partition_dir(dir)
@@ -78,7 +436,7 @@ pub fn parquet_member(relative: &str) -> bool {
     dataset_member(relative, "parquet")
 }
 
-fn check_parquet_keys(
+fn check_dataset_keys(
     root: &str,
     keys: &[String],
     accepts: impl Fn(&str) -> bool,
@@ -97,12 +455,21 @@ fn check_parquet_keys(
 
 /// Require exclusive ownership of all listed files before replacing or deleting a dataset.
 pub fn is_parquet_dataset(root: &str, keys: &[String]) -> exn::Result<bool, IoError> {
-    check_parquet_keys(root, keys, parquet_member)
+    check_dataset_keys(root, keys, parquet_member)
+}
+
+/// Require exclusive ownership of all listed CSV, TSV or JSONL files. `ext` is the uncompressed
+/// extension of the format.
+pub fn is_text_dataset(root: &str, keys: &[String], ext: &str) -> exn::Result<bool, IoError> {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    check_dataset_keys(root, keys, |relative| {
+        dataset_member(without_text_codec(relative, &ext), &ext)
+    })
 }
 
 /// A directory may be readable even when its filenames do not establish ownership.
 pub fn is_parquet_layout(root: &str, keys: &[String]) -> exn::Result<bool, IoError> {
-    check_parquet_keys(root, keys, |relative| {
+    check_dataset_keys(root, keys, |relative| {
         (!relative.contains('/') && !native_component(relative)) || parquet_member(relative)
     })
 }
@@ -459,6 +826,15 @@ pub fn purge_dataset_directory(
     source: &dyn TableSource,
     credentials: &StorageCredentials,
 ) -> exn::Result<(), IoError> {
+    purge_dataset_directory_with_outcome(location, source, credentials).map(drop)
+}
+
+/// Like [`purge_dataset_directory`], and reports how many files were deleted.
+pub fn purge_dataset_directory_with_outcome(
+    location: &str,
+    source: &dyn TableSource,
+    credentials: &StorageCredentials,
+) -> exn::Result<PurgeOutcome, IoError> {
     let policy = credentials.location_policy();
     policy.check_read_path(location)?;
     policy.check_write_path(location)?;
@@ -475,6 +851,7 @@ pub fn purge_dataset_directory(
     let prefix = format!("{root}/");
     let parquet = source.as_any().downcast_ref::<crate::ParquetTableSource>();
     let goose = source.as_any().downcast_ref::<crate::GooseTableSource>();
+    let text = source.as_any().downcast_ref::<crate::TextTableSource>();
     let expected: HashSet<String> = if let Some(table) = parquet {
         table
             .keys()
@@ -487,12 +864,31 @@ pub fn purge_dataset_directory(
             .iter()
             .map(|key| storage_key(key))
             .collect::<exn::Result<_, _>>()?
+    } else if let Some(table) = text {
+        table
+            .keys()
+            .iter()
+            .map(|key| storage_key(key))
+            .collect::<exn::Result<_, _>>()?
     } else if source.as_any().is::<crate::IcebergTableSource>() {
         crate::iceberg::compact::purge_files(location, credentials)?
     } else {
         exn::bail!(unowned());
     };
 
+    let extensions = if parquet.is_some() {
+        dataset_extensions("parquet")
+    } else if goose.is_some() {
+        dataset_extensions("goose")
+    } else if let Some(table) = text {
+        dataset_extensions(match table.format() {
+            crate::TextFormat::Csv => "csv",
+            crate::TextFormat::Tsv => "tsv",
+            crate::TextFormat::Jsonl => "jsonl",
+        })
+    } else {
+        Vec::new()
+    };
     let mut parents = HashSet::new();
     for key in &expected {
         let relative = key.strip_prefix(&prefix).ok_or_else(unowned)?;
@@ -500,6 +896,8 @@ pub fn purge_dataset_directory(
             parquet_member(relative)
         } else if goose.is_some() {
             dataset_member(relative, "goose")
+        } else if text.is_some() {
+            classify_dataset_member(relative, false, 0, &extensions) == DatasetEntryKind::DataFile
         } else {
             (relative.starts_with("metadata/") || relative.starts_with("data/"))
                 && !relative.split('/').any(native_component)
@@ -513,19 +911,12 @@ pub fn purge_dataset_directory(
             path = parent;
         }
     }
-    if parquet.is_none() && goose.is_none() {
+    if extensions.is_empty() {
         // An empty Iceberg table may have an empty data directory.
         parents.insert("data");
     }
     let mut files = Vec::new();
     let mut dirs = Vec::new();
-    let dataset_ext = if parquet.is_some() {
-        Some("parquet")
-    } else if goose.is_some() {
-        Some("goose")
-    } else {
-        None
-    };
     let mut check = |key: String, is_dir: bool, byte_len: u64| -> exn::Result<(), IoError> {
         let relative = key.strip_prefix(&prefix).ok_or_else(unowned)?;
         policy.check_write_path(&key)?;
@@ -533,12 +924,8 @@ pub fn purge_dataset_directory(
             dirs.push(key);
         } else if !is_dir && expected.contains(&key) {
             files.push(key);
-        } else if let Some(ext) = dataset_ext {
-            let leaf = relative.rsplit('/').next().unwrap_or(relative);
-            if leaf.ends_with("$folder$") && !is_benign_folder_marker(leaf, is_dir, byte_len) {
-                exn::bail!(unowned());
-            }
-            let entry_kind = classify_relative_entry(relative, is_dir, ext);
+        } else if !extensions.is_empty() {
+            let entry_kind = classify_dataset_member(relative, is_dir, byte_len, &extensions);
             if entry_kind.is_sweepable_sidecar() {
                 if is_dir {
                     dirs.push(key);
@@ -597,7 +984,9 @@ pub fn purge_dataset_directory(
             }
         }
     }
-    if files.is_empty() || (parquet.is_some() && !expected.iter().all(|k| files.contains(k))) {
+    if files.is_empty()
+        || ((parquet.is_some() || text.is_some()) && !expected.iter().all(|k| files.contains(k)))
+    {
         exn::bail!(unowned());
     }
     delete_location_files(&files, credentials)?;
@@ -610,7 +999,9 @@ pub fn purge_dataset_directory(
         }
         invalidate_local_snapshots(location);
     }
-    Ok(())
+    Ok(PurgeOutcome::Purged {
+        files_deleted: files.len(),
+    })
 }
 
 pub fn is_dedicated_dir_location(root: &str, keys: &[String]) -> bool {

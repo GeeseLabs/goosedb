@@ -17,6 +17,7 @@ mod driver;
 mod hive;
 pub(crate) mod lock;
 pub(crate) mod memory;
+mod outcome;
 mod text;
 mod wire;
 
@@ -58,6 +59,7 @@ pub(crate) use lock::validate_staging_dir_location;
 pub(crate) use memory::GOOSE_STRIPE_ENCODE_COPIES;
 #[cfg(feature = "test-utils")]
 pub(crate) use memory::shared_iceberg_write_layout;
+pub use outcome::CommitOutcome;
 use serde::Deserialize;
 use serde::Serialize;
 pub use wire::SortFieldWire;

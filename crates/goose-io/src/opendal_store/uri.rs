@@ -22,6 +22,7 @@ use reqwest::Url;
 
 use crate::IoError;
 use crate::credentials::decode_safe_uri_segment;
+use crate::error_detail::StorageErrorDetail;
 use crate::percent;
 use crate::percent::PercentDecodeError;
 
@@ -781,6 +782,9 @@ pub(crate) fn map_opendal_error_with_context(
             _ => IoError::transport(msg),
         }
     };
+    if matches!(code_str, "NoSuchBucket" | "ContainerNotFound") {
+        return exn::Exn::new(StorageErrorDetail::MissingBucketOrContainer).raise(io_err);
+    }
     exn::Exn::new(io_err)
 }
 
