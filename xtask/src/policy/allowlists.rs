@@ -555,7 +555,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-function/src/string/like.rs", 1),
     ("crates/goose-io/src/global.rs", 1),
     ("crates/goose-io/src/iceberg/reader/deletes.rs", 1),
-    ("crates/goose-io/src/iceberg/s3_cas_catalog.rs", 1),
     ("crates/goose-io/src/pread.rs", 1),
     ("crates/goose-io/src/sink/lock.rs", 1),
     ("crates/goose-io/src/spill/codec.rs", 3),

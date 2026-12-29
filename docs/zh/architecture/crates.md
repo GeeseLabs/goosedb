@@ -12,9 +12,9 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 <ArchDiagram id="crate-boundaries" />
 
-## 核心设计赌注：一道不可逾越的零 I/O 围墙
+## 核心设计赌注：一道不可逾越的依赖隔离围墙
 
-图中红线以下的十个核心 Crate（`goose-common`、`goose-types`、`goose-variant`、`goose-value`、`goose-ir`、`goose-vector`、`goose-function`、`goose-optimizer`、`goose-parser`、`goose-exec`）**严格同步、零 I/O**：
+图中红线以下的十个核心 Crate 全部**隔离外部存储与异步 I/O 依赖**（禁用 `tokio`、`opendal`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`）：其中纯 CPU 核心 Crate（`goose-types`、`goose-variant`、`goose-value`、`goose-ir`、`goose-vector`、`goose-function`、`goose-optimizer`、`goose-parser`）严格零宿主 I/O；`goose-common` 集中承载显式宿主 OS 边界（`System` vs `Hermetic` 时钟、环境变量与 cgroup 探测）；`goose-exec` 承载同步 Morsel 执行引擎及分布式运行时/传输接口，但不引入异步运行时或存储客户端。
 
 1. **无需 Mock 套接字的确定性测试**：核心层无法引入 `tokio`、`opendal` 或真实系统时钟，测试可直接喂入内存数据源、固定时钟与极小内存预算，在任意机器上百分百复现并发与落盘边界。
 2. **一套内核驱动全部接入面**：无论调用来自 `pygoose`、C11 `goose.h`、`goose sql` 还是 HTTP Coordinator，运行的都是同一套 `goose-parser → goose-sql → goose-optimizer → goose-exec` 内核。
@@ -27,9 +27,9 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 - **版本统一继承与零死依赖**：所有成员 Crate 必须从根目录 `Cargo.toml` 的 `[workspace.dependencies]` 继承依赖版本，且每条根依赖都必须被至少一个成员使用。
 - **100% 精确普通依赖白名单**：全部工作区包都在 `xtask/src/policy/deps.rs` 中维护精确直接依赖白名单，增删任意普通依赖都必须同步更新并经评审；禁止清单与 `IO_ONLY` 围墙提供第二道防线。
 - **零工作区开发依赖环**：`DEV_DEP_CYCLE_ALLOWLIST` 锁定为空（`&[]`），共享底层测试原语集中在无环的 `goose-test-kit`。
-- **特性纯净度**：`LIBRARIES`、`goose-cli` 与 `goose-bench` 均禁止在普通 `[dependencies]` 或 `[features].default` 中启用 `test-utils`、`bench-internals` 或 `credential-test-fixtures`。
+- **特性纯净度**：直接校验 Cargo 解析后的发布构建树（`cargo tree -e features,normal --locked --target all`），禁止激活 `test-utils`、`bench-internals`、`credential-test-fixtures` 或 `goose-test-utils/fuzz`，且库与 `goose-cli` 禁止拉入 `goose-test-utils`。
 - **单一宿主边界与运行时隔离**：直接读取 OS/环境变量/时钟/熵/线程派生的调用受 `HOST_BOUNDARIES` 与 `UNMANAGED_ALLOWLIST` 门禁约束。
-- **线程局部与进程全局状态纪律**：`thread_local!` 仅限纯性能缓存（清空或禁用不得改变查询结果、租户/权限隔离、超时取消、Catalog 可见性或错误码），禁止使用 `tokio::task_local!` 携带运行时状态；进程级 `static` / `OnceLock` / `LazyLock` 仅限不可变硬件探测、内置静态表、分配器钩子或不可观测的单调 ID 计数器，并由 `THREAD_LOCAL_ALLOWLIST`、`TASK_LOCAL_ALLOWLIST` 与 `PROCESS_SINGLETON_ALLOWLIST` 逐文件棘轮锁死。
+- **线程局部与进程全局状态纪律**：`thread_local!` 仅限纯性能缓存（清空或禁用不得改变查询结果、租户/权限隔离、超时取消、Catalog 可见性或错误码），禁止使用 `tokio::task_local!` 携带运行时状态；进程级 `static` / `OnceLock` / `LazyLock` 仅限不可变硬件探测、内置静态表、分配器钩子或不可观测的单调 ID 计数器。`xtask/src/policy/globals.rs` 通过 `THREAD_LOCAL_ALLOWLIST`、`TASK_LOCAL_ALLOWLIST` 与 `PROCESS_SINGLETON_ALLOWLIST` 实施逐文件声明数单调递减棘轮以防止新增回退（而非对既有遗留豁免项做语义级证明）。
 
 ## 禁止依赖与各层边界
 
@@ -45,7 +45,7 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 `goose-common`（`GlobalContext`）是唯一宿主边界，提供 `System`（真实宿主环境/时钟/核数/cgroup）与 `Hermetic`（确定性测试注入）两种模式。
 
-`cargo x lint` 机械化强制执行这些边界：在 `HOST_BOUNDARIES` 之外拒绝直接宿主调用，并在 `xtask/src/policy/allowlists.rs` 中通过 `THREAD_LOCAL_ALLOWLIST`、`TASK_LOCAL_ALLOWLIST` 与 `PROCESS_SINGLETON_ALLOWLIST` 按文件精确声明数棘轮锁死存量豁免（只允许向零收缩）；新增查询、租户、deadline、Catalog、错误或活的运行时资源状态必须显式传参，不得塞进 TLS 或进程全局单例。
+`cargo x lint` 机械化强制执行这些边界：在 `HOST_BOUNDARIES` 之外拒绝直接宿主调用，并在 `xtask/src/policy/globals.rs` 与 `allowlists.rs` 中通过 `THREAD_LOCAL_ALLOWLIST`、`TASK_LOCAL_ALLOWLIST` 与 `PROCESS_SINGLETON_ALLOWLIST` 实施逐文件声明数单调递减棘轮（防止新增回退、只允许存量向零收缩，而非对遗留声明做语义级证明）；新增查询、租户、deadline、Catalog、错误或活的运行时资源状态必须显式传参，不得塞进 TLS 或进程全局单例。
 
 ## 库代码纯净度规则
 

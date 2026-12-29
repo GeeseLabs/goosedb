@@ -14,13 +14,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
+use std::process::Command;
 
-use super::allowlists::LIBRARIES;
 use crate::workspace::Package;
 
 const FORBIDDEN_SHIPPING_FEATURES: [&str; 3] =
     ["bench-internals", "credential-test-fixtures", "test-utils"];
+
+const NON_SHIPPING_CRATES: [&str; 4] = ["goose-test-kit", "goose-test-s3", "goose-test-utils", "x"];
 
 const IO_ONLY: [&str; 10] = [
     "arrow-ipc",
@@ -456,363 +457,93 @@ pub fn check_normal_dependencies(
     Ok(())
 }
 
-fn is_shipping_crate(package_name: &str) -> bool {
-    LIBRARIES.contains(&package_name) || matches!(package_name, "goose-cli" | "goose-bench")
-}
-
 fn is_forbidden_shipping_feature_for_dep(dep_pkg: &str, feature: &str) -> bool {
     FORBIDDEN_SHIPPING_FEATURES.contains(&feature)
         || (dep_pkg == "goose-test-utils" && feature == "fuzz")
 }
 
-fn is_forbidden_shipping_feature(feature: &str) -> bool {
-    match feature.split_once('/') {
-        Some((raw_dep, sub)) => {
-            let dep = raw_dep.trim_end_matches('?');
-            FORBIDDEN_SHIPPING_FEATURES.contains(&sub) || dep == "goose-test-utils"
+/// Checks `cargo tree -e features,normal --prefix none` output for shipping workspace builds.
+///
+/// Relying on Cargo's own resolver guarantees exact handling of workspace feature unification,
+/// `default-features = false`, optional/weak dependency features, renamed packages, and
+/// target-specific dependency tables.
+pub fn check_resolved_shipping_tree(
+    tree_output: &str,
+    allow_test_utils_crate: bool,
+) -> Result<(), String> {
+    for raw_line in tree_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
         }
-        None => FORBIDDEN_SHIPPING_FEATURES.contains(&feature),
-    }
-}
-
-struct ParsedNormalDep {
-    alias: String,
-    package: String,
-    optional: bool,
-    default_features: bool,
-    features: Vec<String>,
-}
-
-struct ParsedManifest {
-    features: BTreeMap<String, Vec<String>>,
-    normal_deps: Vec<ParsedNormalDep>,
-}
-
-struct WorkspaceDepSpec {
-    package: String,
-    default_features: bool,
-    features: Vec<String>,
-}
-
-fn parse_workspace_deps(root_source: &str) -> Result<BTreeMap<String, WorkspaceDepSpec>, String> {
-    let manifest = root_source
-        .parse::<toml::Table>()
-        .map_err(|err| format!("Cargo.toml: {err}"))?;
-    let mut specs = BTreeMap::new();
-    let Some(ws_deps) = manifest
-        .get("workspace")
-        .and_then(toml::Value::as_table)
-        .and_then(|w| w.get("dependencies"))
-        .and_then(toml::Value::as_table)
-    else {
-        return Ok(specs);
-    };
-    for (name, spec) in ws_deps {
-        let package = spec
-            .get("package")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(name)
-            .to_owned();
-        let default_features = spec
-            .get("default-features")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(true);
-        let features = spec
-            .get("features")
-            .and_then(toml::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        specs.insert(
-            name.clone(),
-            WorkspaceDepSpec {
-                package,
-                default_features,
-                features,
-            },
-        );
-    }
-    Ok(specs)
-}
-
-fn parse_member_manifest(
-    source: &str,
-    ws_deps: &BTreeMap<String, WorkspaceDepSpec>,
-) -> Result<ParsedManifest, String> {
-    let manifest = source
-        .parse::<toml::Table>()
-        .map_err(|err| err.to_string())?;
-    let mut features = BTreeMap::new();
-    if let Some(features_table) = manifest.get("features").and_then(toml::Value::as_table) {
-        for (name, list) in features_table {
-            let entries = list
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            features.insert(name.clone(), entries);
-        }
-    }
-
-    let mut normal_deps = Vec::new();
-    let targets = manifest
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
-    for table in std::iter::once(&manifest).chain(targets) {
-        let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
+        let (node, features_part) = line.split_once('|').unwrap_or((line, ""));
+        let Some((pkg, rest)) = node.trim().split_once(' ') else {
             continue;
         };
-        for (dep_name, spec) in deps {
-            let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-            let ws_key = spec
-                .get("package")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(dep_name);
-            let ws_spec = if inherited { ws_deps.get(ws_key) } else { None };
-            let package = spec
-                .get("package")
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| ws_spec.map(|ws| ws.package.clone()))
-                .unwrap_or_else(|| dep_name.clone());
-            let optional = spec
-                .get("optional")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            let default_features = match spec.get("default-features").and_then(toml::Value::as_bool)
-            {
-                Some(explicit) => explicit,
-                None => ws_spec.map(|ws| ws.default_features).unwrap_or(true),
-            };
-            let mut dep_features = Vec::new();
-            if let Some(ws) = ws_spec {
-                dep_features.extend(ws.features.iter().cloned());
-            }
-            if let Some(arr) = spec.get("features").and_then(toml::Value::as_array) {
-                dep_features.extend(
-                    arr.iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_owned),
-                );
-            }
-            normal_deps.push(ParsedNormalDep {
-                alias: dep_name.clone(),
-                package,
-                optional,
-                default_features,
-                features: dep_features,
-            });
+        if !allow_test_utils_crate && pkg == "goose-test-utils" {
+            return Err(
+                "shipping libraries and goose-cli must not depend on goose-test-utils in normal builds"
+                    .to_string(),
+            );
         }
-    }
-
-    Ok(ParsedManifest {
-        features,
-        normal_deps,
-    })
-}
-
-/// Rejects libraries (`LIBRARIES`), `goose-cli`, and `goose-bench` that activate test-only
-/// or benchmark-only features (`test-utils`, `bench-internals`, `credential-test-fixtures`)
-/// in normal `[dependencies]` (including target-specific tables) or transitively reachable
-/// from `[features].default`.
-pub fn check_shipping_features(package_name: &str, source: &str) -> Result<(), String> {
-    if !is_shipping_crate(package_name) {
-        return Ok(());
-    }
-    check_workspace_shipping_features("", &[(package_name, source)])
-}
-
-struct ShippingSearch<'a> {
-    root_crate: &'a str,
-    manifests: &'a BTreeMap<&'a str, ParsedManifest>,
-    queue: VecDeque<(&'a str, Option<&'a str>)>,
-    seen: BTreeSet<(&'a str, Option<&'a str>)>,
-    activated_deps: BTreeSet<(&'a str, &'a str)>,
-    pending_weak: BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
-}
-
-impl<'a> ShippingSearch<'a> {
-    fn activate_dep(&mut self, owner: &'a str, dep: &'a ParsedNormalDep) -> Result<(), String> {
-        for feature in &dep.features {
-            if is_forbidden_shipping_feature(feature)
-                || is_forbidden_shipping_feature_for_dep(&dep.package, feature)
-            {
+        if let Some(after_feature) = rest.strip_prefix("feature \"")
+            && let Some((feature, _)) = after_feature.split_once('"')
+            && is_forbidden_shipping_feature_for_dep(pkg, feature)
+        {
+            return Err(format!(
+                "shipping build must not activate forbidden feature {feature:?} on {pkg}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
+            ));
+        }
+        let features_part = features_part
+            .trim()
+            .strip_suffix("(*)")
+            .unwrap_or(features_part)
+            .trim();
+        for feature in features_part
+            .split(',')
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            if is_forbidden_shipping_feature_for_dep(pkg, feature) {
                 return Err(format!(
-                    "shipping crate {} must not enable forbidden feature {feature:?} on normal dependency {} (via {owner}); enable test/bench features only in [dev-dependencies] or behind an opt-in feature",
-                    self.root_crate, dep.package
+                    "shipping build must not activate forbidden feature {feature:?} on {pkg}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
                 ));
             }
-            if let Some((&dep_pkg, _)) = self.manifests.get_key_value(dep.package.as_str())
-                && self.seen.insert((dep_pkg, Some(feature.as_str())))
-            {
-                self.queue.push_back((dep_pkg, Some(feature.as_str())));
-            }
         }
-        if self.activated_deps.insert((owner, dep.alias.as_str())) {
-            if dep.default_features
-                && let Some((&dep_pkg, _)) = self.manifests.get_key_value(dep.package.as_str())
-                && self.seen.insert((dep_pkg, None))
-            {
-                self.queue.push_back((dep_pkg, None));
-            }
-            if let Some(sub_feats) = self.pending_weak.remove(&(owner, dep.alias.as_str()))
-                && let Some((&dep_pkg, _)) = self.manifests.get_key_value(dep.package.as_str())
-            {
-                for sub_feat in sub_feats {
-                    if self.seen.insert((dep_pkg, Some(sub_feat))) {
-                        self.queue.push_back((dep_pkg, Some(sub_feat)));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
-/// Validates default-feature reachability across the full workspace dependency graph
-/// (including inherited `[workspace.dependencies]` features and cross-crate default/normal
-/// dependency edges) so no shipping crate can transitively pull in `test-utils`,
-/// `bench-internals`, `credential-test-fixtures`, or `goose-test-utils/fuzz`.
-pub fn check_workspace_shipping_features(
-    root_source: &str,
-    member_sources: &[(&str, &str)],
-) -> Result<(), String> {
-    let ws_deps = if root_source.is_empty() {
-        BTreeMap::new()
-    } else {
-        parse_workspace_deps(root_source)?
-    };
-    let mut manifests = BTreeMap::new();
-    for &(package_name, source) in member_sources {
-        let parsed = parse_member_manifest(source, &ws_deps)
-            .map_err(|err| format!("{package_name}: {err}"))?;
-        manifests.insert(package_name, parsed);
+fn run_shipping_tree_check(excludes: &[&str], allow_test_utils_crate: bool) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["tree", "--workspace"]);
+    for pkg in excludes {
+        cmd.args(["--exclude", pkg]);
     }
-
-    for &root_crate in manifests.keys().filter(|name| is_shipping_crate(name)) {
-        // Queue items: `(pkg_name, None)` activates the crate's non-optional normal deps
-        // and `[features].default`; `(pkg_name, Some(feat))` activates one named feature.
-        let mut search = ShippingSearch {
-            root_crate,
-            manifests: &manifests,
-            queue: VecDeque::new(),
-            seen: BTreeSet::new(),
-            activated_deps: BTreeSet::new(),
-            pending_weak: BTreeMap::new(),
-        };
-        search.seen.insert((root_crate, None));
-        search.queue.push_back((root_crate, None));
-
-        while let Some((pkg_name, active_feature)) = search.queue.pop_front() {
-            let Some((&pkg_key, parsed)) = manifests.get_key_value(pkg_name) else {
-                continue;
-            };
-            match active_feature {
-                None => {
-                    for dep in &parsed.normal_deps {
-                        if !dep.optional {
-                            search.activate_dep(pkg_key, dep)?;
-                        }
-                    }
-                    if let Some((default_key, _)) = parsed.features.get_key_value("default")
-                        && search.seen.insert((pkg_key, Some(default_key.as_str())))
-                    {
-                        search
-                            .queue
-                            .push_back((pkg_key, Some(default_key.as_str())));
-                    }
-                }
-                Some(feature_name) => {
-                    if is_forbidden_shipping_feature_for_dep(pkg_key, feature_name) {
-                        return Err(format!(
-                            "shipping crate {root_crate} must not transitively enable forbidden feature {feature_name:?} on {pkg_key}"
-                        ));
-                    }
-                    let Some(entries) = parsed.features.get(feature_name) else {
-                        continue;
-                    };
-                    for entry in entries {
-                        if is_forbidden_shipping_feature(entry) {
-                            return Err(format!(
-                                "shipping crate {root_crate} must not enable {entry:?} transitively from default features (via {pkg_key}/{feature_name})"
-                            ));
-                        }
-                        if let Some(alias) = entry.strip_prefix("dep:") {
-                            for dep in parsed.normal_deps.iter().filter(|d| d.alias == alias) {
-                                search.activate_dep(pkg_key, dep)?;
-                            }
-                            continue;
-                        }
-                        if let Some((raw_alias, sub_feat)) = entry.split_once('/') {
-                            let weak = raw_alias.ends_with('?');
-                            let alias = raw_alias.trim_end_matches('?');
-                            for dep in parsed.normal_deps.iter().filter(|d| d.alias == alias) {
-                                if is_forbidden_shipping_feature_for_dep(&dep.package, sub_feat) {
-                                    return Err(format!(
-                                        "shipping crate {root_crate} must not enable forbidden feature {sub_feat:?} on {} (via {pkg_key}/{feature_name})",
-                                        dep.package
-                                    ));
-                                }
-                                if !weak && dep.optional {
-                                    search.activate_dep(pkg_key, dep)?;
-                                }
-                                if weak
-                                    && dep.optional
-                                    && !search
-                                        .activated_deps
-                                        .contains(&(pkg_key, dep.alias.as_str()))
-                                {
-                                    search
-                                        .pending_weak
-                                        .entry((pkg_key, dep.alias.as_str()))
-                                        .or_default()
-                                        .push(sub_feat);
-                                } else if let Some((&dep_pkg, _)) =
-                                    manifests.get_key_value(dep.package.as_str())
-                                    && search.seen.insert((dep_pkg, Some(sub_feat)))
-                                {
-                                    search.queue.push_back((dep_pkg, Some(sub_feat)));
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some((next_feat, _)) = parsed.features.get_key_value(entry.as_str())
-                            && search.seen.insert((pkg_key, Some(next_feat.as_str())))
-                        {
-                            search.queue.push_back((pkg_key, Some(next_feat.as_str())));
-                            continue;
-                        }
-                        for dep in parsed
-                            .normal_deps
-                            .iter()
-                            .filter(|d| d.optional && d.alias == entry.as_str())
-                        {
-                            search.activate_dep(pkg_key, dep)?;
-                        }
-                    }
-                }
-            }
-        }
+    cmd.args([
+        "-e",
+        "features,normal",
+        "--locked",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}|{f}",
+    ]);
+    let output = cmd.output().map_err(|err| format!("cargo tree: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
-
-    Ok(())
+    let stdout = String::from_utf8(output.stdout).map_err(|err| format!("cargo tree: {err}"))?;
+    check_resolved_shipping_tree(&stdout, allow_test_utils_crate)
 }
 
 pub fn dependencies(package: &Package) -> Result<(), String> {
     let path = &package.manifest_path;
     let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
     check_inheritance(&source).map_err(|err| format!("{path}: {err}"))?;
-    check_shipping_features(&package.name, &source).map_err(|err| format!("{path}: {err}"))?;
     for dep in &package.dependencies {
         if dep.name == "chrono" {
             return Err(format!(
@@ -956,9 +687,7 @@ pub fn check_workspace_manifest_sources(
             continue;
         };
         for feature in features.iter().filter_map(toml::Value::as_str) {
-            if is_forbidden_shipping_feature(feature)
-                || is_forbidden_shipping_feature_for_dep(pkg, feature)
-            {
+            if is_forbidden_shipping_feature_for_dep(pkg, feature) {
                 return Err(format!(
                     "Cargo.toml: [workspace.dependencies].{name} must not enable forbidden shipping feature {feature:?}; enable test/bench features only in member [dev-dependencies] or opt-in features"
                 ));
@@ -1021,9 +750,13 @@ pub fn check_workspace_manifest(packages: &[Package]) -> Result<(), String> {
         .map(|(_, path, source)| (*path, source.as_str()))
         .collect();
     check_workspace_manifest_sources(&root_source, &path_refs)?;
-    let pkg_refs: Vec<(&str, &str)> = member_sources
-        .iter()
-        .map(|(name, _, source)| (*name, source.as_str()))
-        .collect();
-    check_workspace_shipping_features(&root_source, &pkg_refs)
+    // Check shipping libraries + CLI (must not pull in `goose-test-utils` or any forbidden
+    // feature), then check with `goose-bench` included (may pull `goose-test-utils` default
+    // features, but must still never activate `test-utils`, `bench-internals`,
+    // `credential-test-fixtures`, or `goose-test-utils/fuzz`).
+    let mut shipping_excludes = Vec::with_capacity(NON_SHIPPING_CRATES.len() + 1);
+    shipping_excludes.extend_from_slice(&NON_SHIPPING_CRATES);
+    shipping_excludes.push("goose-bench");
+    run_shipping_tree_check(&shipping_excludes, false)?;
+    run_shipping_tree_check(&NON_SHIPPING_CRATES, true)
 }

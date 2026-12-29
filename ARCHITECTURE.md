@@ -33,18 +33,18 @@ flowchart LR
 
 ## Crates and why the boundaries are where they are
 
-The rule behind the split: **the engine core never touches the outside world.** Parsing, planning and execution know nothing about files, networks, async runtimes or serialization. Everything that does I/O sits at the edge and is passed in through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x policy` (run by `cargo x lint`) enforces exact dependency allowlists for all 24 workspace packages, shipping-crate feature hygiene, and zero dev-dependency cycles (`xtask/src/policy/`).
+The rule behind the split: **the engine core depends on no async runtimes and no external storage SDKs.** Pure data, parsing, and logical rewrite crates work in memory; host OS primitives live behind an explicit boundary in `goose-common`, and storage/object-store I/O sits at the edge in `goose-io` and is passed into the engine through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x policy` (run by `cargo x lint`) enforces exact dependency allowlists for all 24 workspace packages, shipping-crate feature hygiene, and zero dev-dependency cycles (`xtask/src/policy/`).
 
-**Core (no I/O):**
+**Core (no async runtimes or external storage SDKs):**
 
-- **`goose-common`**: the single host/runtime boundary (`GlobalContext`, `SimRuntime`), SIMD dispatch boundary, and shared utilities.
-- **`goose-types`**, **`goose-variant`**, **`goose-value`**: logical data types, semi-structured `Variant` values, and scalar value/comparison semantics.
+- **`goose-common`**: the explicit host/runtime boundary (clock, filesystem, OS probes, `GlobalContext`, `SimRuntime`), SIMD dispatch boundary, and shared utilities.
+- **`goose-types`**, **`goose-variant`**, **`goose-value`**: pure CPU logical data types, semi-structured `Variant` values, and scalar value/comparison semantics.
 - **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics.
 - **`goose-vector`**: columnar data in memory — aligned buffers, string views, selection masks, spill workspace — plus the traits through which the engine reads and writes data. The traits are defined here so that the engine can call storage without depending on it.
 - **`goose-function`**: every scalar, aggregate and window function, with its type rules and shared scalar/cast semantics.
-- **`goose-optimizer`**: logical rewrites and join ordering. It sees plans and statistics only.
+- **`goose-optimizer`**: logical rewrites and join ordering. It reads plans, statistics, and host configuration snapshots with no storage or network I/O.
 - **`goose-parser`**: SQL lexer, parser, and AST (usable directly by `goose-sql`, `goose-control`, and `goose-cli`).
-- **[`goose-exec`](crates/goose-exec/src/lib.rs)** builds the [physical plan](crates/goose-exec/src/planner.rs) and runs it through the [local engine](crates/goose-exec/src/engine.rs) or [distributed coordinator](crates/goose-exec/src/distributed.rs). Both paths share the scheduler, memory accounting, and spill handling, and may depend directly on pure in-memory `goose-format` for native wire/column codecs.
+- **[`goose-exec`](crates/goose-exec/src/lib.rs)** builds the [physical plan](crates/goose-exec/src/planner.rs) and runs it through the [local engine](crates/goose-exec/src/engine.rs) or [distributed coordinator](crates/goose-exec/src/distributed.rs) and worker socket transport. Both paths share the scheduler, memory accounting, and spill handling, and may depend directly on pure in-memory `goose-format` for native wire/column codecs, with no async runtime or external storage SDK dependencies.
 
 **SQL front end, codecs, and edge (talks to the world):**
 
