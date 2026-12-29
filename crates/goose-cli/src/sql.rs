@@ -173,7 +173,8 @@ pub(crate) async fn run_sql_with_upload(
         }
     }
     let remote_inputs = args.detach || target.is_some();
-    let mut parsed_inputs = parse_inputs(&args.inputs, remote_inputs)?;
+    let mut parsed_inputs =
+        parse_inputs(&args.inputs, remote_inputs, copy_append_target.is_some())?;
     let mut coordinator_id = args.coordinator_id.clone();
     if args.detach {
         let sql = match script {
@@ -396,8 +397,9 @@ pub(crate) async fn run_sql_with_upload(
                     && let Some(source_path) = parsed_inputs.get("__goose_upload").cloned()
                 {
                     let column_types =
-                        describe_remote_column_types(&mut remote, quoted_target).await;
-                    if !column_types.is_empty() {
+                        describe_remote_column_types(&mut remote, quoted_target).await?;
+                    let source_is_dir = std::path::Path::new(&source_path).is_dir();
+                    if !column_types.is_empty() || source_is_dir {
                         let fmt_owned = fmt.to_owned();
                         let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(move || {
                             stage_typed_csv_as_parquet(&source_path, &fmt_owned, column_types)
@@ -514,10 +516,13 @@ pub(crate) async fn run_sql_with_upload(
     let mut staged = Vec::new();
     for input in parsed_inputs.values_mut() {
         if input == "-"
-            || format.is_some_and(|f| !input.to_ascii_lowercase().ends_with(&format!(".{f}")))
+            || format.is_some_and(|f| {
+                crate::dataset::format_name(input) != crate::dataset::named_format(f)
+            })
         {
             let ext = input_format(input, format)?;
             let mut file = tempfile::Builder::new()
+                .prefix(".goose-input-")
                 .suffix(&format!(".{ext}"))
                 .tempfile()
                 .map_err(repl::output_error)?;

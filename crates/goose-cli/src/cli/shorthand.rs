@@ -300,7 +300,7 @@ fn promote_sql_catalog(
 }
 
 fn is_explorable_data_file(path: &Path) -> bool {
-    crate::inspect::reader(path).is_some()
+    crate::dataset::format_name(&path.to_string_lossy()).is_some()
 }
 
 fn is_missing_local_data_file_arg(arg: &str) -> bool {
@@ -390,7 +390,7 @@ pub(crate) fn preview_row_limit(max_rows: Option<usize>, agent_mode: bool) -> Op
 pub(crate) fn file_source_sql(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let escaped = raw.replace('\'', "''");
-    match crate::inspect::reader(path) {
+    match crate::dataset::reader(&raw) {
         Some(func) => format!("{func}('{escaped}')"),
         None => format!("'{escaped}'"),
     }

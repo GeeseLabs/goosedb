@@ -155,13 +155,7 @@ fn is_local_data_file(value: &str) -> bool {
     if trimmed.is_empty() || trimmed.contains(['"', '\'']) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let has_data_ext = [
-        ".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".goose",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext));
-    has_data_ext && std::path::Path::new(trimmed).is_file()
+    crate::dataset::format_name(trimmed).is_some() && std::path::Path::new(trimmed).is_file()
 }
 
 /// Formats a `.use <catalog[.namespace]>` target for SQL `USE`, folding unquoted ASCII

@@ -625,3 +625,67 @@ fn diff_schema_reordering_regression_and_permutation_invariants() {
         }
     }
 }
+
+#[test]
+fn format_name_and_destination_format_inference_distinguish_metadata_json() {
+    assert_eq!(api::dataset::format_name("lake.metadata.json"), None);
+    assert_eq!(
+        api::dataset::output_format_name("lake.metadata.json"),
+        Some("json")
+    );
+    assert_eq!(
+        CopyFormat::from_destination("lake.metadata.json"),
+        Some(CopyFormat::Json)
+    );
+    assert_eq!(CopyFormat::from_location("lake.metadata.json"), None);
+
+    // Extensions on parent directories or hidden dotfiles without stems do not match.
+    assert_eq!(api::dataset::format_name("dir.csv/file"), None);
+    assert_eq!(api::dataset::output_format_name("dir.csv/file"), None);
+    assert_eq!(api::dataset::format_name(".json"), None);
+    assert_eq!(api::dataset::output_format_name(".json"), None);
+
+    // Normalized aliases and compressed text suffixes.
+    assert_eq!(api::dataset::format_name("x.parq"), Some("parquet"));
+    assert_eq!(api::dataset::format_name("x.pq"), Some("parquet"));
+    assert_eq!(api::dataset::format_name("x.ndjson.gz"), Some("jsonl"));
+    assert_eq!(
+        api::dataset::output_format_name("s3://bucket/a.pq?version=1"),
+        Some("parquet")
+    );
+}
+
+#[test]
+fn local_scan_bounds_metadata_directory_and_ignores_symlinked_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A large non-Iceberg `metadata/` directory must hit the entry cap and return truncated
+    // instead of performing an unbounded directory scan.
+    let huge_meta = dir.path().join("huge/metadata");
+    std::fs::create_dir_all(&huge_meta).unwrap();
+    for idx in 0..4_200 {
+        std::fs::write(huge_meta.join(format!("entry_{idx:05}.txt")), b"").unwrap();
+    }
+    let (files, truncated) = api::tui::WorkbenchApp::scan_local_data_files_for_test(dir.path());
+    assert!(truncated, "scan should cap large metadata/ directory");
+    assert!(
+        files.iter().all(|(_, kind)| kind != "iceberg"),
+        "dummy metadata/ files must not produce an iceberg entry: {files:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_root = tempfile::tempdir().unwrap();
+        let real_meta = sym_root.path().join("outside/metadata");
+        std::fs::create_dir_all(&real_meta).unwrap();
+        std::fs::write(real_meta.join("version-hint.text"), b"1\n").unwrap();
+        let decoy = sym_root.path().join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&real_meta, decoy.join("metadata")).unwrap();
+        let (sym_files, _) = api::tui::WorkbenchApp::scan_local_data_files_for_test(&decoy);
+        assert!(
+            sym_files.iter().all(|(_, kind)| kind != "iceberg"),
+            "symlinked metadata/ must not classify as local Iceberg dir: {sym_files:?}"
+        );
+    }
+}

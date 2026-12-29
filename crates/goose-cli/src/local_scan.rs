@@ -28,6 +28,7 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     ".svn",
     "_catalog",
     "_gooseflow",
+    "_temporary",
     "node_modules",
     "target",
     "__pycache__",
@@ -35,12 +36,12 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     "venv",
 ];
 
-/// Returns true when a directory entry is hidden (`.`-prefixed) or names an internal catalog,
-/// workflow, or build directory (`_catalog`, `_gooseflow`, `target`, `node_modules`, etc.) that
-/// local file discovery and directory inspection must skip.
-pub(crate) fn should_skip_entry_name(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
-    name.starts_with('.') || SKIPPED_DIR_NAMES.contains(&name.as_ref())
+/// Whether a directory belongs to a tool or an internal catalog (`_catalog`, `target`,
+/// `node_modules`, etc.) rather than to the user's data.
+pub(crate) fn is_tool_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| SKIPPED_DIR_NAMES.contains(&name))
 }
 
 /// A single local data file or table directory discovered under a local directory root.
@@ -73,39 +74,10 @@ fn local_mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
 }
 
 fn detect_data_file_kind(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "parquet" | "pq" => Some("parquet"),
-        "csv" => Some("csv"),
-        "tsv" => Some("tsv"),
-        "json" => Some("json"),
-        "ndjson" | "jsonl" => Some("ndjson"),
-        "goose" => Some("goose"),
-        _ => None,
+    match crate::dataset::format_name(&path.to_string_lossy())? {
+        "jsonl" => Some("ndjson"),
+        name => Some(name),
     }
-}
-
-fn is_iceberg_table_dir(dir: &Path) -> bool {
-    let meta_dir = dir.join("metadata");
-    if !meta_dir.is_dir() {
-        return false;
-    }
-    if meta_dir.join("version-hint.text").is_file() {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(&meta_dir) else {
-        return false;
-    };
-    for entry in entries.flatten().take(256) {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.ends_with(".metadata.json") {
-            return true;
-        }
-    }
-    false
 }
 
 fn dir_shallow_bytes(dir: &Path) -> u64 {
@@ -132,6 +104,37 @@ fn dir_shallow_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Bounded check for a local Apache Iceberg table directory (`metadata/version-hint.text` or
+/// `metadata/*.metadata.json`). Verifies `metadata` is a real (non-symlink) directory and charges
+/// every inspected entry against `visited` / `MAX_LOCAL_SCAN_ENTRIES`.
+fn is_iceberg_table_dir_bounded(dir: &Path, visited: &mut usize, truncated: &mut bool) -> bool {
+    let meta_dir = dir.join("metadata");
+    let Ok(meta) = std::fs::symlink_metadata(&meta_dir) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&meta_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *visited >= MAX_LOCAL_SCAN_ENTRIES {
+            *truncated = true;
+            return false;
+        }
+        *visited += 1;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name == "version-hint.text" || name.ends_with(".metadata.json"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Scans `root` for local analytical data files (`.parquet`, `.csv`, `.tsv`, `.json`, `.ndjson`,
@@ -177,15 +180,15 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
             }
             *visited += 1;
             let name_os = entry.file_name();
-            if should_skip_entry_name(&name_os) {
-                continue;
-            }
             // Pre-filter regular files by extension using `d_type` before any
             // expensive `canonicalize()` or `stat()` syscall. Symlinks and
             // directories still proceed to canonical containment checks below.
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            if name_os.to_string_lossy().starts_with('.') || is_tool_dir(Path::new(&name_os)) {
+                continue;
+            }
             if ft.is_file() && detect_data_file_kind(Path::new(&name_os)).is_none() {
                 continue;
             }
@@ -223,7 +226,7 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                         size_bytes: dir_shallow_bytes(&canon),
                         modified_ms: local_mtime_ms(&meta),
                     });
-                } else if is_iceberg_table_dir(&canon) {
+                } else if is_iceberg_table_dir_bounded(&canon, visited, truncated) {
                     out.push(LocalDataFile {
                         name: name.into_owned(),
                         rel_path: rel,
@@ -250,7 +253,7 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
         }
     }
 
-    if is_iceberg_table_dir(&canon_root) {
+    if is_iceberg_table_dir_bounded(&canon_root, &mut visited, &mut truncated) {
         if let Ok(meta) = std::fs::metadata(&canon_root) {
             files.push(LocalDataFile {
                 name: root_name.clone(),

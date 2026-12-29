@@ -251,6 +251,14 @@ impl Remote {
         self
     }
 
+    pub(crate) fn take_idempotency_key(&mut self) -> Option<String> {
+        self.job_options.idempotency_key.take()
+    }
+
+    pub(crate) fn set_idempotency_key(&mut self, key: Option<String>) {
+        self.job_options.idempotency_key = key;
+    }
+
     pub(crate) fn with_stage_execution_mode(
         mut self,
         mode: Option<crate::config::StageExecutionModeArg>,

@@ -27,19 +27,23 @@ pub(crate) type Inputs = BTreeMap<String, String>;
 pub(super) async fn describe_remote_column_types(
     remote: &mut client::Remote,
     quoted_target: &str,
-) -> BTreeMap<String, goose_ir::DataType> {
+) -> exn::Result<BTreeMap<String, goose_ir::DataType>, CliError> {
     let cancel = AtomicBool::new(false);
-    let mut column_types = BTreeMap::new();
-    let Ok(client::RemoteStructuredOutcome::Output(output)) = remote
+    let saved_key = remote.take_idempotency_key();
+    let outcome = remote
         .execute_structured(
             &format!("DESCRIBE {quoted_target}"),
             &cancel,
             &mut |_, _, _| {},
         )
-        .await
-    else {
-        return column_types;
+        .await;
+    remote.set_idempotency_key(saved_key);
+    let client::RemoteStructuredOutcome::Output(output) = outcome? else {
+        exn::bail!(CliError::invalid_arg(format!(
+            "Cannot inspect target table schema for {quoted_target} before --append"
+        )));
     };
+    let mut column_types = BTreeMap::new();
     for batch in &output.batches {
         for row in 0..batch.num_rows {
             let values = batch.get_row(row);
@@ -54,7 +58,7 @@ pub(super) async fn describe_remote_column_types(
             }
         }
     }
-    column_types
+    Ok(column_types)
 }
 
 pub(super) fn stage_typed_csv_as_parquet(
@@ -71,6 +75,7 @@ pub(super) fn stage_typed_csv_as_parquet(
     let mut stdin_tmp = None;
     let csv_path = if source_path == "-" {
         let mut file = tempfile::Builder::new()
+            .prefix(".goose-stage-")
             .suffix(&format!(".{format}"))
             .tempfile()
             .map_err(repl::output_error)?;
@@ -95,6 +100,7 @@ pub(super) fn stage_typed_csv_as_parquet(
     )
     .map_err(CliError::from_io)?;
     let parquet_tmp = tempfile::Builder::new()
+        .prefix(".goose-stage-")
         .suffix(".parquet")
         .tempfile()
         .map_err(repl::output_error)?;
@@ -117,38 +123,18 @@ pub(super) fn stage_typed_csv_as_parquet(
 }
 
 pub(crate) fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
-    let ext = explicit
-        .or_else(|| {
-            let lower = path.to_ascii_lowercase();
-            let clean = lower
-                .strip_suffix(".gz")
-                .or_else(|| lower.strip_suffix(".zst"))
-                .unwrap_or(&lower);
-            std::path::Path::new(clean).extension()?.to_str()?;
-            let raw_clean = if lower.ends_with(".gz") {
-                &path[..path.len() - 3]
-            } else if lower.ends_with(".zst") {
-                &path[..path.len() - 4]
-            } else {
-                path
-            };
-            std::path::Path::new(raw_clean).extension()?.to_str()
-        })
-        .unwrap_or(if path == "-" { "csv" } else { "" })
-        .to_ascii_lowercase();
-    if !matches!(
-        ext.as_str(),
-        "parquet" | "pq" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "goose"
-    ) {
-        exn::bail!(CliError::invalid_arg(
-            "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose"
-        ));
+    let format = match explicit {
+        Some(name) => crate::dataset::named_format(name),
+        None if path == "-" => Some("csv"),
+        None => crate::dataset::format_name(path),
+    };
+    match format {
+        Some(name) if name != "avro" => Ok(name.to_owned()),
+        _ => Err(CliError::invalid_arg(
+            "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose",
+        )
+        .into()),
     }
-    Ok(if ext == "pq" {
-        "parquet".to_owned()
-    } else {
-        ext
-    })
 }
 
 pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
@@ -239,7 +225,11 @@ pub(super) fn upload_commit_idempotency_key(
     Some(format!("upl-{}", &hasher.finalize_hex()[..32]))
 }
 
-pub(super) fn parse_inputs(raw: &[String], remote: bool) -> exn::Result<Inputs, CliError> {
+pub(super) fn parse_inputs(
+    raw: &[String],
+    remote: bool,
+    allow_dir_inputs: bool,
+) -> exn::Result<Inputs, CliError> {
     let mut map = BTreeMap::new();
     for entry in raw {
         let Some((alias, id_str)) = entry.split_once('=') else {
@@ -250,7 +240,9 @@ pub(super) fn parse_inputs(raw: &[String], remote: bool) -> exn::Result<Inputs, 
                 "Expected --input ALIAS=FILE_OR_ID with an SQL identifier"
             ));
         }
-        let local = id_str == "-" || std::path::Path::new(id_str).is_file();
+        let local = id_str == "-"
+            || std::path::Path::new(id_str).is_file()
+            || (allow_dir_inputs && std::path::Path::new(id_str).is_dir());
         let id_str = if remote && !local && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
             crate::job_ref::lookup(id_str)?.job_id
         } else {

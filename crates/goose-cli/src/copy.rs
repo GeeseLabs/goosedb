@@ -33,6 +33,7 @@ use crate::cli::SqlArgs;
 use crate::cli::SqlOptions;
 use crate::client;
 use crate::config;
+use crate::dataset::Dataset;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
 use crate::stdin_sniff;
@@ -279,7 +280,7 @@ fn classify_destination(
     }
 
     let is_remote = goose_io::is_remote_uri(dst) || goose_io::is_sample_uri(dst);
-    let inferred_format = CopyFormat::from_location(dst);
+    let inferred_format = CopyFormat::from_destination(dst);
     let looks_like_file_path = dst.contains(['/', '\\'])
         || dst.starts_with('.')
         || dst.starts_with('~')
@@ -320,44 +321,278 @@ fn classify_destination(
     )));
 }
 
-fn is_local_file_source(src: &str, explicit_format: Option<CopyFormat>) -> bool {
-    if src == "-" {
-        return true;
+fn resolve_canonical_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(cur)?;
+            for component in tail.into_iter().rev() {
+                base.push(component);
+            }
+            return Ok(base);
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            (Some(name), _) => {
+                tail.push(name.to_os_string());
+                let mut base = std::fs::canonicalize(".")?;
+                for component in tail.into_iter().rev() {
+                    base.push(component);
+                }
+                return Ok(base);
+            }
+            (None, _) => return std::fs::canonicalize("."),
+        }
     }
-    if goose_io::is_remote_uri(src) || goose_io::is_sample_uri(src) {
-        return false;
-    }
-    let path = Path::new(src);
-    path.is_file()
-        || explicit_format.is_some()
-        || CopyFormat::from_location(src).is_some()
-        || src.contains(['/', '\\'])
 }
 
-fn resolve_source_dry_run(args: &CopyArgs, delimiter: Option<u8>) -> exn::Result<String, CliError> {
-    if args.source == "-" {
-        return Ok(format_reader_expr(
+fn local_path_or_file_uri(location: &str) -> Option<std::path::PathBuf> {
+    if goose_io::is_sample_uri(location)
+        || (goose_io::is_remote_uri(location)
+            && !location
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://")))
+    {
+        return None;
+    }
+    goose_io::local_path_from_location(location).ok()
+}
+
+/// Resolves the directory path where `path` itself lives (canonicalizing the parent without
+/// following a symlink at the final path component), so overwriting a destination symlink stored
+/// inside a source dataset directory cannot bypass overlap detection.
+fn resolve_canonical_parent_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let Some(name) = path.file_name() else {
+        return resolve_canonical_path(path);
+    };
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut base = resolve_canonical_path(parent)?;
+    base.push(name);
+    Ok(base)
+}
+
+fn reject_overlapping_dir_destination(src_dir: &Path, dst: &Path) -> exn::Result<(), CliError> {
+    let Ok(src_canon) = std::fs::canonicalize(src_dir) else {
+        return Ok(());
+    };
+    let overlaps =
+        |candidate: &Path| candidate.starts_with(&src_canon) || src_canon.starts_with(candidate);
+    let target_overlaps = resolve_canonical_path(dst).is_ok_and(|c| overlaps(&c));
+    let entry_overlaps = resolve_canonical_parent_path(dst).is_ok_and(|c| overlaps(&c));
+    if target_overlaps || entry_overlaps {
+        exn::bail!(CliError::invalid_arg(format!(
+            "Destination '{}' overlaps source directory '{}'",
+            dst.display(),
+            src_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves the remote coordinator target using the same `--catalog` / `GOOSE_CATALOG`
+/// precedence as `ClientSettings::resolve`.
+fn resolve_copy_coordinator_target(
+    args: &CopyArgs,
+) -> exn::Result<Option<config::CoordinatorTarget>, CliError> {
+    let has_explicit_local_catalog =
+        args.catalog.is_some() || config::non_empty_env("GOOSE_CATALOG").is_some();
+    if has_explicit_local_catalog && args.remote.connect.is_none() {
+        if args.remote.token.is_some() || args.remote.token_file.is_some() {
+            exn::bail!(CliError::invalid_arg(
+                "Explicit credentials require --connect (-C) to select a coordinator"
+            ));
+        }
+        return Ok(None);
+    }
+    config::client::resolve_coordinator_target(&args.remote)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopySourceKind {
+    Stdin,
+    RemoteUri,
+    LocalDir,
+    LocalFile,
+    Table,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopySourceBias {
+    /// Local execution: local files, directories, and extension-named paths take precedence.
+    Local,
+    /// Ambient `GOOSE_CONNECT` / `[client].connect` probe when `--connect` is not explicitly
+    /// passed: local files, extension-named paths, and explicit paths stay local, while bare
+    /// extensionless names (even if a same-named directory exists) route to the remote table.
+    AmbientRemoteProbe,
+    /// Active remote coordinator (both table and file/stdout destinations): existing local files
+    /// and explicit local paths stay local, while any bare non-file SQL identifier (including
+    /// `sales.parq`, whether or not a local directory of that name exists) resolves as a remote
+    /// relation.
+    Remote,
+}
+
+fn classify_copy_source(args: &CopyArgs, bias: CopySourceBias) -> CopySourceKind {
+    let src = args.source.as_str();
+    if src == "-" {
+        return CopySourceKind::Stdin;
+    }
+    if goose_io::is_remote_uri(src) || goose_io::is_sample_uri(src) {
+        return CopySourceKind::RemoteUri;
+    }
+    let path = Path::new(src);
+    let explicit_local = crate::dataset::is_explicit_local_path(src) || args.from_format.is_some();
+    let has_ext = CopyFormat::from_location(src).is_some();
+    match bias {
+        CopySourceBias::Local => {
+            if path.is_dir() {
+                CopySourceKind::LocalDir
+            } else if path.exists() || explicit_local || has_ext {
+                CopySourceKind::LocalFile
+            } else {
+                CopySourceKind::Table
+            }
+        }
+        CopySourceBias::AmbientRemoteProbe => {
+            if path.is_dir() {
+                if explicit_local || has_ext {
+                    CopySourceKind::LocalDir
+                } else {
+                    CopySourceKind::Table
+                }
+            } else if path.exists() || explicit_local || has_ext {
+                CopySourceKind::LocalFile
+            } else {
+                CopySourceKind::Table
+            }
+        }
+        CopySourceBias::Remote => {
+            if path.is_file() {
+                CopySourceKind::LocalFile
+            } else if explicit_local {
+                if path.is_dir() {
+                    CopySourceKind::LocalDir
+                } else {
+                    CopySourceKind::LocalFile
+                }
+            } else if crate::repl::quote_table(src).is_ok() {
+                CopySourceKind::Table
+            } else if path.is_dir() {
+                CopySourceKind::LocalDir
+            } else {
+                CopySourceKind::LocalFile
+            }
+        }
+    }
+}
+
+fn resolve_source_dry_run(
+    args: &CopyArgs,
+    delimiter: Option<u8>,
+    bias: CopySourceBias,
+) -> exn::Result<String, CliError> {
+    match classify_copy_source(args, bias) {
+        CopySourceKind::Stdin => Ok(format_reader_expr(
             "-",
             args.from_format,
             delimiter,
             args.no_header,
-        ));
+        )),
+        CopySourceKind::RemoteUri => Ok(file_reader_expr(args, delimiter)),
+        CopySourceKind::LocalDir => local_source_expr(args, delimiter),
+        CopySourceKind::LocalFile => {
+            if Path::new(&args.source).exists() {
+                return local_source_expr(args, delimiter);
+            }
+            if crate::dataset::has_glob_chars(&args.source) {
+                exn::bail!(CliError::invalid_arg(
+                    "Expected a data path without glob characters"
+                ));
+            }
+            Ok(file_reader_expr(args, delimiter))
+        }
+        CopySourceKind::Table => crate::repl::quote_table(&args.source),
     }
-    let is_remote = goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
+}
+
+/// Reads the file or URI `args.source` in the format given by the options or its extension.
+fn file_reader_expr(args: &CopyArgs, delimiter: Option<u8>) -> String {
+    let format = args
+        .from_format
+        .or_else(|| CopyFormat::from_location(&args.source));
+    match format {
+        None => crate::dataset::uri_sql(&args.source),
+        format => format_reader_expr(&args.source, format, delimiter, args.no_header),
+    }
+}
+
+/// The dataset at the existing local file or directory `args.source`.
+fn local_dataset(args: &CopyArgs) -> exn::Result<Dataset, CliError> {
     let path = Path::new(&args.source);
-    let exists_local = !is_remote && path.exists();
-    if is_remote || exists_local || CopyFormat::from_location(&args.source).is_some() {
-        let fmt = args
-            .from_format
-            .or_else(|| CopyFormat::from_location(&args.source));
-        return Ok(format_reader_expr(
-            &args.source,
-            fmt,
-            delimiter,
-            args.no_header,
-        ));
+    if path.is_dir() {
+        if args.from_format.is_some() && crate::dataset::contains_iceberg_dir(path)? {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Directory '{}' contains an Iceberg table; omit --from-format to read the committed Iceberg snapshot instead of raw data files",
+                args.source
+            )));
+        }
+        if crate::dataset::check_iceberg_dir(path)? {
+            return Dataset::directory(path);
+        }
     }
-    crate::repl::quote_table(&args.source)
+    match args.from_format {
+        Some(format) => {
+            if path.is_dir() {
+                if crate::dataset::has_tool_dir_conflict(path, format.reader_fn())? {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Directory '{}' contains matching data files inside an excluded tool directory; specify individual files or clean the tool directory",
+                        path.display()
+                    )));
+                }
+                if !crate::dataset::supports_hive_partitions(format.reader_fn())
+                    && crate::dataset::has_hive_partition_dirs(path)?
+                {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Directory '{}' is Hive-partitioned, which is not supported for {}; inspect or copy individual partition files instead",
+                        path.display(),
+                        format.reader_fn()
+                    )));
+                }
+            } else {
+                crate::dataset::ensure_regular_file(path)?;
+            }
+            Ok(Dataset {
+                path: path.to_owned(),
+                reader: format.reader_fn(),
+            })
+        }
+        None if path.is_dir() => Dataset::directory(path),
+        None => {
+            crate::dataset::ensure_regular_file(path)?;
+            Dataset::file(path).map_err(|_| {
+                CliError::invalid_arg(format!(
+                    "Cannot infer source format from '{}'; specify --from-format",
+                    args.source
+                ))
+                .into()
+            })
+        }
+    }
+}
+
+fn local_source_expr(args: &CopyArgs, delimiter: Option<u8>) -> exn::Result<String, CliError> {
+    let data = local_dataset(args)?;
+    let path = data.sql_path()?;
+    match CopyFormat::from_reader_fn(data.reader) {
+        None => Ok(format!("{}('{}')", data.reader, path.replace('\'', "''"))),
+        format => Ok(format_reader_expr(&path, format, delimiter, args.no_header)),
+    }
 }
 
 fn table_dml_prefix(quoted_target: &str, append: bool, overwrite: bool) -> String {
@@ -392,7 +627,9 @@ fn reject_query_source(source: &str) -> exn::Result<(), CliError> {
     ));
 }
 
-pub(crate) async fn run(args: CopyArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(mut args: CopyArgs) -> exn::Result<(), CliError> {
+    args.source = crate::dataset::normalize_file_uri(&args.source)?;
+    args.target = crate::dataset::normalize_file_uri(&args.target)?;
     reject_query_source(&args.source)?;
     if args
         .idempotency_key
@@ -435,7 +672,7 @@ pub(crate) async fn run(args: CopyArgs) -> exn::Result<(), CliError> {
 }
 
 async fn run_copy_to_table(
-    args: CopyArgs,
+    mut args: CopyArgs,
     quoted_target: String,
     delimiter: Option<u8>,
 ) -> exn::Result<(), CliError> {
@@ -450,39 +687,65 @@ async fn run_copy_to_table(
         ));
     }
     let prefix = table_dml_prefix(&quoted_target, args.append, args.overwrite);
+    let remote_target = resolve_copy_coordinator_target(&args)?;
+    let source_bias = if remote_target.is_some() {
+        CopySourceBias::Remote
+    } else {
+        CopySourceBias::Local
+    };
+    let source_kind = classify_copy_source(&args, source_bias);
 
     if args.show_sql {
-        let src_expr = resolve_source_dry_run(&args, delimiter)?;
+        let src_expr = resolve_source_dry_run(&args, delimiter, source_bias)?;
         let select = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
         return crate::output::stdout_line(format_args!("{prefix} {select};"));
     }
 
-    let is_remote_src =
-        goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
-    let is_local_upload = !is_remote_src && is_local_file_source(&args.source, args.from_format);
+    let source_is_local_dir = source_kind == CopySourceKind::LocalDir;
+    let is_local_upload = matches!(
+        source_kind,
+        CopySourceKind::Stdin | CopySourceKind::LocalFile | CopySourceKind::LocalDir
+    );
+    let is_remote_src = source_kind == CopySourceKind::RemoteUri;
 
     if is_local_upload {
-        if args.source != "-" && !Path::new(&args.source).is_file() {
+        let source_path = Path::new(&args.source);
+        if args.source != "-" && !source_path.is_file() && !source_is_local_dir {
+            if source_path.exists() {
+                crate::dataset::ensure_regular_file(source_path)?;
+            }
             exn::bail!(CliError::invalid_arg(format!(
                 "Source file '{}' does not exist",
                 args.source
             )));
         }
         let explicit_fmt = args.from_format.map(CopyFormat::as_str);
-        let fmt = crate::sql::copy_upload_input_format(&args.source, explicit_fmt)?;
 
-        // When targeting a local table with explicit CSV delimiter/header options (including
-        // stdin), read directly via `read_csv(...)` / `read_tsv(...)` so options are preserved
-        // faithfully.
-        let remote_target = config::client::resolve_coordinator_target(&args.remote)?;
         if remote_target.is_some() && (delimiter.is_some() || args.no_header) {
             exn::bail!(CliError::invalid_arg(
                 "--delimiter and --no-header are not supported when uploading a local file to a remote coordinator; convert locally first or copy via SQL"
             ));
         }
-        if remote_target.is_none() && (delimiter.is_some() || args.no_header) {
+
+        let local_data = if args.source != "-" {
+            let data = local_dataset(&args)?;
+            let _ = data.sql_path()?;
+            Some(data)
+        } else {
+            None
+        };
+        let is_avro_file = local_data
+            .as_ref()
+            .is_some_and(|data| !source_is_local_dir && data.reader == "read_avro");
+
+        // When targeting a local table with explicit CSV delimiter/header options, a directory
+        // dataset, or a local Avro file (including stdin), read directly via SQL table functions
+        // so options and directory/Avro semantics are preserved faithfully.
+        if remote_target.is_none()
+            && (delimiter.is_some() || args.no_header || source_is_local_dir || is_avro_file)
+        {
             let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
-            let (source_path, copy_fmt) = if args.source == "-" {
+            let reader = if args.source == "-" {
                 let staged = stdin_sniff::stage_stdin_data(
                     args.from_format.map(CopyFormat::to_input_format),
                     None,
@@ -493,19 +756,14 @@ async fn run_copy_to_table(
                 let staged_path = extract_quoted_path(&staged.source_sql)
                     .ok_or_else(|| CliError::internal("Cannot locate staged stdin file path"))?;
                 _staged_stdin = Some(staged);
-                (staged_path, detected_fmt)
+                format_reader_expr(&staged_path, Some(detected_fmt), delimiter, args.no_header)
             } else {
                 let abs = goose_ir::GlobalContext::current()
                     .absolute_path(Path::new(&args.source))
                     .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
-                let detected_fmt = args
-                    .from_format
-                    .or_else(|| CopyFormat::from_location(&args.source))
-                    .unwrap_or(CopyFormat::Csv);
-                (abs.to_string_lossy().into_owned(), detected_fmt)
+                args.source = abs.to_string_lossy().into_owned();
+                local_source_expr(&args, delimiter)?
             };
-            let reader =
-                format_reader_expr(&source_path, Some(copy_fmt), delimiter, args.no_header);
             let select = build_select_sql(&reader, args.filter.as_deref(), args.limit)?;
             let sql = SqlArgs {
                 command: Some(format!("{prefix} {select}")),
@@ -525,7 +783,31 @@ async fn run_copy_to_table(
         }
 
         let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
-        let (upload_src, fmt) = if args.source == "-" {
+        let mut _packed: Option<tempfile::NamedTempFile> = None;
+        let (upload_src, fmt) = if source_is_local_dir {
+            let data = local_data.expect("local directory validated above");
+            if args.append && matches!(data.reader, "read_csv" | "read_tsv") {
+                // Keep raw CSV/TSV directory so `run_sql_with_upload` describes the remote target
+                // table and stages a typed Parquet file preserving VARCHAR/DECIMAL columns.
+                let text_fmt = if data.reader == "read_tsv" {
+                    "tsv"
+                } else {
+                    "csv"
+                };
+                (args.source.clone(), text_fmt.to_owned())
+            } else {
+                let file = data.pack()?;
+                let upload = file.path().to_string_lossy().into_owned();
+                _packed = Some(file);
+                (upload, "goose".to_owned())
+            }
+        } else if is_avro_file {
+            let data = local_data.expect("local avro file validated above");
+            let file = data.pack()?;
+            let upload = file.path().to_string_lossy().into_owned();
+            _packed = Some(file);
+            (upload, "goose".to_owned())
+        } else if args.source == "-" {
             let staged = stdin_sniff::stage_stdin_data(
                 args.from_format.map(CopyFormat::to_input_format),
                 None,
@@ -537,6 +819,7 @@ async fn run_copy_to_table(
             _staged_stdin = Some(staged);
             (staged_path, detected_fmt)
         } else {
+            let fmt = crate::sql::copy_upload_input_format(&args.source, explicit_fmt)?;
             (args.source.clone(), fmt)
         };
 
@@ -566,10 +849,7 @@ async fn run_copy_to_table(
 
     // Table -> Table or Remote URI -> Table (local or via --connect)
     let src_expr = if is_remote_src {
-        let fmt = args
-            .from_format
-            .or_else(|| CopyFormat::from_location(&args.source));
-        format_reader_expr(&args.source, fmt, delimiter, args.no_header)
+        file_reader_expr(&args, delimiter)
     } else {
         crate::repl::quote_table(&args.source)?
     };
@@ -615,8 +895,46 @@ async fn run_copy_to_file_or_stdout(
         ));
     }
 
+    // Check if `--connect` routes source reads through a remote coordinator. Local file <->
+    // file/URI copies stay local even when GOOSE_CONNECT or [client].connect is set unless
+    // `--connect` is explicitly passed on the command line.
+    let remote_target = if args.remote.connect.is_some() {
+        resolve_copy_coordinator_target(&args)?
+    } else {
+        let ambient_src_is_local = matches!(
+            classify_copy_source(&args, CopySourceBias::AmbientRemoteProbe),
+            CopySourceKind::Stdin | CopySourceKind::LocalFile | CopySourceKind::LocalDir
+        );
+        if !ambient_src_is_local {
+            resolve_copy_coordinator_target(&args)?
+        } else {
+            if args.remote.token.is_some() || args.remote.token_file.is_some() {
+                exn::bail!(CliError::invalid_arg(
+                    "Explicit credentials require --connect (-C) to select a coordinator"
+                ));
+            }
+            None
+        }
+    };
+    let source_bias = if remote_target.is_some() {
+        CopySourceBias::Remote
+    } else {
+        CopySourceBias::Local
+    };
+    let source_kind = classify_copy_source(&args, source_bias);
+    let src_is_local = matches!(
+        source_kind,
+        CopySourceKind::Stdin | CopySourceKind::LocalFile | CopySourceKind::LocalDir
+    );
+
+    if remote_target.is_some() && src_is_local {
+        exn::bail!(CliError::invalid_arg(
+            "Remote --connect copy to a file requires a remote table or URI source, not a local file, directory, or stdin"
+        ));
+    }
+
     if args.show_sql {
-        let src_expr = resolve_source_dry_run(&args, delimiter)?;
+        let src_expr = resolve_source_dry_run(&args, delimiter, source_bias)?;
         let plan = compile_copy_sql(&args, &src_expr, dst_location.as_deref(), dst_format)?;
         let sql = plan.copy_sql.unwrap_or(plan.select_sql);
         return crate::output::stdout_line(format_args!("{sql};"));
@@ -638,18 +956,6 @@ async fn run_copy_to_file_or_stdout(
         )));
     }
 
-    // Check if `--connect` routes source reads through a remote coordinator. Local file <->
-    // file/URI copies stay local even when GOOSE_CONNECT or [client].connect is set unless
-    // `--connect` is explicitly passed on the command line.
-    let src_is_local_file =
-        args.source == "-" || is_local_file_source(&args.source, args.from_format);
-    let remote_target =
-        if args.catalog.is_none() && (!src_is_local_file || args.remote.connect.is_some()) {
-            config::client::resolve_coordinator_target(&args.remote)?
-        } else {
-            None
-        };
-
     if let Some(target) = remote_target {
         return run_remote_copy_to_file(
             args,
@@ -668,22 +974,10 @@ async fn run_copy_to_file_or_stdout(
         ));
     }
 
-    let is_remote_src = args.source != "-"
-        && (goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source));
-    let local_src_exists = args.source != "-"
-        && !is_remote_src
-        && Path::new(&args.source)
-            .try_exists()
-            .map_err(|e| CliError::invalid_arg(format!("Cannot read source: {e}")))?;
     // Pure local file / stdin / stdout copies that do not reference a workspace catalog relation
     // or remote URI must not auto-discover an untrusted `./Goosefile.toml` in the working
     // directory (which would confine paths to CWD, reject stdin, and mark the session read-only).
-    let pure_local_file_or_stdio = !dst_is_remote
-        && args.catalog.is_none()
-        && (args.source == "-"
-            || local_src_exists
-            || (!is_remote_src
-                && (args.source.contains(['/', '\\']) || args.from_format.is_some())));
+    let pure_local_file_or_stdio = !dst_is_remote && args.catalog.is_none() && src_is_local;
 
     let (workspace_loc, workspace_explicit) = config::client::resolve_workspace_only(
         &args.remote.files,
@@ -705,49 +999,52 @@ async fn run_copy_to_file_or_stdout(
     };
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
-    let source_expr = if args.source == "-" {
-        if posture != goose_io::workspace::TrustPosture::TrustedHost {
-            exn::bail!(CliError::new(
-                goose_ir::ErrorCode::AccessDenied,
-                "Untrusted workspaces cannot use stdin",
-            ));
+    let source_expr = match source_kind {
+        CopySourceKind::Stdin => {
+            if posture != goose_io::workspace::TrustPosture::TrustedHost {
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::AccessDenied,
+                    "Untrusted workspaces cannot use stdin",
+                ));
+            }
+            let staged = stdin_sniff::stage_stdin_data(
+                args.from_format.map(CopyFormat::to_input_format),
+                None,
+            )?;
+            let fmt = args
+                .from_format
+                .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
+            let expr = if delimiter.is_some() || args.no_header {
+                let path = extract_quoted_path(&staged.source_sql).unwrap_or_default();
+                format_reader_expr(&path, Some(fmt), delimiter, args.no_header)
+            } else {
+                staged.source_sql.clone()
+            };
+            _staged_stdin = Some(staged);
+            expr
         }
-        let staged =
-            stdin_sniff::stage_stdin_data(args.from_format.map(CopyFormat::to_input_format), None)?;
-        let fmt = args
-            .from_format
-            .unwrap_or_else(|| CopyFormat::from_stdin_format(staged.format));
-        let expr = if delimiter.is_some() || args.no_header {
-            let path = extract_quoted_path(&staged.source_sql).unwrap_or_default();
-            format_reader_expr(&path, Some(fmt), delimiter, args.no_header)
-        } else {
-            staged.source_sql.clone()
-        };
-        _staged_stdin = Some(staged);
-        expr
-    } else if is_remote_src {
-        let fmt = args
-            .from_format
-            .or_else(|| CopyFormat::from_location(&args.source));
-        format_reader_expr(&args.source, fmt, delimiter, args.no_header)
-    } else if local_src_exists {
-        if Path::new(&args.source).is_dir() {
-            exn::bail!(CliError::invalid_arg(
-                "Expected a file, URI, workspace relation, or `-` for copy source, not a directory"
-            ));
+        CopySourceKind::RemoteUri => file_reader_expr(&args, delimiter),
+        CopySourceKind::LocalDir => {
+            if let Some(ref dst) = dst_location
+                && let Some(dst_local) = local_path_or_file_uri(dst)
+            {
+                reject_overlapping_dir_destination(Path::new(&args.source), &dst_local)?;
+            }
+            local_source_expr(&args, delimiter)?
         }
-        let fmt = args
-            .from_format
-            .or_else(|| CopyFormat::from_location(&args.source))
-            .ok_or_else(|| {
-                CliError::invalid_arg(format!(
-                    "Cannot infer source format from '{}'; specify --from-format",
+        CopySourceKind::LocalFile => {
+            let exists = Path::new(&args.source)
+                .try_exists()
+                .map_err(|e| CliError::invalid_arg(format!("Cannot read source: {e}")))?;
+            if !exists {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Source file '{}' does not exist",
                     args.source
-                ))
-            })?;
-        format_reader_expr(&args.source, Some(fmt), delimiter, args.no_header)
-    } else {
-        crate::repl::quote_table(&args.source)?
+                )));
+            }
+            local_source_expr(&args, delimiter)?
+        }
+        CopySourceKind::Table => crate::repl::quote_table(&args.source)?,
     };
 
     let settings_file = config::layers::Settings::load(&args.remote.files, false)?.file;
@@ -805,18 +1102,17 @@ async fn run_remote_copy_to_file(
         })
         .with_workspace(spec)?;
 
-    let is_remote_src =
-        goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
-    if args.source == "-" || (!is_remote_src && Path::new(&args.source).is_file()) {
+    let source_kind = classify_copy_source(&args, CopySourceBias::Remote);
+    if matches!(
+        source_kind,
+        CopySourceKind::Stdin | CopySourceKind::LocalFile | CopySourceKind::LocalDir
+    ) {
         exn::bail!(CliError::invalid_arg(
-            "Remote --connect copy to a file requires a remote table or URI source, not a local file or stdin"
+            "Remote --connect copy to a file requires a remote table or URI source, not a local file, directory, or stdin"
         ));
     }
-    let src_expr = if is_remote_src {
-        let fmt = args
-            .from_format
-            .or_else(|| CopyFormat::from_location(&args.source));
-        format_reader_expr(&args.source, fmt, delimiter, args.no_header)
+    let src_expr = if source_kind == CopySourceKind::RemoteUri {
+        file_reader_expr(&args, delimiter)
     } else {
         crate::repl::quote_table(&args.source)?
     };
@@ -881,7 +1177,7 @@ async fn run_remote_copy_to_file(
     // Stage remote result as a temporary local `.goose` file and invoke the local engine's
     // `COPY (...) TO ...` so every binary codec and compression option stays single-sourced.
     let tmp_dir = tempfile::Builder::new()
-        .prefix("goose-copy-remote-")
+        .prefix(".goose-copy-remote-")
         .tempdir()
         .map_err(crate::repl::output_error)?;
     crate::drilldown::save(tmp_dir.path(), &output).map_err(crate::repl::output_error)?;
@@ -983,7 +1279,7 @@ fn execute_local_db_copy(
             _ => unreachable!(),
         };
         let temp = tempfile::Builder::new()
-            .prefix("goose-copy-")
+            .prefix(".goose-copy-")
             .suffix(suffix)
             .tempfile()
             .map_err(crate::repl::output_error)?;

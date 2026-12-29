@@ -2147,6 +2147,13 @@ fn completions_cli_all_shells_and_broken_pipe() {
         let out = run_ok(root, &["completions", shell]);
         let script = String::from_utf8(out.stdout).unwrap();
         assert!(script.contains("goose") && script.contains("copy") && script.contains("diff"));
+        // Fish completes every file.
+        for extension in goose_cli::test_utils::dataset::DATA_FILE_EXTENSIONS {
+            assert!(
+                shell == "fish" || script.contains(extension),
+                "{shell}: {extension}"
+            );
+        }
     }
 
     #[cfg(unix)]

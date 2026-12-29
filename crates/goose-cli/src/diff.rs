@@ -30,6 +30,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::ConnectionArgs;
+use crate::dataset;
+use crate::dataset::Dataset;
 use crate::error::CliError;
 use crate::inspect::QueryRunner;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
@@ -52,9 +54,9 @@ pub enum DiffFormat {
   goose diff -C prod lake.core.orders_v1 lake.core.orders_v2 --key order_id
   goose diff before.csv after.csv --key id --show-sql"#)]
 pub struct DiffArgs {
-    /// Left file path, remote URI, or workspace/remote relation
+    /// Left file or dataset directory, remote URI, or workspace/remote relation
     pub left: String,
-    /// Right file path, remote URI, or workspace/remote relation
+    /// Right file or dataset directory, remote URI, or workspace/remote relation
     pub right: String,
     /// Key column(s) for keyed row diff (`FULL OUTER JOIN` + `IS DISTINCT FROM`), comma-separated
     #[arg(long, value_delimiter = ',', value_name = "COL")]
@@ -220,55 +222,36 @@ fn is_orderable_type(data_type: &str) -> bool {
         && !upper.starts_with("MAP")
 }
 
-fn resolve_source(raw: &str, allow_missing_local: bool) -> exn::Result<ResolvedSource, CliError> {
-    let is_remote = goose_io::is_remote_uri(raw) || goose_io::is_sample_uri(raw);
-    let glob_check = if is_remote {
-        raw.split('?').next().unwrap_or(raw)
+fn is_uri(raw: &str) -> bool {
+    goose_io::is_remote_uri(raw) || goose_io::is_sample_uri(raw)
+}
+
+/// Whether `raw` names a local file or dataset directory. A bare name that is a directory can
+/// also be a relation, which `prefer_relation` decides for.
+fn is_local_data(raw: &str, prefer_relation: bool) -> bool {
+    let path = Path::new(raw);
+    !is_uri(raw)
+        && (path.is_file()
+            || path.is_dir() && (!prefer_relation || dataset::is_explicit_local_path(raw)))
+}
+
+fn local_dataset(raw: &str) -> exn::Result<Dataset, CliError> {
+    let path = Path::new(raw);
+    if path.is_dir() {
+        Dataset::directory(path)
     } else {
-        raw
-    };
-    if glob_check.contains(['*', '?', '[']) {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a local file, remote URI, or workspace relation without glob characters"
-        ));
+        Dataset::file(path)
     }
-    if is_remote {
-        let escaped = raw.replace('\'', "''");
-        let from_expr = match crate::inspect::uri_reader(raw) {
-            Some(func) => format!("{func}('{escaped}')"),
-            None => format!("'{escaped}'"),
-        };
+}
+
+/// Resolves a remote URI or a relation, the sources that need no local data.
+fn resolve_named_source(raw: &str) -> exn::Result<ResolvedSource, CliError> {
+    if is_uri(raw) {
         return Ok(ResolvedSource {
             display: goose_io::redact_uri(raw),
-            describe_expr: format!("'{escaped}'"),
-            from_expr,
+            describe_expr: format!("'{}'", raw.replace('\'', "''")),
+            from_expr: dataset::uri_sql(raw),
         });
-    }
-    let local_file = |func: &str| {
-        let escaped = raw.replace('\'', "''");
-        ResolvedSource {
-            display: raw.to_owned(),
-            describe_expr: format!("'{escaped}'"),
-            from_expr: format!("{func}('{escaped}')"),
-        }
-    };
-    let path = Path::new(raw);
-    if path
-        .try_exists()
-        .map_err(|e| CliError::invalid_arg(format!("Cannot inspect '{raw}': {e}")))?
-    {
-        if path.is_dir() {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Expected a file, URI, or workspace relation for diff, not directory '{raw}'"
-            )));
-        }
-        let func = crate::inspect::reader(path).ok_or_else(|| {
-            CliError::invalid_arg(format!("Unsupported diff file format for '{raw}'"))
-        })?;
-        return Ok(local_file(func));
-    }
-    if allow_missing_local && let Some(func) = crate::inspect::reader(path) {
-        return Ok(local_file(func));
     }
     let quoted = crate::repl::quote_table(raw)?;
     Ok(ResolvedSource {
@@ -276,6 +259,45 @@ fn resolve_source(raw: &str, allow_missing_local: bool) -> exn::Result<ResolvedS
         describe_expr: quoted.clone(),
         from_expr: quoted,
     })
+}
+
+fn reject_glob(raw: &str) -> exn::Result<(), CliError> {
+    if dataset::has_glob_chars(raw) {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a local path, remote URI, or workspace relation without glob characters"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_source(
+    raw: &str,
+    allow_missing_local: bool,
+    prefer_relation: bool,
+) -> exn::Result<ResolvedSource, CliError> {
+    reject_glob(raw)?;
+    let path = Path::new(raw);
+    if !is_uri(raw) && !path.is_dir() && path.exists() {
+        dataset::ensure_regular_file(path)?;
+    }
+    let data = if is_local_data(raw, prefer_relation) {
+        Some(local_dataset(raw)?)
+    } else if allow_missing_local && !prefer_relation && !is_uri(raw) {
+        Dataset::file(Path::new(raw)).ok()
+    } else {
+        None
+    };
+    match data {
+        Some(data) => {
+            let sql_path = data.sql_path()?;
+            Ok(ResolvedSource {
+                display: raw.to_owned(),
+                describe_expr: format!("'{}'", sql_path.replace('\'', "''")),
+                from_expr: data.sql()?,
+            })
+        }
+        None => resolve_named_source(raw),
+    }
 }
 
 /// Computes schema differences between two column lists.
@@ -474,65 +496,42 @@ fn build_summary_sql(from_expr: &str, shared: &[SharedColumn]) -> String {
     format!("SELECT {} FROM {from_expr}", items.join(", "))
 }
 
+/// Resolves a source for a coordinator. Local data goes into `inputs`; `packed` keeps the file
+/// that stands for a directory until it is uploaded.
 fn resolve_remote_source(
     raw: &str,
     upload_alias: &str,
     inputs: &mut BTreeMap<String, String>,
+    packed: &mut Vec<tempfile::NamedTempFile>,
 ) -> exn::Result<ResolvedSource, CliError> {
-    let is_remote = goose_io::is_remote_uri(raw) || goose_io::is_sample_uri(raw);
-    let glob_check = if is_remote {
-        raw.split('?').next().unwrap_or(raw)
-    } else {
-        raw
-    };
-    if glob_check.contains(['*', '?', '[']) {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a local file, remote URI, or workspace relation without glob characters"
-        ));
-    }
-    if is_remote {
-        let escaped = raw.replace('\'', "''");
-        let from_expr = match crate::inspect::uri_reader(raw) {
-            Some(func) => format!("{func}('{escaped}')"),
-            None => format!("'{escaped}'"),
-        };
-        return Ok(ResolvedSource {
-            display: goose_io::redact_uri(raw),
-            describe_expr: format!("'{escaped}'"),
-            from_expr,
-        });
-    }
+    reject_glob(raw)?;
     let path = Path::new(raw);
-    if path
-        .try_exists()
-        .map_err(|e| CliError::invalid_arg(format!("Cannot inspect '{raw}': {e}")))?
-    {
-        if path.is_dir() {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Expected a file, URI, or workspace relation for diff, not directory '{raw}'"
-            )));
-        }
-        let _ = crate::inspect::reader(path).ok_or_else(|| {
-            CliError::invalid_arg(format!("Unsupported diff file format for '{raw}'"))
-        })?;
-        inputs.insert(upload_alias.to_owned(), raw.to_owned());
+    if !is_uri(raw) && !path.is_dir() && path.exists() {
+        dataset::ensure_regular_file(path)?;
+    }
+    if is_local_data(raw, true) {
+        let data = local_dataset(raw)?;
+        let upload = if data.path.is_dir() || data.reader == "read_avro" {
+            let file = data.pack()?;
+            let path = file.path().to_string_lossy().into_owned();
+            packed.push(file);
+            path
+        } else {
+            raw.to_owned()
+        };
+        inputs.insert(upload_alias.to_owned(), upload);
         return Ok(ResolvedSource {
             display: raw.to_owned(),
             describe_expr: upload_alias.to_owned(),
             from_expr: upload_alias.to_owned(),
         });
     }
-    if raw.contains(['/', '\\']) {
+    if !is_uri(raw) && dataset::is_explicit_local_path(raw) {
         exn::bail!(CliError::invalid_arg(format!(
             "Local file '{raw}' does not exist"
         )));
     }
-    let quoted = crate::repl::quote_table(raw)?;
-    Ok(ResolvedSource {
-        display: raw.to_owned(),
-        describe_expr: quoted.clone(),
-        from_expr: quoted,
-    })
+    resolve_named_source(raw)
 }
 
 async fn describe_columns(
@@ -958,7 +957,9 @@ async fn execute_diff(
     })
 }
 
-pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
+pub(crate) async fn run(mut args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
+    args.left = dataset::normalize_file_uri(&args.left)?;
+    args.right = dataset::normalize_file_uri(&args.right)?;
     let keys: Vec<String> = args
         .key
         .iter()
@@ -966,12 +967,8 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         .filter(|k| !k.is_empty())
         .collect();
 
-    let left_is_local = !(goose_io::is_remote_uri(&args.left)
-        || goose_io::is_sample_uri(&args.left))
-        && Path::new(&args.left).is_file();
-    let right_is_local = !(goose_io::is_remote_uri(&args.right)
-        || goose_io::is_sample_uri(&args.right))
-        && Path::new(&args.right).is_file();
+    let left_is_local = is_local_data(&args.left, true);
+    let right_is_local = is_local_data(&args.right, true);
     let both_local_files = left_is_local && right_is_local;
 
     let remote_target =
@@ -987,8 +984,8 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         };
 
     if args.show_sql {
-        let left = resolve_source(&args.left, true)?;
-        let right = resolve_source(&args.right, true)?;
+        let left = resolve_source(&args.left, true, remote_target.is_some())?;
+        let right = resolve_source(&args.right, true, remote_target.is_some())?;
         let shared = if let Some(target) = remote_target {
             let settings = crate::config::layers::Settings::load(&args.remote.files, false)?;
             let ws_loc = crate::workspace::location(
@@ -1097,8 +1094,11 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
             .with_stage_execution_mode(settings.file.execution.stage_execution_mode)
             .with_workspace(spec)?;
         let mut inputs = BTreeMap::new();
-        let left = resolve_remote_source(&args.left, "__goose_diff_left", &mut inputs)?;
-        let right = resolve_remote_source(&args.right, "__goose_diff_right", &mut inputs)?;
+        let mut packed = Vec::new();
+        let left =
+            resolve_remote_source(&args.left, "__goose_diff_left", &mut inputs, &mut packed)?;
+        let right =
+            resolve_remote_source(&args.right, "__goose_diff_right", &mut inputs, &mut packed)?;
         let mut coordinator_id = None;
         if !inputs.is_empty() {
             let stage_res =
@@ -1140,8 +1140,8 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         return outcome;
     }
 
-    let left = resolve_source(&args.left, false)?;
-    let right = resolve_source(&args.right, false)?;
+    let left = resolve_source(&args.left, false, false)?;
+    let right = resolve_source(&args.right, false, false)?;
     let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
         &args.remote.files,
         args.workspace,

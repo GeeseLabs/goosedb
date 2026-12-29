@@ -52,6 +52,13 @@ pub mod copy {
     pub use crate::cli::CopyFormat;
     pub use crate::copy::compile_copy_sql;
 }
+pub mod dataset {
+    pub use crate::dataset::DATA_FILE_EXTENSIONS;
+    pub use crate::dataset::Dataset;
+    pub use crate::dataset::discover;
+    pub use crate::dataset::format_name;
+    pub use crate::dataset::output_format_name;
+}
 pub mod diff {
     pub use crate::diff::ColumnDef;
     pub use crate::diff::DiffFormat;
