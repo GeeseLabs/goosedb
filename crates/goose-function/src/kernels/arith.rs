@@ -38,6 +38,24 @@ use crate::kernels::decimal_arith::Coefficients;
 use crate::kernels::decimal_arith::eval_decimal_binary;
 use crate::kernels::decimal_arith::eval_fixed_decimal;
 
+pub(crate) trait FloatCanonical: Copy {
+    fn canonicalize_nan(self) -> Self;
+}
+
+impl FloatCanonical for f32 {
+    #[inline(always)]
+    fn canonicalize_nan(self) -> Self {
+        goose_ir::types::canonicalize_f32_nan(self)
+    }
+}
+
+impl FloatCanonical for f64 {
+    #[inline(always)]
+    fn canonicalize_nan(self) -> Self {
+        goose_ir::types::canonicalize_f64_nan(self)
+    }
+}
+
 pub(super) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>, VectorError> {
     if matches!(input, Vector::Dictionary(_)) {
         Ok(Cow::Owned(Vector::Flat(input.try_to_flat()?)))
@@ -824,16 +842,16 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     macro_rules! float_lanes {
         ($pairs:expr, $nulls:expr, $out:expr) => {{
             match op {
-                BinaryOp::Add => $out.extend_exact($pairs.map(|(a, b)| a + b)),
-                BinaryOp::Sub => $out.extend_exact($pairs.map(|(a, b)| a - b)),
-                BinaryOp::Mul => $out.extend_exact($pairs.map(|(a, b)| a * b)),
-                BinaryOp::Div => $out.extend_exact($pairs.map(|(a, b)| a / b)),
+                BinaryOp::Add => $out.extend_exact($pairs.map(|(a, b)| (a + b).canonicalize_nan())),
+                BinaryOp::Sub => $out.extend_exact($pairs.map(|(a, b)| (a - b).canonicalize_nan())),
+                BinaryOp::Mul => $out.extend_exact($pairs.map(|(a, b)| (a * b).canonicalize_nan())),
+                BinaryOp::Div => $out.extend_exact($pairs.map(|(a, b)| (a / b).canonicalize_nan())),
                 BinaryOp::Mod => {
                     for (i, (a, b)) in $pairs.enumerate() {
                         $out.push(if $nulls.is_some_and(|valid| !valid.is_set(i)) {
                             0.0
                         } else {
-                            a % b
+                            (a % b).canonicalize_nan()
                         });
                     }
                 }
@@ -888,11 +906,11 @@ fn eval_scalar_arith(
             match (lc, rc) {
                 #(
                     (ScalarValue::FltVar(a), ScalarValue::FltVar(b)) => Ok(ScalarValue::FltVar(match op {
-                        BinaryOp::Add => a + b,
-                        BinaryOp::Sub => a - b,
-                        BinaryOp::Mul => a * b,
-                        BinaryOp::Div => a / b,
-                        BinaryOp::Mod => a % b,
+                        BinaryOp::Add => (a + b).canonicalize_nan(),
+                        BinaryOp::Sub => (a - b).canonicalize_nan(),
+                        BinaryOp::Mul => (a * b).canonicalize_nan(),
+                        BinaryOp::Div => (a / b).canonicalize_nan(),
+                        BinaryOp::Mod => (a % b).canonicalize_nan(),
                         _ => unreachable!(),
                     })),
                 )*
@@ -1093,8 +1111,8 @@ pub fn eval_unary_neg(vec: &Vector) -> exn::Result<Vector, VectorError> {
         int_overflow: "Integer negation overflow",
         dec_overflow: "Decimal negation overflow",
         int_fn: checked_neg,
-        f32_fn: |v: f32| -v,
-        f64_fn: |v: f64| -v
+        f32_fn: |v: f32| (-v).canonicalize_nan(),
+        f64_fn: |v: f64| (-v).canonicalize_nan()
     )
 }
 
@@ -1111,8 +1129,8 @@ pub fn eval_abs(vec: &Vector) -> exn::Result<Vector, VectorError> {
         int_overflow: "Integer abs overflow",
         dec_overflow: "Decimal abs overflow",
         int_fn: checked_abs,
-        f32_fn: f32::abs,
-        f64_fn: f64::abs
+        f32_fn: |v: f32| v.abs().canonicalize_nan(),
+        f64_fn: |v: f64| v.abs().canonicalize_nan()
     )
 }
 
@@ -1416,11 +1434,11 @@ fn eval_sparse_primitive_arith(
                 let a = ls.get(i);
                 let b = rs.get(i);
                 dst[i] = match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Div => a / b,
-                    BinaryOp::Mod => a % b,
+                    BinaryOp::Add => (a + b).canonicalize_nan(),
+                    BinaryOp::Sub => (a - b).canonicalize_nan(),
+                    BinaryOp::Mul => (a * b).canonicalize_nan(),
+                    BinaryOp::Div => (a / b).canonicalize_nan(),
+                    BinaryOp::Mod => (a % b).canonicalize_nan(),
                     _ => return None,
                 };
             }

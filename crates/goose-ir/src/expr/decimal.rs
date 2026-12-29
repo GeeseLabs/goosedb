@@ -18,6 +18,7 @@ use goose_types::DataType;
 use goose_types::decimal::compare;
 use goose_types::decimal::parts;
 use goose_types::decimal::rescale;
+use goose_types::types::canonicalize_f64_nan;
 use goose_value::ScalarValue;
 use goose_value::decimal::coefficient;
 
@@ -96,14 +97,14 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
         {
             return Err(IrError::division_by_zero("Division by zero"));
         }
-        return Ok(ScalarValue::Float64(match op {
+        return Ok(ScalarValue::Float64(canonicalize_f64_nan(match op {
             BinaryOp::Add => x + y,
             BinaryOp::Sub => x - y,
             BinaryOp::Mul => x * y,
             BinaryOp::Div => x / y,
             BinaryOp::Mod => x % y,
             _ => return Err(IrError::type_mismatch("Expected arithmetic")),
-        }));
+        })));
     }
     let DataType::Decimal(p, s) = dt else {
         return Err(IrError::type_mismatch("Expected decimal result"));

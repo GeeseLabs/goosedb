@@ -3273,6 +3273,84 @@ fn physical_identity_keeps_bits_slots_and_cast_targets() {
 }
 
 #[test]
+fn lane_ir_float_arithmetic_canonicalizes_nan_and_preserves_signed_zero() {
+    let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    let payload_nan = f64::from_bits(0xfff8_0000_0000_0042);
+    let batch = input(vec![
+        (
+            "f",
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(f64::NAN),
+                    ScalarValue::Float64(neg_nan),
+                    ScalarValue::Float64(payload_nan),
+                    ScalarValue::Float64(f64::INFINITY),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(-0.0),
+                ],
+            )
+            .unwrap(),
+        ),
+        (
+            "g",
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(f64::NAN),
+                    ScalarValue::Float64(f64::NAN),
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(f64::INFINITY),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(1.0),
+                ],
+            )
+            .unwrap(),
+        ),
+    ]);
+    let exprs = [
+        goose_ir::unary(UnaryOp::Neg, col("f")),
+        binary(
+            goose_ir::unary(UnaryOp::Neg, col("f")),
+            BinaryOp::Mul,
+            col("f"),
+        ),
+        binary(col("f"), BinaryOp::Div, col("g")),
+        binary(col("f"), BinaryOp::Sub, col("g")),
+        binary(col("f"), BinaryOp::Add, col("g")),
+        binary(col("f"), BinaryOp::Mul, col("g")),
+    ];
+    let p = differential(&exprs, &batch);
+    let out = p.eval(&batch).unwrap();
+    // `-f` on `NaN`, `-NaN`, `payload_nan` must all be canonical `f64::NAN`, while `-0.0` flips to
+    // `+0.0` and `+0.0` flips to `-0.0`.
+    for row in 0..3 {
+        let ScalarValue::Float64(v) = out[0].get_scalar(row) else {
+            panic!("expected Float64");
+        };
+        assert_eq!(v.to_bits(), f64::NAN.to_bits(), "neg row {row}");
+    }
+    assert_eq!(out[0].get_scalar(4), ScalarValue::Float64(-0.0), "neg +0.0");
+    assert!(
+        matches!(out[0].get_scalar(4), ScalarValue::Float64(v) if v == 0.0 && v.is_sign_negative())
+    );
+    assert!(
+        matches!(out[0].get_scalar(5), ScalarValue::Float64(v) if v == 0.0 && v.is_sign_positive())
+    );
+    // `f / g` on `inf / inf` and `0.0 / 0.0` must produce canonical `+NaN` (not x86 `-NaN`).
+    for row in [0, 1, 2, 3, 4] {
+        let ScalarValue::Float64(v) = out[2].get_scalar(row) else {
+            panic!("expected Float64");
+        };
+        assert_eq!(v.to_bits(), f64::NAN.to_bits(), "div row {row}");
+    }
+    // `-0.0 * 1.0` preserves `-0.0`.
+    assert!(
+        matches!(out[5].get_scalar(5), ScalarValue::Float64(v) if v == 0.0 && v.is_sign_negative())
+    );
+}
+
+#[test]
 fn guards_and_recovery_are_local_to_their_rows() {
     let ints = |v: &[ScalarValue]| Vector::from_scalars(&DataType::Int64, v).unwrap();
     let null = ScalarValue::Null(DataType::Int64);
