@@ -115,7 +115,6 @@ with pygoose.connect(read_only=True) as db:
 import pygoose
 
 with pygoose.connect(
-    "./warehouse.goose",
     workspace={"defaults": {"catalog": "sample.tpch"}},
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,

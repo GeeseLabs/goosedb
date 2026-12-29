@@ -58,6 +58,9 @@ def _type(name):
 
 
 class _Preparer(IdentifierPreparer):
+    def schema_for_object(self, obj):
+        return None if obj.schema == "default" else obj.schema
+
     def quote_schema(self, schema, force=None):
         # Mounted schemas are exposed as catalog.schema.
         return ".".join(self.quote_identifier(part) for part in schema.split("."))
@@ -148,7 +151,7 @@ class GooseDBDialect(DefaultDialect):
     def get_columns(self, connection, table_name, schema=None, **kw):
         prep = self.identifier_preparer
         name = prep.quote_identifier(table_name)
-        if schema:
+        if schema and schema != "default":
             name = prep.quote_schema(schema) + "." + name
         try:
             rows = connection.exec_driver_sql("DESCRIBE " + name)

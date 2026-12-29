@@ -96,7 +96,7 @@ with pygoose.connect() as db:
 ```
 
 - **Unified file reads and writes**: `pygoose.read(source, *, format=None, **options)` and `db.read(...)` infer format from path extensions (including `.gz` / `.zst`) or accept an explicit `format="parquet"|"csv"|"tsv"|"json"|"jsonl"|"goose"`. `Relation.write(target, *, format=None, overwrite=True, **options)` writes Parquet, CSV, JSONL, or `.goose` files directly via `COPY`.
-- **Zero-copy Arrow export**: `Relation` implements `__arrow_c_stream__` (`pyarrow.table(summary)`, `polars.from_arrow(summary)`, `db.register("cached", summary)`), `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.summarize()`, and `.explain()`.
+- **Zero-copy Arrow export**: `Relation` implements `__arrow_c_stream__` (`pyarrow.RecordBatchReader.from_stream(summary).read_all()`, `summary.to_polars()`, `db.register("cached", summary)`), `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.summarize()`, and `.explain()`.
 
 ## Run local and remote queries in one connection
 

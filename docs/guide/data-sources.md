@@ -120,6 +120,11 @@ Mount a storage-backed `iceberg` warehouse or an `iceberg_rest` catalog in your 
 
 
 ```toml
+[auth.prod_s3]
+type = "aws_chain"
+scope = "s3://company-lake/"
+region = "us-east-1"
+
 [auth.catalog_oauth]
 type = "oauth2"
 token_url = "https://idp.example.com/oauth/token"

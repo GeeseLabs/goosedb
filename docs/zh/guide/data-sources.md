@@ -75,6 +75,13 @@ TO './exports/orders/' WITH (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFI
 
 
 ```toml
+[auth.s3_lake]
+type = "s3"
+scope = "s3://company-analytics/"
+region = "us-east-1"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
+
 [catalogs.raw]
 type = "directory"
 uri = "s3://company-analytics/lake/landing"
@@ -114,6 +121,11 @@ SELECT * FROM read_iceberg('s3://company-analytics/warehouse/orders', snapshot_i
 
 
 ```toml
+[auth.ec2_warehouse]
+type = "aws_chain"
+region = "us-east-1"
+scope = "s3://company-analytics/warehouse/"
+
 [catalogs.lake]
 type = "iceberg"
 uri = "s3://company-analytics/warehouse"

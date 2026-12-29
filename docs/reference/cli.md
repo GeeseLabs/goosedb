@@ -74,7 +74,7 @@ goose sql [CATALOG_OR_FILE] [SQL] [OPTIONS]
 
 | Flag | Short / Alias | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--catalog <PATH_OR_URI>` | `<CATALOG>` | `GOOSE_CATALOG` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
+| `--catalog <PATH_OR_URI>` | `<CATALOG>` | `GOOSE_CATALOG` | `:memory:` | Local directory, object-store URI, Iceberg REST URL, or `sample://...` URI. |
 | `-w`, `--workspace <FILE>` | — | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile.toml` or `Goosefile` path/URI (never auto-discovered when `--connect` is active). |
 | `--profile <NAME>` | — | `GOOSE_PROFILE` | none | Activate `[profiles.<name>]` overlay in the loaded `Goosefile.toml`. |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
@@ -123,7 +123,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | `list_tables` | `{catalog?, schema?, pattern?}` | Lists visible tables and views filtered by catalog, schema, or `LIKE` pattern. |
 | `describe_table` | `{table, sample_rows?}` | Returns column names, SQL types, nullability, and `0..=5` preview rows. |
 | `summarize_table` | `{table, max_scan_rows?}` | Computes 12-column `SUMMARIZE` statistics over `table` (optional sample cap `1..=10,000,000`). |
-| `sample_table` | `{table, rows?, seed?}` | Samples `1..=100` rows (default `10`) with optional deterministic `seed`. |
+| `sample_table` | `{table, rows?, seed?}` | Samples `1..=50` rows (default `10`) with optional deterministic `seed`. |
 | `explain_query` | `{sql}` | Returns the logical and physical `EXPLAIN` plan for a single read-only query. |
 | `query` | `{sql}` | Executes one SQL statement (read-only unless `--allow-writes`) and returns bounded rows and types. |
 
@@ -136,7 +136,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | `--http <HOST:PORT>` | `GOOSE_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` | HTTP listener for `/api/v1/*`, `/metrics`, and Web Console (aliases `--listen`, `--bind`). |
 | `--pg-port <PORT>` | `GOOSE_PG_PORT` | `[server].pg_port` | off | Optional PostgreSQL v3 wire listener on the HTTP bind IP (`0` picks an ephemeral port). |
 | `-w`, `--workspace <FILE>` | `GOOSE_WORKSPACE` | `[server].workspace` | none | Server `Goosefile.toml` (`--watch` polls local files every `500 ms` and remote ETags every `5 s`; `SIGHUP` reloads on Unix). |
-| `--catalog <URI>` | `GOOSE_CATALOG` | `[server].catalog` | none | Single baseline catalog directory, `.goose` file, or URI. |
+| `--catalog <URI>` | `GOOSE_CATALOG` | `[server].catalog` | none | Single baseline catalog directory, object-store URI, Iceberg REST URL, or `sample://...` URI. |
 | `--token` / `--token-file` | `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE` | `[auth].token_file` | none | Static client Bearer credential. |
 | `--cluster-token-file <PATH>` | `GOOSE_CLUSTER_TOKEN_FILE` | `[auth].cluster_token_file` | Single static `--token*` | Shared secret authenticating `/api/v1/internal/worker/*` and direct worker TCP RPCs. |
 | `--dev-token` | — | — | `false` | Generate a random 256-bit Bearer token at startup and print it once to `stderr`. |

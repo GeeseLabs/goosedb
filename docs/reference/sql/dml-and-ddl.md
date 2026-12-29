@@ -27,7 +27,7 @@ CREATE [OR REPLACE] [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] <name>
 AS <query>;
 ```
 
-- **Format selection (`USING <format>`)**: Accepts `iceberg` (default `format_version = 3`, also `2`), `parquet`, `csv`, `jsonl` (`ndjson`), `goose`, or a registered custom format plugin. Schema-only `CREATE TABLE` in `cas` (`iceberg`) and `iceberg_rest` catalogs defaults to `iceberg` (or `goose` on `.goose` file catalogs); `CREATE TABLE ... AS` defaults to the target catalog's table format or `parquet` / `goose` for standalone locations.
+- **Format selection (`USING <format>`)**: Accepts `iceberg` (default `format_version = 3`, also `2`), `parquet`, `csv`, `jsonl` (`ndjson`), `goose`, or a registered custom format plugin. Schema-only `CREATE TABLE` in `cas` (`iceberg`) and `iceberg_rest` catalogs defaults to `iceberg`; `CREATE TABLE ... AS` defaults to the target catalog's table format or `parquet` / `goose` (inferred from a `.goose` `LOCATION`) for standalone locations.
 - **Typed `CREATE TABLE ... AS`**: Declaring an explicit column list on CTAS validates column counts, casts query outputs to the declared types, and enforces `NOT NULL` constraints before committing.
 - **Column encoding & compression**: `.goose`, Parquet, and Iceberg columns accept inline `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (or dotted `WITH ('encoding.<col>' = ..., 'compression.<col>' = ...)` options; disallowed on `TEMP`, `CSV`, and `JSONL`).
 - **Replace & property preservation**: On `CREATE OR REPLACE TABLE` against an existing Iceberg table, omitted table properties (including `goose.managed_by`) survive, new `WITH (...)` keys override existing ones, `'key' = NULL` deletes a property, and compatible columns with matching names retain their Iceberg field IDs. Ad hoc writers (`write_origin = "adhoc"`) cannot set `goose.managed_by` when creating or replacing tables or views.
@@ -120,7 +120,7 @@ Persisted views in writable `cas` (`iceberg`) and `iceberg_rest` catalogs store 
 
 ### `ALTER TABLE`
 
-Each `ALTER TABLE` statement performs one metadata evolution step on a writable Iceberg table without rewriting existing data files:
+Each `ALTER TABLE` statement performs one metadata evolution step without rewriting existing data files. Column, type, and partition evolution (`ADD/DROP/RENAME/ALTER COLUMN`, `ADD/DROP PARTITION FIELD`) require a writable Apache Iceberg table, while `ALTER TABLE ... SET/UNSET PROPERTIES` and `ALTER TABLE ... RENAME TO` also apply to generic non-Iceberg tables (`parquet`, `goose`, `csv`, `jsonl`) registered in a writable `cas` catalog:
 
 ```sql
 ALTER TABLE <name> ADD [COLUMN] [IF NOT EXISTS] <col> <type> [COMMENT '<text>'];
@@ -160,7 +160,7 @@ INSERT OVERWRITE <table> [(<col>, ...) | BY NAME]
 ```
 
 - `INSERT INTO` appends rows (`BY NAME` aligns projected columns by name; an explicit column list reorders and casts positionally). `INSERT OVERWRITE` atomically replaces the target dataset or snapshot.
-- **Format-neutral commit governance (`WITH (...)`)**: CAS-backed tables accept compare-and-swap version preconditions and custom commit metadata immediately before the source query:
+- **Iceberg commit governance (`WITH (...)`)**: Writable Apache Iceberg tables accept compare-and-swap snapshot preconditions and custom commit summary metadata immediately before the source query (`'expected_version'` and `'commit.<key>'` apply exclusively to Iceberg tables):
 
 ```sql
 INSERT INTO lake.sales.events (id, ts, kind)
@@ -249,7 +249,7 @@ OPTIMIZE TABLE lake.sales.orders
 WITH (ALL, TARGET_FILE_SIZE '128MiB', SORT_BY (o_orderdate, o_orderkey), RETAIN_LAST 5, OLDER_THAN '7d');
 ```
 
-Compacts writable Iceberg tables (locally or distributed across Flock workers on `goose serve`) and local `.goose` files, returning `(target VARCHAR, kind VARCHAR, files_before BIGINT, files_after BIGINT, bytes_before BIGINT, bytes_after BIGINT, dry_run BOOLEAN)`:
+Compacts writable Apache Iceberg tables (locally or distributed across Flock workers on `goose serve`), returning `(target VARCHAR, kind VARCHAR, files_before BIGINT, files_after BIGINT, bytes_before BIGINT, bytes_after BIGINT, dry_run BOOLEAN)`:
 
 | Option | Default | Description |
 | --- | --- | --- |

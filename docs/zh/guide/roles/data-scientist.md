@@ -44,7 +44,7 @@ import polars as pl
 
 with pygoose.connect(workspace="./Goosefile.toml") as db:
     # 在 Rust 引擎内完成大表过滤与聚合，只把紧凑特征表零拷贝交回 Polars
-    arrow_stream = db.sql("""
+    result = db.sql("""
         SELECT
             user_id,
             COUNT(*) AS txn_30d,
@@ -53,9 +53,9 @@ with pygoose.connect(workspace="./Goosefile.toml") as db:
         FROM features.transactions
         WHERE event_ts >= TIMESTAMP '2026-11-25 00:00:00'
         GROUP BY user_id
-    """).to_arrow_reader()
+    """)
 
-    df = pl.from_arrow(arrow_stream)
+    df = result.to_polars()
 
     # 把内存里的标签 DataFrame 零拷贝注册回 GooseDB 直接参与 SQL Join
     labels = pl.DataFrame({"user_id": [101, 204, 309], "churned": [1, 0, 1]})

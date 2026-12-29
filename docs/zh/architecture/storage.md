@@ -20,7 +20,7 @@ GooseDB 把全部文件、对象存储、Catalog、缓存、凭据与 I/O 准入
 
 ## Mounts 与 Iceberg 乐观并发提交
 
-`MountRegistry` 按需懒加载五类挂载：`goose`、`Directory`、`Iceberg`、`IcebergRest` 与 `Sample`（`SplitMix64` 以 O(1) 内存实时生成）。
+`MountRegistry` 按需懒加载四类挂载：`Directory`、`Iceberg`（含 `cas`）、`IcebergRest` 与 `Sample`（`SplitMix64` 以 O(1) 内存实时生成）。
 
 - **目录型 Iceberg Catalog（本地盘 & S3 统一协议）**：命名空间、表指针与视图存于 `_catalog/{namespaces,tables,views}`。规划阶段将表名解析为单个不可变元数据快照，读写互不阻塞。写入发布在本地盘通过伴生文件锁 + SHA-256 校验 + 原子 `rename`，在 S3 通过 `ETag` 条件写；追加写发生并发冲突时自动重载新指针、**复用已写出数据文件**重建清单与快照（最多重试 5 次，否则报 `CasConflict`；覆盖写/指定快照追加遇冲突立即失败；无法证明读者可见版本时不贸然删文件）。
 - **Iceberg REST Catalog**：由 Coordinator 持有提交会话（Worker 仅拿受限存储凭据），`RestCommit` 校验 UUID/Schema/分区/排序/快照引用后原子提交；AWS 上由 `SigV4Auth` 签名并在过期时自动续签一次，报错不回显原始响应体以防签名泄漏。

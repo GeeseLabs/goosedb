@@ -36,7 +36,7 @@ goose sql \
 import pygoose
 
 with pygoose.connect(
-    "./analytics.goose",
+    workspace="./Goosefile.toml",
     memory_limit_bytes=1024 * 1024 * 1024,  # 数据库级默认单查询上限 1 GiB
     num_threads=4,
     scratch_dir="/var/tmp/pygoose-scratch",

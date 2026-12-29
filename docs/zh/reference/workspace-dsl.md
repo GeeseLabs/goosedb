@@ -1,6 +1,6 @@
 ---
 title: Goosefile.toml
-description: Goosefile.toml 工作区参考规范——声明式 Catalog（cas、iceberg_rest、directory、goose、sample、remote）、表、视图、作用域凭据、限额、Profile 覆盖与信任姿态。
+description: Goosefile.toml 工作区参考规范——声明式 Catalog（cas、iceberg_rest、directory、sample、remote）、表、视图、作用域凭据、限额、Profile 覆盖与信任姿态。
 source: /reference/workspace-dsl
 ---
 
@@ -84,8 +84,7 @@ read_only = false
 | --- | --- | --- |
 | `"cas"` *(别名 `"iceberg"`、`"iceberg_s3"`)* | `uri`，可选 `auth`、`read_only`、`limits`、`description` | 内置零运维对象存储与本地目录 CAS Catalog，在仓库根路径 `_catalog/` 下维护 `_catalog/catalog_meta.json`、命名空间、表指针与 Iceberg View v1 视图指针，支持 `iceberg`、`parquet`、`goose` 等多格式表并通过 S3 条件写（`If-None-Match` / `If-Match`）或本地锁文件 + 原子重命名提交。`type = "iceberg"` 作为兼容别名完全支持。 |
 | `"iceberg_rest"` | `uri`，可选 `warehouse`、`prefix`、`auth`、`sigv4_region`、`sigv4_service`、`read_only`、`limits` | 标准 Apache Iceberg REST Catalog 客户端，支持临时下发存储凭据与 AWS SigV4 签名（`s3tables`、`glue`）。 |
-| `"directory"` *(本地目录自动推断)* | `uri`，可选 `auth`、`read_only`、`limits` | 直接从本地目录或对象存储前缀发现 Parquet、Hive 分区目录、Iceberg 表目录、CSV/TSV、JSONL、Avro 与 `.goose` 文件。 |
-| `.goose` 文件 *(或 `type = "goose"`)* | `uri = "./data.goose"`，可选 `read_only` | 单文件本地列存工作集容器（实验性；默认只读，不提供多进程并发写事务）。 |
+| `"directory"` *(本地目录自动推断)* | `uri`，可选 `auth`、`read_only`、`limits` | 直接从本地目录或对象存储前缀发现 Parquet、Hive 分区目录、Iceberg 表目录、CSV/TSV、JSONL、Avro 与单表 `.goose` 文件（单个 `.goose` 文件属于不可变单表数据文件，请在 `[tables.<name>]` 中绑定，不可直接挂载为 `[catalogs.<name>]`）。 |
 | `"sample"` | `dataset`（`"tpch"` \| `"telemetry"` \| `"market"`），可选 `sf`、`seed` | 内置确定性零 I/O 示例与基准数据集生成器（始终只读）。 |
 | `"remote"` | `endpoint`，可选 `auth`、`read_only` | 联邦远端 GooseDB Coordinator（`http(s)://...`）。 |
 

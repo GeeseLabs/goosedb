@@ -23,7 +23,7 @@ use goosedb::{Database, DatabaseOptions, SessionOptions};
 use goosedb::types::ScalarValue;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Database::open("./demo.goose", DatabaseOptions::default())?;
+    let db = Database::open(":memory:", DatabaseOptions::default())?;
 
     // 1. 直接在 Database 上运行快速只读查询并按批拉取 RowVector
     let mut quick = db.query("CALL sample_query('tpch', 6)", &[])?;
@@ -31,12 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("active rows: {}", batch.active_rows());
     }
 
-    // 2. 通过可写会话初始化示例表
-    let writer = db.session(SessionOptions::default())?;
-    let mut init = writer.execute_sql_script("CALL load_sample('tpch', sf = 0.01)")?;
-    while init.next_batch()?.is_some() {}
-
-    // 3. 派生受内存上限与只读策略约束的多租户查询会话
+    // 2. 派生受内存上限与只读策略约束的多租户查询会话
     let reader = db.session(
         SessionOptions::new()
             .with_read_only(true)
@@ -45,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let mut stream = reader.query(
-        "SELECT o_orderpriority, SUM(o_totalprice) FROM orders WHERE o_orderstatus = $status GROUP BY 1",
+        "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
         &[("status", ScalarValue::Utf8("F".into()))],
     )?;
     let mut rows = 0;
@@ -84,7 +79,7 @@ docker build --target cabi --output dist .
 | ---: | --- | --- |
 | 1 | `uint32_t goose_abi_version(void)` | 返回 C11 ABI 版本整数（`GOOSE_ABI_VERSION`），用于启动期校验头文件与动态库匹配 |
 | 2 | `const char* goose_version(void)` | 返回进程生命周期有效的静态版本字符串（如 `"0.1.0"`） |
-| 3 | `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | 打开 `:memory:`、`.goose` 文件、文件目录、Iceberg REST URL 或 `sample://`；`options` 传 `NULL` 使用默认值，失败时向 `*out_error` 写入线程局部 UTF-8 错误 |
+| 3 | `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | 打开 `:memory:`、本地目录、对象存储前缀、Iceberg REST URL 或 `sample://`；`options` 传 `NULL` 使用默认值，失败时向 `*out_error` 写入线程局部 UTF-8 错误 |
 | 4 | `void goose_db_close(GooseDatabase* db)` | 释放数据库句柄（传 `NULL` 为空操作）；活跃子会话与结果流通过内部引用计数保持底层资源存活 |
 | 5 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | 开启隔离的写时复制会话（`db == NULL` 时自动创建私有 `:memory:` 数据库；支持 `timeout_ms` 与 `memory_limit_bytes`） |
 | 6 | `void goose_session_close(GooseSession* session)` | 释放会话句柄（传 `NULL` 为空操作；须在所有并发调用返回后关闭） |

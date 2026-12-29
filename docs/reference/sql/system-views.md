@@ -25,7 +25,7 @@ Lists every catalog visible to the active session, including the built-in `memor
 | Column | Type | Description |
 | --- | --- | --- |
 | `catalog_name` | `VARCHAR` | Mounted catalog alias (for example `lake`, `raw`, `memory`, `sample`). |
-| `catalog_type` | `VARCHAR` | Runtime catalog kind (`iceberg`, `iceberg_rest`, `directory`, `sample`, `memory`). |
+| `catalog_type` | `VARCHAR` | Runtime catalog kind (`cas`, `iceberg`, `iceberg_rest`, `directory`, `sample`, `memory`). |
 | `read_only` | `BOOLEAN` | `true` when writes are disabled on the catalog or session. |
 
 ### `system.schemas`

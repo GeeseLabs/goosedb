@@ -109,7 +109,7 @@ where ordered_at >= (select date_trunc('month', max(ordered_at)) from {{ this }}
 - `delete+insert` replaces rows whose `unique_key` appears in the new rows. It is the default with a `unique_key`. In `incremental_predicates`, refer to the existing table as `DBT_INTERNAL_DEST`.
 - `insert_overwrite` replaces the partitions that appear in the new rows, or the whole table without `partition_by`. It supports plain columns and the `identity`, `year`, `month`, `day` and `hour` transforms.
 
-GooseDB has no row-level `DELETE`, `UPDATE` or `MERGE`. `delete+insert`, partitioned `insert_overwrite`, snapshots and schema changes therefore rewrite the table in a single `INSERT OVERWRITE` or `CREATE OR REPLACE TABLE`. Each one costs a full table scan and write, and the reported row count includes the rows that were kept.
+While GooseDB supports row-level `DELETE`, `UPDATE` and `MERGE`, this adapter currently executes `delete+insert`, partitioned `insert_overwrite`, snapshots and schema changes as a single `INSERT OVERWRITE` or `CREATE OR REPLACE TABLE` commit. Each one scans and rewrites the table, and the reported row count includes the rows that were kept.
 
 ## Limitations
 
@@ -119,8 +119,7 @@ GooseDB has no row-level `DELETE`, `UPDATE` or `MERGE`. `delete+insert`, partiti
 - The `merge` and `microbatch` strategies, grants, `persist_docs`, Python models and materialized views are not supported.
 - Contracts enforce data types and `not_null`. Other constraints are not enforced.
 - A schema is created with its first table. Dropping a schema drops its relations and leaves an empty namespace.
-- Writes to a table partitioned by `day(...)` currently fail in the engine with `invalid partition value`. Use `month(...)`, `hour(...)` or a plain `DATE` column.
-- Iceberg tables cannot hold `VARIANT`, `SMALLINT`, `TINYINT` or untyped `NULL` columns. Cast these in the model.
+- Iceberg tables cannot hold `SMALLINT`, `TINYINT` or untyped `NULL` columns (Iceberg v3 `VARIANT` columns and `day(...)` partition writes are supported). Cast `SMALLINT` and `TINYINT` to `INTEGER`, and type `NULL` literals in the model.
 
 ## Tests
 

@@ -92,7 +92,7 @@ Integer-returning functions return `0` on success and `-1` on error. Rust panics
 | --- | --- | --- |
 | `const char* goose_version(void)` | Static UTF-8 | Library version string (`"0.1.0"`). Never `NULL`; never free. |
 | `uint32_t goose_abi_version(void)` | `uint32_t` | Runtime ABI version (`1`). |
-| `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | Handle or `NULL` | Opens `:memory:` (`NULL`/`""`), `.goose` path, directory, or `sample://`. Failure sets URI-redacted `*out_error` and `goose_last_error_json()`. |
+| `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | Handle or `NULL` | Opens `:memory:` (`NULL`/`""`), local directory, object-store prefix, Iceberg REST URL, or `sample://`. Failure sets URI-redacted `*out_error` and `goose_last_error_json()`. |
 | `void goose_db_close(GooseDatabase* db)` | `void` | Releases `db` (`NULL` is a no-op; open sessions and streams retain internal references). |
 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | Handle or `NULL` | Opens a session on `db` (`NULL` `db` creates a private in-memory database). Failure sets `*out_error` and `goose_last_error_json()`. |
 | `void goose_session_close(GooseSession* session)` | `void` | Releases `session` (`NULL` is a no-op; call only after all concurrent calls on `session` return). |

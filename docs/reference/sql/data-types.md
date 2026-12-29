@@ -11,7 +11,7 @@ GooseDB executes over 64-byte aligned typed columnar vectors with checked intege
 
 ```sql
 SELECT
-  DECIMAL '19.95' * 3                                      AS exact_total,
+  CAST('19.95' AS DECIMAL(10, 2)) * 3                      AS exact_total,
   HEX(X'deadbeef')                                         AS hex_str,
   DATE '2026-12-24' + INTERVAL '7 days'                    AS next_week,
   TIMESTAMP '2026-12-24T10:00:00+08:00'                    AS utc_instant,
