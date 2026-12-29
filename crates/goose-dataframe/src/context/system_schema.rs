@@ -31,6 +31,7 @@ use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
 use goose_io::workspace::TableFormatSpec;
 use goose_ir::AggFunc;
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::WindowFunc;
 use goose_sql::FuncRegistry;
@@ -421,6 +422,12 @@ pub(super) fn functions_rows() -> Vec<Vec<ScalarValue>> {
         }
     }
 
+    for compat in goose_sql::COMPAT_SQL_SCALARS {
+        let name = compat.name.to_ascii_lowercase();
+        let sig = format_arity_signature(&name, compat.min_args, compat.max_args);
+        entries.insert((name, "scalar"), sig);
+    }
+
     for desc in registry.sql_aggregates() {
         for &raw_name in std::iter::once(&desc.name).chain(desc.aliases.iter()) {
             let name = raw_name.to_ascii_lowercase();
@@ -449,6 +456,610 @@ pub(super) fn functions_rows() -> Vec<Vec<ScalarValue>> {
         .into_iter()
         .map(|((name, kind), sig)| vec![text(name), text(kind.into()), text(sig)])
         .collect()
+}
+
+const PG_CATALOG_NAMESPACE_OID: i32 = 11;
+const INFO_SCHEMA_NAMESPACE_OID: i32 = 12_000;
+const SYSTEM_NAMESPACE_OID: i32 = 12_001;
+const PG_DEFAULT_OWNER_OID: i32 = 10;
+const PG_HEAP_AM_OID: i32 = 2;
+const PG_BTREE_AM_OID: i32 = 403;
+const PG_FIRST_NORMAL_OID: u32 = 16_384;
+const PG_USER_OID_SPAN: u32 = (i32::MAX as u32) - PG_FIRST_NORMAL_OID;
+
+fn stable_pg_oid(domain: &str, parts: &[&str]) -> i32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for segment in std::iter::once(&domain).chain(parts.iter()) {
+        for &byte in segment.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0x1f;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded = ((hash >> 32) as u32) ^ (hash as u32);
+    (PG_FIRST_NORMAL_OID + (folded % PG_USER_OID_SPAN)) as i32
+}
+
+fn pg_namespace_oid(nspname: &str) -> i32 {
+    match nspname {
+        "pg_catalog" => PG_CATALOG_NAMESPACE_OID,
+        "information_schema" => INFO_SCHEMA_NAMESPACE_OID,
+        "system" => SYSTEM_NAMESPACE_OID,
+        other => stable_pg_oid("pg_namespace", &[other]),
+    }
+}
+
+fn pg_relation_oid(catalog: &str, nspname: &str, relname: &str) -> i32 {
+    stable_pg_oid("pg_class", &[catalog, nspname, relname])
+}
+
+struct PgTypeSpec {
+    oid: i32,
+    typname: &'static str,
+    typlen: i16,
+    typbyval: bool,
+    typcategory: &'static str,
+    typelem: i32,
+    typarray: i32,
+}
+
+const PG_TYPES: &[PgTypeSpec] = &[
+    PgTypeSpec {
+        oid: 16,
+        typname: "bool",
+        typlen: 1,
+        typbyval: true,
+        typcategory: "B",
+        typelem: 0,
+        typarray: 1000,
+    },
+    PgTypeSpec {
+        oid: 17,
+        typname: "bytea",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "U",
+        typelem: 0,
+        typarray: 1001,
+    },
+    PgTypeSpec {
+        oid: 19,
+        typname: "name",
+        typlen: 64,
+        typbyval: false,
+        typcategory: "S",
+        typelem: 0,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 20,
+        typname: "int8",
+        typlen: 8,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1016,
+    },
+    PgTypeSpec {
+        oid: 21,
+        typname: "int2",
+        typlen: 2,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1005,
+    },
+    PgTypeSpec {
+        oid: 23,
+        typname: "int4",
+        typlen: 4,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1007,
+    },
+    PgTypeSpec {
+        oid: 25,
+        typname: "text",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "S",
+        typelem: 0,
+        typarray: 1009,
+    },
+    PgTypeSpec {
+        oid: 26,
+        typname: "oid",
+        typlen: 4,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 114,
+        typname: "json",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "U",
+        typelem: 0,
+        typarray: 199,
+    },
+    PgTypeSpec {
+        oid: 199,
+        typname: "_json",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 114,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 700,
+        typname: "float4",
+        typlen: 4,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1021,
+    },
+    PgTypeSpec {
+        oid: 701,
+        typname: "float8",
+        typlen: 8,
+        typbyval: true,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1022,
+    },
+    PgTypeSpec {
+        oid: 705,
+        typname: "unknown",
+        typlen: -2,
+        typbyval: false,
+        typcategory: "X",
+        typelem: 0,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1000,
+        typname: "_bool",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 16,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1001,
+        typname: "_bytea",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 17,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1005,
+        typname: "_int2",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 21,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1007,
+        typname: "_int4",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 23,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1009,
+        typname: "_text",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 25,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1015,
+        typname: "_varchar",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 1043,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1016,
+        typname: "_int8",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 20,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1021,
+        typname: "_float4",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 700,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1022,
+        typname: "_float8",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 701,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1042,
+        typname: "bpchar",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "S",
+        typelem: 0,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1043,
+        typname: "varchar",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "S",
+        typelem: 0,
+        typarray: 1015,
+    },
+    PgTypeSpec {
+        oid: 1082,
+        typname: "date",
+        typlen: 4,
+        typbyval: true,
+        typcategory: "D",
+        typelem: 0,
+        typarray: 1182,
+    },
+    PgTypeSpec {
+        oid: 1114,
+        typname: "timestamp",
+        typlen: 8,
+        typbyval: true,
+        typcategory: "D",
+        typelem: 0,
+        typarray: 1115,
+    },
+    PgTypeSpec {
+        oid: 1115,
+        typname: "_timestamp",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 1114,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1182,
+        typname: "_date",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 1082,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1184,
+        typname: "timestamptz",
+        typlen: 8,
+        typbyval: true,
+        typcategory: "D",
+        typelem: 0,
+        typarray: 1185,
+    },
+    PgTypeSpec {
+        oid: 1185,
+        typname: "_timestamptz",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 1184,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1231,
+        typname: "_numeric",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 1700,
+        typarray: 0,
+    },
+    PgTypeSpec {
+        oid: 1700,
+        typname: "numeric",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "N",
+        typelem: 0,
+        typarray: 1231,
+    },
+    PgTypeSpec {
+        oid: 3802,
+        typname: "jsonb",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "U",
+        typelem: 0,
+        typarray: 3807,
+    },
+    PgTypeSpec {
+        oid: 3807,
+        typname: "_jsonb",
+        typlen: -1,
+        typbyval: false,
+        typcategory: "A",
+        typelem: 3802,
+        typarray: 0,
+    },
+];
+
+fn pg_attr_type_info(dt: &DataType) -> (i32, i16, i32, bool, &'static str, &'static str) {
+    match dt {
+        DataType::Boolean => (16, 1, -1, true, "c", "p"),
+        DataType::Int8 | DataType::Int16 | DataType::UInt8 => (21, 2, -1, true, "s", "p"),
+        DataType::Int32 | DataType::UInt16 => (23, 4, -1, true, "i", "p"),
+        DataType::Int64 | DataType::UInt32 => (20, 8, -1, true, "d", "p"),
+        DataType::Float32 => (700, 4, -1, true, "i", "p"),
+        DataType::Float64 => (701, 8, -1, true, "d", "p"),
+        DataType::Decimal(p, s) => {
+            let typmod = if *s >= 0 {
+                ((i32::from(*p) << 16) | i32::from(*s)) + 4
+            } else {
+                -1
+            };
+            (1700, -1, typmod, false, "i", "m")
+        }
+        DataType::UInt64 => (1700, -1, -1, false, "i", "m"),
+        DataType::Binary => (17, -1, -1, false, "i", "x"),
+        DataType::Variant => (114, -1, -1, false, "i", "x"),
+        DataType::Date32 => (1082, 4, -1, true, "i", "p"),
+        DataType::TimestampMicros => (1184, 8, -1, true, "d", "p"),
+        DataType::Null => (705, -2, -1, false, "c", "p"),
+        _ => (25, -1, -1, false, "i", "x"),
+    }
+}
+
+pub(super) fn pg_namespace_rows(
+    ctx: &SessionContext,
+) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
+    let mut names: std::collections::BTreeSet<String> = [
+        "pg_catalog".to_owned(),
+        "information_schema".to_owned(),
+        "system".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+
+    if match ctx.runtime.database() {
+        Some(db) => {
+            ctx.runtime.mounts().resolve(db).is_some_and(|m| {
+                ctx.visible_mount(m) && m.check_caller(ctx.caller.as_ref()).is_ok()
+            })
+        }
+        None => true,
+    } {
+        names.insert(ctx.current_schema_name());
+    }
+
+    for (_, schema_name) in ctx.catalog_schemas(None)? {
+        if !schema_name.is_empty() {
+            names.insert(schema_name);
+        }
+    }
+
+    Ok(names
+        .into_iter()
+        .map(|nspname| {
+            let oid = pg_namespace_oid(&nspname);
+            vec![
+                ScalarValue::Int32(oid),
+                ScalarValue::Utf8(nspname),
+                ScalarValue::Int32(PG_DEFAULT_OWNER_OID),
+                ScalarValue::Null(DataType::Utf8),
+            ]
+        })
+        .collect())
+}
+
+pub(super) fn pg_type_rows() -> Vec<Vec<ScalarValue>> {
+    PG_TYPES
+        .iter()
+        .map(|spec| {
+            vec![
+                ScalarValue::Int32(spec.oid),
+                ScalarValue::Utf8(spec.typname.to_owned()),
+                ScalarValue::Int32(PG_CATALOG_NAMESPACE_OID),
+                ScalarValue::Int32(PG_DEFAULT_OWNER_OID),
+                ScalarValue::Int16(spec.typlen),
+                ScalarValue::Boolean(spec.typbyval),
+                ScalarValue::Utf8("b".to_owned()),
+                ScalarValue::Utf8(spec.typcategory.to_owned()),
+                ScalarValue::Boolean(true),
+                ScalarValue::Utf8(",".to_owned()),
+                ScalarValue::Int32(0),
+                ScalarValue::Int32(spec.typelem),
+                ScalarValue::Int32(spec.typarray),
+                ScalarValue::Int32(0),
+                ScalarValue::Int32(-1),
+                ScalarValue::Boolean(false),
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn pg_class_rows(
+    ctx: &SessionContext,
+) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
+    let metadata = ctx.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)?;
+    let mut rows = Vec::with_capacity(metadata.tables.len());
+    for (parts, schema) in metadata.tables {
+        let Some((catalog, namespace, table, path)) = relation_coordinates(ctx, &parts) else {
+            continue;
+        };
+        let is_view = metadata.views.contains(&parts);
+        let temporary = !is_view
+            && path.is_empty()
+            && ctx
+                .registered_target(table)
+                .is_some_and(|t| t.format == goose_ir::SinkFormat::Memory);
+        let oid = pg_relation_oid(catalog, &namespace, table);
+        let relnamespace = pg_namespace_oid(&namespace);
+        let relam = if is_view { 0 } else { PG_HEAP_AM_OID };
+        let relpersistence = if temporary { "t" } else { "p" };
+        let relkind = if is_view { "v" } else { "r" };
+        let relnatts = i16::try_from(schema.len()).unwrap_or(i16::MAX);
+        rows.push(vec![
+            ScalarValue::Int32(oid),
+            ScalarValue::Utf8(table.to_owned()),
+            ScalarValue::Int32(relnamespace),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(PG_DEFAULT_OWNER_OID),
+            ScalarValue::Int32(relam),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(0),
+            ScalarValue::Float32(-1.0),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+            ScalarValue::Utf8(relpersistence.to_owned()),
+            ScalarValue::Utf8(relkind.to_owned()),
+            ScalarValue::Int16(relnatts),
+            ScalarValue::Int16(0),
+            ScalarValue::Boolean(is_view),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+        ]);
+    }
+    Ok(rows)
+}
+
+pub(super) fn pg_attribute_rows(
+    ctx: &SessionContext,
+) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
+    let metadata = ctx.catalog_metadata_scoped(None, None, MetadataScanKind::WithSchemas)?;
+    let mut rows = Vec::new();
+    for (parts, schema) in metadata.tables {
+        let Some((catalog, namespace, table, _)) = relation_coordinates(ctx, &parts) else {
+            continue;
+        };
+        let attrelid = pg_relation_oid(catalog, &namespace, table);
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let (atttypid, attlen, atttypmod, attbyval, attalign, attstorage) =
+                pg_attr_type_info(&field.data_type);
+            let attnum = i16::try_from(idx + 1).unwrap_or(i16::MAX);
+            rows.push(vec![
+                ScalarValue::Int32(attrelid),
+                ScalarValue::Utf8(field.name.clone()),
+                ScalarValue::Int32(atttypid),
+                ScalarValue::Int32(-1),
+                ScalarValue::Int16(attlen),
+                ScalarValue::Int16(attnum),
+                ScalarValue::Int32(0),
+                ScalarValue::Int32(-1),
+                ScalarValue::Int32(atttypmod),
+                ScalarValue::Boolean(attbyval),
+                ScalarValue::Utf8(attalign.to_owned()),
+                ScalarValue::Utf8(attstorage.to_owned()),
+                ScalarValue::Boolean(!field.nullable),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(false),
+                ScalarValue::Utf8(String::new()),
+                ScalarValue::Utf8(String::new()),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(true),
+                ScalarValue::Int32(0),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
+pub(super) fn pg_tables_rows(
+    ctx: &SessionContext,
+    scope: &MetadataScanScope,
+) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
+    let metadata =
+        ctx.catalog_metadata_scoped(None, scope.schema.as_deref(), MetadataScanKind::WithSchemas)?;
+    let mut rows = Vec::new();
+    for (parts, _) in metadata.tables {
+        if metadata.views.contains(&parts) {
+            continue;
+        }
+        let Some((_, namespace, table, _)) = relation_coordinates(ctx, &parts) else {
+            continue;
+        };
+        rows.push(vec![
+            ScalarValue::Utf8(namespace),
+            ScalarValue::Utf8(table.to_owned()),
+            ScalarValue::Utf8("goose".to_owned()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+        ]);
+    }
+    Ok(rows)
+}
+
+pub(super) fn pg_views_rows(
+    ctx: &SessionContext,
+    scope: &MetadataScanScope,
+) -> exn::Result<Vec<Vec<ScalarValue>>, DataFrameError> {
+    let metadata =
+        ctx.catalog_metadata_scoped(None, scope.schema.as_deref(), MetadataScanKind::WithSchemas)?;
+    let mut rows = Vec::new();
+    for (parts, _) in metadata.tables {
+        if !metadata.views.contains(&parts) {
+            continue;
+        }
+        let Some((_, namespace, table, _)) = relation_coordinates(ctx, &parts) else {
+            continue;
+        };
+        rows.push(vec![
+            ScalarValue::Utf8(namespace),
+            ScalarValue::Utf8(table.to_owned()),
+            ScalarValue::Utf8("goose".to_owned()),
+            ScalarValue::Null(DataType::Utf8),
+        ]);
+    }
+    Ok(rows)
+}
+
+pub(super) fn pg_am_rows() -> Vec<Vec<ScalarValue>> {
+    vec![
+        vec![
+            ScalarValue::Int32(PG_HEAP_AM_OID),
+            ScalarValue::Utf8("heap".to_owned()),
+            ScalarValue::Utf8("t".to_owned()),
+        ],
+        vec![
+            ScalarValue::Int32(PG_BTREE_AM_OID),
+            ScalarValue::Utf8("btree".to_owned()),
+            ScalarValue::Utf8("i".to_owned()),
+        ],
+    ]
 }
 
 fn format_arity_signature(name: &str, min_args: usize, max_args: Option<usize>) -> String {

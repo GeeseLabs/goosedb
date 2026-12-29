@@ -704,3 +704,69 @@ pub fn open_with_format(
             TextScanOptions::default(),
         )
 }
+
+/// Converts any persisted [`iceberg::s3_cas_catalog::GenericColumnSpec`] list on a CAS
+/// [`iceberg::s3_cas_catalog::GenericTablePointer`] into an authoritative [`goose_ir::Schema`].
+pub fn generic_pointer_declared_schema(
+    pointer: &iceberg::s3_cas_catalog::GenericTablePointer,
+) -> exn::Result<Option<goose_ir::Schema>, IoError> {
+    let Some(specs) = pointer.schema() else {
+        return Ok(None);
+    };
+    let mut fields = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let dt = TextScanOptions::parse_column_type(&spec.data_type).map_err(|_| {
+            IoError::data_corruption(format!(
+                "Unsupported column type '{}' for column '{}' in generic table pointer",
+                spec.data_type, spec.name
+            ))
+        })?;
+        fields.push(goose_ir::Field::new(&spec.name, dt, spec.nullable));
+    }
+    Ok(Some(goose_ir::Schema::new(fields)))
+}
+
+/// Opens a CAS generic table pointer, honoring any persisted [`goose_ir::Schema`] on text
+/// formats (`jsonl`, `csv`, `tsv`) so empty or header-only files retain their declared types.
+pub fn open_cas_generic_table(
+    name: impl Into<String>,
+    pointer: &iceberg::s3_cas_catalog::GenericTablePointer,
+    options: &std::collections::BTreeMap<String, String>,
+    credentials: credentials::StorageCredentials,
+    registry: &FormatRegistry,
+) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
+    if let Some(declared_schema) = generic_pointer_declared_schema(pointer)? {
+        let fmt = pointer.format.trim().to_ascii_lowercase();
+        if registry.resolve(&fmt).is_none()
+            && options.is_empty()
+            && let Some(BuiltinFileFormat::Text(forced_format)) = BuiltinFileFormat::named(&fmt)
+        {
+            let location = pointer.location.trim();
+            credentials.location_policy().check_read_path(location)?;
+            if is_stdin_location(location) {
+                exn::bail!(IoError::invalid_sql(
+                    "Explicit format opens do not accept stdin"
+                ));
+            }
+            ensure_wire_chunk_compression();
+            return Ok(std::sync::Arc::new(
+                TextTableSource::open_locations_with_schema(
+                    name,
+                    vec![location.to_owned()],
+                    forced_format,
+                    TextScanOptions::default(),
+                    declared_schema,
+                    credentials,
+                )?,
+            ));
+        }
+    }
+    open_with_format(
+        name,
+        &pointer.location,
+        &pointer.format,
+        options,
+        credentials,
+        registry,
+    )
+}

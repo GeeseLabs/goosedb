@@ -758,7 +758,7 @@ fn maps_opendal_error_kinds_to_typed_io_errors() {
             "k"
         )
         .code,
-        ErrorCode::InvalidSql
+        ErrorCode::InvalidRequest
     );
     assert_eq!(
         map_opendal_error(

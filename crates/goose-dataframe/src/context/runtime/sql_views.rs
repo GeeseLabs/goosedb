@@ -748,9 +748,10 @@ impl SessionContext {
                 exn::bail!(no_catalog());
             };
             if m.read_only {
-                exn::bail!(DataFrameError::access_denied(
-                    "Cannot modify a read-only catalog"
-                ));
+                exn::bail!(DataFrameError::access_denied(format!(
+                    "Cannot write into read-only catalog '{}'",
+                    m.alias
+                )));
             }
             let store = self
                 .view_store(m)

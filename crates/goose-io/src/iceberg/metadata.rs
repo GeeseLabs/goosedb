@@ -701,16 +701,25 @@ impl IcebergTableMetadata {
         &self,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Option<&IcebergSnapshot>, IoError> {
-        if let Some(id) = snapshot_id
-            && id < 0
-        {
-            return Err(exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid Iceberg snapshot ID {id}: must be non-negative"
-            ))));
+        if let Some(id) = snapshot_id {
+            if id < 0 {
+                return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                    "Invalid Iceberg snapshot ID {id}: must be non-negative"
+                ))));
+            }
+            return self
+                .snapshots
+                .iter()
+                .find(|s| s.snapshot_id == id)
+                .map(Some)
+                .ok_or_else(|| {
+                    exn::Exn::new(IoError::invalid_sql(format!(
+                        "Snapshot id {id} not found in Iceberg metadata"
+                    )))
+                });
         }
-        let target_id = match snapshot_id.or(self.current_snapshot_id) {
-            Some(id) if id >= 0 => id,
-            _ => return Ok(None),
+        let Some(target_id) = self.current_snapshot_id.filter(|&id| id >= 0) else {
+            return Ok(None);
         };
         self.snapshots
             .iter()
@@ -892,7 +901,17 @@ impl IcebergTableMetadata {
                         "Iceberg ref '{ref_name}' is missing a valid snapshot-id"
                     ))
                 })?;
-            return self.resolve_snapshot(Some(snap_id));
+            return self
+                .snapshots
+                .iter()
+                .find(|s| s.snapshot_id == snap_id)
+                .map(Some)
+                .ok_or_else(|| {
+                    exn::Exn::new(IoError::data_corruption(format!(
+                        "Snapshot id {snap_id} referenced by Iceberg {} '{ref_name}' not found in Iceberg metadata",
+                        actual_kind.as_str()
+                    )))
+                });
         }
         if ref_name == "main" && expected_kind != Some(IcebergRefKind::Tag) {
             return self.resolve_snapshot(None);

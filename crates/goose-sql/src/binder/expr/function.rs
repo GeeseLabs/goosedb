@@ -21,6 +21,7 @@ use goose_ir::FrameBound;
 use goose_ir::RangeOffset;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
 use goose_ir::UntypedSortExpr;
 use goose_ir::UntypedWindowExpr;
@@ -67,7 +68,13 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        let fname = object_name_str(&func.name).to_ascii_uppercase();
+        let raw_fname = object_name_str(&func.name).to_ascii_uppercase();
+        let fname = match func.name.0.as_slice() {
+            [schema_id, fn_id] if schema_id.value.eq_ignore_ascii_case("pg_catalog") => {
+                fn_id.value.to_ascii_uppercase()
+            }
+            _ => raw_fname,
+        };
         let count_if = fname == "COUNT_IF";
         let count_distinct = fname == "COUNT_DISTINCT";
         let aggregate = if count_if || count_distinct {
@@ -602,6 +609,60 @@ impl SqlBinder<'_> {
                 ScalarValue::TimestampMicros(time)
             }));
         }
+        if fname == "CURRENT_DATABASE" {
+            ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                self.provider.current_database(),
+            )));
+        }
+        if fname == "CURRENT_SCHEMA" {
+            ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                self.provider.current_schema(),
+            )));
+        }
+        if fname == "CURRENT_SCHEMAS" {
+            let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
+            for (arg, source) in bound_args.iter_mut().zip(args_list) {
+                if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = source {
+                    *arg = Self::locate_operand(arg.take(), expr);
+                }
+            }
+            ensure_arity_untyped(fname, &bound_args, 1)?;
+            let include_implicit = bound_args.pop().expect("checked arity 1");
+            let active_schema = self.provider.current_schema();
+            let with_implicit = UntypedExpr::ScalarFunction {
+                func: ScalarFunc::MakeArray,
+                args: vec![
+                    UntypedExpr::Literal(ScalarValue::Utf8("pg_catalog".to_owned())),
+                    UntypedExpr::Literal(ScalarValue::Utf8(active_schema.clone())),
+                ],
+            };
+            let explicit_only = UntypedExpr::ScalarFunction {
+                func: ScalarFunc::MakeArray,
+                args: vec![UntypedExpr::Literal(ScalarValue::Utf8(active_schema))],
+            };
+            return Ok(UntypedExpr::Case {
+                operand: None,
+                when_then: vec![
+                    (include_implicit.clone(), with_implicit),
+                    (
+                        UntypedExpr::UnaryExpr {
+                            op: UnaryOp::Not,
+                            expr: Box::new(include_implicit),
+                        },
+                        explicit_only,
+                    ),
+                ],
+                else_expr: Some(Box::new(UntypedExpr::Cast {
+                    expr: Box::new(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
+                    data_type: DataType::Variant,
+                })),
+            });
+        }
+        if fname == "CURRENT_SETTING" {
+            return self.lower_current_setting(args_list, scope, aliases);
+        }
         if fname == "DATE_BIN" {
             let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(interval)),
@@ -729,6 +790,162 @@ impl SqlBinder<'_> {
         }
     }
 
+    fn lower_current_setting(
+        &self,
+        args_list: &[FunctionArg],
+        scope: &BindScope,
+        aliases: &SelectAliases,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
+        if !(1..=2).contains(&bound_args.len()) {
+            exn::bail!(SqlError::invalid_sql(
+                "CURRENT_SETTING expects 1 or 2 arguments"
+            ));
+        }
+        for (arg, source) in bound_args.iter_mut().zip(args_list) {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = source {
+                *arg = Self::locate_operand(arg.take(), expr);
+            }
+        }
+        let missing_ok_arg = (bound_args.len() == 2).then(|| bound_args.pop().expect("2nd arg"));
+        let name_arg = bound_args.pop().expect("1st arg");
+
+        // Type-check `LOWER(name_arg)` (accepts only `Utf8` / `Null -> Utf8`) and optional
+        // `NOT missing_ok_arg` (accepts only `Boolean` / `Null -> Boolean`) upfront so type
+        // errors surface immediately with spans and constant calls fold at bind time.
+        let check_schema = self.schema_with_specials(&scope.schema());
+        let lower_name_untyped = UntypedExpr::ScalarFunction {
+            func: ScalarFunc::Lower,
+            args: vec![name_arg.clone()],
+        };
+        let _ = goose_function::type_check(lower_name_untyped.clone(), &check_schema)
+            .map_err(SqlError::from_function)?;
+        let typed_name = goose_function::type_check(name_arg.clone(), &check_schema)
+            .map_err(SqlError::from_function)?;
+        let typed_missing_ok = match &missing_ok_arg {
+            Some(flag) => {
+                let _ = goose_function::type_check(
+                    UntypedExpr::UnaryExpr {
+                        op: UnaryOp::Not,
+                        expr: Box::new(flag.clone()),
+                    },
+                    &check_schema,
+                )
+                .map_err(SqlError::from_function)?;
+                Some(
+                    goose_function::type_check(flag.clone(), &check_schema)
+                        .map_err(SqlError::from_function)?,
+                )
+            }
+            None => None,
+        };
+
+        let active_schema = self.provider.current_schema();
+        let session_settings = self.provider.current_settings();
+        let read_only = self.provider.is_session_read_only();
+        let timeout_ms = self.provider.session_timeout_ms();
+
+        let const_name = FuncRegistry::get().eval_constant_expr(&typed_name);
+        let const_missing_ok = match &typed_missing_ok {
+            Some(expr) => FuncRegistry::get().eval_constant_expr(expr),
+            None => Some(ScalarValue::Boolean(false)),
+        };
+
+        let null_utf8 = || UntypedExpr::Cast {
+            expr: Box::new(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
+            data_type: DataType::Utf8,
+        };
+
+        if let (Some(name_val), Some(flag_val)) = (const_name, const_missing_ok) {
+            if matches!(name_val, ScalarValue::Null(_)) || matches!(flag_val, ScalarValue::Null(_))
+            {
+                return Ok(null_utf8());
+            }
+            let ScalarValue::Utf8(raw_name) = name_val else {
+                exn::bail!(SqlError::type_mismatch(
+                    "CURRENT_SETTING setting name must be VARCHAR"
+                ));
+            };
+            let ScalarValue::Boolean(missing_ok) = flag_val else {
+                exn::bail!(SqlError::type_mismatch(
+                    "CURRENT_SETTING missing_ok must be BOOLEAN"
+                ));
+            };
+            return match goose_function::resolve_current_setting(
+                &raw_name,
+                &session_settings,
+                &active_schema,
+                read_only,
+                timeout_ms,
+            ) {
+                Some(value) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(value))),
+                None if missing_ok => Ok(null_utf8()),
+                None => exn::bail!(SqlError::invalid_sql(format!(
+                    "Unrecognized configuration parameter '{raw_name}'"
+                ))),
+            };
+        }
+
+        // Dynamic expression fallback: evaluate row-by-row over the merged session setting table.
+        let mut when_then = Vec::new();
+        let name_is_null = UntypedExpr::IsNull(Box::new(lower_name_untyped.clone()));
+        let null_guard = match &missing_ok_arg {
+            Some(flag) => UntypedExpr::BinaryExpr {
+                left: Box::new(name_is_null),
+                op: BinaryOp::Or,
+                right: Box::new(UntypedExpr::IsNull(Box::new(UntypedExpr::UnaryExpr {
+                    op: UnaryOp::Not,
+                    expr: Box::new(flag.clone()),
+                }))),
+            },
+            None => name_is_null,
+        };
+        when_then.push((null_guard, null_utf8()));
+        for (key_lower, val) in goose_function::merged_current_settings(
+            &session_settings,
+            &active_schema,
+            read_only,
+            timeout_ms,
+        ) {
+            when_then.push((
+                UntypedExpr::BinaryExpr {
+                    left: Box::new(lower_name_untyped.clone()),
+                    op: BinaryOp::Eq,
+                    right: Box::new(UntypedExpr::Literal(ScalarValue::Utf8(key_lower))),
+                },
+                UntypedExpr::Literal(ScalarValue::Utf8(val)),
+            ));
+        }
+        let fail_unrecognized = UntypedExpr::Cast {
+            expr: Box::new(UntypedExpr::Cast {
+                expr: Box::new(UntypedExpr::ScalarFunction {
+                    func: ScalarFunc::ConcatStrict,
+                    args: vec![
+                        UntypedExpr::Literal(ScalarValue::Utf8(
+                            "Unrecognized configuration parameter: ".to_owned(),
+                        )),
+                        name_arg,
+                    ],
+                }),
+                data_type: DataType::Int64,
+            }),
+            data_type: DataType::Utf8,
+        };
+        let else_branch = match missing_ok_arg {
+            Some(flag) => UntypedExpr::Case {
+                operand: None,
+                when_then: vec![(flag, null_utf8())],
+                else_expr: Some(Box::new(fail_unrecognized)),
+            },
+            None => fail_unrecognized,
+        };
+        Ok(UntypedExpr::Case {
+            operand: None,
+            when_then,
+            else_expr: Some(Box::new(else_branch)),
+        })
+    }
+
     fn lower_fn_args(
         &self,
         args: &[FunctionArg],
@@ -791,6 +1008,10 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "NOW",
         "CURRENT_TIMESTAMP",
         "CURRENT_DATE",
+        "CURRENT_DATABASE",
+        "CURRENT_SCHEMA",
+        "CURRENT_SCHEMAS",
+        "CURRENT_SETTING",
     ];
     let registered = FuncRegistry::get()
         .sql_function_names()

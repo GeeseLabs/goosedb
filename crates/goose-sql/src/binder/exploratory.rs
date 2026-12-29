@@ -24,6 +24,7 @@ use goose_ir::Field;
 use goose_ir::JoinKind;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
@@ -659,11 +660,32 @@ pub(super) fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError
             else_expr: Some(Box::new(percent)),
             data_type: DataType::Float64,
         };
+        let format_summary_bound = |bound: Expr| -> Expr {
+            if column.data_type == DataType::Binary {
+                let hex = Expr::ScalarFunction {
+                    func: ScalarFunc::Hex,
+                    args: vec![bound],
+                    data_type: DataType::Utf8,
+                };
+                let lower_hex = Expr::ScalarFunction {
+                    func: ScalarFunc::Lower,
+                    args: vec![hex],
+                    data_type: DataType::Utf8,
+                };
+                Expr::ScalarFunction {
+                    func: ScalarFunc::ConcatStrict,
+                    args: vec![lit("\\x"), lower_hex],
+                    data_type: DataType::Utf8,
+                }
+            } else {
+                cast(bound, DataType::Utf8)
+            }
+        };
         let mut exprs = vec![
             lit(column.name.clone()),
             lit(column.data_type.sql_name()),
-            cast(read(at + 2), DataType::Utf8),
-            cast(read(at + 3), DataType::Utf8),
+            format_summary_bound(read(at + 2)),
+            format_summary_bound(read(at + 3)),
             read(at + 1),
         ];
         exprs.extend((at + 4..at + 9).map(|idx| {

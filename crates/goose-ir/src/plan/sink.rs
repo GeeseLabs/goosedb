@@ -119,7 +119,7 @@ impl SinkFormat {
         if *self == Self::Goose {
             if has_partitions {
                 return Err(IrError::invalid_sql(
-                    "PARTITIONED BY is unsupported for Goose tables",
+                    "PARTITION BY is unsupported for Goose tables",
                 ));
             }
         } else if Self::infer_from_path(target) == Some(Self::Goose) {

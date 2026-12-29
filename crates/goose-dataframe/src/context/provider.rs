@@ -103,10 +103,12 @@ impl SessionContext {
             return Ok(SinkResolution::ExistingNonWritable);
         }
         if self.registered_source(name).is_some() {
-            let target = self.registered_target(name).filter(|_| {
-                !mounted
-                    .as_ref()
-                    .is_some_and(|(mount, _, _)| mount.read_only)
+            let target = self.registered_target(name).filter(|t| {
+                t.format == SinkFormat::Memory
+                    || self.sink_mount(name).is_none()
+                    || !mounted
+                        .as_ref()
+                        .is_some_and(|(mount, _, _)| mount.read_only)
             });
             return Ok(SinkResolution::existing(target));
         }
@@ -150,10 +152,9 @@ impl SessionContext {
                         } else {
                             self.credentials_for_location(&loc)?
                         };
-                        let source = goose_io::open_with_format(
+                        let source = goose_io::open_cas_generic_table(
                             name,
-                            &loc,
-                            &loaded.pointer.format,
+                            &loaded.pointer,
                             &Default::default(),
                             table_creds,
                             &self.format_registry,
@@ -264,13 +265,32 @@ impl SessionContext {
             .map_err(io_to_sql)
     }
 
-    /// Statistics lookups may inspect sources already opened by binding.
+    ///Statistics lookups may inspect sources already opened by binding.
     pub(super) fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         if is_builtin_metadata_table(name) {
             return None;
         }
         self.registered_source(name)
             .or_else(|| self.adhoc_sources.read().get(name).cloned())
+    }
+
+    pub(super) fn current_database_name(&self) -> String {
+        self.runtime.database().unwrap_or("memory").to_owned()
+    }
+
+    pub(super) fn current_schema_name(&self) -> String {
+        match (self.runtime.database(), self.runtime.namespace()) {
+            (_, Some(ns)) if !ns.is_empty() => ns.to_owned(),
+            (Some(db), _) => {
+                let root = self.root_schema(db);
+                if root.is_empty() {
+                    "default".to_owned()
+                } else {
+                    root.to_owned()
+                }
+            }
+            (None, _) => "default".to_owned(),
+        }
     }
 }
 
@@ -391,6 +411,21 @@ impl SchemaProvider for SessionContext {
         {
             exn::bail!(goose_sql::SqlError::invalid_sql(
                 "Cannot write to the read-only sample catalog"
+            ));
+        }
+        if !temporary
+            && !(self.registered_source(name).is_some() && self.sink_mount(name).is_none())
+            && let Some((mount, _, _)) = self.runtime_mount_for_table(name)
+            && mount.read_only
+        {
+            if mount.kind == goose_io::mounts::MountKind::Sample {
+                exn::bail!(goose_sql::SqlError::invalid_sql(
+                    "Cannot write to a read-only mount"
+                ));
+            }
+            exn::bail!(goose_sql::SqlError::new(
+                goose_ir::ErrorCode::AccessDenied,
+                format!("Cannot write into read-only catalog '{}'", mount.alias),
             ));
         }
         Ok(())
@@ -695,6 +730,34 @@ impl SchemaProvider for SessionContext {
     fn read_only_catalog_for_table(&self, name: &str) -> Option<String> {
         let (mount, _, _) = self.runtime_mount_for_table(name)?;
         mount.read_only.then(|| mount.alias.clone())
+    }
+
+    fn current_database(&self) -> String {
+        self.current_database_name()
+    }
+
+    fn current_schema(&self) -> String {
+        self.current_schema_name()
+    }
+
+    fn current_settings(&self) -> Vec<(String, String)> {
+        self.session_settings()
+            .into_iter()
+            .map(|row| (row.name.to_owned(), row.value))
+            .collect()
+    }
+
+    fn is_session_read_only(&self) -> bool {
+        self.is_read_only()
+    }
+
+    fn session_timeout_ms(&self) -> Option<u64> {
+        let eff = self.sandbox_effective();
+        self.sandbox
+            .timeout_ms
+            .into_iter()
+            .chain(eff.timeout_ms)
+            .min()
     }
 
     fn resolve_show_scope(

@@ -532,20 +532,35 @@ fn redact_request_queries(text: &str) -> String {
     safe
 }
 
-/// Removes verbose `response: Parts { ... }` HTTP header dumps from OpenDAL errors so
-/// user-facing diagnostics stay concise and never expose raw response headers.
-fn strip_opendal_response_headers(detail: &str) -> String {
+/// Removes balanced `{ ... }` blocks introduced by `marker` (such as `context: { ... }` or
+/// `response: Parts { ... }`) so user-facing OpenDAL diagnostics never leak raw internal context
+/// maps or HTTP response headers.
+fn strip_balanced_brace_block(detail: &str, marker: &str) -> String {
     let mut out = detail.to_owned();
-    while let Some(start) = out.find("response: Parts {") {
+    while let Some(start) = out.find(marker) {
+        let brace_offset = marker.find('{').unwrap_or(0);
         let mut depth = 0usize;
+        let mut in_quotes = false;
+        let mut escaped = false;
         let mut end_rel = None;
-        for (idx, ch) in out[start..].char_indices() {
+        for (idx, ch) in out[start + brace_offset..].char_indices() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
             match ch {
+                '"' => in_quotes = true,
                 '{' => depth += 1,
                 '}' => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        end_rel = Some(idx + 1);
+                        end_rel = Some(brace_offset + idx + 1);
                         break;
                     }
                 }
@@ -561,11 +576,131 @@ fn strip_opendal_response_headers(detail: &str) -> String {
             after.to_owned()
         } else if after.is_empty() {
             before.to_owned()
+        } else if after.starts_with("=>") {
+            format!("{before} {after}")
         } else {
             format!("{before}, {after}")
         };
     }
     out
+}
+
+fn extract_debug_quoted_field(body: &str, field: &str) -> Option<String> {
+    let pattern = format!("{field}: \"");
+    let start = body.find(&pattern)? + pattern.len();
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in body[start..].chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find(&close)? + start;
+    let val = body[start..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+/// Formats an OpenDAL error string into concise human text (stripping internal `context: { ... }`,
+/// `response: Parts { ... }`, and `<Service>Error { ... }` `Debug` dumps) and extracts any remote
+/// storage service error code (e.g. `"NoSuchBucket"`, `"AccessDenied"`).
+fn format_opendal_detail(raw: &str) -> (String, Option<String>) {
+    let stripped = strip_balanced_brace_block(
+        &strip_balanced_brace_block(raw, "context: {"),
+        "response: Parts {",
+    );
+    let rhs = stripped
+        .split_once(" => ")
+        .map_or(stripped.as_str(), |(_, tail)| tail)
+        .trim();
+
+    // Format `<Service>Error { code: "...", message: "...", ... }` Debug structs cleanly.
+    if let Some(err_kw) = rhs.find("Error {") {
+        let prefix = &rhs[..err_kw];
+        let ident_start = prefix
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |i| i + 1);
+        if ident_start < err_kw {
+            let brace_start = err_kw + "Error ".len();
+            let mut depth = 0usize;
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut brace_end = None;
+            for (idx, ch) in rhs[brace_start..].char_indices() {
+                if in_quotes {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_quotes = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_quotes = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            brace_end = Some(brace_start + idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = brace_end {
+                let body = &rhs[brace_start + 1..end - 1];
+                let code = extract_debug_quoted_field(body, "code").filter(|s| !s.is_empty());
+                let message = extract_debug_quoted_field(body, "message").filter(|s| !s.is_empty());
+                let summary = match (&code, &message) {
+                    (Some(c), Some(m)) if !m.starts_with(c.as_str()) => format!("{c}: {m}"),
+                    (_, Some(m)) => m.clone(),
+                    (Some(c), None) => c.clone(),
+                    (None, None) => "remote storage service error".to_owned(),
+                };
+                let before = rhs[..ident_start].trim();
+                let after = rhs[end..].trim_start_matches([',', ' ']);
+                let combined = match (before.is_empty(), after.is_empty()) {
+                    (true, true) => summary,
+                    (false, true) => format!("{before} {summary}"),
+                    (true, false) => format!("{summary} ({after})"),
+                    (false, false) => format!("{before} {summary} ({after})"),
+                };
+                return (combined, code);
+            }
+        }
+    }
+
+    if let Some(code) = extract_xml_tag(rhs, "Code") {
+        let summary = match extract_xml_tag(rhs, "Message") {
+            Some(m) if !m.starts_with(code.as_str()) => format!("{code}: {m}"),
+            Some(m) => m,
+            None => code.clone(),
+        };
+        return (summary, Some(code));
+    }
+
+    let final_text = if rhs.is_empty() {
+        stripped.trim().to_owned()
+    } else {
+        rhs.to_owned()
+    };
+    (final_text, None)
 }
 
 /// Maps an [`opendal::Error`] to a typed [`IoError`].
@@ -581,7 +716,7 @@ pub(crate) fn map_opendal_error_with_context(
 ) -> exn::Exn<IoError> {
     let safe_key = redact_uri(key);
     let raw_detail = redact_request_queries(&redact_uri_in_text(&err.to_string()));
-    let detail = strip_opendal_response_headers(&raw_detail);
+    let (detail, service_code) = format_opendal_detail(&raw_detail);
     let msg = format!("OpenDAL {op} failed for '{safe_key}': {detail}");
     let mut source = std::error::Error::source(&err);
     while let Some(cause) = source {
@@ -590,14 +725,49 @@ pub(crate) fn map_opendal_error_with_context(
         }
         source = cause.source();
     }
+    let code_str = service_code.as_deref().unwrap_or("");
+    let is_anon_s3_auth_deny = anonymous_s3
+        && is_s3_uri(key)
+        && (err.kind() == ErrorKind::PermissionDenied
+            || matches!(code_str, "AccessDenied" | "AllAccessDisabled"));
     let io_err = if detail.contains("blocked by the location policy") {
         IoError::access_denied(msg)
-    } else if detail.contains("ExpiredToken") || detail.contains("TokenRefreshRequired") {
+    } else if matches!(
+        code_str,
+        "ExpiredToken" | "TokenRefreshRequired" | "RequestExpired"
+    ) || detail.contains("ExpiredToken")
+        || detail.contains("TokenRefreshRequired")
+    {
         IoError::new(ErrorCode::Expired, msg)
-    } else if err.kind() == ErrorKind::PermissionDenied && anonymous_s3 && is_s3_uri(key) {
+    } else if is_anon_s3_auth_deny {
         IoError::auth_required(format!(
             "S3 {op} failed for '{safe_key}': HTTP 403 Forbidden on an anonymous request. GooseDB does not read ambient AWS environment credentials by default; configure an [auth.<name>] block in Goosefile.toml (for example `type = \"aws_chain\"`) and pass -w <path>."
         ))
+    } else if matches!(
+        code_str,
+        "NoSuchBucket"
+            | "NoSuchKey"
+            | "NotFound"
+            | "ContainerNotFound"
+            | "BlobNotFound"
+            | "ResourceNotFound"
+    ) {
+        IoError::table_not_found(msg)
+    } else if matches!(
+        code_str,
+        "AccessDenied"
+            | "AllAccessDisabled"
+            | "AccountProblem"
+            | "InvalidAccessKeyId"
+            | "SignatureDoesNotMatch"
+            | "AuthorizationHeaderMalformed"
+            | "InvalidToken"
+            | "InvalidSecurity"
+            | "AuthenticationFailed"
+            | "AuthorizationFailure"
+            | "AuthorizationPermissionMismatch"
+    ) {
+        IoError::auth_required(msg)
     } else {
         match err.kind() {
             ErrorKind::NotFound => IoError::table_not_found(msg),
@@ -606,7 +776,7 @@ pub(crate) fn map_opendal_error_with_context(
             | ErrorKind::Unsupported
             | ErrorKind::IsADirectory
             | ErrorKind::NotADirectory
-            | ErrorKind::IsSameFile => IoError::invalid_sql(msg),
+            | ErrorKind::IsSameFile => IoError::new(ErrorCode::InvalidRequest, msg),
             ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists => IoError::cas_conflict(msg),
             _ => IoError::transport(msg),
         }

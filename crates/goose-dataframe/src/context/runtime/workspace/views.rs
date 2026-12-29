@@ -97,6 +97,7 @@ pub(crate) fn resolve_remote_sources(
                     [cat, _]
                         if cat.eq_ignore_ascii_case("information_schema")
                             || cat.eq_ignore_ascii_case("system")
+                            || cat.eq_ignore_ascii_case("pg_catalog")
                             || cat == "sample" =>
                     {
                         None

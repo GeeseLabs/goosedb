@@ -54,12 +54,11 @@ pub(super) fn map_workspace_error(
     err: shared::WorkspaceError,
     posture: Option<&TrustPosture>,
 ) -> exn::Exn<IoError> {
-    let msg = err.message().replace(
-        "goose.toml ([auth.catalogs.*])",
-        "server.toml ([access] / policies_dir)",
-    );
+    let msg = err.message().to_owned();
     match err.kind() {
-        shared::ErrorKind::InvalidConfig => IoError::invalid_sql(msg).into(),
+        shared::ErrorKind::InvalidConfig => {
+            IoError::new(goose_ir::ErrorCode::InvalidRequest, msg).into()
+        }
         shared::ErrorKind::AccessDenied => {
             if matches!(posture, Some(TrustPosture::UntrustedProject { .. }))
                 && !msg.contains("Review the Goosefile")

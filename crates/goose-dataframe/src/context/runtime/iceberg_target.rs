@@ -254,10 +254,11 @@ impl SessionContext {
                 match mode {
                     IcebergTargetMode::WriteDml {
                         require_write: true,
-                        op,
+                        ..
                     } => {
-                        exn::bail!(DataFrameError::invalid_sql(format!(
-                            "Cannot {op} on a read-only mount"
+                        exn::bail!(DataFrameError::access_denied(format!(
+                            "Cannot write into read-only catalog '{}'",
+                            mount.alias
                         )));
                     }
                     IcebergTargetMode::MaintainOptimize => {
@@ -538,10 +539,11 @@ impl SessionContext {
                 match mode {
                     IcebergTargetMode::WriteDml {
                         require_write: true,
-                        op,
+                        ..
                     } => {
-                        exn::bail!(DataFrameError::invalid_sql(format!(
-                            "Cannot {op} on a read-only mount"
+                        exn::bail!(DataFrameError::access_denied(format!(
+                            "Cannot write into read-only catalog '{}'",
+                            mount.alias
                         )));
                     }
                     IcebergTargetMode::MaintainOptimize => {

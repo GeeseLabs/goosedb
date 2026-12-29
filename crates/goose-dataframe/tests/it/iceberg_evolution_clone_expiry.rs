@@ -148,7 +148,7 @@ fn historical_schema_and_partition_layout_survive_clone_expiry() {
     let err = ctx
         .execute_etl_sql(&format!("SELECT * FROM dst AT (VERSION => {cloned})"))
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::DataCorruption, "{err}");
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
     assert_eq!(lineage(&dst), after);
     assert_eq!(
         query_rows(&ctx, "SELECT id, qty FROM src AT (TAG => 'initial')"),

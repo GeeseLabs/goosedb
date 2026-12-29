@@ -65,6 +65,7 @@ pub use binder::system_table_schema;
 pub use binder::validate_read_only_sql;
 pub use binder::validate_sql_syntax;
 pub use error::SqlError;
+pub use goose_function::COMPAT_SQL_SCALARS;
 pub use goose_function::FuncRegistry;
 pub use goose_ir::SourceSpan;
 pub use goose_ir::display::ExplainFormat;

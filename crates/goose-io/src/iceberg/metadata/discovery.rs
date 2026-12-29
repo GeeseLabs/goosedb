@@ -206,7 +206,13 @@ pub(crate) fn remote_metadata_names(
         let prefix = prefix.to_owned();
         match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
             Ok(entries) => entries,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(e)
+                if e.code == goose_ir::ErrorCode::TableNotFound
+                    && !e.message.contains("NoSuchBucket")
+                    && !e.message.contains("ContainerNotFound") =>
+            {
+                Vec::new()
+            }
             Err(e) => return Err(e),
         }
     };
