@@ -64,8 +64,10 @@ pub(super) enum PrefixKind {
     SumUInt,
     SumDecimal { precision: u8, scale: i8 },
     SumFloat,
+
     CountAll,
     CountCol,
+
     AvgInt,
     AvgDecimal { scale: i8 },
     AvgFloat,
@@ -184,14 +186,17 @@ impl ExactAcc {
 pub(super) enum ValReader<'a> {
     None,
     CountOnly(Option<&'a Bitmap>),
+
     I8(&'a [i8], Option<&'a Bitmap>),
     I16(&'a [i16], Option<&'a Bitmap>),
     I32(&'a [i32], Option<&'a Bitmap>),
     I64(&'a [i64], Option<&'a Bitmap>),
+
     U8(&'a [u8], Option<&'a Bitmap>),
     U16(&'a [u16], Option<&'a Bitmap>),
     U32(&'a [u32], Option<&'a Bitmap>),
     U64(&'a [u64], Option<&'a Bitmap>),
+
     Decimal(&'a [i128], Option<&'a Bitmap>),
     F32(&'a [f32], Option<&'a Bitmap>),
     F64(&'a [f64], Option<&'a Bitmap>),

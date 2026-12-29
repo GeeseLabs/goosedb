@@ -15,9 +15,9 @@
 //! Aggregate and distinct lowering.
 
 mod distinct;
+mod dual_split;
+pub(crate) mod eager;
 mod rollup;
-
-use std::sync::Arc;
 
 use distinct::UNGROUPED_PAIR_COUNT_MIN_KEYS;
 use distinct::analyze_distributed_distinct;
@@ -34,7 +34,6 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
-use goose_ir::properties::LogicalProperties;
 use rollup::PrunedRollup;
 use rollup::RollupContext;
 use rollup::RollupSplit;
@@ -48,11 +47,11 @@ use super::PhysicalPlan;
 use super::PhysicalPlanner;
 use super::PropKey;
 use super::default_key_positions;
-use super::eager;
 use super::hash_or_single_partitioning;
-use super::prop_model;
-use super::properties::Required;
+use super::properties;
+use super::properties::OutputLayout;
 use super::search;
+use super::search::HashPreference;
 use super::search::SearchCtx;
 use crate::FastPath;
 use crate::config::AggregatePhases;
@@ -96,85 +95,31 @@ impl PhysicalPlanner<'_> {
         ))
     }
 
-    /// Generate competing physical aggregate candidates (`Single`, `Partial+Final`, `Eager`,
-    /// `Rollup`, `DistributedDistinct`) with cumulative [`PhysicalCost`] and structured trace
-    /// labels for [`search::PhysicalSearchEngine`].
-    pub(super) fn generate_aggregate_candidates(
+    /// Lower one grouping choice. The search engine decides when to compare
+    /// natural grouping with a parent preference or a dual-side split.
+    pub(super) fn aggregate_candidate(
         &self,
         node: AggNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
         ctx: SearchCtx<'_>,
-        lprops: &LogicalProperties,
-    ) -> exn::Result<Vec<search::OperatorCandidate>, ExecError> {
+        facts: &goose_ir::properties::LogicalProperties,
+    ) -> exn::Result<search::OperatorCandidate, ExecError> {
+        let (plan, base_cost) = self.plan_aggregate(node, engine, ctx, None)?;
         let cte_map = engine.cte_delivered_map(ctx.cte_env);
-        let input_bytes = engine.demanded_size(node.input, ctx.scope).est_bytes;
-        let agg_bytes = engine.demanded_size(node.logical, ctx.scope).est_bytes;
-        let build_cand = |plan: PhysicalPlan,
-                          inp_cost: PhysicalCost,
-                          agg_exch: u64,
-                          suffix: Option<&str>| {
-            let delivered =
-                prop_model::derive_delivered(&plan, ctx.workers, &cte_map, Some(lprops));
-            let cost =
-                self.cost_aggregate_plan(inp_cost, agg_exch, input_bytes, agg_bytes, ctx.workers);
-            let (base_label, note) = classify_agg_strategy(&plan);
-            let strategy = match suffix {
-                Some(s) => format!("{base_label}[{s}]"),
-                None => base_label.to_owned(),
-            };
-            search::OperatorCandidate {
-                strategy,
+        let delivered = properties::derive_delivered(&plan, ctx.workers, &cte_map, Some(facts));
+        let (label, note) = classify_agg_strategy(&plan);
+        Ok(search::OperatorCandidate {
+            strategy: label.to_owned(),
+            raw: search::RawCandidate {
                 plan,
                 delivered,
-                cost,
-                note,
-            }
-        };
-
-        let mut candidates = Vec::with_capacity(2);
-        let (primary, p_inp_cost, p_exch) = self.plan_aggregate_costed(node, engine, ctx, None)?;
-        candidates.push(build_cand(primary, p_inp_cost, p_exch, None));
-
-        // When a multi-key distributed aggregate received a parent hash preference, also
-        // compare its natural (un-constrained) grouping so cumulative PhysicalCost decides
-        // whether parent alignment beats keeping a pre-partitioned input.
-        if !engine.in_greedy_fallback()
-            && ctx.workers > 1
-            && !ctx.preferred.is_empty()
-            && node.grouping_sets.is_empty()
-            && node.default_groups.is_empty()
-            && node.group_exprs.len() > 1
-        {
-            let natural_ctx = SearchCtx {
-                preferred: &[],
-                ..ctx
-            };
-            let (natural, n_inp_cost, n_exch) =
-                self.plan_aggregate_costed(node, engine, natural_ctx, None)?;
-            candidates.push(build_cand(natural, n_inp_cost, n_exch, Some("Natural")));
-        }
-
-        Ok(candidates)
-    }
-
-    pub(super) fn plan_aggregate_winner(
-        &self,
-        node: AggNode<'_>,
-        engine: &mut search::PhysicalSearchEngine<'_, '_>,
-        ctx: SearchCtx<'_>,
-        lprops: &LogicalProperties,
-    ) -> exn::Result<search::PhysWinner, ExecError> {
-        let (plan, cost) = self.plan_aggregate_with_window_prune(node, engine, ctx, None)?;
-        let cte_map = engine.cte_delivered_map(ctx.cte_env);
-        let delivered = prop_model::derive_delivered(&plan, ctx.workers, &cte_map, Some(lprops));
-        Ok(search::PhysWinner {
-            plan: Arc::new(plan),
-            delivered,
-            cost,
+                base_cost,
+            },
+            note,
         })
     }
 
-    pub(super) fn plan_aggregate_with_window_prune(
+    pub(super) fn plan_aggregate(
         &self,
         node: AggNode<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
@@ -213,7 +158,7 @@ impl PhysicalPlanner<'_> {
             preferred,
         } = ctx;
         let mut positions = engine.sizer_mut().preferred_positions(
-            preferred,
+            preferred.keys,
             group_exprs,
             input,
             schema,
@@ -232,30 +177,28 @@ impl PhysicalPlanner<'_> {
         } else {
             Vec::new()
         };
-        let agg_benefit = if !child_pref.is_empty() {
-            Some(engine.sizer_mut().partial_agg_exchange_bytes(
+        let partial_exch_est = if num_workers > 1 {
+            engine.sizer_mut().partial_agg_exchange_bytes(
                 input,
                 group_exprs,
                 aggr_exprs,
                 num_workers,
-            ))
+            )
         } else {
-            None
+            0
         };
         let input_lprops = engine.memo_properties(input, scope);
         let cte_map = engine.cte_delivered_map(cte_env);
-        let inp_w = engine.with_preference_benefit(agg_benefit, |engine| {
-            engine.plan_soft_pref_winner(input, scope, cte_env, &child_pref)
-        })?;
+        let inp_w = engine.plan_soft_pref_winner(
+            input,
+            scope,
+            cte_env,
+            HashPreference::capped(&child_pref, partial_exch_est),
+        )?;
         let inp_cost = inp_w.cost;
         let mut inp = (*inp_w.plan).clone();
         let rollup_cte_id = engine.alloc_synthetic_cte_id();
         let sizes = engine.sizer_mut();
-        let partial_exch_est = if num_workers > 1 {
-            sizes.partial_agg_exchange_bytes(input, group_exprs, aggr_exprs, num_workers)
-        } else {
-            0
-        };
         goose_ir::plan::validate_default_groups_with_sets(
             default_groups,
             group_exprs,
@@ -358,7 +301,7 @@ impl PhysicalPlanner<'_> {
         let mut already_partitioned = num_workers > 1
             && default_groups.is_empty()
             && !group_exprs.is_empty()
-            && !Required::partition(
+            && !OutputLayout::partition(
                 hash_or_single_partitioning(group_exprs, &positions, num_workers),
                 num_workers,
                 true,
@@ -369,7 +312,7 @@ impl PhysicalPlanner<'_> {
             && num_workers > 1
             && default_groups.is_empty()
             && !group_exprs.is_empty()
-            && !Required::partition(
+            && !OutputLayout::partition(
                 hash_or_single_partitioning(group_exprs, &[], num_workers),
                 num_workers,
                 true,
@@ -400,7 +343,7 @@ impl PhysicalPlanner<'_> {
                 workers: num_workers,
             };
             let inp_del =
-                prop_model::derive_delivered(&inp, num_workers, &cte_map, Some(&input_lprops));
+                properties::derive_delivered(&inp, num_workers, &cte_map, Some(&input_lprops));
             if inp_del
                 .dist
                 .satisfies(&req_dist, num_workers, &inp_schema, Some(&input_lprops))
@@ -580,7 +523,8 @@ impl PhysicalPlanner<'_> {
             num_workers > 1 && !(already_partitioned && matches!(mode, HashAggMode::Single));
         let input = if added_exchange {
             let partitioning = hash_or_single_partitioning(&keys, &positions, num_workers);
-            Required::partition(partitioning, num_workers, default_groups.is_empty()).enforce(input)
+            OutputLayout::partition(partitioning, num_workers, default_groups.is_empty())
+                .enforce(input)
         } else {
             input
         };

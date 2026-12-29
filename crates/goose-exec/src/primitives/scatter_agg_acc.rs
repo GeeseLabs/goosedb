@@ -35,13 +35,16 @@ use crate::primitives::span::Wide192;
 pub enum PrimitiveAccSpec {
     CountStar,
     CountCol,
+
     SumI64 { output_type: DataType },
     SumU64,
     SumDecimal { scale: i8, wide: bool },
     SumF64,
+
     AvgI64,
     AvgDecimal { scale: i8 },
     AvgF64,
+
     MinI64 { output_type: DataType },
     MaxI64 { output_type: DataType },
     MinU64 { output_type: DataType },
@@ -202,6 +205,7 @@ pub enum PrimitiveAccCol {
         counts: Vec<u64>,
         star: bool,
     },
+
     SumI64 {
         sums: Vec<Wide128>,
         has_val: Vec<u8>,
@@ -221,6 +225,7 @@ pub enum PrimitiveAccCol {
         sums: Vec<f64>,
         has_val: Vec<u8>,
     },
+
     AvgI64 {
         sums: Vec<Wide128>,
         counts: Vec<u64>,
@@ -234,6 +239,7 @@ pub enum PrimitiveAccCol {
         sums: Vec<f64>,
         counts: Vec<u64>,
     },
+
     ExtremumI64 {
         vals: Vec<i64>,
         has_val: Vec<u8>,

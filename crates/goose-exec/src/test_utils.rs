@@ -533,7 +533,7 @@ pub mod metrics {
 }
 
 pub mod morsel {
-    pub use crate::morsel::*;
+    pub use crate::pool::morsel::*;
 }
 
 pub mod operators {

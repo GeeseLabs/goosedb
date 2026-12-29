@@ -1,91 +1,91 @@
 ---
 title: "6. Physical Planning & Property Enforcement"
-description: How goose-exec lowers optimized logical plans into physical operators, enforces distribution, uniqueness, ordering, and runtime-filter lineage in one pass, and picks join/aggregation strategies.
+description: How GooseDB compares physical operators, proves their output properties, and adds exchanges and sorts where needed.
 ---
 
 # 6. Physical Planning & Property Enforcement
 
-An optimized logical plan says *what* to compute and in *what join order*, but not *how* to execute it: which side of an outer join builds the hash table, whether `COUNT(DISTINCT)` should deduplicate in two stages or locally, where rows must cross machines via an exchange, or which scans can safely accept a runtime filter built from a downstream join.
+GooseDB uses the same planner for local and distributed queries. Starting from the optimized logical plan, it compares operator implementations and decides where rows must move between workers. The [distributed coordinator](./distributed.md) splits the selected tree at exchanges.
 
-GooseDB's physical planner lives in **`goose-exec/src/planner/`** and runs identically for **both local and distributed queries**. Instead of maintaining separate "local planner" and "cluster planner" codebases, both topologies emit the same physical operators—local queries simply satisfy distribution requirements within one machine while distributed queries insert exchanges that [Ch. 11: Distributed Stages & Shuffle](./distributed.md) compiles into stages.
+## From a logical node to a physical operator
 
-## Lowering Pipeline: Modular Steps Over One Plan Tree
+`PhysicalPlanner` starts a bounded search at the root. At each logical node the search asks its children for alternative plans and compares the total cost of each candidate, including any exchange or sort required by its parent.
 
-Each responsibility in `crates/goose-exec/src/planner/` is isolated into a focused module:
-
-| Module | Responsibility |
+| Module under `crates/goose-exec/src/planner/` | Responsibility |
 | --- | --- |
-| `physical` | Lowers logical plan nodes into concrete physical operators. |
-| `properties` | Enforces distribution, uniqueness, ordering, and filter-lineage invariants in one pass. |
-| `join`, `aggregate`, `order` | Selects concrete join, aggregation, and sort algorithms. |
-| `build_side` | Binds join build strategies for sides whose rows must be preserved. |
-| `prune` | Eliminates residual columns no physical operator consumes. |
-| `eager` | Runs eager physical planning transforms. |
-| `cardinality`, `size` | Computes row-count and decoded in-memory byte estimates. |
-| `display` | Renders physical plans for `EXPLAIN` and profiles. |
+| `physical` | Defines the operator tree, its schema and child traversal. |
+| `search`, `search/intern` | Cache winners by logical node, scope, property request and relevant CTE bindings. |
+| `search/operators` | Dispatches logical nodes and compares candidates. |
+| `search/cte`, `search/demand`, `search/trace` | Resolve CTE bindings, track required columns and record candidate decisions. |
+| `search/order`, `search/window` | Plan sorts, limits, Top-N and windows. |
+| `join`, `aggregate`, `aggregate/eager` | Build alternatives for joins, grouped aggregation and pre-aggregation below a join. |
+| `properties` | Derives what an operator delivers and checks the parent's requirements. |
+| `cost`, `cost/profile` | Compare cumulative costs and price individual operations. |
+| `prune`, `join/build_side` | Drop unused join outputs and prepare build strategies on the chosen tree. |
+| `physical/verify`, `physical/display` | Validate the physical tree and render it for EXPLAIN and profiles. |
 
-## Enforcing Four Physical Properties Together (`properties.rs`)
+A **requirement** must hold for a candidate to win. A **preference** can improve a candidate's rank if it saves a parent shuffle. Both use the same operator builders. Their caches are separate because a preferred plan can still need a shuffle at its parent.
 
-Separating distribution enforcement, sort placement, uniqueness tracking, and runtime-filter routing into ad-hoc passes causes subtle order-of-operations bugs—for example, a hash exchange inserted late destroys an earlier sort order, or stacked identical hash exchanges shuffle data twice unnecessarily.
+The preference cache also accounts for how many bytes the parent would shuffle. Two windows over the same join can partition by the same key and keep different numbers of rows. A local Top-1 may leave so little data to move that broadcasting the smaller join input wins. A larger Top-K can favor repartitioning both join inputs instead.
 
-`properties.rs` solves this by enforcing **four physical properties together**:
+The search memo reuses common table expression (CTE) bindings only where referenced. A cost bound prunes candidates that cannot win. If the state budget runs out, the search takes a greedy path through the same builders.
 
-### 1. Distribution & Exchange Collapsing
+<a id="enforcing-four-physical-properties-together-properties-rs"></a>
 
-Whenever an operator requires rows to be co-located by key (a distributed hash join, grouped aggregate, or window partition), the planner inserts an **exchange** node to repartition or broadcast rows across workers.
+## Distribution and ordering
 
-- **Collapsing redundant shuffles:** if two hash exchanges on the exact same keys end up stacked with only projections between them, a postorder walk (`collapse_hash_exchange`) eliminates the duplicate exchange so data crosses the network once.
-- **Correlated `IN` / `NOT IN` mark joins:** SQL's three-valued logic for `NOT IN` breaks if a matching row and a `NULL` from different files land on different workers. The planner guarantees that **all candidate rows for a given outer binding reach the same worker**—either broadcasting a small build input or repartitioning both sides on hash-compatible equality keys from the correlation—so final membership evaluation stays strictly local per binding. When no suitable correlation key exists, it broadcasts the build input.
+`RequiredProps` flows down the tree. `DeliveredProps` flows up with each candidate. The search can use proven column equivalences, constants and functional dependencies. A functional dependency means one set of column values determines another.
 
-### 2. Local vs. Global Uniqueness
+The two distribution checks answer different questions. Consider a grouped aggregate over columns `a` and `b` with a fixed worker count.
 
-`UniqueKeySet` distinguishes two scopes of uniqueness:
+| Input hash keys | Co-locates equal groups | Matches the exact hash layout `(a, b)` |
+| --- | --- | --- |
+| `(a)` | Yes | No |
+| `(b, a)` | Yes | No |
+| `(a, a)` | Yes | No |
+| `(a, b)` | Yes | Yes |
 
-- **`local` uniqueness**: guaranteed within a single partition/worker.
-- **`global` uniqueness**: guaranteed across the entire query output.
+`DeliveredDist` represents search keys. `PhysicalLayout` uses typed expressions that the stage can actually evaluate. They share positional matching, alias remapping and intersection across union branches. Losing every alias of one hash position invalidates the entire hash layout. A logical dependency alone cannot prove the worker that owns a row.
 
-Tracking both lets downstream operators skip redundant hash deduplication or finalize groups immediately (`StreamStep::UniqueGroup` in [Ch. 7: Execution](./execution.md)) without falsely assuming a locally unique key is globally unique across workers.
+`UNION` aligns branches by output position. A materialized CTE can reorder columns that retain their `ColumnId`s. When all columns receive fresh IDs, the planner checks the column count, types and nullability before mapping aliases by position. Search, plan verification and execution share `CteReplay`. For a hash key such as `CAST(b AS DOUBLE)`, each must be able to resolve `b` to exactly one consumer column.
 
-### 3. Ordering Preservation
+`EnforceAction` describes the missing steps. An exchange invalidates input order, so a required sort follows it. The exchange builder folds a redundant hash exchange only through direct column projections with matching keys and worker counts. A concrete operator boundary uses `OutputLayout` to enforce partitioning and, when requested, deduplication before the final sort.
 
-Required `ORDER BY` clauses install sort operators **after** hash deduplication and **after** exchanges so that network merges or hash-table iterations cannot scramble the final order.
+For correlated `IN` and `NOT IN`, the worker evaluating a binding must see all its candidate rows, including NULLs. GooseDB can broadcast the build input or repartition both sides on compatible correlation keys. Without a suitable correlation key, broadcasting preserves SQL's three-valued membership result.
 
-### 4. Runtime Filter Lineage (`LineageUse`, `ProbeScope`)
+## Uniqueness and runtime filters
 
-A *runtime filter* is constructed dynamically from a join's build side while the query runs and pushed back to prune the probe side's scan before rows are even decoded. To make sure filters are never applied across an incompatible boundary (such as an outer join that introduces `NULL`s), `properties.rs` records explicit filter lineage (`LineageUse`, `ProbeScope`), tracing which scans may safely receive keys from which joins—and allowing the key domain of one grouped probe or build aggregation to be published to another.
+`KeyFacts` tracks which keys are unique within a partition and which are unique across the result. A broadcast can preserve uniqueness within one copy. Gathering those copies can introduce duplicates. These proofs let [execution](./execution.md) skip redundant deduplication or emit a unique group immediately.
 
-## Choosing Concrete Operator Strategies
+A runtime filter uses values from the build side of a join to prune probe rows. `filter_lineage` traces the requested columns through safe operators to their source scans. The proof must survive projections and respect null-introducing join boundaries. It also governs when a grouped probe or build can publish a key domain to another aggregation.
 
-### `COUNT(DISTINCT)` Strategy (`aggregate.rs`)
+## Choosing operator strategies
 
-Counting distinct values at scale involves a classic memory-vs.-shuffle trade-off. Depending on execution topology and memory budget, `aggregate.rs` chooses by cost between:
+For `COUNT(DISTINCT)`, the aggregate planner can merge compact local sets or deduplicate group and value pairs before counting per group. The choice affects the amount of state held for a skewed group and the bytes exchanged.
 
-- **Two-stage `(group, value)` deduplication**: first deduplicates `(group, value)` pairs across partitions/workers, then counts per group—bounding memory on skewed high-cardinality groups.
-- **Compact local `COUNT(DISTINCT)`**: maintains compact per-group distinct sets directly when cardinality and memory allow.
+Before dispatch, the planner compares the resident size of eligible join builds. Membership and witness strategies track matched rows when the build side must be preserved. `WitnessSpec::sharded` splits work across drivers and `WitnessGroups` stores related state contiguously.
 
-### Join Build Strategy (`build_side.rs`)
-
-Before stages are dispatched, `build_side.rs` compares the resident memory footprint of candidate build sides and binds specialized strategies for outer/semi/inequality joins where unmatched rows must be tracked:
-
-- **Membership and witness joins**: record which build keys matched during probing so unmatched outer rows can be emitted cleanly at the end of the pipeline.
-- **Sharded summarization (`WitnessSpec::sharded`)**: avoids contention when tracking witnesses for inequality joins across parallel drivers.
-- **Contiguous witness groups (`WitnessGroups`)**: lays witness state out contiguously in memory for cache-friendly emission.
+A `HashJoin` node may also admit a sorted implementation. `SortedJoinPlan` gives an inequality sweep priority over a merge join because the sweep can reorder its inputs. A merge join requires matching key permutations, sort directions and NULL placement. The pipeline uses driver count, memory headroom and downstream ordering needs to choose whether to open that source. Only the guaranteed prefix can satisfy a downstream order.
 
 <a id="cardinality-and-size"></a>
 
-## Cardinality & Decoded Byte Sizing
+## Cardinality and decoded byte sizing
 
-`cardinality.rs` and `size.rs` call the **exact same `goose-ir::stats` derivations** used by `goose-optimizer`, preventing optimizer/planner cost drift. Crucially, `size.rs` models **decoded in-memory row width** (including `StringView` and vector overhead) rather than compressed Parquet file bytes, so broadcast thresholds and memory-budget checks match what operators will actually reserve in `MemoryPool`.
+The physical planner shares row-count estimates from `goose-ir` with the logical optimizer. It estimates decoded in-memory widths, including string views and vector overhead, for broadcast and memory decisions. `PhysicalCost` combines network, work and state estimates into a weighted score and breaks ties deterministically.
 
-## Recording Stage Execution Mode
+## Stage execution mode
 
-Finally, the physical plan stamps the requested `StageExecutionMode` (`auto`, `interactive`, or `batch`), which local queries ignore and distributed execution uses to decide whether exchanges pipeline directly or materialize for checkpoint replay and adaptive execution ([Ch. 11: Distributed Stages & Shuffle](./distributed.md#stage-execution-modes)).
+The [distributed coordinator](./distributed.md#stage-execution-modes) reads `StageExecutionMode` from the execution configuration. The auto, interactive and batch settings guide whether stages overlap or materialize exchanges for replay.
 
-## Code Entry Points & Further Reading
+## Code entry points
 
-- `crates/goose-exec/src/planner.rs` and `crates/goose-exec/src/planner/`: physical lowering and display.
-- `crates/goose-exec/src/planner/properties.rs`: distribution, `collapse_hash_exchange`, uniqueness, ordering, and filter lineage.
-- `crates/goose-exec/src/planner/aggregate.rs` and `build_side.rs`: `COUNT(DISTINCT)` and join build-side strategy selection.
-- `crates/goose-exec/src/planner/cardinality.rs` and `size.rs`: shared cardinality and decoded byte sizing.
-- Related engineering deep-dive: [Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL](../blog/2026/pure-sql-runtime-filter.md).
-- **Previous:** [← 5. Two-Pass Optimizer](./optimizer.md) · **Next:** [7. Morsel Execution Engine →](./execution.md)
+- `crates/goose-exec/src/planner.rs` starts planning and prepares the selected tree.
+- `planner/search.rs` manages the search budget, costs and memoized winners.
+- `planner/properties/distribution.rs` and `planner/properties/enforcer.rs` match layouts and construct exchanges and sorts.
+- `planner/aggregate.rs` and `planner/join/build_side.rs` choose aggregation and build strategies.
+- `planner/join/sorted.rs` and `engine/pipeline/sorted_join_source.rs` check sorted join eligibility and open the selected source.
+- `planner/cost/cardinality.rs` and `planner/cost/size.rs` estimate row counts and decoded sizes.
+
+Read more about [cross-stage runtime filters](../blog/2026/pure-sql-runtime-filter.md).
+
+[← 5. Two-Pass Optimizer](./optimizer.md) · [7. Morsel Execution Engine →](./execution.md)

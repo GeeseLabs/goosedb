@@ -34,7 +34,7 @@
 //!   (`0.50x`)
 //! - Disk spill slowdown (`Sort` `2.74x`, `HashAgg` `4.22x` at 4 MiB pool): `3_500` milli (`3.50x`)
 
-use super::prop_model::PhysicalCost;
+use super::PhysicalCost;
 
 /// Fixed-point denominator for [`CostProfile`] weights (`1_000 = 1.000x`).
 pub const COST_SCALE_MILLI: u64 = 1_000;

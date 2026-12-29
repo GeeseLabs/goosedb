@@ -39,6 +39,7 @@ use crate::operators::subquery_join;
 enum State {
     Empty,
     ContainsNull,
+
     /// Globally non-empty build with no NULL keys, while this worker's local partition is empty.
     NonEmptyNoKeys,
     Keys(Box<(Lookup, MemoryReservation)>),

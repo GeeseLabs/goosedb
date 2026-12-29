@@ -12,9 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Synchronous morsel-driven vectorized execution engine, per-query `MemoryPool` with external
-//! operator spill (`Sort`, radix `HashAgg`, Grace `HashJoin`), cost-based physical planner, and
-//! catalog-free distributed worker/shuffle execution (with zero dependency on `goose-io` or Tokio).
+//! Physical planning and vectorized execution for local and distributed queries.
+//!
+//! Start at [`PhysicalPlanner::plan`] to follow a logical query into a [`PhysicalPlan`].
+//! For a plan that already exists, follow its execution mode.
+//!
+//! - [`engine`] runs a local plan or a worker stage. [`execute_physical_plan`] collects batches and
+//!   [`execute_physical_plan_stream`] hands them to a consumer on demand.
+//! - [`distributed`] splits a plan at exchanges. [`Coordinator::execute_plan`] schedules the stages
+//!   and workers run each stage through the same engine.
+//!
+//! [`pool`] schedules drivers, [`memory_pool`] accounts for reservations and spill
+//! buffers, and [`metrics`] records the execution profile. [`expr_compile`] compiles
+//! expressions used by the operators.
 
 pub mod config;
 pub mod distributed;
@@ -23,20 +33,17 @@ pub mod error;
 pub mod expr_compile;
 pub(crate) mod expr_eval;
 pub mod filter_sample;
-pub mod flow;
 mod global;
 pub mod memory_pool;
 pub mod metrics;
-pub(crate) mod morsel;
 pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
 pub(crate) mod primitives;
-mod spill_arbiter;
-pub(crate) mod spill_buffer;
 #[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
+
 pub use config::ExecutionConfig;
 pub use config::ExecutionMode;
 pub use config::FastPath;
@@ -68,6 +75,8 @@ pub use error::ExecError;
 pub use global::ExecGlobalContext;
 pub use memory_pool::MemoryPool;
 pub use memory_pool::MemoryReservation;
+pub(crate) use memory_pool::spill_arbiter;
+pub(crate) use memory_pool::spill_buffer;
 pub use metrics::CardinalityProfile;
 pub use metrics::ExecutionProfile;
 pub use metrics::ExecutionProfileNode;
@@ -82,6 +91,7 @@ pub use metrics::SpeculationCounters;
 pub use metrics::StageExecutionSummary;
 pub use metrics::TopNCounters;
 pub use metrics::WorkerStageSample;
+pub use metrics::flow;
 pub use operators::hash_agg::HashAggMode;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

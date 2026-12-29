@@ -2796,6 +2796,64 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
 }
 
 #[test]
+fn window_preference_cache_respects_partial_exchange_size() {
+    let schema = fields(&["k", "v"]);
+    let source = Arc::new(Stats(schema.clone())) as Arc<dyn TableSource>;
+    let catalog = HashMap::from([("t".into(), source)]);
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+    let input = bind_test_plan(join(
+        L::TableScan(TableScanSpec::new("t", schema)),
+        values("j", &(0..100).collect::<Vec<_>>()),
+        JoinType::Inner,
+    ));
+    let window = |limit| {
+        let mut schema = input.schema();
+        let rank = goose_ir::WindowExpr {
+            func: goose_ir::WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![col_ref(schema.field(0))],
+            order_by: vec![SortExpr::new(col_ref(schema.field(1)), true, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        let field = rank.field("rn", &schema).unwrap().with_id(next_column_id());
+        schema.fields.push(field);
+        L::Window {
+            input: Box::new(input.clone()),
+            window_exprs: vec![rank],
+            partition_limit: Some(limit),
+            schema,
+        }
+    };
+    // Same join and partition key, different amounts of data left after local Top-K.
+    let branches = [window(1), window(100_000)];
+    let standalone = branches
+        .each_ref()
+        .map(|p| planner.plan(p).unwrap().display_tree());
+    assert_eq!(
+        standalone.each_ref().map(|tree| tree.contains("Broadcast")),
+        [true, false],
+        "{standalone:#?}"
+    );
+    for order in [[0, 1], [1, 0]] {
+        let union = L::Union {
+            inputs: order.map(|i| branches[i].clone()).into(),
+            schema: branches[0].schema(),
+        };
+        let PhysicalPlan::Union { inputs, .. } = planner.plan(&union).unwrap() else {
+            panic!("expected union");
+        };
+        for (branch, i) in inputs.iter().zip(order) {
+            assert_eq!(branch.display_tree(), standalone[i]);
+        }
+    }
+}
+
+#[test]
 fn window_partition_limit_pushes_partial_prefix_before_exchange() {
     let schema = fields(&["cat", "score"]);
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
@@ -2981,7 +3039,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             ScalarValue::Null(DataType::Int64),
             ScalarValue::Int64(5),
         ]],
-        schema: out_schema.clone(),
+        schema: out_schema,
     };
 
     let cfg = ExecutionConfig::default()
@@ -3002,26 +3060,29 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
 
     // Wrapping the same ROLLUP in a bounded ranking Window switches to single-pass
     // RollupPrunedPartial with zero SharedCte / Union and co-located Stage-6 Final+Window.
-    let win_schema = out_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)]));
-    let win = L::Window {
-        input: Box::new(agg.clone()),
-        window_exprs: vec![goose_ir::WindowExpr {
-            func: goose_ir::WindowFunc::Rank,
-            args: vec![],
-            partition_by: vec![col("k0")],
-            order_by: vec![SortExpr::new(col("total"), false, false)],
-            frame: None,
-            filter: None,
-            data_type: DataType::Int64,
-            ignore_nulls: false,
-        }],
-        partition_limit: Some(5),
-        schema: win_schema,
+    let ranked_plan = |input: L, key: &str, score: &str| {
+        let rank = Field::new("rk", DataType::Int64, false);
+        let win = L::Window {
+            schema: input.schema().merge(&Schema::new(vec![rank])),
+            input: Box::new(input),
+            window_exprs: vec![goose_ir::WindowExpr {
+                func: goose_ir::WindowFunc::Rank,
+                args: vec![],
+                partition_by: vec![col(key)],
+                order_by: vec![SortExpr::new(col(score), false, false)],
+                frame: None,
+                filter: None,
+                data_type: DataType::Int64,
+                ignore_nulls: false,
+            }],
+            partition_limit: Some(5),
+        };
+        PhysicalPlanner::new(&cfg, &catalog)
+            .plan(&bind_test_plan(win))
+            .unwrap()
+            .display_tree()
     };
-    let pruned_plan = PhysicalPlanner::new(&cfg, &catalog)
-        .plan(&bind_test_plan(win))
-        .unwrap();
-    let pruned_tree = pruned_plan.display_tree();
+    let pruned_tree = ranked_plan(agg.clone(), "k0", "total");
     assert!(
         !pruned_tree.contains("WithCtesExec")
             && !pruned_tree.contains("CteRefExec")
@@ -3034,55 +3095,34 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         "expected single-pass pruned partial rollup without SharedCte:\n{pruned_tree}"
     );
 
-    // If a Project between ROLLUP and Window computes a fallible non-window expression
-    // (e.g. `100 / total`), RollupPrunedPartial must NOT prune rows before that Project runs
-    // or a division-by-zero on a low-ranked row would be silently swallowed.
-    let proj_schema = out_schema.merge(&Schema::new(vec![Field::new(
-        "ratio",
-        DataType::Float64,
-        true,
-    )]));
-    let fallible_proj = L::Project {
-        input: Box::new(agg),
-        exprs: vec![
-            col("k0"),
-            col("k1"),
-            col("k2"),
-            col("k3"),
-            col("k4"),
-            col("gid"),
-            col("total"),
-            goose_ir::binary(
+    // Reorder and rename both keys. A fallible extra expression must still
+    // run for every group, even if its row ranks below the window limit.
+    for fallible in [false, true] {
+        let mut exprs = vec![col("total"), col("k0")];
+        let mut fields = vec![
+            Field::nullable("score", DataType::Int64),
+            Field::nullable("region", DataType::Int64),
+        ];
+        if fallible {
+            exprs.push(goose_ir::binary(
                 Expr::Literal(ScalarValue::Int64(100)),
                 goose_ir::BinaryOp::Div,
                 col("total"),
-            ),
-        ],
-        schema: proj_schema.clone(),
-    };
-    let fallible_win = L::Window {
-        input: Box::new(fallible_proj),
-        window_exprs: vec![goose_ir::WindowExpr {
-            func: goose_ir::WindowFunc::Rank,
-            args: vec![],
-            partition_by: vec![col("k0")],
-            order_by: vec![SortExpr::new(col("total"), false, false)],
-            frame: None,
-            filter: None,
-            data_type: DataType::Int64,
-            ignore_nulls: false,
-        }],
-        partition_limit: Some(5),
-        schema: proj_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
-    };
-    let fallible_tree = PhysicalPlanner::new(&cfg, &catalog)
-        .plan(&bind_test_plan(fallible_win))
-        .unwrap()
-        .display_tree();
-    assert!(
-        !fallible_tree.contains("HashAggExec (RollupPrunedPartial):"),
-        "fallible Project above ROLLUP must not fuse into RollupPrunedPartial:\n{fallible_tree}"
-    );
+            ));
+            fields.push(Field::nullable("ratio", DataType::Float64));
+        }
+        let project = L::Project {
+            input: Box::new(agg.clone()),
+            exprs,
+            schema: Schema::new(fields),
+        };
+        let tree = ranked_plan(project, "region", "score");
+        assert_eq!(
+            tree.contains("HashAggExec (RollupPrunedPartial):"),
+            !fallible,
+            "fallible={fallible}\n{tree}"
+        );
+    }
 }
 
 #[test]

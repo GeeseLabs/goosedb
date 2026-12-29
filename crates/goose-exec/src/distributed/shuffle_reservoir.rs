@@ -197,15 +197,18 @@ pub enum ShuffleTraceEvent {
         block_bytes: usize,
         ok: bool,
     },
+
     ConsumeHot {
         bytes: usize,
     },
+
     SetTopology {
         direct: bool,
     },
     AdmitConsumer {
         is_tunnel: bool,
     },
+
     WorkerKill {
         has_local_loss: bool,
     },
@@ -225,18 +228,23 @@ pub enum ShuffleTraceAction {
     Admitted,
     GateOpened,
     GateClosed,
+
     DispatchedLocal,
     DispatchedS3,
     Backpressure,
     LocalFailedFallback,
     Completed,
+
     TopologyUpdated,
     ConsumerAdmitted,
     ConsumerRejected,
+
     ReplayedLocal,
     RemoteZeroReplay,
+
     GcDeferred,
     GcClean,
+
     NoOp,
 }
 

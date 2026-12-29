@@ -262,16 +262,20 @@ fn write_lanes<T: Copy + Default + Send + Sync + 'static>(
 
 enum LaneOutBuf {
     Boolean(MutableBuffer<u64>),
+
     Int8(MutableBuffer<i8>),
     Int16(MutableBuffer<i16>),
     Int32(MutableBuffer<i32>),
     Int64(MutableBuffer<i64>),
+
     UInt8(MutableBuffer<u8>),
     UInt16(MutableBuffer<u16>),
     UInt32(MutableBuffer<u32>),
     UInt64(MutableBuffer<u64>),
+
     Float32(MutableBuffer<f32>),
     Float64(MutableBuffer<f64>),
+
     Date32(MutableBuffer<i32>),
     TimestampMicros(MutableBuffer<i64>),
     Decimal128 {

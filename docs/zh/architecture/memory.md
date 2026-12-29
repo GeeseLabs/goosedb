@@ -42,6 +42,6 @@ GooseDB 的核心纪律极其简单：**先预留再分配，把预留被拒当�
 
 ## 代码入口与导航
 
-- `crates/goose-exec/src/memory_pool.rs`、`spill_arbiter.rs`、`spill_buffer.rs`、`operators/hash_join/spill.rs`
+- `crates/goose-exec/src/memory_pool.rs`、`memory_pool/spill_arbiter.rs`、`memory_pool/spill_buffer.rs`、`operators/hash_join/spill.rs`
 - `crates/goose-vector/src/container_memory.rs`、`crates/goose-io/src/memory.rs`、`spill.rs`、`crates/goose-dataframe/src/allocator.rs`
 - **上一章：** [← 7. Morsel 执行引擎](./execution.md) · **下一章：** [9. 存储引擎、两级缓存与 I/O 调度 →](./storage.md)

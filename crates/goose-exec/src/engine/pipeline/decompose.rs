@@ -41,6 +41,7 @@ use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
 use crate::planner::LeftBuild;
 use crate::planner::PhysicalPlan;
+use crate::planner::SortedJoinPlan;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::filter_lineage;
 
@@ -50,39 +51,6 @@ pub fn decompose_pipeline<'plan>(
     runtime_filters: Vec<RuntimeFilter>,
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
     decompose_for_sink(plan, ctx, runtime_filters, None, false)
-}
-
-// Keep the spillable sweep for builds without a reliable in-memory bound.
-fn use_external_sweep(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
-    if plan.ie_join_plan().is_none() {
-        return false;
-    }
-    if plan.range_spec().is_none() {
-        return true;
-    }
-    let Some(pool) = ctx
-        .memory_pool
-        .as_ref()
-        .filter(|p| p.is_bounded() && ctx.spill_runtime.is_some())
-    else {
-        return false;
-    };
-    let PhysicalPlan::HashJoin { right, .. } = plan else {
-        unreachable!()
-    };
-    let schema = right.schema_ref();
-    // Allow one input copy during compaction and leave half the pool for the probe.
-    let width = schema
-        .nominal_row_bytes()
-        .saturating_add(size_of::<[u32; 2]>());
-    !plan_is_simple_single_stage(right)
-        || schema
-            .fields
-            .iter()
-            .any(|f| f.data_type.is_variable_width())
-        || plan_base_rows(right, ctx.catalog).is_none_or(|rows| {
-            rows.saturating_mul(width as u64) > (pool.available_bytes() / 4) as u64
-        })
 }
 
 pub(super) fn decompose_for_sink<'plan>(
@@ -96,6 +64,7 @@ pub(super) fn decompose_for_sink<'plan>(
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
     let mut rev_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> = Vec::new();
     let mut preserved_build = None;
+    let mut sorted_join = None;
     let mut crossed_mark = false;
     loop {
         // A reversed semi join materializes its own probe side. Keep incoming
@@ -103,12 +72,12 @@ pub(super) fn decompose_for_sink<'plan>(
         if runtime_filters.is_empty()
             && !crossed_mark
             && !ctx.require_merge_join_order
-            && plan.ie_join_plan().is_none()
             && let PhysicalPlan::HashJoin {
                 build_side: crate::planner::BuildSide::Left(build),
                 join_type,
                 ..
             } = plan
+            && plan.sorted_join_plan().is_none()
         {
             let path = match build {
                 LeftBuild::Witness(_) => FastPath::JoinWitness,
@@ -208,15 +177,18 @@ pub(super) fn decompose_for_sink<'plan>(
                 {
                     break;
                 }
-                let downstream_needs_order = rev_nodes
-                    .iter()
-                    .any(|n| matches!(n, PhysicalPlan::Limit { .. }))
-                    && plan.merge_join_delivered_ordering().is_some();
                 if runtime_filters.is_empty()
                     && !crossed_mark
-                    && (use_external_sweep(plan, ctx)
-                        || super::source::should_use_merge_join(plan, ctx, downstream_needs_order))
+                    && let Some(candidate) = plan.sorted_join_plan()
+                    && candidate.needs_source(
+                        plan,
+                        ctx,
+                        rev_nodes
+                            .iter()
+                            .any(|n| matches!(n, PhysicalPlan::Limit { .. })),
+                    )
                 {
+                    sorted_join = Some(candidate);
                     break;
                 }
                 rev_nodes.push(plan);
@@ -496,6 +468,7 @@ pub(super) fn decompose_for_sink<'plan>(
     assemble_pipeline(
         PipelineSpine {
             leaf: plan,
+            sorted_join,
             preserved_build,
             materialized: pre_materialized_source,
             grouped,
@@ -514,6 +487,9 @@ pub(super) fn decompose_for_sink<'plan>(
 /// A decomposed probe spine, leaf first, with every join build completed.
 struct PipelineSpine<'plan> {
     leaf: &'plan PhysicalPlan,
+    /// An eligible sorted join that ended the probe spine. The resource
+    /// decision is rechecked after builds, without re-deriving key orders.
+    sorted_join: Option<SortedJoinPlan>,
     preserved_build: Option<&'plan LeftBuild>,
     /// Rows already read from the leaf, or from a prefix that replaced it.
     materialized: Option<PipelineSource<'plan>>,
@@ -627,6 +603,7 @@ fn assemble_pipeline<'plan>(
 
     let PipelineSpine {
         leaf: plan,
+        sorted_join,
         preserved_build,
         materialized: mut pre_materialized_source,
         grouped,
@@ -791,6 +768,16 @@ fn assemble_pipeline<'plan>(
     clear_ordered_limit_after_unordered_join(&mut steps);
     let source = if let Some(source) = pre_materialized_source {
         source
+    } else if matches!(plan, PhysicalPlan::HashJoin { .. })
+        // An empty-input guard can also end the spine before join selection.
+        && let Some(candidate) = sorted_join.or_else(|| plan.sorted_join_plan())
+        && candidate.can_open(
+            plan,
+            ctx,
+            steps.iter().any(|s| matches!(s, StreamStep::Limit { .. })),
+        )
+    {
+        candidate.open(plan, ctx)?
     } else {
         build_pipeline_source(
             plan,

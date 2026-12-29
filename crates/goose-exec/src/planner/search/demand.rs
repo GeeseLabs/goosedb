@@ -16,7 +16,7 @@
 //!
 //! Computes the exact set of output slots required from every `(PlanId, ScopeId)`
 //! node—merging demands across all consumers of shared `WithCtes` definitions—so
-//! `PlanSizer` and [`super::search::PhysicalSearchEngine`] price
+//! `PlanSizer` and [`super::PhysicalSearchEngine`] price
 //! joins, exchanges, and broadcasts using true post-pruning row widths instead of
 //! inflated unpruned join schemas.
 

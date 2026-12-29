@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Run a physical plan across a cluster. Start with [`Coordinator::execute_plan`].
+//!
+//! `cluster/stage_dag` compiles and schedules stages. `cluster/worker/stage_exec.rs`
+//! enters the local engine on each worker. The `shuffle` and `partition_store`
+//! modules carry data between stages through [`transport`].
+
 pub mod cluster;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]

@@ -269,7 +269,7 @@ impl StageDag {
                     right.as_ref(),
                     PhysicalPlan::Exchange { .. } | PhysicalPlan::CteRef { .. }
                 ) || crate::planner::properties::delivered_distribution(right)
-                    == crate::planner::properties::Distribution::Single) =>
+                    == crate::planner::properties::PhysicalLayout::Single) =>
             {
                 let gate_stage = if matches!(
                     right.as_ref(),
@@ -305,7 +305,7 @@ impl StageDag {
                     } else {
                         let left_part =
                             match crate::planner::properties::delivered_distribution(left) {
-                                crate::planner::properties::Distribution::Single => {
+                                crate::planner::properties::PhysicalLayout::Single => {
                                     Partitioning::Single
                                 }
                                 _ => crate::planner::hash_partitioning(left)

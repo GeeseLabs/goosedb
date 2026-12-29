@@ -35,7 +35,15 @@ source: /architecture/execution
 
 ## 代码入口与延伸阅读
 
-- `crates/goose-exec/src/morsel.rs`、`pool.rs`、`engine.rs`、`operators/`（`hash_agg/`、`hash_join/`、`window/`、`sort/`）
+本地查询和 Worker 都会进入 `crates/goose-exec/src/engine.rs` 的 `execute_node_stream`。从这里沿着一批数据的处理顺序读下去。
+
+| `crates/goose-exec/src/` 下的文件 | 读这段代码能了解什么 |
+| --- | --- |
+| `engine/pipeline/decompose.rs` | 哪些算子可以串成一条流水线，在哪里切分。 |
+| `engine/steps.rs`、`engine/pipeline.rs` | 数据从哪里来，经过哪些变换，每个 Driver 如何写入结果。 |
+| `engine/pipeline/stage.rs`、`pool.rs`、`pool/morsel.rs` | 如何启动 Driver、分配扫描任务和调度执行。 |
+| `operators/`、`primitives/` | 算子如何维护状态，向量内核如何处理每批数据。 |
+
 - `crates/goose-ir/src/wfq.rs`、`crates/goose-vector/src/source.rs`、`runtime_filter/`
 - 工程博客：[单机性能（上）：SF100 121 条查询对标](../blog/2026/single-node-performance.md) · [16 核只跑满 1 核：到底谁在占着 CPU？](../blog/2026/thread-heat.md)
 - **上一章：** [← 6. 物理规划](./physical-plan.md) · **下一章：** [8. 内存预算与外部落盘 →](./memory.md)

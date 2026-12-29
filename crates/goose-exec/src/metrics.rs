@@ -12,6 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Operator counters, execution profiles and optional dataflow samples.
+//! [`ExecutionProfile`] combines local measurements with worker stage metrics.
+
+pub(crate) mod analysis_tree;
+pub(crate) mod cardinality;
+pub mod flow;
+pub mod shuffle;
+pub mod tails;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -19,6 +27,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+pub use cardinality::CardinalityProfile;
+pub use cardinality::CardinalitySummary;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 
@@ -499,36 +509,49 @@ pub enum ProfileHashAggMode {
     Single,
     Partial,
     Final,
+
     CascadingRollup,
 }
 
+/// Profile entries use declaration order for their archived tags.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ProfileOperatorKind {
     Scan { table_name: String },
     Filter,
     Project,
+
     HashJoin,
     AsofJoin,
+
     HashAgg(ProfileHashAggMode),
     Distinct { partial: bool },
+
     Sort,
     TopN,
     Limit,
+
     Window,
     Expand,
     Unnest,
+
     Union,
     Intersect,
     Except,
+
     ExchangeSource { exchange_id: u64 },
     ShuffleExchange,
     RuntimeFilter,
+
     MaterializeCte { id: Option<u64> },
     CteScan { id: Option<u64> },
+
     Sink,
+
     Values,
     EmptyRelation,
+
     Other,
+
     SortMergeJoin,
 }
 
@@ -850,10 +873,3 @@ impl ExecutionProfile {
             .max(self.stage_metric(|n| n.metrics.spill_files))
     }
 }
-
-pub(crate) mod analysis_tree;
-pub(crate) mod cardinality;
-pub mod shuffle;
-pub mod tails;
-pub use cardinality::CardinalityProfile;
-pub use cardinality::CardinalitySummary;

@@ -586,9 +586,11 @@ fn shrink_to_tables<K: GroupKeyStore>(
 /// lock-free radix scatter when distinct groups exceed the operator's L2 byte threshold.
 pub enum DriverAggState {
     Global { accs: ColumnarAccs, has_rows: bool },
+
     I64(AdaptiveState<I64KeyStore>),
     Utf8(AdaptiveState<Utf8KeyStore>),
     Row(AdaptiveState<RowKeyStore>),
+
     Perfect(Box<super::perfect::PerfectAggState>),
     Radix(Box<shared::DriverRadixStage>),
 }

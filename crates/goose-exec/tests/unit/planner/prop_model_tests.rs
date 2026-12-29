@@ -32,11 +32,12 @@ use goose_exec::test_utils::planner::OrderKeyProp;
 use goose_exec::test_utils::planner::OrderReq;
 use goose_exec::test_utils::planner::PropKey;
 use goose_exec::test_utils::planner::RequiredProps;
-use goose_exec::test_utils::planner::prop_model::CteDeliveredMap;
-use goose_exec::test_utils::planner::prop_model::apply_enforcer;
-use goose_exec::test_utils::planner::prop_model::derive_delivered;
-use goose_exec::test_utils::planner::prop_model::order_satisfies;
-use goose_exec::test_utils::planner::prop_model::plan_enforcer;
+use goose_exec::test_utils::planner::properties::CteDeliveredMap;
+use goose_exec::test_utils::planner::properties::OutputLayout;
+use goose_exec::test_utils::planner::properties::apply_enforcer;
+use goose_exec::test_utils::planner::properties::derive_delivered;
+use goose_exec::test_utils::planner::properties::order_satisfies;
+use goose_exec::test_utils::planner::properties::plan_enforcer;
 use goose_exec::test_utils::planner::trace::format_logical_facts;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
@@ -78,6 +79,9 @@ fn prop_key_distinguishes_column_ids_and_bit_exact_float_exprs() {
     assert_eq!(kb, PropKey::Column(id_b));
     assert_ne!(ka, kb);
     assert_eq!(ka.format_with_schema(&schema), format!("k{id_a}"));
+    let ambiguous = Schema::new(vec![f_a.clone(), f_a.clone()]);
+    assert_eq!(ka.to_slot(&ambiguous), None);
+    assert_eq!(ka.to_expr(&ambiguous), None);
 
     let pos_zero = PropKey::Expr(CanonicalExpr::new(Expr::Literal(ScalarValue::Float64(0.0))));
     let neg_zero = PropKey::Expr(CanonicalExpr::new(Expr::Literal(ScalarValue::Float64(
@@ -401,6 +405,59 @@ fn derive_delivered_tracks_project_window_exchange_and_cte_ref() {
         &Schema::new(vec![f_renamed]),
         None,
     ));
+}
+
+#[test]
+fn layout_property_hash_matching_agrees_across_search_and_execution() {
+    // With direct columns and no logical proofs, both layers must agree.
+    // Repeated names force lookup by ColumnId, and repeated positions count
+    // for exact hash placement even when they do not affect co-location.
+    let schema = Schema::new(vec![
+        bound_field("k", DataType::Int64).0,
+        bound_field("k", DataType::Int64).0,
+    ]);
+    let scan = scan_with_schema("t", schema.clone());
+    let keys = [&[0][..], &[1], &[0, 1], &[1, 0], &[0, 0], &[0, 1, 0]];
+    let exprs = |slots: &[usize]| slots.iter().map(|&i| col_ref(schema.field(i))).collect();
+    for actual in keys {
+        let input = PhysicalPlan::Exchange {
+            input: Box::new(scan.clone()),
+            partitioning: Partitioning::Hash(exprs(actual), 4),
+        };
+        let delivered = derive_delivered(&input, 4, &CteDeliveredMap::new(), None);
+        for required in keys {
+            for (workers, subset) in [(4, true), (4, false), (3, true), (3, false)] {
+                let matches = workers == 4
+                    && if subset {
+                        actual.iter().all(|i| required.contains(i))
+                    } else {
+                        actual == required
+                    };
+                let props = required
+                    .iter()
+                    .map(|&i| PropKey::Column(schema.field(i).column_id()))
+                    .collect();
+                let req = if subset {
+                    RequiredProps::hash_subset(props, workers)
+                } else {
+                    RequiredProps::hash_exact(props, workers)
+                };
+                let layout = OutputLayout::partition(
+                    Partitioning::Hash(exprs(required), workers),
+                    workers,
+                    subset,
+                );
+                let action = plan_enforcer(&input, &delivered, &req, None, true);
+                assert_eq!(action.is_none(), matches, "{actual:?} -> {req}");
+                assert_eq!(action.is_rejected(), !matches, "{actual:?} -> {req}");
+                assert_eq!(
+                    layout.needs_exchange(&input),
+                    !matches,
+                    "{actual:?} -> {req}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

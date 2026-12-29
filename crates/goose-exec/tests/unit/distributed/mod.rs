@@ -184,7 +184,7 @@ pub(crate) mod cluster {
         pub(crate) use super::StageExchanges;
         pub(crate) use crate::operators::hash_agg::HashAggMode;
         pub(crate) use crate::planner::PhysicalPlan as P;
-        pub(crate) use crate::planner::properties::Distribution;
+        pub(crate) use crate::planner::properties::PhysicalLayout;
         #[path = "cluster_stage_layout_algebra_tests.rs"]
         mod algebra_tests;
         #[path = "cluster_stage_layout_tests.rs"]

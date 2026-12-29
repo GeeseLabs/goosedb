@@ -196,7 +196,6 @@ fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool
 
 #[derive(Clone, Debug)]
 pub enum AggSlot {
-    Extended(Box<extended::ExtendedAgg>),
     Count(u64),
     CountDistinct(SeenSet<ScalarValue>),
     Distinct {
@@ -210,16 +209,7 @@ pub enum AggSlot {
         inner: Box<AggSlot>,
         has_extra: bool,
     },
-    DecimalAvg(DecimalAverage),
-    DecimalSum {
-        sum: WideDecimal,
-        seen: bool,
-    },
-    Stddev {
-        n: u64,
-        mean: f64,
-        m2: f64,
-    },
+
     SumU64 {
         sum: u128,
         has_val: bool,
@@ -232,6 +222,11 @@ pub enum AggSlot {
         sum: f64,
         has_val: bool,
     },
+    DecimalSum {
+        sum: WideDecimal,
+        seen: bool,
+    },
+
     IntAvg {
         sum: i128,
         count: u64,
@@ -240,11 +235,20 @@ pub enum AggSlot {
         sum: f64,
         count: u64,
     },
+    DecimalAvg(DecimalAverage),
+    Stddev {
+        n: u64,
+        mean: f64,
+        m2: f64,
+    },
+
     MinMaxScalar {
         val: Option<ScalarValue>,
         is_min: bool,
         dt: DataType,
     },
+
+    Extended(Box<extended::ExtendedAgg>),
 }
 
 impl AggSlot {

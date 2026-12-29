@@ -29,7 +29,8 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 use crate::planner::hash_or_single_partitioning;
-use crate::planner::properties::Required;
+use crate::planner::properties::OutputLayout;
+use crate::planner::properties::exchange;
 
 /// Below this many keys or pairs, merging local distinct sets is cheaper
 /// than a second aggregation pass.
@@ -178,9 +179,9 @@ pub(super) fn plan_pair_distinct(
         // Partition by the outer groups. Both the final pair deduplication
         // and the subsequent aggregation can then finish on the same worker.
         let dist = hash_or_single_partitioning(&bound[..groups.len()], positions, workers);
-        let requirement = Required::partition(dist, workers, true);
-        if requirement.needs_exchange(&pairs) {
-            pairs = aggregate(requirement.enforce(pairs), bound.clone());
+        let requirement = OutputLayout::partition(dist, workers, true);
+        if let Some(part) = requirement.required_exchange(&pairs) {
+            pairs = aggregate(exchange(pairs, part), bound.clone());
         }
     }
     let key_col = bound[groups.len()].clone();
@@ -649,7 +650,7 @@ pub(super) fn plan_distributed_distinct(
             .iter()
             .map(col_ref)
             .collect();
-        let stage2_input = Required::partition(
+        let stage2_input = OutputLayout::partition(
             Partitioning::Hash(stage2_keys.clone(), num_workers),
             num_workers,
             true,
@@ -770,7 +771,7 @@ pub(super) fn plan_distributed_distinct(
             .collect();
         let stage3_part = hash_or_single_partitioning(&stage3_final_keys, positions, num_workers);
         let stage3_input =
-            Required::partition(stage3_part, num_workers, true).enforce(stage3_partial);
+            OutputLayout::partition(stage3_part, num_workers, true).enforce(stage3_partial);
         PhysicalPlan::HashAgg {
             input: Box::new(stage3_input),
             group_exprs: stage3_final_keys,

@@ -59,19 +59,16 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 pub enum PipelineSource<'plan> {
-    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
-    Grace {
-        source: Box<crate::operators::hash_join::spill::GraceSource>,
-        profile: Box<ExecutionProfileNode>,
-    },
     Table {
         scan_table: String,
         scan_pass: Option<goose_vector::ScanPass>,
         rf_meta: RfMeta,
+
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,
         output_schema: Arc<Schema>,
         infallible_filters: bool,
+
         metrics: Arc<OperatorMetrics>,
         name: String,
         /// The global TopN reading this scan, when splits can be ordered and skipped.
@@ -84,15 +81,24 @@ pub enum PipelineSource<'plan> {
         metrics: Arc<OperatorMetrics>,
         name: String,
     },
+
+    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
+
     Materialized {
         profile_kind: Kind,
         rf_meta: RfMeta,
+
         batches: BatchStream,
         schema: Schema,
+
         metrics: Arc<OperatorMetrics>,
         preserved_metrics: Option<Box<MetricsSnapshot>>,
         name: String,
         children_profiles: Vec<ExecutionProfileNode>,
+    },
+    Grace {
+        source: Box<crate::operators::hash_join::spill::GraceSource>,
+        profile: Box<ExecutionProfileNode>,
     },
 }
 
@@ -113,13 +119,6 @@ impl PipelineSource<'_> {
 }
 
 pub enum StreamStep {
-    UniqueGroup {
-        agg: Arc<HashAggExec>,
-        kind: Kind,
-        name: String,
-    },
-    Expand(ExpandOp),
-    Unnest(Box<UnnestOp>),
     RuntimeFilter {
         filters: Arc<Vec<RuntimeFilter>>,
         col_slots: Vec<Option<usize>>,
@@ -135,29 +134,44 @@ pub enum StreamStep {
         name: String,
     },
     FusedFilterProject(Box<crate::primitives::fused_filter_project::FusedFilterProjectOp>),
+
+    Expand(ExpandOp),
+    Unnest(Box<UnnestOp>),
+
     HashJoinProbe {
         table: Arc<HashJoinTable>,
         probe_keys: JoinKeys,
         residual_filter: Option<Expr>,
+
         probe_schema: Schema,
         output_schema: Arc<Schema>,
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
+
         batch_size: usize,
         early_stop: bool,
+
         name: String,
         right_profile: ExecutionProfileNode,
     },
     NotIn(Box<super::subquery_join::NotInMembership>),
-    SetOpDedup(Box<super::set_op_dedup::SetOpDedup>),
     CandidateJoin(Box<super::witness::CandidateJoin>),
     ElidedJoinProject {
         _filter_charge: MemoryReservation,
         left_indices: Option<Vec<usize>>,
         output_schema: Arc<Schema>,
+
         metrics: Arc<OperatorMetrics>,
         name: String,
         right_profile: ExecutionProfileNode,
     },
+
+    UniqueGroup {
+        agg: Arc<HashAggExec>,
+        kind: Kind,
+        name: String,
+    },
+    SetOpDedup(Box<super::set_op_dedup::SetOpDedup>),
+
     RowNumbers {
         next: std::sync::atomic::AtomicU64,
         schema: Arc<Schema>,
@@ -173,18 +187,22 @@ pub enum StreamStep {
 impl StreamStep {
     fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
         match self {
-            Self::UniqueGroup { agg, .. } => ("UniqueGroup", &agg.metrics),
-            Self::Expand(op) => ("Expand", &op.metrics),
-            Self::Unnest(op) => ("Unnest", &op.metrics),
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
             Self::FusedFilterProject(op) => ("FusedFilterProject", op.metrics()),
+
+            Self::Expand(op) => ("Expand", &op.metrics),
+            Self::Unnest(op) => ("Unnest", &op.metrics),
+
             Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
             Self::NotIn(join) => ("NotIn", &join.metrics),
-            Self::SetOpDedup(op) => ("SetOpDedup", &op.join_metrics),
             Self::CandidateJoin(join) => ("CandidateJoin", &join.metrics),
             Self::ElidedJoinProject { metrics, .. } => ("ElidedJoinProject", metrics),
+
+            Self::UniqueGroup { agg, .. } => ("UniqueGroup", &agg.metrics),
+            Self::SetOpDedup(op) => ("SetOpDedup", &op.join_metrics),
+
             Self::RowNumbers { metrics, .. } => ("RowNumbers", metrics),
             Self::Limit { op, .. } => ("Limit", &op.metrics),
         }
@@ -197,7 +215,6 @@ pub(super) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryRe
 
 pub enum DriverSink<'a> {
     Branch(&'a ForwardBatch<'a>, usize),
-
     Stream(DriverShuffleWriter<'a>),
     Pull(&'a PhysicalPullSink),
     GracePull(
@@ -205,16 +222,18 @@ pub enum DriverSink<'a> {
         Option<SpillableBatchBuffer>,
         Arc<OperatorMetrics>,
     ),
-    Witness(&'a super::witness::CandidateIndex),
+
     Collect(SpillableBatchBuffer),
     WindowInput(
         SpillableBatchBuffer,
         Arc<OperatorMetrics>,
         Option<crate::operators::window::RankPrefixState>,
     ),
+
     HashAgg(AggregateSink),
-    FusedPrimitives(crate::primitives::pipeline::FusedAggSink),
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
+    FusedPrimitives(crate::primitives::pipeline::FusedAggSink),
+
     TopN(LocalTopNState, Arc<OperatorMetrics>),
     Sort(LocalSortState),
     SpillableSort(
@@ -222,18 +241,24 @@ pub enum DriverSink<'a> {
         Arc<Mutex<LocalSortState>>,
         Arc<OperatorMetrics>,
     ),
+
+    Witness(&'a super::witness::CandidateIndex),
     GraceBuild(Arc<crate::operators::hash_join::spill::GraceBuildCollector>),
     GracePartition(Arc<crate::operators::hash_join::spill::GracePartitionWriters>),
+
     TableSink(Box<dyn SinkDriverWriter>, Arc<OperatorMetrics>),
     SharedTableSink(Arc<Mutex<Box<dyn SinkDriverWriter>>>, Arc<OperatorMetrics>),
 }
 
 pub enum GlobalSinkResult {
     Batches(BatchStream),
+
     AggStates(Vec<(DriverAggState, MemoryReservation)>),
     FusedPrimitives(Vec<crate::primitives::pipeline::FusedDriverOutcome>),
+
     TopNStates(Vec<LocalTopNState>),
     SortStates(Vec<LocalSortState>),
+
     SinkOutcomes(Vec<Vec<u8>>),
 }
 

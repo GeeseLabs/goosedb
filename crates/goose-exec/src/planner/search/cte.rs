@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unified CTE physical optimization (`PHY-6d`).
+//! Search materialized CTE layouts together with their consumers.
 //!
-//! Replaces the legacy pre-search CTE heuristic bypass with bounded coordinate
-//! search inside [`PhysicalSearchEngine`]:
 //! - For every materialized CTE `i`, generates at most 5 candidates: `Natural` (materialize first,
 //!   let consumers filter/project/shuffle), optional `Broadcast` (when every consumer is a
 //!   broadcast-legal join right build), and up to 3 `Hash(slots)` candidates from consumer key
@@ -36,29 +34,29 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::memo::ScopeId;
 
-use super::PhysicalCteDef;
-use super::PhysicalPlan;
-use super::hash_partitioning;
-use super::prop_model::DeliveredDist;
-use super::prop_model::DeliveredProps;
-use super::prop_model::EnforceAction;
-use super::prop_model::PhysicalCost;
-use super::prop_model::PropKey;
-use super::prop_model::RequiredProps;
-use super::prop_model::derive_delivered;
-use super::properties;
-use super::search::CteBinding;
-use super::search::CteEnvId;
-use super::search::NodeSearchReq;
-use super::search::PhysWinner;
-use super::search::PhysicalSearchEngine;
-use super::search::RawCandidate;
-use super::size;
+use super::CteBinding;
+use super::CteEnvId;
+use super::HashPreference;
+use super::NodeSearchReq;
+use super::PhysWinner;
+use super::PhysicalSearchEngine;
+use super::RawCandidate;
 use super::trace::CandidateStatus;
 use super::trace::PhysicalCandidateTrace;
 use crate::config::JoinDistribution;
 use crate::error::ExecError;
 use crate::operators::hash_join::emits_build_after_probe;
+use crate::planner::PhysicalCost;
+use crate::planner::PhysicalCteDef;
+use crate::planner::PhysicalPlan;
+use crate::planner::hash_partitioning;
+use crate::planner::properties;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::EnforceAction;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::derive_delivered;
+use crate::planner::size;
 
 /// Maximum number of `Hash(slots)` candidates explored per CTE definition.
 /// Together with `Natural` and optional `Broadcast`, keeps `|C(cte_i)| <= 5`.
@@ -91,7 +89,7 @@ struct EvaluatedCteCandidate {
     total_cost: PhysicalCost,
 }
 
-pub(super) fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitioning> {
+fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitioning> {
     match plan {
         PhysicalPlan::Exchange {
             partitioning: Partitioning::Broadcast,
@@ -105,7 +103,7 @@ pub(super) fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitio
 ///
 /// Materialized `CteRefExec` only preserves runtime `Hash` or `Broadcast`
 /// partitioning — never `Single` (on `workers > 1`) or cross-driver row order.
-pub(super) fn build_cte_binding(
+fn build_cte_binding(
     plan: &PhysicalPlan,
     def_delivered: DeliveredProps,
     workers: usize,
@@ -249,7 +247,7 @@ impl PhysicalSearchEngine<'_, '_> {
                         ) {
                             def_winner.cost
                         } else {
-                            let b_work = super::cost_profile::CostProfile::scale_milli(
+                            let b_work = crate::planner::cost_profile::CostProfile::scale_milli(
                                 cte_est.broadcast_bytes,
                                 self.planner_ref()
                                     .config
@@ -299,17 +297,17 @@ impl PhysicalSearchEngine<'_, '_> {
                         if keys.is_empty() {
                             continue;
                         }
-                        let prop_keys: Vec<PropKey> = keys
-                            .iter()
-                            .map(|k| PropKey::from_expr(k, &cte_schema))
-                            .collect();
-                        let hash_req = RequiredProps::hash_subset(prop_keys, self.workers());
+                        let hash_req = RequiredProps::grouped(&keys, &cte_schema, workers);
 
                         // First try soft-pref natural alignment (zero extra exchange when the
                         // CTE definition can natively deliver `Hash(slots)`).
                         let saved_trace = self.take_trace();
-                        let soft_res =
-                            self.plan_soft_pref_winner(&cte.plan, active_scope, active_env, &keys);
+                        let soft_res = self.plan_soft_pref_winner(
+                            &cte.plan,
+                            active_scope,
+                            active_env,
+                            HashPreference::new(&keys),
+                        );
                         self.restore_trace(saved_trace);
                         let soft_winner = soft_res?;
                         let soft_plan = (*soft_winner.plan).clone();

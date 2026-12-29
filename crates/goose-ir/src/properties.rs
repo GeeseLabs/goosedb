@@ -61,6 +61,7 @@ pub use slot::equal_key_slots;
 pub use slot::equal_slots;
 pub use slot::expression_constant;
 pub use slot::is_substitutable_eq_type;
+pub use slot::physical_cte_replay_slots;
 pub use slot::projected_slots;
 pub use slot::resolved_col_ref;
 pub use slot::singleton_aggregate_expr;

@@ -29,7 +29,8 @@ use crate::config::JoinDistribution;
 use crate::error::ExecError;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
-use crate::planner::properties::Required;
+use crate::planner::properties::OutputLayout;
+use crate::planner::properties::remap_columns;
 use crate::planner::search;
 use crate::planner::size;
 
@@ -591,14 +592,7 @@ pub(super) fn flip_join(
         }
     };
     let rename = |e: &Expr, from: &Schema, to: &Schema| {
-        goose_ir::transform_expr_up_opt(e.clone(), &mut |node| {
-            if matches!(node, Expr::Column { .. }) {
-                let i = goose_ir::properties::column_slot(&node, from)?;
-                return Some(goose_ir::Transformed::yes(goose_ir::col_ref(to.field(i))));
-            }
-            Some(goose_ir::Transformed::no(node))
-        })
-        .map(|v| v.data)
+        remap_columns(e.clone(), from, |i| to.fields.get(i).map(goose_ir::col_ref))
     };
     let on = on
         .iter()
@@ -659,8 +653,9 @@ pub(super) fn flip_join(
     }
     // Committed co-partitioned inputs already give each build row a single owner.
     let build = match broadcast_workers {
-        Some(workers) => Required::partition(Partitioning::Broadcast, workers, false)
-            .enforce_distribution(renamed_left),
+        Some(workers) => {
+            OutputLayout::partition(Partitioning::Broadcast, workers, false).enforce(renamed_left)
+        }
         None => renamed_left,
     };
     // A pruned join keeps only the columns its restoring projection reads.

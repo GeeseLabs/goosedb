@@ -28,15 +28,15 @@ use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
 use crate::planner::PhysicalPlan as P;
-use crate::planner::properties::Distribution;
 use crate::planner::properties::JoinAlignment;
+use crate::planner::properties::PhysicalLayout;
 use crate::planner::properties::distribution_from_children;
 use crate::planner::properties::input_layout_requirement;
 
 /// Layouts of the exchange outputs selected by this execution. An inlined
 /// producer has no entry: its operators are visited in the consuming fragment.
 pub struct Layouts {
-    sources: Mutex<HashMap<u64, (Option<goose_ir::Schema>, Distribution)>>,
+    sources: Mutex<HashMap<u64, (Option<goose_ir::Schema>, PhysicalLayout)>>,
     observer: Option<crate::config::DispatchObserver>,
     execution: u64,
     tcp_width: std::sync::OnceLock<usize>,
@@ -67,16 +67,16 @@ impl Layouts {
     pub fn promoted(&self, id: u64) {
         self.sources
             .lock()
-            .insert(id, (None, Distribution::Broadcast));
+            .insert(id, (None, PhysicalLayout::Broadcast));
     }
 
     pub fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
         let schema = plan.schema();
-        let mut layout = Distribution::from_partition(part, &schema);
+        let mut layout = PhysicalLayout::from_partition(part, &schema);
         // The TCP shuffle assigns buckets to this attempt's roster, even when
         // a restart reused a plan compiled for a different number of workers.
         // Leave static verification of the original plan unchanged.
-        if let Distribution::Hash(_, width) = &mut layout
+        if let PhysicalLayout::Hash { workers: width, .. } = &mut layout
             && let Some(&workers) = self.tcp_width.get()
         {
             *width = workers;
@@ -89,7 +89,7 @@ impl Layouts {
         plan: &mut P,
         pipeline: &mut Option<PipelineEdge>,
         env: &TcpExecEnv<'_>,
-    ) -> Result<Distribution, DistributedError> {
+    ) -> Result<PhysicalLayout, DistributedError> {
         let workers = *self.tcp_width.get_or_init(|| env.worker_addrs.len());
         self.check_fragment(
             plan,
@@ -120,9 +120,9 @@ impl Layouts {
         workers: usize,
         state: &StageExchanges<'_>,
         run: &mut impl FnMut(&P, u64, Partitioning, bool) -> Result<(), DistributedError>,
-    ) -> Result<Distribution, DistributedError> {
+    ) -> Result<PhysicalLayout, DistributedError> {
         if workers == 1 || FragmentSources::inspect(plan, state).single {
-            return Ok(Distribution::Single);
+            return Ok(PhysicalLayout::Single);
         }
         let mut repair =
             |input: &mut P, partition: Partitioning, operator, replicated, track_null_key| {
@@ -157,7 +157,7 @@ impl Layouts {
                 Ok(())
             };
         let (layout, _) = self.walk(plan, workers, &mut repair)?;
-        if layout == Distribution::Broadcast {
+        if layout == PhysicalLayout::Broadcast {
             repair(
                 plan,
                 Partitioning::RoundRobin(workers),
@@ -165,7 +165,7 @@ impl Layouts {
                 true,
                 false,
             )?;
-            return Ok(Distribution::Any);
+            return Ok(PhysicalLayout::Any);
         }
         Ok(layout)
     }
@@ -182,7 +182,7 @@ impl Layouts {
             bool,
             bool,
         ) -> Result<(), DistributedError>,
-    ) -> Result<(Distribution, bool), DistributedError> {
+    ) -> Result<(PhysicalLayout, bool), DistributedError> {
         if let P::ExchangeSource {
             exchange_id,
             schema,
@@ -204,7 +204,7 @@ impl Layouts {
             return Ok((dist, false));
         }
         if matches!(plan, P::OrderedProducer { .. }) {
-            return Ok((Distribution::Single, false));
+            return Ok((PhysicalLayout::Single, false));
         }
         if matches!(
             plan,
@@ -213,7 +213,7 @@ impl Layouts {
                 ..
             }
         ) {
-            return Ok((Distribution::Any, true));
+            return Ok((PhysicalLayout::Any, true));
         }
         // Prefix-pruned partial rollup prunes levels `0..spec.complete_levels`
         // locally in-place, so its Expand input must be hash-partitioned by the
@@ -256,11 +256,11 @@ impl Layouts {
                     expand_in,
                     req_part,
                     "RollupPrunedPartial",
-                    in_dist == Distribution::Broadcast,
+                    in_dist == PhysicalLayout::Broadcast,
                     false,
                 )?;
             }
-            return Ok((Distribution::Any, empty_safe));
+            return Ok((PhysicalLayout::Any, empty_safe));
         }
         let mut children = Vec::new();
         let mut child_empty = Vec::new();
@@ -274,7 +274,7 @@ impl Layouts {
             }
         });
         status?;
-        let mut enforce = |children: &mut [Distribution],
+        let mut enforce = |children: &mut [PhysicalLayout],
                            idx: usize,
                            input: &mut P,
                            part: Partitioning,
@@ -284,10 +284,10 @@ impl Layouts {
                 input,
                 part.clone(),
                 operator,
-                children[idx] == Distribution::Broadcast,
+                children[idx] == PhysicalLayout::Broadcast,
                 track_null_key,
             )?;
-            children[idx] = Distribution::from_partition(&part, &input.schema_ref());
+            children[idx] = PhysicalLayout::from_partition(&part, &input.schema_ref());
             Ok::<_, DistributedError>(())
         };
         let unary = input_layout_requirement(plan, workers);
@@ -299,12 +299,14 @@ impl Layouts {
             }
         } else {
             match &mut *plan {
-                P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
-                    return Ok((Distribution::Broadcast, child_empty[0]));
+                P::Filter { .. } | P::Project { .. }
+                    if children[0] == PhysicalLayout::Broadcast =>
+                {
+                    return Ok((PhysicalLayout::Broadcast, child_empty[0]));
                 }
                 P::Union { inputs, .. } => {
                     for (i, input) in inputs.iter_mut().enumerate() {
-                        if children[i] == Distribution::Broadcast {
+                        if children[i] == PhysicalLayout::Broadcast {
                             enforce(
                                 &mut children,
                                 i,
@@ -376,19 +378,19 @@ impl Layouts {
                     let r = &children[1];
                     let empty_join_safe = match (child_empty[0], child_empty[1]) {
                         (true, true) => true,
-                        (true, false) => *r != Distribution::Broadcast || broadcast_right,
-                        (false, true) => *l != Distribution::Broadcast || empty_build_emits_zero,
+                        (true, false) => *r != PhysicalLayout::Broadcast || broadcast_right,
+                        (false, true) => *l != PhysicalLayout::Broadcast || empty_build_emits_zero,
                         (false, false) => false,
                     };
-                    let broadcast = (*r == Distribution::Broadcast
-                        && *l != Distribution::Broadcast
+                    let broadcast = (*r == PhysicalLayout::Broadcast
+                        && *l != PhysicalLayout::Broadcast
                         && broadcast_right)
-                        || (*l == Distribution::Broadcast
-                            && *r != Distribution::Broadcast
+                        || (*l == PhysicalLayout::Broadcast
+                            && *r != PhysicalLayout::Broadcast
                             && broadcast_left);
                     if !(empty_join_safe
                         || broadcast
-                        || l == &Distribution::Single && r == &Distribution::Single)
+                        || l == &PhysicalLayout::Single && r == &PhysicalLayout::Single)
                     {
                         let jt = if exact_key_types {
                             JoinType::LeftMarkIn
@@ -431,7 +433,7 @@ impl Layouts {
                         }
                     }
                 }
-                p if p.unary_input().is_some() && children[0] == Distribution::Broadcast => {
+                p if p.unary_input().is_some() && children[0] == PhysicalLayout::Broadcast => {
                     enforce(
                         &mut children,
                         0,

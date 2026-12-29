@@ -25,25 +25,25 @@ use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 
-use super::PhysicalPlan as P;
-use super::PhysicalPlan;
-use super::prop_model::CteDeliveredMap;
-use super::prop_model::DeliveredDist;
-use super::prop_model::DeliveredProps;
-use super::prop_model::DistributionReq;
-use super::prop_model::OrderKeyProp;
-use super::prop_model::OrderReq;
-use super::prop_model::PropKey;
-use super::prop_model::derive_delivered_from_children;
-use super::prop_model::order_satisfies;
-use super::prop_model::remap_delivered_by_position;
-use super::properties::Distribution;
-use super::properties::JoinAlignment;
-use super::properties::distribution_from_children;
-use super::properties::input_layout_requirement;
 use crate::expr_compile::ExprCompiler;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
+use crate::planner::PhysicalPlan as P;
+use crate::planner::PhysicalPlan;
+use crate::planner::properties::CteDeliveredMap;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::JoinAlignment;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::OrderReq;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::PropKey;
+use crate::planner::properties::derive_delivered_from_children;
+use crate::planner::properties::distribution_from_children;
+use crate::planner::properties::input_layout_requirement;
+use crate::planner::properties::order_satisfies;
+use crate::planner::properties::remap_cte_delivered;
 
 /// The first violated invariant and the operator path that contains it.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +65,7 @@ pub enum VerifyErrorKind {
         context: &'static str,
         message: String,
     },
+
     /// A produced type differs from the declared output field.
     TypeMismatch {
         context: &'static str,
@@ -84,6 +85,7 @@ pub enum VerifyErrorKind {
         index: usize,
         len: usize,
     },
+
     /// The input layout does not satisfy the operator without another exchange.
     MissingExchange {
         operator: &'static str,
@@ -96,6 +98,13 @@ pub enum VerifyErrorKind {
     },
     /// An exchange below an ordered producer gives its rows several producers.
     OrderedProducerNotSingle,
+    /// An operator or root query requires an output ordering not delivered by its input.
+    OrderingUnsatisfied {
+        operator: &'static str,
+        required: String,
+        delivered: String,
+    },
+
     DanglingCteRef {
         id: u64,
     },
@@ -107,12 +116,6 @@ pub enum VerifyErrorKind {
     CteContractMismatch {
         id: u64,
         declared: String,
-        delivered: String,
-    },
-    /// An operator or root query requires an output ordering not delivered by its input.
-    OrderingUnsatisfied {
-        operator: &'static str,
-        required: String,
         delivered: String,
     },
 }
@@ -671,7 +674,7 @@ impl Verifier {
         plan: &P,
         parent: &str,
         i: usize,
-    ) -> Result<(Distribution, DeliveredProps), VerifyError> {
+    ) -> Result<(PhysicalLayout, DeliveredProps), VerifyError> {
         self.node(plan, &format!("{parent}/{i}:{}", operator_name(plan)))
     }
 
@@ -696,7 +699,7 @@ impl Verifier {
         let Some(def_delivered) = &def.delivered else {
             return Ok(());
         };
-        let remapped = remap_delivered_by_position(def_delivered, &def.schema, ref_schema, None);
+        let remapped = remap_cte_delivered(def_delivered, &def.schema, ref_schema, None);
         let ok = match declared {
             Partitioning::Broadcast => matches!(remapped.dist, DeliveredDist::Broadcast),
             Partitioning::Single => matches!(remapped.dist, DeliveredDist::Single),
@@ -733,7 +736,7 @@ impl Verifier {
         &mut self,
         plan: &P,
         path: &str,
-    ) -> Result<(Distribution, DeliveredProps), VerifyError> {
+    ) -> Result<(PhysicalLayout, DeliveredProps), VerifyError> {
         let fail = |kind| VerifyError {
             path: path.to_owned(),
             kind,
@@ -807,7 +810,7 @@ impl Verifier {
                     order: inner_props.order,
                     local_only: true,
                 };
-                return Ok((Distribution::Single, delivered));
+                return Ok((PhysicalLayout::Single, delivered));
             }
             P::RecursiveUnion {
                 id,
@@ -831,7 +834,7 @@ impl Verifier {
                 self.local -= 1;
                 self.scope = outer;
                 return Ok((
-                    Distribution::Single,
+                    PhysicalLayout::Single,
                     DeliveredProps::single(self.workers.max(1)),
                 ));
             }
@@ -880,7 +883,7 @@ impl Verifier {
         let delivered =
             derive_delivered_from_children(plan, &child_props, effective_workers, &cte_env, None);
         if self.workers <= 1 || self.local > 0 {
-            return Ok((Distribution::Single, delivered));
+            return Ok((PhysicalLayout::Single, delivered));
         }
         let dist = self.layout(plan, &children).map_err(fail)?;
         Ok((dist, delivered))
@@ -888,9 +891,13 @@ impl Verifier {
 
     /// Mirror the distributed stage check: each operator must accept the
     /// layouts its inputs deliver without a corrective exchange.
-    fn layout(&self, plan: &P, children: &[Distribution]) -> Result<Distribution, VerifyErrorKind> {
+    fn layout(
+        &self,
+        plan: &P,
+        children: &[PhysicalLayout],
+    ) -> Result<PhysicalLayout, VerifyErrorKind> {
         let workers = self.workers;
-        let missing = |operator, required: &Partitioning, delivered: &Distribution| {
+        let missing = |operator, required: &Partitioning, delivered: &PhysicalLayout| {
             VerifyErrorKind::MissingExchange {
                 operator,
                 required: required.to_string(),
@@ -906,21 +913,23 @@ impl Verifier {
             }
         } else {
             match plan {
-                P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
-                    return Ok(Distribution::Broadcast);
+                P::Filter { .. } | P::Project { .. }
+                    if children[0] == PhysicalLayout::Broadcast =>
+                {
+                    return Ok(PhysicalLayout::Broadcast);
                 }
-                P::Union { .. } if children.contains(&Distribution::Broadcast) => {
+                P::Union { .. } if children.contains(&PhysicalLayout::Broadcast) => {
                     return Err(VerifyErrorKind::ReplicatedInput {
                         operator: "Union branch",
                     });
                 }
                 P::HashJoin { .. } | P::AsofJoin { .. } => self.join(plan, children)?,
-                P::Exchange { .. } if children[0] == Distribution::Broadcast => {
+                P::Exchange { .. } if children[0] == PhysicalLayout::Broadcast => {
                     return Err(VerifyErrorKind::ReplicatedInput {
                         operator: "Exchange",
                     });
                 }
-                p if p.unary_input().is_some() && children[0] == Distribution::Broadcast => {
+                p if p.unary_input().is_some() && children[0] == PhysicalLayout::Broadcast => {
                     return Err(VerifyErrorKind::ReplicatedInput {
                         operator: operator_name(p),
                     });
@@ -933,7 +942,7 @@ impl Verifier {
 
     /// A join needs a replicated build its type can probe, two gathered inputs,
     /// or both sides hash-partitioned on corresponding keys.
-    fn join(&self, plan: &P, children: &[Distribution]) -> Check {
+    fn join(&self, plan: &P, children: &[PhysicalLayout]) -> Check {
         let (left, right, on, broadcast_right, broadcast_left) = match plan {
             P::HashJoin {
                 left,
@@ -957,7 +966,7 @@ impl Verifier {
             _ => return Ok(()),
         };
         let (l, r) = (&children[0], &children[1]);
-        let replicated = Distribution::Broadcast;
+        let replicated = PhysicalLayout::Broadcast;
         if *l == replicated && *r == replicated {
             return Err(VerifyErrorKind::ReplicatedInput { operator: "Join" });
         }
@@ -973,7 +982,7 @@ impl Verifier {
         }
         if (*r == replicated && *l != replicated && broadcast_right)
             || (*l == replicated && *r != replicated && broadcast_left)
-            || (*l == Distribution::Single && *r == Distribution::Single)
+            || (*l == PhysicalLayout::Single && *r == PhysicalLayout::Single)
         {
             return Ok(());
         }
@@ -1096,7 +1105,7 @@ impl PhysicalPlan {
         };
         let path = operator_name(self);
         let (layout, delivered) = verifier.node(self, path)?;
-        if workers > 1 && layout == Distribution::Broadcast {
+        if workers > 1 && layout == PhysicalLayout::Broadcast {
             return Err(VerifyError {
                 path: path.to_owned(),
                 kind: VerifyErrorKind::ReplicatedInput {

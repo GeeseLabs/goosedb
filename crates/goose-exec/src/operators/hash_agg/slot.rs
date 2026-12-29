@@ -71,6 +71,7 @@ pub enum HashAggMode {
     /// local rank-prefix pruning and emits tiny upper-level partial states directly.
     RollupPrunedPartial(Box<RollupPruneSpec>),
     Rollup,
+
     Single,
     Partial,
     Final,

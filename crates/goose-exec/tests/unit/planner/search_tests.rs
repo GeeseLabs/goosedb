@@ -24,10 +24,12 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
+use goose_exec::planner::PhysicalCteDef;
 use goose_exec::test_utils::planner::PhysicalSearchEngine;
 use goose_exec::test_utils::planner::RequiredProps;
-use goose_exec::test_utils::planner::prop_model::DeliveredDist;
-use goose_exec::test_utils::planner::prop_model::derive_delivered;
+use goose_exec::test_utils::planner::properties::DeliveredDist;
+use goose_exec::test_utils::planner::properties::PhysicalLayout;
+use goose_exec::test_utils::planner::properties::derive_delivered;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
 use goose_ir::BinaryOp;
@@ -1020,6 +1022,84 @@ fn aggregate_recognizes_equivalence_colocation_for_single_phase_zero_shuffle() {
     rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(rows_4w, rows_1w);
+}
+
+#[test]
+fn layout_property_cte_hash_keys_require_unambiguous_typed_replay() {
+    let catalog = HashMap::new();
+    let mut sizes = PlanSizer::new(&catalog);
+    let (a, _) = bound_field("a", DataType::Int64);
+    let (b, b_id) = bound_field("b", DataType::Int64);
+    let hash = |a: &Field, b: &Field| {
+        goose_ir::Partitioning::Hash(
+            vec![goose_ir::cast(col_ref(b), DataType::Float64), col_ref(a)],
+            4,
+        )
+    };
+    let producer = Schema::new(vec![a.clone(), b.clone()]);
+    let part = hash(&a, &b);
+    for fields in [vec![a.clone()], vec![a.clone(), b.clone(), b.clone()]] {
+        // The only missing or ambiguous column is nested inside the cast.
+        assert_eq!(
+            PhysicalLayout::from_partition(&part, &Schema::new(fields)),
+            PhysicalLayout::Any
+        );
+    }
+    sizes.record_cte_partitioning(7, producer.clone(), Some(part.clone()));
+    let definition = PhysicalCteDef {
+        id: 7,
+        plan: PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Values {
+                schema: producer,
+                rows: vec![],
+            }),
+            partitioning: part,
+        },
+    };
+    let check = |schema: &Schema, expected: Option<goose_ir::Partitioning>| {
+        let partitioning = sizes.cte_partitioning(7, schema);
+        assert_eq!(partitioning, expected);
+        let plan = PhysicalPlan::WithCtes {
+            ctes: vec![definition.clone()],
+            body: Box::new(PhysicalPlan::CteRef {
+                id: 7,
+                schema: schema.clone(),
+                partitioning,
+            }),
+        };
+        let delivered = derive_delivered(&plan, 4, &HashMap::new(), None);
+        let expected_dist = expected.as_ref().map_or(DeliveredDist::Any, |part| {
+            DeliveredDist::from_partitioning(part, schema, None)
+        });
+        assert_eq!(delivered.dist, expected_dist, "{schema:?}");
+        if let Some(part) = expected {
+            assert!(PhysicalLayout::from_partition(&part, schema).satisfies(schema, &part, false));
+            plan.verify_for_workers(4).unwrap();
+        }
+    };
+
+    // Reordering retained IDs and fresh CTE aliases both preserve the key.
+    let renamed = b.clone().with_qualifier("alias");
+    let fresh = Schema::new(vec![
+        bound_field("a", DataType::Int64).0,
+        bound_field("b", DataType::Int64).0,
+    ]);
+    check(&fresh, Some(hash(fresh.field(0), fresh.field(1))));
+    check(
+        &Schema::new(vec![renamed.clone(), a.clone()]),
+        Some(hash(&a, &renamed)),
+    );
+    for fields in [
+        vec![a.clone()],
+        vec![a.clone(), b, renamed],
+        vec![
+            fresh.field(0).clone(),
+            fresh.field(1).clone().with_id(fresh.field(0).column_id()),
+        ],
+        vec![a, Field::nullable("b", DataType::Int32).with_id(b_id)],
+    ] {
+        check(&Schema::new(fields), None);
+    }
 }
 
 #[test]

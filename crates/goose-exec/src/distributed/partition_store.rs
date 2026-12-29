@@ -196,11 +196,13 @@ pub(super) enum ChunkLoc {
         hot_guard: Arc<HotMemGuard>,
         mem_bytes: usize,
     },
+
     PendingSpill {
         shard_idx: usize,
         chunk_idx: usize,
     },
     Draining,
+
     Spilled {
         reader: Arc<dyn SpillFileReader>,
         chunk_idx: usize,

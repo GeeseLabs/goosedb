@@ -44,11 +44,11 @@ use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::PrepaidEvalTracker;
 use crate::metrics::OperatorMetrics;
 use crate::metrics::ScanTiming;
-use crate::morsel::MorselDispatcher;
-use crate::morsel::ReadyPop;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 use crate::pool::DriverTicket;
+use crate::pool::morsel::MorselDispatcher;
+use crate::pool::morsel::ReadyPop;
 
 // Shift the sampled interval across morsels. Typical short morsels get at most
 // one pair of CPU clock reads; long morsels get one pair per 32 intervals.

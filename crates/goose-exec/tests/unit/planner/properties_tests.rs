@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_exec::test_utils::ext::*;
+use goose_ir::properties::LogicalProperties;
 
 use super::*;
 
@@ -22,7 +23,7 @@ fn distinct_reestablishes_replication_and_round_robin_after_global_dedup() {
     let spec = TableScanSpec::new("base", schema.clone());
     let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     for partition in [Partitioning::Broadcast, Partitioning::RoundRobin(3)] {
-        let mut demand = Required::partition(partition.clone(), 3, false);
+        let mut demand = OutputLayout::partition(partition.clone(), 3, false);
         demand.distinct = true;
         let plan = demand.enforce(PhysicalPlan::Scan { spec: spec.clone() });
         let PhysicalPlan::Exchange {
@@ -36,12 +37,16 @@ fn distinct_reestablishes_replication_and_round_robin_after_global_dedup() {
         assert!(
             matches!(&**input,PhysicalPlan::Distinct{input,partial:false} if matches!(&**input, PhysicalPlan::Exchange{partitioning:Partitioning::Hash(..),..}))
         );
-        let delivered = Delivered::of(&plan, &logical, &demand);
+        let facts = KeyFacts::of(&plan, &LogicalProperties::derive(&logical), 3, &[]);
         assert_eq!(
-            delivered.keys.global.unique_on(&[0]),
+            facts.global.unique_on(&[0]),
             partition != Partitioning::Broadcast
         );
-        assert!(demand.satisfied_by(&plan, &delivered));
+        assert!(!demand.needs_exchange(&plan));
+        assert!(
+            facts.global.unique_on(&[0])
+                || (partition == Partitioning::Broadcast && facts.local.unique_on(&[0]))
+        );
     }
 }
 #[test]
@@ -53,7 +58,8 @@ fn ordered_distinct_delivers_order_after_hash_deduplication() {
         schema,
         rows: rows.to_vec(),
     };
-    let mut required = Required::ordered(&[SortExpr::new(col("k"), false, false)], 1);
+    let mut required = OutputLayout::partition(Partitioning::Single, 1, false);
+    required.order = vec![SortExpr::new(col("k"), false, false)];
     required.distinct = true;
     let plan = required.enforce(input);
     assert!(
@@ -71,7 +77,7 @@ fn compound_plans_do_not_promote_replicated_keys() {
     };
     for input in [
         one.clone(),
-        Required::partition(Partitioning::Single, 3, false).enforce(one.clone()),
+        OutputLayout::partition(Partitioning::Single, 3, false).enforce(one.clone()),
     ] {
         let gathered = matches!(&input, PhysicalPlan::Exchange { .. });
         assert_eq!(
@@ -97,7 +103,7 @@ fn compound_plans_do_not_promote_replicated_keys() {
             gathered
         );
     }
-    let duplicate = Required::partition(Partitioning::Broadcast, 3, false).enforce(one.clone());
+    let duplicate = OutputLayout::partition(Partitioning::Broadcast, 3, false).enforce(one.clone());
     let union = PhysicalPlan::Union {
         inputs: vec![one, duplicate.clone()],
         schema,
@@ -115,26 +121,26 @@ fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
     let spec = TableScanSpec::new("t", schema.clone());
     let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     let scan = PhysicalPlan::Scan { spec };
-    let row = Required::distinct(&schema, 4);
+    let props = LogicalProperties::derive(&logical);
     let partial = PhysicalPlan::Distinct {
         input: Box::new(scan.clone()),
         partial: true,
     };
-    let facts = Delivered::of(&partial, &logical, &row);
-    assert!(facts.keys.local.unique_on(&[0]));
-    assert!(!row.satisfied_by(&partial, &facts));
+    let facts = KeyFacts::of(&partial, &props, 4, &[]);
+    assert!(facts.local.unique_on(&[0]));
+    assert!(!facts.global.unique_on(&[0]));
     for part in [
         Partitioning::Single,
         Partitioning::Broadcast,
         Partitioning::Hash(vec![col("key")], 4),
     ] {
-        let moved = Required::partition(part.clone(), 4, false).enforce(partial.clone());
-        let facts = Delivered::of(&moved, &logical, &row);
-        assert!(!facts.keys.global.unique_on(&[0]));
-        assert!(!facts.keys.local.unique_on(&[0]));
-        assert!(Required::partition(part.clone(), 4, false).satisfied_by(&moved, &facts));
+        let moved = OutputLayout::partition(part.clone(), 4, false).enforce(partial.clone());
+        let facts = KeyFacts::of(&moved, &props, 4, &[]);
+        assert!(!facts.global.unique_on(&[0]));
+        assert!(!facts.local.unique_on(&[0]));
+        assert!(!OutputLayout::partition(part.clone(), 4, false).needs_exchange(&moved));
         assert!(matches!(
-            Required::partition(part, 1, false).enforce(scan.clone()),
+            OutputLayout::partition(part, 1, false).enforce(scan.clone()),
             PhysicalPlan::Scan { .. }
         ));
     }
@@ -147,8 +153,8 @@ fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
         schema,
         mode: HashAggMode::Partial,
     };
-    let facts = Delivered::of(&aggregate, &logical, &Required::ordered(&[], 1));
-    assert!(!facts.keys.global.unique_on(&[0]) && !facts.keys.local.unique_on(&[0]));
+    let facts = KeyFacts::of(&aggregate, &props, 1, &[]);
+    assert!(!facts.global.unique_on(&[0]) && !facts.local.unique_on(&[0]));
 }
 
 #[test]
@@ -170,10 +176,15 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
     };
     let null = goose_ir::lit(ScalarValue::Null(DataType::Int64));
     let pure = project(null.clone(), DataType::Int64);
-    let mut goal = Required::hash_subset(&[col("renamed")], 1);
-    goal.keys.lineage = Delivered::of(&pure, &logical, &goal).keys.lineage;
-    assert_eq!(goal.keys.lineage.len(), 1);
-    assert!(goal.satisfied_by(&pure, &Delivered::of(&pure, &logical, &goal)));
+    let props = LogicalProperties::derive(&logical);
+    let keys = [col("renamed")];
+    let goal = KeyFacts::of(&pure, &props, 1, &keys);
+    assert_eq!(goal.lineage.len(), 1);
+    let filtered = PhysicalPlan::Filter {
+        input: Box::new(pure.clone()),
+        predicate: goose_ir::lit(ScalarValue::Boolean(true)),
+    };
+    assert!(KeyFacts::of(&filtered, &props, 1, &keys).covers(&goal));
     for blocked in [
         project(
             goose_ir::cast(col("text"), DataType::Int64),
@@ -186,11 +197,11 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
             fetch: Some(1),
         },
     ] {
-        assert!(!goal.satisfied_by(&blocked, &Delivered::of(&blocked, &logical, &goal)));
+        assert!(!KeyFacts::of(&blocked, &props, 1, &keys).covers(&goal));
     }
 }
 fn require(input: P, part: Partitioning, allow_subset: bool) -> P {
-    Required::partition(part, 4, allow_subset).enforce(input)
+    OutputLayout::partition(part, 4, allow_subset).enforce(input)
 }
 fn align_join(l: P, r: P, lk: Vec<Expr>, rk: Vec<Expr>, n: usize) -> (P, P) {
     let on = lk.into_iter().zip(rk).collect::<Vec<_>>();
@@ -220,7 +231,10 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
     let r = hash(rows("x", "y", DataType::Int64), &["x"]);
     let (l, r) = align_join(l, r, vec![col("a"), col("b")], vec![col("x"), col("y")], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (1, 2));
-    let hash_keys = |n: &str| Distribution::Hash(vec![vec![(col(n), DataType::Int64)]], 4);
+    let hash_keys = |n: &str| PhysicalLayout::Hash {
+        keys: vec![vec![(col(n), DataType::Int64)]],
+        workers: 4,
+    };
     assert_eq!(delivered_distribution(&r), hash_keys("y"));
     let (l, r) = align_join(l, r, vec![col("b")], vec![col("y")], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (1, 2));
@@ -228,17 +242,17 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
     for (kind, expected) in [
         (
             JoinType::Inner,
-            Distribution::Hash(
-                vec![vec![
+            PhysicalLayout::Hash {
+                keys: vec![vec![
                     (col("b"), DataType::Int64),
                     (col("y"), DataType::Int64),
                 ]],
-                4,
-            ),
+                workers: 4,
+            },
         ),
         (JoinType::Left, hash_keys("b")),
         (JoinType::Right, hash_keys("y")),
-        (JoinType::Full, Distribution::Any),
+        (JoinType::Full, PhysicalLayout::Any),
     ] {
         let j = P::HashJoin {
             build_side: Default::default(),
@@ -291,7 +305,7 @@ fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_ha
     if let P::Project { exprs, .. } = &mut cast {
         exprs[1] = goose_ir::cast(col("b"), DataType::Int64)
     }
-    assert_eq!(delivered_distribution(&cast), Distribution::Any);
+    assert_eq!(delivered_distribution(&cast), PhysicalLayout::Any);
     let (l, r) = align_join(q.clone(), q, vec![col("z")], vec![col("z")], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (0, 0));
     let single = require(l, Partitioning::Single, false);
@@ -305,7 +319,7 @@ fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_ha
             schema: single.schema(),
             partitioning: hash_partitioning(&single),
         }),
-        Distribution::Any
+        PhysicalLayout::Any
     );
 }
 #[test]
@@ -349,7 +363,7 @@ fn projected_join_maps_owner_hash_by_position_including_duplicate_names() {
     assert_eq!(req(keep, ls.field(0)), 3);
     assert_eq!(
         delivered_distribution(&join(JoinType::Left, &[0], &[1])),
-        Distribution::Any
+        PhysicalLayout::Any
     );
     let inner = join(JoinType::Inner, &[0], &[1]);
     assert_eq!(req(inner, rs.field(1)), 2);
@@ -358,11 +372,11 @@ fn projected_join_maps_owner_hash_by_position_including_duplicate_names() {
     assert_eq!(req(right, rs.field(0)), 3);
     assert_eq!(
         delivered_distribution(&join(JoinType::Right, &[0], &[0])),
-        Distribution::Any
+        PhysicalLayout::Any
     );
     assert_eq!(
         delivered_distribution(&join(JoinType::Full, &[0, 1], &[0, 1])),
-        Distribution::Any
+        PhysicalLayout::Any
     );
 }
 
@@ -553,10 +567,13 @@ fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
     };
     assert_eq!(
         delivered_distribution(&union),
-        Distribution::Hash(vec![vec![(col("k1"), DataType::Int64)]], 4)
+        PhysicalLayout::Hash {
+            keys: vec![vec![(col("k1"), DataType::Int64)]],
+            workers: 4
+        }
     );
 
-    // Mismatched hash key on second branch must still fall back to Distribution::Any.
+    // Mismatched hash key on second branch must still fall back to PhysicalLayout::Any.
     let other_branch = hash(rows("k1", "k2", DataType::Int64), &["k2"]);
     let mismatched = P::Union {
         inputs: vec![
@@ -565,7 +582,7 @@ fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
         ],
         schema,
     };
-    assert_eq!(delivered_distribution(&mismatched), Distribution::Any);
+    assert_eq!(delivered_distribution(&mismatched), PhysicalLayout::Any);
     let _ = join_branch;
 }
 

@@ -1279,7 +1279,7 @@ fn gated_empty_inline_preserves_consumer_column_ids_and_strict_layouts() {
             panic!("unexpected repair")
         })
         .expect("Single gate + EmptyRelation must pass strict layouts");
-    assert_eq!(dist, crate::planner::properties::Distribution::Single);
+    assert_eq!(dist, crate::planner::properties::PhysicalLayout::Single);
 
     // (b) Sharded keyed HashJoin consuming LeftSemi(EmptyRelation, Broadcast gate) on left and
     //     Hash([k], 4) on right must pass strict layouts with zero repair.

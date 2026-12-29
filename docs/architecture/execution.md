@@ -94,11 +94,17 @@ For **local streaming queries** (such as iterating a `QueryStream` in Rust or `p
 
 ## Code Entry Points & Further Reading
 
-- `crates/goose-exec/src/morsel.rs`, `pool.rs`, `pool/`: `MorselDispatcher`, `MorselThreadPool`, `DriverSignal`, and 2.5 ms WFQ quanta.
+Local queries and worker stages share `execute_node_stream` in `crates/goose-exec/src/engine.rs`. Follow a batch through the engine in this order.
+
+| Files under `crates/goose-exec/src/` | What to look for |
+| --- | --- |
+| `engine/pipeline/decompose.rs` | Which operators run together and where a pipeline ends. |
+| `engine/steps.rs`, `engine/pipeline.rs` | The source, streaming transformations and each driver's sink. |
+| `engine/pipeline/stage.rs`, `pool.rs`, `pool/morsel.rs` | How a stage starts drivers, assigns scan work and schedules 2.5 ms WFQ quanta. |
+| `operators/`, `primitives/` | How operators maintain state and vector kernels process batches. |
+
 - `crates/goose-ir/src/wfq.rs`: `WfqClock` and `TenantTag`.
 - `crates/goose-vector/src/source.rs` and `runtime_filter/`: storage traits and runtime filter structures.
-- `crates/goose-exec/src/operators/` (`hash_agg/`, `hash_join/`, `window/`, `sort/`): vectorized operator kernels.
-- `crates/goose-exec/src/engine.rs` and `engine/`: pipeline construction, drivers, and output scheduling.
 - Related engineering deep-dives:
   - [Single-node performance, part 1: 121 queries vs DuckDB at SF100](../blog/2026/single-node-performance.md)
   - [One core out of sixteen: who is running?](../blog/2026/thread-heat.md)

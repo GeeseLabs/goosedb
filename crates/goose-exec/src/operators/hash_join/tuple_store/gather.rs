@@ -170,6 +170,7 @@ enum ColOutput {
         values: MutableBitmap,
         nulls: Option<MutableBitmap>,
     },
+
     Int8 {
         values: MutableBuffer<i8>,
         nulls: Option<MutableBitmap>,
@@ -186,6 +187,7 @@ enum ColOutput {
         values: MutableBuffer<i64>,
         nulls: Option<MutableBitmap>,
     },
+
     UInt8 {
         values: MutableBuffer<u8>,
         nulls: Option<MutableBitmap>,
@@ -202,6 +204,7 @@ enum ColOutput {
         values: MutableBuffer<u64>,
         nulls: Option<MutableBitmap>,
     },
+
     Float32 {
         values: MutableBuffer<f32>,
         nulls: Option<MutableBitmap>,
@@ -210,6 +213,7 @@ enum ColOutput {
         values: MutableBuffer<f64>,
         nulls: Option<MutableBitmap>,
     },
+
     Date32 {
         values: MutableBuffer<i32>,
         nulls: Option<MutableBitmap>,
@@ -224,6 +228,7 @@ enum ColOutput {
         scale: i8,
         nulls: Option<MutableBitmap>,
     },
+
     Utf8Shared {
         views: MutableBuffer<StringView>,
         nulls: Option<MutableBitmap>,

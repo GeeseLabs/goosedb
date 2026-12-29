@@ -12,14 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Drive a physical plan on one node. The local entry points and distributed
+//! worker share the node dispatcher in `execute_node_stream`.
+//!
+//! Follow `pipeline/decompose.rs` to see where a pipeline stops, `steps.rs`
+//! for streaming transformations, and `pipeline/stage.rs` for driver execution.
+//! The implementations that process batches live in `operators/`.
+
 pub(crate) mod affinity;
 mod context;
 pub(crate) mod grouping;
 pub(crate) mod pipeline;
 pub(crate) mod pull;
+mod recursive_union;
 pub(crate) mod result_worker;
+mod set_op_dedup;
 mod sort_exec;
+pub(crate) mod steps;
 mod subquery_join;
+mod variant_projection;
+pub(crate) mod witness;
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
 pub(crate) use context::CancelFlag;
 pub(crate) use context::CteResults;
 pub use context::ExchangeBatchStream;
@@ -36,28 +54,6 @@ pub(crate) use context::ensure_tracked_flow_budget;
 pub(crate) use context::flow_sampling_enabled;
 pub use context::sink_summary_to_batch;
 use context::spill_guidance;
-pub use pull::RootOutput;
-pub(crate) use pull::execute_to_output;
-use sort_exec::execute_ordered_sort;
-use sort_exec::execute_ordered_topn;
-use sort_exec::execute_sort_node;
-use sort_exec::execute_sort_node_with_spill_output;
-use sort_exec::open_ordered_sort_bypass;
-use sort_exec::ordered_range;
-pub(crate) use sort_exec::run_sort;
-mod recursive_union;
-mod set_op_dedup;
-pub(crate) mod steps;
-mod variant_projection;
-pub(crate) mod witness;
-
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-
-#[cfg(not(feature = "test-utils"))]
-pub(crate) use context::ProfileStart;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
@@ -80,11 +76,22 @@ use pipeline::run_streaming_pipeline;
 pub use pull::BoundedBatchCollector;
 pub use pull::LocalStreamContext;
 pub use pull::PhysicalPlanStream;
+pub use pull::RootOutput;
 pub use pull::StreamCancelHandle;
 pub use pull::execute_physical_plan_stream;
+pub(crate) use pull::execute_to_output;
+use sort_exec::execute_ordered_sort;
+use sort_exec::execute_ordered_topn;
+use sort_exec::execute_sort_node;
+use sort_exec::execute_sort_node_with_spill_output;
+use sort_exec::open_ordered_sort_bypass;
+use sort_exec::ordered_range;
+pub(crate) use sort_exec::run_sort;
 use steps::GlobalSinkResult;
 use steps::StreamStep;
 
+#[cfg(not(feature = "test-utils"))]
+pub(crate) use self::context::ProfileStart;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::config::FastPath;

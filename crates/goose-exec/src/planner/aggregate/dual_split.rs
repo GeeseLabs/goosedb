@@ -42,7 +42,6 @@ use crate::planner::cardinality::bare;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
 use crate::planner::cardinality::selectivity;
-use crate::planner::prop_model;
 use crate::planner::properties;
 
 /// Join inputs and specification evaluated by [`try_dual_side_split`].
@@ -389,8 +388,10 @@ pub(in crate::planner) fn try_dual_side_split(
         CountStar,
         LeftCount(usize),
         RightCount(usize),
+
         LeftSum(usize, DataType),
         RightSum(usize, DataType),
+
         LeftMinMax(AggFunc, usize),
         RightMinMax(AggFunc, usize),
     }
@@ -422,7 +423,7 @@ pub(in crate::planner) fn try_dual_side_split(
             let (Ok(lt), Ok(rt)) = (lk.data_type(&ls), rk.data_type(&rs)) else {
                 return Ok(None);
             };
-            if !prop_model::hash_types_compatible(&lt, &rt) {
+            if !properties::hash_types_compatible(&lt, &rt) {
                 return Ok(None);
             }
         }

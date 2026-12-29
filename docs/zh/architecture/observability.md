@@ -32,6 +32,6 @@ GooseDB 用单一规范格式 **`goose-profile-v1`（`.gprof.jsonl`）** 与同�
 ## 代码入口与延伸阅读
 
 - `crates/goose-control/src/profile_v1.rs`、`metrics.rs`、`crates/goose-cli/src/profile/`、`console/src/components/ProfilePlayer.tsx`
-- `crates/goose-ir/src/timeline.rs`、`crates/goose-exec/src/metrics.rs`、`flow.rs`
+- `crates/goose-ir/src/timeline.rs`、`crates/goose-exec/src/metrics.rs`、`metrics/flow.rs`
 - 工程博客：[给查询装上心电监护仪](../blog/2026/query-heart-monitor.md) · [16 核只跑满 1 核：到底谁在占着 CPU？](../blog/2026/thread-heat.md)
 - **上一章：** [← 15. 安全与多租户](./security.md) · **下一章：** [17. 验证体系与测试 →](./testing.md)

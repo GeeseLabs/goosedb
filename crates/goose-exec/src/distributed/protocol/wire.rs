@@ -177,11 +177,13 @@ where
     }
 }
 
+/// Coordinator and worker messages. Declaration order determines the rkyv wire tags.
 #[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum WireMessage {
     Authenticate {
         token: crate::distributed::transport::RpcAuthToken,
     },
+
     ChargeScanBytes {
         job_id: u64,
         worker: String,
@@ -192,12 +194,14 @@ pub enum WireMessage {
     ScanCreditGranted {
         granted_bytes: u64,
     },
+
     ShuffleProfile {
         instance_id: u64,
         active_tasks: u32,
         #[rkyv(with = rkyv::with::AsBox)]
         edges: crate::metrics::shuffle::ShuffleProfile,
     },
+
     OpenJob {
         profile_shuffle: bool,
         job_id: u64,
@@ -209,20 +213,24 @@ pub enum WireMessage {
     CancelJob {
         job_id: u64,
     },
+
     StageResultBatch {
         #[rkyv(with = RejectBulkInRkyv)]
         bytes: ChunkPayload,
     },
     ResultCredit,
     StopResultStream,
+
     RunStage {
         stream_results: bool,
         job_id: u64,
         stage_id: u64,
         worker_id: usize,
         num_workers: usize,
+
         plan: Arc<PhysicalPlan>,
         stage_scans: Vec<EncodedStageScan>,
+
         outgoing: Option<Box<OutgoingExchange>>,
         #[rkyv(with = rkyv::with::AsBox)]
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
@@ -230,6 +238,7 @@ pub enum WireMessage {
         /// the listed exchange IDs so a stage can mix offloaded and direct-TCP inputs.
         incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
+
         #[rkyv(with = rkyv::with::AsBox)]
         split_policy: Option<StageSplitPolicy>,
         #[rkyv(with = rkyv::with::AsBox)]
@@ -243,6 +252,7 @@ pub enum WireMessage {
         query_deadline: goose_vector::QueryDeadline,
         #[rkyv(with = rkyv::with::AsBox)]
         max_scan_bytes: Option<u64>,
+
         tenant: goose_ir::TenantTag,
         /// Identifies this execution of the fragment to [`Self::CancelAttempt`].
         #[rkyv(with = rkyv::with::AsBox)]
@@ -253,18 +263,22 @@ pub enum WireMessage {
         task_path: Option<goose_ir::task_path::Sample>,
         #[rkyv(with = rkyv::with::AsBox)]
         progress: goose_vector::WorkerScanSnapshot,
+
         batches_bytes: Vec<u8>,
         #[rkyv(with = rkyv::with::AsBox)]
         profile: ExecutionProfileNode,
+
         peak_memory_bytes: u64,
         #[rkyv(with = rkyv::with::AsBox)]
         effective_memory_limit_bytes: Option<u64>,
+
         bucket_stats: Vec<BucketStat>,
         /// Compact `P x 8B` byte-offset table emitted by pull-based `ShufflePartitionStore`
         /// producers for zero-copy coordinator directory broadcast.
         #[rkyv(with = rkyv::with::AsBox)]
         partition_table: Option<CompactPartitionTable>,
     },
+
     ReadStaticProgress {
         job_id: u64,
     },
@@ -272,6 +286,7 @@ pub enum WireMessage {
         #[rkyv(with = rkyv::with::AsBox)]
         sample: goose_vector::WorkerScanSnapshot,
     },
+
     ClearJob {
         job_id: u64,
     },
@@ -281,10 +296,12 @@ pub enum WireMessage {
         message: String,
         report: Option<Box<ErrorReport>>,
     },
+
     Shutdown,
     Ping {
         version: u32,
     },
+
     PreparePipelineStage {
         job_id: u64,
         stage_id: u64,
@@ -294,6 +311,7 @@ pub enum WireMessage {
         deadline: goose_vector::QueryDeadline,
     },
     PipelineBusy,
+
     ReadWorkerSlots {
         after: u64,
     },
@@ -302,27 +320,32 @@ pub enum WireMessage {
         #[rkyv(with = rkyv::with::AsBox)]
         snapshot: crate::distributed::slots::SlotSnapshot,
     },
+
     Pong {
         instance_id: u64,
         cpu_cores: u32,
         slot_capacity: u32,
         active_tasks: u32,
     },
+
     RunSinkStage {
         job_id: u64,
         stage_id: u64,
         worker_id: usize,
         num_workers: usize,
         run_id: String,
+
         plan: Arc<PhysicalPlan>,
         stage_scans: Vec<EncodedStageScan>,
         sink_credentials: Vec<goose_vector::WireGrantEntry>,
+
         #[rkyv(with = rkyv::with::AsBox)]
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
         /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
         /// the listed exchange IDs so a sink stage can mix offloaded and direct-TCP inputs.
         incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
+
         #[rkyv(with = rkyv::with::AsBox)]
         split_policy: Option<StageSplitPolicy>,
         #[rkyv(with = rkyv::with::AsBox)]
@@ -331,6 +354,7 @@ pub enum WireMessage {
         deadline: goose_vector::QueryDeadline,
         #[rkyv(with = rkyv::with::AsBox)]
         max_scan_bytes: Option<u64>,
+
         tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
@@ -338,16 +362,20 @@ pub enum WireMessage {
         task_path: Option<goose_ir::task_path::Sample>,
         #[rkyv(with = rkyv::with::AsBox)]
         progress: goose_vector::WorkerScanSnapshot,
+
         outcomes_json: Vec<u8>,
         #[rkyv(with = rkyv::with::AsBox)]
         profile: ExecutionProfileNode,
+
         peak_memory_bytes: u64,
         #[rkyv(with = rkyv::with::AsBox)]
         effective_memory_limit_bytes: Option<u64>,
     },
+
     CompactionTaskResult {
         outcome_json: Vec<u8>,
     },
+
     /// Tier-1 object-store shuffle coalescing task merging a group of committed producer
     /// segments into one coalesced segment without decoding row payloads.
     CoalesceShuffleSegments {
@@ -369,11 +397,13 @@ pub enum WireMessage {
     CoalescedShuffleResult {
         runs: Vec<ChunkRun>,
     },
+
     /// Upgrades a freshly authenticated TCP connection to the isolated `RpcLane::Data`
     /// pull-shuffle fetch server, removing it permanently from the control-plane reactor.
     OpenDataChannel,
     /// Confirms the socket has been transferred to the worker's isolated `DataFetchServer`.
     OpenDataChannelAck,
+
     /// Pull-based byte-range fetch request over `RpcLane::Data`.
     FetchShuffleChunk {
         #[rkyv(with = rkyv::with::AsBox)]
@@ -384,6 +414,7 @@ pub enum WireMessage {
         #[rkyv(with = RejectBulkInRkyv)]
         resp: FetchChunkResponse,
     },
+
     /// Batched pull-based byte-range fetch request over `RpcLane::Data` targeting one producer.
     FetchShuffleBatch {
         /// Shared response byte cap across all `reqs` in this batch.
@@ -397,6 +428,7 @@ pub enum WireMessage {
         #[rkyv(with = RejectBulkInRkyv)]
         resps: Vec<FetchChunkResponse>,
     },
+
     /// Guided Self-Scheduling dynamic work-lease request sent over `RpcLane::Control`.
     LeaseWork {
         job_id: u64,
@@ -408,12 +440,14 @@ pub enum WireMessage {
         unit_ids: Vec<u32>,
         exhausted: bool,
     },
+
     /// Stops one execution of a fragment and drops its output, leaving the job and its other
     /// stages untouched. Valid before, during and after the execution.
     CancelAttempt {
         job_id: u64,
         attempt: u64,
     },
+
     /// Scheduled form of RunCompactionTask. Keep the original wire tag for legacy callers.
     RunCompactionTaskV2 {
         job_id: u64,

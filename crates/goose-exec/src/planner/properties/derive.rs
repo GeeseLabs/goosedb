@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bottom-up delivered property derivation and ordering satisfaction checks.
+//! Bottom-up derivation of search properties for each physical operator.
 
 use std::collections::HashMap;
 
@@ -26,81 +26,12 @@ use goose_ir::properties::column_slot;
 use super::DeliveredDist;
 use super::DeliveredProps;
 use super::OrderKeyProp;
-use super::OrderReq;
 use super::PropKey;
 use super::expand_equiv_class;
-use super::fd_closure_safe;
 use super::hash_types_compatible;
-use super::keys_equivalent;
+use super::layout::CteReplay;
 use crate::planner::PhysicalPlan as P;
 use crate::planner::PhysicalPlan;
-
-/// Checks whether `delivered` ordering satisfies `req` using proven constants,
-/// equivalence classes, functional dependencies, and `max_rows <= 1`.
-pub fn order_satisfies(
-    delivered: &[OrderKeyProp],
-    req: &OrderReq,
-    schema: &Schema,
-    lprops: Option<&LogicalProperties>,
-) -> bool {
-    let OrderReq::Prefix(req_keys) = req else {
-        return true;
-    };
-    if req_keys.is_empty() {
-        return true;
-    }
-    if lprops.is_some_and(|p| p.max_rows.is_some_and(|n| n <= 1)) {
-        return true;
-    }
-
-    let mut d_idx = 0usize;
-    let mut matched_prefix_slots: Vec<usize> = Vec::new();
-    for r_key in req_keys {
-        if let Some(r_slot) = r_key.key.to_slot(schema) {
-            // Proven constant columns never affect ordering.
-            if lprops.is_some_and(|p| p.constants.contains_key(&r_slot)) {
-                continue;
-            }
-            // If `r_slot` is functionally determined by the already-matched prefix,
-            // it cannot introduce any tie-breaking order difference.
-            if !matched_prefix_slots.is_empty()
-                && lprops
-                    .is_some_and(|p| fd_closure_safe(p, &matched_prefix_slots).contains(&r_slot))
-            {
-                continue;
-            }
-        }
-        // Skip any proven-constant delivered keys so they don't block matching.
-        while d_idx < delivered.len() {
-            if let Some(d_slot) = delivered[d_idx].key.to_slot(schema)
-                && lprops.is_some_and(|p| p.constants.contains_key(&d_slot))
-            {
-                d_idx += 1;
-                continue;
-            }
-            break;
-        }
-        let Some(d_key) = delivered.get(d_idx) else {
-            return false;
-        };
-        if d_key.asc != r_key.asc || d_key.nulls_first != r_key.nulls_first {
-            return false;
-        }
-        if !keys_equivalent(&d_key.key, &r_key.key, schema, lprops) {
-            return false;
-        }
-        if let Some(d_slot) = d_key.key.to_slot(schema) {
-            matched_prefix_slots.push(d_slot);
-        }
-        if let Some(r_slot) = r_key.key.to_slot(schema)
-            && !matched_prefix_slots.contains(&r_slot)
-        {
-            matched_prefix_slots.push(r_slot);
-        }
-        d_idx += 1;
-    }
-    true
-}
 
 /// Mapping from `cte_id` to `(cte_def_schema, delivered_props)` for CTE property propagation.
 pub type CteDeliveredMap = HashMap<u64, (Schema, DeliveredProps)>;
@@ -137,40 +68,13 @@ pub fn remap_delivered_project(
         }
     }
 
-    let dist = match &input.dist {
-        DeliveredDist::Hash { keys, workers } => {
-            let mut mapped_keys = Vec::with_capacity(keys.len());
-            let mut all_mapped = true;
-            for class in keys {
-                let mut out_class = Vec::new();
-                for k in class {
-                    if let Some(targets) = forward.get(k) {
-                        for t in targets {
-                            for expanded in expand_equiv_class(t.clone(), output_schema, lprops) {
-                                if !out_class.contains(&expanded) {
-                                    out_class.push(expanded);
-                                }
-                            }
-                        }
-                    }
-                }
-                if out_class.is_empty() {
-                    all_mapped = false;
-                    break;
-                }
-                mapped_keys.push(out_class);
-            }
-            if all_mapped {
-                DeliveredDist::Hash {
-                    keys: mapped_keys,
-                    workers: *workers,
-                }
-            } else {
-                DeliveredDist::Any
+    let dist = input.dist.clone().remap(|key, out| {
+        if let Some(targets) = forward.get(&key) {
+            for target in targets {
+                add_equivalents(out, target.clone(), output_schema, lprops);
             }
         }
-        other => other.clone(),
-    };
+    });
 
     // Keep the longest surviving prefix of the input ordering.
     let mut order = Vec::new();
@@ -196,49 +100,52 @@ pub fn remap_delivered_project(
     }
 }
 
-/// Remap a [`DeliveredProps`] from a `PhysicalCteDef` schema to a `CteRef` consumer schema
-/// by positional column correspondence (since consumer schemas may carry fresh `ColumnId`s).
+/// Set operations align branch columns by position, independently of their IDs.
 pub fn remap_delivered_by_position(
     delivered: &DeliveredProps,
     def_schema: &Schema,
     consumer_schema: &Schema,
     lprops: Option<&LogicalProperties>,
 ) -> DeliveredProps {
-    let map_key = |k: &PropKey| -> Option<PropKey> {
+    remap_delivered(delivered, consumer_schema, lprops, |k| {
         let slot = k.to_slot(def_schema)?;
         let field = consumer_schema.fields.get(slot)?;
-        if field.column_id().is_bound() {
-            Some(PropKey::Column(field.column_id()))
-        } else {
-            Some(PropKey::from_expr(&col_ref(field), consumer_schema))
+        if field.data_type != def_schema.field(slot).data_type {
+            return None;
         }
-    };
+        let expr = goose_ir::properties::resolved_col_ref(consumer_schema, slot)?;
+        Some(PropKey::from_expr(&expr, consumer_schema))
+    })
+}
 
-    let dist = match &delivered.dist {
-        DeliveredDist::Hash { keys, workers } => {
-            let mapped: Option<Vec<Vec<PropKey>>> = keys
-                .iter()
-                .map(|class| {
-                    let mut out_class = Vec::new();
-                    for k in class {
-                        if let Some(mk) = map_key(k) {
-                            for expanded in expand_equiv_class(mk, consumer_schema, lprops) {
-                                if !out_class.contains(&expanded) {
-                                    out_class.push(expanded);
-                                }
-                            }
-                        }
-                    }
-                    (!out_class.is_empty()).then_some(out_class)
-                })
-                .collect();
-            mapped.map_or(DeliveredDist::Any, |keys| DeliveredDist::Hash {
-                keys,
-                workers: *workers,
-            })
+/// The memo and the verifier must follow the same columns as a materialized read.
+pub(in crate::planner) fn remap_cte_delivered(
+    delivered: &DeliveredProps,
+    producer: &Schema,
+    consumer: &Schema,
+    lprops: Option<&LogicalProperties>,
+) -> DeliveredProps {
+    if !matches!(delivered.dist, DeliveredDist::Hash { .. }) && delivered.order.is_empty() {
+        return delivered.clone();
+    }
+    let replay = CteReplay::new(producer, consumer);
+    remap_delivered(delivered, consumer, lprops, |k| {
+        let expr = replay.key(k.to_expr(producer)?)?;
+        Some(PropKey::from_expr(&expr, consumer))
+    })
+}
+
+fn remap_delivered(
+    delivered: &DeliveredProps,
+    consumer_schema: &Schema,
+    lprops: Option<&LogicalProperties>,
+    map_key: impl Fn(&PropKey) -> Option<PropKey>,
+) -> DeliveredProps {
+    let dist = delivered.dist.clone().remap(|key, out| {
+        if let Some(target) = map_key(&key) {
+            add_equivalents(out, target, consumer_schema, lprops);
         }
-        other => other.clone(),
-    };
+    });
 
     let mut order = Vec::new();
     for ord_key in &delivered.order {
@@ -257,6 +164,19 @@ pub fn remap_delivered_by_position(
     }
 }
 
+fn add_equivalents(
+    out: &mut Vec<PropKey>,
+    key: PropKey,
+    schema: &Schema,
+    lprops: Option<&LogicalProperties>,
+) {
+    for alias in expand_equiv_class(key, schema, lprops) {
+        if !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+}
+
 fn enrich_join_inner_dist(
     base: &DeliveredDist,
     on: &[(Expr, Expr)],
@@ -266,7 +186,7 @@ fn enrich_join_inner_dist(
     join_schema: &Schema,
     lprops: Option<&LogicalProperties>,
 ) -> DeliveredDist {
-    let DeliveredDist::Hash { keys, workers } = base else {
+    let DeliveredDist::Hash { .. } = base else {
         return base.clone();
     };
     let mut pairs: Vec<(PropKey, PropKey)> = Vec::new();
@@ -283,37 +203,17 @@ fn enrich_join_inner_dist(
             }
         }
     }
-    let enriched = keys
-        .iter()
-        .map(|class| {
-            let mut out = Vec::with_capacity(class.len());
-            for k in class {
-                for exp in expand_equiv_class(k.clone(), join_schema, lprops) {
-                    if !out.contains(&exp) {
-                        out.push(exp);
-                    }
-                }
-                for (src, dst) in &pairs {
-                    if src == k {
-                        for exp in expand_equiv_class(dst.clone(), join_schema, lprops) {
-                            if !out.contains(&exp) {
-                                out.push(exp);
-                            }
-                        }
-                    }
-                }
+    base.clone().remap(|key, out| {
+        add_equivalents(out, key.clone(), join_schema, lprops);
+        for (src, dst) in &pairs {
+            if src == &key {
+                add_equivalents(out, dst.clone(), join_schema, lprops);
             }
-            out
-        })
-        .collect();
-    DeliveredDist::Hash {
-        keys: enriched,
-        workers: *workers,
-    }
+        }
+    })
 }
 
 fn prop_key_in_schema(key: &PropKey, schema: &Schema) -> bool {
-    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_bound());
     match key {
         PropKey::Column(_) => key.to_slot(schema).is_some(),
         PropKey::Expr(ce) => !ce.expr().any_expr(&mut |e| match e {
@@ -322,38 +222,20 @@ fn prop_key_in_schema(key: &PropKey, schema: &Schema) -> bool {
                 qualifier,
                 name,
                 ..
-            } => {
-                let strict_id_missing =
-                    id.is_bound() && all_fields_bound && !schema.fields.iter().any(|f| f.id == *id);
-                strict_id_missing
-                    || schema
-                        .resolve_column(*id, qualifier.as_deref(), name)
-                        .is_none()
-            }
+            } => schema
+                .resolve_column(*id, qualifier.as_deref(), name)
+                .is_none(),
             _ => false,
         }),
     }
 }
 
 fn retain_dist_in_schema(dist: DeliveredDist, schema: &Schema) -> DeliveredDist {
-    let DeliveredDist::Hash { keys, workers } = dist else {
-        return dist;
-    };
-    let mut kept = Vec::with_capacity(keys.len());
-    for class in keys {
-        let filtered: Vec<PropKey> = class
-            .into_iter()
-            .filter(|k| prop_key_in_schema(k, schema))
-            .collect();
-        if filtered.is_empty() {
-            return DeliveredDist::Any;
+    dist.remap(|key, out| {
+        if prop_key_in_schema(&key, schema) {
+            out.push(key);
         }
-        kept.push(filtered);
-    }
-    DeliveredDist::Hash {
-        keys: kept,
-        workers,
-    }
+    })
 }
 
 /// Derive bottom-up [`DeliveredProps`] for a [`PhysicalPlan`] node given its already-derived
@@ -412,28 +294,12 @@ fn derive_delivered_core(
                 .cloned()
                 .unwrap_or_else(|| DeliveredProps::any(workers));
             // Enrich Hash equivalence classes if current node added equalities (e.g. Filter).
-            let dist = match child.dist {
-                DeliveredDist::Hash { keys, workers: w } if lprops.is_some() => {
-                    let enriched = keys
-                        .into_iter()
-                        .map(|class| {
-                            let mut out = Vec::new();
-                            for k in class {
-                                for exp in expand_equiv_class(k, &schema, lprops) {
-                                    if !out.contains(&exp) {
-                                        out.push(exp);
-                                    }
-                                }
-                            }
-                            out
-                        })
-                        .collect();
-                    DeliveredDist::Hash {
-                        keys: enriched,
-                        workers: w,
-                    }
-                }
-                other => other,
+            let dist = if lprops.is_some() {
+                child
+                    .dist
+                    .remap(|key, out| add_equivalents(out, key, &schema, lprops))
+            } else {
+                child.dist
             };
             DeliveredProps {
                 workers,
@@ -633,11 +499,7 @@ fn derive_delivered_core(
                             .map(|(lc, rc)| {
                                 let mut out = Vec::with_capacity(lc.len() + rc.len());
                                 for k in lc.iter().chain(rc.iter()) {
-                                    for exp in expand_equiv_class(k.clone(), join_schema, lprops) {
-                                        if !out.contains(&exp) {
-                                            out.push(exp);
-                                        }
-                                    }
+                                    add_equivalents(&mut out, k.clone(), join_schema, lprops);
                                 }
                                 out
                             })
@@ -693,60 +555,9 @@ fn derive_delivered_core(
         P::Union { inputs, schema } => {
             let local_only = !children.is_empty() && children.iter().all(|c| c.local_only);
             let dist = if !children.is_empty() && children.len() == inputs.len() {
-                let remapped: Vec<DeliveredProps> = inputs
-                    .iter()
-                    .zip(children)
-                    .map(|(inp, props)| {
-                        remap_delivered_by_position(props, &inp.schema_ref(), schema, lprops)
-                    })
-                    .collect();
-                if remapped
-                    .iter()
-                    .all(|c| matches!(c.dist, DeliveredDist::Single))
-                {
-                    DeliveredDist::Single
-                } else if let Some(DeliveredDist::Hash {
-                    keys: first_keys,
-                    workers: first_w,
-                }) = remapped.first().map(|c| &c.dist)
-                {
-                    let all_hash_same_arity = remapped[1..].iter().all(|c| {
-                        matches!(
-                            &c.dist,
-                            DeliveredDist::Hash { keys, workers: w }
-                                if *w == *first_w && keys.len() == first_keys.len()
-                        )
-                    });
-                    if all_hash_same_arity {
-                        let intersected: Option<Vec<Vec<PropKey>>> = first_keys
-                            .iter()
-                            .enumerate()
-                            .map(|(pos, class)| {
-                                let common: Vec<PropKey> = class
-                                    .iter()
-                                    .filter(|k| {
-                                        remapped[1..].iter().all(|c| match &c.dist {
-                                            DeliveredDist::Hash { keys, .. } => {
-                                                keys[pos].contains(k)
-                                            }
-                                            _ => false,
-                                        })
-                                    })
-                                    .cloned()
-                                    .collect();
-                                (!common.is_empty()).then_some(common)
-                            })
-                            .collect();
-                        intersected.map_or(DeliveredDist::Any, |keys| DeliveredDist::Hash {
-                            keys,
-                            workers: *first_w,
-                        })
-                    } else {
-                        DeliveredDist::Any
-                    }
-                } else {
-                    DeliveredDist::Any
-                }
+                DeliveredDist::common(inputs.iter().zip(children).map(|(input, props)| {
+                    remap_delivered_by_position(props, &input.schema_ref(), schema, lprops).dist
+                }))
             } else {
                 DeliveredDist::Any
             };
@@ -767,7 +578,7 @@ fn derive_delivered_core(
             partitioning,
         } => {
             if let Some((def_schema, def_props)) = cte_env.get(id) {
-                return remap_delivered_by_position(def_props, def_schema, ref_schema, lprops);
+                return remap_cte_delivered(def_props, def_schema, ref_schema, lprops);
             }
             let dist = partitioning.as_ref().map_or(DeliveredDist::Any, |part| {
                 DeliveredDist::from_partitioning(part, ref_schema, lprops)
