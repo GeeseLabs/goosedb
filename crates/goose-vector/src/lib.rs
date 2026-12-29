@@ -85,6 +85,8 @@ pub use builder::FixedColumnRef;
 pub mod concrete;
 pub mod error;
 pub mod frame;
+mod min_max;
+pub use min_max::min_max;
 pub mod runtime_filter;
 pub mod serialize;
 pub mod source;

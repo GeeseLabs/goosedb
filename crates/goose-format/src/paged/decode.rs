@@ -14,6 +14,8 @@
 
 use exn::Result;
 use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::compile_early_predicates;
+use goose_function::predicate::eval_compiled_early_predicates;
 use goose_function::predicate::eval_early_predicates;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -1085,8 +1087,8 @@ pub fn eval_page_predicates(
                 return Ok((sel, vec));
             }
             let vec = decode_utf8_fsst_to_vector(body, num_rows, nulls, tbl, &mut scratch.tmp_u64)?;
-            let rem: Vec<EarlyPredicate> = residual.into_iter().cloned().collect();
-            let sel = eval_early_predicates(&rem, &vec, cur_sel.as_ref())?;
+            let residual = compile_early_predicates(residual, &vec.data_type());
+            let sel = eval_compiled_early_predicates(&residual, &vec, cur_sel.as_ref())?;
             return Ok((sel, need_output_vector.then_some(vec)));
         }
     }
@@ -1179,15 +1181,16 @@ pub fn precompute_dict_pred_mask(
     if !predicates_reject_nulls(preds) {
         return Ok(None);
     }
-    let non_null_preds: Vec<EarlyPredicate> = preds
-        .iter()
-        .filter(|p| !matches!(p, EarlyPredicate::IsNotNull))
-        .cloned()
-        .collect();
+    let non_null_preds = compile_early_predicates(
+        preds
+            .iter()
+            .filter(|p| !matches!(p, EarlyPredicate::IsNotNull)),
+        &dict_vec.data_type(),
+    );
     if non_null_preds.is_empty() {
         return Ok(Some(vec![true; dict_vec.len()]));
     }
-    let sel = eval_early_predicates(&non_null_preds, dict_vec, None)?;
+    let sel = eval_compiled_early_predicates(&non_null_preds, dict_vec, None)?;
     Ok(Some(
         (0..dict_vec.len()).map(|i| sel.is_selected(i)).collect(),
     ))

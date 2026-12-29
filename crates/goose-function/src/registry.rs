@@ -702,6 +702,63 @@ impl FuncRegistry {
                     Vector::new_constant(out, N)
                 }
             }
+            Expr::Case {
+                operand,
+                when_then,
+                else_expr,
+                data_type,
+            } => {
+                let operand = match operand {
+                    Some(operand) => Some(child!(operand)),
+                    None => None,
+                };
+                // Only the arm that wins is evaluated, so an error in another arm stays unseen.
+                let mut winner = else_expr.as_deref();
+                for (when, then) in when_then {
+                    let when = child!(when);
+                    let matched = match &operand {
+                        Some(operand) => self.eval_binary(
+                            BinaryOp::Eq,
+                            operand,
+                            &when,
+                            None,
+                            &DataType::Boolean,
+                        )?,
+                        None => when,
+                    };
+                    if matched.get_scalar(0) == ScalarValue::Boolean(true) {
+                        winner = Some(then);
+                        break;
+                    }
+                }
+                let Some(winner) = winner else {
+                    return Ok(Some(Vector::new_null(data_type.clone(), N)));
+                };
+                let value = child!(winner);
+                if *data_type == DataType::Null || value.data_type() == *data_type {
+                    value
+                } else {
+                    self.eval_cast(&value, None, data_type)?
+                }
+            }
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = child!(expr);
+                let (low, high) = (child!(low), child!(high));
+                let bool_type = &DataType::Boolean;
+                let above = self.eval_binary(BinaryOp::GtEq, &value, &low, None, bool_type)?;
+                let below = self.eval_binary(BinaryOp::LtEq, &value, &high, None, bool_type)?;
+                let within = self.eval_binary(BinaryOp::And, &above, &below, None, bool_type)?;
+                if *negated {
+                    self.eval_unary(UnaryOp::Not, &within, None, bool_type)?
+                } else {
+                    within
+                }
+            }
             Expr::ScalarFunction {
                 func: ScalarFunc::Coalesce,
                 args,

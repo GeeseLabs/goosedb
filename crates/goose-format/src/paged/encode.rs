@@ -1373,37 +1373,24 @@ fn frame_zone_map(
     vector: &Vector,
     nulls: Option<&Bitmap>,
 ) -> (Option<ScalarValue>, Option<ScalarValue>) {
-    let mut min: Option<ScalarValue> = None;
-    let mut max: Option<ScalarValue> = None;
-    for row in (0..vector.len()).filter(|&row| nulls.is_none_or(|bm| bm.is_set(row))) {
-        let value = vector.get_scalar(row);
-        if matches!(value, ScalarValue::Float32(v) if v.is_nan())
-            || matches!(value, ScalarValue::Float64(v) if v.is_nan())
-        {
-            return (None, None);
-        }
-        if min.as_ref().is_none_or(|m| value < *m) {
-            min = Some(value.clone());
-        }
-        if max.as_ref().is_none_or(|m| value > *m) {
-            max = Some(value);
-        }
+    match goose_vector::min_max(vector, nulls) {
+        // NaN orders last, so it is the maximum whenever one occurs.
+        Some((_, ScalarValue::Float32(max))) if max.is_nan() => (None, None),
+        Some((_, ScalarValue::Float64(max))) if max.is_nan() => (None, None),
+        bounds => bounds.unzip(),
     }
-    (min, max)
 }
 
 /// Paged integer columns and zone-map bounds store timestamps as i64 nanoseconds, which cover
 /// 1677-09-21 to 2262-04-11. A column holding a timestamp outside that range is written as
 /// `Frame` pages, which keep microseconds, and without bounds.
 fn exceeds_nanosecond_range(vector: &Vector) -> bool {
-    vector.data_type() == DataType::TimestampMicros
-        && (0..vector.len()).any(|row| {
-            !vector.is_null(row)
-                && matches!(
-                    vector.get_scalar(row),
-                    ScalarValue::TimestampMicros(micros) if micros_to_nanos(micros).is_err()
-                )
-        })
+    if vector.data_type() != DataType::TimestampMicros {
+        return false;
+    }
+    // The conversion is monotonic, so the extremes decide for every row.
+    let overflows = |value: &ScalarValue| matches!(value, ScalarValue::TimestampMicros(micros) if micros_to_nanos(*micros).is_err());
+    goose_vector::min_max(vector, None).is_some_and(|(min, max)| overflows(&min) || overflows(&max))
 }
 
 // =============================================================================

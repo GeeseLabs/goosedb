@@ -14,6 +14,8 @@
 
 //! Format-agnostic column zone-map statistics, range aggregation, and `eval_range` pruning.
 
+use std::cmp::Ordering;
+
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -32,38 +34,46 @@ pub struct ColumnStats {
 
 impl ColumnStats {
     pub fn exact(val: ScalarValue) -> Self {
+        if val.is_null() {
+            return Self {
+                min: None,
+                max: None,
+                null_count: None,
+                nan_count: Some(0),
+            };
+        }
+        let nan_count = (!is_nan(&val)).then_some(0);
         Self {
             min: Some(val.clone()),
             max: Some(val),
             null_count: Some(0),
-            nan_count: None,
+            nan_count,
         }
     }
 
+    /// Statistics of two units taken together.
+    ///
+    /// A bound of the result covers both units, so a bound missing on either side is missing from
+    /// the result. A NaN bound says nothing about the finite values: it counts as missing, and a
+    /// NaN count that denies it becomes unknown.
     pub fn merge(&self, other: &Self) -> Self {
-        let min = match (&self.min, &other.min) {
-            (Some(a), Some(b)) => Some(if a <= b { a.clone() } else { b.clone() }),
-            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
+        let bound = |a: Option<&ScalarValue>, b: Option<&ScalarValue>, keep_right: Ordering| {
+            let (a, b) = (finite_bound(a)?, finite_bound(b)?);
+            Some(if b.cmp(a) == keep_right { b } else { a }.clone())
         };
-        let max = match (&self.max, &other.max) {
-            (Some(a), Some(b)) => Some(if a >= b { a.clone() } else { b.clone() }),
-            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
-        };
-        let null_count = match (self.null_count, other.null_count) {
-            (Some(a), Some(b)) => Some(a + b),
-            _ => None,
-        };
+        let count = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
         Self {
-            min,
-            max,
-            null_count,
-            nan_count: self
-                .nan_count
-                .zip(other.nan_count)
-                .and_then(|(a, b)| a.checked_add(b)),
+            min: bound(self.min.as_ref(), other.min.as_ref(), Ordering::Less),
+            max: bound(self.max.as_ref(), other.max.as_ref(), Ordering::Greater),
+            null_count: count(self.null_count, other.null_count),
+            nan_count: count(self.known_nan_count(), other.known_nan_count()),
         }
+    }
+
+    /// The NaN count, unless a NaN bound contradicts a count of zero.
+    fn known_nan_count(&self) -> Option<u64> {
+        let has_nan_bound = [&self.min, &self.max].into_iter().flatten().any(is_nan);
+        self.nan_count.filter(|&count| count > 0 || !has_nan_bound)
     }
 
     /// Converts column min/max/null statistics into a [`DataRange`] for unified `eval_range`
@@ -73,16 +83,48 @@ impl ColumnStats {
         if self.min.is_none() && self.max.is_none() {
             return None;
         }
-        // Physical upper bounds may omit NaNs. SQL orders NaN last, so a finite
-        // maximum alone cannot exclude it during pruning.
-        let max = match (data_type, self.max.as_ref()) {
-            (_, max) if self.nan_count == Some(0) => max,
-            (DataType::Float32, Some(_)) => Some(&ScalarValue::Float32(f32::NAN)),
-            (DataType::Float64, Some(_)) => Some(&ScalarValue::Float64(f64::NAN)),
-            (_, max) => max,
+        // Physical upper bounds may omit NaNs. SQL orders NaN last, so only a zero NaN count
+        // lets a finite maximum exclude it. The float order has end points of its own, which
+        // stand in for a missing or NaN bound.
+        let has_nan = self.known_nan_count() != Some(0);
+        let float_ends = match data_type {
+            DataType::Float32 => Some((
+                ScalarValue::Float32(f32::NEG_INFINITY),
+                ScalarValue::Float32(if has_nan { f32::NAN } else { f32::INFINITY }),
+            )),
+            DataType::Float64 => Some((
+                ScalarValue::Float64(f64::NEG_INFINITY),
+                ScalarValue::Float64(if has_nan { f64::NAN } else { f64::INFINITY }),
+            )),
+            _ => None,
         };
-        DataRange::from_min_max(data_type, self.min.as_ref(), max, contains_null)
+        let Some((lowest, highest)) = float_ends else {
+            return DataRange::from_min_max(
+                data_type,
+                self.min.as_ref(),
+                self.max.as_ref(),
+                contains_null,
+            );
+        };
+        let min = finite_bound(self.min.as_ref()).unwrap_or(&lowest);
+        let max = finite_bound(self.max.as_ref())
+            .filter(|_| !has_nan)
+            .unwrap_or(&highest);
+        DataRange::from_min_max(data_type, Some(min), Some(max), contains_null)
     }
+}
+
+fn is_nan(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float32(v) => v.is_nan(),
+        ScalarValue::Float64(v) => v.is_nan(),
+        _ => false,
+    }
+}
+
+/// A bound on the values other than NaN.
+fn finite_bound(bound: Option<&ScalarValue>) -> Option<&ScalarValue> {
+    bound.filter(|value| !is_nan(value))
 }
 
 /// Inclusive width of two physical integer endpoints. A full-width domain may span
@@ -147,23 +189,23 @@ impl PlanningStatsAccumulator {
             .nulls
             .zip(stats.null_count)
             .and_then(|(a, b)| a.checked_add(b));
+        let known_nans = stats.known_nan_count();
         self.nans = self
             .nans
-            .zip(stats.nan_count)
+            .zip(known_nans)
             .and_then(|(a, b)| a.checked_add(b));
         if count == 0
             || stats.null_count == Some(count)
-            || stats
-                .nan_count
+            || known_nans
                 .is_some_and(|n| n.checked_add(stats.null_count.unwrap_or(0)) == Some(count))
         {
             return true;
         }
-        match stats.min.zip(stats.max) {
+        match finite_bound(stats.min.as_ref()).zip(finite_bound(stats.max.as_ref())) {
             Some((lo, hi)) if self.complete => {
                 self.bounds = Some(match self.bounds.take() {
-                    Some((old_lo, old_hi)) => (old_lo.min(lo), old_hi.max(hi)),
-                    None => (lo, hi),
+                    Some((old_lo, old_hi)) => (old_lo.min(lo.clone()), old_hi.max(hi.clone())),
+                    None => (lo.clone(), hi.clone()),
                 });
             }
             _ => self.complete = false,

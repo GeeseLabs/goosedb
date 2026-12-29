@@ -1439,3 +1439,58 @@ fn unary_not_coerces_null_typed_operands_to_boolean() {
         } if **expr == Expr::Literal(ScalarValue::Null(DataType::Boolean))
     ));
 }
+
+#[test]
+fn approx_quantiles_validates_each_element_exactly() {
+    let one = 10i128.pow(37);
+    let decimal = |v: i128| ScalarValue::Decimal128(v, 38, 37);
+    let quantile = |element: ScalarValue| {
+        let mut builder = goose_ir::VariantBuilder::new();
+        builder.begin_array();
+        let ScalarValue::Variant(element) = element.cast_to(&DataType::Variant).unwrap() else {
+            panic!("expected a Variant");
+        };
+        builder.add_value(element.as_ref()).unwrap();
+        builder.end_array().unwrap();
+        let array = lit(ScalarValue::Variant(builder.finish().unwrap()));
+        let checked = check(aggregate(AggFunc::ApproxQuantiles, vec![col("f64"), array]))?;
+        let Expr::Aggregate { args, .. } = &checked else {
+            panic!("expected an aggregate, got {checked:?}");
+        };
+        let Expr::Literal(ScalarValue::Variant(quantiles)) = &args[1] else {
+            panic!("expected constant quantiles, got {args:?}");
+        };
+        Ok(quantiles.as_ref().get_index(0).and_then(|q| match q {
+            goose_ir::VariantRef::Float(f) => Some(f),
+            _ => None,
+        }))
+    };
+    for (element, expected) in [
+        (0i64.into(), 0.0),
+        (1u64.into(), 1.0),
+        (0.25f32.into(), 0.25),
+        (0.1f32.into(), f64::from(0.1f32)),
+        (0.9f64.into(), 0.9),
+        (decimal(0), 0.0),
+        (decimal(one), 1.0),
+        (decimal(one / 10), 0.1),
+        (ScalarValue::Decimal128(7, 1, 1), 0.7),
+    ] {
+        assert_eq!(quantile(element), Ok(Some(expected)));
+    }
+    // These round to a double inside the range.
+    for element in [decimal(one + 1), decimal(-1)] {
+        assert_eq!(quantile(element), Err(ErrorCode::InvalidSql));
+    }
+    for element in [
+        2i64.into(),
+        (-1i64).into(),
+        f32::NAN.into(),
+        1.5f32.into(),
+        f64::INFINITY.into(),
+        "0.5".into(),
+        true.into(),
+    ] {
+        assert_eq!(quantile(element), Err(ErrorCode::InvalidSql));
+    }
+}

@@ -14,6 +14,7 @@
 
 use std::hash::Hash;
 
+use goose_function::predicate::ValueSet;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -66,7 +67,7 @@ pub trait CompiledIntKey: FixedLe + Copy + Ord + Eq + Hash {
     fn as_i64(self) -> i64;
     fn span_from_bounds(min: Self, max: Self) -> Self::Span;
     fn rf_bitset(self, min: Self, span: Self::Span, bitset: &ExactBitset) -> bool;
-    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64>;
+    fn scalar_to_i64(dt: &DataType, sv: &ScalarValue) -> Option<i64>;
 }
 
 impl CompiledIntKey for i32 {
@@ -95,7 +96,7 @@ impl CompiledIntKey for i32 {
         rf_bitset_i32(self, min, span, bitset)
     }
     #[inline(always)]
-    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
+    fn scalar_to_i64(_dt: &DataType, sv: &ScalarValue) -> Option<i64> {
         match sv {
             ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i64::from(*x)),
             ScalarValue::Int64(x) => Some(*x),
@@ -130,22 +131,27 @@ impl CompiledIntKey for i64 {
         rf_bitset_i64(self, min, span, bitset)
     }
     #[inline(always)]
-    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
+    fn scalar_to_i64(dt: &DataType, sv: &ScalarValue) -> Option<i64> {
         match sv {
             ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => Some(*x),
-            ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i64::from(*x)),
+            ScalarValue::Int32(x) => Some(i64::from(*x)),
+            // Date32 literals on TimestampMicros columns must convert days to microseconds
+            // through the decoded MembershipSet / comparison kernel rather than matching raw days.
+            ScalarValue::Date32(x) if !matches!(dt, DataType::TimestampMicros) => {
+                Some(i64::from(*x))
+            }
             _ => None,
         }
     }
 }
 
-fn collect_int_set<T: CompiledIntKey>(vals: &[ScalarValue]) -> Option<Vec<T>> {
+fn collect_int_set<T: CompiledIntKey>(dt: &DataType, vals: &[ScalarValue]) -> Option<Vec<T>> {
     let mut set = Vec::with_capacity(vals.len());
     for sv in vals {
         if sv.is_null() {
             continue;
         }
-        let x64 = T::scalar_to_i64(sv)?;
+        let x64 = T::scalar_to_i64(dt, sv)?;
         if let Some(x) = T::try_from_i64(x64) {
             set.push(x);
         }
@@ -190,7 +196,7 @@ pub enum IntAtom<'a, T: CompiledIntKey> {
         lo: i64,
         hi: i64,
     },
-    InSet(Vec<T>),
+    InSet(ValueSet<T>),
 }
 
 impl<'a, T: CompiledIntKey> IntAtom<'a, T> {
@@ -215,7 +221,7 @@ impl<'a, T: CompiledIntKey> IntAtom<'a, T> {
                 let v64 = v.as_i64();
                 v64 >= *lo && v64 <= *hi
             }
-            Self::InSet(vals) => vals.contains(&v),
+            Self::InSet(set) => set.contains(v),
         }
     }
 }
@@ -248,9 +254,9 @@ pub type CompiledI32<'a> = CompiledInt<'a, i32>;
 pub type CompiledI64<'a> = CompiledInt<'a, i64>;
 
 impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
-    pub fn compile(preds: &'a [EarlyPredicate]) -> Option<Self> {
+    pub fn compile(dt: &DataType, preds: &'a [EarlyPredicate]) -> Option<Self> {
         if let Some((lo, hi)) = integer_bounds(preds, T::MIN_I128, T::MAX_I128, |v| {
-            T::scalar_to_i64(v).map(i128::from)
+            T::scalar_to_i64(dt, v).map(i128::from)
         }) {
             return Some(if lo > hi {
                 Self::AlwaysFalse
@@ -330,7 +336,7 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                     if lit.is_null() {
                         return Some(Self::AlwaysFalse);
                     }
-                    let x64 = T::scalar_to_i64(lit)?;
+                    let x64 = T::scalar_to_i64(dt, lit)?;
                     if let Some(x) = T::try_from_i64(x64) {
                         atoms.push(IntAtom::Cmp { op: *op, lit: x });
                     } else {
@@ -341,8 +347,8 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                     if low.is_null() || high.is_null() {
                         return Some(Self::AlwaysFalse);
                     }
-                    let lo64 = T::scalar_to_i64(low)?;
-                    let hi64 = T::scalar_to_i64(high)?;
+                    let lo64 = T::scalar_to_i64(dt, low)?;
+                    let hi64 = T::scalar_to_i64(dt, high)?;
                     if lo64 > hi64 {
                         return Some(Self::AlwaysFalse);
                     }
@@ -356,7 +362,7 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                     if vals.is_empty() {
                         return Some(Self::AlwaysFalse);
                     }
-                    let set = collect_int_set::<T>(vals)?;
+                    let set = collect_int_set::<T>(dt, vals)?;
                     if set.is_empty() {
                         return Some(Self::AlwaysFalse);
                     }
@@ -366,7 +372,7 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                             lit: set[0],
                         });
                     } else {
-                        atoms.push(IntAtom::InSet(set));
+                        atoms.push(IntAtom::InSet(ValueSet::new(set)));
                     }
                 }
             }
@@ -392,16 +398,16 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
 pub enum FloatAtom<T> {
     Cmp { op: BinaryOp, lit: T },
     Between { lo: T, hi: T },
-    InSet(Vec<T>),
+    InSet(ValueSet<T>),
 }
 
-impl<T: Copy + Ord> FloatAtom<T> {
+impl<T: Copy + Ord + Hash> FloatAtom<T> {
     #[inline(always)]
     pub(super) fn matches(&self, v: T) -> bool {
         match self {
             FloatAtom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
             FloatAtom::Between { lo, hi } => v >= *lo && v <= *hi,
-            FloatAtom::InSet(vals) => vals.contains(&v),
+            FloatAtom::InSet(set) => set.contains(v),
         }
     }
 }
@@ -414,7 +420,7 @@ pub enum CompiledFloat<T> {
     Multi(Vec<FloatAtom<T>>),
 }
 
-fn compile_float<T: Ord>(
+fn compile_float<T: Copy + Ord + Hash>(
     preds: &[EarlyPredicate],
     literal: impl Fn(&ScalarValue) -> Option<T>,
 ) -> Option<CompiledFloat<T>> {
@@ -460,7 +466,7 @@ fn compile_float<T: Ord>(
                 if set.is_empty() {
                     return Some(CompiledFloat::AlwaysFalse);
                 }
-                atoms.push(FloatAtom::InSet(set));
+                atoms.push(FloatAtom::InSet(ValueSet::new(set)));
             }
         }
     }
@@ -524,9 +530,9 @@ fn integer_bounds(
 impl<'a> CompiledPreds<'a> {
     pub fn compile(dt: &DataType, preds: &'a [EarlyPredicate]) -> Option<Self> {
         match dt {
-            DataType::Int32 | DataType::Date32 => CompiledI32::compile(preds).map(Self::I32),
+            DataType::Int32 | DataType::Date32 => CompiledI32::compile(dt, preds).map(Self::I32),
             DataType::Int64 | DataType::TimestampMicros => {
-                CompiledI64::compile(preds).map(Self::I64)
+                CompiledI64::compile(dt, preds).map(Self::I64)
             }
             DataType::Float32 => compile_float(preds, |v| match v {
                 ScalarValue::Float32(x) => Some(goose_vector::OrderedF32(*x)),
@@ -714,7 +720,7 @@ fn eval_int_on_raw_dict<T: CompiledIntKey>(
     )
 }
 
-fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord>(
+fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord + Hash>(
     compiled: &CompiledFloat<K>,
     raw_buf: &[u8],
     num_values: usize,

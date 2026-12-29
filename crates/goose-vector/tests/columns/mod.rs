@@ -20,6 +20,7 @@ mod chunk_selection;
 mod concat;
 mod concrete;
 mod frame_validation;
+pub mod min_max;
 mod selection_model;
 mod shapes;
 mod variant_layout;

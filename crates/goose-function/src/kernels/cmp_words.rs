@@ -72,7 +72,7 @@ pub(super) fn map_dictionary_bits(
     )
 }
 
-pub(super) fn map_dictionary_selection(
+pub(crate) fn map_dictionary_selection(
     d: &DictionaryVector,
     active: Option<&Bitmap>,
     selected: &SelectivityVector,
@@ -108,7 +108,7 @@ pub(super) fn comparison_codes(
 }
 
 #[inline]
-pub(super) fn eval_masked_words(
+pub(crate) fn eval_masked_words(
     len: usize,
     active_bm: Option<&Bitmap>,
     left: Option<&Bitmap>,
@@ -140,7 +140,7 @@ pub(super) fn eval_masked_words(
 }
 
 #[inline]
-pub(super) fn eval_sparse_mask_bits(mut mask: u64, mut pred: impl FnMut(usize) -> bool) -> u64 {
+pub(crate) fn eval_sparse_mask_bits(mut mask: u64, mut pred: impl FnMut(usize) -> bool) -> u64 {
     let mut out = 0u64;
     while mask != 0 {
         let bit = mask.trailing_zeros() as usize;
@@ -168,7 +168,7 @@ fn pack_bool64(flags: &[u8; 64]) -> u64 {
 }
 
 #[inline]
-pub(super) fn eval_prim_slice_words<T: Copy>(
+pub(crate) fn eval_prim_slice_words<T: Copy>(
     vals: &[T],
     active_bm: Option<&Bitmap>,
     nulls_bm: Option<&Bitmap>,

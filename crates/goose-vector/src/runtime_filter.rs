@@ -32,6 +32,8 @@ use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::hash::hash_bytes;
 use goose_ir::lit;
+use goose_ir::types::OrderedF32;
+use goose_ir::types::OrderedF64;
 
 use crate::Bitmap;
 use crate::FlatVector;
@@ -40,6 +42,9 @@ use crate::SelectivityVector;
 use crate::Vector;
 use crate::bitmap::combine_nulls;
 use crate::concrete::ConcreteFlatView;
+use crate::min_max::extremes;
+use crate::min_max::integer_extremes;
+use crate::min_max::valid_rows;
 
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
@@ -597,36 +602,40 @@ impl RuntimeFilter {
                     && source.is_signed_integer() == target.is_signed_integer()
                     && source.nominal_byte_width() >= target.nominal_byte_width())
         }) {
-            let mut min: Option<ScalarValue> = None;
-            let mut max: Option<ScalarValue> = None;
-            for input in inputs {
-                for row in 0..input.len() {
-                    if input.is_null(row) {
-                        continue;
+            let bounds = if *target == DataType::Binary {
+                let lanes = inputs.iter().filter_map(|input| match input {
+                    FlatVector::Binary { views, buffers, .. } => {
+                        Some(valid_rows(input, None).map(|row| views[row].0.as_bytes(buffers)))
                     }
-                    let mut value = input.get_scalar(row);
-                    if value.data_type() != *target {
-                        let Ok(converted) = value.cast_to(target) else {
-                            continue;
-                        };
-                        value = converted;
-                    }
-                    if min
-                        .as_ref()
-                        .is_none_or(|m| value.sql_partial_cmp(m).is_some_and(|o| o.is_lt()))
-                    {
-                        min = Some(value.clone());
-                    }
-                    if max
-                        .as_ref()
-                        .is_none_or(|m| value.sql_partial_cmp(m).is_some_and(|o| o.is_gt()))
-                    {
-                        max = Some(value);
-                    }
-                }
-            }
-            return Some(match (min, max) {
-                (Some(min), Some(max)) => Self {
+                    _ => None,
+                });
+                extremes(lanes.flatten(), |a, b| a.cmp(b)).map(|(min, max)| {
+                    (
+                        ScalarValue::Binary(min.to_vec()),
+                        ScalarValue::Binary(max.to_vec()),
+                    )
+                })
+            } else {
+                // A wider key outside the target type equals no probe value.
+                let representable = integer_limits(target)?;
+                let limits = |value: &i128| representable.contains(value);
+                let (min, max) = inputs
+                    .iter()
+                    .filter_map(|input| integer_extremes(input, limits))
+                    .reduce(|(lo, hi), (min, max)| (lo.min(min), hi.max(max)))
+                    .unzip();
+                min.zip(max)
+                    .map(|(min, max)| -> Result<_, goose_ir::IrError> {
+                        Ok((
+                            ScalarValue::from_integer(min, target)?,
+                            ScalarValue::from_integer(max, target)?,
+                        ))
+                    })
+                    .transpose()
+                    .ok()?
+            };
+            return Some(match bounds {
+                Some((min, max)) => Self {
                     producer_join_id: None,
                     column_name: name.to_owned(),
                     kind: RuntimeFilterKind::Range { min, max },
@@ -634,7 +643,7 @@ impl RuntimeFilter {
                     logical_type: Some(target.clone()),
                     advisory: false,
                 },
-                _ => Self::empty(name),
+                None => Self::empty(name),
             });
         }
         let mut i32s = Vec::new();
@@ -758,6 +767,17 @@ impl RuntimeFilter {
                             },
                         ));
                     }
+                    if let RuntimeFilterKind::Range { min, max } = &self.kind
+                        && let Some(hits) = eval_range(
+                            (min, max),
+                            &dict.values,
+                            Some((indices, valid)),
+                            len,
+                            active_bm,
+                        )
+                    {
+                        return SelectivityVector::from_bitmap(hits);
+                    }
                     return SelectivityVector::from_bitmap(eval_words_with_masks(
                         len,
                         active_bm,
@@ -784,6 +804,11 @@ impl RuntimeFilter {
             }
         };
 
+        if let RuntimeFilterKind::Range { min, max } = &self.kind
+            && let Some(hits) = eval_range((min, max), flat, None, len, active_bm)
+        {
+            return SelectivityVector::from_bitmap(hits);
+        }
         match (&self.kind, flat) {
             (
                 RuntimeFilterKind::Int {
@@ -976,6 +1001,111 @@ fn eval_int(
         }
     };
     SelectivityVector::from_bitmap(mask)
+}
+
+/// Values of an integer type.
+fn integer_limits(target: &DataType) -> Option<std::ops::RangeInclusive<i128>> {
+    let bits = target.integer_bits()?;
+    Some(if target.is_signed_integer() {
+        -(1 << (bits - 1))..=(1 << (bits - 1)) - 1
+    } else {
+        0..=(1 << bits) - 1
+    })
+}
+
+/// Tests lanes of `flat` against an inclusive range without building scalars. With `codes`, row
+/// `i` reads the dictionary entry `codes[i]`. Returns `None` for type pairs whose comparison
+/// needs a conversion.
+fn eval_range(
+    (min, max): (&ScalarValue, &ScalarValue),
+    flat: &FlatVector,
+    codes: Option<(&[u32], Option<&Bitmap>)>,
+    len: usize,
+    active: Option<&Bitmap>,
+) -> Option<Bitmap> {
+    let entry_valid = flat.nulls();
+    macro_rules! select {
+        (|$row:ident| $test:expr) => {
+            match codes {
+                None => eval_words_with_masks(len, active, entry_valid, |$row| $test),
+                Some((codes, valid)) => eval_words_with_masks(len, active, valid, |i| {
+                    let $row = codes[i] as usize;
+                    entry_valid.is_none_or(|v| v.is_set($row)) && $test
+                }),
+            }
+        };
+    }
+    macro_rules! integers {
+        ($values:expr, $ty:ty) => {{
+            // Clamping keeps the comparison in the lane type. A range that misses the type
+            // altogether is empty.
+            let limits = i128::from(<$ty>::MIN)..=i128::from(<$ty>::MAX);
+            let lo = min.as_integer()?.max(*limits.start());
+            let hi = max.as_integer()?.min(*limits.end());
+            if lo > hi {
+                return Some(Bitmap::new_all_unset(len));
+            }
+            let (lo, hi) = (<$ty>::try_from(lo).ok()?, <$ty>::try_from(hi).ok()?);
+            let values = $values.as_slice();
+            select!(|row| values[row] >= lo && values[row] <= hi)
+        }};
+    }
+    Some(match (flat, min, max) {
+        (FlatVector::Int8 { values, .. }, ..) => integers!(values, i8),
+        (FlatVector::Int16 { values, .. }, ..) => integers!(values, i16),
+        (FlatVector::Int32 { values, .. }, ..) => integers!(values, i32),
+        (FlatVector::Int64 { values, .. }, ..) => integers!(values, i64),
+        (FlatVector::UInt8 { values, .. }, ..) => integers!(values, u8),
+        (FlatVector::UInt16 { values, .. }, ..) => integers!(values, u16),
+        (FlatVector::UInt32 { values, .. }, ..) => integers!(values, u32),
+        (FlatVector::UInt64 { values, .. }, ..) => integers!(values, u64),
+        (FlatVector::Date32 { values, .. }, ScalarValue::Date32(lo), ScalarValue::Date32(hi)) => {
+            select!(|row| values[row] >= *lo && values[row] <= *hi)
+        }
+        (
+            FlatVector::TimestampMicros { values, .. },
+            ScalarValue::TimestampMicros(lo),
+            ScalarValue::TimestampMicros(hi),
+        ) => select!(|row| values[row] >= *lo && values[row] <= *hi),
+        (
+            FlatVector::Float32 { values, .. },
+            ScalarValue::Float32(lo),
+            ScalarValue::Float32(hi),
+        ) => {
+            let (lo, hi) = (OrderedF32(*lo), OrderedF32(*hi));
+            select!(|row| (lo..=hi).contains(&OrderedF32(values[row])))
+        }
+        (
+            FlatVector::Float64 { values, .. },
+            ScalarValue::Float64(lo),
+            ScalarValue::Float64(hi),
+        ) => {
+            let (lo, hi) = (OrderedF64(*lo), OrderedF64(*hi));
+            select!(|row| (lo..=hi).contains(&OrderedF64(values[row])))
+        }
+        (
+            FlatVector::Decimal128 { values, scale, .. },
+            ScalarValue::Decimal128(lo, _, lo_scale),
+            ScalarValue::Decimal128(hi, _, hi_scale),
+        ) if scale == lo_scale && scale == hi_scale => {
+            select!(|row| values[row] >= *lo && values[row] <= *hi)
+        }
+        (FlatVector::Utf8 { views, buffers, .. }, ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) => {
+            select!(|row| {
+                let value = views[row].as_bytes(buffers);
+                value >= lo.as_bytes() && value <= hi.as_bytes()
+            })
+        }
+        (
+            FlatVector::Binary { views, buffers, .. },
+            ScalarValue::Binary(lo),
+            ScalarValue::Binary(hi),
+        ) => select!(|row| {
+            let value = views[row].0.as_bytes(buffers);
+            value >= lo.as_slice() && value <= hi.as_slice()
+        }),
+        _ => return None,
+    })
 }
 
 fn bitset_covers_range(min: i64, max: i64, words: &ExactBitset) -> bool {

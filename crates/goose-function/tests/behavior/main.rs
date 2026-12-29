@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod constant_folding;
 mod kernel_selection;
+mod membership;
 mod scalar_functions;
 mod variant_kernels;
