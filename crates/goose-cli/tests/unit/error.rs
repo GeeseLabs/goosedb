@@ -45,7 +45,7 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
         (
             ErrorCode::AccessDenied,
             "Cannot modify a read-only catalog",
-            Some("read_only = true"),
+            Some("read_only = false"),
         ),
         (
             ErrorCode::AccessDenied,
@@ -60,7 +60,7 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
         (
             ErrorCode::InvalidSql,
             "Cannot create table 'lake.t' in read-only catalog 'lake'",
-            Some("read_only = true"),
+            Some("read_only = false"),
         ),
         (
             ErrorCode::AccessDenied,
@@ -89,7 +89,29 @@ fn human_errors_show_code_and_a_hint_that_matches_the_cause() {
         (
             ErrorCode::InvalidRequest,
             "Cannot modify a read-only catalog",
-            Some("read_only = true"),
+            Some("read_only = false"),
+        ),
+        // Ownership-conflict and control-plane 404 hints guide directly to the right CLI
+        // flags/commands.
+        (
+            ErrorCode::AccessDenied,
+            "ownership conflict on table 'app.users': table is managed by 'postberg' (goose.managed_by=postberg), rejecting write from 'adhoc'",
+            Some("--write-origin managed:<owner>"),
+        ),
+        (
+            ErrorCode::TableNotFound,
+            "HTTP 404 Not Found: Worker 'w-missing' is not registered",
+            Some("goose worker list"),
+        ),
+        (
+            ErrorCode::TableNotFound,
+            "HTTP 404 Not Found: Unknown job",
+            Some("goose job list"),
+        ),
+        (
+            ErrorCode::TableNotFound,
+            "Job 'job_missing' not found",
+            Some("goose job list"),
         ),
         // A message that already carries its own hint gets no second one.
         (

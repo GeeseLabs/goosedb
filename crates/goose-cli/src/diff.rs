@@ -74,6 +74,9 @@ pub struct DiffArgs {
     /// Choose a Goosefile for workspace relations or remote URI auth
     #[arg(short = 'w', long, value_name = "FILE")]
     pub workspace: Option<String>,
+    /// Disable automatic Goosefile discovery
+    #[arg(long)]
+    pub no_workspace: bool,
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
@@ -949,8 +952,11 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
     if args.show_sql {
         let left = resolve_source(&args.left, true)?;
         let right = resolve_source(&args.right, true)?;
-        let (workspace_loc, workspace_explicit) =
-            crate::config::client::resolve_workspace_only(&args.remote.files, args.workspace)?;
+        let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
+            &args.remote.files,
+            args.workspace,
+            args.no_workspace,
+        )?;
         let posture =
             crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
         let spec = if workspace_loc.is_some() {
@@ -1070,8 +1076,11 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
 
     let left = resolve_source(&args.left, false)?;
     let right = resolve_source(&args.right, false)?;
-    let (workspace_loc, workspace_explicit) =
-        crate::config::client::resolve_workspace_only(&args.remote.files, args.workspace)?;
+    let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
+        &args.remote.files,
+        args.workspace,
+        args.no_workspace,
+    )?;
     let posture = crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
     let spec = if workspace_loc.is_some() {
         Some(

@@ -29,6 +29,7 @@ pub struct CliError {
     pub message: String,
     sql: Option<Box<crate::diagnostic::SqlDiagnostic>>,
     source_location: Option<Box<crate::diagnostic::SourceLocation>>,
+    remote_hint: Option<String>,
     pub detail: Option<Box<ErrorDetailDto>>,
     pub reported: bool,
     interrupted: bool,
@@ -42,11 +43,21 @@ impl CliError {
             message: message.into(),
             sql: None,
             source_location: None,
+            remote_hint: None,
             detail: None,
             reported: false,
             interrupted: false,
             output_kind: None,
         }
+    }
+
+    pub(crate) fn remote_hint(&self) -> Option<&str> {
+        self.remote_hint.as_deref()
+    }
+
+    pub(crate) fn with_remote_hint(mut self, hint: impl Into<String>) -> Self {
+        self.remote_hint = Some(hint.into());
+        self
     }
 
     pub(crate) fn agent_location(&self) -> (Option<usize>, Option<usize>, &str) {

@@ -37,7 +37,7 @@ use crate::error::CliError;
 
 const MAX_SCRIPT_BYTES: usize = 8 << 20;
 
-fn from_workspace_io(err: exn::Exn<IoError>) -> exn::Exn<CliError> {
+pub(crate) fn from_workspace_io(err: exn::Exn<IoError>) -> exn::Exn<CliError> {
     let mut cli_err = CliError::from_io(err);
     if cli_err.code == goose_ir::ErrorCode::InvalidSql {
         let mut remapped = (*cli_err).clone();
@@ -61,7 +61,7 @@ pub(crate) fn init(path: &Path) -> exn::Result<(), CliError> {
 catalog = "lake"
 
 # Local files under ./data (Parquet, CSV, JSON lines or .goose). Omitting `type` mounts a
-# directory; other types are "cas", "iceberg", "iceberg_rest", "goose", "sample" and "remote".
+# directory; other types are "cas", "iceberg", "iceberg_rest", "directory", "sample" and "remote".
 [catalogs.lake]
 uri = "./data"
 read_only = true

@@ -382,6 +382,13 @@ fn reject_query_source(source: &str) -> exn::Result<(), CliError> {
 
 pub(crate) async fn run(args: CopyArgs) -> exn::Result<(), CliError> {
     reject_query_source(&args.source)?;
+    if args
+        .idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        exn::bail!(CliError::invalid_arg("--idempotency-key cannot be empty"));
+    }
     let delimiter = args.delimiter.as_deref().map(parse_delimiter).transpose()?;
     let settings = config::layers::Settings::load(&args.remote.files, false)?.file;
     let has_remote_connect = args.remote.connect.is_some()
@@ -393,10 +400,11 @@ pub(crate) async fn run(args: CopyArgs) -> exn::Result<(), CliError> {
     let has_workspace = args.workspace.is_some()
         || config::non_empty_env("GOOSE_WORKSPACE").is_some()
         || settings.client.workspace.is_some()
-        || goose_io::workspace::discover_in_dir(".")
-            .ok()
-            .flatten()
-            .is_some();
+        || (!args.no_workspace
+            && goose_io::workspace::discover_in_dir(".")
+                .ok()
+                .flatten()
+                .is_some());
     let has_table_context = has_remote_connect || has_catalog || has_workspace || args.append;
 
     let dest = classify_destination(&args, has_table_context)?;
@@ -489,9 +497,12 @@ async fn run_copy_to_table(
             let select = build_select_sql(&reader, args.filter.as_deref(), args.limit)?;
             let sql = SqlArgs {
                 command: Some(format!("{prefix} {select}")),
+                write_origin: args.write_origin,
+                idempotency_key: args.idempotency_key,
                 options: SqlOptions {
                     remote: args.remote,
                     workspace: args.workspace,
+                    no_workspace: args.no_workspace,
                     profile: args.profile,
                     catalog: args.catalog,
                     ..Default::default()
@@ -521,9 +532,12 @@ async fn run_copy_to_table(
         let sql = SqlArgs {
             command: Some(format!("{prefix} {tail}")),
             inputs: vec![format!("__goose_upload={upload_src}")],
+            write_origin: args.write_origin,
+            idempotency_key: args.idempotency_key,
             options: SqlOptions {
                 remote: args.remote,
                 workspace: args.workspace,
+                no_workspace: args.no_workspace,
                 profile: args.profile,
                 catalog: args.catalog,
                 ..Default::default()
@@ -550,9 +564,12 @@ async fn run_copy_to_table(
     let tail = build_select_sql(&src_expr, args.filter.as_deref(), args.limit)?;
     let sql = SqlArgs {
         command: Some(format!("{prefix} {tail}")),
+        write_origin: args.write_origin,
+        idempotency_key: args.idempotency_key,
         options: SqlOptions {
             remote: args.remote,
             workspace: args.workspace,
+            no_workspace: args.no_workspace,
             profile: args.profile,
             catalog: args.catalog,
             ..Default::default()
@@ -627,8 +644,34 @@ async fn run_copy_to_file_or_stdout(
         .await;
     }
 
-    let (workspace_loc, workspace_explicit) =
-        config::client::resolve_workspace_only(&args.remote.files, args.workspace.clone())?;
+    if args.idempotency_key.is_some() {
+        exn::bail!(CliError::invalid_arg(
+            "--idempotency-key applies to remote jobs; select a coordinator with --connect (-C) <TARGET>"
+        ));
+    }
+
+    let is_remote_src = args.source != "-"
+        && (goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source));
+    let local_src_exists = args.source != "-"
+        && !is_remote_src
+        && Path::new(&args.source)
+            .try_exists()
+            .map_err(|e| CliError::invalid_arg(format!("Cannot read source: {e}")))?;
+    // Pure local file / stdin / stdout copies that do not reference a workspace catalog relation
+    // or remote URI must not auto-discover an untrusted `./Goosefile.toml` in the working
+    // directory (which would confine paths to CWD, reject stdin, and mark the session read-only).
+    let pure_local_file_or_stdio = !dst_is_remote
+        && args.catalog.is_none()
+        && (args.source == "-"
+            || local_src_exists
+            || (!is_remote_src
+                && (args.source.contains(['/', '\\']) || args.from_format.is_some())));
+
+    let (workspace_loc, workspace_explicit) = config::client::resolve_workspace_only(
+        &args.remote.files,
+        args.workspace.clone(),
+        args.no_workspace || pure_local_file_or_stdio,
+    )?;
     let posture = crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
     let spec = if workspace_loc.is_some() {
         Some(
@@ -664,36 +707,29 @@ async fn run_copy_to_file_or_stdout(
         };
         _staged_stdin = Some(staged);
         expr
-    } else {
-        let is_remote =
-            goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
-        if is_remote {
-            let fmt = args
-                .from_format
-                .or_else(|| CopyFormat::from_location(&args.source));
-            format_reader_expr(&args.source, fmt, delimiter, args.no_header)
-        } else if Path::new(&args.source)
-            .try_exists()
-            .map_err(|e| CliError::invalid_arg(format!("Cannot read source: {e}")))?
-        {
-            if Path::new(&args.source).is_dir() {
-                exn::bail!(CliError::invalid_arg(
-                    "Expected a file, URI, workspace relation, or `-` for copy source, not a directory"
-                ));
-            }
-            let fmt = args
-                .from_format
-                .or_else(|| CopyFormat::from_location(&args.source))
-                .ok_or_else(|| {
-                    CliError::invalid_arg(format!(
-                        "Cannot infer source format from '{}'; specify --from-format",
-                        args.source
-                    ))
-                })?;
-            format_reader_expr(&args.source, Some(fmt), delimiter, args.no_header)
-        } else {
-            crate::repl::quote_table(&args.source)?
+    } else if is_remote_src {
+        let fmt = args
+            .from_format
+            .or_else(|| CopyFormat::from_location(&args.source));
+        format_reader_expr(&args.source, fmt, delimiter, args.no_header)
+    } else if local_src_exists {
+        if Path::new(&args.source).is_dir() {
+            exn::bail!(CliError::invalid_arg(
+                "Expected a file, URI, workspace relation, or `-` for copy source, not a directory"
+            ));
         }
+        let fmt = args
+            .from_format
+            .or_else(|| CopyFormat::from_location(&args.source))
+            .ok_or_else(|| {
+                CliError::invalid_arg(format!(
+                    "Cannot infer source format from '{}'; specify --from-format",
+                    args.source
+                ))
+            })?;
+        format_reader_expr(&args.source, Some(fmt), delimiter, args.no_header)
+    } else {
+        crate::repl::quote_table(&args.source)?
     };
 
     let settings_file = config::layers::Settings::load(&args.remote.files, false)?.file;
@@ -728,13 +764,28 @@ async fn run_remote_copy_to_file(
     dst_is_remote: bool,
     delimiter: Option<u8>,
 ) -> exn::Result<(), CliError> {
+    let settings = config::layers::Settings::load(&args.remote.files, false)?;
+    let ws_loc = if args.no_workspace {
+        args.workspace.clone()
+    } else {
+        crate::workspace::location(
+            args.workspace.clone(),
+            settings.file.client.workspace.clone(),
+            false,
+        )?
+    };
     let spec = crate::workspace::load_with_profile(
-        args.workspace.as_deref(),
+        ws_loc.as_deref(),
         args.profile.as_deref(),
         goose_io::workspace::TrustPosture::RemoteUntrusted,
     )
     .await?;
-    let mut remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
+    let mut remote = client::Remote::from_target(&target)?
+        .with_job_options(client::JobOptions {
+            write_origin: args.write_origin.clone(),
+            idempotency_key: args.idempotency_key.clone(),
+        })
+        .with_workspace(spec)?;
 
     let is_remote_src =
         goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
@@ -838,6 +889,20 @@ async fn run_remote_copy_to_file(
     )
 }
 
+fn query_local_copy_db(
+    db: &std::sync::Arc<Database>,
+    write_origin: Option<&crate::cli::WriteOriginArg>,
+    sql: &str,
+) -> exn::Result<goose_dataframe::QueryStream, CliError> {
+    let session = db
+        .session(goose_dataframe::SessionOptions::default())
+        .map_err(CliError::from_dataframe)?;
+    if let Some(origin) = write_origin {
+        session.set_write_origin(origin.to_wire());
+    }
+    session.query(sql, &[]).map_err(CliError::from_dataframe)
+}
+
 fn execute_local_db_copy(
     db: &std::sync::Arc<Database>,
     args: &CopyArgs,
@@ -850,9 +915,7 @@ fn execute_local_db_copy(
     if let Some(dst) = dst_location {
         if !dst_is_remote && matches!(dst_format, CopyFormat::Tsv | CopyFormat::Json) {
             let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
-            let mut stream = db
-                .query(&plan.select_sql, &[])
-                .map_err(CliError::from_dataframe)?;
+            let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &plan.select_sql)?;
             let schema = stream.schema().clone();
             let dst_path = Path::new(dst);
             let parent = dst_path
@@ -886,7 +949,7 @@ fn execute_local_db_copy(
         }
         let plan = compile_copy_sql(args, source_expr, Some(dst), dst_format)?;
         let sql = plan.copy_sql.expect("destination path produces COPY SQL");
-        let mut stream = db.query(&sql, &[]).map_err(CliError::from_dataframe)?;
+        let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &sql)?;
         while stream
             .next_batch()
             .map_err(CliError::from_dataframe)?
@@ -924,7 +987,7 @@ fn execute_local_db_copy(
             "COPY ({}) TO '{escaped}' WITH ({copy_opts})",
             plan.select_sql
         );
-        let mut stream = db.query(&copy_sql, &[]).map_err(CliError::from_dataframe)?;
+        let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &copy_sql)?;
         while stream
             .next_batch()
             .map_err(CliError::from_dataframe)?
@@ -938,9 +1001,7 @@ fn execute_local_db_copy(
     }
 
     let plan = compile_copy_sql(args, source_expr, None, dst_format)?;
-    let mut stream = db
-        .query(&plan.select_sql, &[])
-        .map_err(CliError::from_dataframe)?;
+    let mut stream = query_local_copy_db(db, args.write_origin.as_ref(), &plan.select_sql)?;
     let schema = stream.schema().clone();
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     stream_text_stdout(

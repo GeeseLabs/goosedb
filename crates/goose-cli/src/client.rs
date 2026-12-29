@@ -154,12 +154,6 @@ pub(crate) struct JobOptions {
     pub idempotency_key: Option<String>,
 }
 
-impl JobOptions {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.write_origin.is_none() && self.idempotency_key.is_none()
-    }
-}
-
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
     let url = Url::parse(endpoint).map_err(|_| CliError::invalid_arg("Invalid coordinator URL"))?;
     if !matches!(url.scheme(), "http" | "https")

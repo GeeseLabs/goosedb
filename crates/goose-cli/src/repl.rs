@@ -415,6 +415,10 @@ pub(crate) enum MetaPlan {
         value: String,
         changed_cwd: bool,
     },
+    PerfExport {
+        path: PathBuf,
+        no_sql: bool,
+    },
     RunSql {
         sql: String,
         table_pattern: Option<String>,
@@ -827,10 +831,7 @@ impl Session {
                     let path = ident::expand_path(path);
                     crate::profile::export::validate_html_path(&path)
                         .map_err(CliError::invalid_arg)?;
-                    self.settings.render.no_sql = no_sql;
-                    self.settings.render.profile_export = Some(path);
-                    self.settings.profile = true;
-                    Ok(updated(false))
+                    Ok(MetaPlan::PerfExport { path, no_sql })
                 } else if let Some(line) = toggle(value, &mut self.settings.profile)? {
                     Ok(print(line))
                 } else {
@@ -981,6 +982,11 @@ impl Session {
                 write_message(output, &text)?;
             }
             MetaPlan::Updated { .. } => {}
+            MetaPlan::PerfExport { path, no_sql } => {
+                self.settings.render.no_sql = no_sql;
+                self.settings.render.profile_export = Some(path);
+                self.settings.profile = true;
+            }
             MetaPlan::Connect(target) => {
                 let normalized = match target {
                     Some(args) => format!(".connect {args}"),

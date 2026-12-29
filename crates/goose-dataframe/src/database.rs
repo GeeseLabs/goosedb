@@ -671,6 +671,11 @@ impl Session {
     }
 
     #[doc(hidden)]
+    pub fn set_write_origin(&self, origin: goose_ir::WriteOriginWire) {
+        self.ctx.lock().set_write_origin(origin);
+    }
+
+    #[doc(hidden)]
     pub fn workspace_digest(&self) -> Option<String> {
         self.ctx.lock().workspace_digest().map(str::to_owned)
     }

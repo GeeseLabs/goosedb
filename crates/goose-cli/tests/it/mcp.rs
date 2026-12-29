@@ -623,3 +623,172 @@ fn oversized_jsonrpc_line_returns_invalid_request_and_recovers() {
     assert_eq!(replies[1]["id"], 2);
     assert_eq!(replies[1]["result"], json!({}));
 }
+
+#[test]
+fn catalog_is_default_memory_read_only_and_readonly_syntax_vs_guardrail_codes() {
+    let home = fixture();
+    let check_catalogs = |cats: &[Value], expected_default: &str, expected_memory_ro: bool| {
+        let mut saw_default = false;
+        let mut saw_memory = false;
+        for cat in cats {
+            let name = cat["name"].as_str().expect("catalog name string");
+            let is_def = cat["is_default"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("is_default must be bool, never null: {cat}"));
+            let ro = cat["read_only"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("read_only must be bool: {cat}"));
+            assert_eq!(is_def, name == expected_default, "{cat}");
+            if is_def {
+                saw_default = true;
+            }
+            if name == "memory" {
+                saw_memory = true;
+                assert_eq!(ro, expected_memory_ro, "memory read_only mismatch: {cat}");
+            }
+        }
+        assert!(
+            saw_default,
+            "missing default catalog {expected_default} in {cats:?}"
+        );
+        assert!(saw_memory, "missing memory catalog in {cats:?}");
+    };
+
+    // 1. Local workspace without `[defaults].catalog`: `memory` is default (`is_default: true`) and
+    //    `read_only` reflects `--read-only` (true) vs `--allow-writes` (false). Also verify SQL
+    //    syntax errors in `--read-only` mode return `sql_syntax_error` while DDL/DML writes return
+    //    `access_denied` (never `invalid_request`).
+    let ro_local = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml"],
+        vec![
+            call("list_catalogs", json!({})),
+            call("workspace_status", json!({})),
+            query("SELECT FROM"),
+            query("SELEC 1"),
+            query("SELECT 'unterminated"),
+            call("explain_query", json!({"sql": "SELECT FROM"})),
+            query("CREATE TABLE lake.blocked AS SELECT 1 AS id"),
+            query("INSERT INTO lake.ids VALUES (999)"),
+            query("DROP TABLE lake.ids PURGE"),
+            query("CALL load_sample('tpch', sf = 0.01)"),
+        ],
+    );
+    for idx in [0, 1] {
+        let data = payload(&ro_local[idx], false);
+        check_catalogs(data["catalogs"].as_array().unwrap(), "memory", true);
+    }
+    for idx in [2, 3, 4, 5] {
+        let err = &payload(&ro_local[idx], true)["error"];
+        assert_eq!(err["code"], "sql_syntax_error", "{err}");
+        let hint = err["hint"].as_str().unwrap();
+        assert!(hint.contains("SQL syntax"), "{err}");
+        assert!(!hint.contains("command-line arguments"), "{err}");
+    }
+    for idx in [6, 7, 8, 9] {
+        let err = &payload(&ro_local[idx], true)["error"];
+        assert_eq!(err["code"], "access_denied", "{err}");
+        assert!(
+            err["hint"].as_str().unwrap().contains("--allow-writes"),
+            "{err}"
+        );
+    }
+
+    let rw_local = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--allow-writes"],
+        vec![
+            call("list_catalogs", json!({})),
+            call("workspace_status", json!({})),
+        ],
+    );
+    for idx in [0, 1] {
+        let data = payload(&rw_local[idx], false);
+        check_catalogs(data["catalogs"].as_array().unwrap(), "memory", false);
+    }
+
+    // 2. Local AND remote `-C` workspace WITH `[defaults] catalog = "lake"`: `lake` is marked
+    //    `is_default: true`, all others `false`, and remote `--read-only` MCP reflects `read_only:
+    //    true` on `memory` even when the backing coordinator allows writes.
+    let ws_with_default = home.0.join("DefaultLake.toml");
+    fs::write(
+        &ws_with_default,
+        r#"
+[defaults]
+catalog = "lake"
+[catalogs.lake]
+read_only = false
+uri = "./data"
+"#,
+    )
+    .unwrap();
+    let def_local = exchange(
+        goose(&home),
+        &["-w", ws_with_default.to_str().unwrap()],
+        vec![
+            call("list_catalogs", json!({})),
+            call("workspace_status", json!({})),
+        ],
+    );
+    for idx in [0, 1] {
+        let data = payload(&def_local[idx], false);
+        check_catalogs(data["catalogs"].as_array().unwrap(), "lake", true);
+    }
+
+    let (_srv_no_def, url_no_def) = start_server(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--token", "fixture-canary"],
+    );
+    let (_srv_with_def, url_with_def) = start_server(
+        goose(&home),
+        &[
+            "-w",
+            ws_with_default.to_str().unwrap(),
+            "--token",
+            "fixture-canary",
+        ],
+    );
+    for (url, expected_def) in [(&url_no_def, "memory"), (&url_with_def, "lake")] {
+        let remote_ro = exchange(
+            goose(&home),
+            &["--connect", url, "--token", "fixture-canary"],
+            vec![
+                call("list_catalogs", json!({})),
+                call("workspace_status", json!({})),
+                query("SELECT FROM"),
+                query("DROP TABLE lake.ids"),
+            ],
+        );
+        for idx in [0, 1] {
+            let data = payload(&remote_ro[idx], false);
+            check_catalogs(data["catalogs"].as_array().unwrap(), expected_def, true);
+        }
+        assert_eq!(
+            payload(&remote_ro[2], true)["error"]["code"],
+            "sql_syntax_error"
+        );
+        assert_eq!(
+            payload(&remote_ro[3], true)["error"]["code"],
+            "access_denied"
+        );
+
+        let remote_rw = exchange(
+            goose(&home),
+            &[
+                "--connect",
+                url,
+                "--token",
+                "fixture-canary",
+                "--allow-writes",
+            ],
+            vec![call("workspace_status", json!({}))],
+        );
+        check_catalogs(
+            payload(&remote_rw[0], false)["catalogs"]
+                .as_array()
+                .unwrap(),
+            expected_def,
+            false,
+        );
+    }
+}

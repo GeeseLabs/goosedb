@@ -119,9 +119,7 @@ impl LocalFlockSpec {
             None => None,
         };
         if threads == Some(0) {
-            exn::bail!(CliError::invalid_arg(
-                "Expected --threads to be greater than 0"
-            ));
+            exn::bail!(CliError::invalid_arg("thread count must be at least 1"));
         }
 
         let host = goose_ir::GlobalContext::current();

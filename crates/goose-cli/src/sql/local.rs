@@ -57,6 +57,7 @@ pub(crate) fn is_read_only_sql_verb(word: &str) -> bool {
 
 pub struct LocalSql {
     posture: WorkspacePosture,
+    write_origin: Option<crate::cli::WriteOriginArg>,
     pub session: Session,
     pub baseline: WorkspaceSpec,
     layers: Mutex<workspace::SessionSettings>,
@@ -72,19 +73,24 @@ impl LocalSql {
         db: &Arc<Database>,
         posture: WorkspacePosture,
     ) -> exn::Result<Arc<Self>, CliError> {
-        Self::new_with_posture_and_timeout(db, posture, None)
+        Self::new_with_posture_timeout_and_origin(db, posture, None, None)
     }
 
-    pub(crate) fn new_with_posture_and_timeout(
+    pub(crate) fn new_with_posture_timeout_and_origin(
         db: &Arc<Database>,
         posture: WorkspacePosture,
         timeout: Option<Duration>,
+        write_origin: Option<crate::cli::WriteOriginArg>,
     ) -> exn::Result<Arc<Self>, CliError> {
         let mut opts = goose_dataframe::SessionOptions::default();
         opts.timeout = timeout;
         let session = db.session(opts).map_err(CliError::from_dataframe)?;
+        if let Some(ref origin) = write_origin {
+            session.set_write_origin(origin.to_wire());
+        }
         Ok(Arc::new(Self {
             posture,
+            write_origin,
             layers: Mutex::new(workspace::SessionSettings {
                 baseline: session.workspace().defaults,
                 ..Default::default()
@@ -118,6 +124,10 @@ impl LocalSql {
             &self.posture,
         )
         .await?
+        .with_job_options(client::JobOptions {
+            write_origin: self.write_origin.clone(),
+            idempotency_key: None,
+        })
         .with_workspace(wire_workspace)?;
         Ok(Some((remote, prepared_sql)))
     }

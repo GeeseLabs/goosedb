@@ -226,6 +226,49 @@ impl WorkbenchApp {
                 self.status = StatusKind::Ready;
                 self.status_detail = format!("{command} ok");
             }
+            MetaPlan::PerfExport { path, no_sql } => {
+                if let Some(output) = self
+                    .last_output
+                    .as_deref()
+                    .filter(|out| out.profile.is_some())
+                {
+                    if let Err(err) = crate::profile::export::operator_report(
+                        &path,
+                        output,
+                        &self.last_sql,
+                        no_sql,
+                    ) {
+                        self.push_meta_error(
+                            echo_text,
+                            format!(
+                                "Could not export profile report '{}': {err}",
+                                path.display()
+                            ),
+                        );
+                        return;
+                    }
+                    self.session.settings.render.profile_export = None;
+                    self.session.settings.render.no_sql = false;
+                    let msg = format!("Exported profile report: {}", path.display());
+                    if !quiet_script {
+                        self.transcript
+                            .push_completed(echo_text.to_owned(), TurnBody::Message(msg.clone()));
+                    }
+                    self.status = StatusKind::Ready;
+                    self.status_detail = msg;
+                } else {
+                    self.session.settings.render.no_sql = no_sql;
+                    self.session.settings.render.profile_export = Some(path.clone());
+                    self.session.settings.profile = true;
+                    let msg = format!("Armed profile report export: {}", path.display());
+                    if !quiet_script {
+                        self.transcript
+                            .push_completed(echo_text.to_owned(), TurnBody::Message(msg.clone()));
+                    }
+                    self.status = StatusKind::Ready;
+                    self.status_detail = msg;
+                }
+            }
             MetaPlan::Updated {
                 command,
                 value,

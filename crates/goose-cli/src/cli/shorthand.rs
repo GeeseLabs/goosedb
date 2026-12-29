@@ -88,18 +88,13 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
     "--tag",
     "--log-level",
     "--log-format",
+    "--write-origin",
+    "--idempotency-key",
 ];
 
 /// Additional value-taking options specific to `goose sql` (not rotated before subcommands because
 /// `goose -c "..."` / `goose -f file.sql` always target `sql`).
-const SQL_ONLY_VALUE_OPTIONS: &[&str] = &[
-    "-f",
-    "--file",
-    "-c",
-    "--command",
-    "--write-origin",
-    "--idempotency-key",
-];
+const SQL_ONLY_VALUE_OPTIONS: &[&str] = &["-f", "--file", "-c", "--command"];
 
 fn is_inline_pre_subcommand_option(arg: &str) -> bool {
     (arg.starts_with("-w") && arg.len() > 2)

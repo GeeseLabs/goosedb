@@ -35,6 +35,14 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     "venv",
 ];
 
+/// Returns true when a directory entry is hidden (`.`-prefixed) or names an internal catalog,
+/// workflow, or build directory (`_catalog`, `_gooseflow`, `target`, `node_modules`, etc.) that
+/// local file discovery and directory inspection must skip.
+pub(crate) fn should_skip_entry_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || SKIPPED_DIR_NAMES.contains(&name.as_ref())
+}
+
 /// A single local data file or table directory discovered under a local directory root.
 #[derive(Debug, Clone)]
 #[expect(dead_code, reason = "fields kept for local CLI metadata inspection")]
@@ -169,8 +177,7 @@ pub(crate) fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
             }
             *visited += 1;
             let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
-            if name.starts_with('.') || SKIPPED_DIR_NAMES.contains(&name.as_ref()) {
+            if should_skip_entry_name(&name_os) {
                 continue;
             }
             // Pre-filter regular files by extension using `d_type` before any
