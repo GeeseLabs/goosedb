@@ -166,22 +166,32 @@ fn existing_keys(
             .uri
             .strip_prefix(&prefix)
             .ok_or_else(|| IoError::cas_conflict("Listed object is outside the sink directory"))?;
-        if overwrite && relative.split('/').any(crate::glob_hive::hidden_entry) {
-            exn::bail!(IoError::cas_conflict(
-                "Cannot overwrite a directory containing hidden entries"
-            ));
-        }
+        let entry_kind =
+            crate::dataset_layout::classify_relative_entry(relative, entry.is_dir, extension);
         if overwrite {
-            let owned = if entry.is_dir {
-                relative.split('/').all(crate::location::hive_partition)
-            } else {
-                crate::location::dataset_member(relative, extension)
-            };
-            if !owned {
-                exn::bail!(IoError::cas_conflict(
-                    "Cannot overwrite dataset directory containing unrelated entries"
+            let leaf = relative.rsplit('/').next().unwrap_or(relative);
+            if leaf.ends_with("$folder$")
+                && !crate::dataset_layout::is_benign_folder_marker(
+                    leaf,
+                    entry.is_dir,
+                    entry.content_length,
+                )
+            {
+                exn::bail!(crate::dataset_layout::destructive_entry_error(
+                    crate::dataset_layout::DatasetEntryKind::ForeignUnknown,
+                    &redact_uri(&entry.uri)
                 ));
             }
+            if entry_kind.blocks_destructive_write() {
+                exn::bail!(crate::dataset_layout::destructive_entry_error(
+                    entry_kind,
+                    &redact_uri(&entry.uri)
+                ));
+            }
+            if !entry.is_dir {
+                keys.push(entry.uri);
+            }
+            continue;
         }
         if entry.is_dir {
             continue;
@@ -194,11 +204,75 @@ fn existing_keys(
                 "Cannot publish dataset files in an Iceberg table"
             ));
         }
-        if crate::location::dataset_filename(relative, extension) {
+        if !crate::dataset_layout::should_skip_relative_path_on_read(relative, false)
+            && crate::location::dataset_filename(relative, extension)
+        {
             keys.push(entry.uri);
         }
     }
     Ok(keys)
+}
+
+/// Inspects an existing Parquet directory target (local or remote) to reconcile Hive partition
+/// routing and `PathOnlyHive` physical column projection before staging or committing parts.
+pub(super) fn resolve_parquet_existing_layout(
+    config: &SinkConfig,
+    schema: &Schema,
+) -> exn::Result<Option<crate::dataset_layout::AppendSchemaDecision>, IoError> {
+    if config.format != SinkFormat::Parquet || config.is_single_file_target() {
+        return Ok(None);
+    }
+    let location = config.target_location();
+    let is_remote = crate::is_remote_uri(&location);
+    if !is_remote {
+        let path = crate::local_path_from_location(&location)?;
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        if discover_parquet_files(&path)?.is_empty() {
+            return Ok(None);
+        }
+    }
+    let source = match ParquetTableSource::open_locations(
+        "sink_layout_probe",
+        vec![location],
+        config.credentials.clone(),
+    ) {
+        Ok(source) => source,
+        Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if config.write_mode == SinkWriteMode::Append {
+        // Defer incompatible-schema errors to authoritative commit-time validation under the
+        // target lock (`commit_local` / `commit_remote`), which cleans up staging atomically.
+        return Ok(crate::dataset_layout::validate_append_schema(
+            source.schema(),
+            source.physical_schema(),
+            source.partition_layout(),
+            schema,
+            &config.partition_by,
+            "Parquet",
+        )
+        .ok());
+    }
+    if config.write_mode == SinkWriteMode::Overwrite
+        && matches!(
+            source.partition_layout().encoding,
+            Some(
+                crate::dataset_layout::PartitionColumnEncoding::PathOnlyHive
+                    | crate::dataset_layout::PartitionColumnEncoding::Mixed
+            )
+        )
+        && !config.partition_by.is_empty()
+    {
+        let non_part =
+            crate::dataset_layout::project_non_partition_schema(schema, &config.partition_by);
+        return Ok(Some(crate::dataset_layout::AppendSchemaDecision {
+            effective_partition_by: config.partition_by.clone(),
+            strip_partition_columns_in_file: !non_part.is_empty(),
+        }));
+    }
+    Ok(None)
 }
 
 fn validate_existing(
@@ -226,30 +300,33 @@ fn validate_existing(
         )));
     }
     if (parquet || goose) && config.write_mode == SinkWriteMode::Append {
-        // The parts of a dataset share one layout, so one footer checks it. Opening every
-        // part would read one footer per existing file.
-        let sample = keys
-            .iter()
-            .max()
-            .expect("existing keys are not empty")
-            .clone();
-        let matches = if parquet {
+        if parquet {
             let source = ParquetTableSource::open_locations(
                 "sink_append",
-                vec![sample],
+                vec![target.to_owned()],
                 config.credentials.clone(),
             )?;
-            source.schema().same_layout(schema)
+            crate::dataset_layout::validate_append_schema(
+                source.schema(),
+                source.physical_schema(),
+                source.partition_layout(),
+                schema,
+                &config.partition_by,
+                "Parquet",
+            )?;
         } else {
+            let sample = keys
+                .iter()
+                .max()
+                .expect("existing keys are not empty")
+                .clone();
             let file =
                 crate::goose_db::GooseFile::open_location(&sample, config.credentials.clone())?;
-            file.schema().same_layout(schema)
-        };
-        if !matches {
-            let label = if parquet { "Parquet" } else { "Goose" };
-            exn::bail!(IoError::data_corruption(format!(
-                "{label} APPEND schema does not match the existing remote dataset"
-            )));
+            if !file.schema().same_layout(schema) {
+                exn::bail!(IoError::type_mismatch(
+                    "Goose APPEND schema does not match the existing remote dataset"
+                ));
+            }
         }
     }
     Ok(())
@@ -412,16 +489,16 @@ fn first_local_goose_file(dir: &Path) -> exn::Result<Option<PathBuf>, IoError> {
         for entry in entries {
             let entry = entry.map_err(|e| crate::local_access_error(&cur, e))?;
             let path = entry.path();
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(crate::glob_hive::hidden_entry)
-            {
-                continue;
-            }
             let ft = entry
                 .file_type()
                 .map_err(|e| crate::local_access_error(&path, e))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| crate::dataset_layout::should_skip_on_read(name, ft.is_dir()))
+            {
+                continue;
+            }
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file()
@@ -509,12 +586,19 @@ pub(super) fn commit_local(
         if parquet {
             let existing = discover_parquet_files(target)?;
             if !existing.is_empty() {
-                let source = ParquetTableSource::open("sink_append", existing)?;
-                if !source.schema().same_layout(schema) {
-                    exn::bail!(IoError::data_corruption(
-                        "Parquet APPEND schema does not match the existing dataset"
-                    ));
-                }
+                let source = ParquetTableSource::open_locations(
+                    "sink_append",
+                    vec![target.to_string_lossy().into_owned()],
+                    config.credentials.clone(),
+                )?;
+                crate::dataset_layout::validate_append_schema(
+                    source.schema(),
+                    source.physical_schema(),
+                    source.partition_layout(),
+                    schema,
+                    &config.partition_by,
+                    "Parquet",
+                )?;
                 if staged_files.is_empty() {
                     return Ok(empty_append(config, target.clone()));
                 }
@@ -525,7 +609,7 @@ pub(super) fn commit_local(
                 config.credentials.clone(),
             )?;
             if !file.schema().same_layout(schema) {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(IoError::type_mismatch(
                     "Goose APPEND schema does not match the existing dataset"
                 ));
             }
@@ -556,23 +640,21 @@ fn collect_local_files_by_extension(
             IoError::internal(format!("Directory entry error in {}: {e}", dir.display()))
         })?;
         let path = entry.path();
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(crate::glob_hive::hidden_entry)
-        {
-            continue;
-        }
         let file_type = entry.file_type().map_err(|e| {
             IoError::internal(format!("Failed to read type of {}: {e}", path.display()))
         })?;
+        if entry.file_name().to_str().is_some_and(|name| {
+            crate::dataset_layout::should_skip_on_read(name, file_type.is_dir())
+        }) {
+            continue;
+        }
         if file_type.is_dir() {
             collect_local_files_by_extension(&path, ext, out)?;
         } else if file_type.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                .is_some_and(|e| crate::dataset_layout::matches_dataset_extension(e, ext))
         {
             out.push(path);
         }
@@ -594,7 +676,7 @@ pub fn discover_parquet_files(path: &Path) -> exn::Result<Vec<PathBuf>, IoError>
         if path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+            .is_some_and(|e| crate::dataset_layout::matches_dataset_extension(e, "parquet"))
         {
             return Ok(vec![path.to_path_buf()]);
         }

@@ -110,6 +110,7 @@ pub struct DriverSinkWriter {
     pub(crate) io_wait: Option<goose_vector::source::SinkIoWait>,
     config: SinkConfig,
     schema: Schema,
+    parquet_write_projection: Option<(Arc<Schema>, Vec<usize>)>,
     custom_driver: Option<Arc<dyn crate::FormatDriver>>,
     single_file_target: bool,
     iceberg: Option<IcebergSinkState>,
@@ -140,7 +141,7 @@ impl Drop for DriverSinkWriter {
 
 impl DriverSinkWriter {
     pub fn new(
-        config: SinkConfig,
+        mut config: SinkConfig,
         schema: Schema,
         staging_dir: impl AsRef<Path>,
         worker_id: usize,
@@ -155,11 +156,45 @@ impl DriverSinkWriter {
         if custom_driver.is_none() {
             config.validate_write_options(&schema)?;
         }
-        let partitions = partition_columns(&config, &schema)?;
         let single_file_target = custom_driver.as_ref().map_or_else(
             || config.is_single_file_target(),
             |driver| driver.is_single_file_sink_target(&target_loc),
         );
+        let mut parquet_write_projection = None;
+        if custom_driver.is_none()
+            && config.format == SinkFormat::Parquet
+            && !single_file_target
+            && let Some(decision) =
+                super::dataset::resolve_parquet_existing_layout(&config, &schema)?
+        {
+            if config.partition_by.is_empty() && !decision.effective_partition_by.is_empty() {
+                config.partition_by = decision.effective_partition_by.clone();
+            }
+            if decision.strip_partition_columns_in_file {
+                let part_set: std::collections::BTreeSet<String> = decision
+                    .effective_partition_by
+                    .iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                let keep_indices: Vec<usize> = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, field)| {
+                        (!part_set.contains(&field.name.to_ascii_lowercase())).then_some(idx)
+                    })
+                    .collect();
+                if !keep_indices.is_empty() && keep_indices.len() < schema.len() {
+                    let proj_schema =
+                        Arc::new(crate::dataset_layout::project_non_partition_schema(
+                            &schema,
+                            &decision.effective_partition_by,
+                        ));
+                    parquet_write_projection = Some((proj_schema, keep_indices));
+                }
+            }
+        }
+        let partitions = partition_columns(&config, &schema)?;
         if single_file_target && config.write_mode == SinkWriteMode::Append {
             let ext = custom_driver.as_ref().map_or_else(
                 || config.part_file_extension(),
@@ -254,6 +289,7 @@ impl DriverSinkWriter {
         Ok(Self {
             config,
             schema,
+            parquet_write_projection,
             custom_driver,
             single_file_target,
             iceberg,
@@ -452,15 +488,30 @@ impl DriverSinkWriter {
         batch: &RowVector,
     ) -> exn::Result<(usize, u64, bool), IoError> {
         let allow_roll = !self.single_file_target;
+        let projected = if matches!(active.writer, PartWriterInner::Parquet { .. })
+            && let Some((ref proj_schema, ref keep_indices)) = self.parquet_write_projection
+        {
+            let cols = keep_indices
+                .iter()
+                .map(|&idx| batch.column(idx).clone())
+                .collect();
+            Some(
+                RowVector::new_with_rows(Arc::clone(proj_schema), cols, batch.num_rows)
+                    .map_err(IoError::from_vector)?,
+            )
+        } else {
+            None
+        };
         let mut relieve = || self.relieve_memory_pressure();
         let mut consumed = batch.num_rows;
         let (est_bytes, footer_pressure) = match &mut active.writer {
             PartWriterInner::Parquet { writer, memory } => {
+                let write_batch = projected.as_ref().unwrap_or(batch);
                 let pressure = if let Some(memory) = memory {
-                    consumed = memory.write(writer, batch, allow_roll, &mut relieve)?;
+                    consumed = memory.write(writer, write_batch, allow_roll, &mut relieve)?;
                     memory.should_roll(writer)
                 } else {
-                    writer.write_batch(batch)?;
+                    writer.write_batch(write_batch)?;
                     false
                 };
                 (writer.estimated_bytes_written(), pressure)
@@ -638,12 +689,16 @@ impl DriverSinkWriter {
             };
             PartWriterInner::Text { writer, memory }
         } else {
-            let memory = self.with_eviction(|make| ParquetMemory::new(make, &schema))?;
+            let write_schema: Schema = self
+                .parquet_write_projection
+                .as_ref()
+                .map_or_else(|| self.schema.clone(), |(proj, _)| (**proj).clone());
+            let memory = self.with_eviction(|make| ParquetMemory::new(make, &write_schema))?;
             let mut parquet = if self.remote_store.is_some() {
                 let upload = self.open_upload(&relative_path)?;
                 AdaptiveParquetWriter::new_remote(
                     upload,
-                    &self.schema,
+                    &write_schema,
                     self.config.encoder.clone(),
                     self.iceberg.as_ref().map(|ice| ice.field_ids.as_slice()),
                 )?
@@ -651,7 +706,7 @@ impl DriverSinkWriter {
                 let staged_path = self.prepare_local_part(Path::new(&relative_path))?;
                 AdaptiveParquetWriter::new_with_field_ids(
                     &staged_path,
-                    &self.schema,
+                    &write_schema,
                     self.config.encoder.clone(),
                     self.iceberg.as_ref().map(|ice| ice.field_ids.as_slice()),
                 )?

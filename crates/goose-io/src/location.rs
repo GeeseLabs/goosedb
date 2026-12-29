@@ -19,7 +19,13 @@ use std::path::PathBuf;
 use crate::IoError;
 use crate::TableSource;
 use crate::credentials::StorageCredentials;
-use crate::glob_hive::hidden_entry;
+use crate::dataset_layout::ancestor_has_existing_dataset;
+use crate::dataset_layout::classify_relative_entry;
+use crate::dataset_layout::is_benign_folder_marker;
+use crate::dataset_layout::is_goose_owned_dataset_file;
+use crate::dataset_layout::is_hive_partition_dir;
+use crate::dataset_layout::is_native_goose_component;
+use crate::dataset_layout::matches_dataset_extension;
 use crate::local_access_error;
 use crate::sink::SinkWriteMode;
 use crate::sink::lock_sink_target;
@@ -45,54 +51,18 @@ fn storage_key(location: &str) -> exn::Result<String, IoError> {
 }
 
 fn native_component(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".goose") || lower.contains(".goose.") || lower.starts_with(".goose-")
+    is_native_goose_component(name)
 }
 
 /// The writer escapes embedded '=' characters and preserves empty values and dots.
 pub fn hive_partition(dir: &str) -> bool {
-    dir.split_once('=')
-        .is_some_and(|(key, value)| !key.is_empty() && !hidden_entry(dir) && !value.contains('='))
+    is_hive_partition_dir(dir)
 }
 
-// Empty datasets have no worker or driver. All other parts have both and
-// a sequence number padded to at least five decimal digits.
-fn writer_part(stem: &str) -> bool {
-    let Some(part) = stem.strip_prefix("part-") else {
-        return false;
-    };
-    let Some((run, shard)) = part.split_once("-w") else {
-        return part
-            .strip_suffix("-00000")
-            .is_some_and(crate::sink::is_generated_run_id);
-    };
-    let Some((worker, rest)) = shard.split_once("-d") else {
-        return false;
-    };
-    let Some((driver, seq)) = rest.split_once('-') else {
-        return false;
-    };
-    let index = |s: &str| s.parse::<usize>().is_ok_and(|n| n.to_string() == s);
-    crate::sink::is_generated_run_id(run)
-        && index(worker)
-        && index(driver)
-        && seq.parse::<usize>().is_ok_and(|n| format!("{n:05}") == seq)
-}
-
-// Flat files are independently addressable tables. Only writer part names
+// Flat files are independently addressable tables. Only Goose writer part names
 // provide evidence of ownership outside a partition directory.
 pub(crate) fn dataset_file(name: &str, partitioned: bool, extension: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if partitioned {
-        matches_extension(ext, extension)
-            && !stem.is_empty()
-            && !hidden_entry(name)
-            && (extension == "goose" || !native_component(name))
-    } else {
-        ext == extension && writer_part(stem)
-    }
+    is_goose_owned_dataset_file(name, partitioned, extension)
 }
 
 pub(crate) fn dataset_member(relative: &str, extension: &str) -> bool {
@@ -191,8 +161,7 @@ pub fn validate_dataset_ancestors(
 }
 
 fn matches_extension(ext: &str, extension: &str) -> bool {
-    ext.eq_ignore_ascii_case(extension)
-        || (extension == "jsonl" && ext.eq_ignore_ascii_case("ndjson"))
+    matches_dataset_extension(ext, extension)
 }
 
 pub(crate) fn dataset_filename(name: &str, extension: &str) -> bool {
@@ -202,6 +171,159 @@ pub(crate) fn dataset_filename(name: &str, extension: &str) -> bool {
 
 fn nested() -> IoError {
     IoError::invalid_sql("Cannot modify a child of an existing dataset")
+}
+
+fn is_any_dataset_file_name(name: &str) -> bool {
+    !crate::dataset_layout::should_skip_on_read(name, false)
+        && (crate::is_supported_data_extension(name) || crate::goose_db::is_goose_location(name))
+}
+
+fn local_dir_has_existing_dataset(
+    dir: &Path,
+    policy: &crate::LocalPathPolicy,
+) -> exn::Result<bool, IoError> {
+    policy.check_path(dir)?;
+    if !dir.try_exists().map_err(|e| local_access_error(dir, e))? {
+        return Ok(false);
+    }
+    let metadata = dir.join("metadata");
+    let has_iceberg_metadata = if metadata
+        .try_exists()
+        .map_err(|e| local_access_error(&metadata, e))?
+    {
+        policy.check_path(&metadata)?;
+        crate::iceberg::metadata::try_is_iceberg_table_dir(dir)?
+    } else {
+        false
+    };
+    if has_iceberg_metadata {
+        return Ok(true);
+    }
+
+    let mut has_root_data_file = false;
+    let mut hive_stack = Vec::new();
+    let entries = match crate::local_io::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(local_access_error(dir, e).into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| local_access_error(dir, e))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| local_access_error(&path, e))?;
+        if kind.is_symlink() {
+            policy.check_path(&path)?;
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if kind.is_file() && is_any_dataset_file_name(&name) {
+            has_root_data_file = true;
+            break;
+        }
+        if kind.is_dir() && hive_partition(&name) {
+            hive_stack.push(path);
+        }
+    }
+    if has_root_data_file {
+        return Ok(ancestor_has_existing_dataset(false, true, false));
+    }
+
+    let mut has_non_empty_hive_partition = false;
+    while let Some(sub) = hive_stack.pop() {
+        policy.check_path(&sub)?;
+        let entries = match crate::local_io::read_dir(&sub) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(local_access_error(&sub, e).into()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| local_access_error(&sub, e))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| local_access_error(&path, e))?;
+            if kind.is_symlink() {
+                policy.check_path(&path)?;
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if kind.is_file() && is_any_dataset_file_name(&name) {
+                has_non_empty_hive_partition = true;
+                break;
+            }
+            if kind.is_dir() && hive_partition(&name) {
+                hive_stack.push(path);
+            }
+        }
+        if has_non_empty_hive_partition {
+            break;
+        }
+    }
+
+    Ok(ancestor_has_existing_dataset(
+        false,
+        false,
+        has_non_empty_hive_partition,
+    ))
+}
+
+fn remote_dir_has_existing_dataset(
+    dir: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<bool, IoError> {
+    credentials.location_policy().check_read_path(dir)?;
+    let store = crate::OpenDalObjectStore::from_uri(dir, credentials.clone())?;
+    let uri = dir.to_owned();
+    let entries = match crate::run_io(async move { store.list_entries(&uri, true).await }) {
+        Ok(entries) => entries,
+        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let canonical = crate::canonicalize_remote_uri(dir)?;
+    let prefix = format!("{}/", canonical.trim_end_matches('/'));
+    let mut has_iceberg_metadata = false;
+    let mut has_root_data_file = false;
+    let mut has_non_empty_hive_partition = false;
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let Some(rel) = entry.uri.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel
+            .strip_prefix("metadata/")
+            .is_some_and(crate::iceberg::metadata::is_metadata_marker)
+        {
+            has_iceberg_metadata = true;
+            break;
+        }
+        match rel.rsplit_once('/') {
+            None => {
+                if is_any_dataset_file_name(rel) {
+                    has_root_data_file = true;
+                    break;
+                }
+            }
+            Some((dirs, leaf)) => {
+                if dirs.split('/').all(hive_partition) && is_any_dataset_file_name(leaf) {
+                    has_non_empty_hive_partition = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(ancestor_has_existing_dataset(
+        has_iceberg_metadata,
+        has_root_data_file,
+        has_non_empty_hive_partition,
+    ))
 }
 
 /// Both flat and Hive datasets read independently named Parquet files at their root.
@@ -243,9 +365,24 @@ pub(crate) fn validate_write_ancestors(
         while let Some((parent, component)) = child.rsplit_once('/')
             && parent.contains("://")
         {
-            if (child != target || !file) && hive_partition(component) || parquet_member(component)
-            {
+            if parquet_member(component) {
                 exn::bail!(nested());
+            }
+            if (child != target || !file) && hive_partition(component) {
+                if credentials.table_publisher().is_none() {
+                    let mut root = parent;
+                    while let Some((above, seg)) = root.rsplit_once('/')
+                        && above.contains("://")
+                        && hive_partition(seg)
+                    {
+                        root = above;
+                    }
+                    if remote_dir_has_existing_dataset(root, credentials)? {
+                        exn::bail!(nested());
+                    }
+                } else {
+                    exn::bail!(nested());
+                }
             }
             // A REST catalog assigns table locations. Its grants cover one table only, so
             // the ancestors are neither readable nor this writer's to check.
@@ -281,10 +418,20 @@ pub(crate) fn validate_write_ancestors(
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(unowned)?;
-        if hive_partition(name) && (child != target || !file || child.is_dir())
-            || child == target && parquet_member(name)
-        {
+        if child == target && parquet_member(name) {
             exn::bail!(nested());
+        }
+        if hive_partition(name) && (child != target || !file || child.is_dir()) {
+            let mut root = parent;
+            while let Some(seg) = root.file_name().and_then(|n| n.to_str())
+                && hive_partition(seg)
+            {
+                let Some(above) = root.parent() else { break };
+                root = above;
+            }
+            if local_dir_has_existing_dataset(root, policy)? {
+                exn::bail!(nested());
+            }
         }
         if destructive && child == target && dataset_filename(name, "parquet") && target.is_file() {
             check_parquet_child(parent.to_str().ok_or_else(unowned)?, name, credentials)?;
@@ -372,12 +519,39 @@ pub fn purge_dataset_directory(
     }
     let mut files = Vec::new();
     let mut dirs = Vec::new();
-    let mut check = |key: String, is_dir: bool| -> exn::Result<(), IoError> {
+    let dataset_ext = if parquet.is_some() {
+        Some("parquet")
+    } else if goose.is_some() {
+        Some("goose")
+    } else {
+        None
+    };
+    let mut check = |key: String, is_dir: bool, byte_len: u64| -> exn::Result<(), IoError> {
         let relative = key.strip_prefix(&prefix).ok_or_else(unowned)?;
         policy.check_write_path(&key)?;
         if is_dir && parents.contains(relative) {
             dirs.push(key);
         } else if !is_dir && expected.contains(&key) {
+            files.push(key);
+        } else if let Some(ext) = dataset_ext {
+            let leaf = relative.rsplit('/').next().unwrap_or(relative);
+            if leaf.ends_with("$folder$") && !is_benign_folder_marker(leaf, is_dir, byte_len) {
+                exn::bail!(unowned());
+            }
+            let entry_kind = classify_relative_entry(relative, is_dir, ext);
+            if entry_kind.is_sweepable_sidecar() {
+                if is_dir {
+                    dirs.push(key);
+                } else {
+                    files.push(key);
+                }
+            } else {
+                exn::bail!(unowned());
+            }
+        } else if crate::dataset_layout::is_goose_lock_sidecar(
+            relative.rsplit('/').next().unwrap_or(relative),
+            is_dir,
+        ) {
             files.push(key);
         } else {
             exn::bail!(unowned());
@@ -388,7 +562,7 @@ pub fn purge_dataset_directory(
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
         let uri = root.clone();
         for entry in crate::run_io(async move { store.list_entries(&uri, true).await })? {
-            check(entry.uri, entry.is_dir)?;
+            check(entry.uri, entry.is_dir, entry.content_length)?;
         }
     } else {
         let mut pending = vec![Path::new(&root).to_owned()];
@@ -402,11 +576,20 @@ pub fn purge_dataset_directory(
                 if !kind.is_file() && !kind.is_dir() {
                     exn::bail!(unowned());
                 }
+                let byte_len = if kind.is_file() {
+                    entry
+                        .metadata()
+                        .map_err(|e| local_access_error(&path, e))?
+                        .len()
+                } else {
+                    0
+                };
                 check(
                     path.to_str()
                         .ok_or_else(unowned)?
                         .replace(std::path::MAIN_SEPARATOR, "/"),
                     kind.is_dir(),
+                    byte_len,
                 )?;
                 if kind.is_dir() {
                     pending.push(path);
@@ -414,12 +597,15 @@ pub fn purge_dataset_directory(
             }
         }
     }
-    if files.is_empty() || (parquet.is_some() && files.len() != expected.len()) {
+    if files.is_empty() || (parquet.is_some() && !expected.iter().all(|k| files.contains(k))) {
         exn::bail!(unowned());
     }
     delete_location_files(&files, credentials)?;
     if !remote {
-        for dir in dirs.iter().rev().chain([&root]) {
+        // Sort deepest directories first so child sidecar dirs (e.g. `_temporary/0`) are removed
+        // before their parents.
+        dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+        for dir in dirs.iter().chain([&root]) {
             std::fs::remove_dir(dir).map_err(|e| local_access_error(Path::new(dir), e))?;
         }
         invalidate_local_snapshots(location);

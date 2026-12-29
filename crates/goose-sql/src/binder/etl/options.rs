@@ -47,6 +47,8 @@ pub(super) struct EtlOptionBuilder {
     pub(super) format: SinkFormat,
     pub(super) format_explicit: bool,
     pub(super) write_mode: SinkWriteMode,
+    overwrite_explicit: bool,
+    append_explicit: bool,
     pub(super) location: Option<String>,
     pub(super) partition_by: Vec<PartitionExpr>,
     pub(super) partition_span: Option<SourceSpan>,
@@ -65,6 +67,8 @@ impl EtlOptionBuilder {
             format,
             format_explicit,
             write_mode,
+            overwrite_explicit: false,
+            append_explicit: false,
             location: None,
             partition_by: vec![],
             partition_span: None,
@@ -309,11 +313,38 @@ impl EtlOptionBuilder {
                     ParquetEncoderProfile::from_str_name(raw).map_err(SqlError::from)?;
             }
             "overwrite" => {
+                if self.append_explicit {
+                    exn::bail!(
+                        SqlError::invalid_sql("Cannot combine APPEND and OVERWRITE options")
+                            .with_span(span)
+                    );
+                }
+                self.overwrite_explicit = true;
                 self.write_mode = match raw.trim().to_ascii_lowercase().as_str() {
                     "true" | "1" => SinkWriteMode::Overwrite,
                     "false" | "0" => SinkWriteMode::ErrorIfExists,
                     _ => exn::bail!(SqlError::invalid_sql("OVERWRITE expects true or false")),
                 };
+            }
+            "append" => {
+                if ctx_name != "COPY" {
+                    exn::bail!(
+                        SqlError::invalid_sql("Option 'append' is only supported for COPY TO")
+                            .with_span(span)
+                    );
+                }
+                if self.overwrite_explicit {
+                    exn::bail!(
+                        SqlError::invalid_sql("Cannot combine APPEND and OVERWRITE options")
+                            .with_span(span)
+                    );
+                }
+                self.append_explicit = true;
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => self.write_mode = SinkWriteMode::Append,
+                    "false" | "0" => {}
+                    _ => exn::bail!(SqlError::invalid_sql("APPEND expects true or false")),
+                }
             }
             "location" | "path" => {
                 if raw.trim().is_empty() {
@@ -581,6 +612,7 @@ impl EtlOptionBuilder {
                     }
                     OptionValue::Flag
                         if key.eq_ignore_ascii_case("overwrite")
+                            || key.eq_ignore_ascii_case("append")
                             || key.eq_ignore_ascii_case("header") =>
                     {
                         self.apply_scalar(&key, "true", statement, option.span)
@@ -687,6 +719,7 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "table" => "table",
         "profile" | "encoder_profile" => "profile",
         "overwrite" => "overwrite",
+        "append" => "append",
         "location" | "path" => "location",
         "row_group_size" => "row_group_size",
         "target_column_chunk_bytes" => "target_column_chunk_bytes",

@@ -159,11 +159,15 @@ impl SessionContext {
                             table_creds,
                             &self.format_registry,
                         )?;
-                        let partition_by = source
-                            .as_any()
-                            .downcast_ref::<goose_io::ParquetTableSource>()
-                            .map(goose_io::ParquetTableSource::partition_columns)
-                            .unwrap_or_default();
+                        let cas_partitions = goose_io::dataset_layout::decode_cas_partition_columns(
+                            &loaded.pointer.properties,
+                        );
+                        let partition_by = goose_io::dataset_layout::PartitionLayoutSpec::merge(
+                            &cas_partitions,
+                            &goose_io::source_partition_columns(source.as_ref()),
+                            None,
+                        )
+                        .columns;
                         let mut options = if let Some(gs) =
                             source.as_any().downcast_ref::<goose_io::GooseTableSource>()
                         {

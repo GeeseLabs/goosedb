@@ -410,12 +410,57 @@ impl ParquetTableSource {
                 super::ParquetFiles::Eager(files) => &files[file_idx],
             };
             cf.validate_selected(&self.physical_schema, &requested)?;
-            if missing_rejects.iter().any(|(col, predicates)| {
-                cf.col_map[*col].is_none()
-                    && predicates
-                        .iter()
-                        .any(|pred| !matches!(pred, crate::parquet_decoder::EarlyPredicate::IsNull))
-            }) {
+            let missing_hive = self.physical_hive_values.get(file_idx);
+            let missing_hive_prunes = missing_hive.is_some_and(|map| {
+                if map.is_empty() || phys_zone_filters.is_empty() {
+                    return false;
+                }
+                let mut stats: Vec<Option<goose_function::stats::ColumnStats>> =
+                    vec![None; self.physical_schema.len()];
+                for (&col, sv) in map {
+                    if col < stats.len() {
+                        stats[col] = Some(if sv.is_null() {
+                            goose_function::stats::ColumnStats {
+                                min: None,
+                                max: None,
+                                null_count: Some(1),
+                                nan_count: None,
+                            }
+                        } else {
+                            goose_function::stats::ColumnStats::exact(sv.clone())
+                        });
+                    }
+                }
+                goose_function::stats::can_prune_with_filters(
+                    &phys_zone_filters,
+                    &self.physical_schema,
+                    &stats,
+                )
+            });
+            if missing_hive_prunes
+                || missing_rejects.iter().any(|(col, predicates)| {
+                    if cf.col_map[*col].is_some() {
+                        return false;
+                    }
+                    if let Some(sv) = missing_hive.and_then(|map| map.get(col)) {
+                        if sv.is_null() {
+                            predicates.iter().any(|pred| {
+                                !matches!(pred, crate::parquet_decoder::EarlyPredicate::IsNull)
+                            })
+                        } else {
+                            let vec = goose_vector::Vector::Constant(
+                                goose_vector::ConstantVector::new(sv.clone(), 1),
+                            );
+                            crate::parquet_decoder::eval_early_predicates(predicates, &vec, None)
+                                .is_ok_and(|sel| sel.active_count() == 0)
+                        }
+                    } else {
+                        predicates.iter().any(|pred| {
+                            !matches!(pred, crate::parquet_decoder::EarlyPredicate::IsNull)
+                        })
+                    }
+                })
+            {
                 stats.pruned_files += 1;
                 continue;
             }
@@ -509,7 +554,9 @@ impl ParquetTableSource {
             } else {
                 None
             };
-            let aligned = full_proj != file_projection || !is_identity;
+            let missing_physical_values = missing_hive.cloned().unwrap_or_default();
+            let aligned =
+                full_proj != file_projection || !is_identity || !missing_physical_values.is_empty();
             let alignment = aligned.then(|| {
                 Arc::new(ParquetAlignment {
                     full_schema: self.schema.clone(),
@@ -523,6 +570,7 @@ impl ParquetTableSource {
                         .get(file_idx)
                         .cloned()
                         .unwrap_or_default(),
+                    missing_physical_values,
                 })
             });
             let local_bloom_state = BloomProbeState::for_columns(cf.file_schema.len());

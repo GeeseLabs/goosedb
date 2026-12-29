@@ -609,6 +609,13 @@ impl SqlBinder<'_> {
                 ScalarValue::TimestampMicros(time)
             }));
         }
+        if fname == "ARRAY" {
+            let args = self.lower_fn_args(args_list, scope, aliases)?;
+            return Ok(UntypedExpr::ScalarFunction {
+                func: ScalarFunc::MakeArray,
+                args,
+            });
+        }
         if fname == "CURRENT_DATABASE" {
             ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
             return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
@@ -1002,6 +1009,7 @@ fn unsupported_sql_function_message(fname: &str, arg_count: usize) -> String {
 
 fn suggest_sql_function(name: &str) -> Option<&'static str> {
     const SYNTAX_SQL_FUNCTIONS: &[&str] = &[
+        "ARRAY",
         "COUNT_IF",
         "IF",
         "MOD",

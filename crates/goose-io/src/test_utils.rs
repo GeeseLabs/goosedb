@@ -33,6 +33,7 @@ pub use caching_hooks::secrets;
 pub use formats::adaptive_encoder;
 pub use formats::arrow_batch;
 pub use formats::arrow_ffi;
+pub use formats::dirty_parquet;
 pub use formats::glob_hive;
 pub use formats::goose_db;
 pub use formats::parquet_reader;

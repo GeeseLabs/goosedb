@@ -462,6 +462,7 @@ pub(crate) mod test_internal {
         pub next_speculative_slot: parking_lot::Mutex<usize>,
         pub speculative_plan: std::sync::OnceLock<SpeculativePlan>,
         pub(super) wake_signal: std::sync::Arc<crate::io_channel::AsyncIoSignal>,
+        pub(super) in_flight_fetches: (parking_lot::Mutex<usize>, parking_lot::Condvar),
         pub driver_handle: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
     }
 
@@ -495,6 +496,12 @@ impl Drop for FetchGuard {
                 ))),
                 None,
             );
+        }
+        let (lock, cvar) = &self.inner.in_flight_fetches;
+        let mut active = lock.lock();
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            cvar.notify_all();
         }
     }
 }
@@ -668,6 +675,10 @@ impl MorselPrefetchHubInner {
         // Construct before spawning so cancellation before the first poll is also covered.
         // Hold window and byte permits inside the task guard so an aborted slot only
         // returns its lookahead permits once its in-flight task actually unwinds.
+        {
+            let mut active = self.in_flight_fetches.0.lock();
+            *active += 1;
+        }
         let safety = FetchGuard {
             inner: Arc::clone(self),
             slot: slot_id,
@@ -797,6 +808,12 @@ impl MorselPrefetchHubInner {
         {
             return Err(exn::Exn::new(IoError::transport(
                 "Prefetch column chunk exceeds the object size",
+            )));
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(exn::Exn::new(IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Parquet prefetch cancelled",
             )));
         }
         let buffers = self
@@ -1032,6 +1049,7 @@ impl MorselPrefetchHub {
             next_speculative_slot: Mutex::new(0),
             speculative_plan: OnceLock::new(),
             wake_signal: Arc::new(crate::io_channel::AsyncIoSignal::default()),
+            in_flight_fetches: (Mutex::new(0), Condvar::new()),
             driver_handle: OnceLock::new(),
         });
         Arc::new(Self { inner })
@@ -1207,6 +1225,18 @@ impl Drop for MorselPrefetchHub {
             slot.retire();
         }
         self.inner.wake_signal.notify();
+        // Wait for any already-dispatched prefetch tasks (whose `AbortHandle::abort()` was just
+        // issued above) to unwind their `FetchGuard` before returning to synchronous callers.
+        // Because every slot lock has been cycled under `cancelled = true`, no new task can start,
+        // so synchronous callers (e.g. offline sampling followed by zero-I/O planning) observe
+        // strictly zero post-drop background reads.
+        if tokio::runtime::Handle::try_current().is_err() {
+            let (lock, cvar) = &self.inner.in_flight_fetches;
+            let mut active = lock.lock();
+            while *active > 0 {
+                cvar.wait(&mut active);
+            }
+        }
     }
 }
 

@@ -1082,11 +1082,12 @@ pub fn commit_sink(
             &cas.warehouse,
             config.credentials.clone(),
         )?;
-        catalog.publish_generic_sink_with_schema(
+        catalog.publish_generic_sink_with_layout(
             cas,
             config.format.as_str(),
             &target_loc,
             Some(schema),
+            &config.partition_by,
             &config.table_properties,
             &config.write_origin,
         )?;

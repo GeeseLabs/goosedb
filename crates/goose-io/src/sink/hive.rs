@@ -29,7 +29,7 @@ use crate::glob_hive::HIVE_DEFAULT_PARTITION;
 use crate::iceberg::writer::IcebergStagedFile;
 
 pub(super) fn partition_column(schema: &Schema, name: &str) -> exn::Result<usize, IoError> {
-    if name.is_empty() || name.starts_with(['.', '_']) {
+    if !crate::dataset_layout::is_valid_partition_column_name(name) {
         exn::bail!(IoError::invalid_sql(format!(
             "PARTITION BY column '{name}' would create an empty or hidden Hive partition key"
         )));
@@ -60,7 +60,23 @@ pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
             let (y, m, d) = goose_ir::civil_from_days(*days);
             Some(format!("{y:04}-{m:02}-{d:02}"))
         }
-        ScalarValue::TimestampMicros(us) => Some(us.to_string()),
+        ScalarValue::TimestampMicros(us) => {
+            let days = us.div_euclid(86_400_000_000) as i32;
+            let rem = us.rem_euclid(86_400_000_000);
+            let secs = rem / 1_000_000;
+            let frac = rem % 1_000_000;
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let s = secs % 60;
+            let (y, mo, d) = goose_ir::civil_from_days(days);
+            if frac == 0 {
+                Some(format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}"))
+            } else {
+                Some(format!(
+                    "{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}.{frac:06}"
+                ))
+            }
+        }
         ScalarValue::Variant(v) => Some(v.to_json_string()),
         _ => Some(sv.to_string()),
     }
@@ -132,10 +148,10 @@ pub(super) fn parse_partition_string_to_scalar(
                     "Invalid Date32 partition value '{raw}'"
                 )))
             }),
-        DataType::TimestampMicros => raw
-            .parse::<i64>()
+        DataType::TimestampMicros => crate::glob_hive::parse_hive_timestamp_micros(raw)
+            .or_else(|| raw.parse::<i64>().ok())
             .map(ScalarValue::TimestampMicros)
-            .map_err(|_| {
+            .ok_or_else(|| {
                 exn::Exn::new(IoError::invalid_sql(format!(
                     "Invalid TimestampMicros partition value '{raw}'"
                 )))
@@ -155,23 +171,11 @@ pub(super) fn parse_partition_string_to_scalar(
 }
 
 pub(super) fn escape_hive_partition_value(raw: &str) -> String {
-    if raw == HIVE_DEFAULT_PARTITION {
-        // Keep the literal null-marker string distinct from a null partition.
-        return format!("%5F{}", &raw[1..]);
-    }
-    escape_hive_component(raw)
+    crate::dataset_layout::escape_hive_partition_value(Some(raw))
 }
 
 pub(super) fn escape_hive_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    crate::dataset_layout::escape_hive_path_name(raw)
 }
 
 pub(super) struct PartitionColumn {

@@ -34,13 +34,38 @@ fn flat_parquet_ownership_requires_a_complete_generated_part_name() {
     }
     for name in [
         ".archive=1/orders.parquet",
-        "_archive=1/orders.parquet",
         "__HIVE_DEFAULT_PARTITION__=1/orders.parquet",
         "bucket=/.private.parquet",
         "bucket=/_private.parquet",
     ] {
         assert!(!parquet_member(name));
     }
+    assert!(parquet_member("_archive=1/orders.parquet"));
+    assert!(parquet_member("_dt=2026-01-01/part-0.parquet"));
     assert!(parquet_member("bucket=foo.goose/part.parquet"));
     assert!(!parquet_member("bucket=/db.goose.tmp.parquet"));
+}
+
+#[test]
+fn confined_local_ancestor_check_denies_traversing_outside_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = dir.path().join("sandbox");
+    let hive_root = sandbox.join("dt=2026-01-01");
+    std::fs::create_dir_all(&hive_root).unwrap();
+
+    let creds = goose_io::credentials::StorageCredentials::default().with_location_policy(
+        goose_io::LocationPolicy::confined(vec![hive_root.canonicalize().unwrap()]),
+    );
+
+    let target = hive_root.join("part-0.parquet");
+    let err = goose_io::validate_dataset_ancestors(&target.to_string_lossy(), &creds).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{err}");
+
+    // Single-file `.parq` discovery stays consistent with directory discovery.
+    let single_parq = hive_root.join("sample.parq");
+    std::fs::write(&single_parq, b"placeholder").unwrap();
+    assert_eq!(
+        goose_io::discover_parquet_files(&single_parq).unwrap(),
+        vec![single_parq]
+    );
 }

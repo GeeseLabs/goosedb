@@ -3572,7 +3572,6 @@ fn hidden_entries_survive_dataset_replacement() {
     for relative in [
         ".archive=1/orders.parquet",
         "bucket=/.private.parquet",
-        "_archive=1/orders.parquet",
         "__HIVE_DEFAULT_PARTITION__=1/orders.parquet",
         "bucket=/_private.parquet",
     ] {
@@ -3615,7 +3614,7 @@ fn hidden_entries_survive_dataset_replacement() {
 fn copy_rejects_hidden_partition_columns_before_writing() {
     let dir = tempfile::tempdir().unwrap();
     let events = dir.path().join("events");
-    for name in [".bucket", "_bucket"] {
+    for name in [".bucket", "__HIVE_DEFAULT_PARTITION__"] {
         let sql = format!(
             r#"COPY (SELECT 1 AS id, 'x' AS "{name}") TO '{}' WITH (FORMAT PARQUET, PARTITION_BY ("{name}"))"#,
             events.display()
