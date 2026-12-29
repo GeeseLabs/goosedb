@@ -628,7 +628,7 @@ fn using_and_natural_joins_merge_each_column_once() {
         ),
         (
             "SELECT * FROM (SELECT 1 AS a) s1 JOIN (SELECT 'x' AS a) s2 USING (a)",
-            "Incompatible USING column 'a'",
+            "Incompatible types in USING column 'a'",
             None,
         ),
         (

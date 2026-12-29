@@ -435,19 +435,30 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("UNPIVOT requires input columns"));
         }
         let mut removed = HashSet::new();
-        let mut ty = DataType::Null;
         let mut expressions = Vec::with_capacity(columns.len());
         for item in columns {
             let expr = self.bind_expr(&item.expr, scope)?;
             validate_exploratory_key(&expr, &self.specials.borrow())?;
             expr.referenced_column_ids(&mut removed);
-            ty = DataType::super_type(&ty, &expr.get_type()).unwrap_or(DataType::Utf8);
             let label = item
                 .alias
                 .as_ref()
                 .map_or_else(|| expr.output_name(), declared_name);
             expressions.push((label, expr));
         }
+        let type_inputs: Vec<_> = expressions
+            .iter()
+            .zip(columns)
+            .map(|((_, expr), item)| {
+                goose_function::common_type::TypeInput::expression(
+                    expr,
+                    item.expr.span.map(crate::syntax::from_parser_span),
+                    super::query::is_contextual_literal(&item.expr),
+                )
+            })
+            .collect();
+        let ty = goose_function::common_type::common_type(&type_inputs, "UNPIVOT")
+            .map_err(SqlError::from_function)?;
         let mut fields = Self::exploratory_columns(scope, &removed);
         let name = declared_name(&name);
         let value = declared_name(&value);
