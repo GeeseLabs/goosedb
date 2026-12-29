@@ -691,15 +691,21 @@ def respond(fd, chunk):
     for _ in range(chunk.count(b"\x1b[6n")):
         os.write(fd, b"\x1b[1;1R")
 
-def wait_for(fd, marker, transcript, start, timeout=20):
+def wait_for(fd, marker, transcript, start, timeout=20, after=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         haystack = strip_ansi(bytes(transcript[start:]))
-        if marker in haystack:
+        search = haystack
+        if after is not None:
+            pos = haystack.find(after)
+            search = haystack[pos + len(after):] if pos >= 0 else b""
+        if marker in search:
             return haystack
         if select.select([fd], [], [], 0.05)[0]:
             try:
                 chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
             except OSError as err:
                 if err.errno != errno.EIO:
                     raise
@@ -786,12 +792,39 @@ try:
     )
     wait_for(master, b"955", transcript, mark6)
     os.write(master, b"\x03")
-    out6 = wait_for(master, b"Query cancelled.", transcript, mark6)
+    wait_for(master, b"Query cancelled.", transcript, mark6)
+    out6 = wait_for(master, b"goose>", transcript, mark6, after=b"Query cancelled.")
     assert b"955" in out6, f"expected 955 before cancel:\n{out6.decode('utf-8', errors='replace')}"
     assert b"988" not in out6, f"statement after Ctrl+C must not run:\n{out6.decode('utf-8', errors='replace')}"
 
     os.write(master, b".quit\r")
-    proc.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    eof = False
+    while proc.poll() is None:
+        assert time.monotonic() < deadline, (
+            f"timed out waiting for goose to exit after .quit; tail:\n"
+            f"{strip_ansi(bytes(transcript[-1000:])).decode('utf-8', errors='replace')}"
+        )
+        if not eof and select.select([master], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if chunk:
+                respond(master, chunk)
+                transcript.extend(chunk)
+            else:
+                eof = True
+        elif eof:
+            time.sleep(0.01)
+    assert proc.returncode == 0, (
+        f"expected clean exit after .quit, got rc={proc.returncode}; tail:\n"
+        f"{strip_ansi(bytes(transcript[-1000:])).decode('utf-8', errors='replace')}"
+    )
 finally:
     if proc.poll() is None:
         try:
