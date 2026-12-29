@@ -219,6 +219,12 @@ impl ScalarValue {
         Ok(Cow::Owned(bytes))
     }
 
+    /// Text of a binary value for `CAST(... AS VARCHAR)`: the bytes themselves as UTF-8.
+    pub fn text_from_binary(bytes: &[u8]) -> Result<&str, IrError> {
+        std::str::from_utf8(bytes)
+            .map_err(|_| IrError::type_mismatch("Binary value is not valid UTF-8"))
+    }
+
     pub fn cast_to(&self, target: &DataType) -> Result<ScalarValue, IrError> {
         if let DataType::Decimal(precision, scale) = target {
             goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
@@ -270,9 +276,9 @@ impl ScalarValue {
             (Self::Decimal128(v, _, s), DataType::Float32) => {
                 Ok(Self::Float32(goose_types::decimal::to_f32(*v, *s)))
             }
-            (Self::Binary(bytes), DataType::Utf8) => std::str::from_utf8(bytes)
-                .map(|s| Self::Utf8(s.to_owned()))
-                .map_err(|_| IrError::type_mismatch("Binary value is not valid UTF-8")),
+            (Self::Binary(bytes), DataType::Utf8) => {
+                ScalarValue::text_from_binary(bytes).map(|s| Self::Utf8(s.to_owned()))
+            }
             (Self::Utf8(text), DataType::Binary) => {
                 Ok(Self::Binary(Self::binary_from_text(text)?.into_owned()))
             }
@@ -302,9 +308,7 @@ impl ScalarValue {
             (Self::Float64(v), DataType::Boolean) => float_to_bool(*v).map(Self::Boolean),
             (Self::Decimal128(v, ..), DataType::Boolean) => Ok(Self::Boolean(*v != 0)),
             (Self::Int32(v), DataType::Date32) => Ok(Self::Date32(*v)),
-            (Self::Int64(v), DataType::Date32) => i32::try_from(*v)
-                .map(Self::Date32)
-                .map_err(|_| IrError::overflow("Integer exceeds Date32 range")),
+            (Self::Int64(v), DataType::Date32) => integer_to_date(*v),
             (Self::Int64(v), DataType::TimestampMicros) => Ok(Self::TimestampMicros(*v)),
             (Self::Float32(v), DataType::Float64) => Ok(Self::Float64(f64::from(*v))),
             (Self::Float64(v), DataType::Float32) => Ok(Self::Float32(*v as f32)),
@@ -627,6 +631,12 @@ fn timestamp_micros_to_date(
         .map_err(|_| IrError::overflow(overflow_msg()))
 }
 
+fn integer_to_date(days: i64) -> Result<ScalarValue, IrError> {
+    i32::try_from(days)
+        .map(ScalarValue::Date32)
+        .map_err(|_| IrError::overflow("Integer exceeds Date32 range"))
+}
+
 /// Returns whether SQL `CAST` / `TRY_CAST` supports converting `source` to `target`.
 ///
 /// Value-level failures (such as overflow or malformed UTF-8/numeric text) remain runtime errors
@@ -690,7 +700,10 @@ pub fn is_cast_supported(source: &DataType, target: &DataType) -> bool {
 }
 
 /// Casts a [`goose_variant::VariantRef`] to a target Goose [`DataType`].
-/// `JsonNull` maps to SQL `NULL` (`ScalarValue::Null(target.clone())`).
+///
+/// `JsonNull` maps to SQL `NULL` (`ScalarValue::Null(target.clone())`). Every other value converts
+/// exactly as [`ScalarValue::cast_to`] converts the scalar it was built from. A `Variant` records
+/// signedness but not integer width, so `Int` accepts any target that `BIGINT` accepts.
 pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<ScalarValue, IrError> {
     if let DataType::Decimal(precision, scale) = target {
         goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
@@ -740,11 +753,13 @@ pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<Scal
             VariantRef::Boolean(b) => Ok(ScalarValue::Boolean(b)),
             VariantRef::Int(i) => Ok(ScalarValue::Boolean(i != 0)),
             VariantRef::UInt(u) => Ok(ScalarValue::Boolean(u != 0)),
-            VariantRef::Float(f) if f.is_finite() => Ok(ScalarValue::Boolean(f != 0.0)),
+            VariantRef::Float(f) => float_to_bool(f).map(ScalarValue::Boolean),
+            VariantRef::Decimal(d, _) => Ok(ScalarValue::Boolean(d != 0)),
             VariantRef::String(s) => parse_bool_str(s, "Variant string"),
             ref other => Err(mismatch(other, &"Boolean")),
         },
         DataType::Float32 => match value {
+            VariantRef::Boolean(b) => Ok(ScalarValue::Float32(f32::from(u8::from(b)))),
             VariantRef::Int(i) => Ok(ScalarValue::Float32(i as f32)),
             VariantRef::UInt(u) => Ok(ScalarValue::Float32(u as f32)),
             VariantRef::Float(f) => Ok(ScalarValue::Float32(f as f32)),
@@ -757,6 +772,7 @@ pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<Scal
             ref other => Err(mismatch(other, &"Float32")),
         },
         DataType::Float64 => match value {
+            VariantRef::Boolean(b) => Ok(ScalarValue::Float64(f64::from(u8::from(b)))),
             VariantRef::Int(i) => Ok(ScalarValue::Float64(i as f64)),
             VariantRef::UInt(u) => Ok(ScalarValue::Float64(u as f64)),
             VariantRef::Float(f) => Ok(ScalarValue::Float64(f)),
@@ -768,26 +784,25 @@ pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<Scal
             }
             ref other => Err(mismatch(other, &"Float64")),
         },
-        DataType::Decimal(p, s) => match value {
-            VariantRef::Int(i) => crate::decimal::checked(
-                goose_types::decimal::rescale(i128::from(i), 0, *s)?,
+        DataType::Decimal(p, s) => {
+            let (coefficient, scale) = match value {
+                VariantRef::Boolean(b) => (i128::from(b), 0),
+                VariantRef::Int(i) => (i128::from(i), 0),
+                VariantRef::UInt(u) => (i128::from(u), 0),
+                VariantRef::Decimal(d, ds) => (d, ds),
+                VariantRef::Float(f) => return crate::decimal::parse(&f.to_string(), *p, *s),
+                VariantRef::String(st) => return crate::decimal::parse(st, *p, *s),
+                ref other => return Err(mismatch(other, &format_args!("Decimal({p},{s})"))),
+            };
+            crate::decimal::checked(
+                goose_types::decimal::rescale(coefficient, scale, *s)?,
                 *p,
                 *s,
-            ),
-            VariantRef::UInt(u) => crate::decimal::checked(
-                goose_types::decimal::rescale(i128::from(u), 0, *s)?,
-                *p,
-                *s,
-            ),
-            VariantRef::Decimal(d, ds) => {
-                crate::decimal::checked(goose_types::decimal::rescale(d, ds, *s)?, *p, *s)
-            }
-            VariantRef::Float(f) if f.is_finite() => crate::decimal::parse(&f.to_string(), *p, *s),
-            VariantRef::String(st) => crate::decimal::parse(st.trim(), *p, *s),
-            ref other => Err(mismatch(other, &format_args!("Decimal({p},{s})"))),
-        },
+            )
+        }
         DataType::Date32 => match value {
             VariantRef::Date32(d) => Ok(ScalarValue::Date32(d)),
+            VariantRef::Int(i) => integer_to_date(i),
             VariantRef::TimestampMicros(us) => {
                 timestamp_micros_to_date(us, || format!("Variant timestamp {us} overflows Date32"))
             }
@@ -801,11 +816,7 @@ pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<Scal
             }
             VariantRef::Int(i) => Ok(ScalarValue::TimestampMicros(i)),
             VariantRef::String(s) => {
-                if let Ok(us) = s.trim().parse::<i64>() {
-                    Ok(ScalarValue::TimestampMicros(us))
-                } else {
-                    parse_iso_timestamp_micros(s).map(ScalarValue::TimestampMicros)
-                }
+                parse_iso_timestamp_micros(s).map(ScalarValue::TimestampMicros)
             }
             ref other => Err(mismatch(other, &"TimestampMicros")),
         },

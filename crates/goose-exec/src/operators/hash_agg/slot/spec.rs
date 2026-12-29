@@ -396,18 +396,7 @@ impl AggSpec {
                     ));
                 };
                 for elem in items.iter() {
-                    let q = match elem {
-                        goose_ir::VariantRef::Int(n) => n as f64,
-                        goose_ir::VariantRef::UInt(n) => n as f64,
-                        goose_ir::VariantRef::Float(f) => f,
-                        goose_ir::VariantRef::Decimal(val, s) => {
-                            (val as f64) / 10f64.powi(i32::from(s))
-                        }
-                        _ => exn::bail!(ExecError::invalid_sql(
-                            "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
-                        )),
-                    };
-                    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                    if goose_function::check::variant_quantile_probability(elem).is_none() {
                         exn::bail!(ExecError::invalid_sql(
                             "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
                         ));
@@ -439,16 +428,7 @@ impl AggSpec {
                     };
                     let mut out = Vec::with_capacity(items.len());
                     for elem in items.iter() {
-                        let q = match elem {
-                            goose_ir::VariantRef::Int(n) => n as f64,
-                            goose_ir::VariantRef::UInt(n) => n as f64,
-                            goose_ir::VariantRef::Float(f) => f,
-                            goose_ir::VariantRef::Decimal(val, s) => {
-                                (val as f64) / 10f64.powi(i32::from(s))
-                            }
-                            _ => return None,
-                        };
-                        out.push(q);
+                        out.push(goose_function::check::variant_quantile_probability(elem)?);
                     }
                     Some(out)
                 }

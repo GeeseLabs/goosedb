@@ -395,19 +395,34 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                         "The quantile must be a numeric constant"
                     ));
                 }
-                let quantile = coerce_to(typed[1].clone(), &DataType::Float64);
-                typed[1] = Expr::Literal(match reg.eval_constant_expr(&quantile) {
+                let scalar_q = match reg.eval_constant_expr(&typed[1]) {
                     Some(ScalarValue::Null(_)) => ScalarValue::Null(DataType::Float64),
-                    Some(ScalarValue::Float64(q)) if q.is_finite() && (0.0..=1.0).contains(&q) => {
+                    Some(ScalarValue::Decimal128(v, _, s)) => {
+                        let Some(q) = decimal_quantile_probability(v, s) else {
+                            exn::bail!(FunctionError::invalid_sql(
+                                "The quantile must be between zero and one"
+                            ));
+                        };
                         ScalarValue::Float64(q)
                     }
-                    Some(ScalarValue::Float64(_)) => exn::bail!(FunctionError::invalid_sql(
-                        "The quantile must be between zero and one"
-                    )),
-                    _ => exn::bail!(FunctionError::invalid_sql(
+                    Some(val) => match val.cast_to(&DataType::Float64) {
+                        Ok(ScalarValue::Float64(q))
+                            if q.is_finite() && (0.0..=1.0).contains(&q) =>
+                        {
+                            ScalarValue::Float64(q)
+                        }
+                        Ok(ScalarValue::Float64(_)) => exn::bail!(FunctionError::invalid_sql(
+                            "The quantile must be between zero and one"
+                        )),
+                        _ => exn::bail!(FunctionError::invalid_sql(
+                            "The quantile must be a numeric constant"
+                        )),
+                    },
+                    None => exn::bail!(FunctionError::invalid_sql(
                         "The quantile must be a numeric constant"
                     )),
-                });
+                };
+                typed[1] = Expr::Literal(scalar_q);
             }
             if *func == goose_ir::AggFunc::ApproxQuantiles && typed.len() == 2 {
                 let ty = typed[1].get_type();
@@ -427,22 +442,11 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                         let mut builder = goose_ir::VariantBuilder::new();
                         builder.begin_array();
                         for elem in items.iter() {
-                            let q = match elem {
-                                goose_ir::VariantRef::Int(n) => n as f64,
-                                goose_ir::VariantRef::UInt(n) => n as f64,
-                                goose_ir::VariantRef::Float(f) => f,
-                                goose_ir::VariantRef::Decimal(v, s) => {
-                                    (v as f64) / 10f64.powi(i32::from(s))
-                                }
-                                _ => exn::bail!(FunctionError::invalid_sql(
-                                    "APPROX_QUANTILES elements must be finite numbers between zero and one"
-                                )),
-                            };
-                            if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                            let Some(q) = variant_quantile_probability(elem) else {
                                 exn::bail!(FunctionError::invalid_sql(
                                     "APPROX_QUANTILES elements must be finite numbers between zero and one"
                                 ));
-                            }
+                            };
                             builder.add_f64(q);
                         }
                         builder.end_array().map_err(FunctionError::from_ir)?;
@@ -669,6 +673,32 @@ pub(super) fn check_aggregate_filter(
         ));
     }
     Ok(Box::new(coerce_to(expr, &DataType::Boolean)))
+}
+
+/// Validates a decimal quantile probability in exact `[0, 1]` arithmetic before `f64`
+/// conversion so values like `1.00000000000000001` cannot round down to `1.0`.
+fn decimal_quantile_probability(v: i128, s: i8) -> Option<f64> {
+    if v < 0 {
+        return None;
+    }
+    let in_unit_interval = if s <= 0 {
+        v == 0 || (s == 0 && v == 1)
+    } else {
+        10i128.checked_pow(s as u32).is_some_and(|one| v <= one)
+    };
+    in_unit_interval.then(|| goose_ir::decimal::to_f64(v, s))
+}
+
+/// Extracts a finite quantile probability in `[0, 1]` from a Variant array element.
+pub fn variant_quantile_probability(elem: goose_ir::VariantRef<'_>) -> Option<f64> {
+    let q = match elem {
+        goose_ir::VariantRef::Int(n) => n as f64,
+        goose_ir::VariantRef::UInt(n) => n as f64,
+        goose_ir::VariantRef::Float(f) => f,
+        goose_ir::VariantRef::Decimal(v, s) => decimal_quantile_probability(v, s)?,
+        _ => return None,
+    };
+    (q.is_finite() && (0.0..=1.0).contains(&q)).then_some(q)
 }
 
 pub(super) fn common_super_type(

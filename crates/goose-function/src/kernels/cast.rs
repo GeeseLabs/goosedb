@@ -38,7 +38,6 @@ use goose_vector::vector::Vector;
 
 use crate::error::FunctionError;
 use crate::kernels::decimal_arith::decimal_magnitude_bound;
-use crate::kernels::push_hex_bytes;
 use crate::kernels::variant_scratch_bytes;
 use crate::temporal::MICROS_PER_DAY;
 
@@ -217,11 +216,6 @@ fn format_value(value: CastValue<'_>, scratch: &mut String) {
         CastValue::Decimal(value, scale) => decimal::write_decimal(value, scale, scratch),
         CastValue::Date32(value) => write_date32(value, scratch),
         CastValue::TimestampMicros(value) => goose_ir::write_timestamp_micros(value, scratch),
-        CastValue::Binary(bytes) => {
-            scratch.push_str("\\x");
-            push_hex_bytes(bytes, false, scratch);
-            Ok(())
-        }
         _ => unreachable!("formatted primitive cast input"),
     };
     formatted.expect("write to String");
@@ -243,6 +237,9 @@ pub fn cast_vector_with_active(
             mask.len()
         )));
     }
+    if let DataType::Decimal(precision, scale) = target {
+        decimal::decimal_type((*precision).into(), (*scale).into()).map_err(VectorError::from)?;
+    }
     let source = vec.data_type();
     if source == *target {
         return vec.clone().with_active_rows(active);
@@ -260,7 +257,9 @@ pub fn cast_vector_with_active(
     if let Vector::Constant(constant) = vec {
         let value = match constant.value().cast_to(target) {
             Ok(value) => value,
-            Err(_) if try_mode => ScalarValue::Null(target.clone()),
+            Err(error) if try_mode && error.code().is_try_recoverable() => {
+                ScalarValue::Null(target.clone())
+            }
             Err(error) => return Err(VectorError::from(error).into()),
         };
         return Vector::new_constant(value, len).with_active_rows(active);
@@ -470,7 +469,6 @@ pub fn cast_vector_with_active(
         }
         DataType::Decimal(precision, scale) => {
             let (p, s) = (*precision, *scale);
-            decimal::decimal_type(p.into(), s.into()).map_err(VectorError::from)?;
             if let Some(widened) = widen_decimal(&flat, &source, p, s) {
                 return Ok(Vector::Flat(widened));
             }
@@ -518,9 +516,11 @@ pub fn cast_vector_with_active(
                             VectorError::overflow("Integer exceeds Date32 range")
                         })?))
                     }
-                    CastValue::TimestampMicros(value) => {
-                        Ok(Some(value.div_euclid(MICROS_PER_DAY) as i32))
-                    }
+                    CastValue::TimestampMicros(value) => Ok(Some(
+                        i32::try_from(value.div_euclid(MICROS_PER_DAY)).map_err(|_| {
+                            VectorError::overflow(format!("Timestamp {value} overflows Date32"))
+                        })?,
+                    )),
                     CastValue::Utf8(value) => Ok(Some(
                         goose_ir::parse_date32(value).map_err(VectorError::from)?,
                     )),
@@ -555,6 +555,9 @@ pub fn cast_vector_with_active(
             cast_lanes(&flat, |value| {
                 let written = on_cast_lane(value, try_mode, |value| {
                     match value {
+                        CastValue::Binary(value) => output.try_append_str(
+                            ScalarValue::text_from_binary(value).map_err(VectorError::from)?,
+                        )?,
                         CastValue::Variant(value) => {
                             if goose_vector::eval_memory::is_active() {
                                 let bytes = variant_scratch_bytes(value);
@@ -567,11 +570,6 @@ pub fn cast_vector_with_active(
                             } else {
                                 return Ok(None);
                             }
-                        }
-                        CastValue::Binary(value) => {
-                            output.try_append_str(std::str::from_utf8(value).map_err(|_| {
-                                VectorError::type_mismatch("Binary value is not valid UTF-8")
-                            })?)?
                         }
                         value => {
                             format_value(value, &mut scratch);

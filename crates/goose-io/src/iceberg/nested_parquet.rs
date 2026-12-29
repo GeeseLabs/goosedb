@@ -1467,7 +1467,7 @@ fn variant_to_f32(v: VariantRef<'_>, name: &str) -> exn::Result<f32, IoError> {
         VariantRef::Float(f) => Ok(f as f32),
         VariantRef::Int(n) => Ok(n as f32),
         VariantRef::UInt(n) => Ok(n as f32),
-        VariantRef::Decimal(d, s) => Ok(goose_ir::decimal::to_f64(d, s) as f32),
+        VariantRef::Decimal(d, s) => Ok(goose_ir::decimal::to_f32(d, s)),
         other => exn::bail!(IoError::invalid_sql(format!(
             "Expected FLOAT for Iceberg field '{name}', got {}",
             other.type_name()

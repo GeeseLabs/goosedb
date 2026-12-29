@@ -1639,7 +1639,12 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
 
 #[test]
 fn round27_variant_display_admits_and_reuses_hex_scratch() {
-    let binary = ScalarValue::Variant(VariantValue::binary(&vec![0xab; 300_000]).unwrap());
+    // Binary inside a container is shown as hex, unlike a binary value cast on its own.
+    let mut builder = goose_ir::VariantBuilder::new();
+    builder.begin_array();
+    builder.add_binary(&vec![0xab; 300_000]).unwrap();
+    builder.end_array().unwrap();
+    let binary = ScalarValue::Variant(builder.finish().unwrap());
     let batch = input(vec![(
         "v",
         Vector::from_scalars(&DataType::Variant, &[binary.clone(), binary]).unwrap(),
@@ -1650,7 +1655,10 @@ fn round27_variant_display_admits_and_reuses_hex_scratch() {
     expect_projection_limit(&program, &first, None);
     let peak = bounded(2 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
-        assert_eq!(out.get_scalar(1), ScalarValue::Utf8("ab".repeat(300_000)));
+        assert_eq!(
+            out.get_scalar(1),
+            ScalarValue::Utf8(format!("[\"{}\"]", "ab".repeat(300_000)))
+        );
         assert!(held_bytes() < 1_210_000);
     });
     assert!(peak >= 1_800_000);
