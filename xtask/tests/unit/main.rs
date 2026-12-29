@@ -14,6 +14,7 @@
 
 mod bench_diff;
 mod policy_deps;
+mod policy_globals;
 mod policy_memory;
 mod policy_source;
 mod policy_unmanaged;
