@@ -239,9 +239,20 @@ impl StreamingSha256 {
     }
 }
 
+struct UploadDigest {
+    id: String,
+    tenant: String,
+    subject: String,
+    format: String,
+    sha256: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Uploads {
     entries: Mutex<HashMap<String, Arc<Upload>>>,
+    /// Content digests by upload ID, scoped to the owning tenant and subject. They outlive
+    /// the data so a retry naming a released upload still matches its first submission.
+    digests: Mutex<std::collections::VecDeque<UploadDigest>>,
     directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
 }
@@ -249,6 +260,7 @@ pub(crate) struct Uploads {
 pub(crate) struct Upload {
     tenant: String,
     subject: String,
+    format: String,
     pub expires: u64,
     pub sha256: String,
     data: Data,
@@ -310,6 +322,38 @@ impl Uploads {
             .ok_or_else(|| ControlError::not_found("Unknown upload").into())
     }
 
+    /// The request's inputs with each staged upload named by its content, so that uploading
+    /// the same bytes again does not make a retry a different request.
+    pub fn by_content(
+        &self,
+        control: &ControlPlane,
+        inputs: &std::collections::BTreeMap<String, String>,
+    ) -> exn::Result<std::collections::BTreeMap<String, String>, ControlError> {
+        let resolve = |(alias, input): (&String, &String)| {
+            let Some(id) = input.strip_prefix("upload:") else {
+                return Ok((alias.clone(), input.clone()));
+            };
+            let released = || {
+                let tenant_tag = control.tenant();
+                let tenant = tenant_tag.id();
+                let subject = control.principal.subject.as_str();
+                let digests = self.digests.lock();
+                digests
+                    .iter()
+                    .find(|entry| {
+                        entry.id == id && entry.tenant == tenant && entry.subject == subject
+                    })
+                    .map(|entry| (entry.format.clone(), entry.sha256.clone()))
+            };
+            let (format, digest) = match self.lookup(control, id) {
+                Ok(upload) => (upload.format.clone(), upload.sha256.clone()),
+                Err(unknown) => released().ok_or(unknown)?,
+            };
+            Ok((alias.clone(), format!("upload:{format}:sha256:{digest}")))
+        };
+        inputs.iter().map(resolve).collect()
+    }
+
     pub fn delete(&self, control: &ControlPlane, id: &str) -> bool {
         self.lookup(control, id).is_ok() && self.entries.lock().remove(id).is_some()
     }
@@ -336,6 +380,18 @@ impl Uploads {
                 ));
             }
         }
+        const MAX_DIGESTS: usize = 4096;
+        let mut digests = self.digests.lock();
+        if digests.len() >= MAX_DIGESTS {
+            digests.pop_front();
+        }
+        digests.push_back(UploadDigest {
+            id: id.clone(),
+            tenant: upload.tenant.clone(),
+            subject: upload.subject.clone(),
+            format: upload.format.clone(),
+            sha256: upload.sha256.clone(),
+        });
         entries.insert(id, Arc::new(upload));
         Ok(())
     }
@@ -419,9 +475,15 @@ impl JobManager {
                 }
             }
         }
+        let logical_format = match format.trim().to_ascii_lowercase().as_str() {
+            "json" | "ndjson" | "jsonl" => "jsonl".to_owned(),
+            "parq" | "pq" | "parquet" => "parquet".to_owned(),
+            other => other.to_owned(),
+        };
         Ok(Upload {
             tenant: control.tenant().id().into(),
             subject: control.principal.subject.clone(),
+            format: logical_format,
             expires: now_epoch_ms().saturating_add(3_600_000),
             sha256: String::new(),
             data,

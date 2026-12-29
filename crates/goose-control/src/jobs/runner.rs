@@ -271,7 +271,7 @@ impl JobManager {
         let stream = result_mode.is_stream();
         let stream_err_msg = result_mode.stream_single_statement_error();
         if stream && statements.len() != 1 {
-            exn::bail!(ControlError::invalid_sql(stream_err_msg));
+            exn::bail!(ControlError::stream_unsupported(stream_err_msg));
         }
         let scopes = &control.principal.scopes;
 
@@ -303,7 +303,7 @@ impl JobManager {
                 );
             }
             if stream && !read_only {
-                return Err(ControlError::invalid_sql(stream_err_msg).into());
+                return Err(ControlError::stream_unsupported(stream_err_msg).into());
             }
             if self.options.read_only && !read_only {
                 return Err(ControlError::access_denied(

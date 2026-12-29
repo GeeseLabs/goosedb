@@ -351,10 +351,10 @@ pub(super) async fn route_with_cors(
     if let Some(origin) = origin {
         response
             .with_header("Access-Control-Allow-Origin", origin)
-            .with_header("Vary", "Origin")
+            .with_vary("Origin")
             .with_header(
                 "Access-Control-Expose-Headers",
-                "X-Goose-Coordinator-Id, X-Goose-State-Id, X-Goose-Schema, ETag",
+                "X-Goose-Coordinator-Id, X-Goose-State-Id, X-Goose-Schema, X-Goose-Schema-Framing, ETag",
             )
             .with_header(
                 "Access-Control-Allow-Methods",
@@ -362,7 +362,7 @@ pub(super) async fn route_with_cors(
             )
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, X-Content-SHA256, If-Match, Idempotency-Key",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, X-Goose-Schema-Framing, X-Content-SHA256, If-Match, Idempotency-Key",
             )
     } else {
         response

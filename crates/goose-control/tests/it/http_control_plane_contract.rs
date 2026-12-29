@@ -527,20 +527,32 @@ async fn worker_registration_enforces_protocol_and_engine_version_over_http_and_
     assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
     worker.stop();
 
+    // A frame from an older peer has no code, and one without a code is what such a peer expects.
+    let legacy = json!({ "type": "error", "message": "m" });
+    let msg: WorkerChannelServerMsg = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&msg).unwrap(), legacy);
+
     // 4. WebSocket tunnel Hello rejects mismatched protocol_version and engine_version cleanly.
     let channel_url = format!("{base}/api/v1/internal/worker/channel");
-    for (proto, engine, expected_needle) in [
+    for (proto, engine, expected_needle, expected_code) in [
         (
             Some(WORKER_PROTOCOL_VERSION + 7),
             Some(ENGINE_VERSION.to_owned()),
             "protocol_version",
+            "conflict",
         ),
         (
             Some(WORKER_PROTOCOL_VERSION),
             Some("9.9.9-bad".to_owned()),
             "engine_version",
+            "conflict",
         ),
-        (None, Some(ENGINE_VERSION.to_owned()), "protocol_version"),
+        (
+            None,
+            Some(ENGINE_VERSION.to_owned()),
+            "protocol_version",
+            "invalid_request",
+        ),
     ] {
         let ws = connect_websocket(&channel_url, &[], Duration::from_secs(5))
             .await
@@ -570,8 +582,9 @@ async fn worker_registration_enforces_protocol_and_engine_version_over_http_and_
         assert_eq!(kind, TUNNEL_FRAME_CONTROL);
         let msg: WorkerChannelServerMsg = serde_json::from_slice(payload).unwrap();
         match msg {
-            WorkerChannelServerMsg::Error { message } => {
+            WorkerChannelServerMsg::Error { message, code } => {
                 assert!(message.contains(expected_needle), "{message}");
+                assert_eq!(code.as_deref(), Some(expected_code));
             }
             other => panic!("expected Error frame, got {other:?}"),
         }
@@ -656,6 +669,8 @@ async fn stream_result_mode_and_idempotency_key_header_canonicalization() {
         .await;
         assert_eq!(bad_s, 400, "{mode}: {bad_err}");
         assert_eq!(bad_err["error"]["message"], expected_msg);
+        assert_eq!(bad_err["error"]["code"], "stream_unsupported");
+        assert_eq!(bad_err["error"]["retryable"], false);
     }
 
     // 2. Idempotency-Key header + body conflict returns 400 on both `/jobs` and `/query`.

@@ -499,14 +499,18 @@ class RemoteSession(Session):
         try:
             record = self._request("POST", "", payload, **affinity)
         except _HttpError as exc:
-            # These two preflight failures occur before a job can be enqueued.
-            if (not stream or exc.status != 400
-                    or exc.code not in ("invalid_sql", "invalid_request") or
-                    exc.reason not in (
-                        "Invalid result_mode",
-                        "stream_arrow requires a single read-only statement",
-                        "stream result_mode requires a single read-only statement",
-                    )):
+            # The coordinator rejects an unstreamable statement before enqueuing a job.
+            # Keep the exact legacy preflight messages for rolling upgrades against older servers.
+            legacy_stream_rejection = (
+                exc.status == 400
+                and exc.code in ("invalid_sql", "invalid_request")
+                and exc.reason in (
+                    "Invalid result_mode",
+                    "stream_arrow requires a single read-only statement",
+                    "stream result_mode requires a single read-only statement",
+                )
+            )
+            if not stream or (exc.code != "stream_unsupported" and not legacy_stream_rejection):
                 raise
             del payload["result_mode"]
             record = self._request("POST", "", payload, **affinity)

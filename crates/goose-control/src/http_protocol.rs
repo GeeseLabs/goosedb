@@ -510,6 +510,25 @@ impl HttpOut {
         self
     }
 
+    pub(super) fn with_vary(mut self, token: &str) -> Self {
+        if let Some((_, existing)) = self
+            .extra_headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        {
+            if !existing
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+            {
+                existing.push_str(", ");
+                existing.push_str(token);
+            }
+            self
+        } else {
+            self.with_header("Vary", token)
+        }
+    }
+
     pub(super) fn html(status: u16, content: &str) -> Self {
         Self::bytes(
             status,

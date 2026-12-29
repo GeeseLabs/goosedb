@@ -153,13 +153,19 @@ class RemoteStreamTest(unittest.TestCase):
 
     def test_only_retry_preflight_mode_rejection(self):
         record = {"job_id": "job_17", "state": "SUCCEEDED"}
-        for reason, code in (
-            ("Invalid result_mode", "invalid_request"),
-            ("Invalid result_mode", "invalid_sql"),
-            ("stream_arrow requires a single read-only statement", "invalid_sql"),
-            ("stream result_mode requires a single read-only statement", "invalid_sql"),
+        reason = "wording is not part of the contract"
+        for detail in (
+            {"error": {"code": "stream_unsupported", "message": reason, "retryable": False}},
+            {"error": reason, "error_code": "stream_unsupported"},
+            {
+                "error": {
+                    "code": "invalid_sql",
+                    "message": "stream_arrow requires a single read-only statement",
+                    "retryable": False,
+                }
+            },
         ):
-            with self.subTest(reason=reason, code=code), goose.connect("http://localhost") as db:
+            with self.subTest(detail=detail), goose.connect("http://localhost") as db:
                 attempts = []
                 def request(method, path, payload=None, **kwargs):
                     if method == "GET":
@@ -167,15 +173,16 @@ class RemoteStreamTest(unittest.TestCase):
                         return io.BytesIO()
                     attempts.append(payload.copy())
                     if len(attempts) == 1:
-                        raise _HttpError(400, {"error": {"code": code, "message": reason, "retryable": False}})
+                        raise _HttpError(400, detail)
                     return record
                 with patch.object(db, "_request", request), patch("pygoose._remote.Reader"):
                     db.sql("SELECT 17")
                 self.assertEqual(attempts[0].pop("result_mode"), "stream_arrow")
                 self.assertEqual(attempts[0], attempts[1])
         with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
-            request.side_effect = _HttpError(400, {"error": {"code": "invalid_sql", "message": "bad SQL", "retryable": False}})
-            with self.assertRaisesRegex(goose.GooseError, "bad SQL"):
+            message = "syntax error near SELECT"
+            request.side_effect = _HttpError(400, {"error": {"code": "invalid_sql", "message": message, "retryable": False}})
+            with self.assertRaisesRegex(goose.GooseError, message):
                 db.sql("SELECT 17")
             request.assert_called_once()
 

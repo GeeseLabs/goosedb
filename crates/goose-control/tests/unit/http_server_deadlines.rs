@@ -454,13 +454,17 @@ async fn cors_is_opt_in_and_health_exposes_only_probe_fields() {
     );
     assert!(response.extra_headers.contains(&(
         "Access-Control-Expose-Headers".into(),
-        "X-Goose-Coordinator-Id, X-Goose-State-Id, X-Goose-Schema, ETag".into()
+        "X-Goose-Coordinator-Id, X-Goose-State-Id, X-Goose-Schema, X-Goose-Schema-Framing, ETag".into()
     )));
     assert!(response.extra_headers.iter().any(|(key, value)| {
         key == "Access-Control-Allow-Methods" && value.split(", ").any(|method| method == "PATCH")
     }));
     assert!(response.extra_headers.iter().any(|(key, value)| {
-        key == "Access-Control-Allow-Headers" && value.split(", ").any(|name| name == "If-Match")
+        key == "Access-Control-Allow-Headers"
+            && value.split(", ").any(|name| name == "If-Match")
+            && value
+                .split(", ")
+                .any(|name| name == "X-Goose-Schema-Framing")
     }));
     assert!(response.extra_headers.contains(&(
         "Access-Control-Allow-Origin".into(),

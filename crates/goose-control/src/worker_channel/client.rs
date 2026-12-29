@@ -38,6 +38,7 @@ use super::WorkerChannelConfig;
 use super::WorkerChannelServerMsg;
 use super::WorkerChannelTimeouts;
 use super::encode_control_frame;
+use super::peer_error;
 use super::queue::BoundedWsQueue;
 use super::queue::OutboundWs;
 use super::queue::WsWriterContext;
@@ -69,9 +70,13 @@ impl HeartbeatWaiterState {
     }
 
     fn fail_all(&mut self, message: &str) {
+        self.fail_all_with(&ControlError::transport(message));
+    }
+
+    fn fail_all_with(&mut self, error: &ControlError) {
         for entry in self.entries.drain(..) {
             if let HeartbeatEntry::Tracked { tx, .. } = entry {
-                let _ = tx.try_send(Err(ControlError::transport(message)));
+                let _ = tx.try_send(Err(error.clone()));
             }
         }
     }
@@ -199,8 +204,12 @@ impl WorkerChannelClient {
                 generation,
                 rpc_addr,
             } => (generation, rpc_addr),
-            WorkerChannelServerMsg::Error { message } => {
-                exn::bail!(ControlError::cas_conflict(message));
+            WorkerChannelServerMsg::Error { message, code } => {
+                exn::bail!(peer_error(
+                    code.as_deref(),
+                    message,
+                    goose_ir::ErrorCode::CasConflict,
+                ));
             }
             _ => exn::bail!(ControlError::transport(
                 "Unexpected server control message during worker registration"
@@ -291,8 +300,12 @@ impl WorkerChannelClient {
                                     continue;
                                 }
                                 Ok(WorkerChannelServerMsg::DrainAck) => continue,
-                                Ok(WorkerChannelServerMsg::Error { message }) => {
-                                    reader_waiters.lock().fail_all(&message);
+                                Ok(WorkerChannelServerMsg::Error { message, code }) => {
+                                    reader_waiters.lock().fail_all_with(&peer_error(
+                                        code.as_deref(),
+                                        message,
+                                        goose_ir::ErrorCode::Transport,
+                                    ));
                                     break;
                                 }
                                 Ok(WorkerChannelServerMsg::Registered { .. }) | Err(_) => continue,

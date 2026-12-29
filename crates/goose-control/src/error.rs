@@ -99,7 +99,7 @@ impl ErrorEnvelope {
         let wire_code = if resource_not_found_hint.is_some() {
             "not_found".to_owned()
         } else {
-            code.as_str().to_owned()
+            err.wire_code.unwrap_or(code.as_str()).to_owned()
         };
         let hint = err
             .hint
@@ -261,6 +261,8 @@ impl SqlLocation {
 pub struct ControlError {
     pub(crate) sql_location: Option<Box<SqlLocation>>,
     pub code: ErrorCode,
+    /// Replaces the name of `code` on the wire, for a case that clients handle on its own.
+    pub(crate) wire_code: Option<&'static str>,
     pub message: String,
     pub(crate) hint: Option<String>,
     pub(crate) suggestions: Vec<String>,
@@ -322,6 +324,7 @@ impl ControlError {
         Self {
             sql_location: None,
             code,
+            wire_code: None,
             message,
             hint,
             suggestions: Vec::new(),
@@ -372,6 +375,15 @@ impl ControlError {
 
     pub fn invalid_request(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidRequest, message)
+    }
+
+    /// A streaming `result_mode` that this request cannot use. The request itself may be
+    /// valid, so clients can fall back to a stored result.
+    pub(crate) fn stream_unsupported(message: impl Into<String>) -> Self {
+        Self {
+            wire_code: Some("stream_unsupported"),
+            ..Self::new(ErrorCode::InvalidSql, message)
+        }
     }
 
     pub fn table_not_found(message: impl Into<String>) -> Self {

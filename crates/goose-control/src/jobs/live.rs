@@ -31,6 +31,7 @@ use parking_lot::Mutex;
 
 use super::format::Encoder;
 use super::format::Format;
+use super::format::schema_header;
 use crate::ControlError;
 
 pub enum ResultChunk {
@@ -132,7 +133,10 @@ impl Write for Writer {
 enum Cursor {
     Pending(Body),
     Ready(Body),
-    Attached(Format),
+    Attached {
+        format: Format,
+        first_line_schema: bool,
+    },
     Closed,
 }
 
@@ -198,7 +202,16 @@ impl LiveArrow {
         self.attached.notify_all();
         true
     }
+    #[cfg(feature = "test-utils")]
     pub fn attach(self: &Arc<Self>, format: Format) -> Attachment {
+        self.attach_with_schema_framing(format, false)
+    }
+
+    pub fn attach_with_schema_framing(
+        self: &Arc<Self>,
+        format: Format,
+        first_line_schema: bool,
+    ) -> Attachment {
         let mut cursor = self.cursor.lock();
         if self.cancel.load(Ordering::Acquire) {
             return Attachment::Closed;
@@ -206,10 +219,15 @@ impl LiveArrow {
         match &*cursor {
             Cursor::Pending(_) => Attachment::Pending,
             Cursor::Closed => Attachment::Closed,
-            Cursor::Attached(_) => Attachment::AlreadyAttached,
+            Cursor::Attached { .. } => Attachment::AlreadyAttached,
             Cursor::Ready(_) => {
-                let Cursor::Ready(body) = std::mem::replace(&mut *cursor, Cursor::Attached(format))
-                else {
+                let Cursor::Ready(body) = std::mem::replace(
+                    &mut *cursor,
+                    Cursor::Attached {
+                        format,
+                        first_line_schema,
+                    },
+                ) else {
                     unreachable!()
                 };
                 self.published.store(true, Ordering::Release);
@@ -221,7 +239,8 @@ impl LiveArrow {
     fn encode(&self, schema: &Schema, batch: Option<&RowVector>) -> exn::Result<(), ControlError> {
         let mut writer = self.writer.lock();
         if writer.is_none() {
-            *self.schema.lock() = Some(crate::catalog::schema_to_field_dtos(schema));
+            let fields = crate::catalog::schema_to_field_dtos(schema);
+            *self.schema.lock() = Some(fields.clone());
             let mut cursor = self.cursor.lock();
             if matches!(*cursor, Cursor::Pending(_)) {
                 let Cursor::Pending(body) = std::mem::replace(&mut *cursor, Cursor::Closed) else {
@@ -230,14 +249,18 @@ impl LiveArrow {
                 *cursor = Cursor::Ready(body);
                 self.ready.set();
             }
-            let format = loop {
+            let (format, first_line_schema) = loop {
                 if self.cancel.load(Ordering::Acquire) || matches!(*cursor, Cursor::Closed) {
                     *cursor = Cursor::Closed;
                     self.ready.set();
                     exn::bail!(ControlError::cancelled("Result stream was not attached"));
                 }
-                if let Cursor::Attached(format) = *cursor {
-                    break format;
+                if let Cursor::Attached {
+                    format,
+                    first_line_schema,
+                } = *cursor
+                {
+                    break (format, first_line_schema);
                 }
                 self.attached
                     .wait_for(&mut cursor, Duration::from_millis(50));
@@ -255,10 +278,17 @@ impl LiveArrow {
                 runtime: super::runtime(),
                 finalizing: self.finalizing.clone(),
             };
-            *writer = Some(
-                Encoder::new(output, schema, format, None)
-                    .map_err(|e| ControlError::internal(e.to_string()))?,
-            );
+            let failed = |e: super::PageError| ControlError::internal(e.to_string());
+            let mut encoder = Encoder::new(output, schema, format, None).map_err(failed)?;
+            // Emit the first-line schema frame only when the client negotiated it and the schema
+            // exceeds the response-header cap.
+            if format == Format::Ndjson
+                && first_line_schema
+                && schema_header(&fields, true).is_none()
+            {
+                encoder.schema_line(&fields).map_err(failed)?;
+            }
+            *writer = Some(encoder);
         }
         if let Some(batch) = batch {
             let ipc = writer.as_mut().expect("initialized IPC writer");

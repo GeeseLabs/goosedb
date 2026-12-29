@@ -447,7 +447,7 @@ test("streams live NDJSON via resultMode='stream' without waiting for completion
       const parsed = JSON.parse(body) as {sql: string; result_mode?: string};
       if (parsed.sql === "ddl" && parsed.result_mode === "stream") {
         res.writeHead(400).end(JSON.stringify({
-          error: {code: "invalid_sql", message: "stream result_mode requires a single read-only statement", retryable: false},
+          error: {code: "stream_unsupported", message: "wording is not part of the contract", retryable: false},
         }));
         return;
       }
@@ -486,6 +486,95 @@ test("streams live NDJSON via resultMode='stream' without waiting for completion
   const ddlRows: unknown[] = [];
   for await (const row of client.queryStream("ddl")) ddlRows.push(row);
   assert.deepEqual(ddlRows, []);
+});
+
+test("stream fallback accepts legacy preflight errors but never retries unrelated invalid_sql", async t => {
+  // Rolling-upgrade compatibility with older coordinators returning legacy preflight wording.
+  let legacyPosts = 0;
+  const legacyClient = await serve(t, (req, res) => {
+    if (req.method === "POST") {
+      legacyPosts++;
+      if (legacyPosts === 1) {
+        res.writeHead(400).end(JSON.stringify({
+          error: {code: "invalid_sql", message: "stream result_mode requires a single read-only statement", retryable: false},
+        }));
+        return;
+      }
+      res.end(JSON.stringify({job_id: "job_legacy", state: "SUCCEEDED", progress: {}, schema: []}));
+      return;
+    }
+    res.writeHead(200, {"Content-Type": "application/x-ndjson"}).end("");
+  });
+  const legacyRows: unknown[] = [];
+  for await (const row of legacyClient.queryStream("ddl")) legacyRows.push(row);
+  assert.deepEqual(legacyRows, []);
+  assert.equal(legacyPosts, 2);
+
+  // Unrelated invalid_sql errors must never fall back.
+  let posts = 0;
+  const client = await serve(t, (_req, res) => {
+    posts++;
+    res.writeHead(400).end(JSON.stringify({
+      error: {code: "invalid_sql", message: "syntax error near SELECT", retryable: false},
+    }));
+  });
+  await assert.rejects(client.queryStream("ddl").next(), {code: "invalid_sql"});
+  assert.equal(posts, 1);
+});
+
+test("a wide schema framed as the first NDJSON line decodes exactly", async t => {
+  const columns = 2000;
+  const types = ["BIGINT", "UINT64", "DECIMAL(38,2)", "TIMESTAMP"];
+  const values = ["9007199254740993", "18446744073709551615", '"123456789012345678901234567890123456.78"', '"2026-03-15 12:30:00.123456"'];
+  const decoded = [9007199254740993n, 18446744073709551615n, "123456789012345678901234567890123456.78", "2026-03-15T12:30:00.123456Z"];
+  const schema = Array.from({length: columns}, (_, i) => ({name: `metric_column_with_a_long_name_${i}`, data_type: types[i % 4]!}));
+  const frame = JSON.stringify({__goose_schema__: schema});
+  assert.ok(frame.length > 64 * 1024);
+  const row = "{" + schema.map((f, i) => `"${f.name}":${values[i % 4]}`).join(",") + "}";
+  const expected = Object.fromEntries(schema.map((f, i) => [f.name, decoded[i % 4]]));
+  let body = "";
+  let state = "RUNNING";
+  let totalRows: number | undefined;
+  const client = await serve(t, (req, res) => {
+    if (req.url!.includes("/results")) {
+      assert.equal(req.headers["x-goose-schema-framing"], "first-line");
+      res.writeHead(200, {"Content-Type": "application/x-ndjson", "X-Goose-Schema-Framing": "First-Line"});
+      res.end(body);
+      return;
+    }
+    res.end(JSON.stringify({job_id: "job_5", state, progress: {}, schema: [], total_rows: totalRows, error_code: "overflow", error: "too big"}));
+  });
+  for (const [text, rows] of [
+    [`${frame}\n${row}\n${row}\n`, [expected, expected]],
+    [`\n${frame}\n${row}`, [expected]],
+    [`${frame}\n`, []],
+    [frame, []],
+  ] as const) {
+    for (state of ["RUNNING", "SUCCEEDED"]) {
+      body = text;
+      totalRows = state === "SUCCEEDED" ? rows.length : undefined;
+      const job = await client.submit("SELECT *", {resultMode: state === "RUNNING" ? "stream" : undefined});
+      const got: unknown[] = [];
+      for await (const value of job.result()) got.push(value);
+      assert.deepEqual(got, rows);
+      assert.deepEqual(job.record.schema, schema);
+    }
+  }
+  // The schema line is not a row when checking for truncation.
+  body = `${frame}\n${row}\n`;
+  totalRows = 2;
+  await assert.rejects(client.query("SELECT *"), /received 1 of 2 rows/);
+  totalRows = undefined;
+  for (const [text, message] of [["", /missing schema frame/], [`${row}\n`, /Invalid NDJSON schema frame/], ["{\n", /Invalid NDJSON schema frame/], ["null\n", /Invalid NDJSON schema frame/]] as const) {
+    body = text;
+    await assert.rejects(client.query("SELECT *"), message);
+  }
+  // A job that fails before its schema line reports the job error.
+  body = "";
+  state = "RUNNING";
+  const failing = await client.submit("SELECT *", {resultMode: "stream"});
+  state = "FAILED";
+  await assert.rejects(failing.result().next(), {name: "GooseJobError", code: "overflow"});
 });
 
 test("live NDJSON 0-202 fast path decodes X-Goose-Schema and detaches abort listener at EOF", async t => {

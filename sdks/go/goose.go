@@ -572,6 +572,9 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	}
 	req.Header = c.headers.Clone()
 	req.Header.Set("Accept", opts.accept)
+	if opts.accept == "application/x-ndjson" {
+		req.Header.Set("X-Goose-Schema-Framing", "first-line")
+	}
 	if opts.contentType != "" && body != nil {
 		req.Header.Set("Content-Type", opts.contentType)
 	}
@@ -838,9 +841,18 @@ func encodeParam(name string, value any) (any, error) {
 	}
 }
 
+// isStreamPreflightRejection reports that the coordinator rejected an unstreamable
+// statement before creating a job. Retains the exact legacy preflight messages for
+// rolling upgrades against older coordinators.
 func isStreamPreflightRejection(err error) bool {
 	var apiErr *Error
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.Code == "stream_unsupported" {
+		return true
+	}
+	if apiErr.StatusCode != http.StatusBadRequest {
 		return false
 	}
 	if apiErr.Code != "invalid_sql" && apiErr.Code != "invalid_request" {
@@ -1272,6 +1284,37 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 		}
 	}
 	j.mu.Unlock()
+	dec := json.NewDecoder(res.Body)
+	dec.UseNumber()
+	rows := &Rows{expected: expected, body: res.Body, dec: dec, job: j, ctx: ctx, stream: j.stream}
+	if strings.EqualFold(res.Header.Get("X-Goose-Schema-Framing"), "first-line") {
+		// A schema too large for a response header arrives as the first NDJSON line instead.
+		var frame struct {
+			Schema *[]Field `json:"__goose_schema__"`
+		}
+		err := dec.Decode(&frame)
+		if err == io.EOF {
+			err = fmt.Errorf("truncated NDJSON result: missing schema frame: %w", io.ErrUnexpectedEOF)
+		} else if err == nil && frame.Schema == nil {
+			err = errors.New("invalid NDJSON schema frame")
+		}
+		if err != nil {
+			err = rows.failure(err)
+			rows.Close()
+			return nil, err
+		}
+		schema = *frame.Schema
+		j.mu.Lock()
+		j.record.Schema = schema
+		j.mu.Unlock()
+	}
+	rows.types = fieldTypes(schema)
+	return rows, nil
+}
+
+// fieldTypes maps NDJSON keys to SQL types. Duplicate column names use the same
+// suffixes as the coordinator's NDJSON writer.
+func fieldTypes(schema []Field) map[string]string {
 	types := map[string]string{}
 	reserved := map[string]bool{}
 	suffix := map[string]int{}
@@ -1296,9 +1339,23 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 		}
 		types[key] = f.DataType
 	}
-	dec := json.NewDecoder(res.Body)
-	dec.UseNumber()
-	return &Rows{expected: expected, body: res.Body, dec: dec, types: types, job: j, ctx: ctx, stream: j.stream}, nil
+	return types
+}
+
+// failure prefers the context or terminal job error over the decoding error it caused.
+func (r *Rows) failure(err error) error {
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if r.stream && r.job != nil {
+		checkCtx, done := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)
+		rec, pollErr := r.job.poll(checkCtx, "GET", "")
+		done()
+		if pollErr == nil && (rec.State == "FAILED" || rec.State == "CANCELLED") {
+			return jobFailure(rec)
+		}
+	}
+	return err
 }
 func (c *Client) Query(ctx context.Context, sql string, opts ...QueryOption) (*Rows, error) {
 	j, err := c.Submit(ctx, sql, opts...)
@@ -1379,13 +1436,8 @@ func (r *Rows) Next() bool {
 			} else if r.stream && r.job != nil {
 				r.job.detach()
 			}
-		} else if r.stream && r.ctx.Err() == nil && r.job != nil {
-			checkCtx, done := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)
-			rec, pollErr := r.job.poll(checkCtx, "GET", "")
-			done()
-			if pollErr == nil && (rec.State == "FAILED" || rec.State == "CANCELLED") {
-				r.err = jobFailure(rec)
-			}
+		} else {
+			r.err = r.failure(r.err)
 		}
 		r.Close()
 		return false

@@ -339,7 +339,7 @@ impl<'a> Session<'a> {
             if !columns.is_empty() {
                 self.wire.row_description(&columns, &formats);
             }
-            return self.session_command(&command);
+            return self.session_command(&command).await;
         }
         let active = self.registration.begin();
         let mut results = self.submit(&active, sql, BTreeMap::new()).await?;
@@ -443,7 +443,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn session_command(&mut self, command: &Command) -> Result<(), Fault> {
+    async fn session_command(&mut self, command: &Command) -> Result<(), Fault> {
         let mut tag = command.tag();
         match command {
             Command::Begin { read_only } => match &mut self.transaction {
@@ -564,6 +564,8 @@ impl<'a> Session<'a> {
                 }
             }
             Command::Show(_) | Command::ShowAll | Command::Constant(_) => {
+                // The visible default schema depends on the caller.
+                self.plane().await?;
                 for values in self.probe_rows(command) {
                     self.wire.send(b'D', |out| {
                         out.extend_from_slice(&(values.len() as i16).to_be_bytes());
@@ -604,18 +606,25 @@ impl<'a> Session<'a> {
                     .unwrap_or_else(|| "default".to_owned()),
             );
         }
-        let baseline = self.shared.control.baseline();
+        let Some(control) = self.plane.as_ref() else {
+            return (None, "default".to_owned());
+        };
+        let baseline = control.baseline();
+        let session = control.catalog.read_session().runtime_context();
         let rt = &baseline.runtime;
-        if rt.database().is_some() || rt.namespace().is_some() || rt.workspace().is_some() {
-            return (
-                rt.database().map(str::to_owned),
-                rt.namespace().unwrap_or("default").to_owned(),
-            );
+        let configured =
+            rt.database().is_some() || rt.namespace().is_some() || rt.workspace().is_some();
+        let rt = if configured { rt } else { &session };
+        // The configured schema names a tenant's data, so only those who may see it learn of it.
+        let hidden = rt
+            .database()
+            .is_some_and(|catalog| !control.may_show_catalog_in(rt, catalog));
+        if hidden {
+            return (None, "default".to_owned());
         }
-        let session_rt = self.shared.control.catalog.read_session().runtime_context();
         (
-            session_rt.database().map(str::to_owned),
-            session_rt.namespace().unwrap_or("default").to_owned(),
+            rt.database().map(str::to_owned),
+            rt.namespace().unwrap_or("default").to_owned(),
         )
     }
 
@@ -1103,7 +1112,7 @@ impl<'a> Session<'a> {
             }
             Statement::Session(command) => {
                 self.check_transaction(Some(command))?;
-                return self.session_command(command);
+                return self.session_command(command).await;
             }
             Statement::Query => self.check_transaction(None)?,
         }

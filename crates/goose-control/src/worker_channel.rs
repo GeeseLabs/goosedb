@@ -133,7 +133,31 @@ pub enum WorkerChannelServerMsg {
     DrainAck,
     Error {
         message: String,
+        /// The name of the `ErrorCode`. Older peers neither send nor read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
+}
+
+impl WorkerChannelServerMsg {
+    fn error(err: &ControlError) -> Self {
+        Self::Error {
+            message: err.message.clone(),
+            code: Some(err.code.as_str().to_owned()),
+        }
+    }
+}
+
+/// Rebuilds the coordinator's error. `fallback` stands for a code that this peer does not know.
+fn peer_error(
+    code: Option<&str>,
+    message: impl Into<String>,
+    fallback: goose_ir::ErrorCode,
+) -> ControlError {
+    let code = code
+        .and_then(goose_ir::ErrorCode::from_str_name)
+        .unwrap_or(fallback);
+    ControlError::new(code, message)
 }
 
 fn encode_control_frame<T: Serialize>(msg: &T) -> exn::Result<Vec<u8>, ControlError> {

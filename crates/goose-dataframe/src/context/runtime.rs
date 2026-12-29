@@ -98,6 +98,18 @@ impl RuntimeContext {
         self.namespace.as_deref()
     }
 
+    /// Returns a clone with its default database and namespace cleared without touching mounted
+    /// catalogs or secrets.
+    pub fn without_default_database(&self) -> Self {
+        let mut next = self.clone();
+        next.database = None;
+        next.namespace = None;
+        if let Some(bound) = next.bound.as_mut() {
+            Arc::make_mut(bound).set_default_database(None);
+        }
+        next
+    }
+
     pub(in crate::context) fn name_parts<'a>(
         &'a self,
         name: &'a str,
