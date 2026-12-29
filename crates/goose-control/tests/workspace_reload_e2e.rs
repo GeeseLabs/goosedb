@@ -412,7 +412,7 @@ async fn s3_workspace_conditional_load_and_declarative_reload() {
     service.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs() {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
@@ -462,13 +462,22 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
                     has_alpha ^ has_beta,
                     "concurrent SHOW CATALOGS saw non-atomic generation: {payload}"
                 );
-                observed.fetch_add(1, Ordering::Relaxed);
+                observed.fetch_add(1, Ordering::Release);
             }
         }));
     }
 
+    // Wait until readers are actively serving HTTP queries before starting the reload loop so
+    // reloads always overlap with concurrent `SHOW CATALOGS` traffic even on loaded CI runners.
+    while observed.load(Ordering::Acquire) < 4 {
+        tokio::task::yield_now().await;
+    }
+
+    let start_observed = observed.load(Ordering::Acquire);
+    let observed_during_reload = Arc::clone(&observed);
     let reloader = tokio::task::spawn_blocking(move || {
-        for round in 0..16 {
+        let mut round = 0usize;
+        while round < 16 || observed_during_reload.load(Ordering::Acquire) < start_observed + 8 {
             let next = if round % 2 == 0 {
                 &spec_beta
             } else {
@@ -483,6 +492,8 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
                     .reload_workspace_with_summary(None, Some(&invalid_spec))
                     .is_err()
             );
+            round += 1;
+            std::thread::yield_now();
         }
     });
     reloader.await.unwrap();
@@ -491,7 +502,7 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
         reader.await.unwrap();
     }
     assert!(
-        observed.load(Ordering::Relaxed) > 0,
+        observed.load(Ordering::Acquire) >= start_observed + 8,
         "concurrent readers must execute SHOW CATALOGS during reloads"
     );
 
