@@ -4,9 +4,8 @@ expression: result.render_trace(&options)
 ---
 == Initial Logical Plan == [verify: ok]
 Filter: (r > 0.5)
-│ facts: fallible, not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+│ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
 └─ Project: [RANDOM() AS r]
-   │ facts: fallible
    └─ TableScan: t projection=[*]
 
 == Optimization Passes ==
@@ -15,7 +14,6 @@ Filter: (r > 0.5)
 
 == Final Logical Plan == [verify: ok]
 Filter: (r > 0.5)
-│ facts: fallible, not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+│ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
 └─ Project: [RANDOM() AS r]
-   │ facts: fallible
    └─ TableScan: t projection=[*]
