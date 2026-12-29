@@ -478,7 +478,7 @@ async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs(
     let reloader = tokio::task::spawn_blocking(move || {
         let mut round = 0usize;
         while round < 16 || observed_during_reload.load(Ordering::Acquire) < start_observed + 8 {
-            let next = if round % 2 == 0 {
+            let next = if round.is_multiple_of(2) {
                 &spec_beta
             } else {
                 &spec_alpha
