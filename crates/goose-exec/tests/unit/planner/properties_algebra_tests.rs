@@ -53,7 +53,7 @@ fn layout_property_moving_per_worker_distinct_rows_can_reintroduce_duplicates() 
         spec: TableScanSpec::new("input", schema.clone()),
     };
     let scatter = Partitioning::RoundRobin(3);
-    let mut goal = Required::partition(scatter.clone(), 3, false);
+    let mut goal = OutputLayout::partition(scatter.clone(), 3, false);
     goal.distinct = true;
     for partial in [false, true] {
         let local = P::Distinct {
@@ -69,7 +69,7 @@ fn layout_property_moving_per_worker_distinct_rows_can_reintroduce_duplicates() 
             first.display_tree()
         );
     }
-    let global = Required::distinct(&schema, 3).enforce(scan);
+    let global = OutputLayout::distinct(&schema, 3).enforce(scan);
     let replicas = exchange(global, Partitioning::Broadcast);
     assert!(!rows_already_distinct(&replicas, 3, false));
     assert!(rows_already_distinct(&replicas, 3, true));
@@ -100,7 +100,7 @@ proptest! {
             _ if keys.is_empty() => Partitioning::Single,
             _ => Partitioning::Hash(keys,case.workers),
         };
-        let mut demand = Required::partition(part,case.workers,subset);
+        let mut demand = OutputLayout::partition(part,case.workers,subset);
         demand.distinct = distinct;
         if order {
             demand.order = vec![SortExpr::new(col(&case.schema.field(0).name), true, false)];
@@ -118,17 +118,17 @@ proptest! {
         let width = required.len();
         let part = Partitioning::Hash(columns(schema,&required),case.workers);
         for keep in 1..=width {
-            let stronger = Distribution::from_partition(
+            let stronger = PhysicalLayout::from_partition(
                 &Partitioning::Hash(columns(schema,&required[width-keep..]),case.workers),schema);
             prop_assert!(stronger.colocates(schema,&part,true));
             prop_assert_eq!(stronger.satisfies(schema,&part,false),keep==width);
         }
-        let unknown = Distribution::Any;
+        let unknown = PhysicalLayout::Any;
         prop_assert!(!unknown.satisfies(schema,&part,true));
-        let single = Distribution::Single;
+        let single = PhysicalLayout::Single;
         prop_assert!(single.colocates(schema,&part,true));
         prop_assert_eq!(single.satisfies(schema,&part,false),case.workers==1);
-        prop_assert!(!Distribution::Broadcast.colocates(schema,&part,true));
+        prop_assert!(!PhysicalLayout::Broadcast.colocates(schema,&part,true));
     }
 
     #[test]
@@ -159,7 +159,7 @@ proptest! {
             if count==exprs.len() {
                 prop_assert!(actual.satisfies(&out,&Partitioning::Hash(exprs.clone(),case.workers),false));
             } else {
-                prop_assert_eq!(actual,Distribution::Any);
+                prop_assert_eq!(actual,PhysicalLayout::Any);
             }
         }
     }

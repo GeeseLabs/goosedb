@@ -37,7 +37,7 @@ use crate::layout_gen::Layout;
 use crate::layout_gen::Operator;
 use crate::layout_gen::columns;
 use crate::planner::PhysicalPlan as P;
-use crate::planner::properties::Distribution;
+use crate::planner::properties::PhysicalLayout;
 
 fn with_workers<T>(
     workers: usize,
@@ -93,7 +93,7 @@ fn observed(
     local: &LocalStages<'_>,
     layouts: &Layouts,
     mut plan: P,
-) -> (Distribution, Vec<(usize, Row)>) {
+) -> (PhysicalLayout, Vec<(usize, Row)>) {
     let exchange = |child: &P, id, part, track_null_key| {
         local
             .dispatch(child, Some((id, part, track_null_key)), None)
@@ -259,7 +259,7 @@ fn check_conservation(case: Case, tables: Vec<Table>) {
         let plan = operation(&case, inputs, true);
         let schema = plan.schema();
         let (distribution, buckets) = observed(local, layouts, plan);
-        if let Distribution::Hash(classes, _) = distribution {
+        if let PhysicalLayout::Hash { keys: classes, .. } = distribution {
             let key_slots: Vec<_> = classes
                 .iter()
                 .map(|choices| goose_ir::properties::column_slot(&choices[0].0, &schema).unwrap())
@@ -299,7 +299,9 @@ fn check_hash(case: Case, tables: Vec<Table>) {
         observed(local, layouts, projection(exchange, &table.schema))
     });
     let slots: Vec<_> = keys.iter().map(|&k| table.schema.len() - 1 - k).collect();
-    assert!(case.workers == 1 || matches!(layout,Distribution::Hash(_,n) if n==case.workers));
+    assert!(
+        case.workers == 1 || matches!(layout,PhysicalLayout::Hash{workers:n,..} if n==case.workers)
+    );
     assert!(colocated(&output, &slots));
     let mut actual: Vec<_> = output.into_iter().map(|(_, r)| r).collect();
     let mut expected: Vec<_> = input
@@ -328,7 +330,7 @@ fn check_satisfaction(case: Case, tables: Vec<Table>, matching: bool, subset: bo
     let Some(part) = candidate.partition(&table.schema, case.workers) else {
         return;
     };
-    let dist = Distribution::from_partition(&part, &table.schema);
+    let dist = PhysicalLayout::from_partition(&part, &table.schema);
     let req = match candidate {
         Layout::Single => Partitioning::Single,
         Layout::Broadcast => Partitioning::Broadcast,
@@ -356,7 +358,7 @@ fn check_satisfaction(case: Case, tables: Vec<Table>, matching: bool, subset: bo
             strict_output(local, layouts, operation(&grouped, vec![source], true))
         });
         if grouped.workers > 1 && !keys.is_empty() {
-            assert!(matches!(result, Distribution::Hash(..)));
+            assert!(matches!(result, PhysicalLayout::Hash { .. }));
         }
         assert!(colocated(&output, &(0..keys.len()).collect::<Vec<_>>()));
         compare_multiset(output, reference(&grouped, std::slice::from_ref(table)));
@@ -402,7 +404,7 @@ fn strict_output(
     local: &LocalStages<'_>,
     layouts: &Layouts,
     plan: P,
-) -> (Distribution, Vec<(usize, Row)>) {
+) -> (PhysicalLayout, Vec<(usize, Row)>) {
     let before = local.state.next_exchange.load(Ordering::Relaxed);
     let result = observed(local, layouts, plan);
     // Observation reserves one ID. Any other ID represents an added exchange.

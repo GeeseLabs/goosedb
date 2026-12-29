@@ -233,10 +233,10 @@ proptest! {
             repaired.push((*exchange_id,id,part)); Ok(())
         }).unwrap();
         if case.workers==1 {
-            prop_assert_eq!(actual,Distribution::Single);
+            prop_assert_eq!(actual,PhysicalLayout::Single);
             prop_assert!(repaired.is_empty());
         } else {
-            let expected=if same {Distribution::from_partition(&left.partition(schema,case.workers).unwrap(),schema)} else {Distribution::Any};
+            let expected=if same {PhysicalLayout::from_partition(&left.partition(schema,case.workers).unwrap(),schema)} else {PhysicalLayout::Any};
             prop_assert_eq!(actual,expected);
             if !same && replicated {
                 prop_assert_eq!(repaired.len(),1);

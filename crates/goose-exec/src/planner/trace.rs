@@ -26,8 +26,8 @@ use goose_ir::Schema;
 use goose_ir::display::TreePrefix;
 use goose_ir::properties::LogicalProperties;
 
-use super::prop_model::EnforceAction;
-use super::prop_model::PhysicalCost;
+use super::PhysicalCost;
+use super::properties::EnforceAction;
 
 /// Rendering controls for [`PhysicalPlannerTrace::render`].
 #[derive(Clone, Debug, PartialEq, Eq)]

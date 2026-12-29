@@ -36,19 +36,19 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::memo::ScopeId;
 
+use super::PhysicalCost;
 use super::PhysicalCteDef;
 use super::PhysicalPlan;
 use super::hash_partitioning;
-use super::prop_model::DeliveredDist;
-use super::prop_model::DeliveredProps;
-use super::prop_model::EnforceAction;
-use super::prop_model::PhysicalCost;
-use super::prop_model::PropKey;
-use super::prop_model::RequiredProps;
-use super::prop_model::derive_delivered;
 use super::properties;
+use super::properties::DeliveredDist;
+use super::properties::DeliveredProps;
+use super::properties::EnforceAction;
+use super::properties::RequiredProps;
+use super::properties::derive_delivered;
 use super::search::CteBinding;
 use super::search::CteEnvId;
+use super::search::HashPreference;
 use super::search::NodeSearchReq;
 use super::search::PhysWinner;
 use super::search::PhysicalSearchEngine;
@@ -299,17 +299,17 @@ impl PhysicalSearchEngine<'_, '_> {
                         if keys.is_empty() {
                             continue;
                         }
-                        let prop_keys: Vec<PropKey> = keys
-                            .iter()
-                            .map(|k| PropKey::from_expr(k, &cte_schema))
-                            .collect();
-                        let hash_req = RequiredProps::hash_subset(prop_keys, self.workers());
+                        let hash_req = RequiredProps::grouped(&keys, &cte_schema, workers);
 
                         // First try soft-pref natural alignment (zero extra exchange when the
                         // CTE definition can natively deliver `Hash(slots)`).
                         let saved_trace = self.take_trace();
-                        let soft_res =
-                            self.plan_soft_pref_winner(&cte.plan, active_scope, active_env, &keys);
+                        let soft_res = self.plan_soft_pref_winner(
+                            &cte.plan,
+                            active_scope,
+                            active_env,
+                            HashPreference::new(&keys),
+                        );
                         self.restore_trace(saved_trace);
                         let soft_winner = soft_res?;
                         let soft_plan = (*soft_winner.plan).clone();

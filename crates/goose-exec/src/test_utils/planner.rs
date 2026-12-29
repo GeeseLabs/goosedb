@@ -13,14 +13,14 @@
 // limitations under the License.
 
 pub use crate::planner::demand::ColumnDemand;
-pub use crate::planner::prop_model::CanonicalExpr;
-pub use crate::planner::prop_model::DeliveredDist;
-pub use crate::planner::prop_model::DeliveredProps;
-pub use crate::planner::prop_model::DistributionReq;
-pub use crate::planner::prop_model::OrderKeyProp;
-pub use crate::planner::prop_model::OrderReq;
-pub use crate::planner::prop_model::PropKey;
-pub use crate::planner::prop_model::RequiredProps;
+pub use crate::planner::properties::CanonicalExpr;
+pub use crate::planner::properties::DeliveredDist;
+pub use crate::planner::properties::DeliveredProps;
+pub use crate::planner::properties::DistributionReq;
+pub use crate::planner::properties::OrderKeyProp;
+pub use crate::planner::properties::OrderReq;
+pub use crate::planner::properties::PropKey;
+pub use crate::planner::properties::RequiredProps;
 pub use crate::planner::search::CteBinding;
 pub use crate::planner::search::CteEnvId;
 pub use crate::planner::search::MAX_SEARCH_STATES;
@@ -44,9 +44,6 @@ pub mod eager {
 }
 pub mod filter_lineage {
     pub use crate::planner::filter_lineage::*;
-}
-pub mod prop_model {
-    pub use crate::planner::prop_model::*;
 }
 pub mod properties {
     pub use crate::planner::properties::*;

@@ -18,11 +18,87 @@ use std::sync::Arc;
 
 use goose_vector::TableSource;
 
+use super::plan_is_simple_single_stage;
 use crate::engine::ExecutionContext;
 use crate::engine::steps::PipelineSource;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
+use crate::operators::ie_join::IeJoinPlan;
+use crate::planner::MergeJoinOrder;
 use crate::planner::PhysicalPlan;
+use crate::planner::SortedJoinPlan;
+use crate::planner::cardinality::plan_base_rows;
+
+impl SortedJoinPlan {
+    /// A bounded range build can run inside the probe pipeline. Other
+    /// inequality sweeps need their own spillable source.
+    pub(super) fn needs_source(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &ExecutionContext<'_>,
+        has_limit: bool,
+    ) -> bool {
+        match self {
+            Self::Inequality(_) => use_external_sweep(plan, ctx),
+            Self::Merge(_) => self.can_open(plan, ctx, has_limit),
+        }
+    }
+
+    /// A join isolated by an empty-input guard already has its own source.
+    /// Recheck merge admission using memory left after building upper joins.
+    pub(super) fn can_open(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &ExecutionContext<'_>,
+        has_limit: bool,
+    ) -> bool {
+        match self {
+            Self::Inequality(_) => true,
+            Self::Merge(order) => should_use_merge_join(plan, ctx, order, has_limit),
+        }
+    }
+
+    pub(super) fn open(
+        self,
+        plan: &PhysicalPlan,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<PipelineSource<'static>, ExecError> {
+        match self {
+            Self::Inequality(ie) => build_ie_join_source(plan, ctx, ie),
+            Self::Merge(order) => build_merge_join_source(plan, ctx, order),
+        }
+    }
+}
+
+// Keep the spillable sweep for builds without a reliable in-memory bound.
+fn use_external_sweep(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
+    if plan.range_spec().is_none() {
+        return true;
+    }
+    let Some(pool) = ctx
+        .memory_pool
+        .as_ref()
+        .filter(|p| p.is_bounded() && ctx.spill_runtime.is_some())
+    else {
+        return false;
+    };
+    let PhysicalPlan::HashJoin { right, .. } = plan else {
+        unreachable!()
+    };
+    let schema = right.schema_ref();
+    // Allow one input copy during compaction and leave half the pool for the probe.
+    let width = schema
+        .nominal_row_bytes()
+        .saturating_add(size_of::<[u32; 2]>());
+    !plan_is_simple_single_stage(right)
+        || schema
+            .fields
+            .iter()
+            .any(|f| f.data_type.is_variable_width())
+        || plan_base_rows(right, ctx.catalog).is_none_or(|rows| {
+            rows.saturating_mul(width as u64) > (pool.available_bytes() / 4) as u64
+        })
+}
 
 pub(super) fn build_asof_source(
     plan: &PhysicalPlan,
@@ -102,9 +178,10 @@ pub(super) fn build_asof_source(
     })
 }
 
-pub(super) fn build_ie_join_source(
+fn build_ie_join_source(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
+    ie_plan: IeJoinPlan,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
     let PhysicalPlan::HashJoin {
         left,
@@ -117,7 +194,6 @@ pub(super) fn build_ie_join_source(
     else {
         unreachable!("IEJoin source requires HashJoin")
     };
-    let ie_plan = plan.ie_join_plan().expect("verified IEJoin plan");
     let left_sort = ie_plan.left_sort_order();
     let right_sort = ie_plan.right_sort_order();
     let (sorted_right, rp) =
@@ -261,18 +337,18 @@ fn estimate_subtree_bytes(
 ///
 /// Under multi-driver wide-memory execution with no downstream order consumer, keep parallel
 /// `HashJoin` to preserve multi-core throughput.
-pub(crate) fn should_use_merge_join(
+fn should_use_merge_join(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-    downstream_needs_order: bool,
+    order: &MergeJoinOrder,
+    has_limit: bool,
 ) -> bool {
-    if plan.compatible_merge_join_order().is_none() {
-        return false;
-    }
     if ctx.config.num_drivers <= 1 {
         return true;
     }
-    if downstream_needs_order || ctx.require_merge_join_order {
+    if ctx.require_merge_join_order
+        || (has_limit && !plan.merge_join_output_orderings(order).is_empty())
+    {
         return true;
     }
     if let Some(pool) = ctx.memory_pool.as_ref().filter(|pool| pool.is_bounded()) {
@@ -302,9 +378,10 @@ pub(crate) fn should_use_merge_join(
     false
 }
 
-pub(super) fn build_merge_join_source(
+fn build_merge_join_source(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
+    order: MergeJoinOrder,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
     let PhysicalPlan::HashJoin {
         left,
@@ -318,9 +395,12 @@ pub(super) fn build_merge_join_source(
     else {
         unreachable!("SortMergeJoin source requires HashJoin")
     };
-    let (left_keys, right_keys, key_orders) = plan
-        .compatible_merge_join_order()
-        .expect("verified SortMergeJoin order");
+    let MergeJoinOrder {
+        left_keys,
+        right_keys,
+        key_orders,
+        ..
+    } = order;
     let ordered_ctx = ctx.with_require_merge_join_order(true);
     let (left_stream, lp, right_stream, rp) = if matches!(
         join_type,

@@ -14,39 +14,51 @@
 
 //! Per-operator physical candidate generation and search dispatch.
 
+use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::Partitioning;
 use goose_ir::Schema;
-use goose_ir::SortExpr;
+use goose_ir::col_ref;
 
+use super::HashPreference;
 use super::NodeSearchReq;
 use super::OperatorCandidate;
 use super::PhysWinner;
 use super::PhysicalSearchEngine;
 use super::RawCandidate;
 use super::SearchCtx;
+use super::remap::inline_infallible_project;
+use super::remap::logical_op_name;
 use super::remap::remap_dist_by_position;
+use super::remap::remap_preference;
 use super::remap::remap_req_through_project;
 use super::remap::remap_req_through_unnest;
 use super::remap::req_to_preferred_exprs;
-use super::remap::window_input_presorted;
 use crate::error::ExecError;
+use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
-use crate::planner::PropKey;
-use crate::planner::prop_model::DeliveredDist;
-use crate::planner::prop_model::DeliveredProps;
-use crate::planner::prop_model::DistributionReq;
-use crate::planner::prop_model::EnforceAction;
-use crate::planner::prop_model::OrderKeyProp;
-use crate::planner::prop_model::OrderReq;
-use crate::planner::prop_model::PhysicalCost;
-use crate::planner::prop_model::RequiredProps;
-use crate::planner::prop_model::derive_delivered;
-use crate::planner::prop_model::derive_delivered_from_children;
-use crate::planner::prop_model::order_satisfies;
-use crate::planner::prune;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::EnforceAction;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::derive_delivered;
+use crate::planner::properties::derive_delivered_from_children;
 use crate::planner::trace::CandidateStatus;
 use crate::planner::trace::PhysicalCandidateTrace;
+
+impl<'a> NodeSearchReq<'a> {
+    /// Operator builders can align their own output with a hard requirement
+    /// before the search prices any remaining enforcement.
+    fn operator_ctx(self, workers: usize, required_keys: &'a [Expr]) -> SearchCtx<'a> {
+        SearchCtx {
+            workers: if self.req.local_only { 1 } else { workers },
+            scope: self.scope,
+            cte_env: self.cte_env,
+            preferred: self
+                .preferred
+                .unwrap_or_else(|| HashPreference::new(required_keys)),
+        }
+    }
+}
 
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
@@ -58,12 +70,25 @@ impl PhysicalSearchEngine<'_, '_> {
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
         let NodeSearchReq {
             scope,
-            req,
             cte_env,
             lprops,
-            upper_bound,
+            ..
         } = node_req;
         match logical {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::Unnest { input, .. } => {
+                self.search_unary(logical, input, schema, node_req)
+            }
+            LogicalPlan::Union { inputs, schema } => {
+                self.search_union(logical, inputs, schema, node_req)
+            }
+            LogicalPlan::Join { .. } => self.search_join(logical, node_req),
+            LogicalPlan::Aggregate { .. } => self.search_aggregate(logical, node_req),
+            // Other operators stop a soft preference. Reuse their ordinary Any winner.
+            _ if node_req.preferred.is_some() => self
+                .optimize_any_winner(logical, scope, cte_env, false)
+                .map(Some),
             LogicalPlan::TableScan(spec) => {
                 let raw = PhysicalPlan::Scan { spec: spec.clone() };
                 let raw_del = DeliveredProps::any(self.workers);
@@ -101,7 +126,7 @@ impl PhysicalSearchEngine<'_, '_> {
                     }
                 };
                 let raw_del = DeliveredProps::any(self.workers);
-                let self_cost = self.leaf_work_cost(logical);
+                let self_cost = self.scan_cost(logical);
                 self.finish_single_candidate(
                     "Values",
                     RawCandidate {
@@ -126,7 +151,7 @@ impl PhysicalSearchEngine<'_, '_> {
                     partitioning,
                 };
                 let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
-                let self_cost = self.leaf_work_cost(logical);
+                let self_cost = self.scan_cost(logical);
                 self.finish_single_candidate(
                     "CteRef",
                     RawCandidate {
@@ -139,160 +164,12 @@ impl PhysicalSearchEngine<'_, '_> {
                     node_req,
                 )
             }
-            LogicalPlan::Filter { input, predicate } => {
-                let mut candidates: Vec<(String, PhysWinner, EnforceAction, Option<String>)> =
-                    Vec::new();
-                let mut bound = upper_bound;
-
-                // Evaluate filter-before-exchange first so `elide_exact_scan_filters` sees bare
-                // `PhysicalPlan::Scan` and ties never shuffle unfiltered rows.
-                let any_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-                if let Some(child) = self.optimize(input, scope, &any_req, cte_env, bound)? {
-                    let filtered = self
-                        .planner
-                        .elide_exact_scan_filters((*child.plan).clone(), predicate);
-                    let del = derive_delivered_from_children(
-                        &filtered,
-                        &[child.delivered],
-                        self.workers,
-                        &self.cte_envs.to_delivered_map(cte_env),
-                        Some(lprops),
-                    );
-                    let base_cost = child.cost.saturating_add(self.filter_cost(logical));
-                    if let Some((winner, action)) = self.try_enforce_candidate(
-                        RawCandidate {
-                            plan: filtered,
-                            delivered: del,
-                            base_cost,
-                        },
-                        logical,
-                        node_req,
-                        bound,
-                    ) {
-                        bound = winner.cost;
-                        candidates.push(("Filter(Enforce)".to_owned(), winner, action, None));
-                    }
-                }
-
-                // Native pushdown path: only keep when child delivers `req` without inserting a
-                // root `Exchange` below `Filter` (shuffling unfiltered rows is strictly dominated).
-                // Also run when `candidates` is empty (e.g. `Broadcast` CTE below `Filter`).
-                if (!self.in_greedy_fallback || candidates.is_empty())
-                    && !req.is_any()
-                    && let Some(child) = self.optimize(input, scope, req, cte_env, bound)?
-                    && !matches!(*child.plan, PhysicalPlan::Exchange { .. })
-                {
-                    let filtered = self
-                        .planner
-                        .elide_exact_scan_filters((*child.plan).clone(), predicate);
-                    let del = derive_delivered_from_children(
-                        &filtered,
-                        &[child.delivered],
-                        self.workers,
-                        &self.cte_envs.to_delivered_map(cte_env),
-                        Some(lprops),
-                    );
-                    let base_cost = child.cost.saturating_add(self.filter_cost(logical));
-                    if let Some((winner, action)) = self.try_enforce_candidate(
-                        RawCandidate {
-                            plan: filtered,
-                            delivered: del,
-                            base_cost,
-                        },
-                        logical,
-                        node_req,
-                        bound,
-                    ) {
-                        candidates.push(("Filter(PushReq)".to_owned(), winner, action, None));
-                    }
-                }
-
-                Ok(self.pick_best_candidate(candidates, schema))
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema: proj_schema,
-            } => {
-                let in_schema = input.schema();
-                let mapped_req = remap_req_through_project(req, exprs, &in_schema, proj_schema);
-                let mut candidates: Vec<(String, PhysWinner, EnforceAction, Option<String>)> =
-                    Vec::new();
-                let mut bound = upper_bound;
-
-                let any_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-                if let Some(child) = self.optimize(input, scope, &any_req, cte_env, bound)? {
-                    let projected = PhysicalPlan::Project {
-                        input: Box::new((*child.plan).clone()),
-                        exprs: exprs.clone(),
-                        schema: proj_schema.clone(),
-                    };
-                    let del = derive_delivered_from_children(
-                        &projected,
-                        &[child.delivered],
-                        self.workers,
-                        &self.cte_envs.to_delivered_map(cte_env),
-                        Some(lprops),
-                    );
-                    let base_cost = child.cost.saturating_add(self.project_cost(logical));
-                    if let Some((winner, action)) = self.try_enforce_candidate(
-                        RawCandidate {
-                            plan: projected,
-                            delivered: del,
-                            base_cost,
-                        },
-                        logical,
-                        node_req,
-                        bound,
-                    ) {
-                        bound = winner.cost;
-                        candidates.push(("Project(Enforce)".to_owned(), winner, action, None));
-                    }
-                }
-
-                if (!self.in_greedy_fallback || candidates.is_empty())
-                    && mapped_req != any_req
-                    && let Some(child) = self.optimize(input, scope, &mapped_req, cte_env, bound)?
-                {
-                    let projected = PhysicalPlan::Project {
-                        input: Box::new((*child.plan).clone()),
-                        exprs: exprs.clone(),
-                        schema: proj_schema.clone(),
-                    };
-                    let del = derive_delivered_from_children(
-                        &projected,
-                        &[child.delivered],
-                        self.workers,
-                        &self.cte_envs.to_delivered_map(cte_env),
-                        Some(lprops),
-                    );
-                    let base_cost = child.cost.saturating_add(self.project_cost(logical));
-                    if let Some((winner, action)) = self.try_enforce_candidate(
-                        RawCandidate {
-                            plan: projected,
-                            delivered: del,
-                            base_cost,
-                        },
-                        logical,
-                        node_req,
-                        bound,
-                    ) {
-                        candidates.push(("Project(PushReq)".to_owned(), winner, action, None));
-                    }
-                }
-
-                Ok(self.pick_best_candidate(candidates, schema))
-            }
             LogicalPlan::Sort { input, exprs } => {
                 self.search_sort(logical, input, exprs, schema, node_req)
             }
             LogicalPlan::Limit { input, skip, fetch } => {
                 self.search_limit(logical, input, *skip, *fetch, schema, node_req)
             }
-            LogicalPlan::Union {
-                inputs,
-                schema: union_schema,
-            } => self.search_union(logical, inputs, union_schema, node_req),
             LogicalPlan::Window {
                 input,
                 window_exprs,
@@ -309,57 +186,163 @@ impl PhysicalSearchEngine<'_, '_> {
             LogicalPlan::WithCtes { ctes, body } => {
                 self.search_with_ctes_unified(logical, ctes, body, schema, node_req)
             }
+        }
+    }
+
+    /// Construct each unary operator once, regardless of how its child was requested.
+    fn unary_candidate(
+        &mut self,
+        logical: &LogicalPlan,
+        child: PhysWinner,
+        node: NodeSearchReq<'_>,
+    ) -> exn::Result<RawCandidate, ExecError> {
+        let input = (*child.plan).clone();
+        let (plan, cost) = match logical {
+            LogicalPlan::Filter { predicate, .. } => (
+                self.planner.elide_exact_scan_filters(input, predicate),
+                self.filter_cost(logical),
+            ),
+            LogicalPlan::Project { exprs, schema, .. } => (
+                PhysicalPlan::Project {
+                    input: Box::new(input),
+                    exprs: exprs.clone(),
+                    schema: schema.clone(),
+                },
+                self.project_cost(logical),
+            ),
             LogicalPlan::Unnest {
                 mode,
                 outer_on,
-                input,
                 exprs,
                 fields,
+                ..
             } => {
-                let input_schema = input.schema();
-                let child_req = remap_req_through_unnest(req, &input_schema);
-                let Some(child) = self.optimize(input, scope, &child_req, cte_env, upper_bound)?
-                else {
-                    return Ok(None);
-                };
                 goose_ir::plan::validate_unnest(
-                    &child.plan.schema(),
+                    &input.schema_ref(),
                     exprs,
                     fields,
                     outer_on.as_ref(),
                     *mode,
                 )
                 .map_err(ExecError::from)?;
-                let raw = PhysicalPlan::Unnest {
-                    mode: *mode,
-                    outer_on: outer_on.clone(),
-                    input: Box::new((*child.plan).clone()),
-                    exprs: exprs.clone(),
-                    fields: fields.clone(),
-                };
-                let raw_del = derive_delivered_from_children(
-                    &raw,
-                    &[child.delivered],
-                    self.workers,
-                    &self.cte_envs.to_delivered_map(cte_env),
-                    Some(lprops),
-                );
-                let cost = child.cost.saturating_add(self.leaf_work_cost(logical));
-                self.finish_single_candidate(
-                    "Unnest",
-                    RawCandidate {
-                        plan: raw,
-                        delivered: raw_del,
-                        base_cost: cost,
+                (
+                    PhysicalPlan::Unnest {
+                        mode: *mode,
+                        outer_on: outer_on.clone(),
+                        input: Box::new(input),
+                        exprs: exprs.clone(),
+                        fields: fields.clone(),
                     },
-                    logical,
-                    schema,
-                    node_req,
+                    self.scan_cost(logical),
                 )
             }
-            LogicalPlan::Join { .. } => self.search_join(logical, node_req),
-            LogicalPlan::Aggregate { .. } => self.search_aggregate(logical, node_req),
+            _ => unreachable!("expected a filter, project or unnest"),
+        };
+        let delivered = derive_delivered_from_children(
+            &plan,
+            &[child.delivered],
+            self.workers,
+            &self.cte_envs.to_delivered_map(node.cte_env),
+            Some(node.lprops),
+        );
+        Ok(RawCandidate {
+            plan,
+            delivered,
+            base_cost: child.cost.saturating_add(cost),
+        })
+    }
+
+    fn search_unary(
+        &mut self,
+        logical: &LogicalPlan,
+        input: &LogicalPlan,
+        schema: &Schema,
+        node: NodeSearchReq<'_>,
+    ) -> exn::Result<Option<PhysWinner>, ExecError> {
+        let NodeSearchReq {
+            scope,
+            req,
+            cte_env,
+            upper_bound,
+            ..
+        } = node;
+        if let Some(preference) = node.preferred {
+            let preferred = preference.keys;
+            let mapped;
+            let keys = match logical {
+                LogicalPlan::Project { exprs, .. } => {
+                    mapped = remap_preference(preferred, schema, |i| {
+                        exprs
+                            .get(i)
+                            .filter(|e| matches!(e, Expr::Column { .. }))
+                            .cloned()
+                    });
+                    &mapped[..]
+                }
+                LogicalPlan::Unnest { .. } => {
+                    let source = input.schema_ref();
+                    mapped =
+                        remap_preference(preferred, &source, |i| Some(col_ref(source.field(i))));
+                    &mapped[..]
+                }
+                _ => preferred,
+            };
+            let child = self.plan_soft_pref_winner(
+                input,
+                scope,
+                cte_env,
+                HashPreference { keys, ..preference },
+            )?;
+            return Ok(Some(
+                self.unary_candidate(logical, child, node)?.into_winner(),
+            ));
         }
+
+        let mapped = match logical {
+            LogicalPlan::Project { exprs, .. } => {
+                remap_req_through_project(req, exprs, &input.schema_ref(), schema)
+            }
+            LogicalPlan::Unnest { .. } => {
+                let child_req = remap_req_through_unnest(req, &input.schema_ref());
+                let Some(child) = self.optimize(input, scope, &child_req, cte_env, upper_bound)?
+                else {
+                    return Ok(None);
+                };
+                let candidate = self.unary_candidate(logical, child, node)?;
+                return self.finish_single_candidate("Unnest", candidate, logical, schema, node);
+            }
+            _ => req.clone(),
+        };
+        // Search Any first so filters reach bare scans and ties avoid shuffling
+        // unfiltered rows. A broadcast CTE can require the second path.
+        let any = RequiredProps::any(self.workers).with_local_only(req.local_only);
+        let mut candidates = Vec::with_capacity(2);
+        let mut bound = upper_bound;
+        let filter = matches!(logical, LogicalPlan::Filter { .. });
+        let can_push = if filter { !req.is_any() } else { mapped != any };
+        for push in [false, true] {
+            if push && (!can_push || (self.in_greedy_fallback && !candidates.is_empty())) {
+                break;
+            }
+            let (child_req, strategy) = if push {
+                (&mapped, "PushReq")
+            } else {
+                (&any, "Enforce")
+            };
+            let Some(child) = self.optimize(input, scope, child_req, cte_env, bound)? else {
+                continue;
+            };
+            if push && filter && matches!(*child.plan, PhysicalPlan::Exchange { .. }) {
+                continue;
+            }
+            let raw = self.unary_candidate(logical, child, node)?;
+            if let Some((winner, action)) = self.try_enforce_candidate(raw, logical, node, bound) {
+                bound = winner.cost;
+                let label = format!("{}({strategy})", logical_op_name(logical));
+                candidates.push((label, winner, action, None));
+            }
+        }
+        Ok(self.pick_best_candidate(candidates, schema))
     }
 
     #[stacksafe::stacksafe]
@@ -380,15 +363,14 @@ impl PhysicalSearchEngine<'_, '_> {
         };
         let condition = condition.as_ref();
         let NodeSearchReq {
-            scope,
             req,
             cte_env,
             lprops,
-            upper_bound,
+            ..
         } = node_req;
-        let plan_workers = if req.local_only { 1 } else { self.workers };
         let (mut on, filter) = self.sizes.split_join_condition(condition, left, right);
         if let goose_ir::JoinKind::Asof(asof) = kind {
+            let ctx = node_req.operator_ctx(self.workers, &[]);
             let (raw, cost) = self.planner.plan_asof_join(
                 crate::planner::join::AsofJoinNode {
                     left,
@@ -398,12 +380,7 @@ impl PhysicalSearchEngine<'_, '_> {
                     schema,
                 },
                 self,
-                SearchCtx {
-                    workers: plan_workers,
-                    scope,
-                    cte_env,
-                    preferred: &[],
-                },
+                ctx,
             )?;
             let cte_map = self.cte_envs.to_delivered_map(cte_env);
             let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
@@ -429,7 +406,8 @@ impl PhysicalSearchEngine<'_, '_> {
             goose_ir::JoinKind::Asof(_) => unreachable!("asof handled above"),
         };
 
-        let preferred = req_to_preferred_exprs(req, schema);
+        let required_keys = req_to_preferred_exprs(req, schema);
+        let ctx = node_req.operator_ctx(self.workers, &required_keys);
         let raw_candidates = self.planner.generate_join_candidates(
             crate::planner::join::JoinNode {
                 logical,
@@ -441,33 +419,55 @@ impl PhysicalSearchEngine<'_, '_> {
                 schema,
             },
             self,
-            SearchCtx {
-                workers: plan_workers,
-                scope,
-                cte_env,
-                preferred: &preferred,
-            },
+            ctx,
             req,
             lprops,
         )?;
-        let mut enforced = Vec::with_capacity(raw_candidates.len());
-        let mut bound = upper_bound;
-        for cand in raw_candidates {
-            if let Some((winner, action)) = self.try_enforce_candidate(
-                RawCandidate {
-                    plan: cand.plan,
-                    delivered: cand.delivered,
-                    base_cost: cand.cost,
-                },
-                logical,
-                node_req,
-                bound,
-            ) {
-                bound = winner.cost;
-                enforced.push((cand.strategy, winner, action, cand.note));
-            }
+        if let Some(preference) = node_req.preferred {
+            return self
+                .pick_preferred_join(raw_candidates, logical, schema, preference, node_req)
+                .map(Some);
         }
-        Ok(self.pick_best_candidate(enforced, schema))
+        Ok(self.select_operator(raw_candidates, logical, schema, node_req))
+    }
+
+    /// A preferred distribution only affects ranking. Charge the winning
+    /// subtree its own cost, leaving any actual exchange to its parent.
+    fn pick_preferred_join(
+        &mut self,
+        mut candidates: Vec<OperatorCandidate>,
+        logical: &LogicalPlan,
+        schema: &Schema,
+        preference: HashPreference<'_>,
+        node: NodeSearchReq<'_>,
+    ) -> exn::Result<PhysWinner, ExecError> {
+        let pref_req = RequiredProps::grouped(preference.keys, schema, self.workers);
+        let bytes = self.demanded_size(logical, node.scope).est_bytes;
+        let parent_bytes = preference.saved_bytes(bytes);
+        let config = self.planner.config;
+        let penalty = PhysicalCost::exchange(config.cost_profile.repartition_net(
+            parent_bytes,
+            config.effective_broadcast_threshold_bytes(self.workers),
+            self.workers,
+        ));
+        let best = candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, cand)| {
+                if cand
+                    .raw
+                    .delivered
+                    .satisfies(&pref_req, schema, Some(node.lprops))
+                {
+                    cand.raw.base_cost
+                } else {
+                    cand.raw.base_cost.saturating_add(penalty)
+                }
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| ExecError::internal("Join candidate generation produced no plan"))?;
+        self.record_candidates_trace(&candidates, best, schema);
+        Ok(candidates.swap_remove(best).raw.into_winner())
     }
 
     #[stacksafe::stacksafe]
@@ -487,34 +487,43 @@ impl PhysicalSearchEngine<'_, '_> {
         else {
             unreachable!("search_aggregate requires LogicalPlan::Aggregate")
         };
-        let NodeSearchReq {
-            scope,
-            req,
-            cte_env,
-            lprops,
-            upper_bound,
-        } = node_req;
-        let plan_workers = if req.local_only { 1 } else { self.workers };
-        let preferred = req_to_preferred_exprs(req, schema);
-        let mut raw_candidates = self.planner.generate_aggregate_candidates(
-            crate::planner::aggregate::AggNode {
-                logical,
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-            },
-            self,
-            SearchCtx {
-                workers: plan_workers,
-                scope,
-                cte_env,
-                preferred: &preferred,
-            },
-            lprops,
-        )?;
+        let required_keys = req_to_preferred_exprs(node_req.req, schema);
+        let ctx = node_req.operator_ctx(self.workers, &required_keys);
+        let node = crate::planner::aggregate::AggNode {
+            logical,
+            input,
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            schema,
+        };
+        let primary = self
+            .planner
+            .aggregate_candidate(node, self, ctx, node_req.lprops)?;
+        // With a soft preference the parent already compares against the natural plan.
+        if node_req.preferred.is_some() {
+            return Ok(Some(primary.raw.into_winner()));
+        }
+
+        let mut raw_candidates = vec![primary];
+        if !self.in_greedy_fallback
+            && ctx.workers > 1
+            && !ctx.preferred.keys.is_empty()
+            && grouping_sets.is_empty()
+            && default_groups.is_empty()
+            && group_exprs.len() > 1
+        {
+            let natural_ctx = SearchCtx {
+                preferred: HashPreference::default(),
+                ..ctx
+            };
+            let mut natural =
+                self.planner
+                    .aggregate_candidate(node, self, natural_ctx, node_req.lprops)?;
+            natural.strategy.push_str("[Natural]");
+            raw_candidates.push(natural);
+        }
 
         // Compete costed M:N dual-side split pre-aggregation directly against the standard
         // aggregate candidates using weighted scalar `PhysicalCost`.
@@ -527,29 +536,35 @@ impl PhysicalSearchEngine<'_, '_> {
                 .fast_paths
                 .enabled(crate::FastPath::AggEager)
             && let Some(split_cand) =
-                self.try_dual_side_split_candidate(logical, plan_workers, node_req)?
+                self.try_dual_side_split_candidate(logical, ctx.workers, node_req)?
         {
             raw_candidates.push(split_cand);
         }
 
-        let mut enforced = Vec::with_capacity(raw_candidates.len());
-        let mut bound = upper_bound;
-        for cand in raw_candidates {
-            if let Some((winner, action)) = self.try_enforce_candidate(
-                RawCandidate {
-                    plan: cand.plan,
-                    delivered: cand.delivered,
-                    base_cost: cand.cost,
-                },
-                logical,
-                node_req,
-                bound,
-            ) {
+        Ok(self.select_operator(raw_candidates, logical, schema, node_req))
+    }
+
+    fn select_operator(
+        &mut self,
+        candidates: Vec<OperatorCandidate>,
+        logical: &LogicalPlan,
+        schema: &Schema,
+        node: NodeSearchReq<'_>,
+    ) -> Option<PhysWinner> {
+        let mut enforced = Vec::with_capacity(candidates.len());
+        let mut bound = node.upper_bound;
+        for cand in candidates {
+            let OperatorCandidate {
+                raw,
+                strategy,
+                note,
+            } = cand;
+            if let Some((winner, action)) = self.try_enforce_candidate(raw, logical, node, bound) {
                 bound = winner.cost;
-                enforced.push((cand.strategy, winner, action, cand.note));
+                enforced.push((strategy, winner, action, note));
             }
         }
-        Ok(self.pick_best_candidate(enforced, schema))
+        self.pick_best_candidate(enforced, schema)
     }
 
     fn try_dual_side_split_candidate(
@@ -575,6 +590,7 @@ impl PhysicalSearchEngine<'_, '_> {
             cte_env,
             lprops,
             upper_bound,
+            ..
         } = node_req;
         let mut groups = group_exprs.to_vec();
         let mut args = aggr_exprs.to_vec();
@@ -585,19 +601,9 @@ impl PhysicalSearchEngine<'_, '_> {
             schema: proj_schema,
         } = cur
         {
-            let child_schema = child.schema_ref();
-            if !exprs
-                .iter()
-                .all(|e| goose_function::expr_is_infallible(e, Some(&child_schema)))
-            {
+            let consumers = groups.iter_mut().chain(&mut args);
+            if !inline_infallible_project(child, proj_schema, exprs, consumers) {
                 return Ok(None);
-            }
-            for expr in groups.iter_mut().chain(&mut args) {
-                let Some(inlined) = prune::inline_projection(expr.take(), proj_schema, exprs)
-                else {
-                    return Ok(None);
-                };
-                *expr = inlined;
             }
             cur = child;
         }
@@ -677,260 +683,59 @@ impl PhysicalSearchEngine<'_, '_> {
         let delivered = derive_delivered(&plan, plan_workers, &cte_map, Some(lprops));
         Ok(Some(OperatorCandidate {
             strategy: "HashAgg(DualSideSplit)".to_owned(),
-            plan,
-            delivered,
-            cost,
+            raw: RawCandidate {
+                plan,
+                delivered,
+                base_cost: cost,
+            },
             note: Some(note),
         }))
     }
 
-    #[stacksafe::stacksafe]
-    fn search_sort(
+    /// A union sums costs over all branches. Stop as soon as a branch
+    /// cannot meet the remaining budget, before constructing the union.
+    fn union_candidate(
         &mut self,
-        logical: &LogicalPlan,
-        input: &LogicalPlan,
-        exprs: &[SortExpr],
+        inputs: &[LogicalPlan],
         schema: &Schema,
-        node_req: NodeSearchReq<'_>,
-    ) -> exn::Result<Option<PhysWinner>, ExecError> {
-        let NodeSearchReq {
-            scope,
-            req,
-            cte_env,
-            lprops,
-            upper_bound,
-        } = node_req;
-        let sort_order: Vec<OrderKeyProp> = exprs
-            .iter()
-            .map(|e| OrderKeyProp::from_sort_expr(e, schema))
-            .collect();
-        let child_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-        let Some(child) = self.optimize(input, scope, &child_req, cte_env, upper_bound)? else {
-            return Ok(None);
-        };
-
-        let single_ok = self.workers == 1 || matches!(child.delivered.dist, DeliveredDist::Single);
-        let req_order = OrderReq::Prefix(sort_order.clone());
-        let already_ordered_by_stream = !child.delivered.order.is_empty()
-            && order_satisfies(&child.delivered.order, &req_order, schema, Some(lprops));
-        let single_row_infallible = lprops.max_rows.is_some_and(|n| n <= 1)
-            && exprs
-                .iter()
-                .all(|s| goose_function::expr_is_infallible(&s.expr, Some(schema)));
-
-        let (raw, raw_del, base_cost, strategy, note) =
-            if single_ok && (already_ordered_by_stream || single_row_infallible) {
-                let note = if already_ordered_by_stream {
-                    "elided SortExec (child already satisfies OrderReq)"
-                } else {
-                    "elided SortExec (max_rows <= 1 with infallible keys)"
-                };
-                (
-                    (*child.plan).clone(),
-                    child.delivered.clone(),
-                    child.cost,
-                    "Sort(Elided)",
-                    Some(note.to_owned()),
-                )
-            } else {
-                // Enforce Single (if distributed) + SortExec.
-                let mut plan = (*child.plan).clone();
-                let mut cost = child.cost;
-                let profile = self.planner.config.cost_profile;
-                let mem_limit = self.planner.config.memory_limit_bytes;
-                if self.workers > 1 && !matches!(child.delivered.dist, DeliveredDist::Single) {
-                    let est = self.sizes.size(input);
-                    cost = cost.saturating_add(profile.exchange_cost(est.est_bytes));
-                    plan = crate::planner::properties::exchange(plan, Partitioning::Single);
-                }
-                let sort_est = self.sizes.size(input);
-                cost = cost.saturating_add(profile.sort_cost(sort_est.est_bytes, mem_limit));
-                plan = PhysicalPlan::Sort {
-                    input: Box::new(plan),
-                    exprs: exprs.to_vec(),
-                };
-                let del = DeliveredProps {
-                    workers: self.workers,
-                    dist: if self.workers > 1 {
-                        DeliveredDist::Single
-                    } else {
-                        child.delivered.dist.clone()
-                    },
-                    order: sort_order,
-                    local_only: child.delivered.local_only,
-                };
-                (plan, del, cost, "SortExec", None)
+        node: NodeSearchReq<'_>,
+        mut plan_branch: impl FnMut(
+            &mut Self,
+            usize,
+            &LogicalPlan,
+            PhysicalCost,
+        ) -> exn::Result<Option<PhysWinner>, ExecError>,
+    ) -> exn::Result<Option<RawCandidate>, ExecError> {
+        let mut plans = Vec::with_capacity(inputs.len());
+        let mut children = Vec::with_capacity(inputs.len());
+        let mut base_cost = PhysicalCost::ZERO;
+        for (i, branch) in inputs.iter().enumerate() {
+            let Some(remaining) = base_cost.remaining_budget(node.upper_bound) else {
+                return Ok(None);
             };
-
-        let mut candidates = Vec::new();
-        if let Some((winner, action)) = self.try_enforce_candidate(
-            RawCandidate {
-                plan: raw,
-                delivered: raw_del,
-                base_cost,
-            },
-            logical,
-            node_req,
-            upper_bound,
-        ) {
-            candidates.push((strategy.to_owned(), winner, action, note));
-        }
-        Ok(self.pick_best_candidate(candidates, schema))
-    }
-
-    #[stacksafe::stacksafe]
-    fn search_limit(
-        &mut self,
-        logical: &LogicalPlan,
-        input: &LogicalPlan,
-        skip: usize,
-        fetch: Option<usize>,
-        schema: &Schema,
-        node_req: NodeSearchReq<'_>,
-    ) -> exn::Result<Option<PhysWinner>, ExecError> {
-        let NodeSearchReq {
-            scope,
-            req,
-            cte_env,
-            lprops,
-            upper_bound,
-        } = node_req;
-        if let (
-            Some(fetch_n),
-            LogicalPlan::Sort {
-                input: source,
-                exprs,
-            },
-        ) = (fetch, input)
-        {
-            let bound_k = skip.saturating_add(fetch_n);
-            let source_schema = source.schema_ref();
-            let can_topn = bound_k > 0
-                || exprs
-                    .iter()
-                    .all(|s| goose_function::expr_is_infallible(&s.expr, Some(&source_schema)));
-            if can_topn {
-                let child_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-                let Some(child) = self.optimize(source, scope, &child_req, cte_env, upper_bound)?
-                else {
-                    return Ok(None);
-                };
-                let topn = self.planner.plan_ordered_limit(
-                    (*child.plan).clone(),
-                    &child.delivered.dist,
-                    source,
-                    crate::planner::order::OrderedLimitSpec {
-                        keys: exprs,
-                        fetch: bound_k,
-                        workers: self.workers,
-                    },
-                    self.sizes,
-                );
-                let raw = if skip == 0 {
-                    topn
-                } else if let PhysicalPlan::Limit {
-                    input,
-                    skip: 0,
-                    fetch: Some(prefix),
-                } = topn
-                {
-                    let remaining = prefix.saturating_sub(skip);
-                    PhysicalPlan::Limit {
-                        input,
-                        skip,
-                        fetch: Some(remaining.min(fetch_n)),
-                    }
-                } else {
-                    PhysicalPlan::Limit {
-                        input: Box::new(topn),
-                        skip,
-                        fetch: Some(fetch_n),
-                    }
-                };
-                let cte_map = self.cte_envs.to_delivered_map(cte_env);
-                let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
-                let cost = self.estimate_ordered_limit_cost(source, &raw, child.cost, bound_k);
-                return self.finish_single_candidate(
-                    "OrderedLimit/TopN",
-                    RawCandidate {
-                        plan: raw,
-                        delivered: raw_del,
-                        base_cost: cost,
-                    },
-                    logical,
-                    schema,
-                    node_req,
-                );
-            }
-        }
-
-        let any_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-        let Some(child) = self.optimize(input, scope, &any_req, cte_env, upper_bound)? else {
-            return Ok(None);
-        };
-        let mut inp = (*child.plan).clone();
-        let mut extra_exchange = 0u64;
-        let mut child_del = child.delivered;
-        if self.workers > 1 && !matches!(child_del.dist, DeliveredDist::Single) {
-            let local_lim = PhysicalPlan::Limit {
-                input: Box::new(inp),
-                skip: 0,
-                fetch: fetch.map(|f| skip.saturating_add(f)),
+            let Some(winner) = plan_branch(self, i, branch, remaining)? else {
+                return Ok(None);
             };
-            let est = self.sizes.size(input);
-            let moved_bytes = fetch.map_or(est.est_bytes, |f| {
-                let total_rows = (skip.saturating_add(f).saturating_mul(self.workers)) as f64;
-                let ratio = (total_rows / est.est_rows.max(1.0)).min(1.0);
-                (est.est_bytes as f64 * ratio).ceil() as u64
-            });
-            extra_exchange = moved_bytes;
-            inp = crate::planner::properties::exchange(local_lim, Partitioning::Single);
-            child_del = DeliveredProps::single(self.workers);
+            base_cost = base_cost.saturating_add(winner.cost);
+            children.push(winner.delivered);
+            plans.push((*winner.plan).clone());
         }
-        let raw = if let PhysicalPlan::Limit {
-            input,
-            skip: 0,
-            fetch: Some(prefix),
-        } = inp
-        {
-            let remaining = prefix.saturating_sub(skip);
-            PhysicalPlan::Limit {
-                input,
-                skip,
-                fetch: Some(fetch.map_or(remaining, |n| remaining.min(n))),
-            }
-        } else {
-            PhysicalPlan::Limit {
-                input: Box::new(inp),
-                skip,
-                fetch,
-            }
+        let plan = PhysicalPlan::Union {
+            inputs: plans,
+            schema: schema.clone(),
         };
-        let cte_map = self.cte_envs.to_delivered_map(cte_env);
-        let raw_del = derive_delivered_from_children(
-            &raw,
-            &[child_del],
+        let delivered = derive_delivered_from_children(
+            &plan,
+            &children,
             self.workers,
-            &cte_map,
-            Some(lprops),
+            &self.cte_envs.to_delivered_map(node.cte_env),
+            Some(node.lprops),
         );
-        let cost = child.cost.saturating_add(
-            self.planner
-                .config
-                .cost_profile
-                .exchange_cost(extra_exchange),
-        );
-        self.finish_single_candidate(
-            "Limit",
-            RawCandidate {
-                plan: raw,
-                delivered: raw_del,
-                base_cost: cost,
-            },
-            logical,
-            schema,
-            node_req,
-        )
+        Ok(Some(RawCandidate {
+            plan,
+            delivered,
+            base_cost,
+        }))
     }
 
     #[stacksafe::stacksafe]
@@ -939,133 +744,82 @@ impl PhysicalSearchEngine<'_, '_> {
         logical: &LogicalPlan,
         inputs: &[LogicalPlan],
         schema: &Schema,
-        node_req: NodeSearchReq<'_>,
+        mut node: NodeSearchReq<'_>,
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
         let NodeSearchReq {
             scope,
             req,
             cte_env,
-            lprops,
-            upper_bound,
-        } = node_req;
-        let mut candidates: Vec<(String, PhysWinner, EnforceAction, Option<String>)> = Vec::new();
-        let mut bound = upper_bound;
-
-        // Candidate 1 (LocalOptimalThenExchange): optimize every branch with Any, then
-        // enforce the parent's distribution once above Union.
-        let any_req = RequiredProps::any(self.workers).with_local_only(req.local_only);
-        let mut local_plans = Vec::with_capacity(inputs.len());
-        let mut local_dels = Vec::with_capacity(inputs.len());
-        let mut local_cost = PhysicalCost::ZERO;
-        let mut local_ok = true;
-        for branch in inputs {
-            let Some(rem) = local_cost.remaining_budget(bound) else {
-                local_ok = false;
-                break;
-            };
-            let Some(w) = self.optimize(branch, scope, &any_req, cte_env, rem)? else {
-                local_ok = false;
-                break;
-            };
-            local_cost = local_cost.saturating_add(w.cost);
-            local_dels.push(w.delivered);
-            local_plans.push((*w.plan).clone());
-        }
-        if local_ok {
-            let union_plan = PhysicalPlan::Union {
-                inputs: local_plans,
-                schema: schema.clone(),
-            };
-            let cte_map = self.cte_envs.to_delivered_map(cte_env);
-            let del = derive_delivered_from_children(
-                &union_plan,
-                &local_dels,
-                self.workers,
-                &cte_map,
-                Some(lprops),
-            );
-            if let Some((winner, action)) = self.try_enforce_candidate(
-                RawCandidate {
-                    plan: union_plan,
-                    delivered: del,
-                    base_cost: local_cost,
-                },
-                logical,
-                node_req,
-                bound,
-            ) {
-                bound = winner.cost;
-                candidates.push(("Union(LocalOptimal)".to_owned(), winner, action, None));
-            }
+            ..
+        } = node;
+        if let Some(preference) = node.preferred {
+            let preferred = preference.keys;
+            let candidate =
+                self.union_candidate(inputs, schema, node, |engine, _, branch, _| {
+                    let child = branch.schema_ref();
+                    let keys = remap_preference(preferred, schema, |slot| {
+                        let field = child.fields.get(slot)?;
+                        (field.data_type == schema.field(slot).data_type).then(|| col_ref(field))
+                    });
+                    engine
+                        .plan_soft_pref_winner(
+                            branch,
+                            scope,
+                            cte_env,
+                            HashPreference {
+                                keys: &keys,
+                                ..preference
+                            },
+                        )
+                        .map(Some)
+                })?;
+            return Ok(candidate.map(RawCandidate::into_winner));
         }
 
-        // Candidate 2 (AlignedBranches): when workers > 1 and parent wants HashExact or
-        // HashSubset, push slot-mapped hash requirements into EVERY branch so Union
-        // delivers aligned hash partitioning without a post-union shuffle.
+        // First enforce once above the union, then try pushing the mapped
+        // distribution into every branch under the winning cost bound.
+        let mut candidates = Vec::with_capacity(2);
+        let any = RequiredProps::any(self.workers).with_local_only(req.local_only);
+        if let Some(raw) =
+            self.union_candidate(inputs, schema, node, |engine, _, branch, rem| {
+                engine.optimize(branch, scope, &any, cte_env, rem)
+            })?
+            && let Some((winner, action)) =
+                self.try_enforce_candidate(raw, logical, node, node.upper_bound)
+        {
+            node.upper_bound = winner.cost;
+            candidates.push(("Union(LocalOptimal)".to_owned(), winner, action, None));
+        }
+
         if !self.in_greedy_fallback
             && self.workers > 1
+            && !inputs.is_empty()
             && matches!(
                 req.dist,
                 DistributionReq::HashExact { .. } | DistributionReq::HashSubset { .. }
             )
-            && !inputs.is_empty()
         {
-            let mapped_reqs: Option<Vec<RequiredProps>> = inputs
+            let mapped: Option<Vec<_>> = inputs
                 .iter()
                 .map(|branch| {
-                    let b_schema = branch.schema();
-                    let dist = remap_dist_by_position(&req.dist, schema, &b_schema)?;
+                    let dist = remap_dist_by_position(&req.dist, schema, &branch.schema_ref())?;
                     Some(RequiredProps {
-                        workers: self.workers,
                         dist,
-                        order: OrderReq::Any,
-                        local_only: req.local_only,
+                        ..any.clone()
                     })
                 })
                 .collect();
-
-            if let Some(branch_reqs) = mapped_reqs {
-                let mut aligned_plans = Vec::with_capacity(inputs.len());
-                let mut aligned_dels = Vec::with_capacity(inputs.len());
-                let mut aligned_cost = PhysicalCost::ZERO;
-                let mut aligned_ok = true;
-                for (branch, b_req) in inputs.iter().zip(&branch_reqs) {
-                    let Some(rem) = aligned_cost.remaining_budget(bound) else {
-                        aligned_ok = false;
-                        break;
-                    };
-                    let Some(w) = self.optimize(branch, scope, b_req, cte_env, rem)? else {
-                        aligned_ok = false;
-                        break;
-                    };
-                    aligned_cost = aligned_cost.saturating_add(w.cost);
-                    aligned_dels.push(w.delivered);
-                    aligned_plans.push((*w.plan).clone());
-                }
-                if aligned_ok {
-                    let union_plan = PhysicalPlan::Union {
-                        inputs: aligned_plans,
-                        schema: schema.clone(),
-                    };
-                    let cte_map = self.cte_envs.to_delivered_map(cte_env);
-                    let del = derive_delivered_from_children(
-                        &union_plan,
-                        &aligned_dels,
-                        self.workers,
-                        &cte_map,
-                        Some(lprops),
-                    );
-                    if let Some((winner, action)) = self.try_enforce_candidate(
-                        RawCandidate {
-                            plan: union_plan,
-                            delivered: del,
-                            base_cost: aligned_cost,
-                        },
-                        logical,
-                        node_req,
-                        bound,
-                    ) {
-                        let note = matches!(action, EnforceAction::None)
+            if let Some(mapped) = mapped {
+                let raw =
+                    self.union_candidate(inputs, schema, node, |engine, i, branch, rem| {
+                        engine.optimize(branch, scope, &mapped[i], cte_env, rem)
+                    })?;
+                if let Some(raw) = raw {
+                    if let Some((winner, action)) =
+                        self.try_enforce_candidate(raw, logical, node, node.upper_bound)
+                    {
+                        let note = action
+                            .is_none()
                             .then(|| "aligned branches elide post-union Exchange".to_owned());
                         candidates.push((
                             "Union(AlignedBranches)".to_owned(),
@@ -1080,314 +834,14 @@ impl PhysicalSearchEngine<'_, '_> {
                         delivered: None,
                         enforcer: EnforceAction::None,
                         cost: None,
-                        status: CandidateStatus::PrunedByBound { bound },
+                        status: CandidateStatus::PrunedByBound {
+                            bound: node.upper_bound,
+                        },
                         note: None,
                     });
                 }
             }
         }
-
-        Ok(self.pick_best_candidate(candidates, schema))
-    }
-
-    #[stacksafe::stacksafe]
-    fn search_window(
-        &mut self,
-        logical: &LogicalPlan,
-        input: &LogicalPlan,
-        window_exprs: &[goose_ir::WindowExpr],
-        partition_limit: Option<usize>,
-        schema: &Schema,
-        node_req: NodeSearchReq<'_>,
-    ) -> exn::Result<Option<PhysWinner>, ExecError> {
-        let NodeSearchReq {
-            scope,
-            req,
-            cte_env,
-            lprops,
-            upper_bound,
-        } = node_req;
-        let first = window_exprs
-            .first()
-            .ok_or_else(|| ExecError::internal("Empty window stage"))?;
-        let in_schema = input.schema();
-
-        let cte_map = self.cte_envs.to_delivered_map(cte_env);
-        let win_est = self.sizes.size(logical);
-        let full_win_cost = self
-            .planner
-            .config
-            .cost_profile
-            .window_cost(win_est.est_bytes, self.planner.config.memory_limit_bytes);
-        let input_sort_cost = self.planner.config.cost_profile.sort_cost(
-            self.sizes.size(input).est_bytes,
-            self.planner.config.memory_limit_bytes,
-        );
-        let workers = self.workers;
-
-        let build_window_candidate = |child_plan: PhysicalPlan,
-                                      child_del: DeliveredProps,
-                                      child_cost: PhysicalCost,
-                                      added_exchange: bool|
-         -> exn::Result<
-            (PhysicalPlan, DeliveredProps, PhysicalCost, Option<String>),
-            ExecError,
-        > {
-            let mut child_plan = child_plan;
-            let mut child_cost = child_cost;
-            let mut note = None;
-
-            // When an unpartitioned Window sits directly over a Sort with identical
-            // `(expr, asc, nulls_first)` keys on a single worker, WindowExec performs
-            // the same sort and delivers the same order; elide the duplicate SortExec.
-            let mut presorted = !added_exchange
-                && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
-            if workers == 1
-                && !added_exchange
-                && partition_limit.is_none()
-                && first.partition_by.is_empty()
-                && !first.order_by.is_empty()
-                && let PhysicalPlan::Sort {
-                    input: sort_in,
-                    exprs,
-                } = &child_plan
-                && exprs.as_slice() == first.order_by.as_slice()
-            {
-                child_plan = (**sort_in).clone();
-                child_cost = PhysicalCost::new(
-                    child_cost
-                        .exchange_bytes
-                        .saturating_sub(input_sort_cost.exchange_bytes),
-                    child_cost
-                        .work_bytes
-                        .saturating_sub(input_sort_cost.work_bytes),
-                    child_cost
-                        .state_bytes
-                        .saturating_sub(input_sort_cost.state_bytes),
-                );
-                presorted = false;
-                note = Some("elided redundant SortExec below identical Window".to_owned());
-            }
-
-            let child_schema = child_plan.schema();
-            let orig_win_start = schema.len().saturating_sub(window_exprs.len());
-            let win_names: Vec<&str> = schema.fields[orig_win_start..]
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect();
-            let mut phys_schema = goose_ir::WindowExpr::stage_schema(
-                window_exprs,
-                &win_names,
-                partition_limit,
-                &child_schema,
-            )
-            .map_err(ExecError::from)?;
-            let base_len = child_schema.len();
-            for (pf, orig_f) in phys_schema.fields[base_len..]
-                .iter_mut()
-                .zip(&schema.fields[orig_win_start..])
-            {
-                pf.id = orig_f.id;
-            }
-            let raw = PhysicalPlan::Window {
-                input: Box::new(child_plan),
-                window_exprs: window_exprs.to_vec(),
-                partition_limit,
-                partial: false,
-                schema: phys_schema,
-            };
-            let raw_del = derive_delivered(&raw, workers, &cte_map, Some(lprops));
-            let op_cost = if presorted {
-                if note.is_none() {
-                    note = Some("reuses upstream ordering (no re-sort)".to_owned());
-                }
-                PhysicalCost::new(0, (full_win_cost.work_bytes / 4).max(1), 0)
-            } else {
-                full_win_cost
-            };
-            let total_cost = child_cost.saturating_add(op_cost);
-            Ok((raw, raw_del, total_cost, note))
-        };
-
-        let (mut child_plan, mut child_del, mut child_cost, can_try_ordered) =
-            if let Some((rollup_planned, rollup_cost)) =
-                self.with_preference_benefit(None, |engine| {
-                    let workers = engine.workers;
-                    engine.planner.try_plan_window_rollup_input(
-                        input,
-                        window_exprs,
-                        partition_limit,
-                        engine,
-                        SearchCtx {
-                            workers,
-                            scope,
-                            cte_env,
-                            preferred: &[],
-                        },
-                    )
-                })?
-            {
-                let del = derive_delivered(&rollup_planned, self.workers, &cte_map, None);
-                (rollup_planned, del, rollup_cost, false)
-            } else if self.workers > 1
-                && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
-                && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
-            {
-                // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
-                // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
-                // using the post-partial-window top-K row estimate so upstream broadcast joins
-                // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
-                // repartition.
-                let est = self.demanded_size(input, scope);
-                let est_parts: f64 = if first.partition_by.is_empty() {
-                    1.0
-                } else {
-                    let mut prod = 1.0f64;
-                    let mut known = true;
-                    for e in &first.partition_by {
-                        if let Some(ndv) = self.sizes.ndv(input, e) {
-                            prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
-                        } else {
-                            known = false;
-                            break;
-                        }
-                    }
-                    if known {
-                        prod
-                    } else {
-                        est.est_rows.max(1.0).sqrt()
-                    }
-                };
-                let kept_rows = (est_parts * (limit_k as f64) * (self.workers as f64))
-                    .min(est.est_rows.max(1.0));
-                let partial_window_bytes =
-                    ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
-                let winner =
-                    self.with_preference_benefit(Some(partial_window_bytes), |engine| {
-                        engine.plan_soft_pref_winner(input, scope, cte_env, &first.partition_by)
-                    })?;
-                ((*winner.plan).clone(), winner.delivered, winner.cost, false)
-            } else {
-                let part_req = if self.workers > 1 {
-                    if first.partition_by.is_empty() {
-                        RequiredProps::single(self.workers).with_local_only(req.local_only)
-                    } else {
-                        let keys: Vec<PropKey> = first
-                            .partition_by
-                            .iter()
-                            .map(|e| PropKey::from_expr(e, &in_schema))
-                            .collect();
-                        RequiredProps::hash_subset(keys, self.workers)
-                            .with_local_only(req.local_only)
-                    }
-                } else {
-                    RequiredProps::any(1).with_local_only(req.local_only)
-                };
-                // Optimize child under partition preference; if child prefers natural + exchange,
-                // Stage 2 / Union coordination evaluates both inside `optimize`.
-                let Some(child) = self.optimize(input, scope, &part_req, cte_env, upper_bound)?
-                else {
-                    return Ok(None);
-                };
-                (
-                    (*child.plan).clone(),
-                    child.delivered,
-                    child.cost,
-                    !self.in_greedy_fallback
-                        && self.workers == 1
-                        && partition_limit.is_none()
-                        && first.partition_by.is_empty()
-                        && !first.order_by.is_empty(),
-                )
-            };
-
-        let mut added_exchange = false;
-        if self.workers > 1 {
-            let partitioning = if first.partition_by.is_empty() {
-                Partitioning::Single
-            } else {
-                Partitioning::Hash(first.partition_by.clone(), self.workers)
-            };
-            let legacy_req =
-                crate::planner::properties::Required::partition(partitioning, self.workers, true);
-            if legacy_req.needs_exchange(&child_plan) {
-                added_exchange = true;
-                child_plan = crate::planner::push_local_window_prefix(
-                    child_plan,
-                    window_exprs,
-                    partition_limit,
-                )?;
-                let est = self.sizes.size(input);
-                child_cost = child_cost.saturating_add(
-                    self.planner
-                        .config
-                        .cost_profile
-                        .exchange_cost(est.est_bytes),
-                );
-            }
-            child_plan = legacy_req.enforce(child_plan);
-            if added_exchange {
-                child_del = derive_delivered(&child_plan, self.workers, &cte_map, None);
-            }
-        }
-
-        let mut candidates = Vec::with_capacity(2);
-        let mut bound = upper_bound;
-
-        let primary_presorted = !added_exchange
-            && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
-        let (raw, raw_del, total_cost, note) =
-            build_window_candidate(child_plan, child_del, child_cost, added_exchange)?;
-        if let Some((winner, action)) = self.try_enforce_candidate(
-            RawCandidate {
-                plan: raw,
-                delivered: raw_del,
-                base_cost: total_cost,
-            },
-            logical,
-            node_req,
-            bound,
-        ) {
-            bound = winner.cost;
-            candidates.push(("WindowExec".to_owned(), winner, action, note));
-        }
-
-        // Propagate `OrderReq::Prefix` into the child when an unpartitioned ordered window did
-        // not already receive a presorted stream, letting naturally ordered children avoid a sort.
-        if can_try_ordered && !primary_presorted {
-            let order_keys: Vec<OrderKeyProp> = first
-                .order_by
-                .iter()
-                .map(|s| OrderKeyProp::from_sort_expr(s, &in_schema))
-                .collect();
-            let ordered_req = RequiredProps::any(1)
-                .with_order(order_keys)
-                .with_local_only(req.local_only);
-            if let Some(ordered_child) =
-                self.optimize(input, scope, &ordered_req, cte_env, bound)?
-                && !matches!(ordered_child.plan.as_ref(), PhysicalPlan::Sort { .. })
-            {
-                let (ord_raw, ord_del, ord_cost, ord_note) = build_window_candidate(
-                    (*ordered_child.plan).clone(),
-                    ordered_child.delivered,
-                    ordered_child.cost,
-                    false,
-                )?;
-                if let Some((winner, action)) = self.try_enforce_candidate(
-                    RawCandidate {
-                        plan: ord_raw,
-                        delivered: ord_del,
-                        base_cost: ord_cost,
-                    },
-                    logical,
-                    node_req,
-                    bound,
-                ) {
-                    candidates.push(("WindowExec(Presorted)".to_owned(), winner, action, ord_note));
-                }
-            }
-        }
-
         Ok(self.pick_best_candidate(candidates, schema))
     }
 }

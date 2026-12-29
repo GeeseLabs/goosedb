@@ -50,6 +50,7 @@ pub(super) use super::eager_dual_split::DualSplitAgg;
 pub(super) use super::eager_dual_split::DualSplitJoin;
 use super::eager_dual_split::side_key_ndv;
 pub(super) use super::eager_dual_split::try_dual_side_split;
+use super::properties::inline_projection;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
@@ -374,7 +375,7 @@ pub(super) fn join_with_cost(
             return Ok(None);
         }
         for expr in groups.iter_mut().chain(&mut args) {
-            let Some(inlined) = super::prune::inline_projection(expr.take(), schema, exprs) else {
+            let Some(inlined) = inline_projection(expr.take(), schema, exprs) else {
                 return Ok(None);
             };
             *expr = inlined;

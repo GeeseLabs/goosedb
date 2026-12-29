@@ -15,7 +15,6 @@
 //! Join orientation, key coercion and input distribution.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use goose_ir::AsofJoinSpec;
 use goose_ir::Expr;
@@ -30,7 +29,6 @@ use super::CostProfile;
 use super::PhysicalCost;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
-use super::PropKey;
 use super::RequiredProps;
 use super::build_side;
 use super::join_keys::FlipJoinSpec;
@@ -52,13 +50,14 @@ use super::join_keys::preferred_join_indices;
 use super::join_keys::should_flip_local_join;
 use super::join_keys::should_flip_semi_join;
 pub(crate) use super::join_keys::swap_build_side;
-use super::prop_model;
 use super::properties;
-use super::properties::Delivered;
-use super::properties::Required;
+use super::properties::KeyFacts;
+use super::properties::OutputLayout;
 use super::search;
+use super::search::HashPreference;
 use super::search::SearchCtx;
 use super::size;
+use super::wrap_single_exchange;
 use crate::error::ExecError;
 
 /// Borrowed logical join specification passed to join candidate planning.
@@ -148,7 +147,8 @@ impl PhysicalPlanner<'_> {
                 && (r_est.broadcast_bytes <= broadcast_threshold / 8
                     || l_est.est_bytes >= r_est.broadcast_bytes.saturating_mul(2))
             {
-                build = Required::partition(Partitioning::Broadcast, workers, false).enforce(build);
+                build =
+                    OutputLayout::partition(Partitioning::Broadcast, workers, false).enforce(build);
                 let bnet = CostProfile::scale_milli(
                     r_est
                         .broadcast_bytes
@@ -163,8 +163,8 @@ impl PhysicalPlanner<'_> {
                     mem_limit,
                 )
             } else if keys.is_empty() || has_wide_float_key {
-                probe = Required::partition(Partitioning::Single, workers, false).enforce(probe);
-                build = Required::partition(Partitioning::Single, workers, false).enforce(build);
+                probe = wrap_single_exchange(probe, workers);
+                build = wrap_single_exchange(build, workers);
                 let single_net = CostProfile::scale_milli(
                     l_est.est_bytes.saturating_add(r_est.est_bytes),
                     profile.hash_exchange_per_byte_milli,
@@ -222,8 +222,7 @@ impl PhysicalPlanner<'_> {
     fn plan_join_input(
         &self,
         logical: &LogicalPlan,
-        required: &[Expr],
-        benefit: Option<u64>,
+        preference: HashPreference<'_>,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
         ctx: SearchCtx<'_>,
     ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
@@ -233,67 +232,56 @@ impl PhysicalPlanner<'_> {
             cte_env,
             ..
         } = ctx;
+        let required = preference.keys;
         if workers > 1 && is_broadcast_cte_subtree(logical, engine, cte_env) {
-            return engine.with_preference_benefit(None, |engine| {
-                let w = engine.plan_broadcast_join_winner(logical, scope, cte_env)?;
-                Ok(((*w.plan).clone(), w.cost))
-            });
+            let w = engine.plan_broadcast_join_winner(logical, scope, cte_env)?;
+            return Ok(((*w.plan).clone(), w.cost));
         }
         if required.is_empty() || workers <= 1 {
-            return engine.with_preference_benefit(None, |engine| {
-                let w = engine.optimize_any_winner(logical, scope, cte_env, workers <= 1)?;
-                Ok(((*w.plan).clone(), w.cost))
-            });
+            let w = engine.optimize_any_winner(logical, scope, cte_env, workers <= 1)?;
+            return Ok(((*w.plan).clone(), w.cost));
         }
         let mut base = logical;
         while let LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } = base {
             base = input;
         }
-        if matches!(base, LogicalPlan::Union { .. }) {
-            return engine.with_preference_benefit(benefit, |engine| {
-                let w = engine.plan_soft_pref_winner(logical, scope, cte_env, required)?;
-                Ok(((*w.plan).clone(), w.cost))
-            });
-        }
         if matches!(
             base,
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
-                ..
-            }
+            LogicalPlan::Union { .. }
+                | LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
+                    ..
+                }
         ) {
-            return engine.with_preference_benefit(benefit, |engine| {
-                let w = engine.plan_soft_pref_winner(logical, scope, cte_env, required)?;
-                Ok(((*w.plan).clone(), w.cost))
-            });
+            let w = engine.plan_soft_pref_winner(logical, scope, cte_env, preference)?;
+            return Ok(((*w.plan).clone(), w.cost));
         }
         if !matches!(base, LogicalPlan::Aggregate {group_exprs, grouping_sets, default_groups, ..}
                 if group_exprs.len() > 1 && grouping_sets.is_empty() && default_groups.is_empty())
         {
-            return engine.with_preference_benefit(None, |engine| {
-                let w = engine.optimize_any_winner(logical, scope, cte_env, false)?;
-                Ok(((*w.plan).clone(), w.cost))
-            });
+            let w = engine.optimize_any_winner(logical, scope, cte_env, false)?;
+            return Ok(((*w.plan).clone(), w.cost));
         }
-        let mut goal = Required::hash_subset(required, workers);
+        let goal = OutputLayout::partition(
+            Partitioning::Hash(required.to_vec(), workers),
+            workers,
+            true,
+        );
         if let Some(winner) = engine.cached_join_input(logical, scope, cte_env, required) {
             return Ok(((*winner.plan).clone(), winner.cost));
         }
-        let natural_w = engine.with_preference_benefit(None, |engine| {
-            engine.optimize_any_winner(logical, scope, cte_env, false)
-        })?;
+        let natural_w = engine.optimize_any_winner(logical, scope, cte_env, false)?;
         let natural = (*natural_w.plan).clone();
         if !goal.needs_exchange(&natural) {
             return Ok((natural, natural_w.cost));
         }
-        goal.keys = Delivered::of(&natural, logical, &goal).keys;
-        let alt_w = engine.with_preference_benefit(benefit, |engine| {
-            engine.plan_soft_pref_winner(logical, scope, cte_env, required)
-        })?;
+        let facts = engine.memo_properties(logical, scope);
+        let needed = KeyFacts::of(&natural, &facts, workers, required);
+        let alt_w = engine.plan_soft_pref_winner(logical, scope, cte_env, preference)?;
         let alternative = (*alt_w.plan).clone();
         let bytes = engine.demanded_size(logical, scope).est_bytes;
-        let provided =
-            goal.satisfied_by(&alternative, &Delivered::of(&alternative, logical, &goal));
+        let provided = !goal.needs_exchange(&alternative)
+            && KeyFacts::of(&alternative, &facts, workers, required).covers(&needed);
         let choice = engine.sizer_mut().choose_cost(
             "grouped join input (additional exchange bytes)",
             &[
@@ -340,7 +328,7 @@ impl PhysicalPlanner<'_> {
             workers: num_workers,
             scope,
             cte_env,
-            preferred,
+            ..
         } = ctx;
         let same_key_types = |keys: &[(Expr, Expr)], ls: &Schema, rs: &Schema| {
             keys.iter().all(|(l, r)| {
@@ -354,12 +342,14 @@ impl PhysicalPlanner<'_> {
             |mut plan: PhysicalPlan, cost: PhysicalCost, strategy: String, note: Option<String>| {
                 build_side::select_for_hash_join(&mut plan, self.catalog, &empty_cte_rows);
                 let delivered =
-                    prop_model::derive_delivered(&plan, num_workers, &cte_map, Some(lprops));
+                    properties::derive_delivered(&plan, num_workers, &cte_map, Some(lprops));
                 search::OperatorCandidate {
                     strategy,
-                    plan,
-                    delivered,
-                    cost,
+                    raw: search::RawCandidate {
+                        plan,
+                        delivered,
+                        base_cost: cost,
+                    },
                     note,
                 }
             };
@@ -485,7 +475,7 @@ impl PhysicalPlanner<'_> {
         let lbytes = l_est.est_bytes;
         let rbytes = r_est.est_bytes;
         let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
-        let parent_benefit = engine.sizer_mut().preference_benefit();
+        let preferred = ctx.preferred.keys;
 
         let l_logical_schema = left.schema();
         let r_logical_schema = right.schema();
@@ -627,10 +617,18 @@ impl PhysicalPlanner<'_> {
                 Option<(search::OperatorCandidate, u64)>,
                 ExecError,
             > {
-                let (mut p_left, l_cost) =
-                    self.plan_join_input(left, l_pref, Some(lbytes), engine, ctx)?;
-                let (mut p_right, r_cost) =
-                    self.plan_join_input(right, r_pref, Some(rbytes), engine, ctx)?;
+                let (mut p_left, l_cost) = self.plan_join_input(
+                    left,
+                    HashPreference::capped(l_pref, lbytes),
+                    engine,
+                    ctx,
+                )?;
+                let (mut p_right, r_cost) = self.plan_join_input(
+                    right,
+                    HashPreference::capped(r_pref, rbytes),
+                    engine,
+                    ctx,
+                )?;
                 let (ls, rs, jt, mut coerced_on, mut flt, null_eq, has_float) =
                     prepare_sides(&p_left, &p_right)?;
                 let exchange_keys = distribution_keys(jt, &coerced_on, flt.as_ref(), &null_eq);
@@ -672,8 +670,7 @@ impl PhysicalPlanner<'_> {
                         rbytes,
                     )
                 } else {
-                    let step2_bytes =
-                        parent_benefit.map_or(out_est.est_bytes, |b| b.min(out_est.est_bytes));
+                    let step2_bytes = ctx.preferred.saved_bytes(out_est.est_bytes);
                     properties::JoinAlignment::with_lookahead(
                         &p_left,
                         &p_right,
@@ -874,7 +871,7 @@ impl PhysicalPlanner<'_> {
             let p_right = if right_already_broadcast {
                 p_right_raw
             } else {
-                Required::partition(Partitioning::Broadcast, num_workers, false)
+                OutputLayout::partition(Partitioning::Broadcast, num_workers, false)
                     .enforce(p_right_raw)
             };
             let bcast_extra = if right_already_broadcast {
@@ -935,9 +932,13 @@ impl PhysicalPlanner<'_> {
                     engine.sizer_mut(),
                 );
                 if !mapped.is_empty() {
-                    let l_ben = parent_benefit.map_or(lbytes, |b| b.min(lbytes));
-                    let (p_left_aligned, l_aligned_cost) =
-                        self.plan_join_input(left, &mapped, Some(l_ben), engine, ctx)?;
+                    let l_ben = ctx.preferred.saved_bytes(lbytes);
+                    let (p_left_aligned, l_aligned_cost) = self.plan_join_input(
+                        left,
+                        HashPreference::capped(&mapped, l_ben),
+                        engine,
+                        ctx,
+                    )?;
                     if !matches!(p_left_aligned, PhysicalPlan::Exchange { .. }) {
                         let (_, _, jt, coerced_on, flt, null_eq, _) =
                             prepare_sides(&p_left_aligned, &p_right)?;
@@ -1021,9 +1022,13 @@ impl PhysicalPlanner<'_> {
                         engine.sizer_mut(),
                     );
                     if !mapped.is_empty() {
-                        let r_ben = parent_benefit.map_or(rbytes, |b| b.min(rbytes));
-                        let (p_right_aligned, r_aligned_cost) =
-                            self.plan_join_input(right, &mapped, Some(r_ben), engine, ctx)?;
+                        let r_ben = ctx.preferred.saved_bytes(rbytes);
+                        let (p_right_aligned, r_aligned_cost) = self.plan_join_input(
+                            right,
+                            HashPreference::capped(&mapped, r_ben),
+                            engine,
+                            ctx,
+                        )?;
                         if !matches!(p_right_aligned, PhysicalPlan::Exchange { .. }) {
                             let (_, _, jt, coerced_on, flt, null_eq, _) =
                                 prepare_sides(&p_left, &p_right_aligned)?;
@@ -1064,10 +1069,8 @@ impl PhysicalPlanner<'_> {
         if candidates.is_empty() {
             let lw = engine.optimize_any_winner(left, scope, cte_env, false)?;
             let rw = engine.optimize_any_winner(right, scope, cte_env, false)?;
-            let p_left = Required::partition(Partitioning::Single, num_workers, false)
-                .enforce((*lw.plan).clone());
-            let p_right = Required::partition(Partitioning::Single, num_workers, false)
-                .enforce((*rw.plan).clone());
+            let p_left = wrap_single_exchange((*lw.plan).clone(), num_workers);
+            let p_right = wrap_single_exchange((*rw.plan).clone(), num_workers);
             let (_, _, jt, coerced_on, flt, null_eq, _) = prepare_sides(&p_left, &p_right)?;
             let raw = PhysicalPlan::HashJoin {
                 build_side: Default::default(),
@@ -1125,67 +1128,5 @@ impl PhysicalPlanner<'_> {
         }
 
         Ok(candidates)
-    }
-
-    pub(super) fn plan_join_winner(
-        &self,
-        node: JoinNode<'_>,
-        engine: &mut search::PhysicalSearchEngine<'_, '_>,
-        ctx: SearchCtx<'_>,
-    ) -> exn::Result<search::PhysWinner, ExecError> {
-        let JoinNode {
-            logical, schema, ..
-        } = node;
-        let SearchCtx {
-            workers: num_workers,
-            scope,
-            preferred,
-            ..
-        } = ctx;
-        let lprops = engine.memo_properties(logical, scope);
-        let soft_req = RequiredProps::any(num_workers);
-        let candidates = self.generate_join_candidates(node, engine, ctx, &soft_req, &lprops)?;
-        // When `preferred` is non-empty, price each candidate including any saved parent shuffle.
-        let out_bytes = engine.demanded_size(logical, scope).est_bytes;
-        let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
-        let pref_keys: Vec<PropKey> = preferred
-            .iter()
-            .map(|e| PropKey::from_expr(e, schema))
-            .collect();
-        let pref_req = if !pref_keys.is_empty() && num_workers > 1 {
-            Some(RequiredProps::hash_subset(pref_keys, num_workers))
-        } else {
-            None
-        };
-        let best_idx = candidates
-            .iter()
-            .enumerate()
-            .min_by_key(|(idx, cand)| {
-                let extra = pref_req.as_ref().map_or(PhysicalCost::ZERO, |r| {
-                    if cand.delivered.satisfies(r, schema, Some(&lprops)) {
-                        PhysicalCost::ZERO
-                    } else {
-                        let parent_b = engine
-                            .sizer_mut()
-                            .preference_benefit()
-                            .map_or(out_bytes, |b| b.min(out_bytes));
-                        PhysicalCost::exchange(self.config.cost_profile.repartition_net(
-                            parent_b,
-                            broadcast_threshold,
-                            num_workers,
-                        ))
-                    }
-                });
-                (cand.cost.saturating_add(extra), *idx)
-            })
-            .map(|(idx, _)| idx)
-            .ok_or_else(|| ExecError::internal("Join candidate generation produced no plan"))?;
-        engine.record_candidates_trace(&candidates, best_idx, schema);
-        let chosen = candidates.into_iter().nth(best_idx).unwrap();
-        Ok(search::PhysWinner {
-            plan: Arc::new(chosen.plan),
-            delivered: chosen.delivered,
-            cost: chosen.cost,
-        })
     }
 }

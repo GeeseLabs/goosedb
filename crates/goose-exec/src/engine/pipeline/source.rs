@@ -44,9 +44,6 @@ pub(crate) use super::scan_bloom::runtime_filter_from_scan_key_set;
 pub(crate) use super::scan_bloom::utf8_runtime_filter_from_scan_bloom;
 pub use super::scan_topn::ScanTopN;
 use super::sorted_join_source::build_asof_source;
-use super::sorted_join_source::build_ie_join_source;
-use super::sorted_join_source::build_merge_join_source;
-pub(crate) use super::sorted_join_source::should_use_merge_join;
 use super::union::execute_filtered_union;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
@@ -1215,19 +1212,6 @@ pub(super) fn build_pipeline_source<'plan>(
             Ok(PipelineSource::replay(batches, schema.clone(), profile))
         }
         PhysicalPlan::AsofJoin { .. } => build_asof_source(plan, ctx),
-        PhysicalPlan::HashJoin { .. } if plan.ie_join_plan().is_some() => {
-            build_ie_join_source(plan, ctx)
-        }
-        PhysicalPlan::HashJoin { .. }
-            if should_use_merge_join(
-                plan,
-                ctx,
-                steps.iter().any(|s| matches!(s, StreamStep::Limit { .. }))
-                    && plan.merge_join_delivered_ordering().is_some(),
-            ) =>
-        {
-            build_merge_join_source(plan, ctx)
-        }
         other => {
             let (batches, child_prof) = match other {
                 PhysicalPlan::HashAgg {

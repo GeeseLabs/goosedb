@@ -27,7 +27,6 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
-use goose_ir::col_ref;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality as rows;
 use goose_vector::TableSource;
@@ -267,7 +266,6 @@ pub struct PlanSizer<'a> {
     ctes: HashMap<u64, PlanSizeEstimate>,
     cte_plans: HashMap<u64, LogicalPlan>,
     cte_partitionings: HashMap<u64, (Schema, Option<Partitioning>)>,
-    parent_exchange_benefit: Option<u64>,
     pub trace: Option<Vec<String>>,
 }
 
@@ -368,7 +366,6 @@ impl<'a> PlanSizer<'a> {
             ctes: HashMap::new(),
             cte_plans: HashMap::new(),
             cte_partitionings: HashMap::new(),
-            parent_exchange_benefit: None,
             trace: None,
         }
     }
@@ -386,12 +383,6 @@ impl<'a> PlanSizer<'a> {
         est
     }
 
-    pub(super) fn preference_benefit(&self) -> Option<u64> {
-        self.parent_exchange_benefit
-    }
-    pub(super) fn swap_preference_benefit(&mut self, benefit: Option<u64>) -> Option<u64> {
-        std::mem::replace(&mut self.parent_exchange_benefit, benefit)
-    }
     /// Estimated exchange bytes an aggregate incurs if its input is not already
     /// co-located with its grouping keys, accounting for 2-phase partial shrinkage.
     pub(super) fn partial_agg_exchange_bytes(
@@ -537,43 +528,9 @@ impl<'a> PlanSizer<'a> {
     }
     pub fn cte_partitioning(&self, id: u64, consumer_schema: &Schema) -> Option<Partitioning> {
         let (producer_schema, part) = self.cte_partitionings.get(&id)?;
-        let part = part.as_ref()?;
-        match part {
-            Partitioning::Hash(keys, n) => {
-                if producer_schema == consumer_schema {
-                    return Some(Partitioning::Hash(keys.clone(), *n));
-                }
-                let slots =
-                    goose_ir::properties::cte_replay_slots(producer_schema, consumer_schema);
-                let mut producer_to_consumer = vec![None; producer_schema.len()];
-                for (consumer_idx, src) in slots.into_iter().enumerate() {
-                    if let Some(producer_idx) = src {
-                        producer_to_consumer[producer_idx] = Some(consumer_idx);
-                    }
-                }
-                let remapped: Option<Vec<Expr>> = keys
-                    .iter()
-                    .map(|key| {
-                        goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
-                            if matches!(e, Expr::Column { .. }) {
-                                let p_slot =
-                                    goose_ir::properties::column_slot(&e, producer_schema)?;
-                                let c_slot = producer_to_consumer.get(p_slot).copied().flatten()?;
-                                Some(goose_ir::Transformed::yes(col_ref(
-                                    consumer_schema.field(c_slot),
-                                )))
-                            } else {
-                                Some(goose_ir::Transformed::no(e))
-                            }
-                        })
-                        .map(|t| t.data)
-                    })
-                    .collect();
-                remapped.map(|keys| Partitioning::Hash(keys, *n))
-            }
-            other => Some(other.clone()),
-        }
+        super::properties::remap_cte_partitioning(producer_schema, part.as_ref()?, consumer_schema)
     }
+
     fn overlay(&self) -> cardinality::CatalogStatsOverlay<'a> {
         cardinality::CatalogStatsOverlay::new(self.catalog, self.stats)
     }

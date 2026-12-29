@@ -29,21 +29,9 @@ use goose_vector::TableSource;
 
 use super::PhysicalPlan;
 use super::all_field_keys;
+use super::properties::inline_projection;
+use super::properties::remap_columns;
 use crate::operators::hash_agg::HashAggMode;
-
-/// Substitute an output column only when its binding picks one projection slot.
-pub(super) fn inline_projection(expr: Expr, schema: &Schema, columns: &[Expr]) -> Option<Expr> {
-    goose_ir::transform_expr_up_opt(expr, &mut |node| {
-        if matches!(node, Expr::Column { .. }) {
-            let slot = goose_ir::properties::column_slot(&node, schema)?;
-            let replacement = columns.get(slot)?;
-            Some(goose_ir::Transformed::yes(replacement.clone()))
-        } else {
-            Some(goose_ir::Transformed::no(node))
-        }
-    })
-    .map(|result| result.data)
-}
 
 /// Join reordering can insert a projection that only swaps column positions.
 /// Compose references through it after pruning, retaining the outer names and IDs.
@@ -213,7 +201,8 @@ fn bypass_column_project<'a>(
     }
 }
 
-fn remap_cte_partitioning(
+/// Move a consumer's partitioning back onto the shared input of a restored projection.
+fn restore_cte_partitioning(
     partitioning: &mut Option<Partitioning>,
     local: &Schema,
     shared: &Schema,
@@ -225,24 +214,17 @@ fn remap_cte_partitioning(
     let remapped: Option<Vec<Expr>> = keys
         .iter()
         .map(|key| {
-            goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
-                if matches!(e, Expr::Column { .. }) {
-                    let local_slot = goose_ir::properties::column_slot(&e, local)?;
-                    let shared_slot = match slots {
-                        Some(map) => *map.get(local_slot)?,
-                        None => goose_ir::properties::column_slot(
-                            &col_ref(local.field(local_slot)),
-                            shared,
-                        )?,
-                    };
-                    Some(goose_ir::Transformed::yes(col_ref(
-                        shared.field(shared_slot),
-                    )))
-                } else {
-                    Some(goose_ir::Transformed::no(e))
+            remap_columns(key.clone(), local, |i| {
+                let field = local.field(i);
+                let slot = match slots {
+                    Some(map) => *map.get(i)?,
+                    None => goose_ir::properties::column_slot(&col_ref(field), shared)?,
+                };
+                if shared.field(slot).data_type != field.data_type {
+                    return None;
                 }
+                goose_ir::properties::resolved_col_ref(shared, slot)
             })
-            .map(|t| t.data)
         })
         .collect();
     match remapped {
@@ -293,7 +275,7 @@ pub fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Resto
                         return;
                     }
                     let local = std::mem::replace(schema, shared.clone());
-                    remap_cte_partitioning(partitioning, &local, shared, Some(&slots));
+                    restore_cte_partitioning(partitioning, &local, shared, Some(&slots));
                     let exprs = slots
                         .into_iter()
                         .map(|slot| col_ref(shared.field(slot)))
@@ -305,7 +287,7 @@ pub fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Resto
                     };
                 } else {
                     let local = std::mem::replace(schema, shared.clone());
-                    remap_cte_partitioning(partitioning, &local, shared, None);
+                    restore_cte_partitioning(partitioning, &local, shared, None);
                     project_layout(plan, local);
                 }
             }

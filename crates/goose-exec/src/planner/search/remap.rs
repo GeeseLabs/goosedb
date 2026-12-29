@@ -19,21 +19,19 @@ use std::collections::HashSet;
 
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::col_ref;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
 
 use crate::planner::PhysicalPlan;
-use crate::planner::prop_model::DeliveredProps;
-use crate::planner::prop_model::DistributionReq;
-use crate::planner::prop_model::OrderKeyProp;
-use crate::planner::prop_model::OrderReq;
-use crate::planner::prop_model::PropKey;
-use crate::planner::prop_model::RequiredProps;
-use crate::planner::prop_model::hash_types_compatible;
-use crate::planner::prop_model::order_satisfies;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::OrderReq;
+use crate::planner::properties::PropKey;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::hash_types_compatible;
+use crate::planner::properties::inline_projection;
+use crate::planner::properties::remap_columns;
 
 #[stacksafe::stacksafe]
 pub(super) fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
@@ -95,46 +93,6 @@ pub(super) fn remap_logical_cte_ids(plan: &LogicalPlan, map: &HashMap<u64, u64>)
     }
 }
 
-pub(super) fn remap_cte_partitioning_for_consumer(
-    producer_schema: &Schema,
-    part: &Partitioning,
-    consumer_schema: &Schema,
-) -> Option<Partitioning> {
-    match part {
-        Partitioning::Hash(keys, n) => {
-            if producer_schema == consumer_schema {
-                return Some(Partitioning::Hash(keys.clone(), *n));
-            }
-            let slots = goose_ir::properties::cte_replay_slots(producer_schema, consumer_schema);
-            let mut producer_to_consumer = vec![None; producer_schema.len()];
-            for (consumer_idx, src) in slots.into_iter().enumerate() {
-                if let Some(producer_idx) = src {
-                    producer_to_consumer[producer_idx] = Some(consumer_idx);
-                }
-            }
-            let remapped: Option<Vec<Expr>> = keys
-                .iter()
-                .map(|key| {
-                    goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
-                        if matches!(e, Expr::Column { .. }) {
-                            let p_slot = goose_ir::properties::column_slot(&e, producer_schema)?;
-                            let c_slot = producer_to_consumer.get(p_slot).copied().flatten()?;
-                            Some(goose_ir::Transformed::yes(col_ref(
-                                consumer_schema.field(c_slot),
-                            )))
-                        } else {
-                            Some(goose_ir::Transformed::no(e))
-                        }
-                    })
-                    .map(|t| t.data)
-                })
-                .collect();
-            remapped.map(|keys| Partitioning::Hash(keys, *n))
-        }
-        other => Some(other.clone()),
-    }
-}
-
 #[stacksafe::stacksafe]
 pub(super) fn collect_free_ctes(plan: &LogicalPlan, bound: &mut HashSet<u64>, out: &mut Vec<u64>) {
     match plan {
@@ -180,6 +138,45 @@ pub(super) fn logical_op_name(plan: &LogicalPlan) -> &'static str {
         LogicalPlan::WithCtes { .. } => "WithCtes",
         LogicalPlan::CteRef { .. } => "CteRef",
     }
+}
+
+/// Moving aggregation or row pruning below a projection can suppress errors
+/// even in unused outputs. Rewrite only a candidate's private expressions,
+/// which the caller discards if any binding fails.
+pub(super) fn inline_infallible_project<'a>(
+    input: &LogicalPlan,
+    output: &Schema,
+    columns: &[Expr],
+    consumers: impl Iterator<Item = &'a mut Expr>,
+) -> bool {
+    let source = input.schema_ref();
+    if !columns
+        .iter()
+        .all(|e| goose_function::expr_is_infallible(e, Some(&source)))
+    {
+        return false;
+    }
+    for expr in consumers {
+        let Some(inlined) = inline_projection(expr.take(), output, columns) else {
+            return false;
+        };
+        *expr = inlined;
+    }
+    true
+}
+
+/// A hash preference follows expressions through direct aliases only. Losing
+/// any referenced column drops the preference for the whole key list.
+pub(super) fn remap_preference(
+    preferred: &[Expr],
+    output: &Schema,
+    source: impl Fn(usize) -> Option<Expr>,
+) -> Vec<Expr> {
+    preferred
+        .iter()
+        .map(|key| remap_columns(key.clone(), output, &source))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn map_prop_key_through_project(
@@ -340,89 +337,6 @@ pub(super) fn req_to_preferred_exprs(req: &RequiredProps, schema: &Schema) -> Ve
         }
         _ => Vec::new(),
     }
-}
-
-/// True iff `child_plan` / `child_del` already delivers rows grouped by `first.partition_by`
-/// and sorted by `first.order_by` with exact `ASC/DESC` and `NULLS FIRST/LAST` compatibility.
-pub(super) fn window_input_presorted(
-    child_plan: &PhysicalPlan,
-    child_del: &DeliveredProps,
-    first: &goose_ir::WindowExpr,
-    in_schema: &Schema,
-    lprops: Option<&LogicalProperties>,
-) -> bool {
-    let order_keys: Vec<OrderKeyProp> = first
-        .order_by
-        .iter()
-        .map(|s| OrderKeyProp::from_sort_expr(s, in_schema))
-        .collect();
-
-    if first.partition_by.is_empty() {
-        if order_keys.is_empty() {
-            return true;
-        }
-        return !child_del.order.is_empty()
-            && order_satisfies(
-                &child_del.order,
-                &OrderReq::Prefix(order_keys),
-                in_schema,
-                lprops,
-            );
-    }
-
-    // Case 1: Upstream global ordering starts with a permutation of `partition_by` (any
-    // direction/nulls order groups equal keys contiguously) followed immediately by exact
-    // `order_by` (strict `asc` and `nulls_first`).
-    let part_keys: Vec<PropKey> = first
-        .partition_by
-        .iter()
-        .map(|e| PropKey::from_expr(e, in_schema))
-        .collect();
-    let p_len = part_keys.len();
-    if child_del.order.len() >= p_len + order_keys.len() {
-        let mut matched = vec![false; p_len];
-        let mut all_part_matched = true;
-        for d_key in &child_del.order[..p_len] {
-            if let Some(pos) = part_keys
-                .iter()
-                .enumerate()
-                .position(|(i, pk)| !matched[i] && *pk == d_key.key)
-            {
-                matched[pos] = true;
-            } else {
-                all_part_matched = false;
-                break;
-            }
-        }
-        if all_part_matched
-            && (order_keys.is_empty()
-                || order_satisfies(
-                    &child_del.order[p_len..],
-                    &OrderReq::Prefix(order_keys.clone()),
-                    in_schema,
-                    lprops,
-                ))
-        {
-            return true;
-        }
-    }
-
-    // Case 2: Immediately preceding non-partial Window stage with identical `partition_by`
-    // whose `order_by` has `first.order_by` as an exact prefix (`expr`, `asc`, `nulls_first`).
-    if let PhysicalPlan::Window {
-        window_exprs: prev,
-        partial: false,
-        ..
-    } = child_plan
-        && let Some(prev_first) = prev.first()
-        && prev_first.partition_by == first.partition_by
-        && first.order_by.len() <= prev_first.order_by.len()
-        && first.order_by.as_slice() == &prev_first.order_by[..first.order_by.len()]
-    {
-        return true;
-    }
-
-    false
 }
 
 pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {

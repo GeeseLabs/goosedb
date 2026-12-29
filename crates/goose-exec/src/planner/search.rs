@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded top-down `PlanMemo`-backed physical search engine.
+//! Bounded, memoized physical search.
 //!
-//! Uses compact `Copy` keys `(PlanId, ScopeId, ReqPropsId, CteEnvId)` with
-//! branch-and-bound pruning, single-point zero-stacking enforcer synthesis,
-//! top-down `OrderReq` propagation, `Union` branch distribution coordination,
-//! and structured [`PhysicalPlannerTrace`] output.
+//! Hard requirements and soft hash preferences share operator builders.
+//! Only hard requests enforce properties and prune against a cost bound.
+//! Their cache keys include the logical plan, scope and visible CTE bindings.
 
 mod intern;
 mod operators;
+mod order;
 mod remap;
+mod window;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -38,6 +39,7 @@ use goose_ir::properties::LogicalProperties;
 pub use intern::CteBinding;
 pub use intern::CteEnvId;
 use intern::CteEnvInterner;
+pub(in crate::planner) use intern::HashPreference;
 pub use intern::MAX_SEARCH_STATES;
 pub(in crate::planner) use intern::NodeSearchReq;
 pub(in crate::planner) use intern::OperatorCandidate;
@@ -47,7 +49,7 @@ pub(in crate::planner) use intern::RawCandidate;
 #[cfg(feature = "test-utils")]
 pub use intern::ReqPropsId;
 use intern::ReqPropsInterner;
-pub(crate) use intern::SearchCtx;
+pub(in crate::planner) use intern::SearchCtx;
 use remap::collect_free_ctes;
 use remap::logical_op_name;
 use remap::max_cte_id_in_plan;
@@ -55,17 +57,16 @@ use remap::plan_contains_exchange;
 use remap::plan_contains_sort_or_exchange;
 use remap::remap_logical_cte_ids;
 
+use super::PhysicalCost;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
 use super::demand::ColumnDemand;
-use super::prop_model::CteDeliveredMap;
-use super::prop_model::EnforceAction;
-use super::prop_model::PhysicalCost;
-use super::prop_model::PropKey;
-use super::prop_model::RequiredProps;
-use super::prop_model::apply_enforcer;
-use super::prop_model::derive_delivered;
-use super::prop_model::plan_enforcer;
+use super::properties::CteDeliveredMap;
+use super::properties::EnforceAction;
+use super::properties::RequiredProps;
+use super::properties::apply_enforcer;
+use super::properties::derive_delivered;
+use super::properties::plan_enforcer;
 use super::size;
 use super::trace::CandidateStatus;
 use super::trace::PhysicalCandidateTrace;
@@ -87,7 +88,8 @@ pub struct PhysicalSearchEngine<'a, 'b> {
     req_interner: ReqPropsInterner,
     cte_envs: CteEnvInterner,
     winners: HashMap<PhysSearchKey, PhysWinner>,
-    soft_pref_winners: HashMap<PhysSearchKey, PhysWinner>,
+    // The same keys can save different shuffle costs for different parents.
+    soft_pref_winners: HashMap<(PhysSearchKey, Option<u64>), PhysWinner>,
     failed_bounds: HashMap<PhysSearchKey, PhysicalCost>,
     free_ctes_cache: HashMap<PlanId, Arc<[u64]>>,
     active_cte_defs: Vec<(u64, LogicalPlan)>,
@@ -189,6 +191,65 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         Ok(winner)
     }
 
+    /// Only CTEs referenced by this subtree distinguish memo entries.
+    fn search_key(
+        &mut self,
+        logical: &LogicalPlan,
+        scope: ScopeId,
+        cte_env: CteEnvId,
+        req: RequiredProps,
+    ) -> PhysSearchKey {
+        let plan = self.memo.intern(logical);
+        let free = self.free_cte_ids(logical, plan);
+        PhysSearchKey {
+            plan,
+            scope,
+            req: self.req_interner.intern(req),
+            cte_env: self.cte_envs.project(cte_env, &free),
+        }
+    }
+
+    /// A preferred and a required grouping have the same normalized key.
+    /// Keep them in separate caches: a preference does not promise delivery.
+    fn grouped_input_key(
+        &mut self,
+        logical: &LogicalPlan,
+        scope: ScopeId,
+        cte_env: CteEnvId,
+        keys: &[Expr],
+    ) -> Option<PhysSearchKey> {
+        if keys.is_empty() || self.workers <= 1 {
+            return None;
+        }
+        let req = RequiredProps::grouped(keys, &logical.schema_ref(), self.workers);
+        Some(self.search_key(logical, scope, cte_env, req))
+    }
+
+    fn trace_search(
+        &mut self,
+        logical: &LogicalPlan,
+        key: PhysSearchKey,
+        schema: &Schema,
+        cached: Option<&PhysWinner>,
+    ) {
+        let Some(trace) = &mut self.trace else { return };
+        trace.enter_node(
+            logical_op_name(logical),
+            self.req_interner.get(key.req).format_with_schema(schema),
+            Some(key.plan.as_u32()),
+            Some(key.scope.as_u32()),
+            Some(key.cte_env.0),
+        );
+        if let Some(winner) = cached {
+            let delivered = winner.delivered.format_with_schema(schema);
+            trace.mark_cache_hit(delivered.clone(), winner.cost);
+            trace.finish_node(Some(delivered), Some(winner.cost));
+        } else {
+            let facts = self.memo.properties(logical, key.scope);
+            trace.set_logical_facts(format_logical_facts(&facts, schema));
+        }
+    }
+
     /// Optimize a subtree for one `(logical, scope, req, cte_env)` state under `upper_bound`.
     #[stacksafe::stacksafe]
     pub(super) fn optimize(
@@ -199,61 +260,32 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         cte_env: CteEnvId,
         upper_bound: PhysicalCost,
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
-        let plan_id = self.memo.intern(logical);
-        let free_ctes = self.free_cte_ids(logical, plan_id);
-        let effective_env = self.cte_envs.project(cte_env, &free_ctes);
-        let req_id = self.req_interner.intern(req.clone());
-        let key = PhysSearchKey {
-            plan: plan_id,
-            scope,
-            req: req_id,
-            cte_env: effective_env,
-        };
-
-        let schema = self.memo.schema_of(plan_id);
-        let lprops = self.memo.properties(logical, scope);
-
-        if let Some(cached) = self.winners.get(&key).cloned() {
-            self.cache_hits += 1;
-            if let Some(trace) = &mut self.trace {
-                trace.enter_node(
-                    logical_op_name(logical),
-                    req.format_with_schema(&schema),
-                    Some(plan_id.as_u32()),
-                    Some(scope.as_u32()),
-                    Some(effective_env.0),
-                );
-                trace.mark_cache_hit(cached.delivered.format_with_schema(&schema), cached.cost);
-                trace.finish_node(
-                    Some(cached.delivered.format_with_schema(&schema)),
-                    Some(cached.cost),
-                );
-            }
-            if cached.cost.exceeds(upper_bound) {
-                return Ok(None);
-            }
-            return Ok(Some(cached));
-        }
-
-        if self
-            .failed_bounds
-            .get(&key)
-            .is_some_and(|&failed| failed >= upper_bound)
+        let key = self.search_key(logical, scope, cte_env, req.clone());
+        let cached = self.winners.get(&key).cloned();
+        if cached.is_none()
+            && self
+                .failed_bounds
+                .get(&key)
+                .is_some_and(|&failed| failed >= upper_bound)
         {
             return Ok(None);
         }
-
-        if let Some(trace) = &mut self.trace {
-            trace.enter_node(
-                logical_op_name(logical),
-                req.format_with_schema(&schema),
-                Some(plan_id.as_u32()),
-                Some(scope.as_u32()),
-                Some(effective_env.0),
-            );
-            trace.set_logical_facts(format_logical_facts(&lprops, &schema));
+        let schema = self.memo.schema_of(key.plan);
+        self.trace_search(logical, key, &schema, cached.as_ref());
+        if let Some(winner) = cached {
+            self.cache_hits += 1;
+            return Ok((!winner.cost.exceeds(upper_bound)).then_some(winner));
         }
 
+        let lprops = self.memo.properties(logical, scope);
+        let request = NodeSearchReq {
+            scope,
+            req,
+            preferred: None,
+            cte_env: key.cte_env,
+            lprops: &lprops,
+            upper_bound,
+        };
         if !self.in_greedy_fallback && self.states_visited >= self.max_states {
             self.budget_fallbacks += 1;
             self.in_greedy_fallback = true;
@@ -261,11 +293,8 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 logical,
                 &schema,
                 NodeSearchReq {
-                    scope,
-                    req,
-                    cte_env: effective_env,
-                    lprops: &lprops,
                     upper_bound: PhysicalCost::MAX,
+                    ..request
                 },
             );
             self.in_greedy_fallback = false;
@@ -294,17 +323,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             self.states_visited += 1;
         }
 
-        let best = self.search_node(
-            logical,
-            &schema,
-            NodeSearchReq {
-                scope,
-                req,
-                cte_env: effective_env,
-                lprops: &lprops,
-                upper_bound,
-            },
-        )?;
+        let best = self.search_node(logical, &schema, request)?;
 
         if let Some(winner) = best {
             if let Some(trace) = &mut self.trace {
@@ -339,6 +358,9 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         schema: &Schema,
         node_req: NodeSearchReq<'_>,
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
+        if node_req.preferred.is_some() {
+            return Ok(Some(cand.into_winner()));
+        }
         let mut candidates = Vec::new();
         if let Some((winner, action)) =
             self.try_enforce_candidate(cand, logical, node_req, node_req.upper_bound)
@@ -377,7 +399,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             }
             return None;
         }
-        let enforce_cost = self.enforcer_cost(&action, logical);
+        let enforce_cost = self.enforcer_cost(&action, logical, node_req.scope);
         let total_cost = base_cost.saturating_add(enforce_cost);
         if total_cost.exceeds(upper_bound) {
             if let Some(trace) = &mut self.trace {
@@ -433,47 +455,46 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         Some(candidates.into_iter().nth(best_idx)?.1)
     }
 
-    fn enforcer_cost(&mut self, action: &EnforceAction, logical: &LogicalPlan) -> PhysicalCost {
-        let est = self.demanded_size(logical, ScopeId::EMPTY);
-        let profile = self.planner.config.cost_profile;
-        let mem_limit = self.planner.config.memory_limit_bytes;
-        let broadcast_threshold = self
-            .planner
-            .config
-            .effective_broadcast_threshold_bytes(self.workers);
-        match action {
-            EnforceAction::None | EnforceAction::Rejected(_) => PhysicalCost::ZERO,
-            EnforceAction::Exchange(part) => match part {
-                Partitioning::Broadcast => {
-                    let net = super::cost_profile::CostProfile::scale_milli(
-                        est.broadcast_bytes
-                            .saturating_mul(self.workers.saturating_sub(1) as u64),
-                        profile.broadcast_wire_per_byte_milli,
-                    );
-                    PhysicalCost::new(net, est.broadcast_bytes, est.broadcast_bytes)
-                }
-                Partitioning::Single => profile.exchange_cost(est.est_bytes),
-                Partitioning::Hash(_, w) | Partitioning::RoundRobin(w) => {
-                    let net =
-                        profile.repartition_net(est.est_bytes, broadcast_threshold, (*w).max(1));
-                    PhysicalCost::exchange(net)
-                }
-            },
-            EnforceAction::Sort(_) => profile.sort_cost(est.est_bytes, mem_limit),
-            EnforceAction::ExchangeThenSort { partitioning, .. } => {
-                let ex =
-                    self.enforcer_cost(&EnforceAction::Exchange(partitioning.clone()), logical);
-                ex.saturating_add(profile.sort_cost(est.est_bytes, mem_limit))
+    fn enforcer_cost(
+        &mut self,
+        action: &EnforceAction,
+        logical: &LogicalPlan,
+        scope: ScopeId,
+    ) -> PhysicalCost {
+        if action.is_none() || action.is_rejected() {
+            return PhysicalCost::ZERO;
+        }
+        let est = self.demanded_size(logical, scope);
+        let config = self.planner.config;
+        let profile = config.cost_profile;
+        let movement = match action.partitioning() {
+            None => PhysicalCost::ZERO,
+            Some(Partitioning::Broadcast) => {
+                let net = super::cost_profile::CostProfile::scale_milli(
+                    est.broadcast_bytes
+                        .saturating_mul(self.workers.saturating_sub(1) as u64),
+                    profile.broadcast_wire_per_byte_milli,
+                );
+                PhysicalCost::new(net, est.broadcast_bytes, est.broadcast_bytes)
             }
+            Some(Partitioning::Single) => profile.exchange_cost(est.est_bytes),
+            Some(Partitioning::Hash(_, w) | Partitioning::RoundRobin(w)) => {
+                let threshold = config.effective_broadcast_threshold_bytes(self.workers);
+                PhysicalCost::exchange(profile.repartition_net(
+                    est.est_bytes,
+                    threshold,
+                    (*w).max(1),
+                ))
+            }
+        };
+        if action.ordering().is_some() {
+            movement.saturating_add(profile.sort_cost(est.est_bytes, config.memory_limit_bytes))
+        } else {
+            movement
         }
     }
 
     pub(super) fn scan_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
-        let est = self.sizes.size(logical);
-        self.planner.config.cost_profile.scan_cost(est.est_bytes)
-    }
-
-    pub(super) fn leaf_work_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
         self.planner.config.cost_profile.scan_cost(est.est_bytes)
     }
@@ -671,17 +692,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         Ok(winner)
     }
 
-    pub(super) fn with_preference_benefit<T>(
-        &mut self,
-        benefit: Option<u64>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let prev = self.sizes.swap_preference_benefit(benefit);
-        let result = f(self);
-        self.sizes.swap_preference_benefit(prev);
-        result
-    }
-
     /// Plan a subtree with `workers = 1` (e.g., `OrderedProducer` for ASOF non-unique build),
     /// returning both the physical plan and its cumulative [`PhysicalCost`].
     pub(super) fn plan_single_worker_subtree(
@@ -763,18 +773,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.cte_envs.is_broadcast(cte_env, cte_id)
     }
 
-    pub(super) fn filter_cost_for(&mut self, logical: &LogicalPlan) -> PhysicalCost {
-        self.filter_cost(logical)
-    }
-
-    pub(super) fn project_cost_for(&mut self, logical: &LogicalPlan) -> PhysicalCost {
-        self.project_cost(logical)
-    }
-
-    pub(super) fn leaf_work_cost_for(&mut self, logical: &LogicalPlan) -> PhysicalCost {
-        self.leaf_work_cost(logical)
-    }
-
     pub(super) fn plan_broadcast_join_winner(
         &mut self,
         logical: &LogicalPlan,
@@ -788,83 +786,50 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         Ok(winner)
     }
 
-    /// Plan a child subtree with a soft hash preference hint, caching results by
-    /// `(PlanId, ScopeId, ReqPropsId, CteEnvId)` and preserving exact cumulative [`PhysicalCost`].
+    /// Price a soft preference against the parent's possible savings. The
+    /// winner's cumulative cost excludes any hypothetical parent exchange.
     pub(super) fn plan_soft_pref_winner(
         &mut self,
         logical: &LogicalPlan,
         scope: ScopeId,
         cte_env: CteEnvId,
-        preferred: &[Expr],
+        preferred: HashPreference<'_>,
     ) -> exn::Result<PhysWinner, ExecError> {
-        if preferred.is_empty() || self.workers <= 1 {
+        let Some(key) = self.grouped_input_key(logical, scope, cte_env, preferred.keys) else {
             return self.optimize_any_winner(logical, scope, cte_env, self.workers <= 1);
-        }
-        let schema = logical.schema();
-        let keys: Vec<PropKey> = preferred
-            .iter()
-            .map(|e| PropKey::from_expr(e, &schema))
-            .collect();
-        if keys.is_empty() {
-            return self.optimize_any_winner(logical, scope, cte_env, false);
-        }
-        let plan_id = self.memo.intern(logical);
-        let free = self.free_cte_ids(logical, plan_id);
-        let eff_env = self.cte_envs.project(cte_env, &free);
-        let req_id = self
-            .req_interner
-            .intern(RequiredProps::hash_subset(keys, self.workers));
-        let key = PhysSearchKey {
-            plan: plan_id,
-            scope,
-            req: req_id,
-            cte_env: eff_env,
         };
-        if let Some(cached) = self.soft_pref_winners.get(&key).cloned() {
+        let schema = self.memo.schema_of(key.plan);
+        let soft_key = (key, preferred.max_exchange_bytes);
+        let cached = self.soft_pref_winners.get(&soft_key).cloned();
+        self.trace_search(logical, key, &schema, cached.as_ref());
+        if let Some(winner) = cached {
             self.cache_hits += 1;
-            if let Some(trace) = &mut self.trace {
-                let soft_req = self.req_interner.get(req_id).clone();
-                trace.enter_node(
-                    logical_op_name(logical),
-                    soft_req.format_with_schema(&schema),
-                    Some(plan_id.as_u32()),
-                    Some(scope.as_u32()),
-                    Some(eff_env.0),
-                );
-                trace.mark_cache_hit(cached.delivered.format_with_schema(&schema), cached.cost);
-                trace.finish_node(
-                    Some(cached.delivered.format_with_schema(&schema)),
-                    Some(cached.cost),
-                );
-            }
-            return Ok(cached);
+            return Ok(winner);
         }
-        if let Some(trace) = &mut self.trace {
-            let soft_req = self.req_interner.get(req_id).clone();
-            let lprops = self.memo.properties(logical, scope);
-            trace.enter_node(
-                logical_op_name(logical),
-                soft_req.format_with_schema(&schema),
-                Some(plan_id.as_u32()),
-                Some(scope.as_u32()),
-                Some(eff_env.0),
-            );
-            trace.set_logical_facts(format_logical_facts(&lprops, &schema));
-        }
-        let winner = self.planner.plan_with_preference_winner(
-            logical,
-            self.workers,
-            self,
-            scope,
-            eff_env,
-            preferred,
-        );
+
+        let lprops = self.memo.properties(logical, scope);
+        let winner = self
+            .search_node(
+                logical,
+                &schema,
+                NodeSearchReq {
+                    scope,
+                    req: &RequiredProps::any(self.workers),
+                    preferred: Some(preferred),
+                    cte_env: key.cte_env,
+                    lprops: &lprops,
+                    upper_bound: PhysicalCost::MAX,
+                },
+            )
+            .and_then(|winner| {
+                winner.ok_or_else(|| ExecError::internal("Preferred input produced no plan").into())
+            });
         match winner {
             Ok(w) => {
                 if let Some(trace) = &mut self.trace {
                     trace.finish_node(Some(w.delivered.format_with_schema(&schema)), Some(w.cost));
                 }
-                self.soft_pref_winners.insert(key, w.clone());
+                self.soft_pref_winners.insert(soft_key, w.clone());
                 Ok(w)
             }
             Err(err) => {
@@ -886,9 +851,9 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             for (idx, cand) in candidates.iter().enumerate() {
                 trace.record_candidate(PhysicalCandidateTrace {
                     strategy: cand.strategy.clone(),
-                    delivered: Some(cand.delivered.format_with_schema(schema)),
+                    delivered: Some(cand.raw.delivered.format_with_schema(schema)),
                     enforcer: EnforceAction::None,
-                    cost: Some(cand.cost),
+                    cost: Some(cand.raw.base_cost),
                     status: if idx == best_idx {
                         CandidateStatus::Winner
                     } else {
@@ -908,25 +873,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         cte_env: CteEnvId,
         required_keys: &[Expr],
     ) -> Option<PhysWinner> {
-        let schema = logical.schema();
-        let keys: Vec<PropKey> = required_keys
-            .iter()
-            .map(|e| PropKey::from_expr(e, &schema))
-            .collect();
-        if keys.is_empty() || self.workers <= 1 {
-            return None;
-        }
-        let req = RequiredProps::hash_subset(keys, self.workers);
-        let plan_id = self.memo.intern(logical);
-        let free = self.free_cte_ids(logical, plan_id);
-        let eff_env = self.cte_envs.project(cte_env, &free);
-        let req_id = self.req_interner.intern(req);
-        let key = PhysSearchKey {
-            plan: plan_id,
-            scope,
-            req: req_id,
-            cte_env: eff_env,
-        };
+        let key = self.grouped_input_key(logical, scope, cte_env, required_keys)?;
         let cached = self.winners.get(&key)?.clone();
         self.cache_hits += 1;
         Some(cached)
@@ -943,29 +890,14 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         plan: &PhysicalPlan,
         cost: PhysicalCost,
     ) {
-        let schema = logical.schema();
-        let keys: Vec<PropKey> = required_keys
-            .iter()
-            .map(|e| PropKey::from_expr(e, &schema))
-            .collect();
-        if keys.is_empty() || self.workers <= 1 {
+        let Some(key) = self.grouped_input_key(logical, scope, cte_env, required_keys) else {
             return;
-        }
-        let req = RequiredProps::hash_subset(keys, self.workers);
-        let plan_id = self.memo.intern(logical);
-        let free = self.free_cte_ids(logical, plan_id);
-        let eff_env = self.cte_envs.project(cte_env, &free);
+        };
+        let schema = self.memo.schema_of(key.plan);
         let lprops = self.memo.properties(logical, scope);
-        let cte_map = self.cte_envs.to_delivered_map(eff_env);
+        let cte_map = self.cte_envs.to_delivered_map(key.cte_env);
         let delivered = derive_delivered(plan, self.workers, &cte_map, Some(&lprops));
-        if delivered.satisfies(&req, &schema, Some(&lprops)) {
-            let req_id = self.req_interner.intern(req);
-            let key = PhysSearchKey {
-                plan: plan_id,
-                scope,
-                req: req_id,
-                cte_env: eff_env,
-            };
+        if delivered.satisfies(self.req_interner.get(key.req), &schema, Some(&lprops)) {
             self.winners.insert(
                 key,
                 PhysWinner {

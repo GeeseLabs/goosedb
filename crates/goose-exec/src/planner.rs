@@ -12,64 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Lower optimized logical plans to executable operator trees.
+//!
+//! `PhysicalPlanner` runs the same search for local and distributed queries.
+//! `search` compares candidate costs, `properties` checks operator boundaries,
+//! and `physical` defines the resulting tree. Output pruning and build-side
+//! preparation run once on the selected plan.
+
 pub(crate) mod aggregate;
+pub(crate) mod build_side;
+pub(crate) mod cardinality;
+mod cost;
 pub mod cost_profile;
 mod cte;
 pub(crate) mod demand;
 mod display;
-pub use cost_profile::CostProfile;
+pub(crate) mod eager;
+mod eager_dual_split;
+pub(crate) mod filter_lineage;
 mod join;
 pub(crate) mod join_keys;
-mod order;
 mod physical;
+pub(crate) mod properties;
 pub(crate) mod prune;
 mod recursive;
 mod scan_work;
-pub use display::ScanPruning;
-pub(crate) use join::can_partition_uncorrelated_mark_in;
-pub(crate) use join::distribution_keys;
-pub(crate) use join::is_unfiltered_membership;
-pub(crate) use join::swap_build_side;
-pub use physical::PhysicalCteDef;
-pub use physical::PhysicalPlan;
-pub(crate) use prune::prune_join_outputs;
-pub(crate) mod build_side;
-pub(crate) mod eager;
-mod eager_dual_split;
-pub use build_side::BuildSide;
-pub use build_side::LeftBuild;
-pub use build_side::WitnessSpec;
-pub(crate) mod prop_model;
-pub(crate) mod properties;
 pub(crate) mod search;
-pub(crate) mod trace;
-pub(crate) use prop_model::DeliveredDist;
-pub(crate) use prop_model::DistributionReq;
-pub use prop_model::EnforceAction;
-pub use prop_model::PhysicalCost;
-pub(crate) use prop_model::PropKey;
-pub(crate) use prop_model::RequiredProps;
-use properties::Required;
-pub(crate) use properties::hash_partitioning;
-pub use trace::CandidateStatus;
-pub use trace::PhysicalCandidateTrace;
-pub use trace::PhysicalPlannerTrace;
-pub use trace::PhysicalTraceNode;
-pub use trace::PhysicalTraceOptions;
-pub(crate) mod cardinality;
-pub(crate) mod filter_lineage;
 pub(crate) mod size;
+mod sorted_join;
+pub(crate) mod trace;
 mod verify;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
+pub use build_side::BuildSide;
+pub use build_side::LeftBuild;
+pub use build_side::WitnessSpec;
+pub use cost::PhysicalCost;
+pub use cost_profile::CostProfile;
+pub use display::ScanPruning;
 use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
@@ -80,8 +67,29 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::split_conjunction;
 use goose_vector::TableSource;
+pub(crate) use join::can_partition_uncorrelated_mark_in;
+pub(crate) use join::distribution_keys;
+pub(crate) use join::is_unfiltered_membership;
+pub(crate) use join::swap_build_side;
+pub use physical::PhysicalCteDef;
+pub use physical::PhysicalPlan;
+pub(crate) use properties::DeliveredDist;
+pub(crate) use properties::DistributionReq;
+pub use properties::EnforceAction;
+use properties::OutputLayout;
+pub(crate) use properties::PropKey;
+pub(crate) use properties::RequiredProps;
+pub(crate) use properties::hash_partitioning;
+pub(crate) use prune::prune_join_outputs;
 pub use scan_work::estimate_joined_scan_work;
 pub use size::FanoutEstimate;
+pub(crate) use sorted_join::MergeJoinOrder;
+pub(crate) use sorted_join::SortedJoinPlan;
+pub use trace::CandidateStatus;
+pub use trace::PhysicalCandidateTrace;
+pub use trace::PhysicalPlannerTrace;
+pub use trace::PhysicalTraceNode;
+pub use trace::PhysicalTraceOptions;
 pub use verify::VerifyError;
 pub use verify::VerifyErrorKind;
 
@@ -115,9 +123,11 @@ fn default_key_positions(default_groups: &[Vec<ScalarValue>], positions: &[usize
 }
 
 pub(crate) fn wrap_single_exchange(plan: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
-    Required::partition(Partitioning::Single, num_workers, false).enforce(plan)
+    OutputLayout::partition(Partitioning::Single, num_workers, false).enforce(plan)
 }
 
+/// Plans queries against a catalog and optional statistics. Search state
+/// belongs to one planning call and can reuse the optimizer's logical memo.
 pub struct PhysicalPlanner<'a> {
     pub config: &'a ExecutionConfig,
     pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
@@ -346,248 +356,6 @@ impl<'a> PhysicalPlanner<'a> {
         Ok((phys, sizes.trace.unwrap_or_default(), tree_trace))
     }
 
-    pub(super) fn plan_with_preference_winner(
-        &self,
-        logical: &LogicalPlan,
-        num_workers: usize,
-        engine: &mut search::PhysicalSearchEngine<'_, '_>,
-        scope: goose_ir::memo::ScopeId,
-        cte_env: search::CteEnvId,
-        preferred: &[Expr],
-    ) -> exn::Result<search::PhysWinner, ExecError> {
-        let lprops = engine.memo_properties(logical, scope);
-        let cte_map = engine.cte_delivered_map(cte_env);
-        match logical {
-            LogicalPlan::Aggregate {
-                default_groups,
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                schema,
-            } => self.plan_aggregate_winner(
-                aggregate::AggNode {
-                    logical,
-                    input,
-                    group_exprs,
-                    grouping_sets,
-                    aggr_exprs,
-                    default_groups,
-                    schema,
-                },
-                engine,
-                search::SearchCtx {
-                    workers: num_workers,
-                    scope,
-                    cte_env,
-                    preferred,
-                },
-                &lprops,
-            ),
-            LogicalPlan::Join {
-                left,
-                right,
-                kind,
-                condition,
-                schema,
-            } => {
-                let (mut on, filter) =
-                    engine
-                        .sizer_mut()
-                        .split_join_condition(condition.as_ref(), left, right);
-                let ctx = search::SearchCtx {
-                    workers: num_workers,
-                    scope,
-                    cte_env,
-                    preferred,
-                };
-                match kind {
-                    goose_ir::JoinKind::Regular(join_type) => self.plan_join_winner(
-                        join::JoinNode {
-                            logical,
-                            left,
-                            right,
-                            join_type: *join_type,
-                            on: &on,
-                            filter: &filter,
-                            schema,
-                        },
-                        engine,
-                        ctx,
-                    ),
-                    goose_ir::JoinKind::MarkIn(spec) => {
-                        on.push((spec.left_expr.clone(), spec.right_expr.clone()));
-                        self.plan_join_winner(
-                            join::JoinNode {
-                                logical,
-                                left,
-                                right,
-                                join_type: JoinType::LeftMarkIn,
-                                on: &on,
-                                filter: &filter,
-                                schema,
-                            },
-                            engine,
-                            ctx,
-                        )
-                    }
-                    goose_ir::JoinKind::Asof(asof) => {
-                        let (plan, cost) = self.plan_asof_join(
-                            join::AsofJoinNode {
-                                left,
-                                right,
-                                asof,
-                                on: &on,
-                                schema,
-                            },
-                            engine,
-                            ctx,
-                        )?;
-                        let delivered = prop_model::derive_delivered(
-                            &plan,
-                            num_workers,
-                            &cte_map,
-                            Some(&lprops),
-                        );
-                        Ok(search::PhysWinner {
-                            plan: Arc::new(plan),
-                            delivered,
-                            cost,
-                        })
-                    }
-                }
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                let child = engine.plan_soft_pref_winner(input, scope, cte_env, preferred)?;
-                let filtered = self.elide_exact_scan_filters((*child.plan).clone(), predicate);
-                let delivered = prop_model::derive_delivered_from_children(
-                    &filtered,
-                    &[child.delivered],
-                    num_workers,
-                    &cte_map,
-                    Some(&lprops),
-                );
-                let cost = child.cost.saturating_add(engine.filter_cost_for(logical));
-                Ok(search::PhysWinner {
-                    plan: Arc::new(filtered),
-                    delivered,
-                    cost,
-                })
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                let mapped = remap_preference(preferred, schema, |i| {
-                    let expr = &exprs[i];
-                    matches!(expr, Expr::Column { .. }).then(|| expr.clone())
-                });
-                let child = engine.plan_soft_pref_winner(input, scope, cte_env, &mapped)?;
-                let projected = PhysicalPlan::Project {
-                    input: Box::new((*child.plan).clone()),
-                    exprs: exprs.clone(),
-                    schema: schema.clone(),
-                };
-                let delivered = prop_model::derive_delivered_from_children(
-                    &projected,
-                    &[child.delivered],
-                    num_workers,
-                    &cte_map,
-                    Some(&lprops),
-                );
-                let cost = child.cost.saturating_add(engine.project_cost_for(logical));
-                Ok(search::PhysWinner {
-                    plan: Arc::new(projected),
-                    delivered,
-                    cost,
-                })
-            }
-            LogicalPlan::Unnest {
-                mode,
-                outer_on,
-                input,
-                exprs,
-                fields,
-            } => {
-                let input_schema = input.schema();
-                let mapped = remap_preference(preferred, &input_schema, |i| {
-                    Some(col_ref(input_schema.field(i)))
-                });
-                let child = engine.plan_soft_pref_winner(input, scope, cte_env, &mapped)?;
-                let inp_plan = (*child.plan).clone();
-                goose_ir::plan::validate_unnest(
-                    &inp_plan.schema(),
-                    exprs,
-                    fields,
-                    outer_on.as_ref(),
-                    *mode,
-                )
-                .map_err(ExecError::from)?;
-                let plan = PhysicalPlan::Unnest {
-                    mode: *mode,
-                    outer_on: outer_on.clone(),
-                    input: Box::new(inp_plan),
-                    exprs: exprs.clone(),
-                    fields: fields.clone(),
-                };
-                let delivered = prop_model::derive_delivered_from_children(
-                    &plan,
-                    &[child.delivered],
-                    num_workers,
-                    &cte_map,
-                    Some(&lprops),
-                );
-                let cost = child
-                    .cost
-                    .saturating_add(engine.leaf_work_cost_for(logical));
-                Ok(search::PhysWinner {
-                    plan: Arc::new(plan),
-                    delivered,
-                    cost,
-                })
-            }
-            LogicalPlan::Union { inputs, schema } => {
-                let mut phys_inputs = Vec::with_capacity(inputs.len());
-                let mut child_dels = Vec::with_capacity(inputs.len());
-                let mut total_cost = PhysicalCost::ZERO;
-                for i in inputs {
-                    let w = if preferred.is_empty() {
-                        engine.optimize_any_winner(i, scope, cte_env, num_workers <= 1)?
-                    } else {
-                        let child_schema = i.schema();
-                        let mapped = remap_preference(preferred, schema, |slot| {
-                            let field = child_schema.fields.get(slot)?;
-                            (field.data_type == schema.field(slot).data_type)
-                                .then(|| col_ref(field))
-                        });
-                        engine.plan_soft_pref_winner(i, scope, cte_env, &mapped)?
-                    };
-                    total_cost = total_cost.saturating_add(w.cost);
-                    child_dels.push(w.delivered);
-                    phys_inputs.push((*w.plan).clone());
-                }
-                let plan = PhysicalPlan::Union {
-                    inputs: phys_inputs,
-                    schema: schema.clone(),
-                };
-                let delivered = prop_model::derive_delivered_from_children(
-                    &plan,
-                    &child_dels,
-                    num_workers,
-                    &cte_map,
-                    Some(&lprops),
-                );
-                Ok(search::PhysWinner {
-                    plan: Arc::new(plan),
-                    delivered,
-                    cost: total_cost,
-                })
-            }
-            _ => engine.optimize_any_winner(logical, scope, cte_env, num_workers <= 1),
-        }
-    }
-
     fn plan_sink_node(
         &self,
         input: &LogicalPlan,
@@ -620,14 +388,12 @@ impl<'a> PhysicalPlanner<'a> {
         let mut inp = match &part_exprs {
             Some(keys) => {
                 engine.prepare_root(input);
-                let winner = engine.with_preference_benefit(None, |engine| {
-                    engine.plan_soft_pref_winner(
-                        input,
-                        goose_ir::memo::ScopeId::EMPTY,
-                        search::CteEnvId::EMPTY,
-                        keys,
-                    )
-                })?;
+                let winner = engine.plan_soft_pref_winner(
+                    input,
+                    goose_ir::memo::ScopeId::EMPTY,
+                    search::CteEnvId::EMPTY,
+                    search::HashPreference::new(keys),
+                )?;
                 let inp = (*winner.plan).clone();
                 // A single stream, or a hash on any subset of the partition
                 // columns, already gives every partition value one writer.
@@ -772,280 +538,6 @@ impl<'a> PhysicalPlanner<'a> {
             None => scan_node,
         }
     }
-}
-
-fn rewrite_expr_columns(expr: Expr, resolve: &impl Fn(&Expr) -> Option<Expr>) -> Option<Expr> {
-    if matches!(expr, Expr::Column { .. }) {
-        return resolve(&expr);
-    }
-    goose_ir::tree::try_map_expr_children(expr, |child| {
-        rewrite_expr_columns(child, resolve)
-            .map(goose_ir::tree::Transformed::yes)
-            .ok_or(())
-    })
-    .ok()
-    .map(|t| t.data)
-}
-
-impl PhysicalPlanner<'_> {
-    /// When a distributed pure ranking `Window` with `partition_limit` sits directly
-    /// over a prefix-chain `ROLLUP` (through optional `Project`),
-    /// pass the remapped prefix window into `plan_aggregate_with_window_prune` so
-    /// complete lower rollup levels prune in-place without a `SharedCte` or full
-    /// `RollupOutput` materialization.
-    pub(super) fn try_plan_window_rollup_input(
-        &self,
-        input: &LogicalPlan,
-        window_exprs: &[goose_ir::WindowExpr],
-        partition_limit: Option<usize>,
-        engine: &mut search::PhysicalSearchEngine<'_, '_>,
-        ctx: search::SearchCtx<'_>,
-    ) -> exn::Result<Option<(PhysicalPlan, PhysicalCost)>, ExecError> {
-        if ctx.workers <= 1 {
-            return Ok(None);
-        }
-        let Some((first, prefix_func, limit)) = ranking_prefix_spec(window_exprs, partition_limit)
-        else {
-            return Ok(None);
-        };
-
-        let mut cur = input;
-        let mut part_exprs = first.partition_by.clone();
-        let mut order_exprs = first.order_by.clone();
-        let mut project_wrap: Option<(&[Expr], &Schema)> = None;
-
-        loop {
-            match cur {
-                LogicalPlan::Project {
-                    input: inner,
-                    exprs,
-                    schema,
-                } if project_wrap.is_none() => {
-                    let inner_schema = inner.schema();
-                    if !exprs
-                        .iter()
-                        .all(|e| goose_function::expr_is_infallible(e, Some(&inner_schema)))
-                    {
-                        return Ok(None);
-                    }
-                    let map_col = |e: &Expr| {
-                        let slot = goose_ir::properties::column_slot(e, schema)?;
-                        let mapped = exprs.get(slot)?;
-                        Some(mapped.clone())
-                    };
-                    let Some(next_part) = part_exprs
-                        .into_iter()
-                        .map(|e| rewrite_expr_columns(e, &map_col))
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(next_order) = order_exprs
-                        .into_iter()
-                        .map(|mut s| {
-                            s.expr = rewrite_expr_columns(s.expr, &map_col)?;
-                            Some(s)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        return Ok(None);
-                    };
-                    part_exprs = next_part;
-                    order_exprs = next_order;
-                    project_wrap = Some((exprs.as_slice(), schema));
-                    cur = inner;
-                }
-                _ => break,
-            }
-        }
-
-        let LogicalPlan::Aggregate {
-            input: agg_input,
-            group_exprs,
-            grouping_sets,
-            aggr_exprs,
-            default_groups,
-            schema: agg_schema,
-        } = cur
-        else {
-            return Ok(None);
-        };
-        if grouping_sets.is_empty() {
-            return Ok(None);
-        }
-        // Every window expression evaluated inside `RollupPrunedPartial` must be
-        // infallible, deterministic, and resolve unambiguously against the finalized
-        // aggregate schema.
-        let expr_ok = |e: &Expr| -> bool {
-            if !goose_function::expr_is_infallible(e, Some(agg_schema)) {
-                return false;
-            }
-            !e.any_expr(&mut |node| {
-                matches!(
-                    node,
-                    Expr::ScalarFunction {
-                        func: goose_ir::ScalarFunc::SamplePriority,
-                        ..
-                    }
-                ) || (matches!(node, Expr::Column { .. })
-                    && goose_ir::properties::column_slot(node, agg_schema).is_none())
-            })
-        };
-        if !part_exprs.iter().all(expr_ok) || !order_exprs.iter().all(|s| expr_ok(&s.expr)) {
-            return Ok(None);
-        }
-
-        let local_win = goose_ir::WindowExpr {
-            func: prefix_func,
-            args: Vec::new(),
-            partition_by: part_exprs.clone(),
-            order_by: order_exprs,
-            frame: None,
-            filter: None,
-            ignore_nulls: false,
-            data_type: DataType::Int64,
-        };
-        let hint = aggregate::RollupWindowHint { local_win, limit };
-        let (agg_plan, agg_cost) = self.plan_aggregate_with_window_prune(
-            aggregate::AggNode {
-                logical: cur,
-                input: agg_input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema: agg_schema,
-            },
-            engine,
-            search::SearchCtx {
-                preferred: &part_exprs,
-                ..ctx
-            },
-            Some(&hint),
-        )?;
-        let (wrapped, total_cost) = match project_wrap {
-            Some((exprs, schema)) => (
-                PhysicalPlan::Project {
-                    input: Box::new(agg_plan),
-                    exprs: exprs.to_vec(),
-                    schema: schema.clone(),
-                },
-                agg_cost.saturating_add(engine.project_cost_for(input)),
-            ),
-            None => (agg_plan, agg_cost),
-        };
-        Ok(Some((wrapped, total_cost)))
-    }
-}
-
-fn ranking_prefix_spec(
-    window_exprs: &[goose_ir::WindowExpr],
-    partition_limit: Option<usize>,
-) -> Option<(&goose_ir::WindowExpr, goose_ir::WindowFunc, usize)> {
-    let limit = partition_limit.filter(|&k| k > 0)?;
-    let first = window_exprs.first()?;
-    if first.order_by.is_empty()
-        || !window_exprs.iter().all(|w| {
-            w.func.is_rank()
-                && w.filter.is_none()
-                && w.partition_by == first.partition_by
-                && w.order_by == first.order_by
-        })
-    {
-        return None;
-    }
-    let prefix_func = goose_ir::WindowExpr::prefix_function(window_exprs)?;
-    Some((first, prefix_func, limit))
-}
-
-/// Before shuffling rows into a partitioned or gathered ranking `Window` with a
-/// `partition_limit`, prune each worker shard locally with the stage's inclusive
-/// prefix ranking function (`DenseRank > Rank > RowNumber`) and project away the
-/// temporary rank column. Any row whose local rank exceeds `limit` cannot enter
-/// the global prefix (the prefix of a union is contained in the union of its
-/// prefixes), preserving all ties and NULL sort keys while cutting shuffle
-/// volume to at most `workers * partitions * limit` rows.
-fn push_local_window_prefix(
-    child: PhysicalPlan,
-    window_exprs: &[goose_ir::WindowExpr],
-    partition_limit: Option<usize>,
-) -> exn::Result<PhysicalPlan, ExecError> {
-    let Some((first, prefix_func, limit)) = ranking_prefix_spec(window_exprs, partition_limit)
-    else {
-        return Ok(child);
-    };
-    let local_schema = child.schema();
-    if !local_schema.fields.iter().enumerate().all(|(i, f)| {
-        local_schema.resolve_column(f.column_id(), f.qualifier.as_deref(), &f.name) == Some(i)
-    }) {
-        return Ok(child);
-    }
-    let local_win = goose_ir::WindowExpr {
-        func: prefix_func,
-        args: Vec::new(),
-        partition_by: first.partition_by.clone(),
-        order_by: first.order_by.clone(),
-        frame: None,
-        filter: None,
-        ignore_nulls: false,
-        data_type: DataType::Int64,
-    };
-    let local_exprs = vec![local_win];
-    let win_schema = goose_ir::WindowExpr::stage_schema(
-        &local_exprs,
-        &["__local_window_rank"],
-        Some(limit),
-        &local_schema,
-    )
-    .map_err(ExecError::from)?;
-    let passthrough = local_schema.fields.iter().map(col_ref).collect();
-    let local_window = PhysicalPlan::Window {
-        input: Box::new(child),
-        window_exprs: local_exprs,
-        partition_limit: Some(limit),
-        partial: true,
-        schema: win_schema,
-    };
-    Ok(PhysicalPlan::Project {
-        input: Box::new(local_window),
-        exprs: passthrough,
-        schema: local_schema,
-    })
-}
-
-// A pass-through project or relation alias may rename a window partition key.
-fn remap_preference(
-    preferred: &[Expr],
-    output: &Schema,
-    source: impl Fn(usize) -> Option<Expr>,
-) -> Vec<Expr> {
-    preferred
-        .iter()
-        .map(|key| {
-            goose_ir::transform_expr_up(key.clone(), &mut |node| {
-                if let Expr::Column {
-                    id,
-                    qualifier,
-                    name,
-                    ..
-                } = &node
-                {
-                    let expr = output
-                        .resolve_column(*id, qualifier.as_deref(), name)
-                        .and_then(&source)
-                        .ok_or_else(|| {
-                            goose_ir::IrError::InvalidPlan(
-                                "Partition column is computed or missing".into(),
-                            )
-                        })?;
-                    return Ok(goose_ir::Transformed::yes(expr));
-                }
-                Ok(goose_ir::Transformed::no(node))
-            })
-            .map(|v| v.data)
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default()
 }
 
 pub(crate) fn hash_or_single_partitioning(
