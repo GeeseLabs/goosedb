@@ -483,11 +483,7 @@ pub fn open_any_location_with_registry(
     if goose_db::is_goose_location(trimmed) {
         return open(BuiltinFileFormat::Goose);
     }
-    if clean
-        .rsplit('.')
-        .next()
-        .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
-    {
+    if glob_hive::is_parquet_extension(clean) {
         return open(BuiltinFileFormat::Parquet);
     }
     if glob_hive::is_avro_extension(clean) {

@@ -1213,6 +1213,23 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let pq_inv_rows = parse_jsonl(&pq_inv.stdout);
     assert_eq!(pq_inv_rows.len(), 1);
     assert_eq!(pq_inv_rows[0]["name"], "sales.pq");
+    for query in [
+        format!(
+            "SELECT COUNT(*) AS n FROM '{}'",
+            pq_file.to_str().unwrap().replace('\'', "''")
+        ),
+        format!(
+            "SELECT COUNT(*) AS n FROM '{}'",
+            pq_dir.to_str().unwrap().replace('\'', "''")
+        ),
+        format!(
+            "SELECT COUNT(*) AS n FROM read_parquet('{}')",
+            pq_dir.to_str().unwrap().replace('\'', "''")
+        ),
+    ] {
+        let out = run_ok(root, &["sql", "-c", &query, "--format", "jsonl"]);
+        assert_eq!(parse_jsonl(&out.stdout), vec![json!({"n": 4})], "{query}");
+    }
 
     // Local table <-> file and table <-> table copy via unified `goose copy`.
     let wh = root.join("wh");

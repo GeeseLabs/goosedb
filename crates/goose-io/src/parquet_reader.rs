@@ -450,13 +450,7 @@ pub struct ParquetTableSource {
 }
 
 pub(crate) fn is_parquet_ext(location: &str) -> bool {
-    location
-        .split(['?', '#'])
-        .next()
-        .and_then(|path| path.rsplit_once('.'))
-        .is_some_and(|(_, ext)| {
-            ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("parq")
-        })
+    crate::glob_hive::is_parquet_extension(location)
 }
 
 pub(crate) struct ParquetListing {

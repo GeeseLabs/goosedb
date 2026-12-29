@@ -211,6 +211,18 @@ pub(crate) fn data_path(path: &str) -> &str {
     }
 }
 
+/// Returns `true` when `path` ends with a supported Parquet dataset extension (`.parquet`,
+/// `.parq`, or `.pq`).
+pub fn is_parquet_extension(path: &str) -> bool {
+    let clean = data_path(path);
+    !clean.ends_with('/')
+        && !clean.ends_with('\\')
+        && std::path::Path::new(clean)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| crate::dataset_layout::matches_dataset_extension(ext, "parquet"))
+}
+
 /// Returns `true` when `path` ends with `.avro`.
 pub fn is_avro_extension(path: &str) -> bool {
     let clean = data_path(path);
@@ -219,15 +231,11 @@ pub fn is_avro_extension(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("avro"))
 }
 
-/// Returns `true` when `path` ends with `.parquet`, `.parq`, `.avro`, or a supported text dataset
-/// extension.
+/// Returns `true` when `path` ends with `.parquet`, `.parq`, `.pq`, `.avro`, or a supported text
+/// dataset extension.
 pub fn is_supported_data_extension(path: &str) -> bool {
     let clean = data_path(path);
-    clean.rsplit_once('.').is_some_and(|(_, ext)| {
-        ext.eq_ignore_ascii_case("parquet")
-            || ext.eq_ignore_ascii_case("parq")
-            || ext.eq_ignore_ascii_case("avro")
-    }) || is_text_data_extension(clean)
+    is_parquet_extension(clean) || is_avro_extension(clean) || is_text_data_extension(clean)
 }
 
 /// Splits a glob pattern into `(static_root_prefix, relative_glob_pattern)`.
