@@ -12,9 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
+
+#[test]
+fn unique_id_lookup_tracks_repeated_columns_across_index_rebuilds() {
+    for width in [2, 15, 16, 64] {
+        let mut schema = Schema::from_fields(
+            (1..=width)
+                .map(|i| Field::new("same_name", DataType::Int64, false).with_id(ColumnId(i))),
+        );
+        let check = |schema: &Schema| {
+            for id in (0..=width + 1).map(ColumnId) {
+                let slots: Vec<_> = (0..schema.len())
+                    .filter(|&i| id.is_bound() && schema.field(i).column_id() == id)
+                    .collect();
+                assert_eq!(schema.index_of_id(id), slots.first().copied());
+                assert_eq!(schema.required_indices(&[id].into()), slots);
+                let expected = match slots.as_slice() {
+                    [i] => Some(*i),
+                    _ => None,
+                };
+                assert_eq!(schema.unique_index_of_id(id), expected);
+            }
+        };
+        check(&schema);
+        for id in [ColumnId(1), ColumnId::UNBOUND, ColumnId(width)] {
+            schema.fields.last_mut().unwrap().id = id;
+            check(&schema);
+            schema.fields.rebuild_index();
+            check(&schema);
+        }
+    }
+}
 
 #[test]
 fn qualified_column_lookup_never_binds_to_unrelated_table() {

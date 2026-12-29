@@ -14,9 +14,9 @@
 
 //! Column-slot resolution, projection remapping, ordering keys, and constant extraction.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use crate::AggFunc;
 use crate::ColumnId;
@@ -27,6 +27,8 @@ use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
 use crate::memo::FastMap;
+use crate::types::ColumnIdIndex;
+use crate::types::ColumnMatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OrderKey {
@@ -96,11 +98,12 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     };
     #[cfg(any(feature = "test-utils", debug_assertions))]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
-    let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-    if id.is_bound() && schema.fields[i].id == *id {
-        let dup = schema.fields[i + 1..].iter().any(|f| f.id == *id);
-        return (!dup).then_some(i);
+    if id.is_bound()
+        && let Some(slot) = schema.match_id(*id)
+    {
+        return slot.unique.then_some(slot.first);
     }
+    let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
     let ambiguous = if let Some(q) = qualifier.as_deref() {
         schema.fields[i + 1..].iter().any(|f| {
             (f.qualifier.as_deref() == Some(q) && f.name == *name)
@@ -117,50 +120,25 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
 }
 
 pub(super) struct NameIndex<'a> {
-    pub(super) by_name: FastMap<&'a str, IndexedSlot>,
-    pub(super) by_qualified: FastMap<(&'a str, &'a str), IndexedSlot>,
+    pub(super) by_name: FastMap<&'a str, ColumnMatch>,
+    pub(super) by_qualified: FastMap<(&'a str, &'a str), ColumnMatch>,
 }
 
 /// Index the first match used by evaluation and whether it is unique enough
 /// for a rewrite. A duplicate bound ID must never fall back to a name lookup.
 pub struct SchemaSlotIndex<'a> {
     schema: &'a Schema,
-    by_id: FastMap<ColumnId, IndexedSlot>,
-    all_bound: bool,
+    by_id: Cow<'a, ColumnIdIndex>,
     names: OnceCell<NameIndex<'a>>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct IndexedSlot {
-    first: usize,
-    unique: bool,
 }
 
 impl<'a> SchemaSlotIndex<'a> {
     pub fn new(schema: &'a Schema) -> Self {
         #[cfg(any(feature = "test-utils", debug_assertions))]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
-        let mut by_id = FastMap::with_capacity_and_hasher(schema.len(), Default::default());
-        let mut all_bound = true;
-        for (first, field) in schema.fields.iter().enumerate() {
-            let id = field.column_id();
-            if id.is_bound() {
-                let slot = IndexedSlot {
-                    first,
-                    unique: true,
-                };
-                by_id
-                    .entry(id)
-                    .and_modify(|s: &mut IndexedSlot| s.unique = false)
-                    .or_insert(slot);
-            } else {
-                all_bound = false;
-            }
-        }
         Self {
             schema,
-            by_id,
-            all_bound,
+            by_id: schema.column_id_index(),
             names: OnceCell::new(),
         }
     }
@@ -171,11 +149,11 @@ impl<'a> SchemaSlotIndex<'a> {
                 FastMap::with_capacity_and_hasher(self.schema.len(), Default::default());
             let mut by_qualified = FastMap::default();
             for (first, field) in self.schema.fields.iter().enumerate() {
-                let slot = IndexedSlot {
+                let slot = ColumnMatch {
                     first,
                     unique: true,
                 };
-                let duplicate = |s: &mut IndexedSlot| s.unique = false;
+                let duplicate = |s: &mut ColumnMatch| s.unique = false;
                 let name = field.name.as_str();
                 by_name.entry(name).and_modify(duplicate).or_insert(slot);
                 if let Some(q) = field.qualifier.as_deref() {
@@ -197,17 +175,17 @@ impl<'a> SchemaSlotIndex<'a> {
     }
 
     pub fn first_by_id(&self, id: ColumnId) -> Option<usize> {
-        self.by_id.get(&id).map(|s| s.first)
+        self.by_id.get(id).map(|s| s.first)
     }
 
-    fn lookup(&self, id: ColumnId, qualifier: Option<&str>, name: &str) -> Option<IndexedSlot> {
+    fn lookup(&self, id: ColumnId, qualifier: Option<&str>, name: &str) -> Option<ColumnMatch> {
         #[cfg(any(feature = "test-utils", debug_assertions))]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         if id.is_bound() {
-            if let Some(slot) = self.by_id.get(&id) {
-                return Some(*slot);
+            if let Some(slot) = self.by_id.get(id) {
+                return Some(slot);
             }
-            if self.all_bound {
+            if self.by_id.bound_count() == self.schema.len() {
                 return None;
             }
         }
@@ -219,7 +197,7 @@ impl<'a> SchemaSlotIndex<'a> {
             let qualified = names.by_qualified.get(&(q, name));
             let literal = names.by_name.get(dotted.as_str());
             match (qualified, literal) {
-                (Some(a), Some(b)) => IndexedSlot {
+                (Some(a), Some(b)) => ColumnMatch {
                     first: a.first.min(b.first),
                     unique: a.unique && b.unique && a.first == b.first,
                 },
@@ -264,38 +242,33 @@ impl<'a> SchemaSlotIndex<'a> {
 /// Source positions for materialized reads, matching physical layout restoration.
 /// A repeated source cannot be inverted to a unique output position.
 pub fn cte_replay_slots(producer: &Schema, consumer: &Schema) -> Vec<Option<usize>> {
+    replay_slots(producer, consumer, false)
+}
+
+/// A physical reference may rename a fully bound producer's fields when
+/// assigning fresh IDs to every slot. Logical rewrites still require names
+/// to match before treating a fresh schema as a positional replay.
+pub fn physical_cte_replay_slots(producer: &Schema, consumer: &Schema) -> Vec<Option<usize>> {
+    replay_slots(producer, consumer, true)
+}
+
+fn replay_slots(producer: &Schema, consumer: &Schema, physical: bool) -> Vec<Option<usize>> {
     if producer == consumer {
         return (0..consumer.len()).map(Some).collect();
     }
+    let index = SchemaSlotIndex::new(producer);
+    let allow_aliases = physical && index.by_id.bound_count() == producer.len();
     if producer.len() == consumer.len()
         && producer.fields.iter().zip(&consumer.fields).all(|(p, c)| {
             c.column_id().is_bound()
-                && p.name == c.name
+                && (allow_aliases || p.name == c.name)
                 && p.data_type == c.data_type
                 && p.nullable == c.nullable
+                && index.first_by_id(c.column_id()).is_none()
         })
     {
-        let fresh = if producer.len() <= 16 {
-            consumer
-                .fields
-                .iter()
-                .all(|c| producer.index_of_id(c.column_id()).is_none())
-        } else {
-            let producer_ids: HashSet<_> = producer
-                .fields
-                .iter()
-                .filter_map(|f| f.id.bound())
-                .collect();
-            consumer
-                .fields
-                .iter()
-                .all(|c| !producer_ids.contains(&c.column_id()))
-        };
-        if fresh {
-            return (0..consumer.len()).map(Some).collect();
-        }
+        return (0..consumer.len()).map(Some).collect();
     }
-    let index = SchemaSlotIndex::new(producer);
     let mut slots = Vec::with_capacity(consumer.len());
     let mut first = vec![None; producer.len()];
     for field in &consumer.fields {

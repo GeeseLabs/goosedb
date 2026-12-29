@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -384,10 +385,53 @@ impl Field {
 /// Smaller schemas stay allocation-free in L1 cache.
 const SCHEMA_INDEX_THRESHOLD: usize = 16;
 
+/// Evaluation uses the first matching slot. A property proof also needs
+/// to know whether the reference identifies exactly one output.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnMatch {
+    pub first: usize,
+    pub unique: bool,
+}
+
+/// Bound IDs for repeated lookups on a single schema.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnIdIndex {
+    slots: HashMap<ColumnId, ColumnMatch>,
+    bound: usize,
+}
+
+impl ColumnIdIndex {
+    fn insert(&mut self, id: ColumnId, first: usize) {
+        if id.is_bound() {
+            self.bound += 1;
+            self.slots
+                .entry(id)
+                .and_modify(|slot| slot.unique = false)
+                .or_insert(ColumnMatch {
+                    first,
+                    unique: true,
+                });
+        }
+    }
+
+    pub fn get(&self, id: ColumnId) -> Option<ColumnMatch> {
+        self.slots.get(&id).copied()
+    }
+
+    /// Includes duplicate occurrences of a bound ID.
+    pub fn bound_count(&self) -> usize {
+        self.bound
+    }
+
+    fn has_duplicates(&self) -> bool {
+        self.bound != self.slots.len()
+    }
+}
+
 #[derive(Debug)]
 struct SchemaIndex {
     by_name: HashMap<Box<str>, usize>,
-    by_id: HashMap<ColumnId, usize>,
+    by_id: ColumnIdIndex,
     by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>>,
     has_dotted_names: bool,
 }
@@ -395,14 +439,15 @@ struct SchemaIndex {
 impl SchemaIndex {
     fn build(fields: &[Field]) -> Self {
         let mut by_name = HashMap::with_capacity(fields.len());
-        let mut by_id = HashMap::with_capacity(fields.len());
+        let mut by_id = ColumnIdIndex {
+            slots: HashMap::with_capacity(fields.len()),
+            bound: 0,
+        };
         let mut by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>> = HashMap::new();
         let mut has_dotted_names = false;
         for (i, field) in fields.iter().enumerate() {
             by_name.entry(field.name.as_str().into()).or_insert(i);
-            if field.id.is_bound() {
-                by_id.entry(field.id).or_insert(i);
-            }
+            by_id.insert(field.id, i);
             if let Some(q) = &field.qualifier {
                 by_qualified
                     .entry(q.as_str().into())
@@ -427,7 +472,7 @@ impl SchemaIndex {
     }
 
     fn index_of_id(&self, id: ColumnId) -> Option<usize> {
-        self.by_id.get(&id).copied()
+        self.by_id.get(id).map(|slot| slot.first)
     }
 
     fn index_of_qualified(&self, qualifier: &str, name: &str) -> Option<usize> {
@@ -635,6 +680,9 @@ impl Schema {
     pub fn required_indices(&self, required: &HashSet<ColumnId>) -> Vec<usize> {
         if let Some(index) = self.fields.get_index()
             && required.len() * 4 < self.fields.len()
+            // A sparse lookup of first matches covers all positions only
+            // when no bound ID occurs more than once.
+            && !index.by_id.has_duplicates()
         {
             let mut positions: Vec<usize> = required
                 .iter()
@@ -738,6 +786,36 @@ impl Schema {
             return index.index_of_id(id);
         }
         self.fields.iter().position(|f| f.id == id)
+    }
+
+    /// Reuse the schema's ID index for a batch of lookups. Narrow or
+    /// mutated schemas can build a temporary index without cloning fields.
+    pub fn column_id_index(&self) -> Cow<'_, ColumnIdIndex> {
+        if let Some(index) = self.fields.get_index() {
+            return Cow::Borrowed(&index.by_id);
+        }
+        let mut ids = ColumnIdIndex::default();
+        for (i, field) in self.fields.iter().enumerate() {
+            ids.insert(field.id, i);
+        }
+        Cow::Owned(ids)
+    }
+
+    /// Return the first matching position and whether it is unambiguous.
+    pub fn match_id(&self, id: ColumnId) -> Option<ColumnMatch> {
+        if let Some(index) = self.fields.get_index() {
+            return index.by_id.get(id);
+        }
+        let first = self.index_of_id(id)?;
+        let unique = self.fields[first + 1..].iter().all(|f| f.id != id);
+        Some(ColumnMatch { first, unique })
+    }
+
+    /// A physical property can follow a bound ID only when it identifies one slot.
+    /// Evaluation can still use the first match via [`Self::index_of_id`].
+    pub fn unique_index_of_id(&self, id: ColumnId) -> Option<usize> {
+        let slot = self.match_id(id)?;
+        slot.unique.then_some(slot.first)
     }
 
     /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other

@@ -2610,6 +2610,47 @@ fn negative_guard_literal_sensitive_date_add_blocks_const_substitution() {
 }
 
 #[test]
+fn indexed_pruning_preserves_all_positions_of_a_requested_id() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("ProjectionPruning");
+    for (name, unused) in [
+        ("positive_prune_unused_after_repeated_id", true),
+        ("negative_guard_keep_repeated_id", false),
+    ] {
+        // A wide schema selects the sparse ID lookup. Every occurrence of a
+        // requested ID must survive, just as it does for a narrow scan.
+        let key = Field::new("k", DataType::Int64, false).with_id(ColumnId(1));
+        let mut fields = vec![key.clone(); 16];
+        if unused {
+            fields.push(Field::new("unused", DataType::Int64, false).with_id(ColumnId(2)));
+        }
+        let scan = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Limit {
+                input: Box::new(scan),
+                skip: 0,
+                fetch: Some(5),
+            }),
+            exprs: vec![col_ref(&key)],
+            schema: Schema::new(vec![key]),
+        };
+        let result = Optimizer::with_rules(vec![Box::new(ProjectionPruning)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), unused);
+        let LogicalPlan::Project { input, .. } = &result.plan else {
+            panic!("expected the output projection");
+        };
+        assert_eq!(input.schema_ref().len(), 16);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
+}
+
+#[test]
 fn unused_sum_preserves_accumulation_errors() {
     let options = TraceOptions::default()
         .with_facts(true)
