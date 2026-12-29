@@ -168,11 +168,7 @@ impl StageDag {
                     Some(Definition::Shared(stage, source)) => {
                         let stage_idx = *stage;
                         let mut source = source.clone();
-                        if let Some(old_gate) = self.stages[stage_idx].gate_by
-                            && self.active_gate != Some(old_gate)
-                        {
-                            self.clear_gate_matching(stage_idx, old_gate);
-                        }
+                        self.clear_incompatible_gates(stage_idx);
                         inputs.data.push(stage_idx);
                         if let PhysicalPlan::ExchangeSource { schema, .. } = &mut source {
                             *schema = consumer_schema;
@@ -307,13 +303,14 @@ impl StageDag {
                     ) {
                         self.cut(left, inputs, keep, build)
                     } else {
-                        let left_part = if crate::planner::properties::delivered_distribution(left)
-                            == crate::planner::properties::Distribution::Single
-                        {
-                            Partitioning::Single
-                        } else {
-                            Partitioning::RoundRobin(build.workers)
-                        };
+                        let left_part =
+                            match crate::planner::properties::delivered_distribution(left) {
+                                crate::planner::properties::Distribution::Single => {
+                                    Partitioning::Single
+                                }
+                                _ => crate::planner::hash_partitioning(left)
+                                    .unwrap_or(Partitioning::RoundRobin(build.workers)),
+                            };
                         self.emit(
                             left,
                             inputs,
@@ -646,29 +643,37 @@ impl StageDag {
         check(plan, &self.definitions, &self.stages, &mut HashSet::new())
     }
 
-    fn clear_gate_matching(&mut self, stage_idx: usize, target_gate: usize) {
-        if self.stages[stage_idx].gate_by != Some(target_gate) {
+    fn clear_incompatible_gates(&mut self, stage_idx: usize) {
+        if !self.stages.iter().any(|s| s.gate_by.is_some()) {
             return;
         }
-        self.stages[stage_idx].gate_by = None;
-        let mut deps = self.stages[stage_idx].inputs.data.clone();
-        deps.extend(
-            self.stages[stage_idx]
-                .inputs
-                .filter_edges
-                .iter()
-                .map(|e| e.producer),
-        );
-        deps.extend(
-            self.stages[stage_idx]
-                .inputs
-                .composite_filter_edges
-                .iter()
-                .map(|e| e.producer),
-        );
-        deps.extend(self.stages[stage_idx].promote_from);
-        for dep in deps {
-            self.clear_gate_matching(dep, target_gate);
+        let root_gate = self.stages[stage_idx].gate_by;
+        let mut reachable = HashSet::new();
+        let mut stack = vec![stage_idx];
+        while let Some(idx) = stack.pop() {
+            if !reachable.insert(idx) {
+                continue;
+            }
+            let stage = &self.stages[idx];
+            stack.extend(stage.inputs.data.iter().copied());
+            stack.extend(stage.inputs.filter_edges.iter().map(|e| e.producer));
+            stack.extend(
+                stage
+                    .inputs
+                    .composite_filter_edges
+                    .iter()
+                    .map(|e| e.producer),
+            );
+            stack.extend(stage.promote_from);
+            stack.extend(stage.on_decline.as_ref().map(|a| a.build));
+        }
+        for idx in reachable.iter().copied() {
+            if let Some(gate) = self.stages[idx].gate_by
+                && self.active_gate != Some(gate)
+                && (!reachable.contains(&gate) || Some(gate) == root_gate)
+            {
+                self.stages[idx].gate_by = None;
+            }
         }
     }
 
@@ -1485,6 +1490,8 @@ fn detect_and_prepare_parallel_global_sort(
         || !matches!(stage.partitioning, Partitioning::Single)
         || stage.promote_from.is_some()
         || stage.on_decline.is_some()
+        || stage.gate_by.is_some()
+        || stage.is_gate
         || !stage.key_slots.is_empty()
         || !stage.composite_key_slots.is_empty()
         || stage.track_null_key

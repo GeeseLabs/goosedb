@@ -1155,3 +1155,301 @@ fn declined_filter_waits_only_for_a_smaller_opposite_scan() {
         assert_eq!(trace.dependencies[&14], [11, 13], "{context}");
     }
 }
+
+#[test]
+fn gated_empty_inline_preserves_consumer_column_ids_and_strict_layouts() {
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+
+    use crate::distributed::cluster::stage_layout::Layouts;
+
+    // 1. P1-2: Inlining a skipped gated EmptyRelation over a consumer-remapped ExchangeSource (e.g.
+    //    shared CTE consumer) must preserve the consumer's exact ColumnIds.
+    let prod_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let cons_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    assert_ne!(prod_field.id, cons_field.id);
+    let prod_schema = Schema::new(vec![prod_field]);
+    let cons_schema = Schema::new(vec![cons_field.clone()]);
+
+    let mut plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::ExchangeSource {
+            exchange_id: 42,
+            schema: cons_schema.clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        }),
+        exprs: vec![col_ref(&cons_field)],
+        schema: cons_schema.clone(),
+    };
+    let inputs = Inputs {
+        data: vec![0],
+        ..Default::default()
+    };
+    let outputs = vec![Output::Inline(
+        PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: prod_schema,
+        },
+        Vec::new(),
+    )];
+    let candidates = HashMap::from([(42u64, 0usize)]);
+    let catalog = HashMap::new();
+    inputs.prepare(&mut plan, &outputs, &candidates, &catalog);
+    match &plan {
+        PhysicalPlan::Project { input, .. } => match input.as_ref() {
+            PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema,
+            } => {
+                assert_eq!(schema.field(0).id, cons_field.id);
+            }
+            other => panic!("expected EmptyRelation, got {other:?}"),
+        },
+        other => panic!("expected Project, got {other:?}"),
+    }
+
+    // 2. P1-3: Skipped gated EmptyRelation satisfies Layouts::strict across: (a) Single-partitioned
+    //    gate feeding keyless LeftSemi + Sort / Final scalar HashAgg (b) Keyed HashJoin where left
+    //    is LeftSemi(EmptyRelation, Broadcast gate) and right is Hash-partitioned ExchangeSource
+    //    across 4 workers.
+    let state = StageExchanges::with_workers(&catalog, None, 4);
+    let layouts = Layouts::strict(None, 0);
+    let k_schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let gate_single_eid = 100u64;
+    let gate_bcast_eid = 101u64;
+    let sharded_right_eid = 102u64;
+    state.single.lock().insert(gate_single_eid);
+    state.replicated.lock().insert(gate_bcast_eid);
+    layouts.publish(
+        gate_single_eid,
+        &Partitioning::Single,
+        &PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: k_schema.clone(),
+        },
+    );
+    layouts.publish(
+        gate_bcast_eid,
+        &Partitioning::Broadcast,
+        &PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: k_schema.clone(),
+        },
+    );
+    layouts.publish(
+        sharded_right_eid,
+        &Partitioning::Hash(vec![col("k")], 4),
+        &PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: k_schema.clone(),
+        },
+    );
+
+    // (a) Single gate + skipped EmptyRelation -> HashAgg(Final, group=[]) must run on 1 worker
+    //     with zero layout repair error.
+    let mut single_gate_plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: k_schema.clone(),
+            }),
+            right: Box::new(PhysicalPlan::ExchangeSource {
+                exchange_id: gate_single_eid,
+                schema: k_schema.clone(),
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+            }),
+            on: vec![],
+            join_type: JoinType::LeftSemi,
+            filter: None,
+            null_equals_null: vec![],
+            output_projection: None,
+            schema: k_schema.clone(),
+            build_side: goose_exec::planner::BuildSide::Right,
+        }),
+        mode: HashAggMode::Final,
+        group_exprs: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![]),
+        default_groups: vec![],
+        default_key_positions: vec![],
+    };
+    let dist = layouts
+        .check_fragment(&mut single_gate_plan, 4, &state, &mut |_, _, _, _| {
+            panic!("unexpected repair")
+        })
+        .expect("Single gate + EmptyRelation must pass strict layouts");
+    assert_eq!(dist, crate::planner::properties::Distribution::Single);
+
+    // (b) Sharded keyed HashJoin consuming LeftSemi(EmptyRelation, Broadcast gate) on left and
+    //     Hash([k], 4) on right must pass strict layouts with zero repair.
+    let mut sharded_join_plan = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: k_schema.clone(),
+            }),
+            right: Box::new(PhysicalPlan::ExchangeSource {
+                exchange_id: gate_bcast_eid,
+                schema: k_schema.clone(),
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+            }),
+            on: vec![],
+            join_type: JoinType::LeftSemi,
+            filter: None,
+            null_equals_null: vec![],
+            output_projection: None,
+            schema: k_schema.clone(),
+            build_side: goose_exec::planner::BuildSide::Right,
+        }),
+        right: Box::new(PhysicalPlan::ExchangeSource {
+            exchange_id: sharded_right_eid,
+            schema: k_schema.clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        }),
+        on: vec![(col("k"), col("k"))],
+        join_type: JoinType::Inner,
+        filter: None,
+        null_equals_null: vec![false],
+        output_projection: None,
+        schema: k_schema.merge(&k_schema),
+        build_side: goose_exec::planner::BuildSide::Right,
+    };
+    layouts
+        .check_fragment(&mut sharded_join_plan, 4, &state, &mut |_, _, _, _| {
+            panic!("unexpected repair")
+        })
+        .expect("Empty LeftSemi joined with Hash-partitioned peer must pass strict layouts");
+}
+
+#[test]
+fn shared_cte_reuse_clears_outer_gate_across_inner_gate_and_on_decline() {
+    // Build a physical plan where:
+    // - Shared CTE 0 (`inner_base`) scans table `base`.
+    // - Shared CTE 1 (`mid`) performs a keyless LeftSemi(CteRef(0), inner_gate) so inside `mid`,
+    //   `inner_gate` is an inner gate (`G_inner`).
+    // - First consumer wraps `CteRef(1)` inside an outer keyless LeftSemi(..., outer_gate)
+    //   (`G_outer`). At first compilation: `outer_gate` gates `mid` AND `G_inner`, while `G_inner`
+    //   gates `inner_base`.
+    // - Second consumer (un-gated sibling of a Union) references `CteRef(1)` directly outside
+    //   `G_outer`.
+    // After `StageDag::compile_tcp`, NO stage reachable from the un-gated `CteRef(1)` may retain
+    // `gate_by == Some(G_outer)` (neither `mid`, nor `G_inner`, nor `inner_base`).
+    let base = PlannedTable::new("base", 10_000, &[("k", Some(1_000), Some(1_000.0))]);
+    let g_outer = PlannedTable::new("g_outer", 1, &[("k", Some(1), Some(1.0))]);
+    let g_inner = PlannedTable::new("g_inner", 1, &[("k", Some(1), Some(1.0))]);
+    let k_schema = base.schema().clone();
+
+    let base_scan = base.scan();
+    let g_outer_scan = g_outer.scan();
+    let g_inner_scan = g_inner.scan();
+
+    let catalog: HashMap<String, Arc<dyn TableSource>> = [base, g_outer, g_inner]
+        .into_iter()
+        .map(|t| (t.name.to_owned(), Arc::new(t) as Arc<dyn TableSource>))
+        .collect();
+
+    let cte0_def = goose_exec::planner::PhysicalCteDef {
+        id: 0,
+        plan: PhysicalPlan::Exchange {
+            input: Box::new(base_scan),
+            partitioning: Partitioning::RoundRobin(4),
+        },
+    };
+    let cte1_def = goose_exec::planner::PhysicalCteDef {
+        id: 1,
+        plan: PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::CteRef {
+                id: 0,
+                schema: k_schema.clone(),
+                partitioning: None,
+            }),
+            right: Box::new(PhysicalPlan::Exchange {
+                input: Box::new(g_inner_scan),
+                partitioning: Partitioning::Broadcast,
+            }),
+            on: vec![],
+            join_type: JoinType::LeftSemi,
+            filter: None,
+            null_equals_null: vec![],
+            output_projection: None,
+            schema: k_schema.clone(),
+            build_side: goose_exec::planner::BuildSide::Right,
+        },
+    };
+
+    let gated_branch = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::CteRef {
+            id: 1,
+            schema: k_schema.clone(),
+            partitioning: None,
+        }),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(g_outer_scan),
+            partitioning: Partitioning::Broadcast,
+        }),
+        on: vec![],
+        join_type: JoinType::LeftSemi,
+        filter: None,
+        null_equals_null: vec![],
+        output_projection: None,
+        schema: k_schema.clone(),
+        build_side: goose_exec::planner::BuildSide::Right,
+    };
+    let ungated_branch = PhysicalPlan::CteRef {
+        id: 1,
+        schema: k_schema.clone(),
+        partitioning: None,
+    };
+    let mut plan = PhysicalPlan::WithCtes {
+        ctes: vec![cte0_def, cte1_def],
+        body: Box::new(PhysicalPlan::Union {
+            inputs: vec![gated_branch, ungated_branch],
+            schema: k_schema.clone(),
+        }),
+    };
+
+    let addrs: Vec<String> = (0..4).map(|i| format!("127.0.0.1:{}", 9100 + i)).collect();
+    let config = ExecutionConfig::default();
+    let (graph, _) = with_test_tcp_env(
+        &addrs,
+        &config,
+        &catalog,
+        HashMap::new(),
+        false,
+        None,
+        |env| StageDag::compile_tcp(&mut plan, env),
+    )
+    .0
+    .unwrap();
+
+    let g_outer_idx = graph
+        .stages
+        .iter()
+        .position(|s| scans(&s.plan, "g_outer"))
+        .expect("g_outer stage");
+    let g_inner_idx = graph
+        .stages
+        .iter()
+        .position(|s| scans(&s.plan, "g_inner"))
+        .expect("g_inner stage");
+    let base_idx = graph
+        .stages
+        .iter()
+        .position(|s| scans(&s.plan, "base"))
+        .expect("base stage");
+
+    // `g_inner` and `base` are both reachable from the un-gated branch of the Union, so neither
+    // may remain gated by `g_outer`. `base` may still keep its internal gate `g_inner`.
+    assert_ne!(graph.stages[g_inner_idx].gate_by, Some(g_outer_idx));
+    assert_ne!(graph.stages[base_idx].gate_by, Some(g_outer_idx));
+    for (idx, stage) in graph.stages.iter().enumerate() {
+        assert_ne!(
+            stage.gate_by,
+            Some(g_outer_idx),
+            "stage {idx} leaked stale outer gate {g_outer_idx} despite un-gated CTE reuse"
+        );
+    }
+}

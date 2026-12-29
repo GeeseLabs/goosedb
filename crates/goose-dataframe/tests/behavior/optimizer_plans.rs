@@ -1083,3 +1083,184 @@ fn randomized_uncorrelated_scalar_guard_matches_strict_3vl_oracle() {
         }
     }
 }
+
+#[test]
+fn nested_lazy_scalar_rejects_fallible_wrappers_when_outer_is_empty() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+
+    // All 6 queries have a 2-table outer join (`a, b WHERE a.k = b.k`) so
+    // `try_lift_with_non_cross_guard` invokes `collect_nested_lazy_scalars`. Each subquery
+    // wraps a nested uncorrelated scalar subquery in an expression that would falsely fold to a
+    // harmless constant if scrubbed with `NULL` instead of an opaque `OuterColumn`.
+    let cases: [(&str, &str); 6] = [
+        (
+            "IN div-by-zero wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = 1 / (SELECT x FROM s_zero))",
+        ),
+        (
+            "EXISTS bad-cast wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM d WHERE d.v = CAST((SELECT txt FROM s_bad) AS INT))",
+        ),
+        (
+            "IN checked-add overflow wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = (SELECT x FROM s_max) + CAST(1 AS INT))",
+        ),
+        (
+            "EXISTS IS-NOT-NULL short-circuit wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND EXISTS (SELECT 1 FROM d WHERE ((SELECT x FROM s_one) IS NOT NULL) AND (1 / 0 = 1))",
+        ),
+        (
+            "IN CASE-IS-NULL short-circuit wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND a.k IN (SELECT d.k FROM d WHERE d.v = CASE WHEN (SELECT x FROM s_one) IS NULL THEN 1 ELSE 1 / 0 END)",
+        ),
+        (
+            "NOT EXISTS div-by-zero wrapper",
+            "SELECT a.k FROM a, b WHERE a.k = b.k AND NOT EXISTS (SELECT 1 FROM d WHERE d.v = 1 / (SELECT x FROM s_zero))",
+        ),
+    ];
+
+    // Test three outer states:
+    // - `0`: empty table `a`, non-empty `b` -> 0 rows, 0 error
+    // - `1`: non-empty `a=(1)`, `b=(2)` (disjoint join -> all-FALSE) -> 0 rows, 0 error
+    // - `2`: matching `a=(1)`, `b=(1)` -> MUST raise runtime error
+    for workers in [1usize, 4usize] {
+        for mode in [0u8, 1u8, 2u8] {
+            let cfg = if workers == 1 {
+                ExecutionConfig::default()
+            } else {
+                ExecutionConfig::default().with_execution_mode(
+                    ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    },
+                )
+            };
+            let mut ctx = SessionContext::with_config(cfg);
+            ctx.execute_etl_sql("CREATE TEMP TABLE a (k INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE b (k INT)").unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE d (k INT, v INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_zero (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_bad (txt VARCHAR)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_max (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("CREATE TEMP TABLE s_one (x INT)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO d VALUES (1, 1), (2, 2)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_zero VALUES (0)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_bad VALUES ('not-an-int')")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_max VALUES (2147483647)")
+                .unwrap();
+            ctx.execute_etl_sql("INSERT INTO s_one VALUES (1)").unwrap();
+            match mode {
+                0 => {
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (1)").unwrap();
+                }
+                1 => {
+                    ctx.execute_etl_sql("INSERT INTO a VALUES (1)").unwrap();
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (2)").unwrap();
+                }
+                _ => {
+                    ctx.execute_etl_sql("INSERT INTO a VALUES (1)").unwrap();
+                    ctx.execute_etl_sql("INSERT INTO b VALUES (1)").unwrap();
+                }
+            }
+
+            for (name, sql) in cases {
+                let res = ctx.execute_etl_sql(sql);
+                if mode < 2 {
+                    let SqlOutput::Rows { batches, .. } = res.unwrap_or_else(|e| {
+                        let explain = ctx.execute_etl_sql(&format!("EXPLAIN {sql}")).ok();
+                        panic!(
+                            "empty/disjoint outer (mode={mode}) must NOT error for {name} (workers={workers}): {e}\nEXPLAIN={explain:?}"
+                        )
+                    }) else {
+                        panic!("expected rows for {name}");
+                    };
+                    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+                    assert_eq!(total_rows, 0, "{name} mode={mode} workers={workers}");
+                } else {
+                    assert!(
+                        res.is_err(),
+                        "matching outer MUST error for {name} (workers={workers}), got {res:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distributed_shared_cte_reused_across_empty_gate_and_ungated_branch_preserves_rows() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionMode;
+    use goose_ir::ScalarValue;
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let mut ctx = SessionContext::with_config(cfg);
+    ctx.execute_etl_sql("CREATE TEMP TABLE fact (k INT, v INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE gate_dim (k INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE dim_sel (m INT)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO fact VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO gate_dim VALUES (99)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO dim_sel VALUES (1)")
+        .unwrap();
+
+    // Shared CTE `c` is consumed both behind an empty uncorrelated scalar gate AND in an
+    // un-gated sibling branch, plus a global scalar aggregate over an empty-gated query.
+    let sql_union = "\
+        WITH c AS (SELECT k, SUM(v) AS sv FROM fact GROUP BY k) \
+        SELECT k, sv FROM c WHERE k = (SELECT m FROM dim_sel WHERE m = 999) \
+        UNION ALL \
+        SELECT k, sv FROM c \
+        ORDER BY k";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql_union).unwrap() else {
+        panic!("expected rows");
+    };
+    let rows: Vec<(i32, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| {
+                let row = c.get_row(r);
+                let ScalarValue::Int32(k) = row[0] else {
+                    panic!("expected Int32");
+                };
+                let ScalarValue::Int64(sv) = row[1] else {
+                    panic!("expected Int64");
+                };
+                (k, sv)
+            })
+        })
+        .collect();
+    assert_eq!(rows, vec![(1, 10), (2, 20), (3, 30), (4, 40)]);
+
+    // Global scalar aggregate over an empty-gated query must produce exactly 1 row `(0)` on
+    // workers=4 (never 4 duplicated rows).
+    let sql_count = "SELECT COUNT(*) FROM fact WHERE k = (SELECT m FROM dim_sel WHERE m = 999)";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql_count).unwrap() else {
+        panic!("expected rows");
+    };
+    let counts: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| match c.get_row(r).remove(0) {
+                ScalarValue::Int64(n) => n,
+                other => panic!("unexpected scalar: {other:?}"),
+            })
+        })
+        .collect();
+    assert_eq!(counts, vec![0]);
+}

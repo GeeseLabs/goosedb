@@ -177,7 +177,7 @@ pub enum Output {
 }
 
 impl Inputs {
-    fn prepare(
+    pub fn prepare(
         &self,
         plan: &mut PhysicalPlan,
         outputs: &[Output],
@@ -231,11 +231,25 @@ impl Inputs {
                     }
                     *ordinal += 1;
                 }
-                PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+                PhysicalPlan::ExchangeSource {
+                    exchange_id,
+                    schema,
+                    ..
+                } => {
                     if let Some(Output::Inline(fragment, inline_blooms)) =
                         ctx.candidates.get(exchange_id).map(|&i| &ctx.outputs[i])
                     {
-                        *p = fragment.clone();
+                        let mut inlined = fragment.clone();
+                        // Preserve consumer-remapped ColumnIds (e.g. shared `CteRef` consumers)
+                        // when replacing an ExchangeSource with a skipped gated EmptyRelation.
+                        if let PhysicalPlan::EmptyRelation {
+                            schema: empty_schema,
+                            ..
+                        } = &mut inlined
+                        {
+                            *empty_schema = schema.clone();
+                        }
+                        *p = inlined;
                         blooms.extend(inline_blooms.iter().cloned());
                     }
                 }

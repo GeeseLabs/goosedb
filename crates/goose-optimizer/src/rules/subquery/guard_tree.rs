@@ -625,7 +625,15 @@ fn collect_nested_lazy_scalars(
                 Expr::ScalarSubquery(sub) => {
                     if is_guaranteed_single_row(sub) && plan_is_infallible_subquery_mut(sub, scope)
                     {
-                        return Ok(Transformed::no(node));
+                        let out_dt = sub.schema().field(0).data_type.clone();
+                        return Ok(Transformed::yes(Expr::OuterColumn {
+                            id: goose_ir::next_column_id(),
+                            qualifier: None,
+                            name: "__lazy_scalar_probe".to_string(),
+                            data_type: out_dt,
+                            nullable: true,
+                            depth: 1,
+                        }));
                     }
                     if has_parent_reference(sub) {
                         *ok = false;
@@ -637,21 +645,22 @@ fn collect_nested_lazy_scalars(
                     };
                     let out_dt = sub.schema().field(0).data_type.clone();
                     collected.push(((**sub).clone(), kind));
-                    Ok(Transformed::yes(lit(ScalarValue::Null(out_dt))))
+                    // Replace with an opaque outer column of the subquery's exact type (never a
+                    // `NULL` literal) so `ConstantFolding` inside `expr_is_infallible_folded`
+                    // cannot fold enclosing fallible operations (`1 / sub`, `CAST(sub AS INT)`,
+                    // `sub + 1`, `CASE WHEN sub IS NULL THEN 1 ELSE 1/0 END`) into constants.
+                    Ok(Transformed::yes(Expr::OuterColumn {
+                        id: goose_ir::next_column_id(),
+                        qualifier: None,
+                        name: "__lazy_scalar_probe".to_string(),
+                        data_type: out_dt,
+                        nullable: true,
+                        depth: 1,
+                    }))
                 }
-                Expr::InSubquery { subquery, .. } => {
-                    if has_parent_reference(subquery) {
-                        return Ok(Transformed::no(node));
-                    }
-                    **subquery = scrub_plan(subquery.take(), scope, collected, ok);
-                    Ok(Transformed::yes(node))
-                }
-                Expr::Exists { subquery, .. } => {
-                    if has_parent_reference(subquery) {
-                        return Ok(Transformed::no(node));
-                    }
-                    **subquery = scrub_plan(subquery.take(), scope, collected, ok);
-                    Ok(Transformed::yes(node))
+                Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                    *ok = false;
+                    Ok(Transformed::no(node))
                 }
                 _ => Ok(Transformed::no(node)),
             }
