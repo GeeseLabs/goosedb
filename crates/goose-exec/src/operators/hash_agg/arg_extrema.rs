@@ -647,7 +647,7 @@ fn rank_cluster(
 /// window by window into buffers that [`arg_scratch_bytes`] accounts for.
 fn update_arg_extrema(
     cols: &mut [TypedAccCol],
-    inputs: &mut Vec<ArgInput<'_>>,
+    mut inputs: Vec<ArgInput<'_>>,
     batch: BatchRows<'_>,
 ) {
     if inputs.is_empty() || batch.n == 0 {
@@ -660,7 +660,7 @@ fn update_arg_extrema(
     let Some(gids) = batch.gids else {
         #[cfg(feature = "test-utils")]
         arg_stats::record(|s| s.scratch_bytes = s.scratch_bytes.max(inputs_bytes as u64));
-        for members in clusters(inputs) {
+        for members in clusters(&inputs) {
             rank_cluster(cols, &inputs[members], batch, 0..batch.n, None, &mut [None]);
         }
         return;
@@ -688,7 +688,7 @@ fn update_arg_extrema(
             }
             continue;
         }
-        for members in clusters(inputs) {
+        for members in clusters(&inputs) {
             best.clear();
             best.resize(groups.width, None);
             let members = &inputs[members];
@@ -966,7 +966,7 @@ pub fn update_with(
             }
         }
     }
-    update_arg_extrema(&mut accs.cols, &mut arg_inputs, BatchRows { n, gids, rows });
+    update_arg_extrema(&mut accs.cols, arg_inputs, BatchRows { n, gids, rows });
 }
 
 /// Combining a whole batch must not hide saturation of an intermediate prefix,

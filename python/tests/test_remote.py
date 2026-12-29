@@ -407,7 +407,7 @@ class RemoteTest(unittest.TestCase):
         try:
             import pandas as pd
             import polars as pl
-            import pyarrow
+            import pyarrow  # noqa: F401 -- availability probe
         except ImportError:
             self.skipTest("requires pandas, polars and pyarrow")
         with self.connect() as db:
@@ -418,7 +418,7 @@ class RemoteTest(unittest.TestCase):
     def test_remote_nullable_pandas_integers(self):
         try:
             import pandas as pd
-            import pyarrow
+            import pyarrow  # noqa: F401 -- availability probe
         except ImportError:
             self.skipTest("pandas and PyArrow are optional")
         with self.connect() as db:

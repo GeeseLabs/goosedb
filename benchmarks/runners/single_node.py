@@ -26,7 +26,6 @@ Enforces the Zero-Tuning Fair Contract:
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import gzip
 import json
 import os
@@ -57,7 +56,6 @@ from benchmarks.profiles.cache import evict_and_verify_cold, list_data_files
 from benchmarks.profiles.metrics import (
     compute_suite_scorecard,
     load_profiles_config,
-    percentile,
     render_scorecard_markdown,
 )
 from benchmarks.profiles.telemetry import (

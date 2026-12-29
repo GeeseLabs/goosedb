@@ -13,7 +13,6 @@
 # limitations under the License.
 
 """Embedded job lifecycle tests that drive a synthetic Arrow stream, without the native library."""
-import ctypes as C
 import gc
 import os
 import sys

@@ -33,6 +33,7 @@ env:
   CARGO_PROFILE_TEST_OPT_LEVEL: "1"
   CARGO_PROFILE_TEST_STRIP: symbols
   UV_VERSION: "0.13.13"
+  RUFF_VERSION: "0.17.8"
   RUST_TOOLCHAIN: "1.100.1"
   CI_FORGE_VERSION: "v0.2.4"
 
@@ -123,15 +124,21 @@ jobs:
   check:
     needs: changes
     runs-on: ubuntu-24.04
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check test tolerances
         run: |
           python3 scripts/check-test-tolerances.py
           python3 -m unittest scripts/test_bump_version.py scripts/test_ci_failures.py scripts/test_check_test_tolerances.py scripts/bench/test_check.py scripts/bench/test_microbench_report.py benchmarks/ops_funcs/test_ops_funcs.py benchmarks/tests/test_benchmarks.py
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Lint Python
+        run: uvx ruff@${{ env.RUFF_VERSION }} check python scripts benchmarks
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "$GITHUB_ENV"
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: rustup toolchain install nightly --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -143,6 +150,7 @@ jobs:
       - name: Lint the documentation change
         if: ${{ needs.changes.outputs.code != 'true' }}
         run: |
+          taplo format --check
           typos
           hawkeye check
           cargo x policy

@@ -208,7 +208,7 @@ class LocalFlockTest(unittest.TestCase):
             self.assertEqual(pool.describe().state, "Closed")
 
     def test_job_to_local_transfers_bounded_results_explicitly(self):
-        with LocalFlock("analytics", binary=self.binary) as pool:
+        with LocalFlock("analytics", binary=self.binary):
             with pygoose.connect(flock="analytics", read_only=True) as remote, pygoose.connect() as local:
                 local.sql("CREATE TEMP TABLE labels AS SELECT 1 AS k, 'alpha' AS label UNION ALL SELECT 2, 'beta'")
                 job = remote.submit("SELECT x AS k, x * 10 AS v FROM range(1, 4) t(x) ORDER BY x")

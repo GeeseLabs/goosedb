@@ -249,11 +249,11 @@ def _column_values(field, child, positions):
             slab = C.string_at(data + first, last - first) if last > first else b""
             decode = _bytes_decoder(field)
             values = []
-            for index, (left, right) in enumerate(pairwise(offsets)):
+            for position, (left, right) in enumerate(pairwise(offsets)):
                 if right < left or right > last:
                     raise GooseError("Invalid Arrow byte offsets")
                 values.append(decode(slab[left - first:right - first])
-                              if valid is None or valid[index] else None)
+                              if valid is None or valid[position] else None)
             return values
     if field.format.startswith("d:"):
         # Read signed decimal128 coefficients without a ctypes call per cell.

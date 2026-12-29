@@ -2,7 +2,7 @@
 
 goose runs SQL over open table and file formats on local disks and object storage. Query changes should preserve results across local and distributed execution and account for bytes read, peak memory, and intermediate rows.
 
-goose targets **Rust 1.98.0 (MSRV)** on edition `2024` with `unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`. Linting runs stable Clippy (with `clippy.toml` disallowed primitives), nightly `rustfmt`, `taplo`, `typos`, `hawkeye`, `cargo-deny`, and workspace dependency/source policy checks (`xtask/src/policy.rs`).
+goose targets **Rust 1.98.0 (MSRV)** on edition `2024` with `unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`. Linting runs Clippy (with `clippy.toml` disallowed primitives) on all targets with all features and on libraries and binaries with default features, nightly `rustfmt`, `taplo`, `typos`, `hawkeye`, `cargo-deny`, and workspace dependency/source policy checks (`xtask/src/policy.rs`).
 
 ## Workspace
 
@@ -25,6 +25,7 @@ Run all workspace checks before opening a pull request (CI runs these alongside 
 cargo x policy
 cargo x check
 cargo x lint
+uvx ruff@0.17.8 check python scripts benchmarks
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 RUSTFLAGS="-D warnings" cargo x test
 RUSTUP_TOOLCHAIN=1.98.0 RUSTFLAGS="-D warnings" cargo x check
@@ -36,7 +37,7 @@ The Windows MSVC job runs `cargo x test --layer unit --no-fail-fast` so a failin
 
 The macOS CI runner keeps all three test layers on one disk. To reproduce its smaller test binaries locally, set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_PROFILE_TEST_STRIP=symbols` before running the tests. Debug assertions remain enabled.
 
-Pull requests that only change `docs/` (or `scripts/bench/export_site_json.py`) skip the engine gates in CI. They still run `typos`, `hawkeye check`, `cargo x policy` and the documentation site build, and every gate job still reports so required checks are satisfied. Pushes to `main` always run the full suite.
+Pull requests that only change `docs/` (or `scripts/bench/export_site_json.py`) skip the engine gates in CI. They still run Ruff, `taplo format --check`, `typos`, `hawkeye check`, `cargo x policy` and the documentation site build, and every gate job still reports so required checks are satisfied. Pushes to `main` always run the full suite.
 
 Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and update Apache-2.0 headers, then re-run `cargo x lint`. When editing the embedded Web Console under `console/`, run `npm --prefix console run build` to regenerate the committed offline bundle at `crates/goose-control/assets/console.html` (Rust builds and Docker images do not require Node.js).
 
