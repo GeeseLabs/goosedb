@@ -454,7 +454,7 @@ fn inline_terminal_keeps_wide_table_cells_aligned() {
             r#"
 import fcntl, os, pty, re, struct, sys, termios
 sys.path.insert(0, sys.argv[1])
-from repl_terminal import wait_for, strip_ansi
+from repl_terminal import decode_utf8_prefix, strip_ansi, wait_for
 
 pid, fd = pty.fork()
 if pid == 0:
@@ -466,7 +466,8 @@ try:
     start = len(data)
     os.write(fd, "SELECT '北京市' AS city UNION ALL SELECT 'London';\r".encode())
     wait_for(fd, b"2 rows", data, start, plain=True)
-    screen = strip_ansi(bytes(data[start:])).decode()
+    wait_for(fd, b"^S export", data, start, plain=True)
+    screen = decode_utf8_prefix(strip_ansi(bytes(data[start:])))
     city = re.search(r"│ 北京市( +)│", screen)
     assert city and f"│ London{city[1]}│" in screen, screen
 finally:

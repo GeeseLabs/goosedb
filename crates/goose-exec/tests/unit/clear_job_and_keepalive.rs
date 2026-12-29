@@ -353,15 +353,21 @@ fn shuffle_partition_store_replay_waits_for_inflight_owned_span_release() {
         .unwrap();
     let c0 = Arc::new(vec![0xAAu8; 16 * 1024]);
     let c1 = Arc::new(vec![0xBBu8; 16 * 1024]);
-    writer.append_wire(0, Arc::clone(&c0)).unwrap();
-    writer.append_wire(1, Arc::clone(&c1)).unwrap();
+    let sync_spilled = writer.append_wire(0, Arc::clone(&c0)).unwrap()
+        + writer.append_wire(1, Arc::clone(&c1)).unwrap();
+    let evicted = store
+        .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
+        .unwrap();
+    let (table, async_spilled, _) = writer.seal_with_async_stats().unwrap();
     assert!(
-        store
-            .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
-            .unwrap()
-            > 0
+        sync_spilled + evicted + async_spilled > 0,
+        "expected writer chunks to be spilled (sync={sync_spilled}, evicted={evicted}, async={async_spilled})"
     );
-    let table = writer.seal().unwrap();
+    assert_eq!(
+        pool.reserved_bytes(),
+        0,
+        "all hot shuffle memory must be released once writer spills and seals"
+    );
 
     // Pin 40 KiB of the 64 KiB pool so only one 16 KiB `OwnedSpan` fits in the remaining 24 KiB.
     let mut pinned = MemoryReservation::new(Some(Arc::clone(&pool)), "PinnedPoolHeadroom");
@@ -436,15 +442,25 @@ fn shuffle_partition_store_replay_waits_for_inflight_owned_span_release() {
         .unwrap();
     let big = Arc::new(vec![0xCCu8; 16 * 1024]);
     let small = Arc::new(vec![0xDDu8; 4 * 1024]);
-    writer_b.append_wire(0, Arc::clone(&big)).unwrap();
-    writer_b.append_wire(1, Arc::clone(&small)).unwrap();
+    // With 40 KiB (62.5%) pinned in the 64 KiB pool, appending 16 KiB raises usage to 87.5%
+    // (>= 65% reservoir high watermark), so background auto-spill may drain chunks before
+    // `evict_hot` runs. Count synchronous, evicted, and async-drained spill bytes together and
+    // assert spilled state is settled after `seal_with_async_stats()`.
+    let sync_spilled_b = writer_b.append_wire(0, Arc::clone(&big)).unwrap()
+        + writer_b.append_wire(1, Arc::clone(&small)).unwrap();
+    let evicted_b = store
+        .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
+        .unwrap();
+    let (table_b, async_spilled_b, _) = writer_b.seal_with_async_stats().unwrap();
     assert!(
-        store
-            .evict_hot(job_id, 64 * 1024, spill.as_ref(), &cancelled)
-            .unwrap()
-            > 0
+        sync_spilled_b + evicted_b + async_spilled_b > 0,
+        "expected writer_b chunks to be spilled (sync={sync_spilled_b}, evicted={evicted_b}, async={async_spilled_b})"
     );
-    let table_b = writer_b.seal().unwrap();
+    assert_eq!(
+        pool.reserved_bytes(),
+        40 * 1024,
+        "only pinned headroom should remain once writer_b spills and seals"
+    );
 
     // Hold one 16 KiB `OwnedSpan` blocking `big`, while churning 25 small 4 KiB `OwnedSpan`s
     // in the remaining 8 KiB headroom to advance `epoch` 25+ times before dropping the blocker.

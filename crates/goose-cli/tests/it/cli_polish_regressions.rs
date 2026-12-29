@@ -15,8 +15,9 @@
 //! Consolidated end-to-end integration tests for CLI/REPL/TUI polish contracts:
 //! 1. Non-empty SVG profile export (`--perf-out` local/multi-stmt/remote & `.perf export`) with
 //!    strict XML escaping.
-//! 2. Zero open-pipe `stdin` hang on `goose ./dir` and `goose ./file.parquet`, and skipping
-//!    internal `_catalog` / `_gooseflow` directories in inventory scans.
+//! 2. Zero open-pipe `stdin` hang on `goose ./file.parquet` and TTY-stdout `goose ./dir`,
+//!    deterministic EOF / slow-pipe handling for non-TTY or explicit `--format` `goose ./dir`, and
+//!    skipping internal `_catalog` / `_gooseflow` directories in inventory scans.
 //! 3. Backslash shortcuts (`\h`, `\dn`, `\dv`, `\c`), bare `.connect` / `\c` parity, and bare `?`
 //!    AI usage/setup hint.
 //! 4. Ad-hoc `-C http://...` URL persistence in `recent_jobs.jsonl` for `--detach --tag` (`@<tag>`
@@ -114,13 +115,16 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         String::from_utf8_lossy(&gen_pq.stderr)
     );
 
-    // 2. Open-pipe stdin (write end kept open in parent -> zero EOF!) on `goose ./lake_dir`, `goose
-    //    sql ./lake_dir`, `goose ./lake_dir/sales.parquet`, and internal-only CAS dir.
+    // 2. Closed empty pipe (EOF) on non-TTY / explicit `--format` `goose ./lake_dir`, `goose sql
+    //    ./lake_dir`, and internal-only CAS dir resolves cleanly, while file preview (`goose
+    //    ./lake_dir/sales.parquet`) never reads or blocks on an open unclosed stdin pipe. Open-pipe
+    //    stdin with TTY stdout on directory targets is covered in the PTY test below.
     for dir_args in [
         &["./lake_dir", "--format", "jsonl"][..],
         &["sql", "./lake_dir", "--format", "jsonl"][..],
     ] {
-        let (stdin_read, _keep_write_open) = std::io::pipe().unwrap();
+        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
+        drop(stdin_write);
         let out = goose(root)
             .args(dir_args)
             .stdin(Stdio::from(stdin_read))
@@ -167,14 +171,15 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
     assert_eq!(file_rows.len(), 5);
     assert_eq!(file_rows[0], json!({"id": 1, "label": "row_1"}));
 
-    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and never hangs on
-    // open stdin pipe.
+    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and reports the
+    // missing-SQL diagnostic on empty EOF stdin.
     let cas_only = root.join("cas_only");
     fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
     fs::create_dir_all(cas_only.join("_gooseflow")).unwrap();
     fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
     fs::write(cas_only.join("_gooseflow/run.json"), "{}").unwrap();
-    let (cas_stdin_read, _keep_cas_write_open) = std::io::pipe().unwrap();
+    let (cas_stdin_read, cas_stdin_write) = std::io::pipe().unwrap();
+    drop(cas_stdin_write);
     let cas_out = goose(root)
         .args(["./cas_only"])
         .stdin(Stdio::from(cas_stdin_read))
@@ -551,6 +556,9 @@ fn pty_interactive_tui_and_dumb_repl_exit_zero_after_recovered_sql_errors_and_op
     let root = &home.0;
     let csv = root.join("tiny.csv");
     fs::write(&csv, "id,name\n1,goose\n").unwrap();
+    let cas_only = root.join("cas_only");
+    fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
+    fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
 
     let driver = root.join("pty_exit_and_pipe_check.py");
     fs::write(
@@ -611,11 +619,15 @@ def wait_exit(child, fd, buf, timeout=15):
             return os.waitstatus_to_exitcode(status)
     raise AssertionError("child process did not exit within timeout")
 
-binary, csv_path, dir_path = sys.argv[1], sys.argv[2], sys.argv[3]
+binary, csv_path, dir_path, cas_dir_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
-# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv` and `goose ./dir`) must
-#    never block waiting for stdin bytes/EOF.
-for target in [csv_path, dir_path]:
+# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv`, `goose ./dir`, and
+#    `goose ./cas_only`) must never block waiting for stdin bytes/EOF.
+for target, expect_ok, marker in [
+    (csv_path, True, b"goose"),
+    (dir_path, True, b"tiny.csv"),
+    (cas_dir_path, False, b"A catalog directory needs SQL input."),
+]:
     master_fd, slave_fd = pty.openpty()
     proc = subprocess.Popen(
         [binary, target],
@@ -648,14 +660,18 @@ for target in [csv_path, dir_path]:
                         break
                     out.extend(chunk)
                 break
-        assert rc == 0, f"{target} exited {rc}: {out!r}"
-        assert b"tiny.csv" in out or b"goose" in out, f"missing preview output for {target}: {out!r}"
+        if expect_ok:
+            assert rc == 0, f"{target} exited {rc}: {out!r}"
+        else:
+            assert rc is not None and rc != 0, f"{target} unexpectedly exited {rc}: {out!r}"
+        assert marker in out, f"missing {marker!r} for {target}: {out!r}"
     finally:
         proc.stdin.close()
         os.close(master_fd)
 
-# 1b. Delayed concurrent pipe writer (`cat script.sql | goose ./dir` arriving ~15 ms after spawn)
-#     wakes the bounded poll and executes piped SQL rather than dumping file inventory.
+# 1b. Slow upstream pipe writers (> 50 ms probe budget) deterministically block for SQL when
+#     stdout is non-TTY OR when `--format` is explicitly set (even on a TTY stdout), while a
+#     closed empty pipe still renders the directory inventory cleanly.
 delayed_proc = subprocess.Popen(
     [binary, dir_path, "--format", "jsonl"],
     stdin=subprocess.PIPE,
@@ -663,10 +679,77 @@ delayed_proc = subprocess.Popen(
     stderr=subprocess.PIPE,
     close_fds=True,
 )
-time.sleep(0.015)
+time.sleep(0.12)
 delayed_out, delayed_err = delayed_proc.communicate(b"SELECT COUNT(*) AS n FROM tiny;\n", timeout=10)
 assert delayed_proc.returncode == 0, f"delayed writer failed ({delayed_proc.returncode}): {delayed_err!r}"
 assert delayed_out.strip() == b'{"n":1}', f"expected piped SQL output, got: {delayed_out!r}"
+
+# Non-TTY stdout without explicit `--format` also blocks past 50 ms for slow upstream SQL.
+delayed_pipe = subprocess.Popen(
+    [binary, dir_path],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+time.sleep(0.12)
+pipe_out, pipe_err = delayed_pipe.communicate(b"SELECT 919 AS slow_pipe_val;\n", timeout=10)
+assert delayed_pipe.returncode == 0, f"delayed non-TTY pipe failed ({delayed_pipe.returncode}): {pipe_err!r}"
+assert b"919" in pipe_out, f"expected piped SQL result, got: {pipe_out!r}"
+
+# TTY stdout with explicit `--format jsonl` also blocks past 50 ms for slow upstream SQL.
+master_fd, slave_fd = pty.openpty()
+delayed_tty = subprocess.Popen(
+    [binary, dir_path, "--format", "jsonl"],
+    stdin=subprocess.PIPE,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    close_fds=True,
+)
+os.close(slave_fd)
+tty_out = bytearray()
+try:
+    time.sleep(0.12)
+    delayed_tty.stdin.write(b"SELECT COUNT(*) AS n FROM tiny;\n")
+    delayed_tty.stdin.close()
+    deadline = time.monotonic() + 10
+    rc = None
+    while time.monotonic() < deadline:
+        if select.select([master_fd], [], [], 0.03)[0]:
+            try:
+                chunk = os.read(master_fd, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                tty_out.extend(chunk)
+        rc = delayed_tty.poll()
+        if rc is not None:
+            while select.select([master_fd], [], [], 0.02)[0]:
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                tty_out.extend(chunk)
+            break
+    assert rc == 0, f"delayed TTY+--format failed ({rc}): {tty_out!r}"
+    assert b'{"n":1}' in tty_out, f"expected piped JSONL on TTY stdout, got: {tty_out!r}"
+finally:
+    os.close(master_fd)
+
+# Closed empty pipe with explicit `--format jsonl` reaches EOF (0 bytes) and prints directory
+# inventory rather than erroring or hanging.
+empty_pipe = subprocess.Popen(
+    [binary, dir_path, "--format", "jsonl"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+empty_out, empty_err = empty_pipe.communicate(b"", timeout=10)
+assert empty_pipe.returncode == 0, f"empty pipe failed ({empty_pipe.returncode}): {empty_err!r}"
+assert b'"name":"tiny.csv"' in empty_out, f"expected directory inventory on empty EOF pipe, got: {empty_out!r}"
 
 # 2. Interactive TUI (`\q`, `.exit`, and `Ctrl-D`) exits 0 even after interactive SQL errors.
 for quit_bytes in [b"\\q\r", b".exit\r", b"\x04"]:
@@ -733,6 +816,7 @@ finally:
         .arg(env!("CARGO_BIN_EXE_goose"))
         .arg(&csv)
         .arg(root)
+        .arg(&cas_only)
         .output()
         .unwrap();
     assert!(

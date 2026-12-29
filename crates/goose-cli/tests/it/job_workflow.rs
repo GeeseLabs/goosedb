@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::common::CliFixture;
 use crate::common::ServerGuard;
 use crate::common::start_server;
+use crate::common::start_server_with_logs;
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
@@ -524,6 +525,41 @@ fn signal(child: &ServerGuard, signal: &str) {
 }
 
 #[cfg(unix)]
+fn write_file_atomically(path: &Path, content: &str) {
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_log(logs: &std::sync::mpsc::Receiver<String>, needle: &str, timeout: Duration) {
+    let clock = goose_ir::GlobalContext::current();
+    let deadline_ns = clock
+        .monotonic_ns()
+        .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
+    let mut seen = Vec::new();
+    loop {
+        let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+        if remaining_ns == 0 {
+            break;
+        }
+        match logs.recv_timeout(Duration::from_nanos(remaining_ns)) {
+            Ok(line) => {
+                if line.contains(needle) {
+                    return;
+                }
+                seen.push(line);
+            }
+            Err(_) => break,
+        }
+    }
+    panic!(
+        "Timed out waiting for server log containing {needle:?}; saw:\n{}",
+        seen.join("\n")
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_database() {
     let home = CliFixture::new();
@@ -544,8 +580,9 @@ dataset="market""#,
             data.display()
         )
     };
-    std::fs::write(&init, bootstrap("original")).unwrap();
-    let (server, endpoint) = start_server(command(&home.0), &["-w", init.to_str().unwrap()]);
+    write_file_atomically(&init, &bootstrap("original"));
+    let (server, endpoint, logs) =
+        start_server_with_logs(command(&home.0), &["-w", init.to_str().unwrap()]);
     let query = format!("{endpoint}/api/v1/jobs");
     let response = http_post_json(
         &query,
@@ -564,27 +601,78 @@ dataset="market""#,
         .unwrap();
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(result_rows(&query, &body).await[0][0], 42);
-    std::fs::write(&init, "[defaults]\ncatalog='missing'").unwrap();
+
+    // Swap in an invalid workspace atomically and wait for SIGHUP rejection to complete before
+    // replacing the file, avoiding both truncated reads and coalesced signals.
+    write_file_atomically(&init, "[defaults]\ncatalog='missing'");
     signal(&server, "-HUP");
+    wait_for_log(
+        &logs,
+        "Configuration reload (sighup) rejected",
+        Duration::from_secs(5),
+    );
     let response = http_post_json(&query, &json!({"sql":"SELECT id FROM items"}))
         .await
         .unwrap();
     assert_eq!(response.status, 200);
-    std::fs::write(&init, bootstrap("reloaded")).unwrap();
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(result_rows(&query, &body).await[0][0], 42);
+
+    // Atomically replace with the new workspace and verify concurrent `SHOW CATALOGS` queries
+    // only ever see either the complete old or complete new generation (never an empty gap).
+    write_file_atomically(&init, &bootstrap("reloaded"));
+    let stop_reader = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop = std::sync::Arc::clone(&stop_reader);
+    let reader_query = query.clone();
+    let concurrent_reader = tokio::spawn(async move {
+        while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let response = http_post_json(&reader_query, &json!({"sql":"SHOW CATALOGS"}))
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            let page = result_rows(&reader_query, &body).await;
+            let rows = page.as_array().unwrap();
+            let has_old = rows.iter().any(|r| r[0] == "original");
+            let has_new = rows.iter().any(|r| r[0] == "reloaded");
+            assert!(
+                has_old ^ has_new,
+                "SHOW CATALOGS must observe exactly one atomic generation, got: {page}"
+            );
+        }
+    });
+
     signal(&server, "-HUP");
+    let mut published = false;
     for _ in 0..100 {
         let response = http_post_json(&query, &json!({"sql":"SHOW CATALOGS"}))
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         let page = result_rows(&query, &body).await;
-        if page.as_array().unwrap().iter().any(|r| r[0] == "reloaded") {
-            return;
+        let rows = page.as_array().unwrap();
+        if rows.iter().any(|r| r[0] == "reloaded") {
+            assert!(
+                !rows.iter().any(|r| r[0] == "original"),
+                "reloaded generation must not mix old and new catalogs: {page}"
+            );
+            published = true;
+            break;
         }
-        assert!(page.as_array().unwrap().iter().any(|r| r[0] == "original"));
+        assert!(
+            rows.iter().any(|r| r[0] == "original"),
+            "expected original catalog before reload completes, got: {page}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("Reload did not publish the new startup context");
+    stop_reader.store(true, std::sync::atomic::Ordering::Release);
+    concurrent_reader.await.unwrap();
+    assert!(published, "Reload did not publish the new startup context");
+    wait_for_log(
+        &logs,
+        "\"event\":\"configuration_reloaded\"",
+        Duration::from_secs(5),
+    );
 }
 
 #[cfg(unix)]

@@ -353,7 +353,9 @@ impl WorkbenchApp {
             return;
         }
         self.pending_meta_suffix = trailing_output;
-        self.pending_force_expanded = crate::repl::lexer::ends_with_expanded_terminator(sql);
+        self.pending_force_expanded = crate::repl::lexer::split_workbench_statements(sql)
+            .last()
+            .is_some_and(|stmt| stmt.expanded);
         self.transcript.push_running(echo.to_owned());
         self.start_running(
             now_ns,

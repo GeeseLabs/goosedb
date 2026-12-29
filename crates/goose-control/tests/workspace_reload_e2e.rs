@@ -411,3 +411,101 @@ async fn s3_workspace_conditional_load_and_declarative_reload() {
     task.await.unwrap();
     service.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_workspace_with_summary_is_atomic_under_concurrent_show_catalogs() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let spec_for = |name: &str| {
+        goose_io::workspace::WorkspaceSpec::parse(&format!(
+            "[catalogs.{name}]\ntype = \"sample\"\ndataset = \"market\"\n"
+        ))
+        .unwrap()
+    };
+    let spec_alpha = spec_for("alpha");
+    let spec_beta = spec_for("beta");
+    let invalid_spec =
+        goose_io::workspace::WorkspaceSpec::parse("[defaults]\ncatalog = \"missing\"\n").unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(32)), JobOptions::default())
+        .unwrap();
+    control
+        .reload_workspace_with_summary(None, Some(&spec_alpha))
+        .unwrap();
+
+    let (addr, shutdown, server_task) = start_server(control.clone()).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let stop = Arc::clone(&stop);
+        let observed = Arc::clone(&observed);
+        readers.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                let (status, _, body) = send_http(
+                    addr,
+                    "POST",
+                    "/api/v1/query",
+                    &[("Content-Type", "application/json")],
+                    Some(br#"{"sql":"SHOW CATALOGS","ephemeral":true}"#),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let payload: Value = serde_json::from_str(&body).unwrap();
+                let rows = payload["rows"].as_array().unwrap();
+                let has_alpha = rows.iter().any(|r| r[0] == "alpha");
+                let has_beta = rows.iter().any(|r| r[0] == "beta");
+                assert!(
+                    has_alpha ^ has_beta,
+                    "concurrent SHOW CATALOGS saw non-atomic generation: {payload}"
+                );
+                observed.fetch_add(1, Ordering::Release);
+            }
+        }));
+    }
+
+    // Wait until readers are actively serving HTTP queries before starting the reload loop so
+    // reloads always overlap with concurrent `SHOW CATALOGS` traffic even on loaded CI runners.
+    while observed.load(Ordering::Acquire) < 4 {
+        tokio::task::yield_now().await;
+    }
+
+    let start_observed = observed.load(Ordering::Acquire);
+    let observed_during_reload = Arc::clone(&observed);
+    let reloader = tokio::task::spawn_blocking(move || {
+        let mut round = 0usize;
+        while round < 16 || observed_during_reload.load(Ordering::Acquire) < start_observed + 8 {
+            let next = if round % 2 == 0 {
+                &spec_beta
+            } else {
+                &spec_alpha
+            };
+            let summary = control
+                .reload_workspace_with_summary(None, Some(next))
+                .unwrap();
+            assert!(summary.reloaded);
+            assert!(
+                control
+                    .reload_workspace_with_summary(None, Some(&invalid_spec))
+                    .is_err()
+            );
+            round += 1;
+            std::thread::yield_now();
+        }
+    });
+    reloader.await.unwrap();
+    stop.store(true, Ordering::Release);
+    for reader in readers {
+        reader.await.unwrap();
+    }
+    assert!(
+        observed.load(Ordering::Acquire) >= start_observed + 8,
+        "concurrent readers must execute SHOW CATALOGS during reloads"
+    );
+
+    shutdown.request_shutdown();
+    server_task.await.unwrap();
+}

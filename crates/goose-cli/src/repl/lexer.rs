@@ -29,6 +29,15 @@ pub struct StatementSlice {
     pub expanded: bool,
 }
 
+/// Statement item extracted from interactive TUI workbench input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchStatement<'a> {
+    pub range: Option<Range<usize>>,
+    pub sql: &'a str,
+    pub is_declaration: bool,
+    pub expanded: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ScanState<'a> {
     Normal,
@@ -245,14 +254,15 @@ pub fn is_complete(mut input: &str) -> bool {
         return true;
     }
     let mut scanner = SqlScanner::new(input);
-    let mut last_semi = None;
+    let mut last_term_end = None;
     while let Some(ev) = scanner.next_terminator() {
-        if let ScanEvent::Semicolon(pos) = ev {
-            last_semi = Some(pos);
+        match ev {
+            ScanEvent::Semicolon(pos) => last_term_end = Some(pos + 1),
+            ScanEvent::Expanded(pos) => last_term_end = Some(pos + 2),
         }
     }
     matches!(scanner.state, ScanState::Normal | ScanState::LineComment)
-        && last_semi.is_some_and(|pos| is_only_ws_or_comments(&input[pos + 1..]))
+        && last_term_end.is_some_and(|end| is_only_ws_or_comments(&input[end..]))
 }
 
 /// Keeps each session declaration distinct when several share a line with SQL.
@@ -318,4 +328,42 @@ pub fn split_statements(script: &str) -> Vec<StatementSlice> {
         push_slice(stmt_start, script.len(), false, &mut out);
     }
     out
+}
+
+/// Splits an interactive workbench submission into leading workspace declarations followed by
+/// SQL statements using [`declaration_prefix`] and [`split_statements`] as the single source of
+/// truth.
+pub fn split_workbench_statements(sql: &str) -> Vec<WorkbenchStatement<'_>> {
+    let mut items = Vec::new();
+    let mut offset = 0usize;
+    while crate::workspace::is_declaration(&sql[offset..]) {
+        let consumed = declaration_prefix(&sql[offset..], true);
+        if consumed == 0 {
+            break;
+        }
+        let decl = sql[offset..offset + consumed].trim();
+        if !decl.is_empty() {
+            items.push(WorkbenchStatement {
+                range: None,
+                sql: decl,
+                is_declaration: true,
+                expanded: false,
+            });
+        }
+        offset += consumed;
+    }
+    let tail = &sql[offset..];
+    for slice in split_statements(tail) {
+        let abs = offset + slice.range.start..offset + slice.range.end;
+        let stmt = sql[abs.clone()].trim();
+        if !stmt.is_empty() {
+            items.push(WorkbenchStatement {
+                range: Some(abs),
+                sql: stmt,
+                is_declaration: false,
+                expanded: slice.expanded,
+            });
+        }
+    }
+    items
 }

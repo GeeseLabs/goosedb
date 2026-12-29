@@ -671,3 +671,151 @@ fn remote_sql_rejects_local_resources_before_connecting() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn interactive_tui_runs_and_renders_multiple_statements_in_order() {
+    let home = CliFixture::new();
+    let py = r#"
+import errno, fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+
+ANSI_CSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+def strip_ansi(raw: bytes) -> bytes:
+    return ANSI_OSC_RE.sub(b"", ANSI_CSI_RE.sub(b"", raw))
+
+def respond(fd, chunk):
+    for _ in range(chunk.count(b"\x1b]11;?")):
+        os.write(fd, b"\x1b]11;rgb:faf9/f9f8/f6f5\x07")
+    for _ in range(chunk.count(b"\x1b[6n")):
+        os.write(fd, b"\x1b[1;1R")
+
+def wait_for(fd, marker, transcript, start, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        haystack = strip_ansi(bytes(transcript[start:]))
+        if marker in haystack:
+            return haystack
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            respond(fd, chunk)
+            transcript.extend(chunk)
+    raise AssertionError(
+        f"timed out waiting for {marker!r}; got:\n"
+        f"{strip_ansi(bytes(transcript[start:])).decode('utf-8', errors='replace')}"
+    )
+
+master, slave = pty.openpty()
+os.set_blocking(master, False)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+proc = subprocess.Popen(
+    [sys.argv[1]],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+transcript = bytearray()
+try:
+    wait_for(master, b"GooseDB", transcript, 0)
+
+    # 1. Single-line multi-statement submission renders every result in order.
+    mark1 = len(transcript)
+    os.write(master, b"select 100+11 as a; select 200+22 as b; select 300+33 as c;\r")
+    out1 = wait_for(master, b"333", transcript, mark1)
+    p1, p2, p3 = out1.find(b"111"), out1.find(b"222"), out1.find(b"333")
+    assert 0 <= p1 < p2 < p3, f"expected 111 < 222 < 333, got:\n{out1.decode('utf-8', errors='replace')}"
+
+    # 2. Multi-line bracketed paste renders every statement in order.
+    mark2 = len(transcript)
+    os.write(master, b"\x1b[200~select 400+44 as p1;\nselect 500+55 as p2;\x1b[201~\r")
+    out2 = wait_for(master, b"555", transcript, mark2)
+    p4, p5 = out2.find(b"444"), out2.find(b"555")
+    assert 0 <= p4 < p5, f"expected 444 < 555, got:\n{out2.decode('utf-8', errors='replace')}"
+
+    # 3. Quotes, dollar quotes, nested comments, and per-statement \G stay intact.
+    mark3 = len(transcript)
+    os.write(
+        master,
+        b"select 'a;b' as q, $$c\\Gd$$ as d /* /* ; */ */\\G select 600+66 as box_after;\r",
+    )
+    out3 = wait_for(master, b"666", transcript, mark3)
+    p_rec = out3.find(b"Row 1")
+    p_666 = out3.find(b"666")
+    assert 0 <= p_rec < p_666 and b"a;b" in out3 and b"c\\Gd" in out3, (
+        f"expected expanded card before box table:\n{out3.decode('utf-8', errors='replace')}"
+    )
+
+    # 4. Mid-batch error preserves earlier output and stops subsequent statements.
+    mark4 = len(transcript)
+    os.write(master, b"select 700+77 as ok_first; select 1/0; select 800+88 as skipped_after;\r")
+    out4 = wait_for(master, b"Division by zero", transcript, mark4)
+    assert b"777" in out4, f"expected 777 before error:\n{out4.decode('utf-8', errors='replace')}"
+    assert b"888" not in out4, f"statement after error must not run:\n{out4.decode('utf-8', errors='replace')}"
+
+    # 5. DDL + INSERT + SELECT in one multi-statement submission.
+    mark5 = len(transcript)
+    os.write(
+        master,
+        b"CREATE TEMP TABLE t_multi(x INT); INSERT INTO t_multi VALUES (900+9); SELECT x FROM t_multi;\r",
+    )
+    out5 = wait_for(master, b"909", transcript, mark5)
+    assert b"909" in out5
+
+    # 6. Ctrl+C mid-batch preserves completed earlier output and skips remaining statements.
+    mark6 = len(transcript)
+    os.write(
+        master,
+        b"select 950+5 as ok_before_cancel; "
+        b"select sum((a.v + b.v) % 7) from generate_series(1, 50000) a(v) cross join generate_series(1, 50000) b(v); "
+        b"select 980+8 as skipped_after_cancel;\r",
+    )
+    wait_for(master, b"955", transcript, mark6)
+    os.write(master, b"\x03")
+    out6 = wait_for(master, b"Query cancelled.", transcript, mark6)
+    assert b"955" in out6, f"expected 955 before cancel:\n{out6.decode('utf-8', errors='replace')}"
+    assert b"988" not in out6, f"statement after Ctrl+C must not run:\n{out6.decode('utf-8', errors='replace')}"
+
+    os.write(master, b".quit\r")
+    proc.wait(timeout=10)
+finally:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+    os.close(master)
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py, env!("CARGO_BIN_EXE_goose")])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("GOOSE_NO_CONFIG", "true")
+        .env_remove("GOOSE_WORKSPACE")
+        .env_remove("GOOSE_CATALOG")
+        .env_remove("GOOSE_CONNECT")
+        .env_remove("GOOSE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "PTY multi-statement test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

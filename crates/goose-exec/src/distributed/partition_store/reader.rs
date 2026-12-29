@@ -623,59 +623,65 @@ impl ShufflePartitionStore {
                     }
                     can_evict = false;
                 }
-                Err(_) if MutexGuard::unlocked(&mut state, || self.has_inflight_drains(job_id)) => {
-                    let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                    if wait.is_zero() {
-                        return Err(DistributedError::cancelled("Query deadline expired"));
+                Err(err) => {
+                    let epoch_before = state.epoch;
+                    if MutexGuard::unlocked(&mut state, || self.has_inflight_drains(job_id)) {
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                        if wait.is_zero() {
+                            return Err(DistributedError::cancelled("Query deadline expired"));
+                        }
+                        MutexGuard::unlocked(&mut state, || {
+                            self.reservoir.wait_for_slot_or_space(wait);
+                        });
+                        can_evict = true;
+                        transient_waits = 0;
+                        continue;
                     }
-                    MutexGuard::unlocked(&mut state, || {
-                        self.reservoir.wait_for_slot_or_space(wait);
-                    });
-                    can_evict = true;
-                    transient_waits = 0;
-                    continue;
-                }
-                Err(_)
+                    // If an active replay or OwnedSpan released while `state` was unlocked,
+                    // immediately loop back and retry `try_grow` instead of falling through.
+                    if state.epoch != epoch_before {
+                        can_evict = true;
+                        stalled_waits = 0;
+                        transient_waits = 0;
+                        continue;
+                    }
                     if state.active.saturating_add(state.active_spans) > 0
                         && stalled_waits < MAX_STALLED_REPLAY_WAITS
-                        && GlobalContext::current().monotonic_ns() < wait_deadline_ns =>
-                {
-                    let wait = QueryDeadline::current().cap(Duration::from_millis(10));
-                    if wait.is_zero() {
-                        return Err(DistributedError::cancelled("Query deadline expired"));
+                        && GlobalContext::current().monotonic_ns() < wait_deadline_ns
+                    {
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(10));
+                        if wait.is_zero() {
+                            return Err(DistributedError::cancelled("Query deadline expired"));
+                        }
+                        let prev_epoch = state.epoch;
+                        let timed_out = self.replays.changed.wait_for(&mut state, wait).timed_out();
+                        if state.epoch != prev_epoch {
+                            stalled_waits = 0;
+                        } else if timed_out {
+                            stalled_waits += 1;
+                        }
+                        can_evict = true;
+                        continue;
                     }
-                    let prev_epoch = state.epoch;
-                    let timed_out = self.replays.changed.wait_for(&mut state, wait).timed_out();
-                    if state.epoch != prev_epoch {
-                        stalled_waits = 0;
-                    } else if timed_out {
-                        stalled_waits += 1;
-                    }
-                    can_evict = true;
-                    continue;
-                }
-                Err(_)
                     if state.active == 0
                         && state.active_spans == 0
                         && transient_waits < MAX_TRANSIENT_WAITS
-                        && self.pool.reserved_bytes().saturating_add(peak)
-                            > self.pool.limit_bytes() =>
-                {
-                    // A concurrent hot fetch/encode may momentarily hold a cloned
-                    // `Arc<MemoryReservation>` after eviction; wait briefly for it to drop
-                    // before escalating to `arbiter.retry` / OOM.
-                    let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                    if wait.is_zero() {
-                        return Err(DistributedError::cancelled("Query deadline expired"));
+                        && self.pool.reserved_bytes().saturating_add(peak) > self.pool.limit_bytes()
+                    {
+                        // A concurrent hot fetch/encode may momentarily hold a cloned
+                        // `Arc<MemoryReservation>` after eviction; wait briefly for it to drop
+                        // before escalating to `arbiter.retry` / OOM.
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                        if wait.is_zero() {
+                            return Err(DistributedError::cancelled("Query deadline expired"));
+                        }
+                        transient_waits += 1;
+                        MutexGuard::unlocked(&mut state, || {
+                            self.reservoir.wait_for_slot_or_space(wait);
+                        });
+                        can_evict = true;
+                        continue;
                     }
-                    transient_waits += 1;
-                    MutexGuard::unlocked(&mut state, || {
-                        self.reservoir.wait_for_slot_or_space(wait);
-                    });
-                    can_evict = true;
-                    continue;
-                }
-                Err(err) => {
                     let Some(arbiter) = self.job_arbiters.lock().get(&job_id).cloned() else {
                         return Err((*err).clone());
                     };
