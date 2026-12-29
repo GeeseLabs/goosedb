@@ -71,8 +71,14 @@ impl ParquetTableSource {
     }
 
     fn column_ndv(&self, col: usize) -> Option<DistinctCounts> {
+        let expected_decimal_scale = match self.schema.field(col).data_type {
+            DataType::Decimal(_, scale) => Some(scale),
+            _ => None,
+        };
         let integer = |v: &ScalarValue| match v {
+            ScalarValue::Boolean(b) => Some(i128::from(*b)),
             ScalarValue::Date32(n) => Some(i128::from(*n)),
+            ScalarValue::Decimal128(n, _, s) if expected_decimal_scale == Some(*s) => Some(*n),
             _ => v.as_integer(),
         };
         let mut lo = i128::MAX;

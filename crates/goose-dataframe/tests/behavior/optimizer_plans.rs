@@ -423,3 +423,174 @@ fn ds58_non_nullable_join_keys_lift_fallible_in_subquery_without_cross_join() {
         "fallible scalar subquery must error when leading join produces >= 1 row"
     );
 }
+
+#[test]
+fn infallible_scalar_subquery_guard_short_circuits_and_preserves_strict_3vl() {
+    use goose_ir::ScalarValue;
+
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql("CREATE TEMP TABLE dim_a (a_k INT, a_tag VARCHAR)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE fact_s (f_ak INT, f_dk INT, val INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE dim_d (d_k INT, d_seq INT, d_yr INT)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO dim_a VALUES (1, 'ok')")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO fact_s VALUES (1, 10, 42)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO dim_d VALUES (10, 200, 2001)")
+        .unwrap();
+
+    // 1. Common case (`COUNT(*) <= 1`): returns exact result AND short-circuits the outer
+    //    `permission` join tree with `EmptyBuildShortCircuit` (zero guard scans of `fact_s`).
+    let sql = "SELECT a_tag, val FROM dim_a, fact_s, dim_d \
+               WHERE a_k = f_ak AND f_dk = d_k \
+                 AND d_seq = (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 2001)";
+    let SqlOutput::Explain(profile) = ctx
+        .execute_etl_sql(&format!("EXPLAIN ANALYZE {sql}"))
+        .unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert_eq!(
+        profile.matches("MorselScanExec (fact_s)").count(),
+        1,
+        "expected cnt <= 1 short-circuit to scan fact_s exactly once (zero guard scan):\n{profile}"
+    );
+    assert!(
+        !profile.contains("LeftMark"),
+        "expected cnt <= 1 short-circuit to avoid executing LeftMark guard:\n{profile}"
+    );
+    assert!(
+        profile.contains("runtime filters: d_seq exact"),
+        "expected exact runtime filter pushdown from scalar subquery to dim_d:\n{profile}"
+    );
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {
+        panic!("expected rows");
+    };
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| c.get_row(r))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Utf8("ok".into()), ScalarValue::Int32(42)]]
+    );
+
+    // 2. Multi-scalar infallible conjunct (`k = (SELECT ...) + (SELECT ...)`): exact result on `cnt
+    //    <= 1` and zero duplicate CTE IDs.
+    let multi_sql = "SELECT val FROM dim_a, fact_s, dim_d \
+                     WHERE a_k = f_ak AND f_dk = d_k \
+                       AND d_seq + d_seq = (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 2001) \
+                                         + (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 2001)";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(multi_sql).unwrap() else {
+        panic!("expected rows");
+    };
+    assert_eq!(batches.iter().map(|b| b.active_rows()).sum::<usize>(), 1);
+
+    // 3. Subquery returns 2 distinct rows (`cnt == 2`) with a matching outer row -> MUST error.
+    ctx.execute_etl_sql("INSERT INTO dim_d VALUES (11, 201, 2001)")
+        .unwrap();
+    let err = ctx
+        .execute_etl_sql(sql)
+        .expect_err("cnt == 2 with surviving outer row must raise cardinality error");
+    assert!(
+        err.to_string().contains("more than one row"),
+        "unexpected error: {err}"
+    );
+    let err_multi = ctx
+        .execute_etl_sql(multi_sql)
+        .expect_err("multi-scalar cnt == 2 with surviving outer row must error");
+    assert!(
+        err_multi.to_string().contains("more than one row"),
+        "unexpected error: {err_multi}"
+    );
+
+    // 4. Subquery returns 2 distinct rows (`cnt == 2`), all leading predicates are FALSE -> MUST
+    //    return 0 rows with NO error.
+    let all_false_sql = "SELECT a_tag, val FROM dim_a, fact_s, dim_d \
+                         WHERE a_k = f_ak AND f_dk = d_k AND a_tag = 'nope' \
+                           AND d_seq = (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 2001)";
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(all_false_sql).unwrap() else {
+        panic!("expected empty rows");
+    };
+    assert_eq!(
+        batches.iter().map(|b| b.active_rows()).sum::<usize>(),
+        0,
+        "all-FALSE leading predicates must suppress scalar subquery cardinality error"
+    );
+
+    // 5. Strict 3VL: `NULL = NULL` produces UNKNOWN (NOT FALSE) -> permission is non-empty, so `cnt
+    //    == 2` MUST still raise `"more than one row"`.
+    ctx.execute_etl_sql("CREATE TEMP TABLE n_a (k INT)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE n_b (k INT, seq INT)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO n_a VALUES (NULL)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO n_b VALUES (NULL, 10)")
+        .unwrap();
+    let unknown_sql = "SELECT seq FROM n_a, n_b \
+                       WHERE n_a.k = n_b.k \
+                         AND n_b.seq = (SELECT DISTINCT d_seq FROM dim_d WHERE d_yr = 2001)";
+    let err_unknown = ctx
+        .execute_etl_sql(unknown_sql)
+        .expect_err("UNKNOWN leading join predicate must still fire scalar subquery error");
+    assert!(
+        err_unknown.to_string().contains("more than one row"),
+        "unexpected 3VL error: {err_unknown}"
+    );
+}
+
+#[test]
+fn case_projected_multi_distinct_exits_expand_on_low_ndv_decimal_parquet() {
+    use goose_ir::ScalarValue;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pq = dir.path().join("sales.parquet");
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!(
+        "COPY (\
+            SELECT (i % 30)::INT AS qty, \
+                   CAST((1 + (i % 200)) AS DECIMAL(7, 2)) AS price, \
+                   CAST((i % 1000) AS DECIMAL(7, 2)) AS coupon, \
+                   CAST((i % 100) AS DECIMAL(7, 2)) AS cost \
+            FROM range(200000) t(i)\
+         ) TO '{}' WITH (FORMAT PARQUET)",
+        pq.display()
+    ))
+    .unwrap();
+
+    // Register directly as a Parquet table so Parquet footer `[min, max]` decimal NDV applies.
+    let mut ctx2 = SessionContext::new();
+    ctx2.register_parquet("sales_pq", vec![pq]).unwrap();
+    let sql = "SELECT * FROM \
+        (SELECT AVG(price) b1_lp, COUNT(price) b1_cnt, COUNT(DISTINCT price) b1_cntd \
+         FROM sales_pq WHERE qty BETWEEN 0 AND 5 AND (price BETWEEN 8 AND 18 OR coupon BETWEEN 10 AND 50 OR cost BETWEEN 10 AND 20)) t1, \
+        (SELECT AVG(price) b2_lp, COUNT(price) b2_cnt, COUNT(DISTINCT price) b2_cntd \
+         FROM sales_pq WHERE qty BETWEEN 6 AND 10 AND (price BETWEEN 20 AND 30 OR coupon BETWEEN 60 AND 90 OR cost BETWEEN 25 AND 35)) t2";
+    let SqlOutput::Explain(plan) = ctx2.execute_etl_sql(&format!("EXPLAIN {sql}")).unwrap() else {
+        panic!("expected EXPLAIN");
+    };
+    assert!(
+        !plan.contains("ExpandExec"),
+        "low-NDV Decimal CASE multi-distinct should avoid ExpandExec on single-node:\n{plan}"
+    );
+    let SqlOutput::Rows { batches, .. } = ctx2.execute_etl_sql(sql).unwrap() else {
+        panic!("expected rows");
+    };
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.compact();
+            (0..c.num_rows).map(move |r| c.get_row(r))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0][2], ScalarValue::Int64(n) if n > 0));
+    assert!(matches!(rows[0][5], ScalarValue::Int64(n) if n > 0));
+}

@@ -636,21 +636,33 @@ fn assemble_pipeline<'plan>(
         ..
     } = spine;
 
-    // Physical SSOT empty-build guard: only when a built join has 0 build rows, its join type
+    // Physical SSOT empty-build guard: when a built join has 0 build rows and its join type
     // guarantees 0 output rows on an empty right side (`Inner`, `Cross`, `LeftSemi`, `Right`,
-    // `RightSemi`), AND its probe subtree `left` may error (`plan_may_error(left)` — e.g.
-    // `RightSemi` flipping a fallible `IN` subquery to the probe side of an empty outer table),
-    // skip scanning `left`. Infallible probes keep the normal `RuntimeFilterKind::Empty` path
-    // so `EXPLAIN ANALYZE` profile trees remain intact.
+    // `RightSemi`), skip scanning `left` whenever EITHER:
+    //   1. `left` may error and has no optimizer-attached 3VL permission CTE
+    //      (`join_empty_side_needs_error_guard`), OR
+    //   2. `on` is empty (so no `RuntimeFilterKind::Empty` can prune `left`) and `left` is pure and
+    //      infallible (so skipping cannot suppress errors or volatile/one-shot side effects).
+    // Keyed infallible probes keep `RuntimeFilterKind::Empty` so `EXPLAIN ANALYZE` trees stay
+    // intact.
     if preserved_build.is_none()
         && let Some(empty_build_idx) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
             let PhysicalPlan::HashJoin {
-                left, join_type, ..
+                left,
+                join_type,
+                on,
+                ..
             } = node
             else {
                 return false;
             };
-            if !join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Right, left) {
+            let keyless_infallible_skip = on.is_empty()
+                && empty_right_means_empty_output(*join_type)
+                && !plan_may_error(left)
+                && !plan_is_volatile_or_oneshot(left);
+            if !keyless_infallible_skip
+                && !join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Right, left)
+            {
                 return false;
             }
             match built_joins[rev_idx].as_ref() {

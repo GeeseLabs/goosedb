@@ -3906,6 +3906,9 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_target_stage_bytes_per_worker = 1;
+    // With CASE/Decimal NDV known, force the 800-row fixture over the broadcast threshold
+    // so this parity test still exercises the 4-shard ExpandExec path.
+    cfg.broadcast_threshold_bytes = 1;
     let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
     let mut local = SessionContext::with_config(cfg);
     local.register_parquet("t", vec![path]).unwrap();

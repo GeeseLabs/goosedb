@@ -70,6 +70,7 @@ fn key_domain_with_stats(
     domain_from_origin(&origin, Some(stats), &base)
 }
 
+#[stacksafe::stacksafe]
 fn group_key_domain_with_stats(
     p: &LogicalPlan,
     expr: &Expr,
@@ -77,22 +78,163 @@ fn group_key_domain_with_stats(
     stats: &dyn StatisticsProvider,
     base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
 ) -> Option<super::Estimate<u64>> {
+    group_key_domain_with_stats_ref(p, expr, ctes, stats, &base)
+}
+
+#[stacksafe::stacksafe]
+fn group_key_domain_with_stats_ref(
+    p: &LogicalPlan,
+    expr: &Expr,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    stats: &dyn StatisticsProvider,
+    base: &impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
+) -> Option<super::Estimate<u64>> {
     match group_expression_origin(p, expr, ctes) {
         GroupKeyOrigin::Constant => Some(Estimate::Upper {
             limit: 1,
             source: Provenance::Logical,
         }),
-        GroupKeyOrigin::Direct(origin) => domain_from_origin(&origin, Some(stats), &base),
+        GroupKeyOrigin::Direct(origin) => domain_from_origin(&origin, Some(stats), base),
         GroupKeyOrigin::Derived(origin) => {
-            let parent = domain_from_origin(&origin, Some(stats), &base)?;
+            let parent = domain_from_origin(&origin, Some(stats), base)?;
             let bound = parent.costing_value().max(1);
             Some(Estimate::Upper {
                 limit: bound,
                 source: parent.source(),
             })
         }
-        GroupKeyOrigin::Unknown => None,
+        GroupKeyOrigin::Unknown => case_key_domain_with_stats(p, expr, ctes, stats, base),
     }
+}
+
+/// Resolves a column reference through unary pass-through nodes, `Project`, `WithCtes`, and
+/// `CteRef` to its underlying defining `(plan, expr, ctes)` when it is not a direct scan column.
+#[stacksafe::stacksafe]
+fn resolve_projected_expr<'a>(
+    p: &'a LogicalPlan,
+    expr: &'a Expr,
+    ctes: &HashMap<u64, &'a LogicalPlan>,
+) -> Option<(&'a LogicalPlan, &'a Expr, HashMap<u64, &'a LogicalPlan>)> {
+    match expr {
+        Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } => resolve_projected_col_id(p, *id, qualifier.as_deref(), name, ctes),
+        _ => Some((p, expr, ctes.clone())),
+    }
+}
+
+#[stacksafe::stacksafe]
+fn resolve_projected_col_id<'a>(
+    p: &'a LogicalPlan,
+    id: ColumnId,
+    qualifier: Option<&str>,
+    name: &str,
+    ctes: &HashMap<u64, &'a LogicalPlan>,
+) -> Option<(&'a LogicalPlan, &'a Expr, HashMap<u64, &'a LogicalPlan>)> {
+    match p {
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            let i = schema.resolve_column(id, qualifier, name)?;
+            let inner = exprs.get(i)?;
+            resolve_projected_expr(input, inner, ctes)
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => {
+            resolve_projected_col_id(input, id, qualifier, name, ctes)
+        }
+        LogicalPlan::WithCtes { ctes: defs, body } => {
+            let mut scoped = ctes.clone();
+            for def in defs {
+                scoped.insert(def.id, &def.plan);
+            }
+            resolve_projected_col_id(body, id, qualifier, name, &scoped)
+        }
+        LogicalPlan::CteRef { id: cte_id, schema } => {
+            let mut scope = ctes.clone();
+            let def = scope.remove(cte_id)?;
+            let pos = schema.resolve_column(id, qualifier, name)?;
+            let def_schema = def.schema_ref();
+            let field = def_schema.fields.get(pos)?;
+            resolve_projected_col_id(
+                def,
+                field.column_id(),
+                field.qualifier.as_deref(),
+                &field.name,
+                &scope,
+            )
+        }
+        _ => None,
+    }
+}
+
+/// General algebraic NDV upper bound for `CASE` expressions: the image of a `CASE` is a subset
+/// of the union of its branch value domains, independent of how many columns appear in `WHEN`
+/// predicates. Each distinct non-null literal contributes 1, an implicit or explicit `NULL`
+/// branch contributes at most 1 (for `GROUP BY` NULL-group soundness), and repeated identical
+/// branch expressions or source columns are counted once. Fails closed (`None`) if any non-null
+/// branch has an unknown domain.
+#[stacksafe::stacksafe]
+fn case_key_domain_with_stats(
+    p: &LogicalPlan,
+    expr: &Expr,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    stats: &dyn StatisticsProvider,
+    base: &impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
+) -> Option<super::Estimate<u64>> {
+    let (target_plan, target_expr, target_ctes) = resolve_projected_expr(p, expr, ctes)?;
+    let Expr::Case {
+        when_then,
+        else_expr,
+        ..
+    } = target_expr
+    else {
+        return None;
+    };
+    let mut total: u64 = 0;
+    let mut has_null_branch = else_expr.is_none();
+    let mut seen_literals: HashSet<crate::LiteralIdentity> = HashSet::new();
+    let mut seen_exprs: Vec<&Expr> = Vec::new();
+    let mut seen_direct_cols: HashSet<(&str, String)> = HashSet::new();
+    let branches = when_then
+        .iter()
+        .map(|(_, then)| then)
+        .chain(else_expr.as_deref());
+    for branch in branches {
+        if let Expr::Literal(val) = branch {
+            if val.is_null() {
+                has_null_branch = true;
+            } else if seen_literals.insert(crate::LiteralIdentity(val.clone())) {
+                total = total.saturating_add(1);
+            }
+            continue;
+        }
+        if seen_exprs.contains(&branch) {
+            continue;
+        }
+        seen_exprs.push(branch);
+        if let Some(origin) = expression_origin(target_plan, branch, &target_ctes)
+            && !seen_direct_cols.insert((origin.table, origin.column.clone()))
+        {
+            continue;
+        }
+        let branch_dom =
+            group_key_domain_with_stats_ref(target_plan, branch, &target_ctes, stats, base)?;
+        total = total.saturating_add(branch_dom.costing_value().max(1));
+    }
+    if has_null_branch {
+        total = total.saturating_add(1);
+    }
+    Some(Estimate::Upper {
+        limit: total.max(1),
+        source: Provenance::Logical,
+    })
 }
 
 fn decay_ndv_estimate(
