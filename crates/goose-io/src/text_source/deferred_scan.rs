@@ -486,6 +486,7 @@ impl CsvFile {
                 &fields,
                 &self.template.physical_schema,
                 options.has_header(),
+                &self.template.physical_hive_values,
             )?);
             if options.has_header() {
                 let consumed = cursor.pos;

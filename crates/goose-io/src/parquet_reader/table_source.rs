@@ -234,6 +234,13 @@ impl TableSource for ParquetTableSource {
                 .get(file_idx)
                 .map(|vals| vals.iter().map(WireScalar::from).collect())
                 .unwrap_or_default();
+            if self
+                .physical_hive_values
+                .get(file_idx)
+                .is_some_and(|values| !values.is_empty())
+            {
+                return Ok(None);
+            }
             stage_files.push(ParquetStageFile {
                 key,
                 hive_values,

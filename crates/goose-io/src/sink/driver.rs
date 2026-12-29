@@ -110,7 +110,8 @@ pub struct DriverSinkWriter {
     pub(crate) io_wait: Option<goose_vector::source::SinkIoWait>,
     config: SinkConfig,
     schema: Schema,
-    parquet_write_projection: Option<(Arc<Schema>, Vec<usize>)>,
+    write_projection: Option<(Arc<Schema>, Vec<usize>)>,
+    staged_layout: Option<crate::dataset_layout::AppendSchemaDecision>,
     custom_driver: Option<Arc<dyn crate::FormatDriver>>,
     single_file_target: bool,
     iceberg: Option<IcebergSinkState>,
@@ -160,12 +161,11 @@ impl DriverSinkWriter {
             || config.is_single_file_target(),
             |driver| driver.is_single_file_sink_target(&target_loc),
         );
-        let mut parquet_write_projection = None;
+        let mut write_projection = None;
         if custom_driver.is_none()
-            && config.format == SinkFormat::Parquet
             && !single_file_target
             && let Some(decision) =
-                super::dataset::resolve_parquet_existing_layout(&config, &schema)?
+                super::dataset::resolve_dataset_existing_layout(&config, &schema)?
         {
             if config.partition_by.is_empty() && !decision.effective_partition_by.is_empty() {
                 config.partition_by = decision.effective_partition_by.clone();
@@ -190,10 +190,21 @@ impl DriverSinkWriter {
                             &schema,
                             &decision.effective_partition_by,
                         ));
-                    parquet_write_projection = Some((proj_schema, keep_indices));
+                    write_projection = Some((proj_schema, keep_indices));
                 }
             }
         }
+        let staged_layout = (custom_driver.is_none()
+            && !single_file_target
+            && config.write_mode == SinkWriteMode::Append
+            && matches!(
+                config.format,
+                SinkFormat::Parquet | SinkFormat::Csv | SinkFormat::Jsonl
+            ))
+        .then(|| crate::dataset_layout::AppendSchemaDecision {
+            effective_partition_by: config.partition_by.clone(),
+            strip_partition_columns_in_file: write_projection.is_some(),
+        });
         let partitions = partition_columns(&config, &schema)?;
         if single_file_target && config.write_mode == SinkWriteMode::Append {
             let ext = custom_driver.as_ref().map_or_else(
@@ -289,7 +300,8 @@ impl DriverSinkWriter {
         Ok(Self {
             config,
             schema,
-            parquet_write_projection,
+            write_projection,
+            staged_layout,
             custom_driver,
             single_file_target,
             iceberg,
@@ -343,6 +355,9 @@ impl DriverSinkWriter {
         let mut compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());
+        }
+        if let Some(widened) = widen_narrow_decimals(&self.schema, &compact)? {
+            compact = widened;
         }
 
         if let Some(ice) = &self.iceberg {
@@ -413,7 +428,9 @@ impl DriverSinkWriter {
         else {
             unreachable!("single Parquet target uses a Parquet writer");
         };
-        writer.prepare_shared_batch_with_wait(batch, self.io_wait)
+        let widened = widen_narrow_decimals(&self.schema, batch)?;
+        let write_batch = widened.as_ref().unwrap_or(batch);
+        writer.prepare_shared_batch_with_wait(write_batch, self.io_wait)
     }
 
     fn extract_partition_key(
@@ -488,9 +505,7 @@ impl DriverSinkWriter {
         batch: &RowVector,
     ) -> exn::Result<(usize, u64, bool), IoError> {
         let allow_roll = !self.single_file_target;
-        let projected = if matches!(active.writer, PartWriterInner::Parquet { .. })
-            && let Some((ref proj_schema, ref keep_indices)) = self.parquet_write_projection
-        {
+        let projected = if let Some((ref proj_schema, ref keep_indices)) = self.write_projection {
             let cols = keep_indices
                 .iter()
                 .map(|&idx| batch.column(idx).clone())
@@ -537,10 +552,11 @@ impl DriverSinkWriter {
                 (writer.estimated_bytes_written(), pressure)
             }
             PartWriterInner::Text { writer, memory } => {
+                let write_batch = projected.as_ref().unwrap_or(batch);
                 if let Some(resize) = memory {
-                    writer.write_reserved(batch, resize, &mut relieve)?;
+                    writer.write_reserved(write_batch, resize, &mut relieve)?;
                 } else {
-                    writer.write_batch(batch)?;
+                    writer.write_batch(write_batch)?;
                 }
                 (writer.estimated_bytes_written(), false)
             }
@@ -675,6 +691,7 @@ impl DriverSinkWriter {
             }
         } else if self.config.is_text_format() {
             let compression = self.config.text_file_compression().unwrap_or_default();
+            let schema = self.part_schema();
             let memory = self.with_eviction(|make| {
                 let mut resize = (make.create)();
                 resize(TextPartWriter::initial_bytes(&schema, compression))?;
@@ -682,17 +699,14 @@ impl DriverSinkWriter {
             })?;
             let writer = if self.remote_store.is_some() {
                 let upload = self.open_upload(&relative_path)?;
-                TextPartWriter::new_remote(upload, &self.schema, &self.config)?
+                TextPartWriter::new_remote(upload, &schema, &self.config)?
             } else {
                 let staged_path = self.prepare_local_part(Path::new(&relative_path))?;
-                TextPartWriter::new_file(&staged_path, &self.schema, &self.config)?
+                TextPartWriter::new_file(&staged_path, &schema, &self.config)?
             };
             PartWriterInner::Text { writer, memory }
         } else {
-            let write_schema: Schema = self
-                .parquet_write_projection
-                .as_ref()
-                .map_or_else(|| self.schema.clone(), |(proj, _)| (**proj).clone());
+            let write_schema = self.part_schema();
             let memory = self.with_eviction(|make| ParquetMemory::new(make, &write_schema))?;
             let mut parquet = if self.remote_store.is_some() {
                 let upload = self.open_upload(&relative_path)?;
@@ -712,6 +726,9 @@ impl DriverSinkWriter {
                 )?
             };
             parquet.set_sort_order(&self.config.sort_order);
+            if self.config.format == SinkFormat::Parquet {
+                parquet.set_partition_columns(&self.config.partition_by);
+            }
             if let Some(ice) = &self.iceberg {
                 parquet.set_iceberg_types(&ice.write_schema.fields)?;
             }
@@ -726,6 +743,13 @@ impl DriverSinkWriter {
             relative_path,
             partition_values,
         })
+    }
+
+    /// The columns a part file stores, without partition columns that only its path states.
+    fn part_schema(&self) -> Schema {
+        self.write_projection
+            .as_ref()
+            .map_or_else(|| self.schema.clone(), |(proj, _)| (**proj).clone())
     }
 
     /// Iceberg field IDs to embed when this writer stages `.goose` Iceberg data files.
@@ -990,6 +1014,37 @@ impl DriverSinkWriter {
             rows_written: self.total_rows,
             bytes_written: self.total_bytes,
             encode_reports,
+            staged_layout: self.staged_layout.clone(),
         })
     }
+}
+
+/// Restores narrow `Decimal(p <= 18, s)` columns stored physically as `Int64` to `Decimal128`
+/// before any partition formatting, Iceberg conformation, or sink encoding runs.
+fn widen_narrow_decimals(
+    schema: &Schema,
+    batch: &RowVector,
+) -> exn::Result<Option<RowVector>, IoError> {
+    let needs_widen = schema.fields().iter().zip(&batch.columns).any(|(f, col)| {
+        f.data_type.narrow_decimal_spec().is_some() && col.data_type() == goose_ir::DataType::Int64
+    });
+    if !needs_widen {
+        return Ok(None);
+    }
+    let cols = batch
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            schema
+                .fields()
+                .get(i)
+                .and_then(|field| col.widen_narrow_decimal(&field.data_type))
+                .unwrap_or_else(|| col.clone())
+        })
+        .collect();
+    let mut widened = RowVector::new_with_rows(Arc::clone(&batch.schema), cols, batch.num_rows)
+        .map_err(IoError::from_vector)?;
+    widened.selection = batch.selection.clone();
+    Ok(Some(widened))
 }

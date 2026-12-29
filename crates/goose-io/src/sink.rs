@@ -35,6 +35,7 @@ use goose_ir::SinkSpec;
 pub use goose_ir::SinkWriteMode;
 use goose_ir::plan::IcebergTemporalType;
 use goose_vector::SinkCommitInfo;
+pub(crate) use hive::parse_partition_string_to_scalar;
 use hive::partition_columns;
 use hive::staged_files_to_iceberg;
 use lock::STAGING_DIR_PREFIX;
@@ -89,6 +90,30 @@ const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
 fn default_format_version() -> u8 {
     DEFAULT_ICEBERG_FORMAT_VERSION
+}
+
+mod optional_schema_serde {
+    use goose_ir::Schema;
+
+    use crate::stage_scan::WireSchema;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<Schema>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(schema) => serde::Serialize::serialize(&WireSchema::from(schema), serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Schema>, D::Error> {
+        <Option<WireSchema> as serde::Deserialize>::deserialize(deserializer)?
+            .map(|wire| wire.into_ir().map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 /// Configuration for sharded streaming writes and atomic commit.
@@ -182,6 +207,13 @@ pub struct SinkConfig {
     pub credentials: StorageCredentials,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_options: BTreeMap<String, String>,
+    /// Optional catalog-declared schema that locks column types during text append validation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_schema_serde"
+    )]
+    pub declared_schema: Option<Schema>,
     #[serde(skip)]
     pub format_registry: Option<Arc<crate::FormatRegistry>>,
 }
@@ -212,6 +244,7 @@ impl SinkConfig {
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
             credentials: StorageCredentials::default(),
             custom_options: BTreeMap::new(),
+            declared_schema: None,
             format_registry: None,
         }
     }
@@ -561,6 +594,10 @@ pub struct DriverSinkOutcome {
     pub rows_written: u64,
     pub bytes_written: u64,
     pub encode_reports: Vec<ParquetEncodeReport>,
+    /// Layout decision applied while staging append parts, re-verified under commit validation
+    /// so a concurrent layout change fails closed instead of publishing mismatched files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_layout: Option<crate::dataset_layout::AppendSchemaDecision>,
 }
 
 /// Summary returned after `commit_sink` atomically publishes all staged files.
@@ -1249,6 +1286,32 @@ fn validate_partition_columns(config: &SinkConfig, schema: &Schema) -> exn::Resu
     Ok(())
 }
 
+fn collect_staged_layouts(
+    config: &SinkConfig,
+    outcomes: &[DriverSinkOutcome],
+) -> exn::Result<Vec<crate::dataset_layout::AppendSchemaDecision>, IoError> {
+    let requires_staged_layout = !config.is_single_file_target()
+        && config.write_mode == SinkWriteMode::Append
+        && matches!(
+            config.format,
+            SinkFormat::Parquet | SinkFormat::Csv | SinkFormat::Jsonl
+        );
+    let mut staged_layouts = Vec::new();
+    for outcome in outcomes {
+        if outcome.staged_files.is_empty() {
+            continue;
+        }
+        if let Some(layout) = &outcome.staged_layout {
+            staged_layouts.push(layout.clone());
+        } else if requires_staged_layout {
+            exn::bail!(IoError::cas_conflict(
+                "Missing staged layout metadata for directory append"
+            ));
+        }
+    }
+    Ok(staged_layouts)
+}
+
 fn commit_sink_remote(
     config: &SinkConfig,
     target_location: &str,
@@ -1256,13 +1319,23 @@ fn commit_sink_remote(
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
     validate_partition_columns(config, schema)?;
+    let staged_layouts = collect_staged_layouts(config, &outcomes)?;
     let staged_files = collect_and_validate_staged_files(config, target_location, outcomes)?;
     match config.format {
         SinkFormat::Custom(_) => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
         SinkFormat::Iceberg => commit_iceberg_remote(config, target_location, schema, staged_files),
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
-            dataset::commit_remote(config, target_location, schema, staged_files)
+            dataset::commit_remote(
+                config,
+                target_location,
+                schema,
+                staged_files,
+                dataset::PublishRules {
+                    staged_layouts: &staged_layouts,
+                    ..dataset::PublishRules::default()
+                },
+            )
         }
     }
 }
@@ -1274,6 +1347,7 @@ fn commit_sink_inner(
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
     validate_partition_columns(config, schema)?;
+    let staged_layouts = collect_staged_layouts(config, &outcomes)?;
     let staged_files = collect_and_validate_staged_files(config, target_location, outcomes)?;
 
     match config.format {
@@ -1281,7 +1355,15 @@ fn commit_sink_inner(
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
         SinkFormat::Iceberg => commit_iceberg(config, schema, staged_files),
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
-            dataset::commit_local(config, schema, staged_files)
+            dataset::commit_local(
+                config,
+                schema,
+                staged_files,
+                dataset::PublishRules {
+                    staged_layouts: &staged_layouts,
+                    ..dataset::PublishRules::default()
+                },
+            )
         }
     }
 }

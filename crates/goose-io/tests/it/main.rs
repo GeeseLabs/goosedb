@@ -15,6 +15,7 @@
 mod arrow_ffi_io;
 mod checked_table_io;
 mod common;
+mod dataset_layout_io;
 mod disk_spill;
 mod dst_iceberg;
 mod etl_hardening;

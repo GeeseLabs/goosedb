@@ -497,6 +497,9 @@ pub struct TextStageFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csv_stripe_start_lines: Option<Vec<usize>>,
     pub hive_values: Vec<WireScalar>,
+    /// Path values of physical columns, by column index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physical_hive_values: Vec<(usize, WireScalar)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

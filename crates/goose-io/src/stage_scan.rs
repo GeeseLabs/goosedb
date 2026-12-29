@@ -39,17 +39,26 @@ pub use custom::encode_custom_stage_source;
 pub use custom::encode_custom_stage_source_with_options;
 
 const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
+const STAGE_SCAN_FORMAT_VERSION_V2: u8 = 2;
 const BUILTIN_STAGE_SCAN: u8 = 0;
 pub(crate) const CUSTOM_STAGE_SCAN: u8 = 1;
 const SAMPLE_STAGE_SCAN: u8 = goose_sample::SAMPLE_STAGE_SCAN_KIND;
 pub(crate) const STAGE_HEADER_LEN: usize = 3;
 
 fn stage_scan_header(kind: u8, http: crate::HttpUrlPolicy) -> [u8; STAGE_HEADER_LEN] {
+    stage_scan_header_with_version(STAGE_SCAN_FORMAT_VERSION, kind, http)
+}
+
+fn stage_scan_header_with_version(
+    version: u8,
+    kind: u8,
+    http: crate::HttpUrlPolicy,
+) -> [u8; STAGE_HEADER_LEN] {
     let policy = match http {
         crate::HttpUrlPolicy::BlockMetadataAndLinkLocal => 0,
         crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => 1,
     };
-    [STAGE_SCAN_FORMAT_VERSION, kind, policy]
+    [version, kind, policy]
 }
 
 pub(crate) use test_internal::IcebergStageDataEntry;
@@ -92,8 +101,23 @@ pub(crate) fn encode_io_stage_scan(
         )))
     })?;
     let extra: usize = footer_blobs.iter().map(|b| 4 + b.len()).sum();
+    let version = match payload {
+        IoStageScanPayload::Text(scan)
+            if scan
+                .files
+                .iter()
+                .any(|file| !file.physical_hive_values.is_empty()) =>
+        {
+            STAGE_SCAN_FORMAT_VERSION_V2
+        }
+        _ => STAGE_SCAN_FORMAT_VERSION,
+    };
     let mut out = Vec::with_capacity(STAGE_HEADER_LEN + 4 + json.len() + 4 + extra);
-    out.extend_from_slice(&stage_scan_header(BUILTIN_STAGE_SCAN, http_policy));
+    out.extend_from_slice(&stage_scan_header_with_version(
+        version,
+        BUILTIN_STAGE_SCAN,
+        http_policy,
+    ));
     let json_len = u32::try_from(json.len())
         .map_err(|_| IoError::overflow("Stage scan JSON exceeds 4 GiB wire limit"))?;
     out.extend_from_slice(&json_len.to_le_bytes());
@@ -117,7 +141,9 @@ pub(crate) fn decode_io_stage_scan(
     else {
         exn::bail!(IoError::data_corruption("Truncated stage scan header"));
     };
-    if version != STAGE_SCAN_FORMAT_VERSION {
+    let supported = version == STAGE_SCAN_FORMAT_VERSION
+        || (version == STAGE_SCAN_FORMAT_VERSION_V2 && kind == BUILTIN_STAGE_SCAN);
+    if !supported {
         exn::bail!(IoError::data_corruption(format!(
             "Unsupported stage scan format version {version}"
         )));

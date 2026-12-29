@@ -97,15 +97,39 @@ impl HivePartitionSpec {
         physical_col_count: usize,
         filters: &[Expr],
     ) -> bool {
-        if self.fields.is_empty() || filters.is_empty() {
+        self.can_prune_file_with(file_idx, full_schema, physical_col_count, filters, None)
+    }
+
+    /// Like [`Self::can_prune_file`], and also uses `physical_values`: the path values of
+    /// columns that belong to the physical schema.
+    pub(crate) fn can_prune_file_with(
+        &self,
+        file_idx: usize,
+        full_schema: &Schema,
+        physical_col_count: usize,
+        filters: &[Expr],
+        physical_values: Option<&HashMap<usize, ScalarValue>>,
+    ) -> bool {
+        if filters.is_empty() {
             return false;
         }
-        let Some(vals) = self.per_file_values.get(file_idx) else {
+        let virtual_values = self.per_file_values.get(file_idx).into_iter().flatten();
+        let values: HashMap<usize, &ScalarValue> = virtual_values
+            .enumerate()
+            .map(|(idx, value)| (physical_col_count + idx, value))
+            .chain(
+                physical_values
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, value)| !matches!(value, ScalarValue::Variant(_)))
+                    .map(|(&idx, value)| (idx, value)),
+            )
+            .collect();
+        if values.is_empty() {
             return false;
-        };
+        }
         let mut stats: Vec<Option<ColumnStats>> = vec![None; full_schema.len()];
-        for (h_idx, sv) in vals.iter().enumerate() {
-            let col_idx = physical_col_count + h_idx;
+        for (&col_idx, &sv) in &values {
             if col_idx < stats.len() {
                 if sv.is_null() {
                     stats[col_idx] = Some(ColumnStats {
@@ -124,17 +148,16 @@ impl HivePartitionSpec {
         }
         // Additional exact check for NULL Hive partitions against non-null comparisons (`col = x`,
         // `col < x`, `col IS NOT NULL`, `col IN (...)`, `col BETWEEN ...`).
-        filters.iter().any(|expr| {
-            hive_null_partition_prunes_expr(expr, full_schema, physical_col_count, vals)
-        })
+        filters
+            .iter()
+            .any(|expr| hive_null_partition_prunes_expr(expr, full_schema, &values))
     }
 }
 
 fn hive_null_partition_prunes_expr(
     expr: &Expr,
     full_schema: &Schema,
-    physical_col_count: usize,
-    hive_vals: &[ScalarValue],
+    hive_vals: &HashMap<usize, &ScalarValue>,
 ) -> bool {
     let is_null_hive_col = |mut e: &Expr| -> bool {
         while let Expr::Cast { expr, .. } = e {
@@ -142,11 +165,8 @@ fn hive_null_partition_prunes_expr(
         }
         if let Expr::Column { name, .. } = e
             && let Some(idx) = full_schema.index_of(name)
-            && idx >= physical_col_count
         {
-            return hive_vals
-                .get(idx - physical_col_count)
-                .is_some_and(ScalarValue::is_null);
+            return hive_vals.get(&idx).is_some_and(|value| value.is_null());
         }
         false
     };
@@ -795,8 +815,21 @@ pub(crate) fn discover_hive_partitions_full(
     files: &[ExpandedFile],
     physical_schema: &Schema,
 ) -> DiscoveredHiveLayout {
+    discover_hive_partitions_with_overrides(
+        files,
+        physical_schema,
+        &std::collections::BTreeMap::new(),
+    )
+    .expect("inferred Hive partition types never fail validation")
+}
+
+pub(crate) fn discover_hive_partitions_with_overrides(
+    files: &[ExpandedFile],
+    physical_schema: &Schema,
+    column_types: &std::collections::BTreeMap<String, DataType>,
+) -> exn::Result<DiscoveredHiveLayout, IoError> {
     if files.is_empty() {
-        return DiscoveredHiveLayout::default();
+        return Ok(DiscoveredHiveLayout::default());
     }
 
     let physical_names: BTreeSet<String> = physical_schema
@@ -866,19 +899,21 @@ pub(crate) fn discover_hive_partitions_full(
     }
 
     if ordered_keys.is_empty() {
-        return DiscoveredHiveLayout {
+        return Ok(DiscoveredHiveLayout {
             virtual_hive: HivePartitionSpec::default(),
             all_path_keys: all_ordered_keys,
             per_file_key_order,
             per_file_has_duplicate,
             raw_per_file: raw_all_per_file,
-        };
+        });
     }
 
-    // Infer consistent DataType per Hive key: Boolean -> Int64 -> Date32 -> TimestampMicros ->
-    // Utf8.
+    // Infer consistent DataType per Hive key (Boolean -> Int64 -> Date32 -> TimestampMicros ->
+    // Utf8), honoring any explicit `column_types` override so callers can keep string keys such
+    // as leading-zero codes (`zip=02139`) or exact numeric/decimal types.
     let mut fields = Vec::with_capacity(ordered_keys.len());
     let mut col_types = Vec::with_capacity(ordered_keys.len());
+    let mut col_overridden = Vec::with_capacity(ordered_keys.len());
     for key in &ordered_keys {
         let mut has_null = false;
         let mut non_null_vals: Vec<&str> = Vec::new();
@@ -888,16 +923,41 @@ pub(crate) fn discover_hive_partitions_full(
                 _ => has_null = true,
             }
         }
-        let dt = infer_hive_column_type(&non_null_vals);
+        let explicit = column_types
+            .get(key)
+            .or_else(|| {
+                column_types
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, dt)| dt)
+            })
+            .cloned();
+        let is_overridden = explicit.is_some();
+        let dt = explicit.unwrap_or_else(|| infer_hive_column_type(&non_null_vals));
         fields.push(Field::new(key.clone(), dt.clone(), has_null));
         col_types.push(dt);
+        col_overridden.push(is_overridden);
     }
 
     let mut per_file_values = Vec::with_capacity(files.len());
-    for file_map in &raw_per_file {
+    for (file, file_map) in files.iter().zip(raw_per_file.iter()) {
         let mut row = Vec::with_capacity(ordered_keys.len());
-        for (key, dt) in ordered_keys.iter().zip(col_types.iter()) {
+        for ((key, dt), &overridden) in ordered_keys
+            .iter()
+            .zip(col_types.iter())
+            .zip(col_overridden.iter())
+        {
             let sv = match file_map.get(key) {
+                Some(Some(raw)) if overridden => {
+                    let Some(parsed) = parse_typed_hive_value(raw, dt) else {
+                        exn::bail!(IoError::invalid_sql(format!(
+                            "Invalid Hive partition value {raw:?} for column '{key}' with overridden type {} in '{}'",
+                            dt.sql_name(),
+                            redact_uri(&file.uri),
+                        )));
+                    };
+                    parsed
+                }
                 Some(Some(raw)) => parse_hive_scalar(raw, dt),
                 _ => ScalarValue::Null(dt.clone()),
             };
@@ -906,7 +966,7 @@ pub(crate) fn discover_hive_partitions_full(
         per_file_values.push(row);
     }
 
-    DiscoveredHiveLayout {
+    Ok(DiscoveredHiveLayout {
         virtual_hive: HivePartitionSpec {
             fields,
             per_file_values,
@@ -915,7 +975,7 @@ pub(crate) fn discover_hive_partitions_full(
         per_file_key_order,
         per_file_has_duplicate,
         raw_per_file: raw_all_per_file,
-    }
+    })
 }
 
 pub(crate) fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
@@ -956,74 +1016,84 @@ pub(crate) fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
     day_micros.checked_add(sec_micros)?.checked_add(micros_frac)
 }
 
-pub(crate) fn parse_hive_value_for_type(raw: Option<&str>, dt: &DataType) -> ScalarValue {
-    let Some(raw) = raw else {
-        return ScalarValue::Null(dt.clone());
-    };
-    match dt {
+/// Parses a non-null Hive partition path string strictly into `dt`, returning `None` when the
+/// string cannot represent a valid value of `dt` (including `Null` and unsupported nested types).
+pub(crate) fn parse_typed_hive_value(raw: &str, dt: &DataType) -> Option<ScalarValue> {
+    let parsed = match dt {
+        DataType::Null => return None,
         DataType::Boolean => {
             if raw.eq_ignore_ascii_case("true") {
                 ScalarValue::Boolean(true)
             } else if raw.eq_ignore_ascii_case("false") {
                 ScalarValue::Boolean(false)
             } else {
-                ScalarValue::Null(dt.clone())
+                return None;
             }
         }
-        DataType::Int8 => raw
-            .parse::<i8>()
-            .map(ScalarValue::Int8)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Int16 => raw
-            .parse::<i16>()
-            .map(ScalarValue::Int16)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Int32 => raw
-            .parse::<i32>()
-            .map(ScalarValue::Int32)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Int64 => raw
-            .parse::<i64>()
-            .map(ScalarValue::Int64)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::UInt8 => raw
-            .parse::<u8>()
-            .map(ScalarValue::UInt8)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::UInt16 => raw
-            .parse::<u16>()
-            .map(ScalarValue::UInt16)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::UInt32 => raw
-            .parse::<u32>()
-            .map(ScalarValue::UInt32)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::UInt64 => raw
-            .parse::<u64>()
-            .map(ScalarValue::UInt64)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Float32 => raw
-            .parse::<f32>()
-            .map(ScalarValue::Float32)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Float64 => raw
-            .parse::<f64>()
-            .map(ScalarValue::Float64)
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
-        DataType::Decimal(p, s) => {
-            goose_ir::decimal::parse(raw, *p, *s).unwrap_or_else(|_| ScalarValue::Null(dt.clone()))
+        DataType::Int8 => ScalarValue::Int8(raw.parse::<i8>().ok()?),
+        DataType::Int16 => ScalarValue::Int16(raw.parse::<i16>().ok()?),
+        DataType::Int32 => ScalarValue::Int32(raw.parse::<i32>().ok()?),
+        DataType::Int64 => ScalarValue::Int64(raw.parse::<i64>().ok()?),
+        DataType::UInt8 => ScalarValue::UInt8(raw.parse::<u8>().ok()?),
+        DataType::UInt16 => ScalarValue::UInt16(raw.parse::<u16>().ok()?),
+        DataType::UInt32 => ScalarValue::UInt32(raw.parse::<u32>().ok()?),
+        DataType::UInt64 => ScalarValue::UInt64(raw.parse::<u64>().ok()?),
+        DataType::Float32 => {
+            let v = raw.parse::<f32>().ok()?;
+            if !v.is_finite() && raw.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            ScalarValue::Float32(v)
         }
+        DataType::Float64 => {
+            let v = raw.parse::<f64>().ok()?;
+            if !v.is_finite() && raw.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            ScalarValue::Float64(v)
+        }
+        DataType::Decimal(p, s) => goose_ir::decimal::parse(raw, *p, *s).ok()?,
         DataType::Date32 => parse_date32(raw)
             .map(ScalarValue::Date32)
             .or_else(|_| raw.parse::<i32>().map(ScalarValue::Date32))
-            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+            .ok()?,
         DataType::TimestampMicros => parse_hive_timestamp_micros(raw)
             .or_else(|| raw.parse::<i64>().ok())
-            .map(ScalarValue::TimestampMicros)
-            .unwrap_or_else(|| ScalarValue::Null(dt.clone())),
+            .map(ScalarValue::TimestampMicros)?,
         DataType::Utf8 => ScalarValue::Utf8(raw.to_owned()),
-        _ => parse_hive_scalar(raw, dt),
-    }
+        DataType::Binary => crate::sink::parse_partition_string_to_scalar(raw, dt).ok()?,
+        DataType::Variant => goose_ir::variant::parse_json(raw)
+            .or_else(|_| goose_ir::variant::parse_json(&serde_json::json!(raw).to_string()))
+            .map(ScalarValue::Variant)
+            .ok()?,
+        _ => return None,
+    };
+    (!parsed.is_null() && parsed.data_type() == *dt).then_some(parsed)
+}
+
+pub(crate) fn parse_hive_value_for_type(raw: Option<&str>, dt: &DataType) -> ScalarValue {
+    raw.and_then(|text| parse_typed_hive_value(text, dt))
+        .unwrap_or_else(|| ScalarValue::Null(dt.clone()))
+}
+
+/// The value a file's path gives to a column that is also part of the physical schema.
+pub(crate) fn physical_hive_value(
+    raw: Option<&str>,
+    field: &Field,
+    file_key: &str,
+) -> exn::Result<ScalarValue, IoError> {
+    let Some(text) = raw else {
+        return Ok(ScalarValue::Null(field.data_type.clone()));
+    };
+    parse_typed_hive_value(text, &field.data_type).ok_or_else(|| {
+        IoError::data_corruption(format!(
+            "Partition value conflict in '{}': path value {text:?} is incompatible with column '{}' type {}",
+            redact_uri(file_key),
+            field.name,
+            field.data_type.sql_name()
+        ))
+        .into()
+    })
 }
 
 fn infer_hive_column_type(values: &[&str]) -> DataType {

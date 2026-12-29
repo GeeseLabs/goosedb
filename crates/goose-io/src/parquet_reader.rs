@@ -524,6 +524,7 @@ impl ParquetTableSource {
         let total_rows: u64 = files.iter().map(|cf| cf.total_rows).sum();
         let total_bytes: u64 = files.iter().map(|cf| cf.file_size).sum();
         let schema = unify_file_schemas(&mut files)?;
+        let partition_layout = footer_partition_layout(&files, &[], None);
 
         Ok(Self {
             name: name.into(),
@@ -534,7 +535,7 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
-            partition_layout: PartitionLayoutSpec::default(),
+            partition_layout,
             physical_hive_values: Vec::new(),
             files: ParquetFiles::Eager(files),
             total_rows: Estimate::Exact {
@@ -580,7 +581,7 @@ impl ParquetTableSource {
         )
     }
 
-    fn open_expanded_locations(
+    pub(crate) fn open_expanded_locations(
         name: impl Into<String>,
         expanded: &[ExpandedFile],
         listed_sizes: &HashMap<String, u64>,
@@ -674,7 +675,7 @@ impl ParquetTableSource {
         let hive = discovered.virtual_hive;
         let file_schema_refs: Vec<&Schema> = files.iter().map(|f| &f.file_schema).collect();
         let encoding = detect_partition_encoding(&file_schema_refs, &discovered.all_path_keys);
-        let partition_layout = PartitionLayoutSpec::merge(&[], &discovered.all_path_keys, encoding);
+        let partition_layout = footer_partition_layout(&files, &discovered.all_path_keys, encoding);
         let physical_hive_values: Vec<HashMap<usize, goose_ir::ScalarValue>> = files
             .iter()
             .enumerate()
@@ -765,6 +766,7 @@ impl ParquetTableSource {
         let total_rows = files.iter().map(|file| file.total_rows).sum();
         let total_bytes = files.iter().map(|file| file.file_size).sum();
         let schema = unify_file_schemas(&mut files)?;
+        let partition_layout = footer_partition_layout(&files, &[], None);
         Ok(Self {
             name: name.into(),
             paths,
@@ -774,7 +776,7 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
-            partition_layout: PartitionLayoutSpec::default(),
+            partition_layout,
             physical_hive_values: Vec::new(),
             files: ParquetFiles::Eager(files),
             total_rows: Estimate::Exact {
@@ -1364,6 +1366,19 @@ impl ParquetTableSource {
         }
         Ok((morsels, stats))
     }
+}
+
+fn footer_partition_layout(
+    files: &[CachedParquetFile],
+    path_keys: &[String],
+    encoding: Option<crate::dataset_layout::PartitionColumnEncoding>,
+) -> PartitionLayoutSpec {
+    let footer_partitions = files
+        .iter()
+        .map(|f| crate::dataset_layout::decode_footer_partition_columns(&f.metadata))
+        .find(|columns| !columns.is_empty())
+        .unwrap_or_default();
+    PartitionLayoutSpec::merge(&footer_partitions, path_keys, encoding)
 }
 
 fn validate_physical_hive_consistency(

@@ -27,6 +27,7 @@ use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::Encoding;
 use parquet::basic::LogicalType;
+use parquet::file::metadata::KeyValue;
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
@@ -306,10 +307,18 @@ pub struct AdaptiveParquetWriter {
     plan: ParquetEncodePlan,
     profiles: Vec<ColumnProfile>,
     sorting_columns: Vec<SortingColumn>,
+    /// Encoded partition columns of the dataset the file belongs to.
+    partition_columns: Option<String>,
     bounded_work_bytes: Option<usize>,
 }
 
 impl AdaptiveParquetWriter {
+    /// Records the partition columns of the dataset in the footer. A dataset without rows has no
+    /// partition directories that could state them.
+    pub(crate) fn set_partition_columns(&mut self, columns: &[String]) {
+        self.partition_columns = crate::dataset_layout::encode_cas_partition_columns(columns);
+    }
+
     pub(crate) fn set_sort_order(&mut self, order: &[crate::sink::SortFieldWire]) {
         // Only a contiguous prefix of the declared ordering is valid after projection.
         self.sorting_columns = order
@@ -529,6 +538,7 @@ impl AdaptiveParquetWriter {
             plan,
             profiles: Vec::new(),
             sorting_columns: Vec::new(),
+            partition_columns: None,
             bounded_work_bytes: None,
         })
     }
@@ -811,6 +821,12 @@ impl AdaptiveParquetWriter {
         );
         if !self.sorting_columns.is_empty() {
             builder = builder.set_sorting_columns(Some(std::mem::take(&mut self.sorting_columns)));
+        }
+        if let Some(columns) = self.partition_columns.take() {
+            builder = builder.set_key_value_metadata(Some(vec![KeyValue::new(
+                crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+                columns,
+            )]));
         }
         if emergency {
             builder = builder

@@ -82,7 +82,7 @@ pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
     }
 }
 
-pub(super) fn parse_partition_string_to_scalar(
+pub(crate) fn parse_partition_string_to_scalar(
     raw: &str,
     dt: &DataType,
 ) -> exn::Result<ScalarValue, IoError> {

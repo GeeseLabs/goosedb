@@ -17,6 +17,8 @@
 //! and quote/newline-safe byte-range parallel [`CustomMorsel`] stripes.
 
 use std::any::Any;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
 use std::path::Path;
@@ -31,11 +33,14 @@ use goose_vector::RowVector;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::dataset_layout::PartitionLayoutSpec;
+use crate::dataset_layout::detect_partition_encoding;
 use crate::glob_hive::ExpandedFile;
 use crate::glob_hive::HivePartitionSpec;
-use crate::glob_hive::discover_hive_partitions;
+use crate::glob_hive::discover_hive_partitions_with_overrides;
 use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::is_text_data_extension;
+use crate::glob_hive::physical_hive_value;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::open_store_for_location;
@@ -93,8 +98,12 @@ use output::TextOutput;
 pub const DEFAULT_TEXT_STRIPE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const SCHEMA_INFER_MAX_RECORDS: usize = 8192;
 const SCHEMA_INFER_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
+const SCHEMA_SAMPLE_FILES: usize = 8;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Path values of the physical columns of one file, by column index.
+pub(crate) type PhysicalHiveValues = Arc<HashMap<usize, ScalarValue>>;
 
 #[derive(Debug, Clone)]
 pub(crate) enum TextMorselPayload {
@@ -127,6 +136,8 @@ pub struct TextMorsel {
     pub full_schema: Schema,
     pub projection: Option<Vec<usize>>,
     pub hive_values: Vec<ScalarValue>,
+    /// Path values of physical columns, which a file may leave out.
+    pub(crate) physical_hive_values: PhysicalHiveValues,
     /// True when `byte_start..byte_end` is already aligned to exact record boundaries (CSV/TSV
     /// or single-stripe JSONL); false for lazy JSONL mid-file byte ranges that trim the partial
     /// leading line and extend through the trailing newline.
@@ -183,12 +194,13 @@ impl TextMorsel {
                     leaf.output
                 };
                 let field = self.physical_schema.fields.get(phys)?;
-                (field.data_type == goose_ir::DataType::Variant && !leaf.path.is_empty()).then(
-                    || goose_vector::VariantLeaf {
-                        output: phys,
-                        ..leaf.clone()
-                    },
-                )
+                (!self.physical_hive_values.contains_key(&phys)
+                    && field.data_type == goose_ir::DataType::Variant
+                    && !leaf.path.is_empty())
+                .then(|| goose_vector::VariantLeaf {
+                    output: phys,
+                    ..leaf.clone()
+                })
             })
             .collect()
     }
@@ -208,8 +220,11 @@ impl CustomMorsel for TextMorsel {
                         Some(projection) => *projection.get(*output)?,
                         None => *output,
                     };
-                    // Duplicate output positions may have independent whole-object consumers.
+                    // Duplicate output positions may have independent whole-object consumers, and
+                    // physical Hive Variant columns need full-object decoding so omitted records
+                    // receive their path value.
                     if keys.is_empty()
+                        || self.physical_hive_values.contains_key(&phys)
                         || self
                             .projection
                             .as_ref()
@@ -301,10 +316,11 @@ impl CsvColumns {
         fields: &CsvRecord,
         schema: &Schema,
         header: bool,
+        physical_hive: &HashMap<usize, ScalarValue>,
     ) -> exn::Result<Self, IoError> {
         let count = fields.len();
         if !header {
-            return Ok(Self::positional(schema.len(), count));
+            return Self::positional_with_hive(schema.len(), count, physical_hive);
         }
         let mut names = (0..count)
             .map(|i| fields.get(data, i).map(str::to_owned))
@@ -320,6 +336,37 @@ impl CsvColumns {
         let positions = (0..schema_len).map(|i| (i < count).then_some(i)).collect();
         Self { positions, count }
     }
+
+    fn positional_with_hive(
+        schema_len: usize,
+        count: usize,
+        physical_hive: &HashMap<usize, ScalarValue>,
+    ) -> exn::Result<Self, IoError> {
+        if !physical_hive.is_empty() {
+            if count + physical_hive.len() == schema_len {
+                let mut next_col = 0usize;
+                let positions = (0..schema_len)
+                    .map(|i| {
+                        if physical_hive.contains_key(&i) {
+                            None
+                        } else {
+                            let col = next_col;
+                            next_col += 1;
+                            Some(col)
+                        }
+                    })
+                    .collect();
+                return Ok(Self { positions, count });
+            }
+            if count > 0 && count < schema_len {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Ambiguous headerless CSV column count {count} for schema of {schema_len} columns with {} Hive partition column(s)",
+                    physical_hive.len()
+                )));
+            }
+        }
+        Ok(Self::positional(schema_len, count))
+    }
 }
 
 struct TextFileEntry {
@@ -331,6 +378,29 @@ struct TextFileEntry {
     /// Cached quote-safe record stripe ranges `(start, end)` for CSV/TSV files.
     csv_stripes: parking_lot::Mutex<Option<CsvStripes>>,
     csv_positions: OnceLock<CsvColumns>,
+}
+
+impl TextFileEntry {
+    fn new(key: &str, format: TextFormat) -> Self {
+        Self {
+            key: key.to_owned(),
+            json_document: if format != TextFormat::Jsonl {
+                OnceLock::from(false)
+            } else if TextCompression::location(key)
+                .0
+                .rsplit_once('.')
+                .is_some_and(|(_, e)| e.eq_ignore_ascii_case("json"))
+            {
+                OnceLock::from(true)
+            } else {
+                OnceLock::new()
+            },
+            file_len: OnceLock::new(),
+            compression: OnceLock::new(),
+            csv_stripes: Default::default(),
+            csv_positions: OnceLock::new(),
+        }
+    }
 }
 
 /// Streaming, parallel RFC 4180 CSV/TSV and NDJSON/JSONL [`TableSource`].
@@ -345,7 +415,10 @@ pub struct TextTableSource {
     schema: Schema,
     visible_schema: Option<Schema>,
     hive: HivePartitionSpec,
-    declared_partition_columns: Vec<String>,
+    /// Without an encoding until [`Self::partition_layout`] samples a declared table.
+    partition_columns: PartitionLayoutSpec,
+    partition_layout: OnceLock<PartitionLayoutSpec>,
+    physical_hive_values: Vec<PhysicalHiveValues>,
     pub(crate) stripe_bytes: u64,
     pub(crate) store: Option<Arc<dyn ObjectStore>>,
     storage_credentials: StorageCredentials,
@@ -458,28 +531,11 @@ impl TextTableSource {
         let keys: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
         let files: Vec<TextFileEntry> = keys
             .iter()
-            .map(|key| TextFileEntry {
-                key: key.clone(),
-                json_document: if format != TextFormat::Jsonl {
-                    OnceLock::from(false)
-                } else if TextCompression::location(key)
-                    .0
-                    .rsplit_once('.')
-                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case("json"))
-                {
-                    OnceLock::from(true)
-                } else {
-                    OnceLock::new()
-                },
-                file_len: OnceLock::new(),
-                compression: OnceLock::new(),
-                csv_stripes: Default::default(),
-                csv_positions: OnceLock::new(),
-            })
+            .map(|key| TextFileEntry::new(key, format))
             .collect();
-        let hive = discover_hive_partitions(&expanded, &declared_schema);
+        let hive = discover_text_hive(&expanded, &declared_schema, &options.column_types)?;
         let mut full_fields = declared_schema.fields.to_vec();
-        full_fields.extend(hive.fields.iter().cloned());
+        full_fields.extend(hive.virtual_hive.fields.iter().cloned());
         let schema = Schema::new(full_fields);
         options.validate_column_types(&schema)?;
         Ok(Self {
@@ -492,8 +548,10 @@ impl TextTableSource {
             physical_schema: declared_schema,
             schema,
             visible_schema: None,
-            hive,
-            declared_partition_columns: Vec::new(),
+            hive: hive.virtual_hive,
+            partition_columns: hive.partition_columns,
+            partition_layout: OnceLock::new(),
+            physical_hive_values: hive.physical_values,
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store,
             storage_credentials: credentials,
@@ -610,7 +668,9 @@ impl TextTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
-            declared_partition_columns: Vec::new(),
+            partition_columns: PartitionLayoutSpec::default(),
+            partition_layout: OnceLock::new(),
+            physical_hive_values: Vec::new(),
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store: None,
             storage_credentials: StorageCredentials::default(),
@@ -674,22 +734,85 @@ impl TextTableSource {
         &self.keys
     }
 
+    /// Columns the files store. A partition column that only paths carry is not among them,
+    /// unless the table declares it.
+    pub fn physical_schema(&self) -> &Schema {
+        &self.physical_schema
+    }
+
+    /// The partition columns and whether files store them. A table opened with a declared
+    /// schema samples its files on the first call.
+    pub fn partition_layout(&self) -> &PartitionLayoutSpec {
+        self.partition_layout.get_or_init(|| {
+            let mut layout = self.partition_columns.clone();
+            if layout.encoding.is_none() && !layout.is_empty() {
+                layout.encoding = self.sample_partition_encoding().unwrap_or_else(|error| {
+                    log::warn!("Failed to sample the partition layout of a text table: {error}");
+                    None
+                });
+            }
+            layout
+        })
+    }
+
+    fn sample_partition_encoding(
+        &self,
+    ) -> exn::Result<Option<crate::dataset_layout::PartitionColumnEncoding>, IoError> {
+        let path_keys: Vec<String> = self
+            .partition_columns
+            .columns
+            .iter()
+            .filter(|name| {
+                self.hive
+                    .fields
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case(name))
+                    || self.physical_schema.index_of(name).is_some_and(|idx| {
+                        self.physical_hive_values
+                            .iter()
+                            .any(|values| values.contains_key(&idx))
+                    })
+            })
+            .cloned()
+            .collect();
+        if path_keys.is_empty() {
+            return Ok(None);
+        }
+        let mut options = (*self.options).clone();
+        let mut schemas = Vec::new();
+        for index in sampled_indices(self.files.len()) {
+            if let Some(fields) = sample::sample_file(
+                &self.files[index],
+                self.store.as_ref(),
+                self.format,
+                &mut options,
+                SCHEMA_INFER_SAMPLE_BYTES / SCHEMA_SAMPLE_FILES,
+                SCHEMA_SAMPLE_FILES,
+            )? {
+                schemas.push(sampled_names(&fields));
+            }
+        }
+        Ok(detect_partition_encoding(
+            &schemas.iter().collect::<Vec<_>>(),
+            &path_keys,
+        ))
+    }
+
     pub fn with_declared_partition_columns(mut self, declared: &[String]) -> Self {
-        let layout = crate::dataset_layout::PartitionLayoutSpec::merge(
-            declared,
-            &self.partition_columns(),
-            None,
-        );
-        self.declared_partition_columns = layout.columns;
+        self.partition_columns = self.merged_partition_columns(declared);
+        self.partition_layout = OnceLock::new();
         self
     }
 
-    pub fn clone_with_declared_partition_columns(&self, declared: &[String]) -> Self {
-        let layout = crate::dataset_layout::PartitionLayoutSpec::merge(
+    fn merged_partition_columns(&self, declared: &[String]) -> PartitionLayoutSpec {
+        PartitionLayoutSpec::merge(
             declared,
             &self.partition_columns(),
-            None,
-        );
+            self.partition_columns.encoding,
+        )
+    }
+
+    pub fn clone_with_declared_partition_columns(&self, declared: &[String]) -> Self {
         let files = self
             .files
             .iter()
@@ -713,7 +836,9 @@ impl TextTableSource {
             schema: self.schema.clone(),
             visible_schema: self.visible_schema.clone(),
             hive: self.hive.clone(),
-            declared_partition_columns: layout.columns,
+            partition_columns: self.merged_partition_columns(declared),
+            partition_layout: OnceLock::new(),
+            physical_hive_values: self.physical_hive_values.clone(),
             stripe_bytes: self.stripe_bytes,
             store: self.store.clone(),
             storage_credentials: self.storage_credentials.clone(),
@@ -723,9 +848,10 @@ impl TextTableSource {
 
     pub fn partition_columns(&self) -> Vec<String> {
         let visible = self.schema();
-        if !self.declared_partition_columns.is_empty() {
+        if !self.partition_columns.is_empty() {
             return self
-                .declared_partition_columns
+                .partition_columns
+                .columns
                 .iter()
                 .filter_map(|name| {
                     visible
@@ -810,70 +936,21 @@ impl TextTableSource {
         let keys: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
         let mut files: Vec<TextFileEntry> = keys
             .iter()
-            .map(|key| TextFileEntry {
-                key: key.clone(),
-                json_document: if format != TextFormat::Jsonl {
-                    OnceLock::from(false)
-                } else if TextCompression::location(key)
-                    .0
-                    .rsplit_once('.')
-                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case("json"))
-                {
-                    OnceLock::from(true)
-                } else {
-                    OnceLock::new()
-                },
-                file_len: OnceLock::new(),
-                compression: OnceLock::new(),
-                csv_stripes: Default::default(),
-                csv_positions: OnceLock::new(),
-            })
+            .map(|key| TextFileEntry::new(key, format))
             .collect();
 
-        let samples = expanded.len().min(8);
-        let byte_budget = SCHEMA_INFER_SAMPLE_BYTES / samples;
-        let mut fields: Vec<SampleField> = Vec::new();
-        for n in 0..samples {
-            let index = n * (expanded.len() - 1) / (samples - 1).max(1);
-            let entry = &mut files[index];
-            let Some(schema) = sample::sample_file(
-                entry,
-                store.as_ref(),
-                format,
-                &mut options,
-                byte_budget,
-                samples,
-            )?
-            else {
-                continue;
-            };
-            // Match duplicate names by occurrence, preserving physical column order.
-            let mut matched = vec![false; fields.len()];
-            for mut field in schema {
-                if let Some(i) = fields
-                    .iter()
-                    .enumerate()
-                    .position(|(i, f)| !matched[i] && f.name == field.name)
-                {
-                    matched[i] = true;
-                    let prior = &mut fields[i];
-                    prior.nullable |= field.nullable;
-                    prior.ty = prior.ty.merge_for(field.ty, format == TextFormat::Jsonl);
-                } else {
-                    field.nullable |= n > 0;
-                    fields.push(field);
-                    matched.push(true);
-                }
-            }
-            for (field, present) in fields.iter_mut().zip(matched) {
-                field.nullable |= !present;
-            }
-        }
-        let physical_schema = sample_schema(fields, samples < expanded.len(), &options)?;
+        let (fields, file_schemas) =
+            sample_dataset(&mut files, store.as_ref(), format, &mut options)?;
+        let physical_schema =
+            sample_schema(fields, expanded.len() > SCHEMA_SAMPLE_FILES, &options)?;
 
-        let hive = discover_hive_partitions(&expanded, &physical_schema);
+        let mut hive = discover_text_hive(&expanded, &physical_schema, &options.column_types)?;
+        hive.partition_columns.encoding = detect_partition_encoding(
+            &file_schemas.iter().collect::<Vec<_>>(),
+            &hive.partition_columns.columns,
+        );
         let mut full_fields = physical_schema.fields.to_vec();
-        full_fields.extend(hive.fields.iter().cloned());
+        full_fields.extend(hive.virtual_hive.fields.iter().cloned());
         let schema = Schema::new(full_fields);
         options.validate_column_types(&schema)?;
 
@@ -887,8 +964,10 @@ impl TextTableSource {
             physical_schema,
             schema,
             visible_schema: None,
-            hive,
-            declared_partition_columns: Vec::new(),
+            hive: hive.virtual_hive,
+            partition_columns: hive.partition_columns,
+            partition_layout: OnceLock::new(),
+            physical_hive_values: hive.physical_values,
             stripe_bytes: stripe_bytes.max(1),
             store,
             storage_credentials: credentials,
@@ -937,6 +1016,7 @@ impl TextTableSource {
 
     fn csv_positions(
         &self,
+        file_idx: usize,
         entry: &TextFileEntry,
         stripes: &[(u64, u64)],
     ) -> exn::Result<CsvColumns, IoError> {
@@ -961,7 +1041,16 @@ impl TextTableSource {
                     break;
                 }
             }
-            let cols = CsvColumns::positional(self.physical_schema.len(), row.len());
+            let empty_hive = HashMap::new();
+            let physical_hive = self
+                .physical_hive_values
+                .get(file_idx)
+                .map_or(&empty_hive, Arc::as_ref);
+            let cols = CsvColumns::positional_with_hive(
+                self.physical_schema.len(),
+                row.len(),
+                physical_hive,
+            )?;
             return Ok(entry.csv_positions.get_or_init(|| cols).clone());
         }
         let header_len = stripes
@@ -994,7 +1083,7 @@ impl TextTableSource {
         compression: TextCompression,
         columns: Option<&CsvColumns>,
         projection: Option<Vec<usize>>,
-        hive_values: Vec<ScalarValue>,
+        (hive_values, physical_hive_values): (Vec<ScalarValue>, PhysicalHiveValues),
     ) -> TextMorsel {
         let (entry, file_len) = file;
         let (stripe_idx, byte_start, byte_end, aligned_boundaries) = span;
@@ -1026,6 +1115,7 @@ impl TextTableSource {
             full_schema: self.schema.clone(),
             projection,
             hive_values,
+            physical_hive_values,
             aligned_boundaries,
             file_len,
         }
@@ -1036,6 +1126,50 @@ impl TextTableSource {
             .max(1)
             .saturating_mul(self.physical_schema.nominal_row_bytes());
         self.stripe_bytes.min(bytes as u64).max(1)
+    }
+
+    fn can_prune_file(&self, file_idx: usize, filters: &[Expr]) -> bool {
+        if self.options.ignore_errors {
+            return self.hive.can_prune_file_with(
+                file_idx,
+                &self.schema,
+                self.physical_schema.len(),
+                filters,
+                None,
+            );
+        }
+        let filtered;
+        let physical_hive = match self.physical_hive_values.get(file_idx) {
+            Some(values)
+                if values.keys().any(|&idx| {
+                    self.physical_schema
+                        .fields()
+                        .get(idx)
+                        .is_some_and(|f| f.data_type == goose_ir::DataType::Variant)
+                }) =>
+            {
+                filtered = values
+                    .iter()
+                    .filter(|&(&idx, _)| {
+                        self.physical_schema
+                            .fields()
+                            .get(idx)
+                            .is_some_and(|f| f.data_type != goose_ir::DataType::Variant)
+                    })
+                    .map(|(&idx, value)| (idx, value.clone()))
+                    .collect::<HashMap<_, _>>();
+                Some(&filtered)
+            }
+            Some(values) => Some(values.as_ref()),
+            None => None,
+        };
+        self.hive.can_prune_file_with(
+            file_idx,
+            &self.schema,
+            self.physical_schema.len(),
+            filters,
+            physical_hive,
+        )
     }
 
     fn plan_stripes(
@@ -1061,15 +1195,11 @@ impl TextTableSource {
             other => other,
         };
         let proj_opt = projection.map(|p| p.to_vec());
-        let phys_len = self.physical_schema.len();
 
         let mut files = Vec::new();
         let mut splittable_bytes = 0u64;
         for (file_idx, entry) in self.files.iter().enumerate() {
-            if self
-                .hive
-                .can_prune_file(file_idx, &self.schema, phys_len, filters)
-            {
+            if self.can_prune_file(file_idx, filters) {
                 stats.pruned_files += 1;
                 continue;
             }
@@ -1103,12 +1233,17 @@ impl TextTableSource {
                 .clamp(stripe_bytes.min(256 * 1024), stripe_bytes)
         });
         for (file_idx, entry, compression) in files {
-            let hive_values = self
-                .hive
-                .per_file_values
-                .get(file_idx)
-                .cloned()
-                .unwrap_or_default();
+            let hive_values = (
+                self.hive
+                    .per_file_values
+                    .get(file_idx)
+                    .cloned()
+                    .unwrap_or_default(),
+                self.physical_hive_values
+                    .get(file_idx)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
 
             if compression != TextCompression::None
                 || self.stdin.is_some()
@@ -1149,7 +1284,7 @@ impl TextTableSource {
                     if file_len == 0 {
                         continue;
                     }
-                    let columns = self.csv_positions(entry, &stripes)?;
+                    let columns = self.csv_positions(file_idx, entry, &stripes)?;
                     for (stripe_idx, (start, end)) in stripes.into_iter().enumerate() {
                         let mut morsel = self.build_morsel(
                             (entry, file_len),
@@ -1231,6 +1366,7 @@ impl TextTableSource {
         let mut keys = Vec::with_capacity(scan.files.len());
         let mut files = Vec::with_capacity(scan.files.len());
         let mut per_file_values = Vec::with_capacity(scan.files.len());
+        let mut physical_hive_values = Vec::with_capacity(scan.files.len());
         for f in scan.files {
             credentials.location_policy().check_read_path(&f.key)?;
             let mut hvals = Vec::with_capacity(f.hive_values.len());
@@ -1240,6 +1376,19 @@ impl TextTableSource {
             if !hive_fields.is_empty() {
                 per_file_values.push(hvals);
             }
+            let physical_values = f
+                .physical_hive_values
+                .into_iter()
+                .map(|(idx, value)| {
+                    if idx >= physical_schema.len() {
+                        exn::bail!(IoError::data_corruption(
+                            "Invalid partition column index in scan descriptor"
+                        ));
+                    }
+                    Ok((idx, value.into_ir()?))
+                })
+                .collect::<exn::Result<HashMap<_, _>, IoError>>()?;
+            physical_hive_values.push(Arc::new(physical_values));
             let len_cell = OnceLock::new();
             if let Some(len) = f.file_len {
                 let _ = len_cell.set(len);
@@ -1283,7 +1432,9 @@ impl TextTableSource {
             schema,
             visible_schema,
             hive,
-            declared_partition_columns: Vec::new(),
+            partition_columns: PartitionLayoutSpec::default(),
+            partition_layout: OnceLock::new(),
+            physical_hive_values,
             stripe_bytes: scan.stripe_bytes.max(1),
             store,
             storage_credentials: credentials,
@@ -1313,14 +1464,10 @@ impl TableSource for TextTableSource {
         if !self.supports_distributed_scan() {
             return Ok(None);
         }
-        let phys_len = self.physical_schema.len();
         let mut stage_files = Vec::with_capacity(self.files.len());
         let mut pre_pruned_files = self.pre_pruned_files;
         for (file_idx, entry) in self.files.iter().enumerate() {
-            if self
-                .hive
-                .can_prune_file(file_idx, &self.schema, phys_len, filters)
-            {
+            if self.can_prune_file(file_idx, filters) {
                 pre_pruned_files += 1;
                 continue;
             }
@@ -1345,6 +1492,15 @@ impl TableSource for TextTableSource {
                 csv_stripes,
                 csv_stripe_start_lines,
                 hive_values,
+                physical_hive_values: self
+                    .physical_hive_values
+                    .get(file_idx)
+                    .into_iter()
+                    .flat_map(|values| values.iter())
+                    .map(|(&idx, value)| (idx, WireScalar::from(value)))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into_iter()
+                    .collect(),
             });
         }
         let scan = TextStageScan {
@@ -1402,11 +1558,7 @@ impl TableSource for TextTableSource {
         self.files
             .iter()
             .enumerate()
-            .filter(|(i, _)| {
-                !self
-                    .hive
-                    .can_prune_file(*i, &self.schema, self.physical_schema.len(), filters)
-            })
+            .filter(|(i, _)| !self.can_prune_file(*i, filters))
             .try_fold(0u64, |total, (_, file)| {
                 Some(total.saturating_add(*file.file_len.get()?))
             })
@@ -1631,6 +1783,232 @@ impl TableSource for TextTableSource {
         output.flush()?;
         Ok(())
     }
+}
+
+/// Infers the columns of a dataset from a few of its files, and returns the names each of those
+/// files stores.
+fn sample_dataset(
+    files: &mut [TextFileEntry],
+    store: Option<&Arc<dyn ObjectStore>>,
+    format: TextFormat,
+    options: &mut TextScanOptions,
+) -> exn::Result<(Vec<SampleField>, Vec<Schema>), IoError> {
+    let samples = files.len().min(SCHEMA_SAMPLE_FILES);
+    let byte_budget = SCHEMA_INFER_SAMPLE_BYTES / samples;
+    let mut fields: Vec<SampleField> = Vec::new();
+    let mut file_schemas = Vec::with_capacity(samples);
+    for (n, index) in sampled_indices(files.len()).enumerate() {
+        let entry = &mut files[index];
+        let Some(schema) =
+            sample::sample_file(entry, store, format, options, byte_budget, samples)?
+        else {
+            continue;
+        };
+        file_schemas.push(sampled_names(&schema));
+        // Match duplicate names by occurrence, preserving physical column order.
+        let mut matched = vec![false; fields.len()];
+        for mut field in schema {
+            if let Some(i) = fields
+                .iter()
+                .enumerate()
+                .position(|(i, f)| !matched[i] && f.name == field.name)
+            {
+                matched[i] = true;
+                let prior = &mut fields[i];
+                prior.nullable |= field.nullable;
+                prior.ty = prior.ty.merge_for(field.ty, format == TextFormat::Jsonl);
+            } else {
+                field.nullable |= n > 0;
+                fields.push(field);
+                matched.push(true);
+            }
+        }
+        for (field, present) in fields.iter_mut().zip(matched) {
+            field.nullable |= !present;
+        }
+    }
+    Ok((fields, file_schemas))
+}
+
+/// What the files of an existing text dataset show about its layout.
+pub(crate) struct SampledTextLayout {
+    /// Columns the files store. A column without any value has the type `Null`.
+    pub(crate) physical: Schema,
+    /// The physical columns and those only paths carry.
+    pub(crate) logical: Schema,
+    pub(crate) partitions: PartitionLayoutSpec,
+}
+
+/// Samples the dataset in directory `location`, or returns `None` when no file states a column
+/// or partition layout.
+pub(crate) fn sample_text_layout(
+    location: &str,
+    format: TextFormat,
+    options: TextScanOptions,
+    credentials: &StorageCredentials,
+) -> exn::Result<Option<SampledTextLayout>, IoError> {
+    let filter: fn(&str) -> bool = match format {
+        TextFormat::Csv => |p| TextFormat::from_location(p) == Some(TextFormat::Csv),
+        TextFormat::Tsv => |p| TextFormat::from_location(p) == Some(TextFormat::Tsv),
+        TextFormat::Jsonl => |p| TextFormat::from_location(p) == Some(TextFormat::Jsonl),
+    };
+    let locations = [location.to_owned()];
+    let expanded = match expand_locations_with_roots(&locations, credentials, Some(filter)) {
+        Ok(expanded) if !expanded.is_empty() => expanded,
+        Ok(_) => return Ok(None),
+        Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    sample_text_layout_from_expanded(location, &expanded, format, options, credentials)
+}
+
+/// Samples an explicit list of already-discovered dataset keys relative to `location`, without
+/// re-listing the remote prefix.
+pub(crate) fn sample_text_layout_from_keys(
+    location: &str,
+    keys: &[String],
+    format: TextFormat,
+    options: TextScanOptions,
+    credentials: &StorageCredentials,
+) -> exn::Result<Option<SampledTextLayout>, IoError> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let expanded: Vec<ExpandedFile> = keys
+        .iter()
+        .map(|uri| ExpandedFile {
+            uri: uri.clone(),
+            scan_root: Some(location.to_owned()),
+        })
+        .collect();
+    sample_text_layout_from_expanded(location, &expanded, format, options, credentials)
+}
+
+fn sample_text_layout_from_expanded(
+    location: &str,
+    expanded: &[ExpandedFile],
+    format: TextFormat,
+    mut options: TextScanOptions,
+    credentials: &StorageCredentials,
+) -> exn::Result<Option<SampledTextLayout>, IoError> {
+    let store = is_remote_uri(location)
+        .then(|| open_store_for_location(location, credentials.clone()))
+        .transpose()?;
+    let mut files: Vec<TextFileEntry> = expanded
+        .iter()
+        .map(|file| TextFileEntry::new(&file.uri, format))
+        .collect();
+    let (fields, file_schemas) = sample_dataset(&mut files, store.as_ref(), format, &mut options)?;
+    if fields.is_empty() {
+        let hive = discover_text_hive(expanded, &Schema::empty(), &options.column_types)?;
+        if hive.partition_columns.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(SampledTextLayout {
+            physical: Schema::empty(),
+            logical: Schema::new(hive.virtual_hive.fields),
+            partitions: hive.partition_columns,
+        }));
+    }
+    let physical = Schema::new(
+        fields
+            .into_iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                let dt = options
+                    .column_type_override(&field.name, idx)
+                    .unwrap_or_else(|| field.ty.known_type());
+                goose_ir::Field::new(field.name, dt, true)
+            })
+            .collect(),
+    );
+    let mut hive = discover_text_hive(expanded, &physical, &options.column_types)?;
+    hive.partition_columns.encoding = detect_partition_encoding(
+        &file_schemas.iter().collect::<Vec<_>>(),
+        &hive.partition_columns.columns,
+    );
+    let mut logical = physical.fields.to_vec();
+    logical.extend(hive.virtual_hive.fields);
+    Ok(Some(SampledTextLayout {
+        physical,
+        logical: Schema::new(logical),
+        partitions: hive.partition_columns,
+    }))
+}
+
+/// Indices of the files whose schemas stand for a dataset of `len` files.
+fn sampled_indices(len: usize) -> impl Iterator<Item = usize> {
+    let samples = len.min(SCHEMA_SAMPLE_FILES);
+    (0..samples).map(move |n| n * (len - 1) / (samples - 1).max(1))
+}
+
+fn sampled_names(fields: &[SampleField]) -> Schema {
+    Schema::new(
+        fields
+            .iter()
+            .map(|f| goose_ir::Field::new(f.name.clone(), goose_ir::DataType::Utf8, true))
+            .collect(),
+    )
+}
+
+struct TextHiveLayout {
+    virtual_hive: HivePartitionSpec,
+    partition_columns: PartitionLayoutSpec,
+    physical_values: Vec<PhysicalHiveValues>,
+}
+
+/// Reads the partition directories of a dataset, which must agree on their keys.
+fn discover_text_hive(
+    files: &[ExpandedFile],
+    physical_schema: &Schema,
+    column_types: &std::collections::BTreeMap<String, goose_ir::DataType>,
+) -> exn::Result<TextHiveLayout, IoError> {
+    let discovered = discover_hive_partitions_with_overrides(files, physical_schema, column_types)?;
+    let virtual_names: BTreeSet<String> = discovered
+        .virtual_hive
+        .fields
+        .iter()
+        .map(|f| f.name.to_ascii_lowercase())
+        .collect();
+    crate::dataset_layout::validate_hive_key_hierarchy(
+        &discovered.per_file_key_order,
+        &discovered.per_file_has_duplicate,
+        &virtual_names,
+    )?;
+    let physical_values = files
+        .iter()
+        .zip(&discovered.raw_per_file)
+        .map(|(file, raw)| {
+            let mut values = HashMap::new();
+            if !raw.is_empty() {
+                for (idx, field) in physical_schema.fields().iter().enumerate() {
+                    if let Some(value) = raw.get(&field.name.to_ascii_lowercase()) {
+                        values.insert(
+                            idx,
+                            physical_hive_value(value.as_deref(), field, &file.uri)?,
+                        );
+                    }
+                }
+            }
+            Ok(Arc::new(values))
+        })
+        .collect::<exn::Result<_, IoError>>()?;
+    let canonical_path_keys: Vec<String> = discovered
+        .all_path_keys
+        .iter()
+        .map(|key| {
+            physical_schema
+                .fields()
+                .iter()
+                .find(|field| field.name.eq_ignore_ascii_case(key))
+                .map_or_else(|| key.clone(), |field| field.name.clone())
+        })
+        .collect();
+    Ok(TextHiveLayout {
+        virtual_hive: discovered.virtual_hive,
+        partition_columns: PartitionLayoutSpec::merge(&[], &canonical_path_keys, None),
+        physical_values,
+    })
 }
 
 fn resolve_file_len(
