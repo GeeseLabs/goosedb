@@ -676,7 +676,7 @@ pub fn discover_parquet_files(path: &Path) -> exn::Result<Vec<PathBuf>, IoError>
         if path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+            .is_some_and(|e| crate::dataset_layout::matches_dataset_extension(e, "parquet"))
         {
             return Ok(vec![path.to_path_buf()]);
         }

@@ -1228,4 +1228,151 @@ fn issue_1206_sql_array_constructor_copy_to_append_and_empty_hive_first_export()
         ))
         .unwrap_err();
     assert_eq!(conflict.code, ErrorCode::InvalidSql, "{conflict}");
+
+    // 4. Red-team regression: PathOnlyHive & Mixed APPEND reject partition column type mismatch
+    //    with `TypeMismatch`, and Mixed PathOnlyHive files with non-parseable Hive path values fail
+    //    closed instead of silently decoding as SQL NULL.
+    let mixed_dir = root.join("mixed_type_guard");
+    write_parquet_via_sql(&mixed_dir.join("p=1/part-0.parquet"), "SELECT 1::INT AS id");
+    write_parquet_via_sql(
+        &mixed_dir.join("p=1/part-1.parquet"),
+        "SELECT 2::INT AS id, 1::INT AS p",
+    );
+    let bad_append = ctx
+        .execute_etl_sql(&format!(
+            "COPY (SELECT 9::INT AS id, 'not_an_int'::VARCHAR AS p) TO '{}' WITH (FORMAT PARQUET, APPEND TRUE)",
+            mixed_dir.display()
+        ))
+        .unwrap_err();
+    assert_eq!(bad_append.code, ErrorCode::TypeMismatch, "{bad_append}");
+    assert!(!mixed_dir.join("p=not_an_int").exists());
+
+    // Pure PathOnlyHive also rejects partition column type mismatch on APPEND.
+    let path_only_dir = root.join("path_only_type_guard");
+    write_parquet_via_sql(
+        &path_only_dir.join("p=1/part-0.parquet"),
+        "SELECT 1::INT AS id",
+    );
+    let bad_path_only_append = ctx
+        .execute_etl_sql(&format!(
+            "COPY (SELECT 9::INT AS id, 'not_an_int'::VARCHAR AS p) TO '{}' WITH (FORMAT PARQUET, APPEND TRUE)",
+            path_only_dir.display()
+        ))
+        .unwrap_err();
+    assert_eq!(
+        bad_path_only_append.code,
+        ErrorCode::TypeMismatch,
+        "{bad_path_only_append}"
+    );
+    assert!(!path_only_dir.join("p=not_an_int").exists());
+
+    // Mixed directory with an unparseable non-null path value on a PathOnlyHive file fails closed.
+    let bad_mixed_read = root.join("mixed_bad_hive_value");
+    write_parquet_via_sql(
+        &bad_mixed_read.join("p=abc/part-0.parquet"),
+        "SELECT 1::INT AS id",
+    );
+    write_parquet_via_sql(
+        &bad_mixed_read.join("p=1/part-1.parquet"),
+        "SELECT 2::INT AS id, 1::INT AS p",
+    );
+    let mut fresh_ctx = SessionContext::new();
+    let bad_read = fresh_ctx.execute_etl_sql(&format!(
+        "SELECT id, p FROM read_parquet('{}')",
+        bad_mixed_read.display()
+    ));
+    assert!(
+        bad_read.is_err(),
+        "Mixed PathOnlyHive directory with unparseable non-null path value must fail closed"
+    );
+
+    // 5. Symlinked sidecar inside overwrite target is rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let sym_dir = root.join("overwrite_symlink_sidecar");
+        write_parquet_via_sql(
+            &sym_dir.join("part-00000.parquet"),
+            "SELECT 1::BIGINT AS id",
+        );
+        let outside = root.join("outside_secret.txt");
+        fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_dir.join("_SUCCESS")).unwrap();
+        let sym_err = ctx
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 2::BIGINT AS id) TO '{}' WITH (FORMAT PARQUET, OVERWRITE TRUE)",
+                sym_dir.display()
+            ))
+            .unwrap_err();
+        assert_eq!(sym_err.code, ErrorCode::CasConflict, "{sym_err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn local_cas_concurrent_drop_purge_and_create_preserves_flock_exclusivity_and_leaves_zero_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = dir.path().join("wh");
+    fs::create_dir_all(&wh).unwrap();
+
+    {
+        let mut init = cas_session(&wh);
+        init.execute_etl_sql("CREATE SCHEMA lake.s").unwrap();
+    }
+
+    // Exercise concurrent `CREATE TABLE` / `DROP TABLE PURGE` races on the same table name across
+    // threads to validate `(dev, ino)` flock retry and safe lock unlink under contention.
+    let creates_ok = std::sync::atomic::AtomicUsize::new(0);
+    let drops_ok = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for worker in 0..4usize {
+            let wh_ref = &wh;
+            let creates_ref = &creates_ok;
+            let drops_ref = &drops_ok;
+            scope.spawn(move || {
+                let mut ctx = cas_session(wh_ref);
+                for iter in 0..6usize {
+                    if ctx
+                        .execute_etl_sql(&format!(
+                            "CREATE TABLE IF NOT EXISTS lake.s.raced_tbl \
+                             USING parquet PARTITION BY (p) AS \
+                             SELECT {}::BIGINT AS id, 'w{}' AS p",
+                            iter, worker
+                        ))
+                        .is_ok()
+                    {
+                        creates_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if ctx
+                        .execute_etl_sql("DROP TABLE IF EXISTS lake.s.raced_tbl PURGE")
+                        .is_ok()
+                    {
+                        drops_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        creates_ok.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "Concurrent CREATE TABLE loop must succeed at least once"
+    );
+    assert!(
+        drops_ok.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "Concurrent DROP TABLE PURGE loop must succeed at least once"
+    );
+
+    // Final deterministic create -> drop purge must leave zero table-owned `.lock` files.
+    let mut ctx = cas_session(&wh);
+    ctx.execute_etl_sql(
+        "CREATE TABLE IF NOT EXISTS lake.s.raced_tbl \
+         USING parquet PARTITION BY (p) AS SELECT 1::BIGINT AS id, 'a' AS p",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("DROP TABLE lake.s.raced_tbl PURGE")
+        .unwrap();
+    assert_eq!(
+        collect_table_lock_files(&wh),
+        Vec::<PathBuf>::new(),
+        "Zero table-owned .lock files may remain after concurrent CREATE/DROP PURGE"
+    );
 }

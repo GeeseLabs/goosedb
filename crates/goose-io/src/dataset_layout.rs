@@ -707,10 +707,21 @@ pub fn validate_append_schema(
     ) && !effective_partition_by.is_empty()
     {
         for col in &effective_partition_by {
-            if incoming.index_of(col).is_none() {
+            let Some(inc_idx) = incoming.index_of(col) else {
                 exn::bail!(IoError::type_mismatch(format!(
                     "{label} APPEND schema is missing partition column '{col}' required by existing dataset"
                 )));
+            };
+            if let Some(ex_idx) = existing_logical.index_of(col) {
+                let expected_ty = &existing_logical.field(ex_idx).data_type;
+                let actual_ty = &incoming.field(inc_idx).data_type;
+                if expected_ty != actual_ty {
+                    exn::bail!(IoError::type_mismatch(format!(
+                        "{label} APPEND partition column '{col}' type mismatch: expected {}, got {}",
+                        expected_ty.sql_name(),
+                        actual_ty.sql_name()
+                    )));
+                }
             }
         }
         let incoming_physical = project_non_partition_schema(incoming, &effective_partition_by);

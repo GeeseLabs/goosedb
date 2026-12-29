@@ -575,6 +575,87 @@ fn local_cas_shard_guard(path: &Path) -> parking_lot::MutexGuard<'static, ()> {
         .lock()
 }
 
+/// Acquires an exclusive advisory lock on `lock_path`, retrying on Unix if the locked inode was
+/// unlinked or replaced while waiting so cross-process `flock` mutual exclusion holds across
+/// lock-file cleanup.
+fn acquire_local_cas_lock(lock_path: &Path) -> anyhow::Result<File> {
+    loop {
+        anyhow::ensure!(!lock_path.is_symlink(), "invalid catalog lock");
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fd_meta = lock.metadata()?;
+            match fs::symlink_metadata(lock_path) {
+                Ok(path_meta)
+                    if !path_meta.file_type().is_symlink()
+                        && path_meta.dev() == fd_meta.dev()
+                        && path_meta.ino() == fd_meta.ino() =>
+                {
+                    return Ok(lock);
+                }
+                Ok(path_meta) if path_meta.file_type().is_symlink() => {
+                    anyhow::bail!("invalid catalog lock");
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(lock);
+        }
+    }
+}
+
+/// Safely removes `lock_path` only while holding a non-blocking exclusive lock on that exact
+/// inode and confirming `data_path` no longer exists.
+fn try_cleanup_local_lock_file(data_path: &Path, lock_path: &Path) {
+    if data_path.exists() || lock_path.is_symlink() {
+        return;
+    }
+    let Ok(lock) = File::options().read(true).write(true).open(lock_path) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    if data_path.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = lock.metadata() else {
+            return;
+        };
+        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
+            return;
+        };
+        if path_meta.file_type().is_symlink()
+            || path_meta.dev() != fd_meta.dev()
+            || path_meta.ino() != fd_meta.ino()
+        {
+            return;
+        }
+        let _ = remove_file_resilient(lock_path);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock);
+        if !data_path.exists() && !lock_path.is_symlink() {
+            let _ = remove_file_resilient(lock_path);
+        }
+    }
+}
+
 /// Removes the advisory `.{name}.lock` sidecar for a dropped local CAS pointer file once the
 /// pointer itself has been deleted and no table data remains to be rediscovered.
 pub(super) fn cleanup_local_pointer_lock(path: &Path) {
@@ -585,12 +666,8 @@ pub(super) fn cleanup_local_pointer_lock(path: &Path) {
         return;
     };
     let _guard = local_cas_shard_guard(path);
-    if !path.exists() {
-        let lock_path = parent.join(format!(".{name}.lock"));
-        if !lock_path.is_symlink() {
-            let _ = remove_file_resilient(&lock_path);
-        }
-    }
+    let lock_path = parent.join(format!(".{name}.lock"));
+    try_cleanup_local_lock_file(path, &lock_path);
 }
 
 impl LocalFsCasStore {
@@ -665,14 +742,7 @@ impl LocalFsCasStore {
         let _guard = local_cas_shard_guard(&path);
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
-        anyhow::ensure!(!lock_path.is_symlink(), "invalid catalog lock");
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
+        let _lock = acquire_local_cas_lock(&lock_path)?;
         // Never unlink the lock while a live CAS pointer may have concurrent waiters.
         let current = read(&path)?;
         if (expected.is_some() || bytes.is_some())
@@ -744,7 +814,7 @@ impl LocalFsCasStore {
     }
 
     /// Unconditionally deletes an object without creating a new `.{name}.lock` sidecar, and
-    /// sweeps any pre-existing `.{name}.lock` left by older versions.
+    /// safely sweeps any pre-existing `.{name}.lock` left by older versions under `flock`.
     fn delete_unconditional(&self, key: &str) -> anyhow::Result<()> {
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
@@ -754,6 +824,16 @@ impl LocalFsCasStore {
             policy.check_write_path(key).map_err(io_to_anyhow)?;
         }
         let _guard = local_cas_shard_guard(&path);
+        let existing_lock_path = path
+            .parent()
+            .zip(path.file_name().and_then(|n| n.to_str()))
+            .map(|(parent, name)| parent.join(format!(".{name}.lock")));
+        let existing_lock = match existing_lock_path.as_deref() {
+            Some(lock_path) if lock_path.exists() || lock_path.is_symlink() => {
+                Some(acquire_local_cas_lock(lock_path)?)
+            }
+            _ => None,
+        };
         match remove_file_resilient(&path) {
             Ok(()) => {
                 let _ = crate::local_io::sync_parent_dir(&path);
@@ -761,13 +841,9 @@ impl LocalFsCasStore {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        if let (Some(parent), Some(name)) =
-            (path.parent(), path.file_name().and_then(|n| n.to_str()))
-        {
-            let lock_path = parent.join(format!(".{name}.lock"));
-            if !lock_path.is_symlink() {
-                let _ = remove_file_resilient(&lock_path);
-            }
+        drop(existing_lock);
+        if let Some(lock_path) = existing_lock_path {
+            try_cleanup_local_lock_file(&path, &lock_path);
         }
         Ok(())
     }

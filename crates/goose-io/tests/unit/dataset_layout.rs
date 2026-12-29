@@ -305,6 +305,35 @@ fn partition_layout_encoding_cas_properties_and_append_schema_contract() {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::TypeMismatch, "{err}");
 
+    // Partition column type mismatch must fail with TypeMismatch for both PathOnlyHive and Mixed.
+    let int_part_logical = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("p", DataType::Int64, true),
+    ]);
+    let str_part_incoming = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, true),
+    ]);
+    for encoding in [
+        PartitionColumnEncoding::PathOnlyHive,
+        PartitionColumnEncoding::Mixed,
+    ] {
+        let layout = PartitionLayoutSpec {
+            columns: vec!["p".into()],
+            encoding: Some(encoding),
+        };
+        let err = validate_append_schema(
+            &int_part_logical,
+            &s_without_p,
+            &layout,
+            &str_part_incoming,
+            &[],
+            "Parquet",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{encoding:?}: {err}");
+    }
+
     // Ancestor dataset check truth table.
     assert!(!ancestor_has_existing_dataset(false, false, false));
     assert!(ancestor_has_existing_dataset(true, false, false));

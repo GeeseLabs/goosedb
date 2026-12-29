@@ -1381,13 +1381,10 @@ fn validate_physical_hive_consistency(
         let Some(raw_map) = raw_per_file.get(file_idx) else {
             continue;
         };
-        if raw_map.is_empty() || cf.total_rows == 0 {
+        if raw_map.is_empty() {
             continue;
         }
         for (phys_idx, field) in physical_schema.fields().iter().enumerate() {
-            let Some(file_col) = cf.col_map[phys_idx] else {
-                continue;
-            };
             let Some(raw_opt) = raw_map.get(&field.name.to_ascii_lowercase()) else {
                 continue;
             };
@@ -1400,6 +1397,12 @@ fn validate_physical_hive_consistency(
                     field.name,
                     field.data_type.sql_name()
                 )));
+            }
+            let Some(file_col) = cf.col_map[phys_idx] else {
+                continue;
+            };
+            if cf.total_rows == 0 {
+                continue;
             }
             for rg_idx in 0..cf.metadata.num_row_groups() {
                 let rg_rows = row_group_rows(cf.metadata.row_group(rg_idx))? as u64;

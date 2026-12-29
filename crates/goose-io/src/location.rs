@@ -182,6 +182,7 @@ fn local_dir_has_existing_dataset(
     dir: &Path,
     policy: &crate::LocalPathPolicy,
 ) -> exn::Result<bool, IoError> {
+    policy.check_path(dir)?;
     if !dir.try_exists().map_err(|e| local_access_error(dir, e))? {
         return Ok(false);
     }
@@ -212,6 +213,10 @@ fn local_dir_has_existing_dataset(
         let kind = entry
             .file_type()
             .map_err(|e| local_access_error(&path, e))?;
+        if kind.is_symlink() {
+            policy.check_path(&path)?;
+            continue;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -229,6 +234,7 @@ fn local_dir_has_existing_dataset(
 
     let mut has_non_empty_hive_partition = false;
     while let Some(sub) = hive_stack.pop() {
+        policy.check_path(&sub)?;
         let entries = match crate::local_io::read_dir(&sub) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -240,6 +246,10 @@ fn local_dir_has_existing_dataset(
             let kind = entry
                 .file_type()
                 .map_err(|e| local_access_error(&path, e))?;
+            if kind.is_symlink() {
+                policy.check_path(&path)?;
+                continue;
+            }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };

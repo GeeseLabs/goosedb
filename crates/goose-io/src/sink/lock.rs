@@ -636,7 +636,9 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
                     dirs.push(path);
                 }
                 crate::dataset_layout::DatasetEntryKind::ForeignBenignSidecar
-                | crate::dataset_layout::DatasetEntryKind::GooseLockSidecar => {
+                | crate::dataset_layout::DatasetEntryKind::GooseLockSidecar
+                    if !kind.is_symlink() =>
+                {
                     if name.ends_with("$folder$") {
                         let byte_len = if kind.is_file() {
                             entry
