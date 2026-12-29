@@ -14,3 +14,4 @@
 
 mod decimal;
 mod schema;
+mod type_names;

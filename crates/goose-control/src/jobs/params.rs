@@ -77,31 +77,8 @@ fn decode_raw_param(raw: &str) -> Result<Value, serde_json::Error> {
     {
         let val_text = raw_val.get().trim();
         let ty_upper = ty_str.trim().to_ascii_uppercase();
-        let is_numeric_type = ty_upper.starts_with("DECIMAL")
-            || ty_upper.starts_with("NUMERIC")
-            || matches!(
-                ty_upper.as_str(),
-                "INT8"
-                    | "TINYINT"
-                    | "INT16"
-                    | "SMALLINT"
-                    | "INT32"
-                    | "INT"
-                    | "INTEGER"
-                    | "INT64"
-                    | "BIGINT"
-                    | "UINT8"
-                    | "UINT16"
-                    | "UINT32"
-                    | "UINT64"
-                    | "FLOAT"
-                    | "FLOAT4"
-                    | "FLOAT32"
-                    | "REAL"
-                    | "DOUBLE"
-                    | "FLOAT8"
-                    | "FLOAT64"
-            );
+        let is_numeric_type =
+            goose_ir::DataType::parse_sql_type(&ty_str).is_ok_and(|dt| dt.is_numeric());
         if is_numeric_type && is_raw_json_number(val_text) {
             return Ok(serde_json::json!({ "type": ty_str, "value": val_text }));
         }
@@ -175,7 +152,22 @@ fn bind_typed_param(
         )));
     }
 
-    if let Some(spec) = parse_decimal_type(&ty, name)? {
+    let parsed = goose_ir::DataType::parse_sql_type(raw_type).map_err(|_| {
+        ControlError::invalid_request(format!(
+            "Unsupported parameter type '{raw_type}' for parameter '{name}'"
+        ))
+    })?;
+    if let goose_ir::DataType::Decimal(p, s) = parsed {
+        let spec = if matches!(ty.as_str(), "DECIMAL" | "NUMERIC" | "DEC") {
+            DecimalSpec::Auto
+        } else {
+            let Ok(scale) = u8::try_from(s) else {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "Invalid DECIMAL({p}, {s}) for parameter '{name}' (scale must be non-negative)"
+                )));
+            };
+            DecimalSpec::Fixed(p, scale)
+        };
         if value.is_null() {
             let (p, s) = match spec {
                 DecimalSpec::Auto => (38, 0),
@@ -188,24 +180,25 @@ fn bind_typed_param(
         return Ok(format!("CAST('{raw}' AS DECIMAL({p}, {s}))"));
     }
 
-    let canonical_sql_type = match ty.as_str() {
-        "BOOL" | "BOOLEAN" => "BOOLEAN",
-        "INT8" | "TINYINT" => "TINYINT",
-        "INT16" | "SMALLINT" => "SMALLINT",
-        "INT32" | "INT" | "INTEGER" => "INTEGER",
-        "INT64" | "BIGINT" => "BIGINT",
-        "UINT8" => "UINT8",
-        "UINT16" => "UINT16",
-        "UINT32" => "UINT32",
-        "UINT64" => "UINT64",
-        "FLOAT" | "FLOAT4" | "FLOAT32" | "REAL" => "REAL",
-        "DOUBLE" | "FLOAT8" | "FLOAT64" => "DOUBLE",
-        "STRING" | "VARCHAR" | "TEXT" => "VARCHAR",
-        "DATE" => "DATE",
-        "TIMESTAMP" => "TIMESTAMP",
-        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
-        "BINARY" | "VARBINARY" | "BLOB" | "BYTEA" => "VARBINARY",
-        "VARIANT" | "JSON" | "JSONB" => "VARIANT",
+    let is_timestamptz = is_timestamptz_sql_type(raw_type);
+    let canonical_sql_type = match parsed {
+        goose_ir::DataType::Boolean => "BOOLEAN",
+        goose_ir::DataType::Int8 => "TINYINT",
+        goose_ir::DataType::Int16 => "SMALLINT",
+        goose_ir::DataType::Int32 => "INTEGER",
+        goose_ir::DataType::Int64 => "BIGINT",
+        goose_ir::DataType::UInt8 => "UINT8",
+        goose_ir::DataType::UInt16 => "UINT16",
+        goose_ir::DataType::UInt32 => "UINT32",
+        goose_ir::DataType::UInt64 => "UINT64",
+        goose_ir::DataType::Float32 => "REAL",
+        goose_ir::DataType::Float64 => "DOUBLE",
+        goose_ir::DataType::Utf8 => "VARCHAR",
+        goose_ir::DataType::Date32 => "DATE",
+        goose_ir::DataType::TimestampMicros if is_timestamptz => "TIMESTAMPTZ",
+        goose_ir::DataType::TimestampMicros => "TIMESTAMP",
+        goose_ir::DataType::Binary => "VARBINARY",
+        goose_ir::DataType::Variant => "VARIANT",
         _ => {
             exn::bail!(ControlError::invalid_request(format!(
                 "Unsupported parameter type '{raw_type}' for parameter '{name}'"
@@ -403,59 +396,28 @@ where
     Ok(format!("CAST('{normalized}' AS {sql_type})"))
 }
 
+fn is_timestamptz_sql_type(raw_type: &str) -> bool {
+    let upper = raw_type.to_ascii_uppercase();
+    let (head, tail) = match upper.split_once('(') {
+        Some((head, rest)) => (head, rest.split_once(')').map_or("", |(_, t)| t)),
+        None => (upper.as_str(), ""),
+    };
+    let head_words: Vec<&str> = head.split_whitespace().collect();
+    if head_words.as_slice() == ["TIMESTAMPTZ"] {
+        return true;
+    }
+    let tail_words: Vec<&str> = if tail.is_empty() {
+        head_words
+    } else {
+        tail.split_whitespace().collect()
+    };
+    tail_words.ends_with(&["WITH", "TIME", "ZONE"])
+}
+
 #[derive(Clone, Copy)]
 enum DecimalSpec {
     Auto,
     Fixed(u8, u8),
-}
-
-fn parse_decimal_type(ty: &str, name: &str) -> exn::Result<Option<DecimalSpec>, ControlError> {
-    if ty == "DECIMAL" || ty == "NUMERIC" {
-        return Ok(Some(DecimalSpec::Auto));
-    }
-    let rest = ty
-        .strip_prefix("DECIMAL")
-        .or_else(|| ty.strip_prefix("NUMERIC"));
-    let Some(rest) = rest else {
-        return Ok(None);
-    };
-    let rest = rest.trim();
-    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-        return Ok(None);
-    };
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.is_empty() || parts.len() > 2 {
-        exn::bail!(ControlError::invalid_request(format!(
-            "Invalid DECIMAL type '{ty}' for parameter '{name}'"
-        )));
-    }
-    if !parts[0].bytes().all(|b| b.is_ascii_digit())
-        || (parts.len() == 2 && !parts[1].bytes().all(|b| b.is_ascii_digit()))
-    {
-        exn::bail!(ControlError::invalid_request(format!(
-            "Invalid DECIMAL type '{ty}' for parameter '{name}'"
-        )));
-    }
-    let p: u8 = parts[0].parse().map_err(|_| {
-        ControlError::invalid_request(format!(
-            "Invalid DECIMAL precision in '{ty}' for parameter '{name}'"
-        ))
-    })?;
-    let s: u8 = if parts.len() == 2 {
-        parts[1].parse().map_err(|_| {
-            ControlError::invalid_request(format!(
-                "Invalid DECIMAL scale in '{ty}' for parameter '{name}'"
-            ))
-        })?
-    } else {
-        0
-    };
-    if p == 0 || p > 38 || s > p {
-        exn::bail!(ControlError::invalid_request(format!(
-            "Invalid DECIMAL({p}, {s}) for parameter '{name}' (precision must be 1..=38 and scale <= precision)"
-        )));
-    }
-    Ok(Some(DecimalSpec::Fixed(p, s)))
 }
 
 fn validate_decimal_literal(

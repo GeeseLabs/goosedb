@@ -235,6 +235,208 @@ impl DataType {
     }
 }
 
+/// A SQL type name split into its keywords, parenthesized parameters and trailing qualifier.
+struct SqlTypeName {
+    /// Uppercase keywords separated by single spaces.
+    name: String,
+    precision: Option<u64>,
+    scale: Option<i64>,
+    unsigned: bool,
+    has_zone: bool,
+}
+
+impl SqlTypeName {
+    fn split(raw: &str) -> Option<Self> {
+        let upper = raw.to_ascii_uppercase();
+        let (head, parameters, tail) = match upper.split_once('(') {
+            None => (upper.as_str(), None, ""),
+            Some((head, rest)) => {
+                let (parameters, tail) = rest.split_once(')')?;
+                (head, Some(parameters), tail)
+            }
+        };
+        let mut name: Vec<&str> = head.split_whitespace().collect();
+        // A qualifier follows the parameters, or the name when there are none.
+        let qualifier = if parameters.is_some() {
+            tail.split_whitespace().collect()
+        } else if name.last() == Some(&"UNSIGNED") {
+            name.split_off(name.len() - 1)
+        } else if name.ends_with(&["TIME", "ZONE"]) {
+            name.split_off(name.len().saturating_sub(3))
+        } else {
+            Vec::new()
+        };
+        let (unsigned, has_zone) = match qualifier.as_slice() {
+            [] => (false, false),
+            ["UNSIGNED"] => (true, false),
+            ["WITH" | "WITHOUT", "TIME", "ZONE"] => (false, true),
+            _ => return None,
+        };
+        let digits = |text: &str| {
+            let valid = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            valid.then(|| text.parse().ok()).flatten()
+        };
+        let (precision, scale) = match parameters.map(|list| list.split_once(',')) {
+            None => (None, None),
+            Some(None) => (Some(digits(parameters?.trim())?), None),
+            Some(Some((precision, scale))) => {
+                let scale = scale.trim();
+                let magnitude = i64::try_from(digits(scale.strip_prefix('-').unwrap_or(scale))?);
+                let magnitude = magnitude.ok()?;
+                (
+                    Some(digits(precision.trim())?),
+                    Some(if scale.starts_with('-') {
+                        -magnitude
+                    } else {
+                        magnitude
+                    }),
+                )
+            }
+        };
+        Some(Self {
+            name: name.join(" "),
+            precision,
+            scale,
+            unsigned,
+            has_zone,
+        })
+    }
+}
+
+impl DataType {
+    /// Parses a SQL type name such as `INT UNSIGNED`, `DECIMAL(10, 2)` or
+    /// `TIMESTAMP(6) WITH TIME ZONE`, ignoring case and extra whitespace.
+    pub fn parse_sql_type(raw: &str) -> Result<Self, IrError> {
+        let unsupported = || IrError::invalid_sql(format!("Unsupported SQL type: {}", raw.trim()));
+        let SqlTypeName {
+            name,
+            precision,
+            scale,
+            unsigned,
+            has_zone,
+        } = SqlTypeName::split(raw).ok_or_else(unsupported)?;
+        let name = name.as_str();
+
+        // Only the standard SQL integer keywords accept a display width or `UNSIGNED`, matching
+        // the SQL parser grammar; fixed-width aliases (`INT1`/`INT2`/`INT4`/`INT8`...) are bare.
+        let integer = match name {
+            "TINYINT" => Some((Self::Int8, Self::UInt8)),
+            "SMALLINT" => Some((Self::Int16, Self::UInt16)),
+            "INT" | "INTEGER" => Some((Self::Int32, Self::UInt32)),
+            "BIGINT" => Some((Self::Int64, Self::UInt64)),
+            _ => None,
+        };
+        let is_decimal = matches!(name, "DEC" | "DECIMAL" | "NUMERIC");
+        // An integer display width and a text or binary length are accepted and carry no meaning.
+        let takes_precision = is_decimal
+            || integer.is_some()
+            || matches!(
+                name,
+                "FLOAT"
+                    | "VARCHAR"
+                    | "CHAR"
+                    | "CHARACTER"
+                    | "CHARACTER VARYING"
+                    | "BINARY"
+                    | "VARBINARY"
+                    | "TIMESTAMP"
+                    | "TIMESTAMPTZ"
+            );
+        if (precision.is_some() && !takes_precision)
+            || (scale.is_some() && !is_decimal)
+            || (unsigned && integer.is_none())
+            || (has_zone && name != "TIMESTAMP")
+        {
+            return Err(unsupported());
+        }
+        if let Some((signed, unsigned_type)) = integer {
+            return Ok(if unsigned { unsigned_type } else { signed });
+        }
+        Ok(match name {
+            "INT1" => Self::Int8,
+            "INT2" | "INT16" => Self::Int16,
+            "INT4" | "INT32" => Self::Int32,
+            "INT8" | "INT64" => Self::Int64,
+            "UTINYINT" | "UINT8" => Self::UInt8,
+            "USMALLINT" | "UINT16" => Self::UInt16,
+            "UINT" | "UINTEGER" | "UINT32" => Self::UInt32,
+            "UBIGINT" | "UINT64" => Self::UInt64,
+            "BOOL" | "BOOLEAN" => Self::Boolean,
+            "FLOAT" => match precision {
+                Some(1..=24) => Self::Float32,
+                None | Some(25..=53) => Self::Float64,
+                Some(p) => {
+                    return Err(IrError::invalid_sql(format!(
+                        "FLOAT precision must be between 1 and 53 bits, got {p}"
+                    )));
+                }
+            },
+            "REAL" | "FLOAT4" | "FLOAT32" => Self::Float32,
+            "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT64" => Self::Float64,
+            _ if is_decimal => crate::decimal::decimal_type(
+                i32::try_from(precision.unwrap_or(38))
+                    .map_err(|_| IrError::invalid_sql("Invalid decimal precision"))?,
+                i32::try_from(scale.unwrap_or(0))
+                    .map_err(|_| IrError::invalid_sql("Invalid decimal scale"))?,
+            )?,
+            "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => {
+                Self::Utf8
+            }
+            "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => Self::Binary,
+            "DATE" => Self::Date32,
+            "TIMESTAMP" | "TIMESTAMPTZ" => match precision {
+                None | Some(6) => Self::TimestampMicros,
+                Some(p) => {
+                    return Err(IrError::invalid_sql(format!(
+                        "{name} supports only microsecond precision (6), got {p}"
+                    )));
+                }
+            },
+            "VARIANT" | "JSON" | "JSONB" => Self::Variant,
+            _ => return Err(unsupported()),
+        })
+    }
+
+    /// Parses exactly the text that `Display` writes, such as `Int64` or `Decimal(10,2)`.
+    pub fn parse_canonical(raw: &str) -> Result<Self, IrError> {
+        let invalid = || IrError::invalid_sql(format!("Invalid data type name '{raw}'"));
+        Ok(match raw {
+            "Boolean" => Self::Boolean,
+            "Int8" => Self::Int8,
+            "Int16" => Self::Int16,
+            "Int32" => Self::Int32,
+            "Int64" => Self::Int64,
+            "UInt8" => Self::UInt8,
+            "UInt16" => Self::UInt16,
+            "UInt32" => Self::UInt32,
+            "UInt64" => Self::UInt64,
+            "Float32" => Self::Float32,
+            "Float64" => Self::Float64,
+            "Utf8" => Self::Utf8,
+            "Binary" => Self::Binary,
+            "Date32" => Self::Date32,
+            "TimestampMicros" => Self::TimestampMicros,
+            "Variant" => Self::Variant,
+            "Null" => Self::Null,
+            _ => {
+                let (precision, scale) = raw
+                    .strip_prefix("Decimal(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .and_then(|parameters| parameters.split_once(','))
+                    .ok_or_else(invalid)?;
+                let precision = precision.parse().map_err(|_| invalid())?;
+                let scale = scale.parse().map_err(|_| invalid())?;
+                let data_type = crate::decimal::decimal_type(precision, scale)?;
+                // Integer parsing also accepts signs and leading zeros.
+                if data_type.to_string() != raw {
+                    return Err(invalid());
+                }
+                data_type
+            }
+        })
+    }
+}
+
 /// Unique logical column identifier scoped within a bound query plan.
 ///
 /// `ColumnId::UNBOUND` (`ColumnId(0)`) denotes an unbound / hand-constructed expression or field

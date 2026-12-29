@@ -794,12 +794,12 @@ func encodeParam(name string, value any) (any, error) {
 		}
 		return *v, nil
 	case float32:
-		return encodeFloatParam("FLOAT", float64(v), 32), nil
+		return encodeFloatParam("FLOAT32", float64(v), 32), nil
 	case *float32:
 		if v == nil {
 			return nil, nil
 		}
-		return encodeFloatParam("FLOAT", float64(*v), 32), nil
+		return encodeFloatParam("FLOAT32", float64(*v), 32), nil
 	case float64:
 		return encodeFloatParam("DOUBLE", v, 64), nil
 	case *float64:

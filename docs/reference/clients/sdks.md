@@ -51,7 +51,7 @@ func Connect(endpoint string, options ...Option) (*Client, error)
 
 | Option / Helper | Signature | Wire Mapping |
 | --- | --- | --- |
-| `WithParams` | `WithParams(params map[string]any) QueryOption` | Encodes `bool`, `string`, `int*`/`uint*` (`int64`/`uint64`), `[]byte` (`BINARY` hex), `float32`/`float64` (`FLOAT`/`DOUBLE`, incl. `NaN`/`±Inf`), `time.Time` (UTC microsecond `TIMESTAMPTZ`), `json.Number`, `TypedParam{Type, Value}`, and pointers. Unsupported Go types return an error. |
+| `WithParams` | `WithParams(params map[string]any) QueryOption` | Encodes `bool`, `string`, `int*`/`uint*` (`int64`/`uint64`), `[]byte` (`BINARY` hex), `float32`/`float64` (`FLOAT32`/`DOUBLE`, incl. `NaN`/`±Inf`), `time.Time` (UTC microsecond `TIMESTAMPTZ`), `json.Number`, `TypedParam{Type, Value}`, and pointers. Unsupported Go types return an error. |
 | `WithInputs` | `WithInputs(inputs map[string]string) QueryOption` | Binds SQL table aliases to `<job_id>` or `"upload:<upload_id>"`. |
 | `WithIdempotencyKey` | `WithIdempotencyKey(key string) QueryOption` | Overrides the default UUID v4 `idempotency_key`. |
 | `WithStageExecutionMode` | `WithStageExecutionMode(mode string) QueryOption` | `"auto"`, `"interactive"`, or `"batch"`. |
