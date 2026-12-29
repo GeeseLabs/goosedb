@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unified CTE physical optimization (`PHY-6d`).
+//! Search materialized CTE layouts together with their consumers.
 //!
-//! Replaces the legacy pre-search CTE heuristic bypass with bounded coordinate
-//! search inside [`PhysicalSearchEngine`]:
 //! - For every materialized CTE `i`, generates at most 5 candidates: `Natural` (materialize first,
 //!   let consumers filter/project/shuffle), optional `Broadcast` (when every consumer is a
 //!   broadcast-legal join right build), and up to 3 `Hash(slots)` candidates from consumer key
@@ -36,29 +34,29 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::memo::ScopeId;
 
-use super::PhysicalCost;
-use super::PhysicalCteDef;
-use super::PhysicalPlan;
-use super::hash_partitioning;
-use super::properties;
-use super::properties::DeliveredDist;
-use super::properties::DeliveredProps;
-use super::properties::EnforceAction;
-use super::properties::RequiredProps;
-use super::properties::derive_delivered;
-use super::search::CteBinding;
-use super::search::CteEnvId;
-use super::search::HashPreference;
-use super::search::NodeSearchReq;
-use super::search::PhysWinner;
-use super::search::PhysicalSearchEngine;
-use super::search::RawCandidate;
-use super::size;
+use super::CteBinding;
+use super::CteEnvId;
+use super::HashPreference;
+use super::NodeSearchReq;
+use super::PhysWinner;
+use super::PhysicalSearchEngine;
+use super::RawCandidate;
 use super::trace::CandidateStatus;
 use super::trace::PhysicalCandidateTrace;
 use crate::config::JoinDistribution;
 use crate::error::ExecError;
 use crate::operators::hash_join::emits_build_after_probe;
+use crate::planner::PhysicalCost;
+use crate::planner::PhysicalCteDef;
+use crate::planner::PhysicalPlan;
+use crate::planner::hash_partitioning;
+use crate::planner::properties;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::EnforceAction;
+use crate::planner::properties::RequiredProps;
+use crate::planner::properties::derive_delivered;
+use crate::planner::size;
 
 /// Maximum number of `Hash(slots)` candidates explored per CTE definition.
 /// Together with `Natural` and optional `Broadcast`, keeps `|C(cte_i)| <= 5`.
@@ -91,7 +89,7 @@ struct EvaluatedCteCandidate {
     total_cost: PhysicalCost,
 }
 
-pub(super) fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitioning> {
+fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitioning> {
     match plan {
         PhysicalPlan::Exchange {
             partitioning: Partitioning::Broadcast,
@@ -105,7 +103,7 @@ pub(super) fn cte_delivered_partitioning(plan: &PhysicalPlan) -> Option<Partitio
 ///
 /// Materialized `CteRefExec` only preserves runtime `Hash` or `Broadcast`
 /// partitioning — never `Single` (on `workers > 1`) or cross-driver row order.
-pub(super) fn build_cte_binding(
+fn build_cte_binding(
     plan: &PhysicalPlan,
     def_delivered: DeliveredProps,
     workers: usize,
@@ -249,7 +247,7 @@ impl PhysicalSearchEngine<'_, '_> {
                         ) {
                             def_winner.cost
                         } else {
-                            let b_work = super::cost_profile::CostProfile::scale_milli(
+                            let b_work = crate::planner::cost_profile::CostProfile::scale_milli(
                                 cte_est.broadcast_bytes,
                                 self.planner_ref()
                                     .config

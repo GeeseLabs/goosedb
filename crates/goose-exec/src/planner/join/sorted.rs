@@ -20,10 +20,10 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::properties::OrderKey;
 
-use super::BuildSide;
-use super::PhysicalPlan;
 use crate::operators::ie_join::IeJoinPlan;
 use crate::operators::merge_join::MergeKeyOrder;
+use crate::planner::BuildSide;
+use crate::planner::PhysicalPlan;
 
 pub(crate) enum SortedJoinPlan {
     Inequality(IeJoinPlan),

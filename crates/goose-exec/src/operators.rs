@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Operator algorithms and state. The planner chooses an implementation,
+//! the engine drives it, and the kernels in `primitives/` process vector data.
+
 pub mod distinct;
 pub mod exchange;
 pub mod filter;

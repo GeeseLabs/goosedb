@@ -25,25 +25,25 @@ use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 
-use super::PhysicalPlan as P;
-use super::PhysicalPlan;
-use super::properties::CteDeliveredMap;
-use super::properties::DeliveredDist;
-use super::properties::DeliveredProps;
-use super::properties::DistributionReq;
-use super::properties::JoinAlignment;
-use super::properties::OrderKeyProp;
-use super::properties::OrderReq;
-use super::properties::PhysicalLayout;
-use super::properties::PropKey;
-use super::properties::derive_delivered_from_children;
-use super::properties::distribution_from_children;
-use super::properties::input_layout_requirement;
-use super::properties::order_satisfies;
-use super::properties::remap_cte_delivered;
 use crate::expr_compile::ExprCompiler;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
+use crate::planner::PhysicalPlan as P;
+use crate::planner::PhysicalPlan;
+use crate::planner::properties::CteDeliveredMap;
+use crate::planner::properties::DeliveredDist;
+use crate::planner::properties::DeliveredProps;
+use crate::planner::properties::DistributionReq;
+use crate::planner::properties::JoinAlignment;
+use crate::planner::properties::OrderKeyProp;
+use crate::planner::properties::OrderReq;
+use crate::planner::properties::PhysicalLayout;
+use crate::planner::properties::PropKey;
+use crate::planner::properties::derive_delivered_from_children;
+use crate::planner::properties::distribution_from_children;
+use crate::planner::properties::input_layout_requirement;
+use crate::planner::properties::order_satisfies;
+use crate::planner::properties::remap_cte_delivered;
 
 /// The first violated invariant and the operator path that contains it.
 #[derive(Debug, Clone, PartialEq)]

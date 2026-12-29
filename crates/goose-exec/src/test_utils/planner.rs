@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use crate::planner::demand::ColumnDemand;
 pub use crate::planner::properties::CanonicalExpr;
 pub use crate::planner::properties::DeliveredDist;
 pub use crate::planner::properties::DeliveredProps;
@@ -29,6 +28,7 @@ pub use crate::planner::search::PhysWinner;
 pub use crate::planner::search::PhysicalSearchEngine;
 pub use crate::planner::search::ReqPropsId;
 pub use crate::planner::search::SearchStats;
+pub use crate::planner::search::demand::ColumnDemand;
 pub use crate::planner::*;
 pub mod build_side {
     pub use crate::planner::build_side::*;
@@ -37,10 +37,10 @@ pub mod cardinality {
     pub use crate::planner::cardinality::*;
 }
 pub mod demand {
-    pub use crate::planner::demand::*;
+    pub use crate::planner::search::demand::*;
 }
 pub mod eager {
-    pub use crate::planner::eager::*;
+    pub use crate::planner::aggregate::eager::*;
 }
 pub mod filter_lineage {
     pub use crate::planner::filter_lineage::*;
@@ -55,7 +55,7 @@ pub mod search {
     pub use crate::planner::search::*;
 }
 pub mod trace {
-    pub use crate::planner::trace::*;
+    pub use crate::planner::search::trace::*;
 }
 pub mod size {
     pub fn fanout(exchanges: Vec<ExchangeVolume>) -> FanoutEstimate {

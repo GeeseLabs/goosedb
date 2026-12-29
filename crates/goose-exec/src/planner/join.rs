@@ -14,6 +14,10 @@
 
 //! Join orientation, key coercion and input distribution.
 
+pub(crate) mod build_side;
+pub(crate) mod keys;
+pub(crate) mod sorted;
+
 use std::collections::HashMap;
 
 use goose_ir::AsofJoinSpec;
@@ -24,32 +28,31 @@ use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::combine_conjunction;
 use goose_ir::properties::LogicalProperties;
+use keys::FlipJoinSpec;
+use keys::JoinPrefCtx;
+use keys::MIN_BUSHY_FLIP_RIGHT_BYTES;
+pub(crate) use keys::can_partition_uncorrelated_mark_in;
+use keys::coerce_join_keys;
+pub(crate) use keys::distribution_keys;
+use keys::extract_null_join_keys;
+use keys::filtered_group_keys;
+use keys::flip_join;
+use keys::float_hash_keys;
+use keys::forced_join_distribution;
+use keys::is_broadcast_cte_subtree;
+use keys::is_join_subtree;
+pub(crate) use keys::is_unfiltered_membership;
+use keys::map_preferred_to_join_side;
+use keys::preferred_join_indices;
+use keys::should_flip_local_join;
+use keys::should_flip_semi_join;
+pub(crate) use keys::swap_build_side;
 
 use super::CostProfile;
 use super::PhysicalCost;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
 use super::RequiredProps;
-use super::build_side;
-use super::join_keys::FlipJoinSpec;
-use super::join_keys::JoinPrefCtx;
-use super::join_keys::MIN_BUSHY_FLIP_RIGHT_BYTES;
-pub(crate) use super::join_keys::can_partition_uncorrelated_mark_in;
-use super::join_keys::coerce_join_keys;
-pub(crate) use super::join_keys::distribution_keys;
-use super::join_keys::extract_null_join_keys;
-use super::join_keys::filtered_group_keys;
-use super::join_keys::flip_join;
-use super::join_keys::float_hash_keys;
-use super::join_keys::forced_join_distribution;
-use super::join_keys::is_broadcast_cte_subtree;
-use super::join_keys::is_join_subtree;
-pub(crate) use super::join_keys::is_unfiltered_membership;
-use super::join_keys::map_preferred_to_join_side;
-use super::join_keys::preferred_join_indices;
-use super::join_keys::should_flip_local_join;
-use super::join_keys::should_flip_semi_join;
-pub(crate) use super::join_keys::swap_build_side;
 use super::properties;
 use super::properties::KeyFacts;
 use super::properties::OutputLayout;

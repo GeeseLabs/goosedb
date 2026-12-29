@@ -118,7 +118,7 @@ Coordinators and workers expose Prometheus metrics at `/metrics`, including tena
 - `crates/goose-control/src/profile_v1.rs`: `goose-profile-v1` NDJSON schema, 4-stage compaction, redaction, and `GET /api/v1/jobs/{id}/profile`.
 - `crates/goose-cli/src/profile.rs` and `crates/goose-cli/src/profile/`: `--perf`, `--perf-out`, timeline recorder, and offline HTML/SVG exporter.
 - `console/src/lib/profile.ts` and `console/src/components/ProfilePlayer.tsx`: unified Console Profile Player (`⌘4`, offline HTML, `?mode=player`).
-- `crates/goose-ir/src/timeline.rs`, `crates/goose-exec/src/metrics.rs`, `crates/goose-exec/src/flow.rs`: timeline observer, operator/shuffle metrics, and `goose-flow-v0` sampler.
+- `crates/goose-ir/src/timeline.rs`, `crates/goose-exec/src/metrics.rs`, `crates/goose-exec/src/metrics/flow.rs`: timeline observer, operator/shuffle metrics, and `goose-flow-v0` sampler.
 - `crates/goose-control/src/metrics.rs`: Prometheus `/metrics` endpoint.
 - Related engineering deep-dives:
   - [Giving a query a heart monitor](../blog/2026/query-heart-monitor.md)

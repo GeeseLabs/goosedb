@@ -24,11 +24,11 @@ use goose_ir::col_ref;
 use goose_ir::properties::column_slot;
 use goose_vector::TableSource;
 
-use super::PhysicalPlan;
-use super::cardinality;
-use super::filter_lineage;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::PhysicalPlan;
+use crate::planner::cardinality;
+use crate::planner::filter_lineage;
 
 #[derive(Debug, Clone, Default)]
 pub enum BuildSide {
@@ -145,7 +145,7 @@ impl WitnessSpec {
             extrema.push(goose_ir::max(value));
         }
         let (mut partial, states) =
-            super::aggregate::partial(plan, vec![key], &extrema, Some(&schema))?;
+            crate::planner::aggregate::partial(plan, vec![key], &extrema, Some(&schema))?;
         // Every emitted group contains a row. With a required value, both
         // MIN and MAX are consequently required (the scalar aggregate admits
         // empty input, so its general state fields are conservatively nullable).
@@ -252,7 +252,8 @@ impl WitnessSpec {
         let PhysicalPlan::Scan { spec } = scan else {
             return None;
         };
-        let witness_rows = super::cardinality::estimated_filter_rows(right, catalog)? as u64;
+        let witness_rows =
+            crate::planner::cardinality::estimated_filter_rows(right, catalog)? as u64;
         if preserved.is_some_and(|n| !small_preserved(n, witness_rows as f64)) {
             return None;
         }
@@ -300,7 +301,7 @@ pub(crate) fn small_preserved(rows: f64, base: f64) -> bool {
     base >= 4096.0 && selective(rows, base)
 }
 
-pub(super) fn prepare_grouped_probe(
+pub(in crate::planner) fn prepare_grouped_probe(
     plan: &mut PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     groups: f64,
@@ -341,7 +342,7 @@ fn membership(
                     ..
                 }
             ) && base >= 4096
-                && super::cardinality::estimated_filter_rows(right, catalog)
+                && crate::planner::cardinality::estimated_filter_rows(right, catalog)
                     .is_some_and(|rows| preserved < rows)
         }
         JoinType::LeftSemi | JoinType::LeftAnti => small_preserved(preserved, base as f64),
@@ -380,11 +381,11 @@ fn membership(
             let name = filter_lineage::membership_target_column(right, dst, catalog)?;
             let left_domain = filter_lineage::column_index(probe, &left_schema)
                 .and_then(|i| filter_lineage::origin(left, i))
-                .and_then(|(p, name)| super::cardinality::key_ndv(p, &name, catalog));
+                .and_then(|(p, name)| crate::planner::cardinality::key_ndv(p, &name, catalog));
             if let (Some(l), Some(r)) = (
                 left_domain,
                 filter_lineage::origin(right, dst)
-                    .and_then(|(p, n)| super::cardinality::key_ndv(p, &n, catalog)),
+                    .and_then(|(p, n)| crate::planner::cardinality::key_ndv(p, &n, catalog)),
             ) {
                 // If the preserved keys cover nearly all of the build-side
                 // domain, reversing pays to materialize them but saves few probes.

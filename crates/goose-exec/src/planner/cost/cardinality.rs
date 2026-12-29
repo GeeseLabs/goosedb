@@ -32,8 +32,8 @@ pub(crate) use goose_ir::stats::reduction::bare;
 use goose_ir::stats::reduction::filter_input;
 use goose_vector::TableSource;
 
-use super::PhysicalPlan;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::PhysicalPlan;
 
 pub type Catalog = HashMap<String, Arc<dyn TableSource>>;
 
@@ -240,7 +240,7 @@ pub fn published_probe_keys(plan: &PhysicalPlan, slot: usize, catalog: &Catalog)
         return None;
     };
     let ls = left.schema_ref();
-    super::properties::join_input_slots(slot, ls.len(), output_projection.as_ref()).0?;
+    crate::planner::properties::join_input_slots(slot, ls.len(), output_projection.as_ref()).0?;
     if !plan_has_filter_or_reduction(right) {
         return None;
     }

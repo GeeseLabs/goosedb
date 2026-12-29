@@ -14,11 +14,15 @@
 
 //! Physical operators and their ordered child traversal.
 
+mod display;
+mod verify;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+pub use display::ScanPruning;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::Expr;
@@ -30,6 +34,8 @@ use goose_ir::SinkSpec;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_vector::TableSource;
+pub use verify::VerifyError;
+pub use verify::VerifyErrorKind;
 
 use super::BuildSide;
 use crate::operators::hash_agg::HashAggMode;

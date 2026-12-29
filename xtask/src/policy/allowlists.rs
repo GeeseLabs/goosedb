@@ -305,7 +305,7 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/engine/pipeline/union.rs", 1, 0, 0),
     ("crates/goose-exec/src/engine/result_worker.rs", 0, 0, 1),
     ("crates/goose-exec/src/engine/steps.rs", 4, 0, 0),
-    ("crates/goose-exec/src/flow.rs", 1, 0, 1),
+    ("crates/goose-exec/src/metrics/flow.rs", 1, 0, 1),
     ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/filter.rs", 1, 0, 0),
     (

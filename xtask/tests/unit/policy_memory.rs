@@ -168,7 +168,7 @@ fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
     for path in [
         "crates/goose-io/src/spill/codec.rs",
         "crates/goose-io/src/spill/object.rs",
-        "crates/goose-exec/src/spill_arbiter.rs",
+        "crates/goose-exec/src/memory_pool/spill_arbiter.rs",
     ] {
         for bad in [
             "fn f(b: &ContainerMemory) { let _ = b.try_reserve(64, \"spill\"); }",

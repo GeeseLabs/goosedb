@@ -33,7 +33,7 @@ Spilling activates whenever `--scratch-dir` is configured, wiring `DiskSpillRunt
 
 Walk through what happens when a hash aggregate or sort hits `MemoryPool` refusal:
 
-1. **`SpillArbiter` intervenes** (`spill_arbiter.rs`): instead of failing the query, the operator transitions from in-memory accumulation to spill mode.
+1. **`SpillArbiter` intervenes** (`memory_pool/spill_arbiter.rs`): instead of failing the query, the operator transitions from in-memory accumulation to spill mode.
 2. **Compressed, checksummed chunk writes:** state is serialized as aligned `GooseFrame`s into **4 MiB chunks**, each **LZ4-compressed** and protected by a **CRC32 checksum** so silent scratch-disk corruption is caught immediately on read-back.
 3. **Crash-safe file cleanup via `flock`:** every spill file holds an advisory Unix **`flock`**. If a process is hard-killed (`SIGKILL`) or a node reboots, subsequent startups distinguish live spill files from orphaned ones deterministically and reclaim dead scratch space automatically.
 
@@ -81,7 +81,7 @@ These measure **three genuinely different layers** of process memory. They are n
 - `crates/goose-exec/src/memory_pool.rs`: hierarchical `MemoryPool` and RAII `MemoryReservation`.
 - `crates/goose-vector/src/container_memory.rs` and `crates/goose-io/src/memory.rs`: cgroup `ContainerMemory` detection and local materialization admission.
 - `crates/goose-io/src/spill.rs`: `DiskSpillRuntime` (4 MiB LZ4+CRC32 chunks and `flock` hygiene).
-- `crates/goose-exec/src/spill_arbiter.rs` and `spill_buffer.rs`: spill admission and buffering.
+- `crates/goose-exec/src/memory_pool/spill_arbiter.rs` and `memory_pool/spill_buffer.rs`: spill admission and buffering.
 - `crates/goose-exec/src/operators/hash_join/spill.rs`: Grace hash join, `SpillKeyRange`, and `GracePull`.
 - `crates/goose-dataframe/src/allocator.rs`: jemalloc configuration and Arrow C Data release callbacks.
 - **Previous:** [← 7. Morsel Execution Engine](./execution.md) · **Next:** [9. Storage, Cache & I/O Scheduling →](./storage.md)

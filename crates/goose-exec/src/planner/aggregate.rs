@@ -15,6 +15,8 @@
 //! Aggregate and distinct lowering.
 
 mod distinct;
+mod dual_split;
+pub(crate) mod eager;
 mod rollup;
 
 use distinct::UNGROUPED_PAIR_COUNT_MIN_KEYS;
@@ -45,7 +47,6 @@ use super::PhysicalPlan;
 use super::PhysicalPlanner;
 use super::PropKey;
 use super::default_key_positions;
-use super::eager;
 use super::hash_or_single_partitioning;
 use super::properties;
 use super::properties::OutputLayout;

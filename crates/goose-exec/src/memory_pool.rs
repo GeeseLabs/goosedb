@@ -23,6 +23,8 @@
 mod reservation;
 mod rss;
 mod slabs;
+pub(crate) mod spill_arbiter;
+pub(crate) mod spill_buffer;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

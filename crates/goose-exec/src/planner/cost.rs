@@ -14,6 +14,11 @@
 
 //! Cumulative cost and the ordering used for candidate selection and pruning.
 
+pub(crate) mod cardinality;
+pub mod profile;
+pub(super) mod scan_work;
+pub(crate) mod size;
+
 use std::fmt;
 
 /// Unified weighted scalar accumulative physical cost.
@@ -104,13 +109,10 @@ impl PhysicalCost {
     #[inline]
     pub const fn weighted_total(self) -> u128 {
         (self.exchange_bytes as u128)
-            .saturating_mul(super::cost_profile::PHYSICAL_EXCHANGE_WEIGHT)
+            .saturating_mul(profile::PHYSICAL_EXCHANGE_WEIGHT)
+            .saturating_add((self.work_bytes as u128).saturating_mul(profile::PHYSICAL_WORK_WEIGHT))
             .saturating_add(
-                (self.work_bytes as u128).saturating_mul(super::cost_profile::PHYSICAL_WORK_WEIGHT),
-            )
-            .saturating_add(
-                (self.state_bytes as u128)
-                    .saturating_mul(super::cost_profile::PHYSICAL_STATE_WEIGHT),
+                (self.state_bytes as u128).saturating_mul(profile::PHYSICAL_STATE_WEIGHT),
             )
     }
 
@@ -154,7 +156,7 @@ impl PhysicalCost {
         let work_bytes = rem_after_state.min(u64::MAX as u128) as u64;
         let rem_after_work = rem_after_state - work_bytes as u128;
         let exchange_bytes = rem_after_work
-            .div_ceil(super::cost_profile::PHYSICAL_EXCHANGE_WEIGHT)
+            .div_ceil(profile::PHYSICAL_EXCHANGE_WEIGHT)
             .min(u64::MAX as u128) as u64;
         Some(Self {
             exchange_bytes,

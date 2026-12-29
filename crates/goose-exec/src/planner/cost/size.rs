@@ -32,10 +32,10 @@ use goose_ir::stats::cardinality as rows;
 use goose_vector::TableSource;
 
 use super::PhysicalCost;
-use super::PhysicalPlan;
 use super::cardinality;
 use crate::config::ExecutionConfig;
 use crate::operators::hash_agg::AggSpec;
+use crate::planner::PhysicalPlan;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlanSizeEstimate {
@@ -269,7 +269,7 @@ pub struct PlanSizer<'a> {
     pub trace: Option<Vec<String>>,
 }
 
-pub(super) type SavedCteEntries = Vec<(
+pub(in crate::planner) type SavedCteEntries = Vec<(
     u64,
     Option<PlanSizeEstimate>,
     Option<LogicalPlan>,
@@ -369,8 +369,9 @@ impl<'a> PlanSizer<'a> {
             trace: None,
         }
     }
-    /// Scale a [`PlanSizeEstimate`] to reflect [`super::demand::ColumnDemand`]-pruned output width.
-    pub(super) fn scale_by_demanded_width(
+    /// Scale a [`PlanSizeEstimate`] to reflect
+    /// [`crate::planner::search::demand::ColumnDemand`]-pruned output width.
+    pub(in crate::planner) fn scale_by_demanded_width(
         mut est: PlanSizeEstimate,
         demanded_bytes: usize,
         full_bytes: usize,
@@ -385,7 +386,7 @@ impl<'a> PlanSizer<'a> {
 
     /// Estimated exchange bytes an aggregate incurs if its input is not already
     /// co-located with its grouping keys, accounting for 2-phase partial shrinkage.
-    pub(super) fn partial_agg_exchange_bytes(
+    pub(in crate::planner) fn partial_agg_exchange_bytes(
         &mut self,
         input: &LogicalPlan,
         group_exprs: &[Expr],
@@ -433,7 +434,7 @@ impl<'a> PlanSizer<'a> {
 
     /// Derive executable equi-join keys and residual filter from a logical join condition,
     /// allowing infallible expressions and certified bounded integer offset equalities.
-    pub(super) fn split_join_condition(
+    pub(in crate::planner) fn split_join_condition(
         &self,
         condition: Option<&Expr>,
         left: &LogicalPlan,
@@ -528,7 +529,11 @@ impl<'a> PlanSizer<'a> {
     }
     pub fn cte_partitioning(&self, id: u64, consumer_schema: &Schema) -> Option<Partitioning> {
         let (producer_schema, part) = self.cte_partitionings.get(&id)?;
-        super::properties::remap_cte_partitioning(producer_schema, part.as_ref()?, consumer_schema)
+        crate::planner::properties::remap_cte_partitioning(
+            producer_schema,
+            part.as_ref()?,
+            consumer_schema,
+        )
     }
 
     fn overlay(&self) -> cardinality::CatalogStatsOverlay<'a> {
@@ -539,12 +544,12 @@ impl<'a> PlanSizer<'a> {
         self.cte_plans.iter().map(|(&id, p)| (id, p)).collect()
     }
 
-    pub(super) fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
+    pub(in crate::planner) fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
         let ctes = self.cte_plan_refs();
         rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &ctes)
     }
 
-    pub(super) fn preferred_key_domain(
+    pub(in crate::planner) fn preferred_key_domain(
         &self,
         p: &LogicalPlan,
         e: &Expr,
@@ -572,7 +577,7 @@ impl<'a> PlanSizer<'a> {
         Some(domain)
     }
 
-    pub(super) fn preferred_positions(
+    pub(in crate::planner) fn preferred_positions(
         &self,
         preferred: &[Expr],
         groups: &[Expr],
@@ -620,7 +625,7 @@ impl<'a> PlanSizer<'a> {
             positions
         }
     }
-    pub(super) fn scan_build_bytes(
+    pub(in crate::planner) fn scan_build_bytes(
         &self,
         plan: &PhysicalPlan,
         estimate: PlanSizeEstimate,
@@ -678,7 +683,10 @@ impl<'a> PlanSizer<'a> {
         size
     }
 
-    pub(super) fn save_cte_entries(&mut self, defs: &[goose_ir::CteDef]) -> SavedCteEntries {
+    pub(in crate::planner) fn save_cte_entries(
+        &mut self,
+        defs: &[goose_ir::CteDef],
+    ) -> SavedCteEntries {
         defs.iter()
             .map(|d| {
                 (
@@ -691,7 +699,7 @@ impl<'a> PlanSizer<'a> {
             .collect()
     }
 
-    pub(super) fn restore_cte_entries(&mut self, previous: SavedCteEntries) {
+    pub(in crate::planner) fn restore_cte_entries(&mut self, previous: SavedCteEntries) {
         for (id, estimate, cte_plan, partition) in previous.into_iter().rev() {
             self.ctes.remove(&id);
             self.cte_plans.remove(&id);
@@ -720,7 +728,7 @@ impl<'a> PlanSizer<'a> {
         result
     }
 
-    pub(super) fn choose_cost(
+    pub(in crate::planner) fn choose_cost(
         &mut self,
         property: &str,
         candidates: &[(Strategy, Option<PhysicalCost>)],
@@ -747,7 +755,7 @@ impl<'a> PlanSizer<'a> {
         Some(best)
     }
 
-    pub(super) fn ordered_limit_strategy(
+    pub(in crate::planner) fn ordered_limit_strategy(
         &mut self,
         input: &LogicalPlan,
         schema: &Schema,
@@ -800,7 +808,7 @@ impl<'a> PlanSizer<'a> {
 
     /// Work through operators which preserve or reduce cardinality without trusting a
     /// selectivity estimate for admission to an in-memory sort.
-    pub(super) fn row_bound(&self, mut plan: &LogicalPlan) -> Option<u64> {
+    pub(in crate::planner) fn row_bound(&self, mut plan: &LogicalPlan) -> Option<u64> {
         loop {
             match plan {
                 LogicalPlan::TableScan(spec) => {

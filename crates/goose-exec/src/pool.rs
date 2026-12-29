@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::task_path::Wait;
+//! Schedule drivers on a shared [`MorselThreadPool`]. The morsel dispatcher
+//! assigns scan work and driver credits control when a task can resume.
+
 pub(crate) mod credit;
+pub(crate) mod morsel;
 pub(crate) mod profiling;
 pub(crate) mod sim;
 
@@ -31,6 +34,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goose_ir::task_path::Wait;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 

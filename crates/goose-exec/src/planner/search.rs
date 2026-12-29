@@ -18,16 +18,20 @@
 //! Only hard requests enforce properties and prune against a cost bound.
 //! Their cache keys include the logical plan, scope and visible CTE bindings.
 
+mod cte;
+pub(crate) mod demand;
 mod intern;
 mod operators;
 mod order;
 mod remap;
+pub(crate) mod trace;
 mod window;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use demand::ColumnDemand;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Partitioning;
@@ -56,11 +60,14 @@ use remap::max_cte_id_in_plan;
 use remap::plan_contains_exchange;
 use remap::plan_contains_sort_or_exchange;
 use remap::remap_logical_cte_ids;
+use trace::CandidateStatus;
+use trace::PhysicalCandidateTrace;
+use trace::PhysicalPlannerTrace;
+use trace::format_logical_facts;
 
 use super::PhysicalCost;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
-use super::demand::ColumnDemand;
 use super::properties::CteDeliveredMap;
 use super::properties::EnforceAction;
 use super::properties::RequiredProps;
@@ -68,10 +75,6 @@ use super::properties::apply_enforcer;
 use super::properties::derive_delivered;
 use super::properties::plan_enforcer;
 use super::size;
-use super::trace::CandidateStatus;
-use super::trace::PhysicalCandidateTrace;
-use super::trace::PhysicalPlannerTrace;
-use super::trace::format_logical_facts;
 use crate::error::ExecError;
 
 /// Top-down memoized physical planner backed by [`goose_ir::memo::PlanMemo`].

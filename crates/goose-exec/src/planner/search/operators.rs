@@ -33,6 +33,8 @@ use super::remap::remap_preference;
 use super::remap::remap_req_through_project;
 use super::remap::remap_req_through_unnest;
 use super::remap::req_to_preferred_exprs;
+use super::trace::CandidateStatus;
+use super::trace::PhysicalCandidateTrace;
 use crate::error::ExecError;
 use crate::planner::PhysicalCost;
 use crate::planner::PhysicalPlan;
@@ -42,8 +44,6 @@ use crate::planner::properties::EnforceAction;
 use crate::planner::properties::RequiredProps;
 use crate::planner::properties::derive_delivered;
 use crate::planner::properties::derive_delivered_from_children;
-use crate::planner::trace::CandidateStatus;
-use crate::planner::trace::PhysicalCandidateTrace;
 
 impl<'a> NodeSearchReq<'a> {
     /// Operator builders can align their own output with a hard requirement
@@ -651,8 +651,8 @@ impl PhysicalSearchEngine<'_, '_> {
             .config
             .effective_broadcast_threshold_bytes(plan_workers);
 
-        let Some((plan, cost, note)) = crate::planner::eager::try_dual_side_split(
-            crate::planner::eager::DualSplitJoin {
+        let Some((plan, cost, note)) = crate::planner::aggregate::eager::try_dual_side_split(
+            crate::planner::aggregate::eager::DualSplitJoin {
                 left: (*left_w.plan).clone(),
                 right: (*right_w.plan).clone(),
                 left_cost: left_w.cost,
@@ -660,7 +660,7 @@ impl PhysicalSearchEngine<'_, '_> {
                 join_type: *jt,
                 on: &on,
             },
-            crate::planner::eager::DualSplitAgg {
+            crate::planner::aggregate::eager::DualSplitAgg {
                 groups: &groups,
                 args: &args,
                 out_schema: schema,
@@ -668,7 +668,7 @@ impl PhysicalSearchEngine<'_, '_> {
                 workers: plan_workers,
                 broadcast_threshold,
             },
-            crate::planner::eager::EagerCostCtx {
+            crate::planner::aggregate::eager::EagerCostCtx {
                 catalog: self.planner.catalog,
                 stats: self.planner.stats,
                 profile,

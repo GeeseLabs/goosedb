@@ -26,12 +26,12 @@ use goose_ir::display::ExplainNode;
 use goose_vector::TableSource;
 use goose_vector::source::PlannedFilePruning;
 
-use super::BuildSide;
-use super::LeftBuild;
-use super::PhysicalPlan;
-use super::join_display;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::BuildSide;
+use crate::planner::LeftBuild;
+use crate::planner::PhysicalPlan;
+use crate::planner::join_display;
 
 /// Metadata captured once for the selected physical scans, before execution.
 #[derive(Default)]

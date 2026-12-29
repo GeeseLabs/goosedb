@@ -38,30 +38,30 @@ use goose_ir::stats::reduction::unfiltered_dimension;
 use goose_ir::transform_expr_up;
 use goose_vector::TableSource;
 
-use super::CostProfile;
-use super::PhysicalPlan;
-use super::cardinality::bare;
-use super::cardinality::fact_rows as rows;
-use super::cardinality::key_ndv;
-use super::cardinality::selectivity;
-use super::cost_profile::COST_SCALE_MILLI;
-use super::cost_profile::PHYSICAL_STATE_WEIGHT;
-pub(super) use super::eager_dual_split::DualSplitAgg;
-pub(super) use super::eager_dual_split::DualSplitJoin;
-use super::eager_dual_split::side_key_ndv;
-pub(super) use super::eager_dual_split::try_dual_side_split;
-use super::properties::inline_projection;
+pub(in crate::planner) use super::dual_split::DualSplitAgg;
+pub(in crate::planner) use super::dual_split::DualSplitJoin;
+use super::dual_split::side_key_ndv;
+pub(in crate::planner) use super::dual_split::try_dual_side_split;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::CostProfile;
+use crate::planner::PhysicalPlan;
+use crate::planner::cardinality::bare;
+use crate::planner::cardinality::fact_rows as rows;
+use crate::planner::cardinality::key_ndv;
+use crate::planner::cardinality::selectivity;
+use crate::planner::cost_profile::COST_SCALE_MILLI;
+use crate::planner::cost_profile::PHYSICAL_STATE_WEIGHT;
+use crate::planner::properties::inline_projection;
 
 /// Shared catalog, statistics, cost profile, and memory budget for eager pre-aggregation.
 #[derive(Clone, Copy)]
-pub(super) struct EagerCostCtx<'a> {
-    pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    pub(super) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
-    pub(super) profile: CostProfile,
-    pub(super) memory_limit: Option<usize>,
+pub(in crate::planner) struct EagerCostCtx<'a> {
+    pub(in crate::planner) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    pub(in crate::planner) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    pub(in crate::planner) profile: CostProfile,
+    pub(in crate::planner) memory_limit: Option<usize>,
 }
 
 /// Express the physical cost profile in the units of the shared reduction estimate.
@@ -122,7 +122,8 @@ fn expand(
     // Grouping this partition before duplicating rows into grouping sets can
     // only reduce its size when the union of the grouping keys can repeat.
     if keys.is_empty()
-        || super::properties::partition_keys_of(input).unique_on_exprs(&keys, &input.schema_ref())
+        || crate::planner::properties::partition_keys_of(input)
+            .unique_on_exprs(&keys, &input.schema_ref())
     {
         return Ok(None);
     }
@@ -160,7 +161,7 @@ fn expand(
             let states = p.schema().fields[keys.len()..].to_vec();
             (p, states)
         }
-        None => super::aggregate::partial((**input).clone(), keys, &translated, Some(schema))?,
+        None => super::partial((**input).clone(), keys, &translated, Some(schema))?,
     };
     let sets = projections
         .iter()
@@ -553,10 +554,10 @@ pub(super) fn join_with_cost(
         partials.push(agg);
         Ok(partials.len() - 1)
     };
-    let col_bound = |slot: usize| match super::filter_lineage::filter_origin(
+    let col_bound = |slot: usize| match crate::planner::filter_lineage::filter_origin(
         fact,
         slot,
-        super::filter_lineage::LineageUse::ExchangeSource,
+        crate::planner::filter_lineage::LineageUse::ExchangeSource,
     ) {
         Some((PhysicalPlan::Scan { spec }, field)) => catalog
             .get(&spec.table_name)?
@@ -650,7 +651,7 @@ pub(super) fn join_with_cost(
             output_slots.push(OutputSlot::Expr(g.clone()));
         }
     }
-    if super::properties::partition_keys_of(fact).unique_on_exprs(&keys, &fs) {
+    if crate::planner::properties::partition_keys_of(fact).unique_on_exprs(&keys, &fs) {
         return Ok(None);
     }
     let mut key_fields = Vec::with_capacity(keys.len());
@@ -913,7 +914,7 @@ pub(super) fn join_with_cost(
             };
             if let Some((input, partitioning)) = exchange {
                 let (p, states) =
-                    super::aggregate::partial((**input).clone(), keys, &partials, Some(&reserved))?;
+                    super::partial((**input).clone(), keys, &partials, Some(&reserved))?;
                 (
                     PhysicalPlan::Exchange {
                         input: Box::new(p),
@@ -922,7 +923,7 @@ pub(super) fn join_with_cost(
                     states,
                 )
             } else {
-                super::aggregate::partial((**fact).clone(), keys, &partials, Some(&reserved))?
+                super::partial((**fact).clone(), keys, &partials, Some(&reserved))?
             }
         }
         None => return Ok(None),
@@ -953,7 +954,11 @@ pub(super) fn join_with_cost(
     // before building the dimension, then probe normally so final grouping
     // can still verify the dimension's uniqueness from the built hash table.
     if placement == AggregatePlacement::Local && !swapped && !is_outer {
-        super::build_side::prepare_grouped_probe(&mut join, catalog, estimate.min(fact_rows));
+        crate::planner::build_side::prepare_grouped_probe(
+            &mut join,
+            catalog,
+            estimate.min(fact_rows),
+        );
     }
     let mut exprs: Vec<Expr> = output_slots
         .into_iter()

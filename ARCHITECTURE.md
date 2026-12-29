@@ -44,7 +44,7 @@ The rule behind the split: **the engine core never touches the outside world.** 
 - **`goose-function`**: every scalar, aggregate and window function, with its type rules. Kept separate so the binder and the executor use one registry.
 - **`goose-optimizer`**: logical rewrites and join ordering. It sees plans and statistics only.
 - **`goose-parser`**: SQL lexer, parser, and AST.
-- **`goose-exec`**: physical planning, the morsel scheduler, memory accounting, spilling, and the distributed stage runtime.
+- **[`goose-exec`](crates/goose-exec/src/lib.rs)** builds the [physical plan](crates/goose-exec/src/planner.rs) and runs it through the [local engine](crates/goose-exec/src/engine.rs) or [distributed coordinator](crates/goose-exec/src/distributed.rs). Both paths share the scheduler, memory accounting and spill handling.
 
 **SQL front end, codecs, and edge (talks to the world):**
 

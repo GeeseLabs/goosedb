@@ -40,8 +40,8 @@ use goose_vector::BloomFilter;
 use goose_vector::TableSource;
 
 use super::cardinality;
-use super::estimate_scan_work_with_stats;
 use super::size::PlanSizer;
+use crate::planner::estimate_scan_work_with_stats;
 
 /// Below this spread a storage unit holds a narrow slice of the key domain, so probe rows do not
 /// arrive in an order that is independent of the key.
