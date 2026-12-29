@@ -196,8 +196,8 @@ fn build_select_sql(
         if trimmed.is_empty() {
             exn::bail!(CliError::invalid_arg("--where expression cannot be empty"));
         }
-        select_sql.push_str(" WHERE ");
-        select_sql.push_str(trimmed);
+        // The line break ends a trailing `--` comment before the rest of the statement.
+        select_sql.push_str(&format!(" WHERE (\n{trimmed}\n)"));
     }
     if let Some(limit) = limit {
         select_sql.push_str(&format!(" LIMIT {limit}"));

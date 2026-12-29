@@ -1107,7 +1107,7 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let show_tbl_sql = String::from_utf8(show_tbl_out.stdout).unwrap();
     assert_eq!(
         show_tbl_sql.trim(),
-        "CREATE TABLE \"orders_copy\" AS SELECT * FROM \"orders\" WHERE amount > 10 LIMIT 5;",
+        "CREATE TABLE \"orders_copy\" AS SELECT * FROM \"orders\" WHERE (\namount > 10\n) LIMIT 5;",
     );
 
     // `--show-sql` prints runnable COPY SQL and exits 0.

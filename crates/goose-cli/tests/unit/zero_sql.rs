@@ -280,12 +280,12 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
     .unwrap();
     assert_eq!(
         plan.select_sql,
-        "SELECT * FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10"
+        "SELECT * FROM read_csv('in.csv', header = false) WHERE (\namount > 0\n) LIMIT 10"
     );
     assert_eq!(
         plan.copy_sql.as_deref(),
         Some(
-            "COPY (SELECT * FROM read_csv('in.csv', header = false) WHERE amount > 0 LIMIT 10) TO 'out.tsv' WITH (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
+            "COPY (SELECT * FROM read_csv('in.csv', header = false) WHERE (\namount > 0\n) LIMIT 10) TO 'out.tsv' WITH (FORMAT CSV, DELIMITER '\\t', HEADER false, OVERWRITE true)"
         )
     );
 
