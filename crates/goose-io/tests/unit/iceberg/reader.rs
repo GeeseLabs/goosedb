@@ -2505,6 +2505,96 @@ fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
             .is_err()
     );
 
+    // Binary map default keys use bare lowercase hex matching Parquet MAP keys.
+    let bin_map_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 25,
+            "name": "bin_labels",
+            "type": {
+                "type": "map",
+                "key-id": 26,
+                "key": "binary",
+                "value-id": 27,
+                "value": "long",
+                "value-required": true
+            },
+            "required": false,
+            "initial-default": {"keys": ["00abff"], "values": [7]}
+        }))
+        .unwrap();
+    let ScalarValue::Variant(bmv) = bin_map_field
+        .parse_default(bin_map_field.initial_default.as_ref().unwrap())
+        .unwrap()
+    else {
+        panic!("expected Variant for binary map default");
+    };
+    assert_eq!(bmv.as_ref().get_field("00abff"), Some(VariantRef::Int(7)));
+    assert_eq!(bmv.as_ref().get_field("\\x00abff"), None);
+
+    // Nanosecond timestamp map default keys reject sub-microsecond truncation and accept exact
+    // microsecond-aligned timestamps.
+    let ts_ns_map_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 28,
+            "name": "ts_ns_labels",
+            "type": {
+                "type": "map",
+                "key-id": 29,
+                "key": "timestamp_ns",
+                "value-id": 30,
+                "value": "long",
+                "value-required": true
+            },
+            "required": false,
+            "initial-default": {
+                "keys": ["1970-01-01T00:00:00.000001000"],
+                "values": [10]
+            }
+        }))
+        .unwrap();
+    let ScalarValue::Variant(tsmv) = ts_ns_map_field
+        .parse_default(ts_ns_map_field.initial_default.as_ref().unwrap())
+        .unwrap()
+    else {
+        panic!("expected Variant for timestamp_ns map default");
+    };
+    assert_eq!(
+        tsmv.as_ref().get_field("1970-01-01 00:00:00.000001"),
+        Some(VariantRef::Int(10))
+    );
+    assert!(
+        ts_ns_map_field
+            .parse_default(&serde_json::json!({
+                "keys": ["1970-01-01T00:00:00.000001001", "1970-01-01T00:00:00.000001999"],
+                "values": [10, 20]
+            }))
+            .is_err()
+    );
+    let upper_ts_ns_map_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 31,
+            "name": "upper_ts_ns_labels",
+            "type": {
+                "type": "map",
+                "key-id": 32,
+                "key": "TIMESTAMP_NS",
+                "value-id": 33,
+                "value": "long",
+                "value-required": true
+            },
+            "required": false,
+            "initial-default": {
+                "keys": [1001, 1999],
+                "values": [10, 20]
+            }
+        }))
+        .unwrap();
+    assert!(
+        upper_ts_ns_map_field
+            .parse_default(upper_ts_ns_map_field.initial_default.as_ref().unwrap())
+            .is_err()
+    );
+
     let list_field: goose_io::test_utils::iceberg::reader::IcebergField =
         serde_json::from_value(serde_json::json!({
             "id": 30,

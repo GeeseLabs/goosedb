@@ -34,7 +34,8 @@ pub mod test_utils {
     pub use super::nested_projection::static_filters;
 
     pub fn arrow_map_key_to_string(keys: &dyn Array, row: usize) -> exn::Result<String, IoError> {
-        super::arrow_convert::arrow_map_key_to_string(keys, row, None)
+        let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+        super::arrow_convert::arrow_map_key_to_string(keys, row, None, &mut scratch)
     }
 }
 
@@ -47,10 +48,13 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::VariantValue;
+use goose_vector::FlatVector;
 use goose_vector::IoError;
 use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
@@ -719,44 +723,60 @@ impl ArrowDecoder {
             .try_reserve_total(bytes)
             .map_err(IoError::from_vector)?;
         let mut legacy = Vec::new();
+        let mut legacy_guards = Vec::new();
         for column in &mut self.legacy {
             let Some((reader, desc)) = column else {
                 legacy.push(None);
                 continue;
             };
             let mut scratch = fallback::DecodeScratch::default();
-            let values = if let Some(selected) = &self.legacy_rows {
+            let out_bytes = rb
+                .num_rows()
+                .saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(rb.num_rows().div_ceil(64).saturating_mul(8));
+            let mut out_guard = EvalScratchGuard::default();
+            out_guard
+                .try_reserve_total(out_bytes)
+                .map_err(IoError::from_vector)?;
+            let mut values = MutableBuffer::with_capacity(rb.num_rows());
+            let mut valid = MutableBitmap::with_capacity(rb.num_rows());
+            if let Some(selected) = &self.legacy_rows {
                 let mut cursor = self
                     .offset
                     .checked_sub(1)
                     .map_or(0, |i| selected[i] as usize + 1);
-                let mut values = Vec::new();
                 for run in selected[self.offset..self.offset + rb.num_rows()]
                     .chunk_by(|a, b| a.checked_add(1) == Some(*b))
                 {
                     let start = run[0] as usize;
                     fallback::skip_column_records(reader, start - cursor)?;
-                    let batch = fallback::decode_column_chunk(
+                    fallback::append_int96_chunk(
                         reader,
                         desc,
-                        &DataType::TimestampMicros,
                         run.len(),
                         &mut scratch,
+                        &mut values,
+                        &mut valid,
                     )?;
-                    values.extend((0..run.len()).map(|i| batch.get_scalar(i)));
                     cursor = start + run.len();
                 }
-                goose_vector::Vector::from_scalars(&DataType::TimestampMicros, &values)
-                    .map_err(IoError::from_vector)?
             } else {
-                fallback::decode_column_chunk(
+                fallback::append_int96_chunk(
                     reader,
                     desc,
-                    &DataType::TimestampMicros,
                     rb.num_rows(),
                     &mut scratch,
-                )?
-            };
+                    &mut values,
+                    &mut valid,
+                )?;
+            }
+            let valid = valid.freeze();
+            // Keep reservation scoped until `charge` absorbs the final batch below.
+            legacy_guards.push(out_guard);
+            let values = Vector::Flat(FlatVector::TimestampMicros {
+                values: values.freeze(),
+                nulls: (!valid.all_set()).then_some(valid),
+            });
             legacy.push(Some(values));
         }
         let evolution = self
@@ -776,6 +796,7 @@ impl ArrowDecoder {
         charge
             .try_reserve_total(bytes.saturating_add(rv.decoded_bytes()))
             .map_err(IoError::from_vector)?;
+        drop(legacy_guards);
         let position = |index| {
             self.decoded_indices
                 .binary_search(&index)

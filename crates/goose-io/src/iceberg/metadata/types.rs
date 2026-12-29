@@ -323,6 +323,25 @@ fn format_iceberg_map_key_default(
             "Unsupported non-primitive Iceberg map key type {key_type}"
         )));
     };
+    if matches!(
+        StoredType::parse(type_str),
+        Some(StoredType::TimestampNanos { .. })
+    ) {
+        let nanos: i128 = if let Some(text) = value.as_str() {
+            parse_iso_timestamp_nanos(text)?
+        } else if let Some(n) = value.as_i64() {
+            i128::from(n)
+        } else {
+            exn::bail!(IoError::data_corruption(format!(
+                "Invalid Iceberg {type_str} map key default {value}"
+            )));
+        };
+        if nanos.rem_euclid(1_000) != 0 {
+            exn::bail!(IoError::data_corruption(
+                "Sub-microsecond nanosecond timestamp MAP default key cannot be represented without truncation"
+            ));
+        }
+    }
     let scalar = parse_primitive_iceberg_default(type_str, value)?;
     Ok(match scalar {
         ScalarValue::Utf8(s) => s,
@@ -334,7 +353,15 @@ fn format_iceberg_map_key_default(
         ScalarValue::Date32(d) => goose_ir::format_date32(d),
         ScalarValue::Decimal128(v, _, s) => goose_ir::decimal::format(v, s),
         ScalarValue::TimestampMicros(us) => ScalarValue::TimestampMicros(us).to_string(),
-        ScalarValue::Binary(b) => ScalarValue::Binary(b).to_string(),
+        // Match Parquet binary MAP keys (bare lowercase hex) so defaults and stored rows agree.
+        ScalarValue::Binary(b) => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(b.len() * 2);
+            for byte in b {
+                write!(out, "{byte:02x}").expect("write to String");
+            }
+            out
+        }
         other => {
             exn::bail!(IoError::data_corruption(format!(
                 "Unsupported Iceberg map key default value {other:?}"
@@ -506,19 +533,22 @@ fn parse_stored_default(
     })
 }
 
-fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
+fn parse_iso_timestamp_nanos(raw: &str) -> exn::Result<i128, IoError> {
     let raw = raw.trim();
-    // Round down, as stored nanosecond values do, rather than toward the epoch.
-    let micros = |ts: jiff::Timestamp| ts.as_nanosecond().div_euclid(1_000) as i64;
     if let Ok(ts) = raw.parse::<jiff::Timestamp>() {
-        return Ok(micros(ts));
+        return Ok(ts.as_nanosecond());
     }
     if let Ok(naive) = raw.parse::<jiff::civil::DateTime>()
         && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
     {
-        return Ok(micros(ts));
+        return Ok(ts.as_nanosecond());
     }
     Err(exn::Exn::new(IoError::data_corruption(format!(
         "Invalid ISO-8601 timestamp '{raw}'"
     ))))
+}
+
+fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
+    // Round down, as stored nanosecond values do, rather than toward the epoch.
+    Ok(parse_iso_timestamp_nanos(raw)?.div_euclid(1_000) as i64)
 }

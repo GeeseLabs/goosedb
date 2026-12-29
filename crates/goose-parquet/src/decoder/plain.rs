@@ -27,6 +27,7 @@ use goose_vector::MutableBuffer;
 use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
+use goose_vector::eval_memory::EvalScratchGuard;
 use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
@@ -36,6 +37,11 @@ use super::decode_parquet_integer;
 use super::parquet_integer_storage;
 use super::sink::BufferedSink;
 use super::sink::FixedLe;
+use crate::schema::ScalarEncoding;
+use crate::schema::float16_to_f32;
+use crate::schema::int96_bytes_to_micros;
+use crate::schema::micros_vector;
+use crate::schema::uuid_text;
 
 pub struct ParsedDataPage<'a> {
     pub page_rows: usize,
@@ -52,27 +58,7 @@ pub fn decode_plain_values(
     col_meta: &ColumnChunkMetaData,
 ) -> exn::Result<Vector, IoError> {
     if let Some(encoding) = crate::schema::scalar_encoding(col_meta.column_descr())? {
-        let width = encoding.width();
-        let len = count
-            .checked_mul(width)
-            .ok_or_else(|| IoError::data_corruption("Converted Parquet PLAIN size overflow"))?;
-        let bytes = buf
-            .get(..len)
-            .ok_or_else(|| IoError::data_corruption("Truncated converted Parquet PLAIN page"))?;
-        if matches!(encoding, crate::schema::ScalarEncoding::Uuid) {
-            let mut strings = StringViewBuilder::with_capacity(count);
-            for value in bytes.chunks_exact(width) {
-                let uuid = crate::schema::uuid_text(value)?;
-                let text = std::str::from_utf8(&uuid).expect("hex is ASCII");
-                strings.try_append_str(text).map_err(crate::from_vector)?;
-            }
-            return Ok(Vector::Flat(strings.finish()));
-        }
-        let values = bytes
-            .chunks_exact(width)
-            .map(|v| encoding.decode(v))
-            .collect::<exn::Result<Vec<_>, IoError>>()?;
-        return Vector::from_scalars(dt, &values).map_err(crate::from_vector);
+        return decode_converted_page(encoding, buf, count, None, count, dt);
     }
     if let Some(storage) = parquet_integer_storage(dt) {
         return decode_parquet_integer(decode_plain_values(buf, count, &storage, col_meta)?, dt);
@@ -146,6 +132,132 @@ pub fn decode_plain_values(
             "Unsupported PLAIN type {other:?}"
         )))),
     }
+}
+
+/// Converts whole PLAIN lanes of `encoding.width()` bytes directly into the final page vector,
+/// avoiding intermediate dense buffers and double eval-memory charges on nullable pages.
+pub(super) fn decode_converted_page(
+    encoding: ScalarEncoding,
+    buf: &[u8],
+    non_null_count: usize,
+    valid_bm: Option<&Bitmap>,
+    page_rows: usize,
+    dt: &DataType,
+) -> exn::Result<Vector, IoError> {
+    encoding.check_target_type(dt)?;
+    let width = encoding.width();
+    let len = non_null_count
+        .checked_mul(width)
+        .ok_or_else(|| IoError::data_corruption("Converted Parquet PLAIN size overflow"))?;
+    let bytes = buf
+        .get(..len)
+        .ok_or_else(|| IoError::data_corruption("Truncated converted Parquet PLAIN page"))?;
+    let nulls = valid_bm.cloned();
+    let micros = match encoding {
+        ScalarEncoding::Uuid => {
+            let mut guard = EvalScratchGuard::default();
+            let bitmap_bytes = valid_bm.map_or(0, |_| page_rows.div_ceil(64).saturating_mul(8));
+            let reserve = page_rows
+                .saturating_mul(std::mem::size_of::<StringView>())
+                .saturating_add(non_null_count.saturating_mul(36))
+                .saturating_add(bitmap_bytes);
+            guard
+                .try_reserve_total(reserve)
+                .map_err(crate::from_vector)?;
+            let mut views = MutableBuffer::<StringView>::with_capacity(page_rows);
+            let mut payload = Vec::with_capacity(non_null_count.saturating_mul(36));
+            let mut values = bytes.chunks_exact(width);
+            for row in 0..page_rows {
+                if valid_bm.is_some_and(|bm| !bm.is_set(row)) {
+                    views.push(StringView::default());
+                    continue;
+                }
+                let raw = values
+                    .next()
+                    .ok_or_else(|| IoError::data_corruption("Missing Parquet non-NULL value"))?;
+                let uuid = uuid_text(raw)?;
+                let end = payload
+                    .len()
+                    .checked_add(uuid.len())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        IoError::data_corruption("Parquet UUID page exceeds 32-bit view offset")
+                    })?;
+                let offset = end - uuid.len() as u32;
+                payload.extend_from_slice(&uuid);
+                views.push(StringView::new_out_of_line(&uuid, 0, offset));
+            }
+            let buffers = if payload.is_empty() {
+                Vec::new()
+            } else {
+                vec![payload.into()]
+            };
+            guard.transfer_to_scope();
+            return Ok(Vector::Flat(FlatVector::Utf8 {
+                views: views.freeze(),
+                buffers: Arc::new(buffers),
+                nulls,
+                is_ascii: true,
+            }));
+        }
+        ScalarEncoding::Float16 => {
+            return Ok(Vector::Flat(FlatVector::Float32 {
+                values: convert_lanes(bytes, valid_bm, page_rows, |lane| {
+                    Ok(float16_to_f32(u16::from_le_bytes(lane)))
+                })?,
+                nulls,
+            }));
+        }
+        ScalarEncoding::Int96 => convert_lanes(bytes, valid_bm, page_rows, int96_bytes_to_micros)?,
+        ScalarEncoding::TimeMillis => convert_lanes(bytes, valid_bm, page_rows, |lane| {
+            encoding.micros(i64::from(i32::from_le_bytes(lane)))
+        })?,
+        ScalarEncoding::TimestampMillis
+        | ScalarEncoding::TimestampNanos
+        | ScalarEncoding::TimeMicros
+        | ScalarEncoding::TimeNanos => convert_lanes(bytes, valid_bm, page_rows, |lane| {
+            encoding.micros(i64::from_le_bytes(lane))
+        })?,
+    };
+    micros_vector(dt, micros, nulls)
+}
+
+fn convert_lanes<const W: usize, T: Copy + Default + Send + Sync + 'static>(
+    bytes: &[u8],
+    valid_bm: Option<&Bitmap>,
+    page_rows: usize,
+    convert: impl Fn([u8; W]) -> exn::Result<T, IoError>,
+) -> exn::Result<AlignedBuffer<T>, IoError> {
+    let (lanes, _) = bytes.as_chunks::<W>();
+    let bitmap_bytes = valid_bm.map_or(0, |_| page_rows.div_ceil(64).saturating_mul(8));
+    let mut guard = EvalScratchGuard::default();
+    guard
+        .try_reserve_total(
+            page_rows
+                .saturating_mul(std::mem::size_of::<T>())
+                .saturating_add(bitmap_bytes),
+        )
+        .map_err(crate::from_vector)?;
+    let mut out = MutableBuffer::with_capacity(page_rows);
+    if let Some(bm) = valid_bm {
+        let mut iter = lanes.iter();
+        for row in 0..page_rows {
+            if bm.is_set(row) {
+                let lane = iter
+                    .next()
+                    .ok_or_else(|| IoError::data_corruption("Missing Parquet non-NULL value"))?;
+                out.push(convert(*lane)?);
+            } else {
+                out.push(T::default());
+            }
+        }
+    } else {
+        for &lane in lanes {
+            out.push(convert(lane)?);
+        }
+    }
+    guard.transfer_to_scope();
+    Ok(out.freeze())
 }
 
 /// PLAIN text lengths and UTF-8 must be valid even for rejected rows, but only

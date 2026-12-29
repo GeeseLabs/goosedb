@@ -14,6 +14,7 @@
 
 mod unit {
     mod decoder_compiled_pred;
+    mod decoder_converted;
     mod decoder_decimal;
     mod decoder_dictionary_bytes;
     mod decoder_filter;
