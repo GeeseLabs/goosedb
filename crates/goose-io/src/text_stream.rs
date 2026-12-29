@@ -59,7 +59,7 @@ impl TextCompression {
     }
 
     pub(crate) fn location(location: &str) -> (&str, Self) {
-        let clean = location.split(['?', '#']).next().unwrap_or(location);
+        let clean = crate::glob_hive::data_path(location);
         if let Some((stem, ext)) = clean.rsplit_once('.') {
             if ext.eq_ignore_ascii_case("gz") {
                 return (stem, Self::Gzip);

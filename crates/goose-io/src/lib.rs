@@ -468,7 +468,7 @@ pub fn open_any_location_with_registry(
     credentials.location_policy().check_read_path(trimmed)?;
     ensure_wire_chunk_compression();
     let table_name = name.into();
-    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let clean = glob_hive::data_path(trimmed);
 
     let open = |format: BuiltinFileFormat| {
         format.open(

@@ -79,7 +79,7 @@ fn io_error(e: io::Error) -> IoError {
 
 /// Whether a path or object URI names a `.goose` data file.
 pub fn is_goose_location(location: &str) -> bool {
-    let clean = location.split(['?', '#']).next().unwrap_or(location);
+    let clean = crate::glob_hive::data_path(location);
     has_native_extension(clean)
 }
 

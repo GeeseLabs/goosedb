@@ -163,6 +163,20 @@ pub struct TextScanOptions {
 }
 
 impl TextScanOptions {
+    /// Parses a canonical `DataType::Display` name (e.g. `Int8`, `Utf8`, `Decimal(18,4)`) via
+    /// the authoritative [`DataType::parse_canonical`] SSOT.
+    pub fn parse_canonical_type(raw: &str) -> exn::Result<DataType, IoError> {
+        DataType::parse_canonical(raw)
+            .map_err(|_| IoError::invalid_sql(format!("Invalid scan column type '{raw}'")).into())
+    }
+
+    /// Parses a SQL type name (e.g. `INT8 -> Int64`, `FLOAT -> Float64`, `NUMERIC(10, 2)`) via
+    /// the authoritative [`DataType::parse_sql_type`] SSOT.
+    pub fn parse_sql_type(raw: &str) -> exn::Result<DataType, IoError> {
+        DataType::parse_sql_type(raw)
+            .map_err(|_| IoError::invalid_sql(format!("Invalid scan column type '{raw}'")).into())
+    }
+
     /// Parses a canonical `DataType::Display` or SQL type name (e.g. `Utf8`, `VARCHAR`,
     /// `Decimal(18,4)`, `DECIMAL(18, 4)`).
     pub fn parse_column_type(raw: &str) -> exn::Result<DataType, IoError> {
@@ -181,8 +195,7 @@ impl TextScanOptions {
         } {
             return Ok(dt);
         }
-        DataType::parse_sql_type(s)
-            .map_err(|_| IoError::invalid_sql(format!("Invalid scan column type '{raw}'")).into())
+        Self::parse_sql_type(s)
     }
 
     pub(super) fn delimiter_for(&self, format: TextFormat) -> u8 {
@@ -252,7 +265,7 @@ mod column_types_serde {
         encoded
             .into_iter()
             .map(|(k, v)| {
-                super::TextScanOptions::parse_column_type(&v)
+                super::TextScanOptions::parse_canonical_type(&v)
                     .map(|dt| (k, dt))
                     .map_err(serde::de::Error::custom)
             })
@@ -276,7 +289,7 @@ mod positional_column_types_serde {
         encoded
             .into_iter()
             .map(|v| {
-                super::TextScanOptions::parse_column_type(&v).map_err(serde::de::Error::custom)
+                super::TextScanOptions::parse_canonical_type(&v).map_err(serde::de::Error::custom)
             })
             .collect()
     }
