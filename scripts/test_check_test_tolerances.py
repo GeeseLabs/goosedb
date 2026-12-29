@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,8 +26,6 @@ SCRIPT = Path(__file__).resolve().with_name("check-test-tolerances.py")
 SPEC = importlib.util.spec_from_file_location("check_test_tolerances", SCRIPT)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
-import sys
-
 sys.modules["check_test_tolerances"] = MOD
 SPEC.loader.exec_module(MOD)
 

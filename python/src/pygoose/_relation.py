@@ -877,16 +877,16 @@ class Relation:
             if not l_cols or len(l_cols) != len(r_cols):
                 raise ValueError("left_on and right_on must be non-empty and have the same length")
             preds = [
-                f"{left_alias}.{_quote_ident(l)} = {right_alias}.{_quote_ident(r)}"
-                for l, r in zip(l_cols, r_cols)
+                f"{left_alias}.{_quote_ident(left)} = {right_alias}.{_quote_ident(right)}"
+                for left, right in zip(l_cols, r_cols)
             ]
             return "ON " + " AND ".join(preds)
         if isinstance(on, Mapping):
             if not on:
                 raise ValueError("join() on mapping must be non-empty")
             preds = [
-                f"{left_alias}.{_quote_ident(l)} = {right_alias}.{_quote_ident(r)}"
-                for l, r in on.items()
+                f"{left_alias}.{_quote_ident(left)} = {right_alias}.{_quote_ident(right)}"
+                for left, right in on.items()
             ]
             return "ON " + " AND ".join(preds)
         if isinstance(on, str):

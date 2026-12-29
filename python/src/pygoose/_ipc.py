@@ -18,7 +18,7 @@ import errno
 import struct
 import sys
 
-from ._ffi import ArrowArray, ArrowArrayStream, ArrowSchema, ArrayPointer, GooseError, SchemaPointer
+from ._ffi import ArrowArray, ArrowArrayStream, ArrowSchema, GooseError
 from ._stream import QueryResult, _stream_error
 
 # An importer may move a C structure and keep individual children after releasing
