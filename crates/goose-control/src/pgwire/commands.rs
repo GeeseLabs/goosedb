@@ -46,6 +46,7 @@ pub(super) enum Command {
     },
     ResetAll,
     Show(&'static str),
+    ShowAll,
     /// One or more text values selected by a connection probe.
     Constant(Vec<ProbeColumn>),
     /// A driver's search for an extension type, of which the engine has none.
@@ -147,15 +148,28 @@ impl Command {
                 None => Self::Nothing("SET"),
             },
             ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
-            ["RESET", "ALL"] => Self::ResetAll,
-            ["RESET", name] if !is_sandbox_setting_name(name) => Self::Set {
-                local: false,
-                name: identifier(name),
-                value: None,
-            },
+            ["RESET", "ALL"] if !sql[first.len()..].trim_start().starts_with('"') => Self::ResetAll,
+            ["RESET", ..] => {
+                let (name, tail) = parse_guc_name(sql[first.len()..].trim_start())?;
+                if !tail.trim().is_empty() || is_sandbox_setting_name(&name) {
+                    return None;
+                }
+                Self::Set {
+                    local: false,
+                    name,
+                    value: None,
+                }
+            }
             ["SHOW", "TRANSACTION", "ISOLATION", "LEVEL"] => Self::Show("transaction_isolation"),
             ["SHOW", "TIME", "ZONE"] => Self::Show("TimeZone"),
-            ["SHOW", name] => Self::Show(definition(name)?.name),
+            ["SHOW", "ALL"] if !sql[first.len()..].trim_start().starts_with('"') => Self::ShowAll,
+            ["SHOW", ..] => {
+                let (name, tail) = parse_guc_name(sql[first.len()..].trim_start())?;
+                if !tail.trim().is_empty() {
+                    return None;
+                }
+                Self::Show(definition(&name)?.name)
+            }
             ["DISCARD", "ALL"] => Self::DiscardAll,
             ["DISCARD", "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY"] => Self::Nothing("DISCARD"),
             ["DEALLOCATE", "ALL"] | ["DEALLOCATE", "PREPARE", "ALL"] => Self::Deallocate(None),
@@ -188,7 +202,7 @@ impl Command {
             Self::TypeLookup => "SELECT 0",
             Self::Set { value: None, .. } | Self::ResetAll => "RESET",
             Self::Set { .. } | Self::SetTransaction { .. } => "SET",
-            Self::Show(_) => "SHOW",
+            Self::Show(_) | Self::ShowAll => "SHOW",
             Self::Constant(_) => "SELECT 1",
             Self::Deallocate(_) => "DEALLOCATE",
             Self::DiscardAll => "DISCARD ALL",
@@ -200,6 +214,7 @@ impl Command {
     pub fn columns(&self) -> Vec<&str> {
         match self {
             Self::Show(name) => vec![*name],
+            Self::ShowAll => vec!["name", "setting", "description"],
             Self::Constant(probes) => probes.iter().map(ProbeColumn::name).collect(),
             Self::TypeLookup => vec!["oid"],
             _ => Vec::new(),
@@ -411,6 +426,193 @@ fn transaction_modes(words: &[&str]) -> Option<Option<bool>> {
     Some(read_only)
 }
 
+/// Parses an unquoted or double-quoted GUC parameter name (including `prefix.name`).
+fn parse_guc_name(text: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let segment;
+        (segment, rest) = parse_guc_segment(rest)?;
+        if segment.is_empty() {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(&segment);
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            rest = after_dot;
+        } else {
+            break;
+        }
+    }
+    Some((out, rest))
+}
+
+fn parse_guc_segment(text: &str) -> Option<(String, &str)> {
+    if let Some(inner) = text.strip_prefix('"') {
+        return parse_double_quoted(inner);
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx == 0 {
+            if !(ch.is_ascii_alphabetic() || ch == '_') {
+                return None;
+            }
+        } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')) {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    (end > 0).then(|| (text[..end].to_ascii_lowercase(), &text[end..]))
+}
+
+fn parse_double_quoted(inner: &str) -> Option<(String, &str)> {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                out.push('"');
+                i += 2;
+                continue;
+            }
+            return Some((out, &inner[i + 1..]));
+        }
+        let ch = inner[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_single_quoted(inner: &str) -> Option<(String, &str)> {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Some((out, &inner[i + 1..]));
+        }
+        let ch = inner[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Parses a GUC list value (either a single `'a, b'` string or comma-separated `'a', 'b'` /
+/// `"a", b` / `a, b` items). Each item records `(value, was_double_quoted)`.
+fn parse_guc_list(raw: &str) -> Option<Vec<(String, bool)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'')
+        && let Some((unwrapped, after)) = parse_single_quoted(inner)
+        && after.is_empty()
+    {
+        if unwrapped.trim().is_empty() {
+            return Some(Vec::new());
+        }
+        return parse_guc_items(&unwrapped, false);
+    }
+    parse_guc_items(trimmed, true)
+}
+
+fn parse_guc_items(raw: &str, allow_single_quotes: bool) -> Option<Vec<(String, bool)>> {
+    let mut items = Vec::new();
+    let mut rest = raw;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let (item, double_quoted, after) =
+            if allow_single_quotes && let Some(inner) = rest.strip_prefix('\'') {
+                let (out, after) = parse_single_quoted(inner)?;
+                (out, false, after)
+            } else if let Some(inner) = rest.strip_prefix('"') {
+                let (out, after) = parse_double_quoted(inner)?;
+                (out, true, after)
+            } else {
+                let end = rest.find(',').unwrap_or(rest.len());
+                let token = rest[..end].trim_end();
+                if token.is_empty() || token.contains(['\'', '"']) {
+                    return None;
+                }
+                (token.to_owned(), false, &rest[end..])
+            };
+        if item.trim().is_empty() {
+            return None;
+        }
+        items.push((item, double_quoted));
+        rest = after.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+    Some(items)
+}
+
+fn format_search_path(schemas: &[String]) -> String {
+    schemas
+        .iter()
+        .map(|schema| {
+            let simple = !schema.is_empty()
+                && schema
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+                && schema
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if simple {
+                schema.clone()
+            } else {
+                format!("\"{}\"", schema.replace('"', "\"\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolves the primary active schema from a `search_path` setting value.
+pub(super) fn primary_schema_from_search_path(search_path: &str, user: &str) -> String {
+    let Some(items) = parse_guc_list(search_path) else {
+        return search_path.trim().to_owned();
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    for (idx, (item, double_quoted)) in items.iter().enumerate() {
+        let candidate = if *double_quoted {
+            item.clone()
+        } else {
+            item.trim().to_ascii_lowercase()
+        };
+        if candidate == "$user" {
+            if idx + 1 < items.len() {
+                continue;
+            }
+            return if user.is_empty() {
+                "default".to_owned()
+            } else {
+                user.to_owned()
+            };
+        }
+        return candidate;
+    }
+    "default".to_owned()
+}
+
 /// Parses `[SESSION | LOCAL] name { TO | = } value`, `TIME ZONE value` or `NAMES value`.
 fn assignment(text: &str) -> Option<Command> {
     let keyword = |text: &str, word: &str| {
@@ -423,76 +625,202 @@ fn assignment(text: &str) -> Option<Command> {
     let text = local
         .or_else(|| keyword(text, "SESSION"))
         .unwrap_or_else(|| text.to_owned());
-    let (name, value) = if let Some(zone) = keyword(&text, "TIME").and_then(|t| keyword(&t, "ZONE"))
+    let (name, value) = if !text.starts_with('"')
+        && let Some(zone) = keyword(&text, "TIME").and_then(|t| keyword(&t, "ZONE"))
     {
         ("TimeZone".to_owned(), zone)
-    } else if let Some(encoding) = keyword(&text, "NAMES") {
+    } else if !text.starts_with('"')
+        && let Some(encoding) = keyword(&text, "NAMES")
+    {
         ("client_encoding".to_owned(), encoding)
     } else {
-        let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))?;
-        let (name, rest) = text.split_at(end);
-        let rest = rest.trim_start();
-        let value = rest
+        let (name, rest) = parse_guc_name(&text)?;
+        let consumed = text.len() - rest.len();
+        let trimmed = rest.trim_start();
+        let value = trimmed
             .strip_prefix('=')
             .map(|v| v.trim_start().to_owned())
-            .or_else(|| keyword(rest, "TO"))?;
-        (name.to_owned(), value)
+            .or_else(|| {
+                (rest.starts_with(char::is_whitespace) || text[..consumed].ends_with('"'))
+                    .then(|| keyword(trimmed, "TO"))?
+            })?;
+        (name, value)
     };
     if name.is_empty() || value.is_empty() || is_sandbox_setting_name(&name) {
         return None;
     }
     if name.eq_ignore_ascii_case(TRANSACTION_READ_ONLY) {
+        let plain = match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
+            _ => value,
+        };
         return Some(Command::SetTransaction {
-            read_only: Some(switch(value.trim_matches('\''))?),
+            read_only: Some(switch(&plain)?),
+        });
+    }
+    if value.eq_ignore_ascii_case("DEFAULT") {
+        return Some(Command::Set {
+            local: is_local,
+            name,
+            value: None,
         });
     }
     let value = match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-        // A list such as `'a', 'b'` keeps its quotes.
-        Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
+        // List parameters (`DateStyle`, `search_path`) parse single-quoted and multi-argument
+        // values directly so `'a, b'`, `'a', 'b'`, and `''` keep their exact quoting boundaries.
+        Some(inner)
+            if !name.eq_ignore_ascii_case("DateStyle")
+                && !name.eq_ignore_ascii_case("search_path")
+                && !inner.replace("''", "").contains('\'') =>
+        {
+            inner.replace("''", "'")
+        }
         _ => value,
     };
     Some(Command::Set {
         local: is_local,
         name,
-        value: (!value.eq_ignore_ascii_case("DEFAULT")).then_some(value),
+        value: Some(value),
     })
 }
 
-struct Definition {
-    name: &'static str,
-    default: &'static str,
+pub(super) struct Definition {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub description: &'static str,
     /// The client is told about changes to this setting.
-    reported: bool,
+    pub reported: bool,
 }
 
-const fn setting(name: &'static str, default: &'static str, reported: bool) -> Definition {
+const fn setting(
+    name: &'static str,
+    default: &'static str,
+    reported: bool,
+    description: &'static str,
+) -> Definition {
     Definition {
         name,
         default,
+        description,
         reported,
     }
 }
 
-const DEFINITIONS: &[Definition] = &[
-    setting("server_version", SERVER_VERSION, true),
-    setting("server_encoding", "UTF8", true),
-    setting("client_encoding", "UTF8", true),
-    setting("standard_conforming_strings", "on", true),
-    setting("integer_datetimes", "on", true),
-    setting("DateStyle", "ISO, MDY", true),
-    setting("TimeZone", "UTC", true),
-    setting("application_name", "", true),
-    setting("server_version_num", "150000", false),
-    setting("transaction_isolation", "read committed", false),
-    setting("default_transaction_isolation", "read committed", false),
-    setting(TRANSACTION_READ_ONLY, "off", false),
-    setting("default_transaction_read_only", "off", false),
-    setting("max_recursion_depth", "10000", false),
-    setting("statement_timeout", "0", false),
-    setting("bytea_output", "hex", false),
-    setting("extra_float_digits", "1", false),
-    setting("search_path", "main", false),
-    setting("max_identifier_length", "63", false),
+pub(super) const DEFINITIONS: &[Definition] = &[
+    setting(
+        "server_version",
+        SERVER_VERSION,
+        true,
+        "Shows the PostgreSQL wire compatibility and GooseDB server version.",
+    ),
+    setting(
+        "server_encoding",
+        "UTF8",
+        true,
+        "Shows the server-side character set encoding.",
+    ),
+    setting(
+        "client_encoding",
+        "UTF8",
+        true,
+        "Sets the client's character set encoding.",
+    ),
+    setting(
+        "standard_conforming_strings",
+        "on",
+        true,
+        "Causes '...' strings to treat backslashes literally.",
+    ),
+    setting(
+        "integer_datetimes",
+        "on",
+        true,
+        "Shows whether datetimes use 64-bit integer representation.",
+    ),
+    setting(
+        "DateStyle",
+        "ISO, MDY",
+        true,
+        "Sets the display format for date and time values.",
+    ),
+    setting(
+        "TimeZone",
+        "UTC",
+        true,
+        "Sets the time zone for displaying and interpreting time stamps.",
+    ),
+    setting(
+        "application_name",
+        "",
+        true,
+        "Sets the application name to be reported in statistics and logs.",
+    ),
+    setting(
+        "server_version_num",
+        "150000",
+        false,
+        "Shows the server version as an integer.",
+    ),
+    setting(
+        "transaction_isolation",
+        "read committed",
+        false,
+        "Sets the current transaction's isolation level.",
+    ),
+    setting(
+        "default_transaction_isolation",
+        "read committed",
+        false,
+        "Sets the transaction isolation level of each new transaction.",
+    ),
+    setting(
+        TRANSACTION_READ_ONLY,
+        "off",
+        false,
+        "Sets the current transaction's read-only status.",
+    ),
+    setting(
+        "default_transaction_read_only",
+        "off",
+        false,
+        "Sets the default read-only status of new transactions.",
+    ),
+    setting(
+        "max_recursion_depth",
+        "10000",
+        false,
+        "Sets the maximum recursion depth for recursive CTE evaluation.",
+    ),
+    setting(
+        "statement_timeout",
+        "0",
+        false,
+        "Sets the maximum allowed duration of any statement.",
+    ),
+    setting(
+        "bytea_output",
+        "hex",
+        false,
+        "Sets the output format for bytea.",
+    ),
+    setting(
+        "extra_float_digits",
+        "1",
+        false,
+        "Sets the number of digits displayed for floating-point values.",
+    ),
+    setting(
+        "search_path",
+        "default",
+        false,
+        "Sets the schema search order for names that are not schema-qualified.",
+    ),
+    setting(
+        "max_identifier_length",
+        "63",
+        false,
+        "Shows the maximum identifier length.",
+    ),
 ];
 
 fn definition(name: &str) -> Option<&'static Definition> {
@@ -511,11 +839,19 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub fn get(&self, name: &str) -> &str {
+    pub fn explicit(&self, name: &str) -> Option<&str> {
         self.changed
             .iter()
             .find(|(n, _)| *n == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    pub fn clear_explicit(&mut self, name: &str) {
+        self.changed.retain(|(n, _)| *n != name);
+    }
+
+    pub fn get(&self, name: &str) -> &str {
+        self.explicit(name)
             .or_else(|| definition(name).map(|d| d.default))
             .unwrap_or_default()
     }
@@ -578,11 +914,77 @@ impl Settings {
                 stored = definition.default.to_owned();
             }
             "DateStyle" => {
-                let output = value.split(',').next().unwrap_or_default().trim();
-                if !output.eq_ignore_ascii_case("ISO") {
+                let Some(items) = parse_guc_list(value) else {
+                    return invalid();
+                };
+                if items.is_empty() {
                     return invalid();
                 }
-                stored = definition.default.to_owned();
+                let mut format = None;
+                let mut order = None;
+                for (raw_part, _) in items {
+                    for part in raw_part.split(',') {
+                        let token = part.trim();
+                        if token.is_empty() {
+                            return invalid();
+                        }
+                        match token.to_ascii_lowercase().as_str() {
+                            "iso" => {
+                                if format.replace("ISO").is_some_and(|prev| prev != "ISO") {
+                                    return invalid();
+                                }
+                            }
+                            "postgres" | "sql" | "german" => return invalid(),
+                            "mdy" | "us" | "noneuro" | "noneuropean" => {
+                                if order.replace("MDY").is_some_and(|prev| prev != "MDY") {
+                                    return invalid();
+                                }
+                            }
+                            "dmy" | "euro" | "european" => {
+                                if order.replace("DMY").is_some_and(|prev| prev != "DMY") {
+                                    return invalid();
+                                }
+                            }
+                            "ymd" => {
+                                if order.replace("YMD").is_some_and(|prev| prev != "YMD") {
+                                    return invalid();
+                                }
+                            }
+                            _ => return invalid(),
+                        }
+                    }
+                }
+                let current_order = self
+                    .get("DateStyle")
+                    .split(',')
+                    .nth(1)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("MDY");
+                stored = format!(
+                    "{}, {}",
+                    format.unwrap_or("ISO"),
+                    order.unwrap_or(current_order)
+                );
+            }
+            "search_path" => {
+                let Some(items) = parse_guc_list(value) else {
+                    return invalid();
+                };
+                let normalized: Vec<String> = items
+                    .into_iter()
+                    .map(|(item, double_quoted)| {
+                        if double_quoted {
+                            item
+                        } else {
+                            item.trim().to_ascii_lowercase()
+                        }
+                    })
+                    .collect();
+                if normalized.iter().any(|s| s.is_empty() || s.contains('\0')) {
+                    return invalid();
+                }
+                stored = format_search_path(&normalized);
             }
             "standard_conforming_strings" if switch(value) != Some(true) => return invalid(),
             "bytea_output" if !value.eq_ignore_ascii_case("hex") => return invalid(),
@@ -655,7 +1057,7 @@ impl Settings {
         }
         let changed = self.get(name) != stored;
         self.changed.retain(|(n, _)| *n != name);
-        if stored != definition.default {
+        if !is_reset && (stored != definition.default || name == "search_path") {
             self.changed.push((name, stored));
         }
         Ok((definition.reported && changed).then_some(name))

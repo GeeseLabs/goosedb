@@ -260,15 +260,12 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
         df_err.message,
         "Decompressed scan exceeds max_scan_bytes 64"
     );
-    assert_eq!(
-        df_err.hint(),
-        Some(
-            "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
-        )
-    );
+    let df_hint = df_err.hint().expect("DataFrameError scan budget hint");
+    assert!(df_hint.contains("limits.max_scan"), "{df_hint}");
 
     // 3. `ControlPlane` (`ControlError` + HTTP `ErrorEnvelope`) maps to `QuotaExceeded` (HTTP 429)
-    //    with clean `message` and structured `hint`.
+    //    with clean `message` and structured `hint` (never recommending nonexistent
+    //    --max-scan-bytes).
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         ..Default::default()
@@ -284,7 +281,8 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
         "Decompressed scan exceeds max_scan_bytes 64"
     );
     assert_eq!(ctrl_err.code.http_status(), 429);
-    let expected_hint = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+    let expected_hint = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml (or --default-max-scan on 'goose serve' / SET sandbox_max_scan_bytes), or select a larger --profile.";
+    assert!(!expected_hint.contains("--max-scan-bytes"));
     assert_eq!(ctrl_err.hint(), Some(expected_hint));
     let envelope = ErrorEnvelope::from_control_error(ctrl_err.code.http_status(), &ctrl_err);
     assert_eq!(envelope.code, "quota_exceeded");
@@ -293,4 +291,5 @@ fn decompressed_scan_budget_maps_to_quota_exceeded_with_remediation_hint() {
         "Decompressed scan exceeds max_scan_bytes 64"
     );
     assert_eq!(envelope.hint.as_deref(), Some(expected_hint));
+    assert_eq!(envelope.next_action.as_deref(), Some(expected_hint));
 }

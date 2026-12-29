@@ -93,9 +93,18 @@ impl ErrorEnvelope {
         let code = err.code;
         let retryable = err.is_retryable();
         let message = crate::http_protocol::sanitize_http_error_message(code, &err.message);
+        let resource_not_found_hint = (status == 404 && code == ErrorCode::TableNotFound)
+            .then(|| control_not_found_hint(&message))
+            .flatten();
+        let wire_code = if resource_not_found_hint.is_some() {
+            "not_found".to_owned()
+        } else {
+            code.as_str().to_owned()
+        };
         let hint = err
             .hint
             .clone()
+            .or_else(|| resource_not_found_hint.map(str::to_owned))
             .unwrap_or_else(|| crate::http_protocol::error_next_action(code, retryable).to_owned());
         let suggestions: Vec<String> = err
             .suggestions
@@ -111,7 +120,7 @@ impl ErrorEnvelope {
             err.error_detail(),
         ));
         Self {
-            code: code.as_str().to_owned(),
+            code: wire_code,
             message,
             span,
             hint: Some(hint.clone()),
@@ -130,7 +139,9 @@ impl ErrorEnvelope {
             ErrorCode::TableNotFound,
             &message.to_string(),
         );
-        let hint = "Check the resource path or identifier.".to_owned();
+        let hint = control_not_found_hint(&message)
+            .unwrap_or(DEFAULT_NOT_FOUND_HINT)
+            .to_owned();
         Self {
             code: "not_found".to_owned(),
             message,
@@ -256,16 +267,50 @@ pub struct ControlError {
     pub report: Option<Box<ErrorReport>>,
 }
 
-const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml (or --default-max-scan on 'goose serve' / SET sandbox_max_scan_bytes), or select a larger --profile.";
+const DEFAULT_NOT_FOUND_HINT: &str = "Check the resource path or identifier.";
+const WORKER_NOT_FOUND_HINT: &str = "Run 'goose worker list' to inspect registered workers.";
+const JOB_NOT_FOUND_HINT: &str = "Run 'goose job list' to inspect retained jobs.";
+const UPLOAD_NOT_FOUND_HINT: &str =
+    "Stage a new upload via POST /api/v1/uploads before referencing it.";
+const RESULT_CHUNK_NOT_FOUND_HINT: &str =
+    "Inspect the job record's chunk_count or total_rows before requesting result chunks.";
+
+fn control_not_found_hint(message: &str) -> Option<&'static str> {
+    if message == "Unknown worker"
+        || (message.starts_with("Worker '")
+            && (message.contains("is not registered")
+                || message.contains("registration is stale")
+                || message.contains("registration changed")
+                || message.contains("not found")))
+    {
+        return Some(WORKER_NOT_FOUND_HINT);
+    }
+    if message == "Unknown job" || (message.starts_with("Job '") && message.contains("not found")) {
+        return Some(JOB_NOT_FOUND_HINT);
+    }
+    if message == "Unknown upload"
+        || (message.starts_with("Upload '") && message.contains("not found"))
+    {
+        return Some(UPLOAD_NOT_FOUND_HINT);
+    }
+    if message == "Unknown result chunk" {
+        return Some(RESULT_CHUNK_NOT_FOUND_HINT);
+    }
+    None
+}
 
 fn default_control_hint(code: ErrorCode, message: &str) -> Option<String> {
     if code == ErrorCode::QuotaExceeded && message.contains("max_scan_bytes") {
         return Some(SCAN_BUDGET_CONTROL_HINT.to_owned());
     }
-    if code == ErrorCode::TableNotFound
-        && let Some(idx) = message.find("Use iceberg_")
-    {
-        return Some(message[idx..].to_owned());
+    if code == ErrorCode::TableNotFound {
+        if let Some(hint) = control_not_found_hint(message) {
+            return Some(hint.to_owned());
+        }
+        if let Some(idx) = message.find("Use iceberg_") {
+            return Some(message[idx..].to_owned());
+        }
     }
     None
 }
@@ -334,7 +379,11 @@ impl ControlError {
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::TableNotFound, message)
+        let mut err = Self::new(ErrorCode::TableNotFound, message);
+        if err.hint.is_none() {
+            err.hint = Some(DEFAULT_NOT_FOUND_HINT.to_owned());
+        }
+        err
     }
 
     pub fn access_denied(message: impl Into<String>) -> Self {

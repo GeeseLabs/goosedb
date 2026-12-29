@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  SQL_SNIPPETS,
   compareNumericValues,
   fmtPrunedFiles,
   formatCell,
@@ -82,4 +83,18 @@ test("non-finite floats and exact integers keep their values", () => {
 test("terminal job states are case-insensitive", () => {
   for (const state of ["SUCCEEDED", "failed", "Cancelled"]) assert.ok(isTerminalJobState(state));
   for (const state of ["QUEUED", "RUNNING", ""]) assert.ok(!isTerminalJobState(state));
+});
+
+test("read-goose starter snippet uses single-table .goose syntax", () => {
+  const gooseSnippet = SQL_SNIPPETS.find((s) => s.id === "read-goose");
+  assert.ok(gooseSnippet, "missing read-goose snippet");
+  assert.equal(gooseSnippet.label, "Read .goose File");
+  assert.equal(gooseSnippet.sql, "SELECT * FROM read_goose('/data/events.goose') LIMIT 50;");
+  assert.equal(gooseSnippet.isTemplate, true);
+  for (const snippet of SQL_SNIPPETS) {
+    assert.ok(
+      !/read_goose\s*\([^)]*,/.test(snippet.sql),
+      `read_goose must use single-argument .goose path in snippet ${snippet.id}: ${snippet.sql}`,
+    );
+  }
 });

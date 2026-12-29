@@ -141,9 +141,9 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
   {
     id: "read-goose",
     category: "External Files",
-    label: "Read Goose DB",
-    description: "Native .goose container table scan",
-    sql: "SELECT * FROM read_goose('/data/app.goose', 'events') LIMIT 50;",
+    label: "Read .goose File",
+    description: "Native .goose single-table file scan",
+    sql: "SELECT * FROM read_goose('/data/events.goose') LIMIT 50;",
     isTemplate: true,
   },
   {

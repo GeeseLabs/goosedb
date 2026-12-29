@@ -230,6 +230,7 @@ pub(super) fn worker_heartbeat(req: &ParsedHttpRequest, control: &ControlPlane) 
             shuffle_reservoir: parsed.shuffle_reservoir,
         }) {
         Ok(entry) => HttpOut::json(200, &entry),
+        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => HttpOut::not_found(&e.message),
         Err(e) => HttpOut::error(&e),
     }
 }
@@ -272,6 +273,9 @@ pub(super) fn worker_drain_or_undrain(
                         None,
                     ))
         {
+            if e.code == goose_ir::ErrorCode::TableNotFound {
+                return HttpOut::not_found(&e.message);
+            }
             return HttpOut::error(&e);
         }
         return drain_worker(id, request.generation, control);
@@ -308,7 +312,12 @@ pub(super) async fn worker_slots(
     control: &ControlPlane,
 ) -> HttpOut {
     let Some(worker) = control.cluster.registration_snapshot(id) else {
-        return HttpOut::not_found("Unknown worker");
+        let msg = if crate::ClusterState::valid_worker_id(id) && id.len() <= 128 {
+            format!("Worker '{id}' is not registered")
+        } else {
+            "Unknown worker".to_owned()
+        };
+        return HttpOut::not_found(msg);
     };
     let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
         Ok(seq) => seq.unwrap_or(0),

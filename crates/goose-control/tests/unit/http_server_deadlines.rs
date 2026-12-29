@@ -619,19 +619,98 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
     let body: serde_json::Value = serde_json::from_slice(&autoscaler.body).unwrap();
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 
-    // 2. Unknown worker (GET slots & PATCH drain) and disabled notebooks return 404
-    //    code="not_found".
+    // 2. Unknown worker (GET slots, PATCH drain/undrain, internal drain/undrain/heartbeat), unknown
+    //    job routes, and disabled notebooks return 404 code="not_found" with accurate control-plane
+    //    hints (never table/SQL hints).
+    let expected_worker_hint = "Run 'goose worker list' to inspect registered workers.";
+    let expected_job_hint = "Run 'goose job list' to inspect retained jobs.";
+
     let unknown_worker = test_request(req("GET", "/api/v1/workers/missing-w"), &control).await;
     assert_eq!(unknown_worker.status, 404);
     let body: serde_json::Value = serde_json::from_slice(&unknown_worker.body).unwrap();
     assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(
+        body["error"]["message"], "Worker 'missing-w' is not registered",
+        "{body}"
+    );
+    assert_eq!(body["error"]["hint"], expected_worker_hint, "{body}");
+    assert_eq!(body["error"]["next_action"], expected_worker_hint, "{body}");
 
-    let mut patch_unknown = req("PATCH", "/api/v1/workers/missing-w");
-    patch_unknown.body = br#"{"state":"draining"}"#.to_vec();
-    let patch_resp = test_request(patch_unknown, &control).await;
-    assert_eq!(patch_resp.status, 404);
-    let body: serde_json::Value = serde_json::from_slice(&patch_resp.body).unwrap();
+    // Untrusted/malformed worker IDs in URL path must not reflect raw characters while still
+    // carrying the worker list hint.
+    let malformed_worker = test_request(req("GET", "/api/v1/workers/bad$id"), &control).await;
+    assert_eq!(malformed_worker.status, 404);
+    let body: serde_json::Value = serde_json::from_slice(&malformed_worker.body).unwrap();
     assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["message"], "Unknown worker", "{body}");
+    assert_eq!(body["error"]["hint"], expected_worker_hint, "{body}");
+
+    for state in ["draining", "healthy"] {
+        let mut patch_unknown = req("PATCH", "/api/v1/workers/missing-w");
+        patch_unknown.body = format!(r#"{{"state":"{state}"}}"#).into_bytes();
+        let patch_resp = test_request(patch_unknown, &control).await;
+        assert_eq!(patch_resp.status, 404);
+        let body: serde_json::Value = serde_json::from_slice(&patch_resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{body}");
+        assert_eq!(body["error"]["hint"], expected_worker_hint, "{body}");
+    }
+
+    for internal_path in [
+        "/api/v1/internal/worker/missing-w/drain",
+        "/api/v1/internal/worker/missing-w/undrain",
+    ] {
+        let mut internal_req = req("POST", internal_path);
+        internal_req.body = b"{}".to_vec();
+        let resp = test_request(internal_req, &control).await;
+        assert_eq!(resp.status, 404, "{internal_path}");
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{body}");
+        assert_eq!(body["error"]["hint"], expected_worker_hint, "{body}");
+    }
+
+    let mut hb_unknown = req("POST", "/api/v1/internal/worker/heartbeat");
+    hb_unknown.body = br#"{"worker_id":"missing-w","generation":"1","active_tasks":0}"#.to_vec();
+    let hb_resp = test_request(hb_unknown, &control).await;
+    assert_eq!(hb_resp.status, 404);
+    let body: serde_json::Value = serde_json::from_slice(&hb_resp.body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["hint"], expected_worker_hint, "{body}");
+
+    for (method, path) in [
+        ("GET", "/api/v1/jobs/job_0000000000000000"),
+        ("GET", "/api/v1/jobs/not-a-valid-id"),
+        ("DELETE", "/api/v1/jobs/job_0000000000000000"),
+        ("GET", "/api/v1/jobs/job_0000000000000000/profile"),
+        ("GET", "/api/v1/jobs/job_0000000000000000/results"),
+    ] {
+        let resp = test_request(req(method, path), &control).await;
+        assert_eq!(resp.status, 404, "{method} {path}");
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{body}");
+        assert_eq!(body["error"]["message"], "Unknown job", "{body}");
+        assert_eq!(body["error"]["hint"], expected_job_hint, "{body}");
+        assert_eq!(body["error"]["next_action"], expected_job_hint, "{body}");
+    }
+
+    // Direct `ControlError::not_found` & `cancel_job` carry control-plane hints and serialize as
+    // `not_found`, whereas SQL `table_not_found` keeps `table_not_found`.
+    let worker_err = goose_control::ControlError::not_found("Worker 'w-9' is not registered");
+    assert_eq!(worker_err.hint(), Some(expected_worker_hint));
+    let worker_env = goose_control::error::ErrorEnvelope::from_control_error(404, &worker_err);
+    assert_eq!(worker_env.code, "not_found");
+    assert_eq!(worker_env.hint.as_deref(), Some(expected_worker_hint));
+
+    let cancel_missing = control.jobs.cancel_job("job_0000000000000000").unwrap_err();
+    assert_eq!(cancel_missing.hint(), Some(expected_job_hint));
+    let job_err = goose_control::ControlError::not_found("Job 'job_123' not found");
+    let job_env = goose_control::error::ErrorEnvelope::from_control_error(404, &job_err);
+    assert_eq!(job_env.code, "not_found");
+    assert_eq!(job_env.hint.as_deref(), Some(expected_job_hint));
+
+    let sql_table_err = goose_control::ControlError::table_not_found("Table 'orders' not found");
+    let sql_table_env =
+        goose_control::error::ErrorEnvelope::from_control_error(404, &sql_table_err);
+    assert_eq!(sql_table_env.code, "table_not_found");
 
     let disabled_nb = test_request(req("GET", "/api/v1/notebooks/demo.goose.sql"), &control).await;
     assert_eq!(disabled_nb.status, 404);
