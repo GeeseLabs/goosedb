@@ -163,6 +163,192 @@ fn streaming_files_metadata_table_streams_lazily_projects_and_charges_budget() {
 }
 
 #[test]
+fn manifests_and_partitions_read_nothing_until_scanned() {
+    let dir = TestDir::new("lazy_manifest_relations");
+    let table_dir = dir.path().join("tbl");
+    write_three_manifest_table(&table_dir);
+    let (avro, metadata): (Vec<_>, Vec<_>) = std::fs::read_dir(table_dir.join("metadata"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .partition(|path| path.extension().is_some_and(|ext| ext == "avro"));
+    // Table metadata names the manifest lists, and only those.
+    let named: String = metadata
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let hide =
+        |file: &std::path::PathBuf| std::fs::rename(file, file.with_extension("off")).unwrap();
+    let show =
+        |file: &std::path::PathBuf| std::fs::rename(file.with_extension("off"), file).unwrap();
+    let is_list =
+        |file: &&std::path::PathBuf| named.contains(file.file_name().unwrap().to_str().unwrap());
+    let (lists, manifests): (Vec<_>, Vec<_>) = avro.iter().partition(is_list);
+    assert_eq!((lists.len(), manifests.len()), (3, 3));
+
+    // Opening and planning `$manifests`/`$partitions` directly from location must read zero `.avro`
+    // files, and `$snapshots`/`$history` must also scan completely without any `.avro` files.
+    let location = table_dir.to_string_lossy().into_owned();
+    let creds = StorageCredentials::default();
+    let active_list = lists
+        .iter()
+        .max_by_key(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .copied()
+        .unwrap();
+    let list_len = std::fs::metadata(active_list).unwrap().len();
+    let first_manifest_len = std::fs::metadata(manifests[0]).unwrap().len();
+
+    avro.iter().for_each(hide);
+    let open_direct = |kind| {
+        IcebergTableSource::open_metadata_table_location("tbl$lazy", &location, kind, creds.clone())
+            .unwrap()
+    };
+    let snapshots = open_direct(IcebergMetadataTable::Snapshots);
+    let history = open_direct(IcebergMetadataTable::History);
+    let listed = open_direct(IcebergMetadataTable::Manifests);
+    let partitions = open_direct(IcebergMetadataTable::Partitions);
+
+    let plan = |source: &Arc<dyn TableSource>, projection: &[usize]| {
+        source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(projection),
+                &[],
+                64,
+            ))
+            .unwrap()
+            .0
+    };
+    let scan = |source: &Arc<dyn TableSource>, projection: &[usize], limit: usize| {
+        let mut rows = Vec::new();
+        for morsel in plan(source, projection) {
+            source.read_morsel_streaming(&morsel, 1, usize::MAX, &mut |batch| {
+                if projection.is_empty() {
+                    for _ in 0..batch.num_rows {
+                        rows.push(Vec::new());
+                    }
+                } else {
+                    for row_idx in 0..batch.num_rows {
+                        let values = batch
+                            .columns
+                            .iter()
+                            .map(|column| column.get_scalar(row_idx))
+                            .collect();
+                        rows.push(values);
+                    }
+                }
+                Ok(rows.len() < limit)
+            })?;
+        }
+        Ok::<_, exn::Exn<goose_io::IoError>>(rows)
+    };
+
+    // `$snapshots` and `$history` scan purely from `metadata.json` with zero `.avro` files.
+    assert_eq!(scan(&snapshots, &[1], usize::MAX).unwrap().len(), 3);
+    assert_eq!(scan(&history, &[1], usize::MAX).unwrap().len(), 3);
+
+    // `$manifests` and `$partitions` plan with zero `.avro` files and fail only when scanned.
+    for relation in [&listed, &partitions] {
+        assert_eq!(plan(relation, &[0]).len(), 1);
+        scan(relation, &[0], usize::MAX).unwrap_err();
+    }
+
+    // Restore manifest lists only: `$manifests` enforces exact pre-read byte budget even on empty
+    // projections (`COUNT(*)`), supports `LIMIT 1`, and scans cleanly without manifest files.
+    lists.iter().copied().for_each(show);
+    {
+        let _guard = ScanByteBudget::new(Some(list_len.saturating_sub(1))).enter();
+        let err = scan(&listed, &[], usize::MAX).unwrap_err();
+        assert_eq!(err.code, ErrorCode::QuotaExceeded, "{err}");
+    }
+    assert_eq!(scan(&listed, &[], usize::MAX).unwrap().len(), 3);
+    assert_eq!(scan(&listed, &[1], 1).unwrap().len(), 1);
+    let rows = scan(&listed, &[5, 1], usize::MAX).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row[0] == ScalarValue::Int32(1)));
+
+    // Expired deadline and cancellation stop `$manifests` and `$partitions` before I/O.
+    {
+        let _dguard = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+        let err = scan(&listed, &[0], usize::MAX).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled, "{err}");
+    }
+    for (budget, code) in [
+        (
+            ScanByteBudget::new(Some(list_len.saturating_sub(1))),
+            ErrorCode::QuotaExceeded,
+        ),
+        (
+            ScanByteBudget::new(None).with_cancellation(Arc::new(AtomicBool::new(true))),
+            ErrorCode::Cancelled,
+        ),
+    ] {
+        let _guard = budget.enter();
+        let error = scan(&partitions, &[0], usize::MAX).unwrap_err();
+        assert_eq!(error.code, code, "{error}");
+    }
+    // With manifest lists present and manifests still hidden, a generous budget reaches manifest
+    // open and fails with a missing-file error rather than `QuotaExceeded`.
+    assert_ne!(
+        scan(&partitions, &[0], usize::MAX).unwrap_err().code,
+        ErrorCode::QuotaExceeded
+    );
+
+    // Restore manifests: a budget large enough for the list (plus decoded entries) but smaller
+    // than the manifest still stops `$partitions` with `QuotaExceeded`, and full scan aggregates
+    // exact partition totals and preserves empty-projection row counts.
+    manifests.iter().copied().for_each(show);
+    {
+        // A budget covering list bytes + 1 byte is still below list + decoded + manifest length.
+        let _guard =
+            ScanByteBudget::new(Some(list_len + first_manifest_len.saturating_sub(1))).enter();
+        let err = scan(&partitions, &[], usize::MAX).unwrap_err();
+        assert_eq!(err.code, ErrorCode::QuotaExceeded, "{err}");
+    }
+    assert_eq!(scan(&partitions, &[], usize::MAX).unwrap().len(), 1);
+    let part_rows = scan(&partitions, &[2, 3, 4, 10], usize::MAX).unwrap();
+    assert_eq!(part_rows.len(), 1);
+    assert_eq!(part_rows[0][0], ScalarValue::Int64(30)); // record_count
+    assert_eq!(part_rows[0][1], ScalarValue::Int32(3)); // file_count
+    assert!(matches!(part_rows[0][2], ScalarValue::Int64(b) if b > 0));
+    assert!(!part_rows[0][3].is_null()); // last_updated_snapshot_id
+
+    // Empty table (no snapshots): zero morsels, exact zero row estimate, zero rows.
+    let empty_dir = dir.path().join("empty_tbl");
+    let empty_loc = empty_dir.to_string_lossy().into_owned();
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    goose_io::iceberg::writer::IcebergTableWriter::create_empty_table_location(
+        &empty_loc,
+        &schema,
+        &[],
+        2,
+        false,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    for kind in [
+        IcebergMetadataTable::Manifests,
+        IcebergMetadataTable::Partitions,
+    ] {
+        let rel = IcebergTableSource::open_metadata_table_location(
+            "empty$meta",
+            &empty_loc,
+            kind,
+            creds.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            rel.estimated_row_count(),
+            Some(goose_ir::stats::Estimate::Exact {
+                value: 0,
+                source: goose_ir::stats::Provenance::IcebergManifestList,
+            })
+        );
+        assert!(plan(&rel, &[0]).is_empty());
+        assert!(scan(&rel, &[0], usize::MAX).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn confined_policy_blocks_local_compaction_and_out_of_root_metadata_tables() {
     let dir = TestDir::new("confined_compaction_and_meta");
     let table_dir = dir.path().join("tbl");
@@ -216,7 +402,7 @@ fn confined_policy_blocks_local_compaction_and_out_of_root_metadata_tables() {
     let err = src.encode_stage_source(&[]).unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied);
 
-    // P1-1: `plan_data_compaction_location` must also enforce local `LocationPolicy`.
+    // `plan_data_compaction_location` must also enforce local `LocationPolicy`.
     let err = goose_io::plan_data_compaction_location(
         &table_dir.to_string_lossy(),
         &DataCompactionConfig::default(),
@@ -225,7 +411,7 @@ fn confined_policy_blocks_local_compaction_and_out_of_root_metadata_tables() {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied);
 
-    // P0-3: `check_concrete_read_path` must not split `*`/`?` globs over symlinks.
+    // `check_concrete_read_path` must not split `*`/`?` globs over symlinks.
     #[cfg(unix)]
     {
         let link_star = allowed_dir.join("link*");

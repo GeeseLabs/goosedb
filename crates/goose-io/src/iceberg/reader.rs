@@ -19,7 +19,7 @@ pub(crate) mod diff;
 pub(crate) mod evolution;
 pub(crate) mod goose_file;
 mod morsel;
-mod open;
+pub(crate) mod open;
 pub(crate) mod partition;
 mod planning;
 mod prefetch;

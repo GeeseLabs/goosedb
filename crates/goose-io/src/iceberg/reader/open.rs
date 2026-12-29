@@ -46,6 +46,106 @@ use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::table_source::ScanPlanStats;
 
+pub(crate) struct LoadedLocationMetadata {
+    pub(crate) metadata_location: String,
+    pub(crate) table_dir: PathBuf,
+    pub(crate) metadata: IcebergTableMetadata,
+    pub(crate) store: Option<Arc<dyn ObjectStore>>,
+}
+
+/// Discovers and loads only the current Iceberg `*.metadata.json` for `location` (local path or
+/// remote URI), enforcing `LocationPolicy` and remote-location confinement without reading any
+/// manifest list or manifest `.avro` files.
+pub(crate) fn load_table_metadata_at_location(
+    location: &str,
+    credentials: &crate::credentials::StorageCredentials,
+) -> exn::Result<LoadedLocationMetadata, IoError> {
+    let policy = credentials.location_policy();
+    if crate::is_remote_uri(location) || crate::is_stdin_location(location) {
+        policy.check_read_path(location)?;
+    }
+    if crate::is_remote_uri(location) {
+        let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
+            location,
+            credentials.clone(),
+        )?);
+        // Share the meter before discovery, which reads metadata using this raw store.
+        let store: Arc<dyn ObjectStore> = crate::caching::wrap_with_process_cache(opendal.clone());
+        let (metadata_location, metadata) = if location.trim_end_matches('/').ends_with(".json") {
+            let metadata = IcebergTableMetadata::load_from_store(&store, location)?;
+            (location.to_owned(), metadata)
+        } else {
+            let Some((_, meta_uri, metadata)) =
+                crate::iceberg::metadata::find_latest_metadata_location_in_store(
+                    &opendal, location,
+                )?
+            else {
+                return Err(exn::Exn::new(IoError::table_not_found(format!(
+                    "No Iceberg *.metadata.json found under '{}'",
+                    crate::redact_uri(location)
+                ))));
+            };
+            (meta_uri, metadata)
+        };
+        if !crate::is_remote_uri(&metadata.location) && !metadata.snapshots.is_empty() {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg table metadata cannot point to a local location"
+            ));
+        }
+        return Ok(LoadedLocationMetadata {
+            metadata_location,
+            table_dir: PathBuf::new(),
+            metadata,
+            store: Some(store),
+        });
+    }
+    let local_path = crate::absolute_local_path(location)?;
+    policy.check_concrete_read_path(&local_path.to_string_lossy())?;
+    if policy.local == crate::LocalPathPolicy::Unrestricted {
+        let metadata_path = if local_path.is_file() {
+            local_path.clone()
+        } else {
+            metadata::find_latest_metadata_file_with_version(&local_path.join("metadata"))?.1
+        };
+        policy.check_concrete_read_path(&metadata_path.to_string_lossy())?;
+        let metadata = IcebergTableMetadata::load_from_file(&metadata_path)?;
+        let table_dir = if local_path.is_file() {
+            derive_local_table_dir(&metadata_path, &metadata.location)
+        } else {
+            local_path
+        };
+        return Ok(LoadedLocationMetadata {
+            metadata_location: metadata_path.to_string_lossy().into_owned(),
+            table_dir,
+            metadata,
+            store: None,
+        });
+    }
+    let metadata_path = if local_path.is_file() {
+        local_path
+    } else {
+        crate::iceberg::metadata::discover_local_metadata_checked(
+            &local_path.join("metadata"),
+            &policy.local,
+        )?
+        .map(|(_, path)| path)
+        .ok_or_else(|| IoError::table_not_found("No Iceberg metadata at the requested location"))?
+    };
+    let metadata_location = metadata_path.to_string_lossy().into_owned();
+    let store: Arc<dyn ObjectStore> = Arc::new(crate::OpenDalObjectStore::with_credentials(
+        credentials.clone(),
+    ));
+    let metadata = IcebergTableMetadata::load_from_store(&store, &metadata_location)?;
+    let table_dir =
+        derive_local_table_dir(&local_iceberg_path(&metadata_location), &metadata.location);
+    Ok(LoadedLocationMetadata {
+        metadata_location,
+        table_dir,
+        metadata,
+        store: Some(store),
+    })
+}
+
 struct IcebergOpenContext {
     name: String,
     pub(crate) table_dir: PathBuf,
@@ -170,87 +270,19 @@ impl IcebergTableSource {
         selector: IcebergSnapshotSelector,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let policy = credentials.location_policy();
-        if crate::is_remote_uri(location) || crate::is_stdin_location(location) {
-            policy.check_read_path(location)?;
-        }
-        if crate::is_remote_uri(location) {
-            let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
-                location,
-                credentials.clone(),
-            )?);
-            // Share the meter before discovery, which reads metadata using this raw store.
-            let store = crate::caching::wrap_with_process_cache(opendal.clone());
-            if location.trim_end_matches('/').ends_with(".json") {
-                return Self::open_with_store_at(name, location, selector, store, credentials);
-            }
-            let Some((_, meta_uri, metadata)) =
-                crate::iceberg::metadata::find_latest_metadata_location_in_store(
-                    &opendal, location,
-                )?
-            else {
-                return Err(exn::Exn::new(IoError::table_not_found(format!(
-                    "No Iceberg *.metadata.json found under '{}'",
-                    crate::redact_uri(location)
-                ))));
-            };
-            return Self::open_loaded_metadata_at(
-                name,
-                &meta_uri,
-                selector,
-                store,
-                credentials,
-                metadata,
-            );
-        }
-        let local_path = crate::absolute_local_path(location)?;
-        policy.check_concrete_read_path(&local_path.to_string_lossy())?;
-        if policy.local == crate::LocalPathPolicy::Unrestricted {
-            let metadata_path = if local_path.is_file() {
-                local_path.clone()
-            } else {
-                metadata::find_latest_metadata_file_with_version(&local_path.join("metadata"))?.1
-            };
-            policy.check_concrete_read_path(&metadata_path.to_string_lossy())?;
-            let metadata = IcebergTableMetadata::load_from_file(&metadata_path)?;
-            let table_dir = if local_path.is_file() {
-                derive_local_table_dir(&metadata_path, &metadata.location)
-            } else {
-                local_path
-            };
-            let mut table = Self::from_metadata_filtered(IcebergOpenContext {
-                name: name.into(),
-                table_dir,
-                metadata,
-                selector,
-                allowed_keys: None,
-                for_compaction: false,
-                store: None,
-                storage_credentials: credentials,
-            })?;
-            table.metadata_location = Some(metadata_path.to_string_lossy().into_owned());
-            return Ok(table);
-        }
-        let metadata_path = if local_path.is_file() {
-            local_path
-        } else {
-            crate::iceberg::metadata::discover_local_metadata_checked(
-                &local_path.join("metadata"),
-                &policy.local,
-            )?
-            .map(|(_, path)| path)
-            .ok_or_else(|| {
-                IoError::table_not_found("No Iceberg metadata at the requested location")
-            })?
-        };
-        let store = crate::OpenDalObjectStore::with_credentials(credentials.clone());
-        Self::open_with_store_at(
-            name,
-            &metadata_path.to_string_lossy(),
+        let loaded = load_table_metadata_at_location(location, &credentials)?;
+        let mut table = Self::from_metadata_filtered(IcebergOpenContext {
+            name: name.into(),
+            table_dir: loaded.table_dir,
+            metadata: loaded.metadata,
             selector,
-            Arc::new(store),
-            credentials,
-        )
+            allowed_keys: None,
+            for_compaction: false,
+            store: loaded.store,
+            storage_credentials: credentials,
+        })?;
+        table.metadata_location = Some(loaded.metadata_location);
+        Ok(table)
     }
 
     pub(crate) fn open_location_for_compaction(

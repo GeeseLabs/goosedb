@@ -89,6 +89,17 @@ impl SessionContext {
             IoError::invalid_sql(format!("Unsupported Iceberg metadata table '{meta_name}'"))
         })?;
         let func_name = format!("iceberg_{}", meta_kind.as_str());
+        if self.registered_source(&params.uri).is_none()
+            && let Some((location, credentials)) =
+                self.mounted_iceberg_metadata_location(&params.uri)?
+        {
+            return IcebergTableSource::open_metadata_table_location(
+                canonical_name,
+                &location,
+                meta_kind,
+                credentials,
+            );
+        }
         if let Some(meta) = self.with_iceberg_source_checked(
             &params.uri,
             |fmt| {
@@ -120,9 +131,12 @@ impl SessionContext {
             ));
         }
         let credentials = self.credentials_for_location(&params.uri)?;
-        let source =
-            IcebergTableSource::open_location(canonical_name, &params.uri, None, credentials)?;
-        source.open_metadata_table(canonical_name, meta_kind)
+        IcebergTableSource::open_metadata_table_location(
+            canonical_name,
+            &params.uri,
+            meta_kind,
+            credentials,
+        )
     }
 
     pub(super) fn open_iceberg_diff_scan(
