@@ -64,6 +64,7 @@ use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
+use goose_vector::eval_memory::EvalScratchGuard;
 
 use super::Child;
 use super::Layout;
@@ -784,9 +785,13 @@ fn encode_selected_row(
             let key_uuid = UuidLayout::child(entries, 0);
             let value_uuid = UuidLayout::child(entries, 1);
             vb.begin_object();
+            let mut key_scratch = EvalScratchGuard::default();
             for i in start..end {
-                let key_str = arrow_map_key_to_string(keys.as_ref(), i, key_uuid)?;
+                let key_str =
+                    arrow_map_key_to_string(keys.as_ref(), i, key_uuid, &mut key_scratch)?;
                 vb.add_string(&key_str).map_err(IoError::from)?;
+                drop(key_str);
+                key_scratch.try_resize(0).map_err(crate::from_vector)?;
                 encode_selected_row(
                     vals.as_ref(),
                     i,
@@ -806,13 +811,30 @@ fn encode_selected_row(
     Ok(())
 }
 
+/// Bare lowercase hex, the text of binary values in Variant JSON. Nested column writes decode a
+/// binary map key from exactly this form, so a key survives a round trip for any bytes.
+fn hex_key(bytes: &[u8], scratch: &mut EvalScratchGuard) -> exn::Result<String, IoError> {
+    use std::fmt::Write as _;
+    let cap = bytes
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| IoError::data_corruption("Parquet binary MAP key exceeds size limit"))?;
+    scratch.try_reserve_total(cap).map_err(crate::from_vector)?;
+    let mut out = String::with_capacity(cap);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("write to String");
+    }
+    Ok(out)
+}
+
 pub(super) fn arrow_map_key_to_string(
     keys: &dyn Array,
     row: usize,
     uuid: Option<&UuidLayout>,
+    scratch: &mut EvalScratchGuard,
 ) -> exn::Result<String, IoError> {
     if keys.is_null(row) {
-        return Ok("null".to_string());
+        exn::bail!(IoError::data_corruption("Parquet MAP key cannot be NULL"));
     }
     Ok(match keys.data_type() {
         ArrowDataType::Date32 => {
@@ -845,6 +867,37 @@ pub(super) fn arrow_map_key_to_string(
         ArrowDataType::FixedSizeBinary(16) if matches!(uuid, Some(UuidLayout::Leaf)) => {
             let uuid = uuid_text(keys.as_fixed_size_binary().value(row))?;
             String::from_utf8(uuid.to_vec()).expect("hex is ASCII")
+        }
+        ArrowDataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            let ns = keys.as_primitive::<TimestampNanosecondType>().value(row);
+            if ns.rem_euclid(1_000) != 0 {
+                exn::bail!(IoError::data_corruption(
+                    "Sub-microsecond nanosecond timestamp MAP key cannot be represented without truncation"
+                ));
+            }
+            goose_ir::format_timestamp_micros(ns.div_euclid(1_000))
+        }
+        ArrowDataType::Timestamp(_, _) => {
+            goose_ir::format_timestamp_micros(arrow_timestamp_micros(keys, row)?)
+        }
+        // TIME values are microseconds since midnight everywhere, so a key has the same digits.
+        ArrowDataType::Time64(TimeUnit::Nanosecond) => {
+            let ns = keys.as_primitive::<Time64NanosecondType>().value(row);
+            if ns.rem_euclid(1_000) != 0 {
+                exn::bail!(IoError::data_corruption(
+                    "Sub-microsecond nanosecond time MAP key cannot be represented without truncation"
+                ));
+            }
+            crate::schema::checked_time_nanos(ns)?.to_string()
+        }
+        ArrowDataType::Time32(_) | ArrowDataType::Time64(_) => {
+            arrow_time_micros(keys, row)?.to_string()
+        }
+        ArrowDataType::Binary => hex_key(keys.as_binary::<i32>().value(row), scratch)?,
+        ArrowDataType::LargeBinary => hex_key(keys.as_binary::<i64>().value(row), scratch)?,
+        ArrowDataType::BinaryView => hex_key(keys.as_binary_view().value(row), scratch)?,
+        ArrowDataType::FixedSizeBinary(_) => {
+            hex_key(keys.as_fixed_size_binary().value(row), scratch)?
         }
         other => {
             return Err(exn::Exn::new(IoError::data_corruption(format!(

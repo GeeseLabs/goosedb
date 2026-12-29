@@ -34,7 +34,8 @@ pub mod test_utils {
     pub use super::nested_projection::static_filters;
 
     pub fn arrow_map_key_to_string(keys: &dyn Array, row: usize) -> exn::Result<String, IoError> {
-        super::arrow_convert::arrow_map_key_to_string(keys, row, None)
+        let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+        super::arrow_convert::arrow_map_key_to_string(keys, row, None, &mut scratch)
     }
 }
 
