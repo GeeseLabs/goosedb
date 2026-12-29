@@ -22,6 +22,7 @@ mod crypto;
 mod error;
 pub mod kernels;
 mod math;
+mod membership;
 mod overload;
 pub mod pg_compat;
 pub mod predicate;

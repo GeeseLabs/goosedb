@@ -57,6 +57,10 @@ pub use cmp::eval_distinct_selection;
 pub use cmp::eval_is_null;
 pub(crate) use cmp::eval_not;
 pub use cmp::select_boolean;
+pub(crate) use cmp_words::eval_masked_words;
+pub(crate) use cmp_words::eval_prim_slice_words;
+pub(crate) use cmp_words::eval_sparse_mask_bits;
+pub(crate) use cmp_words::map_dictionary_selection;
 pub use decimal_arith::decimal_magnitude_bound;
 #[cfg(feature = "test-utils")]
 pub use decimal_arith::try_adjusted_decimal_product;

@@ -36,7 +36,8 @@
 
 use exn::Result;
 use goose_function::predicate::EarlyPredicate;
-use goose_function::predicate::eval_early_predicates;
+use goose_function::predicate::compile_early_predicates;
+use goose_function::predicate::eval_compiled_early_predicates;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
@@ -435,7 +436,7 @@ pub fn eval_pfor_predicates(
     let mut residual = Vec::new();
     for pred in preds {
         let Some(test) = PforTest::of(kind, pred) else {
-            residual.push(pred.clone());
+            residual.push(pred);
             continue;
         };
         let bits = test.eval(&page, nulls.as_ref());
@@ -459,7 +460,8 @@ pub fn eval_pfor_predicates(
     let sel = if residual.is_empty() {
         sel
     } else {
-        eval_early_predicates(&residual, &vec, Some(&sel))?
+        let residual = compile_early_predicates(residual, &vec.data_type());
+        eval_compiled_early_predicates(&residual, &vec, Some(&sel))?
     };
     let keep = need_output_vector && sel.active_count() > 0;
     Ok((sel, keep.then_some(vec)))

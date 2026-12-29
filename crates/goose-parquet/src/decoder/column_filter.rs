@@ -16,6 +16,8 @@
 
 use bytes::Bytes;
 use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::compile_early_predicates;
+use goose_function::predicate::eval_compiled_early_predicates;
 use goose_function::predicate::eval_early_predicates;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -440,6 +442,7 @@ fn filter_column_morsel_from_chunk(
     let mut kept_dict_ids: Vec<u32> = Vec::new();
     let mut typed_sink: Option<TypedSink> = None;
     let mut plain_pieces: Vec<Vector> = Vec::new();
+    let mut compiled_preds = None;
 
     struct FilterDictCfg<'c> {
         compression: Compression,
@@ -874,7 +877,10 @@ fn filter_column_morsel_from_chunk(
                         SelectivityVector::from_bitmap(mb.freeze())
                     });
 
-                    let passed_sel = eval_early_predicates(preds, &ov_vec, init_sel.as_ref())?;
+                    let compiled =
+                        compiled_preds.get_or_insert_with(|| compile_early_predicates(preds, dt));
+                    let passed_sel =
+                        eval_compiled_early_predicates(compiled, &ov_vec, init_sel.as_ref())?;
                     if passed_sel.active_count() > 0 {
                         let local_indices = passed_sel.to_indices();
                         let base_m = (ov_start - morsel_start) as u32;

@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 
+use goose_function::predicate::ValueSet;
 use goose_function::string::LiteralLikeMatcher;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -30,7 +31,7 @@ use super::EarlyPredicate;
 enum BytePredicate<'a> {
     Compare(BinaryOp, &'a [u8]),
     Range(&'a [u8], &'a [u8]),
-    In(&'a [ScalarValue], &'a DataType),
+    In(ValueSet<&'a [u8]>),
     Utf8Bloom(&'a [u8], &'a [u8], &'a BloomFilter),
     Never,
     Any,
@@ -45,7 +46,7 @@ fn literal<'a>(value: &'a ScalarValue, dt: &DataType) -> Option<&'a [u8]> {
 }
 
 impl<'a> BytePredicate<'a> {
-    fn new(predicate: &'a EarlyPredicate, dt: &'a DataType) -> Option<Self> {
+    fn new(predicate: &'a EarlyPredicate, dt: &DataType) -> Option<Self> {
         Some(match predicate {
             EarlyPredicate::Cmp { op, lit } if op.is_comparison() => {
                 Self::Compare(*op, literal(lit, dt)?)
@@ -53,9 +54,12 @@ impl<'a> BytePredicate<'a> {
             EarlyPredicate::Between { low, high } => {
                 Self::Range(literal(low, dt)?, literal(high, dt)?)
             }
-            EarlyPredicate::InSet(values) if values.iter().all(|v| literal(v, dt).is_some()) => {
-                Self::In(values, dt)
-            }
+            EarlyPredicate::InSet(values) => Self::In(ValueSet::new(
+                values
+                    .iter()
+                    .map(|value| literal(value, dt))
+                    .collect::<Option<_>>()?,
+            )),
             EarlyPredicate::IsNull => Self::Never,
             EarlyPredicate::IsNotNull => Self::Any,
             EarlyPredicate::Runtime(rf) => match &rf.kind {
@@ -84,7 +88,7 @@ impl<'a> BytePredicate<'a> {
                 _ => false,
             },
             Self::Range(min, max) => value >= *min && value <= *max,
-            Self::In(list, dt) => list.iter().any(|lit| literal(lit, dt) == Some(value)),
+            Self::In(set) => set.contains(value),
             Self::Utf8Bloom(min, max, bloom) => {
                 value >= *min && value <= *max && bloom.might_contain_hash(hash_bytes(value))
             }
