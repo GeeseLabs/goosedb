@@ -40,11 +40,17 @@ Arithmetic functions check integer and decimal overflow (`SQLSTATE 22003`) and d
 | `MOD(a, b)` / `a % b` | Common numeric type | Checked division remainder with the dividend's sign (`-7 % 2 = -1`). |
 | `a DIV b` | Common integer or `Decimal` | Exact quotient truncated toward zero (`Decimal(20, 0)` for signed + `UInt64`; `Decimal(38, 0)` when a `Decimal` is present). |
 | `POWER(x, y)` / `POW(x, y)` | `Float64` | Raises `x` to the power `y`. |
-| `SQRT(x)` | `Float64` | Square root of `x`. |
+| `SQRT(x)` / `CBRT(x)` | `Float64` | Square root or cube root of `x`. |
 | `EXP(x)` | `Float64` | Exponential `e^x`. |
 | `LN(x)` | `Float64` | Natural logarithm (base `e`). |
 | `LOG10(x)` | `Float64` | Base-10 logarithm. |
 | `LOG2(x)` | `Float64` | Base-2 logarithm. |
+| `PI()` | `Float64` | Mathematical constant π (`3.141592653589793`). |
+| `SIN(x)` / `COS(x)` / `TAN(x)` | `Float64` | Trigonometric sine, cosine, and tangent (radians). |
+| `ASIN(x)` / `ACOS(x)` / `ATAN(x)` / `ATAN2(y, x)` | `Float64` | Inverse trigonometric functions returning radians. |
+| `DEGREES(x)` / `RADIANS(x)` | `Float64` | Converts radians to degrees or degrees to radians. |
+| `IS_NAN(x)` / `IS_INF(x)` | `Boolean` | Tests floating-point `NaN` or `±Infinity`. |
+| `WIDTH_BUCKET(x, min, max, count)` | `Int64` | Equal-width histogram bucket index in `0..=count + 1` over `[min, max)` (`count > 0`, `min != max`). |
 
 ## String, Binary & Regex
 
@@ -134,6 +140,10 @@ All temporal types store UTC instants or calendar days and support compound inte
 | `BASE64_DECODE(s)` / `TRY_BASE64_DECODE(s)` | `Binary` | Decodes Base64 text (`TRY_BASE64_DECODE` returns `NULL` on malformed input). |
 | `UUID()` / `UUID_V7()` | `Utf8` | Per-row RFC 9562 v4 random or v7 time-ordered UUID text. |
 | `TYPEOF(expr)` | `Utf8` | Bound SQL type name of `expr`. |
+| `CURRENT_DATABASE()` | `Utf8` | Active session catalog name (`'memory'` when unqualified). |
+| `CURRENT_SCHEMA` / `CURRENT_SCHEMA()` | `Utf8` | Active session schema/namespace name (`'default'` when unqualified). |
+| `CURRENT_SCHEMAS(include_implicit)` | `Variant` | `Variant` string array of active search-path schemas (prepends `'pg_catalog'` when `include_implicit` is `TRUE`). |
+| `CURRENT_SETTING(name[, missing_ok])` | `Utf8` | Effective session or compatibility setting value (`NULL` when unknown and `missing_ok` is `TRUE`). |
 | `GROUPING(c1, ...)` | `Int64` | Bitmask (`1..=63` columns) identifying super-aggregate rows in `ROLLUP` / `CUBE` / `GROUPING SETS`. |
 
 ## Array, Map & Variant
@@ -142,7 +152,8 @@ SQL array subscripts (`arr[1]`) are 1-based; JSONPath indices (`'$.a[0]'`) are 0
 
 | Function / Operator | Return Type | Description |
 | --- | --- | --- |
-| `[a, b, ...]` | `Variant` | Constructs a `Variant` array. |
+| `[a, b, ...]` / `ARRAY(a, b, ...)` / `ARRAY[a, b, ...]` | `Variant` | Constructs a `Variant` array. |
+| `x <op> ANY\|SOME\|ALL(arr)` | `Boolean` | Standard SQL quantified comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`) against elements of a `Variant` array with SQL 3VL semantics. |
 | `ARRAY_ELEMENT(arr, idx)` / `arr[idx]` | `Variant` | 1-based element lookup (`0` returns `NULL`, negative counts from end). |
 | `ARRAY_SLICE(arr, start, end)` / `arr[start:end]` | `Variant` | 1-based inclusive array slice. |
 | `ARRAY_LENGTH(v)` | `Int64` | Element count of a `Variant` array (`NULL` for non-arrays). |

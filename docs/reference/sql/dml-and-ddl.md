@@ -27,15 +27,15 @@ CREATE [OR REPLACE] [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] <name>
 AS <query>;
 ```
 
-- **Format selection (`USING <format>`)**: Accepts `iceberg` (default `format_version = 3`, also `2`), `parquet`, `csv`, `jsonl` (`ndjson`), `goose`, or a registered custom format plugin. Schema-only `CREATE TABLE` in `cas` (`iceberg`) and `iceberg_rest` catalogs defaults to `iceberg`; `CREATE TABLE ... AS` defaults to the target catalog's table format or `parquet` / `goose` (inferred from a `.goose` `LOCATION`) for standalone locations.
+- **Format selection (`USING <format>`)**: Accepts `iceberg` (default `format_version = 3`, also `2`), `parquet`, `csv`, `jsonl` (`ndjson`), `goose`, or a registered custom format plugin. Schema-only `CREATE TABLE` in `cas` (`iceberg`) and `iceberg_rest` catalogs defaults to `iceberg` (while `cas` catalogs also register `parquet`, `csv`, `jsonl`, and `goose` tables); `CREATE TABLE ... AS` defaults to the target catalog's table format or `parquet` / `goose` (inferred from a `.goose` `LOCATION`) for standalone locations.
 - **Typed `CREATE TABLE ... AS`**: Declaring an explicit column list on CTAS validates column counts, casts query outputs to the declared types, and enforces `NOT NULL` constraints before committing.
 - **Column encoding & compression**: `.goose`, Parquet, and Iceberg columns accept inline `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (or dotted `WITH ('encoding.<col>' = ..., 'compression.<col>' = ...)` options; disallowed on `TEMP`, `CSV`, and `JSONL`).
 - **Replace & property preservation**: On `CREATE OR REPLACE TABLE` against an existing Iceberg table, omitted table properties (including `goose.managed_by`) survive, new `WITH (...)` keys override existing ones, `'key' = NULL` deletes a property, and compatible columns with matching names retain their Iceberg field IDs. Ad hoc writers (`write_origin = "adhoc"`) cannot set `goose.managed_by` when creating or replacing tables or views.
 - **Session `TEMP` tables**: Stored in memory under the session's `MemoryPool` budget; `USING`, `LOCATION`, `PARTITION BY`, and `WITH` are disallowed. Stateless `goose serve` HTTP jobs reject `TEMP TABLE` DDL (use `WITH` CTEs or catalog tables).
 
-### Partition Transforms (`PARTITION BY`)
+### Partitioning & Partition Transforms (`PARTITION BY`)
 
-Iceberg tables accept plain column names and hidden partition transforms in `PARTITION BY (...)`:
+`parquet`, `csv`, and `jsonl` tables accept Hive-style identity partition columns `PARTITION BY (col, ...)` (writing `<col>=<val>/` subdirectories and validating partition layout on subsequent appends). Apache Iceberg tables accept both plain column names and hidden partition transforms in `PARTITION BY (...)`:
 
 ```sql
 CREATE TABLE lake.analytics.visits (
@@ -214,7 +214,7 @@ COPY lake.sales.orders FROM 's3://landing/orders/*.csv.gz'
 WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',', OVERWRITE FALSE);
 ```
 
-- `COPY ... TO` defaults to `OVERWRITE = TRUE` for directory/Parquet/CSV/JSONL targets (`OVERWRITE = FALSE` default for single-file `.goose`) and infers format from `.parquet`/`.pq`, `.csv`, `.jsonl`/`.ndjson`, or `.goose`. Extensionless destinations (such as `'./out/'`) have no implicit fallback and require an explicit `WITH (FORMAT PARQUET)` (or another format).
+- `COPY ... TO` defaults to `OVERWRITE = TRUE` for directory/Parquet/CSV/JSONL targets (`OVERWRITE = FALSE` default for single-file `.goose`), accepts `WITH (APPEND)` to append new part files into an existing Parquet, CSV, or JSONL directory dataset while checking schema and partition layout compatibility, and infers format from `.parquet`/`.pq`, `.csv`, `.jsonl`/`.ndjson`, or `.goose`. Extensionless destinations (such as `'./out/'`) have no implicit fallback and require an explicit `WITH (FORMAT PARQUET)` (or another format).
 - `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces rows), infers `.parquet`, `.csv`, `.tsv`, `.jsonl`/`.ndjson`, `.avro`, or `.goose` (including `.gz` and `.zst` text), and accepts [file scan options](../formats/open-formats.md#csv-tsv-jsonl-ndjson).
 - Executing any DML or `COPY` sink returns `(rows_written BIGINT, files_written BIGINT, bytes_written BIGINT, target VARCHAR)`. `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` inspects `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, and `CREATE TABLE ... AS`.
 
@@ -225,6 +225,7 @@ WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',', OVERWRITE FALSE);
 | `format` | `parquet`, `iceberg`, `csv`, `jsonl` (`ndjson`, `json`), `goose`, or custom format plugin. |
 | `profile` | `fast_query` (`fast`), `balanced` (`default`), or `compact_archive` (`compact`, `archive`). |
 | `overwrite` | Bare flag or boolean (`TRUE` replaces target; `FALSE` fails on existing `CREATE`/`COPY TO` or appends on `COPY FROM`). |
+| `append` | Bare flag or boolean for `COPY ... TO` on directory Parquet, CSV, and JSONL targets (appends compatible part files instead of overwriting). |
 | `location` | Target directory or file URI. |
 | `partition_by` | Partition column list `(col1, col2)` (unsupported for `.goose`). |
 | `format_version` | Iceberg format version: `2` or `3` (default `3`). |

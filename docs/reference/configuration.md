@@ -151,7 +151,7 @@ Coordinator and cluster storage settings for `goose serve` (and `goose ui`):
 | `max_queued_jobs` | `usize` | `max(4, concurrent * 4)` | Maximum queued jobs before returning HTTP `429`. |
 | `slow_query_ms` | `u64` | none | Threshold in milliseconds for slow-query warnings and `goose_slow_queries_total`. |
 | `max_input_rows` | `usize` | `1,000,000` | Maximum rows permitted when binding a retained job result via `inputs`. |
-| `max_input` *(alias `max_input_bytes`)* | `ByteSize` | `256MiB` | Maximum bytes permitted when binding a retained job result via `inputs`. |
+| `max_input` *(alias `max_input_bytes`)* | `ByteSize` | `128MiB` | Maximum bytes permitted when binding a retained job result via `inputs`. |
 | `result_cache_bytes` | `ByteSize` | `min(64MiB, mem / 16)` | Coordinator query result cache capacity (`0` disables). |
 | `scale_out_threshold` | `ByteSize` | `64MiB` | Estimated scan bytes above which plans distribute across workers. |
 | `max_local_scan` | `ByteSize` | none | Maximum estimated scan bytes allowed to execute locally on the coordinator. |

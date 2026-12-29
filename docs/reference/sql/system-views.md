@@ -1,17 +1,17 @@
 ---
 title: System Views & Settings
-description: Reference for GooseDB's read-only system.* and information_schema.* metadata views, canonical SHOW and DESCRIBE commands, and SET/RESET session settings.
+description: Reference for GooseDB's read-only system.*, information_schema.*, and pg_catalog.* metadata views, canonical SHOW and DESCRIBE commands, and SET/RESET session settings.
 ---
 
 # System Views & Settings
 
-GooseDB exposes catalog, schema, table, view, column, property, function, and session metadata through two reserved read-only SQL schemas — `system` and ANSI `information_schema` — alongside `SHOW`, `DESCRIBE`, and `SET` / `RESET`. Every metadata surface shares one binder registry and honors caller RBAC and workspace visibility across embedded, CLI, HTTP `/api/v1/query`, and PostgreSQL wire sessions.
+GooseDB exposes catalog, schema, table, view, column, property, function, and session metadata through three reserved read-only SQL schemas — native `system`, ANSI `information_schema`, and PostgreSQL-compatible `pg_catalog` — alongside `SHOW`, `DESCRIBE`, and `SET` / `RESET`. Every metadata surface shares one binder registry and honors caller RBAC and workspace visibility across embedded, CLI, HTTP `/api/v1/query`, and PostgreSQL wire sessions.
 
 ## Metadata Isolation & Scan Scoping
 
-- **Reserved 2-part names**: Two-part references `system.<view>` and `information_schema.<view>` always resolve to built-in read-only metadata views and cannot be shadowed by user catalogs (while 3-part `system.<schema>.<table>` references continue to address any catalog aliased `system`). Attempts to mutate either schema fail with an access error.
+- **Reserved 2-part names**: Two-part references `system.<view>`, `information_schema.<view>`, and `pg_catalog.<view>` always resolve to built-in read-only metadata views and cannot be shadowed by user catalogs (while 3-part `<schema_alias>.<schema>.<table>` references continue to address any mounted catalog sharing that alias). Attempts to mutate any reserved metadata schema fail with an access error.
 - **Scoped discovery & RBAC**: Equality predicates on `catalog_name` / `table_catalog` and `schema_name` / `table_schema` push directly into catalog enumeration so unreferenced catalogs are never probed, and one unavailable remote catalog does not mask remaining catalogs unless explicitly targeted.
-- **Zero view-SQL leakage & zero scan-budget charge**: Neither `system.views` nor `information_schema.views` exposes raw view-definition SQL text, and metadata scans are exempt from external storage `ScanByteBudget` limits.
+- **Zero view-SQL leakage & zero scan-budget charge**: None of `system.views`, `information_schema.views`, or `pg_catalog.pg_views` exposes raw view-definition SQL text, and metadata scans are exempt from external storage `ScanByteBudget` limits.
 - **Ephemeral HTTP introspection**: Over `POST /api/v1/query` or `POST /api/v1/jobs`, pass `"ephemeral": true` when querying `system.*` from UIs or agents so helper queries stay omitted from default `GET /api/v1/jobs` listings and isolated from user result caches.
 
 ## `system.*` Metadata Views
@@ -143,7 +143,7 @@ DESC [TABLE] <relation_or_quoted_path>;
 USE <catalog>[.<schema>];
 ```
 
-- `DESCRIBE` (alias `DESC`) inspects a catalog table, view, or quoted file/glob/URI without scanning full data files and returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOLEAN, partition_key VARCHAR)`.
+- `DESCRIBE` (alias `DESC`) inspects a catalog table, view, or quoted file/glob/URI without scanning full data files and returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOLEAN, partition_key BOOLEAN)`.
 - `USE <catalog>[.<schema>]` switches the active default catalog and optional namespace in stateful local or interactive REPL sessions (disallowed on stateless `goose serve` HTTP jobs; set `[defaults].catalog` in `Goosefile.toml` instead).
 
 ## Session Settings (`SET` & `RESET`)
