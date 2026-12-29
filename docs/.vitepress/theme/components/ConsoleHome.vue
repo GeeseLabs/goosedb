@@ -12,7 +12,8 @@ const props = withDefaults(
 )
 
 const isZh = computed(() => props.lang === 'zh')
-const s64Run = allMatrixRuns.find((r) => r.run_id === 'sf1000-m8gd16xl-948434d7') ?? allMatrixRuns[0]
+const s64RunId = publicBenchmarks.tiers.find((t) => t.id === 'S-64')?.matrix_run_id
+const s64Run = allMatrixRuns.find((r) => r.run_id === s64RunId) ?? allMatrixRuns[0]
 const pub = publicBenchmarks
 
 /* Stable decimal formatters to avoid binary floating-point rounding drift */
@@ -372,7 +373,7 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
               <h2 id="bench-heading" class="sw-h2">
                 {{
                   isZh
-                    ? '1 TB Parquet 查询快 2 倍。'
+                    ? `1 TB Parquet 查询快 ${fmt1(s64AllSpeedup)} 倍。`
                     : `${fmt1(s64AllSpeedup)}× faster on 1 TB Parquet.`
                 }}
               </h2>

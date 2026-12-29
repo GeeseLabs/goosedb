@@ -269,6 +269,20 @@ const d64TpchPq = findDist('D-64', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
 const d128TpchPq = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
 const d128TpchGs = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', '.goose v3')
 const d64MaxS = Math.max(d64Tpcds.total_wall_s, d64TpchPq.total_wall_s)
+const d128TpchSpillDropPct = Math.round(pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct)
+
+const s64TpchP2 = pub.single_node['S-64'].find(
+  (r) => r.suite === 'TPC-H SF1000 22Q' && r.profile === 'P2' && r.engine === 'goose',
+)!
+const s64TpchFlock = pub.single_node['S-64'].find(
+  (r) => r.suite === 'TPC-H SF1000 22Q' && r.profile === 'S64-Flock' && r.engine === 'goose_flock',
+)!
+const flockTaxLabel = `${pub.s64_flock_overhead_pct >= 0 ? '+' : ''}${pub.s64_flock_overhead_pct}%`
+const s64P5C8 = pub.concurrency_p5.find((r) => r.tier === 'S-64' && r.concurrency === 8)!
+const d128P5C1 = pub.concurrency_p5.find((r) => r.tier === 'D-128' && r.concurrency === 1)!
+const d128P5C4 = pub.concurrency_p5.find((r) => r.tier === 'D-128' && r.concurrency === 4)!
+const d128P5GainPct = Math.round((d128P5C4.qps / Math.max(0.001, d128P5C1.qps) - 1) * 100)
+const d128P5GainLabel = `${d128P5GainPct >= 0 ? '+' : ''}${d128P5GainPct}%`
 
 const ladderRows = computed(() => {
   const gooseTiers = TRACK1_M8GD2XL_SCALING.filter((r) => r.engine === 'GooseDB')
@@ -415,8 +429,8 @@ const filteredAthenaQueries = computed(() => {
                 {{
                   scaleMode === 'd64_128'
                     ? isZh
-                      ? '1 TB 冷 S3 弹性扩容（64 → 128 vCPU）：TPC-DS 快 1.75×'
-                      : '1 TB Cold S3 Scale-Out (64 → 128 vCPU): 1.75× faster TPC-DS'
+                      ? `1 TB 冷 S3 弹性扩容（64 → 128 vCPU）：TPC-DS 快 ${fmt2(pub.scaling_highlights.tpcds_p3_parquet_wall_speedup)}×`
+                      : `1 TB Cold S3 Scale-Out (64 → 128 vCPU): ${fmt2(pub.scaling_highlights.tpcds_p3_parquet_wall_speedup)}× faster TPC-DS`
                     : isZh
                       ? '单机型 1× → 20× 水平扩展（8 → 160 vCPU）：总耗时缩短 18.4×'
                       : 'Single-Family 1× → 20× Scaling (8 → 160 vCPU): 18.4× speedup'
@@ -547,8 +561,8 @@ const filteredAthenaQueries = computed(() => {
               <span class="sb-meta">
                 {{
                   isZh
-                    ? `22/22 通过 · 几何平均 ${fmt2(d128TpchPq.geomean_s)} s · 落盘 -99% (0.31 GiB)`
-                    : `22/22 parity · ${fmt2(d128TpchPq.geomean_s)} s geomean · -99% spill (0.31 GiB)`
+                    ? `22/22 通过 · 几何平均 ${fmt2(d128TpchPq.geomean_s)} s · 落盘 -${d128TpchSpillDropPct}% (${fmt2(d128TpchPq.total_spill_gib)} GiB)`
+                    : `22/22 parity · ${fmt2(d128TpchPq.geomean_s)} s geomean · -${d128TpchSpillDropPct}% spill (${fmt2(d128TpchPq.total_spill_gib)} GiB)`
                 }}
               </span>
             </div>
@@ -668,14 +682,14 @@ const filteredAthenaQueries = computed(() => {
               {{ isZh ? 'Flock 控制面税 (S-64)' : 'FLOCK SCHEDULER TAX (S-64)' }}
             </span>
             <strong class="sb-kpi-big">
-              +{{ pub.s64_flock_overhead_pct }}%
+              {{ flockTaxLabel }}
               <em>{{ isZh ? '近乎零损耗' : 'near-zero' }}</em>
             </strong>
             <span class="sb-kpi-note">
               {{
                 isZh
-                  ? '1 TB TPC-H：嵌入式 106.11 s vs Flock HTTP 106.71 s'
-                  : '1 TB TPC-H: 106.11 s embedded vs. 106.71 s via Flock HTTP'
+                  ? `1 TB TPC-H：嵌入式 ${fmt2(s64TpchP2.total_wall_s)} s vs Flock HTTP ${fmt2(s64TpchFlock.total_wall_s)} s`
+                  : `1 TB TPC-H: ${fmt2(s64TpchP2.total_wall_s)} s embedded vs. ${fmt2(s64TpchFlock.total_wall_s)} s via Flock HTTP`
               }}
             </span>
           </div>
@@ -685,14 +699,14 @@ const filteredAthenaQueries = computed(() => {
               {{ isZh ? '单机并发服务 (S-64 · C=8)' : 'SINGLE-NODE SERVE (S-64 · C=8)' }}
             </span>
             <strong class="sb-kpi-big">
-              4.89 QPS
-              <em>0 5xx</em>
+              {{ fmt2(s64P5C8.qps) }} QPS
+              <em>{{ s64P5C8.http_5xx }} 5xx</em>
             </strong>
             <span class="sb-kpi-note">
               {{
                 isZh
-                  ? 'ClickBench goose serve · 30.3 s 完成 148 题 · p50 1.12 s'
-                  : 'ClickBench goose serve · 148 queries in 30.3 s · p50 1.12 s'
+                  ? `ClickBench goose serve · ${fmt1(s64P5C8.duration_s)} s 完成 ${s64P5C8.completed} 题 · p50 ${fmt2(s64P5C8.p50_s)} s`
+                  : `ClickBench goose serve · ${s64P5C8.completed} queries in ${fmt1(s64P5C8.duration_s)} s · p50 ${fmt2(s64P5C8.p50_s)} s`
               }}
             </span>
           </div>
@@ -702,8 +716,8 @@ const filteredAthenaQueries = computed(() => {
               {{ isZh ? '8 节点多租户 (D-128 · C=4/8)' : '8-WORKER FLOCK (D-128 · C=4/8)' }}
             </span>
             <strong class="sb-kpi-big">
-              +42%
-              <em>0.231 QPS</em>
+              {{ d128P5GainLabel }}
+              <em>{{ d128P5C4.qps.toFixed(3) }} QPS</em>
             </strong>
             <span class="sb-kpi-note">
               {{

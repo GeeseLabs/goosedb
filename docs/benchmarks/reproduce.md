@@ -1,16 +1,16 @@
 ---
 title: Reproduce Benchmarks
-description: Step-by-step instructions and repository scripts to reproduce the 4-tier AWS Graviton4 m8gd public benchmark suite (GooseDB 948434d7 vs DuckDB 2.0.1) and the local SF100 paired cold-cache suite.
+description: Step-by-step instructions and repository scripts to reproduce the 4-tier AWS Graviton4 m8gd public benchmark suite (GooseDB 0d12e994 vs DuckDB 2.0.1) and the local SF100 paired cold-cache suite.
 ---
 
 # Reproduce Benchmarks
 
-Everything needed to reproduce the GooseDB [Performance](./index.md), [Scale-Out](./scale-out.md), and [Cloud Cost](./cost.md) public benchmark suites (`GooseDB 948434d7` & `03e7a275` vs `DuckDB 2.0.1` and `Amazon Athena`) plus the historical `SF100` comparison lives in `benchmarks/` and `scripts/bench/`.
+Everything needed to reproduce the GooseDB [Performance](./index.md), [Scale-Out](./scale-out.md), and [Cloud Cost](./cost.md) public benchmark suites (`GooseDB 0d12e994` & `03e7a275` vs `DuckDB 2.0.1` and `Amazon Athena`) plus the historical `SF100` comparison lives in `benchmarks/` and `scripts/bench/`.
 
-## 1. Published Benchmark Baseline (`2026-12-23`)
+## 1. Published Benchmark Baseline (`2026-12-29`)
 
-- **Benchmark Date**: `2026-12-23`
-- **GooseDB Commit**: [`948434d74f697e7eab907adadb915d486a14552d`](https://github.com/GeeseLabs/GooseDB/commit/948434d74f697e7eab907adadb915d486a14552d) (`aarch64` `--release`, single prebuilt binary reused across all 4 tiers)
+- **Benchmark Date**: `2026-12-29`
+- **GooseDB Commit**: [`0d12e994c03a71455068f3d4dd9913081a574c37`](https://github.com/GeeseLabs/GooseDB/commit/0d12e994c03a71455068f3d4dd9913081a574c37) (`aarch64` `--release`, single prebuilt binary reused across all 4 tiers)
 - **Baseline Engine**: `DuckDB 2.0.1` (`aarch64`)
 - **Cloud & Region**: AWS `us-east-1`, Graviton4 (`m8gd`, local NVMe XFS; `2×` NVMe in `mdadm` RAID-0 on `S-64`)
 - **Zero-Tuning Contract**: Out-of-the-box defaults (`available_parallelism()` threads and automatic `80%` host/cgroup memory budget — no per-query hints or manual memory overrides)
@@ -30,8 +30,8 @@ Requirements: Linux `aarch64` or `x86_64` (for `drop_caches` + `mincore()` cold-
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git
 cd GooseDB
-# Exact commit measured in the 2026-12-23 AWS Graviton4 m8gd suite:
-git checkout 948434d74f697e7eab907adadb915d486a14552d
+# Exact commit measured in the 2026-12-29 AWS Graviton4 m8gd suite:
+git checkout 0d12e994c03a71455068f3d4dd9913081a574c37
 
 # Build the GooseDB CLI binary and Python extension (pygoose) in release mode
 cargo build --release --bin goose -p goose-dataframe
@@ -75,7 +75,7 @@ python3 benchmarks/runners/single_node.py \
   --goose-bin ./target/release/goose --engines goose,duckdb \
   --out ./results/S-64-tpch-sf1000-P2.json
 
-# S-64-Flock control arm verifying <= 3% control-plane overhead vs embedded P2 (+0.565% measured)
+# S-64-Flock control arm verifying <= 3% control-plane overhead vs embedded P2 (+1.611% measured)
 python3 benchmarks/runners/single_node.py \
   --tier S-64 --profile S64-Flock --suite tpch --scale 1000 \
   --data-dir /mnt/nvme/data/tpch-sf1000 --scratch-dir /mnt/nvme/scratch \

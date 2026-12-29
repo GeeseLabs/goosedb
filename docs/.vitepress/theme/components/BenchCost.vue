@@ -10,7 +10,6 @@ import {
   ATHENA_120DPU,
   ATHENA_TRINO,
   SCALEOUT_COMMIT,
-  SINGLE_NODE_64C_NVME,
   TRACK1_HOT_NVME_CLUSTER,
   TRACK1_HOT_NVME_SUITES,
   TRACK1_M8GD2XL_SCALING,
@@ -258,10 +257,31 @@ const athenaMaxUsd = computed(() => Math.max(...athenaCostRows.value.map((r) => 
 /* Section 02: Single-Node EC2 Bill — GooseDB vs DuckDB 2.0.1 */
 const findSingle = (tier: 'S-64' | 'S-32', suite: string, profile: string, engine: string) =>
   pub.single_node[tier].find((r) => r.suite === suite && r.profile === profile && r.engine === engine)!
+const findDist = (tier: 'D-64' | 'D-128', suite: string, profile: string, fmt: string) =>
+  pub.distributed.find((r) => r.tier === tier && r.suite === suite && r.profile === profile && r.format === fmt)!
+
+const s64TpchG = findSingle('S-64', 'TPC-H SF1000 22Q', 'P1', 'goose')
+const s64TpchD = findSingle('S-64', 'TPC-H SF1000 22Q', 'P1', 'duckdb')
+const s64TpcdsG = findSingle('S-64', 'TPC-DS SF1000 99Q', 'P1', 'goose')
+const s64TpcdsD = findSingle('S-64', 'TPC-DS SF1000 99Q', 'P1', 'duckdb')
+const s64AllGooseS = s64TpchG.total_wall_s + s64TpcdsG.total_wall_s
+const s64AllDuckS = s64TpchD.total_wall_s + s64TpcdsD.total_wall_s
+const s64AllGooseUsd = s64TpchG.cost_usd + s64TpcdsG.cost_usd
+const s64AllDuckUsd = s64TpchD.cost_usd + s64TpcdsD.cost_usd
+const s64AllCostRatio = s64AllDuckUsd / Math.max(0.0001, s64AllGooseUsd)
 
 const s32TpcdsG = findSingle('S-32', 'TPC-DS SF1000 99Q', 'P1', 'goose')
 const s32TpcdsD = findSingle('S-32', 'TPC-DS SF1000 99Q', 'P1', 'duckdb')
-const ec2MaxUsd = SINGLE_NODE_64C_NVME.duckdb.total121CostUsd
+const ec2MaxUsd = Math.max(s64AllGooseUsd, s64AllDuckUsd, s32TpcdsG.cost_usd, s32TpcdsD.cost_usd)
+
+const d64TpchPq = findDist('D-64', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
+const d128TpchPq = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
+const d128TpchGs = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', '.goose v3')
+const d64TpcdsPq = findDist('D-64', 'TPC-DS SF1000 99Q', 'P3', 'Parquet')
+const d128TpcdsPq = findDist('D-128', 'TPC-DS SF1000 99Q', 'P3', 'Parquet')
+const distP3Costs = [d64TpchPq.cost_usd, d128TpchPq.cost_usd, d64TpcdsPq.cost_usd, d128TpcdsPq.cost_usd]
+const distP3MinUsd = Math.min(...distP3Costs)
+const distP3MaxUsd = Math.max(...distP3Costs)
 
 /* Section 03 & Collapsed Ledger */
 const goose1x = TRACK1_M8GD2XL_SCALING.find((r) => r.engine === 'GooseDB' && r.nodes === 1)!
@@ -379,8 +399,8 @@ const goose1xTotalUsd = goose1x.tpchPqCostUsd + goose1x.tpcdsPqCostUsd
               <h2 id="cost-s02" class="sb-h2">
                 {{
                   isZh
-                    ? '单机 1 TB EC2 账单：同机型比 DuckDB 2.0.1 省一半（$0.39 vs $0.79）'
-                    : 'Single-Node 1 TB EC2 Bill: 2.0× lower than DuckDB 2.0.1 ($0.39 vs $0.79)'
+                    ? `单机 1 TB EC2 账单：同机型比 DuckDB ${pub.duckdb_version} 成本低 ${fmt1(s64AllCostRatio)}×（$${fmt2(s64AllGooseUsd)} vs $${fmt2(s64AllDuckUsd)}）`
+                    : `Single-Node 1 TB EC2 Bill: ${fmt1(s64AllCostRatio)}× lower than DuckDB ${pub.duckdb_version} ($${fmt2(s64AllGooseUsd)} vs $${fmt2(s64AllDuckUsd)})`
                 }}
               </h2>
             </div>
@@ -407,25 +427,25 @@ const goose1xTotalUsd = goose1x.tpchPqCostUsd + goose1x.tpcdsPqCostUsd
             <div class="sb-label">
               <div class="sb-label-top">
                 <strong class="sb-name">GooseDB</strong>
-                <span class="sb-ver">{{ SINGLE_NODE_64C_NVME.goosedb.revision }}</span>
+                <span class="sb-ver">{{ pub.goose_revision }}</span>
               </div>
               <span class="sb-meta">
                 {{
                   isZh
-                    ? `380.8 s × $3.6902/hr（TPC-H $${fmt2(SINGLE_NODE_64C_NVME.goosedb.tpchCostUsd)} + TPC-DS $${fmt2(SINGLE_NODE_64C_NVME.goosedb.tpcdsCostUsd)}）`
-                    : `380.8 s × $3.6902/hr (TPC-H $${fmt2(SINGLE_NODE_64C_NVME.goosedb.tpchCostUsd)} + TPC-DS $${fmt2(SINGLE_NODE_64C_NVME.goosedb.tpcdsCostUsd)})`
+                    ? `${fmt1(s64AllGooseS)} s × $3.6902/hr（TPC-H $${fmt2(s64TpchG.cost_usd)} + TPC-DS $${fmt2(s64TpcdsG.cost_usd)}）`
+                    : `${fmt1(s64AllGooseS)} s × $3.6902/hr (TPC-H $${fmt2(s64TpchG.cost_usd)} + TPC-DS $${fmt2(s64TpcdsG.cost_usd)})`
                 }}
               </span>
             </div>
             <div class="sb-track">
               <div
                 class="sb-fill is-goose"
-                :style="{ width: pct(SINGLE_NODE_64C_NVME.goosedb.total121CostUsd, ec2MaxUsd) }"
+                :style="{ width: pct(s64AllGooseUsd, ec2MaxUsd) }"
               />
             </div>
             <div class="sb-metric">
-              <strong class="sb-val is-primary">${{ fmt2(SINGLE_NODE_64C_NVME.goosedb.total121CostUsd) }}</strong>
-              <span class="sb-badge">2.01×</span>
+              <strong class="sb-val is-primary">${{ fmt2(s64AllGooseUsd) }}</strong>
+              <span class="sb-badge">{{ fmt2(s64AllCostRatio) }}×</span>
             </div>
           </div>
 
@@ -438,19 +458,19 @@ const goose1xTotalUsd = goose1x.tpchPqCostUsd + goose1x.tpcdsPqCostUsd
               <span class="sb-meta">
                 {{
                   isZh
-                    ? `766.9 s × $3.6902/hr（TPC-H $${fmt2(SINGLE_NODE_64C_NVME.duckdb.tpchCostUsd)} + TPC-DS $${fmt2(SINGLE_NODE_64C_NVME.duckdb.tpcdsCostUsd)}）`
-                    : `766.9 s × $3.6902/hr (TPC-H $${fmt2(SINGLE_NODE_64C_NVME.duckdb.tpchCostUsd)} + TPC-DS $${fmt2(SINGLE_NODE_64C_NVME.duckdb.tpcdsCostUsd)})`
+                    ? `${fmt1(s64AllDuckS)} s × $3.6902/hr（TPC-H $${fmt2(s64TpchD.cost_usd)} + TPC-DS $${fmt2(s64TpcdsD.cost_usd)}）`
+                    : `${fmt1(s64AllDuckS)} s × $3.6902/hr (TPC-H $${fmt2(s64TpchD.cost_usd)} + TPC-DS $${fmt2(s64TpcdsD.cost_usd)})`
                 }}
               </span>
             </div>
             <div class="sb-track">
               <div
                 class="sb-fill is-peer"
-                :style="{ width: pct(SINGLE_NODE_64C_NVME.duckdb.total121CostUsd, ec2MaxUsd) }"
+                :style="{ width: pct(s64AllDuckUsd, ec2MaxUsd) }"
               />
             </div>
             <div class="sb-metric">
-              <span class="sb-val is-peer">${{ fmt2(SINGLE_NODE_64C_NVME.duckdb.total121CostUsd) }}</span>
+              <span class="sb-val is-peer">${{ fmt2(s64AllDuckUsd) }}</span>
               <span class="sb-badge-empty" aria-hidden="true" />
             </div>
           </div>
@@ -476,7 +496,7 @@ const goose1xTotalUsd = goose1x.tpchPqCostUsd + goose1x.tpcdsPqCostUsd
             </div>
             <div class="sb-metric">
               <strong class="sb-val is-primary">${{ fmt2(s32TpcdsG.cost_usd) }}</strong>
-              <span class="sb-badge">1.45×</span>
+              <span class="sb-badge">{{ fmt2(s32TpcdsG.wall_speedup_vs_duck ?? 1) }}×</span>
             </div>
           </div>
 
@@ -546,14 +566,14 @@ const goose1xTotalUsd = goose1x.tpchPqCostUsd + goose1x.tpcdsPqCostUsd
               {{ isZh ? 'D-64 / D-128 冷 S3 单套成本' : 'D-64 / D-128 COLD S3 FLOCK' }}
             </span>
             <strong class="sb-kpi-big">
-              $0.32–$0.76
-              <em>$0.34 .goose</em>
+              ${{ fmt2(distP3MinUsd) }}–${{ fmt2(distP3MaxUsd) }}
+              <em>${{ fmt2(d128TpchGs.cost_usd) }} .goose</em>
             </strong>
             <span class="sb-kpi-note">
               {{
                 isZh
-                  ? 'TPC-H：$0.32 (64c) / $0.41 (128c) · TPC-DS：$0.68 / $0.76'
-                  : 'TPC-H: $0.32 (64c) / $0.41 (128c) · TPC-DS: $0.68 / $0.76'
+                  ? `TPC-H：$${fmt2(d64TpchPq.cost_usd)} (64c) / $${fmt2(d128TpchPq.cost_usd)} (128c) · TPC-DS：$${fmt2(d64TpcdsPq.cost_usd)} / $${fmt2(d128TpcdsPq.cost_usd)}`
+                  : `TPC-H: $${fmt2(d64TpchPq.cost_usd)} (64c) / $${fmt2(d128TpchPq.cost_usd)} (128c) · TPC-DS: $${fmt2(d64TpcdsPq.cost_usd)} / $${fmt2(d128TpcdsPq.cost_usd)}`
               }}
             </span>
           </div>
