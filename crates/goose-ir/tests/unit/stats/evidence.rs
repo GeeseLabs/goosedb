@@ -230,5 +230,79 @@ mod tests {
             key_ndv_expr_with_ctes(&scan, &unbounded_case, &StubStats, &empty),
             None
         );
+
+        // 6. Self-join with differently filtered occurrences of the same base column sums branch
+        //    domains and caps at the unfiltered base-column domain (never drops the wider branch or
+        //    underestimates disjoint literal domains).
+        let t1_price = Field::new("price", DataType::Decimal(7, 2), true)
+            .with_qualifier("t1")
+            .with_id(next_column_id());
+        let t1_cat = Field::new("cat", DataType::Int32, true)
+            .with_qualifier("t1")
+            .with_id(next_column_id());
+        let t2_price = Field::new("price", DataType::Decimal(7, 2), true)
+            .with_qualifier("t2")
+            .with_id(next_column_id());
+        let t2_cat = Field::new("cat", DataType::Int32, true)
+            .with_qualifier("t2")
+            .with_id(next_column_id());
+        let t1_scan = LogicalPlan::TableScan(TableScanSpec::new(
+            "sales",
+            Schema::new(vec![t1_price.clone(), t1_cat.clone()]),
+        ));
+        let t2_scan = LogicalPlan::TableScan(TableScanSpec::new(
+            "sales",
+            Schema::new(vec![t2_price.clone(), t2_cat.clone()]),
+        ));
+        let t1_filtered = LogicalPlan::Filter {
+            input: Box::new(t1_scan),
+            predicate: col_ref(&t1_price)
+                .eq(Expr::Literal(ScalarValue::Decimal128(1000, 7, 2)))
+                .and(Expr::InList {
+                    expr: Box::new(col_ref(&t1_cat)),
+                    list: vec![lit(1i32), lit(2i32)],
+                    negated: false,
+                }),
+        };
+        let t2_filtered = LogicalPlan::Filter {
+            input: Box::new(t2_scan),
+            predicate: Expr::InList {
+                expr: Box::new(col_ref(&t2_cat)),
+                list: vec![lit(3i32), lit(4i32)],
+                negated: false,
+            },
+        };
+        let self_join = LogicalPlan::Join {
+            left: Box::new(t1_filtered),
+            right: Box::new(t2_filtered),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: None,
+            schema: Schema::new(vec![
+                t1_price.clone(),
+                t1_cat.clone(),
+                t2_price.clone(),
+                t2_cat.clone(),
+            ]),
+        };
+        let price_self_case = Expr::Case {
+            operand: None,
+            when_then: vec![(col_ref(&t1_cat).eq(lit(1i32)), col_ref(&t1_price))],
+            else_expr: Some(Box::new(col_ref(&t2_price))),
+            data_type: DataType::Decimal(7, 2),
+        };
+        assert_eq!(
+            key_ndv_expr_with_ctes(&self_join, &price_self_case, &StubStats, &empty),
+            Some(20_000)
+        );
+        let disjoint_cat_case = Expr::Case {
+            operand: None,
+            when_then: vec![(col_ref(&t1_cat).eq(lit(1i32)), col_ref(&t1_cat))],
+            else_expr: Some(Box::new(col_ref(&t2_cat))),
+            data_type: DataType::Int32,
+        };
+        assert_eq!(
+            key_ndv_expr_with_ctes(&self_join, &disjoint_cat_case, &StubStats, &empty),
+            Some(4)
+        );
     }
 }

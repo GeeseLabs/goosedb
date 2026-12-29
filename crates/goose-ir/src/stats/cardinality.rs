@@ -201,7 +201,7 @@ fn case_key_domain_with_stats(
     let mut has_null_branch = else_expr.is_none();
     let mut seen_literals: HashSet<crate::LiteralIdentity> = HashSet::new();
     let mut seen_exprs: Vec<&Expr> = Vec::new();
-    let mut seen_direct_cols: HashSet<(&str, String)> = HashSet::new();
+    let mut col_sums: HashMap<(&str, String), u64> = HashMap::new();
     let branches = when_then
         .iter()
         .map(|(_, then)| then)
@@ -219,14 +219,23 @@ fn case_key_domain_with_stats(
             continue;
         }
         seen_exprs.push(branch);
-        if let Some(origin) = expression_origin(target_plan, branch, &target_ctes)
-            && !seen_direct_cols.insert((origin.table, origin.column.clone()))
-        {
-            continue;
-        }
         let branch_dom =
             group_key_domain_with_stats_ref(target_plan, branch, &target_ctes, stats, base)?;
-        total = total.saturating_add(branch_dom.costing_value().max(1));
+        let branch_ndv = branch_dom.costing_value().max(1);
+        if let Some(origin) = expression_origin(target_plan, branch, &target_ctes) {
+            has_null_branch |= origin.null_padded;
+            let entry = col_sums.entry((origin.table, origin.column)).or_insert(0);
+            *entry = entry.saturating_add(branch_ndv);
+        } else {
+            total = total.saturating_add(branch_ndv);
+        }
+    }
+    for ((table, col), sum) in col_sums {
+        let capped = match base(table, &col) {
+            Some(base_est) => sum.min(base_est.costing_value().max(1)),
+            None => sum,
+        };
+        total = total.saturating_add(capped);
     }
     if has_null_branch {
         total = total.saturating_add(1);
