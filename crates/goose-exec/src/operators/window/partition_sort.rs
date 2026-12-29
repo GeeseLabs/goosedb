@@ -58,10 +58,12 @@ pub enum PackedCol<'a> {
     Int16(&'a [i16], bool),
     Int32(&'a [i32], bool),
     Int64(&'a [i64], bool),
+
     UInt8(&'a [u8], bool),
     UInt16(&'a [u16], bool),
     UInt32(&'a [u32], bool),
     UInt64(&'a [u64], bool),
+
     Float32(&'a [f32], bool),
     Float64(&'a [f64], bool),
 }

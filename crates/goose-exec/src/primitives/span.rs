@@ -211,20 +211,26 @@ impl Wide192 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColumnKind {
     Bool = 0,
+
     Int8 = 1,
     Int16 = 2,
     Int32 = 3,
     Int64 = 4,
+
     UInt8 = 5,
     UInt16 = 6,
     UInt32 = 7,
     UInt64 = 8,
+
     Float32 = 9,
     Float64 = 10,
+
     Date32 = 11,
     TimestampMicros = 12,
+
     Decimal64 = 13,
     Decimal128 = 14,
+
     StringView = 15,
     ConstNull = 16,
 }
@@ -547,6 +553,7 @@ impl AlignedStringSlab {
 enum ColumnBacking {
     /// Zero-copy borrow from the input `RowVector`.
     Borrowed,
+
     /// Owned aligned validity words (when source `Bitmap` had non-zero `bit_offset`).
     ValidityWords(AlignedBuffer<u64>),
     /// Owned aligned boolean value words + optional validity words.
@@ -559,6 +566,7 @@ enum ColumnBacking {
         Option<AlignedStringSlab>,
         Option<AlignedBuffer<u64>>,
     ),
+
     /// Single-element constant buffer behind a stable heap address.
     ConstSlot(Box<[u64; 2]>),
     /// Constant UTF-8 inline or out-of-line string view + payload.

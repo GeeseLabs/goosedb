@@ -28,19 +28,24 @@ const _: () = assert!(size_of::<StringView>() == 16);
 pub(crate) enum RowColKind {
     Null,
     Boolean,
+
     Int8,
     Int16,
     Int32,
     Int64,
+
     UInt8,
     UInt16,
     UInt32,
     UInt64,
+
     Float32,
     Float64,
+
     Date32,
     TimestampMicros,
     Decimal128 { precision: u8, scale: i8 },
+
     Utf8,
     Binary,
     Variant,

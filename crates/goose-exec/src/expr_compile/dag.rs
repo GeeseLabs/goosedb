@@ -75,16 +75,21 @@ struct NodeKey {
 enum Kind {
     Column(usize),
     Literal(ExactScalarKey),
+
     Unary(UnaryOp),
     Binary(BinaryOp),
     Cast(bool),
+
     IsNull(bool),
     Between(bool),
+
     ScalarFn(ScalarFunc),
     VariantFieldPath(Vec<String>, bool),
+
     InList(bool),
     LiteralIn(Vec<ExactScalarKey>, bool),
     ShortPrefixIn(usize, Vec<ExactScalarKey>, bool),
+
     Pattern(ScalarFunc, bool, Arc<[ExactScalarKey]>),
 }
 
@@ -101,22 +106,28 @@ pub struct Adjustment {
 pub enum Op {
     Column(usize),
     Literal(ScalarValue),
+
     Unary(Unary),
     Binary(Binary),
     Cast(bool),
+
     IsNull(bool),
     NullIfValidity(bool),
     Between {
         negated: bool,
     },
+
     ScalarFn(Scalar),
     VariantFieldPath(Vec<String>, bool),
     AdjustedDecimalProduct(Adjustment),
+
     InList(bool),
     LiteralIn(CompiledInSet),
     ShortPrefixIn(CompiledShortPrefix, Block),
+
     CompiledLike(CompiledLikeMatcher),
     CompiledRegex(CompiledRegexMatcher),
+
     Guard(Binary, Block),
     Coalesce(Vec<Block>),
     Try(Block),

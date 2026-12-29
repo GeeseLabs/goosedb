@@ -41,6 +41,7 @@ pub enum DistinctSums {
         has_val: Vec<u8>,
         set: FlatSetU64,
     },
+
     UnsignedU32 {
         sums: Vec<u128>,
         has_val: Vec<u8>,
@@ -51,6 +52,7 @@ pub enum DistinctSums {
         has_val: Vec<u8>,
         set: FlatSetU64,
     },
+
     Float32 {
         sums: Vec<f64>,
         has_val: Vec<u8>,

@@ -97,23 +97,24 @@ pub enum PipelineSinkKind<'a> {
         flush: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
         ordered: bool,
     },
-
     Stream(&'a StreamingShuffle<'a>),
     Pull(&'a PhysicalPullSink),
     GracePull(&'a PhysicalPullSink),
-    Witness(&'a super::witness::CandidateIndex),
+
     Collect,
     SpillBoundary,
     WindowInput(
         Arc<OperatorMetrics>,
         Option<crate::operators::window::RankPrefix>,
     ),
+
     HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
+    HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
     FusedPrimitives(
         Arc<crate::primitives::pipeline::FusedAggPlan>,
         Option<Arc<AggSpillCoordinator>>,
     ),
-    HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
+
     TopN(
         usize,
         Arc<Schema>,
@@ -122,12 +123,16 @@ pub enum PipelineSinkKind<'a> {
         Option<Arc<TopNCutoff>>,
     ),
     Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
+
+    Witness(&'a super::witness::CandidateIndex),
     GraceBuild(Arc<GraceBuildCollector>),
     GracePartition(Arc<GracePartitionWriters>),
+
     TableSink {
         runtime: Arc<dyn SinkRuntime>,
         spec: Arc<SinkSpec>,
         input_schema: Arc<Schema>,
+
         staging_dir: PathBuf,
         worker_id: usize,
         shared_writer: Option<Arc<Mutex<Box<dyn SinkDriverWriter>>>>,

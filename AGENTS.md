@@ -8,6 +8,15 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before planning or changing the reposito
 - Keep `src/` completely free of `.snap` files and `snapshots/` directories (mechanically enforced by `cargo x policy`).
 - Place all new integration, behavior, differential, and snapshot tests under `crates/<crate>/tests/` (with snapshots under `crates/<crate>/tests/snapshots/`). Reserve inline `#[cfg(test)]` blocks in `src/` strictly for private invariants that cannot be tested through public interfaces.
 
+## Rust modules and enum layout
+
+- Keep the crate root focused on subsystem entry points and public exports. Place implementation files under the module that owns the behavior. Use `foo.rs` for the entry point and `foo/` for its children. Keep module declarations together near the top and document where to start reading a nontrivial subsystem.
+- Group enum variants by responsibility or lifecycle. Keep related alternatives, request and response pairs, and variants of the same operation adjacent. For example, keep `Sort`, `TopN` and `Limit` together in `PhysicalPlan`. Insert new variants into the matching group when order permits.
+- Separate groups with **one blank line**. Keep a small, cohesive enum compact. Use a short `//` heading only when the group boundary needs explanation. Keep each variant's documentation and attributes attached to it. Apply the same grouping to fields of large struct variants and to macro inputs that generate enums.
+- Use the same group order in corresponding enums, such as pipeline sink descriptions and per-driver sink states. Keep exhaustive matches in that order when it helps comparison and preserves match precedence.
+- Check for order-sensitive uses before moving variants or fields. Keep declaration order fixed when it determines wire or archive tags (including `rkyv`), ABI layout, externally used discriminants, bit positions, table indices or derived ordering. Use spacing and comments in those enums. Treat intentional changes to these contracts as separate compatibility changes with tests.
+- After moving modules, update source links and path-based policy checks without widening their allowances. After formatting, check both the default library (`cargo check -p <crate> --lib`) and its feature-gated exports (`cargo check -p <crate> --all-targets --all-features`). Workspace tests can enable `test-utils` and hide missing imports in a default build.
+
 ## Single Source of Truth (SSOT)
 
 Every core concept in the repository must have exactly one authoritative implementation. Do not add parallel shadow formulas, duplicate state copies, or picky fast paths that silently fall back to an inconsistent slow path:

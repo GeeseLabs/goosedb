@@ -388,8 +388,10 @@ pub(in crate::planner) fn try_dual_side_split(
         CountStar,
         LeftCount(usize),
         RightCount(usize),
+
         LeftSum(usize, DataType),
         RightSum(usize, DataType),
+
         LeftMinMax(AggFunc, usize),
         RightMinMax(AggFunc, usize),
     }

@@ -326,6 +326,7 @@ pub struct StageDag {
 pub enum Definition {
     Pending(PhysicalPlan),
     Resolving,
+
     Local,
     Shared(usize, PhysicalPlan),
 }

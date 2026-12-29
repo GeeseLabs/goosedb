@@ -48,6 +48,7 @@ pub enum Output {
     UInt(MutableBuffer<u64>),
     Double(MutableBuffer<f64>),
     Decimal(MutableBuffer<i128>, u8, i8),
+
     Winners(Vec<u32>),
     Values(Box<ColumnBuilder>),
     Null(usize),

@@ -249,15 +249,19 @@ pub enum Strategy {
     OrderedLimit,
     BoundedHeap,
     ColumnarSort,
+
+    GatherThenLimit,
+    PartialThenGather,
+
     Repartition,
     BroadcastRight,
     BroadcastLeft,
+
     KeepAlignment,
     PreferredLookahead,
+
     NaturalGrouping,
     JoinKeyGrouping,
-    GatherThenLimit,
-    PartialThenGather,
 }
 
 pub struct PlanSizer<'a> {

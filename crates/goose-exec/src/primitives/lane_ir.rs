@@ -89,8 +89,10 @@ pub enum LaneType {
 pub enum CmpOp {
     Eq = 0,
     NotEq = 1,
+
     Lt = 2,
     LtEq = 3,
+
     Gt = 4,
     GtEq = 5,
 }
@@ -143,12 +145,14 @@ pub enum LaneInst {
         col_idx: u16,
         max_bytes: u8,
     },
+
     /// Broadcast 64-bit constant bits (`Bool`, `I64`, `U64`, `F64`).
     Const64 { dst: Reg, bits: u64, ty: LaneType },
     /// Broadcast 128-bit constant (`Wide128`).
     Const128 { dst: Reg, value: Wide128 },
     /// Broadcast typed SQL NULL (valid mask = 0).
     ConstNull { dst: Reg, ty: LaneType },
+
     /// 64-bit addition (`I64`, `U64`, `F64`).
     Add64 {
         dst: Reg,
@@ -197,6 +201,7 @@ pub enum LaneInst {
         ty: LaneType,
         checked: bool,
     },
+
     /// 128-bit signed addition with optional decimal precision limit (`max_precision` in `1..=38`,
     /// 0 = unchecked).
     Add128 {
@@ -232,6 +237,7 @@ pub enum LaneInst {
     },
     /// 128-bit signed negation.
     Neg128 { dst: Reg, src: Reg },
+
     /// 64-bit comparison (`Bool`, `I64`, `U64`, `F64`) producing `Bool` register.
     Cmp64 {
         dst: Reg,
@@ -247,18 +253,21 @@ pub enum LaneInst {
         lhs: Reg,
         rhs: Reg,
     },
+
     /// Bitwise AND on 64-bit values.
     BitAnd { dst: Reg, lhs: Reg, rhs: Reg },
     /// Bitwise OR on 64-bit values.
     BitOr { dst: Reg, lhs: Reg, rhs: Reg },
     /// Bitwise XOR on 64-bit values.
     BitXor { dst: Reg, lhs: Reg, rhs: Reg },
+
     /// SQL three-valued AND (`FALSE AND NULL = FALSE`).
     BoolAnd { dst: Reg, lhs: Reg, rhs: Reg },
     /// SQL three-valued OR (`TRUE OR NULL = TRUE`).
     BoolOr { dst: Reg, lhs: Reg, rhs: Reg },
     /// SQL three-valued NOT.
     BoolNot { dst: Reg, src: Reg },
+
     /// Branchless per-lane select (`cond == true && cond_valid ? then_val : else_val`).
     Select {
         dst: Reg,
@@ -269,6 +278,7 @@ pub enum LaneInst {
     },
     /// Always-valid SQL `IS NULL` (`negated == false`) or `IS NOT NULL` (`negated == true`).
     IsNull { dst: Reg, src: Reg, negated: bool },
+
     /// Numeric / date / float / decimal cast between 64-bit lane types.
     Cast64 {
         dst: Reg,
@@ -294,6 +304,7 @@ pub enum LaneInst {
         decimal_scale: i8,
         try_cast: bool,
     },
+
     /// Pack 1..=4 key-part `U64` registers into a single `U64` packed key word.
     PackKey64 {
         dst: Reg,
@@ -313,6 +324,7 @@ pub enum LaneInst {
         src_is_128: bool,
         seed: u64,
     },
+
     /// Store register `src` into output column slot `out_idx` (used by standalone C-ABI kernels).
     #[cfg(feature = "test-utils")]
     StoreCol {
@@ -323,6 +335,7 @@ pub enum LaneInst {
     /// Apply boolean predicate register `src` to the tile's active mask (`active &= valid & val`).
     /// Subsequent instructions only check errors on surviving active lanes.
     EmitMask { src: Reg },
+
     /// Save the current `active_mask` on the fixed-depth mask stack and narrow it using
     /// boolean register `src` under `mode`, preventing dead branches (`CASE`/`AND`/`OR`)
     /// from recording spurious errors into `err_bits`.

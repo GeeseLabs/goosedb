@@ -509,36 +509,49 @@ pub enum ProfileHashAggMode {
     Single,
     Partial,
     Final,
+
     CascadingRollup,
 }
 
+/// Profile entries use declaration order for their archived tags.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ProfileOperatorKind {
     Scan { table_name: String },
     Filter,
     Project,
+
     HashJoin,
     AsofJoin,
+
     HashAgg(ProfileHashAggMode),
     Distinct { partial: bool },
+
     Sort,
     TopN,
     Limit,
+
     Window,
     Expand,
     Unnest,
+
     Union,
     Intersect,
     Except,
+
     ExchangeSource { exchange_id: u64 },
     ShuffleExchange,
     RuntimeFilter,
+
     MaterializeCte { id: Option<u64> },
     CteScan { id: Option<u64> },
+
     Sink,
+
     Values,
     EmptyRelation,
+
     Other,
+
     SortMergeJoin,
 }
 

@@ -44,6 +44,7 @@ use crate::planner::PhysicalPlan as P;
 pub enum EnforceAction {
     /// Delivered properties already satisfy the requirement; zero-cost pass-through.
     None,
+
     /// Insert one [`PhysicalPlan::Exchange`].
     Exchange(Partitioning),
     /// Insert one [`PhysicalPlan::Sort`].
@@ -54,6 +55,7 @@ pub enum EnforceAction {
         partitioning: Partitioning,
         sort: Vec<SortExpr>,
     },
+
     /// Enforcement is forbidden or strictly dominated (e.g. `Exchange` over `Broadcast`,
     /// stacked `Exchange`, or unresolved key).
     Rejected(&'static str),

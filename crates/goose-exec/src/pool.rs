@@ -271,6 +271,7 @@ impl DriverTicket {
 pub enum DriverBlockKind {
     ScanIo,
     SinkIo,
+
     ExchangeInput,
     OutputCredit,
 }

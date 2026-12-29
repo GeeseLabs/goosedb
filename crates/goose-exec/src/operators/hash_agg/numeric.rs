@@ -60,6 +60,12 @@ pub enum NumericAcc {
         counts: Vec<u64>,
         scale: i8,
     },
+    DecimalExtremum {
+        values: Vec<i128>,
+        valid: Vec<u8>,
+        min: bool,
+    },
+
     /// Exact integer AVG accumulator for Int8..Int64 and UInt8..UInt32.
     /// Up to `u64::MAX` values sum in `i128` without overflow.
     IntAvg {
@@ -79,11 +85,6 @@ pub enum NumericAcc {
         origins: Vec<i64>,
         means: Vec<f64>,
         m2s: Vec<f64>,
-    },
-    DecimalExtremum {
-        values: Vec<i128>,
-        valid: Vec<u8>,
-        min: bool,
     },
 }
 

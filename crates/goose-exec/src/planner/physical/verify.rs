@@ -65,6 +65,7 @@ pub enum VerifyErrorKind {
         context: &'static str,
         message: String,
     },
+
     /// A produced type differs from the declared output field.
     TypeMismatch {
         context: &'static str,
@@ -84,6 +85,7 @@ pub enum VerifyErrorKind {
         index: usize,
         len: usize,
     },
+
     /// The input layout does not satisfy the operator without another exchange.
     MissingExchange {
         operator: &'static str,
@@ -96,6 +98,13 @@ pub enum VerifyErrorKind {
     },
     /// An exchange below an ordered producer gives its rows several producers.
     OrderedProducerNotSingle,
+    /// An operator or root query requires an output ordering not delivered by its input.
+    OrderingUnsatisfied {
+        operator: &'static str,
+        required: String,
+        delivered: String,
+    },
+
     DanglingCteRef {
         id: u64,
     },
@@ -107,12 +116,6 @@ pub enum VerifyErrorKind {
     CteContractMismatch {
         id: u64,
         declared: String,
-        delivered: String,
-    },
-    /// An operator or root query requires an output ordering not delivered by its input.
-    OrderingUnsatisfied {
-        operator: &'static str,
-        required: String,
         delivered: String,
     },
 }

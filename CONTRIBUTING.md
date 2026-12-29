@@ -320,6 +320,8 @@ Review the design before interpreting benchmark results.
 
 ## Rust changes and regression tests
 
+Follow the [Rust module and enum layout rules](AGENTS.md#rust-modules-and-enum-layout). After moving modules or conditional exports, check the affected library on its own with default features as well as with all features enabled. Workspace tests can enable additional features through dev-dependencies.
+
 Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, avoid single-entry nested module directories (`foo/mod.rs` with one child), put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
 
 Place new integration, behavior, differential, and snapshot tests under each crate's `tests/` directory rather than growing inline `#[cfg(test)]` blocks inside `src/`. Any performance-sensitive PR (fast-path additions/removals, shuffle/exchange, memory/spill, or I/O scheduling) must include fixed-hardware before/after benchmark evidence in the PR description (reporting workload, scale, thread count, and latency/throughput delta) before merge.

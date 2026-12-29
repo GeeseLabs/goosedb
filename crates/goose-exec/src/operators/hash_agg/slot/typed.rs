@@ -229,10 +229,6 @@ impl std::ops::DerefMut for FallbackSlots {
 }
 
 pub enum TypedAccCol {
-    Numeric(NumericAcc),
-    ViewExtrema(ViewExtremaCol),
-    Distinct(DistinctCounts),
-    DistinctSum(DistinctSums),
     Count(Vec<u64>),
     SumI64 {
         sums: Vec<i128>,
@@ -246,6 +242,8 @@ pub enum TypedAccCol {
         sums: Vec<f64>,
         counts: Vec<u64>,
     },
+    Numeric(NumericAcc),
+
     ExtremumI64 {
         vals: Vec<i64>,
         has_val: Vec<u8>,
@@ -256,6 +254,11 @@ pub enum TypedAccCol {
         has_val: Vec<u8>,
         is_min: bool,
     },
+    ViewExtrema(ViewExtremaCol),
+
+    Distinct(DistinctCounts),
+    DistinctSum(DistinctSums),
+
     Fallback(FallbackSlots),
 }
 

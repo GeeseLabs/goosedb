@@ -120,6 +120,7 @@ impl RowTupleLayout {
 #[derive(Clone, Copy)]
 enum FastCol<'a> {
     Empty,
+
     I32NoNull {
         off: usize,
         values: &'a [i32],
@@ -133,6 +134,7 @@ enum FastCol<'a> {
         views: &'a [StringView],
         buffers: &'a [StringBuffer],
     },
+
     FixedGeneral {
         col: usize,
         off: usize,

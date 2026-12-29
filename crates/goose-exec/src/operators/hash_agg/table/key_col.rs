@@ -132,6 +132,11 @@ pub enum KeyColReader<'a> {
         values: &'a [f64],
         nulls: Option<&'a Bitmap>,
     },
+    Decimal {
+        values: &'a [i128],
+        nulls: Option<&'a Bitmap>,
+    },
+
     Utf8 {
         views: &'a [StringView],
         buffers: &'a Arc<Vec<StringBuffer>>,
@@ -142,10 +147,7 @@ pub enum KeyColReader<'a> {
         arena: &'a [u8],
         nulls: Option<&'a Bitmap>,
     },
-    Decimal {
-        values: &'a [i128],
-        nulls: Option<&'a Bitmap>,
-    },
+
     Const(&'a ScalarValue),
 }
 

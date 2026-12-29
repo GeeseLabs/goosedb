@@ -59,6 +59,7 @@ pub enum SlotAction {
     Granted = 2,
     Released = 3,
     Withdrawn = 4,
+
     Started = 5,
     StagePublished = 6,
     StageRetired = 7,

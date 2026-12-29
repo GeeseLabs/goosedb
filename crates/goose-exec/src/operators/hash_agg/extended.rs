@@ -68,10 +68,13 @@ impl std::fmt::Debug for Digest {
 enum State {
     Moments(Moments),
     Value(Option<ScalarValue>),
-    Collection(OrderedCollection),
+    Bitwise(Option<u64>),
+
     Mode(ModeState),
     PercentileDisc(PercentileDiscState),
     Ordered(Option<(ScalarValue, ScalarValue)>),
+
+    Collection(OrderedCollection),
     String(Option<(String, String)>),
     Array {
         builder: VariantBuilder,
@@ -85,7 +88,7 @@ enum State {
         heap_bytes: usize,
         ignore_nulls: bool,
     },
-    Bitwise(Option<u64>),
+
     Sketch(Sketch),
     TDigest {
         digest: Digest,

@@ -197,10 +197,12 @@ pub enum DistributionReq {
     Any,
     /// Must be gathered to a single partition.
     Single,
+
     /// Must be hash-partitioned on any non-empty subset (or FD-determined key set) of `keys`.
     HashSubset { keys: Vec<PropKey>, workers: usize },
     /// Must be hash-partitioned on the exact ordered key list `keys`.
     HashExact { keys: Vec<PropKey>, workers: usize },
+
     /// Must be replicated to every worker (only legal on join build inputs).
     Broadcast,
 }

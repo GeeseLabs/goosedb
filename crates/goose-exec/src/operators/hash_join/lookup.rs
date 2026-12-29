@@ -194,6 +194,7 @@ pub enum Storage {
     All,
     Empty,
     NullOnly,
+
     Direct {
         min: i64,
         max: i64,
@@ -216,6 +217,7 @@ pub enum Storage {
         fields: Vec<DomainField>,
         table: SaltedTable<EntryU128>,
     },
+
     Generic {
         table: SaltedTable<EntryGeneric>,
     },

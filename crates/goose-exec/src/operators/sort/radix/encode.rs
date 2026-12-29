@@ -34,9 +34,11 @@ pub enum ColEncoding {
     UInt32,
     Int64,
     UInt64,
+
     Float32,
     Float64,
     Decimal128,
+
     /// Lossless short `Utf8`/`Binary`: `prefix_len` zero-padded bytes followed by 1 length byte.
     BytesExact {
         prefix_len: usize,

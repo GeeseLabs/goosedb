@@ -151,6 +151,7 @@ pub(super) enum DirectIntKey<'a> {
     I16(&'a [i16], Option<&'a Bitmap>),
     I32(&'a [i32], Option<&'a Bitmap>),
     I64(&'a [i64], Option<&'a Bitmap>),
+
     U8(&'a [u8], Option<&'a Bitmap>),
     U16(&'a [u16], Option<&'a Bitmap>),
     U32(&'a [u32], Option<&'a Bitmap>),

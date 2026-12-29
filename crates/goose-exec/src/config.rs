@@ -45,6 +45,7 @@ macro_rules! fast_paths {
     };
 }
 
+// Declaration order determines the bit positions used by the fast path masks.
 fast_paths! {
     /// Planner: grouped `COUNT(DISTINCT x)` as a two-level aggregate over `(groups, x)`.
     AggPairCount => "agg-pair-count",
@@ -58,6 +59,7 @@ fast_paths! {
     AggDeferredKeys => "agg-deferred-keys",
     /// Text group keys from a unique join build are grouped as integer codes.
     AggGroupDictionary => "agg-group-dictionary",
+
     /// Ungrouped aggregates computed by the scan.
     AggScanPushdown => "agg-scan-pushdown",
     /// Narrow decimal columns delivered to an aggregate as 64-bit integers.
@@ -66,6 +68,7 @@ fast_paths! {
     AggStreamingPartial => "agg-streaming-partial",
     /// ROLLUP reuses an already grouped input for its finest level.
     AggRollupGroupedInput => "agg-rollup-grouped-input",
+
     /// Fused single-pass decimal SUM/AVG/COUNT(*) for at most 16 groups.
     AggFusedDecimal => "agg-fused-decimal",
     /// Multi-driver high-cardinality grouping through lock-free radix partitions.
@@ -78,6 +81,7 @@ fast_paths! {
     AggRunCollapse => "agg-run-collapse",
     /// Input ordered on the group keys aggregated one group at a time without a hash table.
     AggOrderedStream => "agg-ordered-stream",
+
     /// Single integer build key stored in a direct-mapped array.
     JoinDirectLookup => "join-direct-lookup",
     /// Vectorized probe of a unique direct-mapped build.
@@ -90,6 +94,7 @@ fast_paths! {
     JoinShardedBuild => "join-sharded-build",
     /// Dictionary-encoded probe keys looked up once per dictionary value.
     JoinDictionaryProbe => "join-dictionary-probe",
+
     /// Right semi join stops reading its probe once every build row matched.
     JoinRightSemiEarlyStop => "join-right-semi-early-stop",
     /// Join replaced by an exact runtime filter on the probe scan.
@@ -102,14 +107,17 @@ fast_paths! {
     JoinNotInFused => "join-not-in-fused",
     /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
     JoinSetOpDedup => "join-set-op-dedup",
+
     /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
     /// already ordered input batches or radix-sorted packed keys.
     WindowPrefixScan => "window-prefix-scan",
     /// Persistent per-driver bounded partition Top-K cutoff table for `ROW_NUMBER`, `RANK`,
     /// and `DENSE_RANK` windows with a partition limit.
     WindowRankCutoff => "window-rank-cutoff",
+
     /// Keyless cross join under-parallelized by its source tiled across idle drivers.
     JoinCrossFanout => "join-cross-fanout",
+
     /// Lightweight column-level shuffle wire encoding (`ForBitPack`, `DeltaBitPack`,
     /// `PforFastLanes1024`, `Rle`) with single-pass sticky codec selection.
     ShuffleColumnEncoding => "shuffle-column-encoding",

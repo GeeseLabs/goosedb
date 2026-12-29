@@ -51,9 +51,6 @@ use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 
 pub(super) enum DriverSourcePlan<'plan> {
-    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
-    Grace(Box<GraceSource>),
-    Materialized(BatchStream, Arc<Schema>),
     Table {
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,
@@ -65,6 +62,11 @@ pub(super) enum DriverSourcePlan<'plan> {
         stream: Arc<dyn ExchangeBatchStream>,
         output_schema: Arc<Schema>,
     },
+
+    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
+
+    Materialized(BatchStream, Arc<Schema>),
+    Grace(Box<GraceSource>),
 }
 
 pub(super) fn prepare_driver_source<'plan>(

@@ -75,6 +75,8 @@ pub struct PhysicalCteDef {
     pub plan: PhysicalPlan,
 }
 
+/// A physical operator and its inputs. Workers receive these trees in archived stage plans.
+/// Keep existing variants in declaration order to preserve their rkyv tags.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(
     serialize_bounds(
@@ -115,6 +117,7 @@ pub enum PhysicalPlan {
         partial: bool,
         schema: Schema,
     },
+
     WithCtes {
         #[rkyv(omit_bounds)]
         ctes: Vec<PhysicalCteDef>,
@@ -126,6 +129,7 @@ pub enum PhysicalPlan {
         schema: Schema,
         partitioning: Option<Partitioning>,
     },
+
     Scan {
         spec: TableScanSpec,
     },
@@ -137,6 +141,7 @@ pub enum PhysicalPlan {
         produce_one_row: bool,
         schema: Schema,
     },
+
     Filter {
         #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
@@ -148,16 +153,20 @@ pub enum PhysicalPlan {
         exprs: Vec<Expr>,
         schema: Schema,
     },
+
     HashAgg {
         default_key_positions: Vec<usize>,
         default_groups: Vec<Vec<ScalarValue>>,
+
         #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<Expr>,
+
         mode: HashAggMode,
         schema: Schema,
     },
+
     /// Join inputs, keys and residual filter. At pipeline construction,
     /// `sorted_join_plan` can supply an inequality sweep or a merge order
     /// when the inputs and runtime resources permit it.
@@ -168,11 +177,13 @@ pub enum PhysicalPlan {
         left: Box<PhysicalPlan>,
         #[rkyv(omit_bounds)]
         right: Box<PhysicalPlan>,
+
         join_type: JoinType,
         on: Vec<(Expr, Expr)>,
         /// Empty denotes ordinary equality for every key.
         null_equals_null: Vec<bool>,
         filter: Option<Expr>,
+
         schema: Schema,
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
     },
@@ -181,14 +192,17 @@ pub enum PhysicalPlan {
         left: Box<PhysicalPlan>,
         #[rkyv(omit_bounds)]
         right: Box<PhysicalPlan>,
+
         join_type: AsofJoinType,
         on: Vec<(Expr, Expr)>,
         left_time: Expr,
         right_time: Expr,
         match_op: AsofMatchOp,
+
         schema: Schema,
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
     },
+
     Sort {
         #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
@@ -209,6 +223,7 @@ pub enum PhysicalPlan {
         #[rkyv(with = rkyv::with::Map<goose_ir::rkyv_ext::UsizeAsU64>)]
         fetch: Option<usize>,
     },
+
     Distinct {
         partial: bool,
         #[rkyv(omit_bounds)]
@@ -219,6 +234,7 @@ pub enum PhysicalPlan {
         inputs: Vec<PhysicalPlan>,
         schema: Schema,
     },
+
     Exchange {
         #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
@@ -234,9 +250,11 @@ pub enum PhysicalPlan {
     ExchangeSource {
         has_filter_or_reduction: bool,
         estimated_base_rows: Option<u64>,
+
         exchange_id: u64,
         schema: Schema,
     },
+
     /// Streaming parallel table/file sink operator (Parquet / Hive-partitioned Parquet / Iceberg
     /// v3/v2).
     Sink {
@@ -244,6 +262,7 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         spec: SinkSpec,
     },
+
     /// Fixpoint of `base UNION [ALL] step`. In `step`, `CteRef { id }` reads the rows added by the
     /// previous iteration. Both branches are planned for one worker and reference no other CTE
     /// defined outside this node.

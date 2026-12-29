@@ -213,6 +213,7 @@ pub(super) fn simple_case(
 enum ByteViewsSrc<'a, V> {
     Const(&'a [u8]),
     NullConst,
+
     Flat {
         views: &'a [V],
         buffers: &'a [StringBuffer],
