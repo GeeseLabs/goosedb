@@ -372,11 +372,7 @@ impl ClientSettings {
             edit_mode: file.client.edit_mode.unwrap_or_default(),
             completion: file.client.completion.unwrap_or_default(),
             // Resolve against the starting directory so `.cd` cannot move the history file.
-            history_file: non_empty_env("GOOSE_HISTORY")
-                .map(PathBuf::from)
-                .or_else(|| file.client.history_file.clone())
-                .and_then(|path| goose_ir::GlobalContext::current().absolute_path(path).ok())
-                .or_else(crate::repl::history_path),
+            history_file: crate::repl::history::resolve_path(file.client.history_file.clone()),
             history_size: file
                 .client
                 .history_size

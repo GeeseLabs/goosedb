@@ -967,6 +967,550 @@ fn prompt_reflects_embedded_and_remote_catalog_and_namespace_and_dot_use() {
     }
 }
 
+fn finish(app: &mut WorkbenchApp, output: Option<Arc<api::output::QueryOutput>>, sql: &str) {
+    let label = "local:memory/default".to_owned();
+    let event = match output {
+        Some(output) => BackendEvent::QueryFinished {
+            sql: sql.to_owned(),
+            output,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: label,
+            catalogs: vec![],
+        },
+        None => BackendEvent::Message {
+            text: "OK".to_owned(),
+            catalog: None,
+            connection_label: label,
+            catalogs: vec![],
+        },
+    };
+    app.handle_backend_event(event, 20);
+}
+
+fn submitted_sql(app: &mut WorkbenchApp) -> Vec<(String, bool)> {
+    app.drain_requests()
+        .into_iter()
+        .map(|request| match request {
+            BackendRequest::Execute { sql, plan_only, .. } => (sql, plan_only),
+            other => panic!("expected Execute request, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn submissions_that_mix_commands_and_sql_run_in_order() {
+    let (mut app, local) = sample_app();
+    let dir = tempfile::tempdir().unwrap();
+
+    // TUI editor submissions fail closed when mixing dot-commands with SQL or multiple
+    // dot-commands.
+    for mixed in [
+        ".timer on\nSELECT 1;\n.use sample\nSELECT\n  2;",
+        ".timer on\nDELETE FROM t;",
+        ".clear\nSELECT 1;",
+        ".connect unreachable\nDROP TABLE users;",
+        "INSERT INTO archive SELECT * FROM live;\nDROP TABLE live;\n.timer on",
+        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users;",
+    ] {
+        app.editor.set_text(mixed);
+        app.submit_editor(false, 10);
+        assert_eq!(app.status, StatusKind::Error, "mixed should fail: {mixed}");
+        assert!(
+            app.drain_requests().is_empty(),
+            "mixed submission must dispatch nothing: {mixed}"
+        );
+    }
+
+    // Mixed batches containing `\c` / `.connect` must not be persisted to history.
+    let before_len = app.history.len();
+    app.editor.set_text("SELECT 1;\n\\c :memory:\nSELECT 2;");
+    app.submit_editor(false, 15);
+    assert_eq!(
+        app.history.len(),
+        before_len,
+        "mixed batch with \\c must not persist to history"
+    );
+    assert!(app.drain_requests().is_empty());
+
+    // `.read` scripts still execute dot-commands and SQL in order and respect plan-only (F6).
+    let mixed_script = dir.path().join("mixed.sql");
+    std::fs::write(
+        &mixed_script,
+        ".timer on\nSELECT 1;\n.use sample\nSELECT\n  2;\n",
+    )
+    .unwrap();
+    app.editor
+        .set_text(&format!(".read {}", mixed_script.display()));
+    app.submit_editor(false, 20);
+    for sql in ["SELECT 1", "USE sample", "SELECT\n  2"] {
+        assert_eq!(submitted_sql(&mut app), [(sql.to_owned(), false)]);
+        finish(&mut app, None, "");
+    }
+    assert!(app.drain_requests().is_empty());
+
+    // `.read` with F6 propagates `plan_only = true` to statements inside the script.
+    let cleanup = dir.path().join("cleanup.sql");
+    std::fs::write(&cleanup, "DELETE FROM t;\n").unwrap();
+    app.editor.set_text(&format!(".read {}", cleanup.display()));
+    app.submit_editor(true, 30);
+    assert_eq!(
+        submitted_sql(&mut app),
+        [("DELETE FROM t".to_owned(), true)]
+    );
+    finish(&mut app, None, "");
+
+    // EOF `$amount` inside a `.read` script must not panic when scanned.
+    let param_script = dir.path().join("param.sql");
+    std::fs::write(&param_script, ".timer on\nSELECT $amount;\n").unwrap();
+    app.editor
+        .set_text(&format!(".read {}", param_script.display()));
+    app.submit_editor(false, 35);
+    assert_eq!(
+        submitted_sql(&mut app),
+        [("SELECT $amount".to_owned(), false)]
+    );
+    finish(&mut app, None, "");
+
+    // Inline `.output` after a semicolon or block comment is SQL, never a meta-command.
+    let untouched = dir.path().join("report.txt");
+    for inline_out in [
+        format!("SELECT 1; .output {};", untouched.display()),
+        format!("SELECT 1;\n/* note */ .output {};", untouched.display()),
+    ] {
+        app.editor.set_text(&inline_out);
+        app.submit_editor(false, 36);
+        assert!(
+            !untouched.exists(),
+            "inline SQL text must not open output file: {inline_out}"
+        );
+        let _ = app.drain_requests();
+        finish(&mut app, None, "");
+    }
+
+    // Plan-only (F6) rejects mutating dot-commands (`.output`, `.config export`, `.set
+    // history_file`).
+    let f6_out = dir.path().join("f6.txt");
+    for cmd in [
+        format!(".output {}", f6_out.display()),
+        format!(".config export {}", f6_out.display()),
+        format!(".set history_file {}", f6_out.display()),
+    ] {
+        app.editor.set_text(&cmd);
+        app.submit_editor(true, 45);
+        assert!(!f6_out.exists(), "F6 must not touch disk for: {cmd}");
+        assert!(app.drain_requests().is_empty(), "F6 must block: {cmd}");
+    }
+
+    // Read-only bare `.workspace` / `.settings` under F6 dispatch with `plan_only = false` and
+    // `allow_meta = true`, while trailing `; DROP ...` statements on the same line are rejected.
+    for readonly_meta in [".workspace", ".settings"] {
+        app.editor.set_text(readonly_meta);
+        app.submit_editor(true, 46);
+        let reqs = app.drain_requests();
+        assert!(
+            matches!(
+                &reqs[..],
+                [BackendRequest::Execute { sql, plan_only: false, allow_meta: true, .. }] if sql == readonly_meta
+            ),
+            "bare {readonly_meta} under F6: {reqs:?}"
+        );
+        finish(&mut app, None, "");
+    }
+    app.editor.set_text(".settings catalog; DROP TABLE users;");
+    app.submit_editor(true, 46);
+    assert_eq!(app.status, StatusKind::Error);
+    assert!(
+        app.drain_requests().is_empty(),
+        "F6 must reject trailing SQL glued onto .settings"
+    );
+
+    // Inline `.workspace save` (single-line or multiline) after a semicolon is rejected in the
+    // editor before dispatching any SQL statement.
+    let ws_out = dir.path().join("out.toml");
+    for inline_ws in [
+        format!("SELECT 1; .workspace save {};", ws_out.display()),
+        format!("SELECT 1; .workspace save\n{};", ws_out.display()),
+    ] {
+        app.editor.set_text(&inline_ws);
+        app.submit_editor(false, 47);
+        assert_eq!(app.status, StatusKind::Error, "{inline_ws}");
+        assert!(
+            app.drain_requests().is_empty(),
+            "inline workspace command must be rejected before dispatching SQL: {inline_ws}"
+        );
+    }
+
+    // Failed child `.read` aborts enclosing `.read` batch instead of running follow-up DROP.
+    let child_fail = dir.path().join("archive.sql");
+    std::fs::write(&child_fail, "INSERT INTO archive SELECT * FROM live;\n").unwrap();
+    let outer_batch = dir.path().join("outer.sql");
+    std::fs::write(
+        &outer_batch,
+        format!(".read {}\nDROP TABLE live;\n", child_fail.display()),
+    )
+    .unwrap();
+    app.editor
+        .set_text(&format!(".read {}", outer_batch.display()));
+    app.submit_editor(false, 48);
+    assert_eq!(app.drain_requests().len(), 1);
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "insert failed".to_owned(),
+            interrupted: false,
+        },
+        49,
+    );
+    assert!(
+        app.drain_requests().is_empty(),
+        "failed child .read must abort enclosing batch before DROP TABLE live"
+    );
+
+    // Commented `USE memory -- example; DROP TABLE users;` in a script stays one declaration
+    // without splitting out the commented DROP.
+    let comment_decl = dir.path().join("comment_decl.sql");
+    std::fs::write(&comment_decl, "USE memory -- example; DROP TABLE users;\n").unwrap();
+    app.editor
+        .set_text(&format!(".read {}", comment_decl.display()));
+    app.submit_editor(false, 49);
+    assert_eq!(app.drain_requests().len(), 1);
+    finish(&mut app, None, "");
+    assert!(
+        app.drain_requests().is_empty(),
+        "commented semicolon after USE must not split out DROP TABLE"
+    );
+
+    // Expanded `\G -- note` inside `.read` lets `.use staging;` parse as Meta and abort DROP on
+    // failure.
+    let expanded_script = dir.path().join("expanded.sql");
+    std::fs::write(
+        &expanded_script,
+        ".timer on\nSELECT 1\\G -- note\n.use staging;\nDROP TABLE users;\n",
+    )
+    .unwrap();
+    app.editor
+        .set_text(&format!(".read {}", expanded_script.display()));
+    app.submit_editor(false, 49);
+    let reqs = app.drain_requests();
+    assert!(
+        matches!(&reqs[..], [BackendRequest::Execute { sql, .. }] if sql == "SELECT 1"),
+        "expected SELECT 1 before .use staging: {reqs:?}"
+    );
+    finish(&mut app, None, "");
+    let reqs = app.drain_requests();
+    assert!(
+        matches!(&reqs[..], [BackendRequest::Execute { sql, .. }] if sql.to_ascii_uppercase().starts_with("USE ")),
+        "expected .use staging as separate USE command: {reqs:?}"
+    );
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "unknown catalog staging".to_owned(),
+            interrupted: false,
+        },
+        50,
+    );
+    assert!(
+        app.drain_requests().is_empty(),
+        "failed .use after \\G -- note must abort queued DROP TABLE"
+    );
+
+    // Ctrl+C immediately cancels both queued follow-ups AND unsent `pending_requests` queued by
+    // a racing completion in the same tick.
+    let cancel_script = dir.path().join("cancel.sql");
+    std::fs::write(&cancel_script, "SELECT 1;\nDROP TABLE users;\n").unwrap();
+    app.editor
+        .set_text(&format!(".read {}", cancel_script.display()));
+    app.submit_editor(false, 50);
+    assert_eq!(app.drain_requests().len(), 1);
+    finish(&mut app, None, "");
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        50,
+    );
+    assert!(
+        app.drain_requests().is_empty(),
+        "Ctrl+C must drop unsent pending_requests (DROP TABLE) before dispatch"
+    );
+    assert_eq!(app.status, StatusKind::Cancelled);
+
+    // Ctrl+Q also drops unsent `pending_requests` and clears queued script entries on exit.
+    app.editor
+        .set_text(&format!(".read {}", cancel_script.display()));
+    app.submit_editor(false, 50);
+    assert_eq!(app.drain_requests().len(), 1);
+    finish(&mut app, None, "");
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            KeyCode::Char('q'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        50,
+    );
+    assert!(app.should_quit);
+    assert!(
+        app.drain_requests().is_empty(),
+        "Ctrl+Q must drop unsent pending_requests (DROP TABLE) before exiting"
+    );
+    app.should_quit = false;
+    app.status = StatusKind::Ready;
+
+    // AI normalization revalidates stripped statements (catching `;.timer on\nSELECT 1;` and
+    // `;USE memory\nSELECT 1;`).
+    assert!(api::tui::extract_generated_sql(";.timer on\nSELECT 1;").is_err());
+    assert!(api::tui::extract_generated_sql(";\n.workspace save out.toml\nSELECT 1;").is_err());
+    assert!(api::tui::extract_generated_sql(";USE memory\nSELECT 1;").is_err());
+    assert_eq!(
+        api::tui::extract_generated_sql("; SELECT 1;").unwrap(),
+        "SELECT 1;"
+    );
+    let commented_ai = api::tui::extract_generated_sql("SELECT 1 -- note").unwrap();
+    assert_eq!(commented_ai, "SELECT 1 -- note\n;");
+    assert!(api::repl::lexer::is_complete(&commented_ai));
+
+    // Editor rejects SQL + inline commented dot-command before dispatching any SQL statement.
+    app.editor.set_text("DELETE FROM t; /* note */ .timer on;");
+    app.submit_editor(false, 50);
+    assert_eq!(app.status, StatusKind::Error);
+    assert!(
+        app.drain_requests().is_empty(),
+        "DELETE FROM t must not be dispatched when trailing inline dot-command is present"
+    );
+
+    // F6 plan-only blocks side-effecting `.perf off` while permitting read-only `.workspace show`.
+    app.editor.set_text(".perf off");
+    app.submit_editor(true, 50);
+    assert_eq!(app.status, StatusKind::Error);
+    assert!(app.drain_requests().is_empty());
+
+    app.editor.set_text(".workspace show");
+    app.submit_editor(true, 50);
+    let ws_reqs = app.drain_requests();
+    assert_eq!(ws_reqs.len(), 1, "read-only .workspace show allowed in F6");
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: "workspace".to_owned(),
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        50,
+    );
+
+    // Catalog refresh (`r` in Catalog pane) is tracked as in-flight so concurrent SQL cannot queue
+    // behind it, and Ctrl+C cancels it cleanly.
+    app.focus = FocusPane::Catalog;
+    app.handle_key(key(KeyCode::Char('r')), 50);
+    let refresh_reqs = app.drain_requests();
+    assert!(matches!(
+        &refresh_reqs[..],
+        [BackendRequest::RefreshCatalog]
+    ));
+    app.focus = FocusPane::Prompt;
+    app.editor.set_text("SELECT 1;");
+    app.submit_editor(false, 50);
+    assert!(
+        app.drain_requests().is_empty(),
+        "submit_editor must not queue SQL behind an in-flight RefreshCatalog"
+    );
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        50,
+    );
+    assert!(app.take_cancel_request());
+    app.handle_backend_event(
+        BackendEvent::CatalogRefreshed {
+            snapshot: local.catalog_snapshot(),
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        50,
+    );
+
+    // Rejected inline `\c` inside `.read` aborts subsequent statements in TUI mode.
+    let inline_meta_script = dir.path().join("inline_meta.sql");
+    std::fs::write(
+        &inline_meta_script,
+        "SELECT 1; \\c other.goose; DROP TABLE users;\n",
+    )
+    .unwrap();
+    app.editor
+        .set_text(&format!(".read {}", inline_meta_script.display()));
+    app.submit_editor(false, 50);
+    assert_eq!(app.drain_requests().len(), 1);
+    finish(&mut app, None, "");
+    let meta_reqs = app.drain_requests();
+    assert!(
+        matches!(&meta_reqs[..], [BackendRequest::Execute { sql, .. }] if sql.contains("\\c")),
+        "{meta_reqs:?}"
+    );
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "Unexpected REPL command in SQL statement: \\c other.goose".to_owned(),
+            interrupted: false,
+        },
+        50,
+    );
+    assert!(
+        app.drain_requests().is_empty(),
+        "rejected inline \\c inside .read must abort queued DROP TABLE"
+    );
+
+    // Nested `.read` failure state is tracked per frame: a parent SQL error followed by a
+    // successful child `.read` must not abort remaining parent statements on child PopDepth.
+    let ok_child = dir.path().join("ok_child.sql");
+    std::fs::write(&ok_child, "SELECT 2;\n").unwrap();
+    let parent_err_then_child = dir.path().join("parent_err.sql");
+    std::fs::write(
+        &parent_err_then_child,
+        format!("SELECT bad_col;\n.read {}\nSELECT 3;\n", ok_child.display()),
+    )
+    .unwrap();
+    app.editor
+        .set_text(&format!(".read {}", parent_err_then_child.display()));
+    app.submit_editor(false, 50);
+    assert_eq!(app.drain_requests().len(), 1);
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "column bad_col not found".to_owned(),
+            interrupted: false,
+        },
+        50,
+    );
+    let child_reqs = app.drain_requests();
+    assert!(
+        matches!(&child_reqs[..], [BackendRequest::Execute { sql, .. }] if sql == "SELECT 2"),
+        "expected child SELECT 2 after parent SQL error: {child_reqs:?}"
+    );
+    finish(&mut app, None, "");
+    let tail_reqs = app.drain_requests();
+    assert!(
+        matches!(&tail_reqs[..], [BackendRequest::Execute { sql, .. }] if sql == "SELECT 3"),
+        "successful child .read must not discard remaining parent SELECT 3: {tail_reqs:?}"
+    );
+    finish(&mut app, None, "");
+
+    // `EXPLAIN (SELECT 'ANALYZE')` is a parenthesized query, not `EXPLAIN (... ANALYZE ...)`.
+    assert!(!api::sql::is_explain_analyze("EXPLAIN (SELECT 'ANALYZE')"));
+    assert!(!api::sql::is_explain_analyze(
+        "EXPLAIN (FORMAT 'ANALYZE') SELECT 1"
+    ));
+    assert!(api::sql::is_explain_analyze(
+        "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1"
+    ));
+    assert!(api::sql::is_explain_analyze(
+        "EXPLAIN VERBOSE ANALYZE SELECT 1"
+    ));
+
+    // Commented `/* switch */ USE missing;`, `# header\nUSE missing;`, `// header\nUSE missing;`,
+    // `.workspace load missing.toml`, and `.connect` inside `.read` abort queued follow-up writes.
+    for (idx, body) in [
+        "/* switch */ USE missing;\nDROP TABLE users;\n",
+        "# header\nUSE missing;\nDROP TABLE users;\n",
+        "// header\nUSE missing;\nDROP TABLE users;\n",
+        ".workspace load missing.toml\nDROP TABLE users;\n",
+        ".connect unreachable\nDROP TABLE users;\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let script_path = dir.path().join(format!("abort_{idx}.sql"));
+        std::fs::write(&script_path, body).unwrap();
+        app.editor
+            .set_text(&format!(".read {}", script_path.display()));
+        app.submit_editor(false, 51 + idx as u64);
+        assert_eq!(app.drain_requests().len(), 1, "{body}");
+        app.handle_backend_event(
+            BackendEvent::Error {
+                message: "context switch failed".to_owned(),
+                interrupted: false,
+            },
+            52 + idx as u64,
+        );
+        assert!(
+            app.drain_requests().is_empty(),
+            "failed context switch must abort remaining queue: {body}"
+        );
+    }
+
+    // `.clear` resets status to Ready cleanly.
+    app.editor.set_text(".clear");
+    app.submit_editor(false, 60);
+    assert_eq!(app.status, StatusKind::Ready);
+
+    // 500 sequential `.read` calls run iteratively without stack overflow and preserve `\G`.
+    let empty_script = dir.path().join("empty.sql");
+    std::fs::write(&empty_script, "-- empty\n").unwrap();
+    let many_script = dir.path().join("many.sql");
+    let many_reads = (0..500)
+        .map(|_| format!(".read {}", empty_script.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&many_script, format!("{many_reads}\nSELECT 1 -- note\n\\G")).unwrap();
+    app.editor
+        .set_text(&format!(".read {}", many_script.display()));
+    app.submit_editor(false, 65);
+    assert_eq!(
+        submitted_sql(&mut app),
+        [("SELECT 1 -- note".to_owned(), false)]
+    );
+    let expanded_out = Arc::new(
+        local
+            .execute("SELECT 1 AS v", false, &AtomicBool::new(false))
+            .unwrap(),
+    );
+    finish(&mut app, Some(expanded_out), "SELECT 1 -- note");
+    let rendered = render_text(&mut app, 100, 24);
+    assert!(
+        rendered.contains("Row 1") || rendered.contains("v: 1") || rendered.contains("v │ 1"),
+        "expected expanded output for trailing-comment \\G script:\n{rendered}"
+    );
+}
+
+#[test]
+fn connecting_forgets_the_result_that_perf_export_would_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report.html");
+    let export = format!(".perf export {}", report.display());
+    let (mut app, local) = sample_app();
+    let sql = "SELECT 42 AS answer";
+    let output = Arc::new(local.execute(sql, true, &AtomicBool::new(false)).unwrap());
+
+    for (connect, exported) in [(false, true), (true, false)] {
+        app.editor.set_text(sql);
+        app.submit_editor(false, 10);
+        app.drain_requests();
+        finish(&mut app, Some(output.clone()), sql);
+        if connect {
+            assert_eq!(app.grid.total_rows, 1);
+            assert!(!app.last_sql.is_empty());
+            app.editor.set_text(".connect :memory:");
+            app.submit_editor(false, 30);
+            assert!(matches!(
+                &app.drain_requests()[..],
+                [BackendRequest::Connect { .. }]
+            ));
+            finish(&mut app, None, "");
+            assert_eq!(app.grid.total_rows, 0, "grid must clear on reconnect");
+            assert!(app.last_sql.is_empty(), "last_sql must clear on reconnect");
+            assert!(
+                !app.explore.is_explorable(),
+                "explore pipeline must clear on reconnect"
+            );
+        }
+        app.editor.set_text(&export);
+        app.submit_editor(false, 40);
+        assert_eq!(report.exists(), exported);
+        let _ = std::fs::remove_file(&report);
+    }
+}
+
 #[test]
 fn lexer_handles_multibyte_utf8_dollar_quotes_without_panicking() {
     use api::repl::lexer::ends_with_expanded_terminator;
@@ -1066,6 +1610,7 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
                     explain,
                     table_pattern,
                     plan_only,
+                    ..
                 } => {
                     let clean = sql
                         .trim()
@@ -1268,6 +1813,7 @@ fn tui_read_respects_echo_setting_and_echo_dot_command() {
                     explain,
                     table_pattern,
                     plan_only,
+                    ..
                 } => {
                     let clean = sql.trim().trim_end_matches(';');
                     let event = match local.execute(clean, explain, &cancel) {
@@ -1758,6 +2304,7 @@ fn inspector_explore_actions_mouse_header_sort_undo_and_edit_sql_work_end_to_end
             explain,
             table_pattern,
             plan_only,
+            ..
         } = reqs.into_iter().next().unwrap()
         else {
             panic!("expected Execute request");

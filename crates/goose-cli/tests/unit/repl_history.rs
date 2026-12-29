@@ -72,6 +72,15 @@ fn history_persists_multiline_entries_with_private_permissions() {
     let _context = global.enter();
     assert_eq!(path(), Some(explicit.clone()));
 
+    for off in ["off", "OFF", "none", "False", "0"] {
+        let global = goose_ir::GlobalContext::isolated()
+            .home_dir(home.clone())
+            .env("GOOSE_HISTORY", off)
+            .build();
+        let _context = global.enter();
+        assert_eq!(path(), None, "{off}");
+    }
+
     let mut history = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut history, &explicit).unwrap();
     let entry = "SELECT\n  1; -- one entry";

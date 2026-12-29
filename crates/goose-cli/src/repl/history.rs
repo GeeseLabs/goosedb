@@ -104,11 +104,26 @@ impl ReplHistory {
 }
 
 pub fn path() -> Option<PathBuf> {
+    resolve_path(None)
+}
+
+/// Where history persists: `GOOSE_HISTORY`, then `configured`, then the home directory. Setting
+/// `GOOSE_HISTORY` to `off`, `none`, `false` or `0` keeps it in memory only.
+pub(crate) fn resolve_path(configured: Option<PathBuf>) -> Option<PathBuf> {
     let global = goose_ir::GlobalContext::current();
-    let path = crate::config::non_empty_env("GOOSE_HISTORY")
-        .map(PathBuf::from)
-        .or_else(|| global.home_dir().map(|home| home.join(".goose_history")))?;
-    std::path::absolute(path).ok()
+    let named = match crate::config::non_empty_env("GOOSE_HISTORY") {
+        Some(value)
+            if ["off", "none", "false", "0"]
+                .iter()
+                .any(|off| value.trim().eq_ignore_ascii_case(off)) =>
+        {
+            return None;
+        }
+        Some(value) => Some(PathBuf::from(value)),
+        None => configured,
+    };
+    let path = named.or_else(|| global.home_dir().map(|home| home.join(".goose_history")))?;
+    global.absolute_path(path).ok()
 }
 
 fn is_connect_command(entry: &str) -> bool {
