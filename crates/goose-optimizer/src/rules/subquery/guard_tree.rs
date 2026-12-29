@@ -26,6 +26,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::count_star;
 use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::transform_expr_up;
@@ -43,6 +44,54 @@ use crate::support::bindings::wrap_filter;
 
 type JoinEdge = (usize, Vec<(ColumnId, ColumnId)>);
 type JoinAdj = Vec<Vec<JoinEdge>>;
+
+#[stacksafe::stacksafe]
+fn estimate_leaf_rows(plan: &LogicalPlan, table_rows: &HashMap<String, f64>) -> f64 {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let base = table_rows
+                .get(&scan.table_name)
+                .copied()
+                .unwrap_or(goose_ir::stats::cardinality::DEFAULT_BASE_ROWS);
+            let mut rows = if scan.filters.is_empty() {
+                base
+            } else {
+                (base * 0.1).max(1.0)
+            };
+            if let Some(lim) = scan.limit {
+                rows = rows.min(lim as f64);
+            }
+            rows
+        }
+        LogicalPlan::Values { rows, .. } => rows.len() as f64,
+        LogicalPlan::Filter { input, .. } => (estimate_leaf_rows(input, table_rows) * 0.1).max(1.0),
+        LogicalPlan::Project { input, .. } | LogicalPlan::Sort { input, .. } => {
+            estimate_leaf_rows(input, table_rows)
+        }
+        LogicalPlan::Limit { input, fetch, .. } => {
+            let rows = estimate_leaf_rows(input, table_rows);
+            fetch.map_or(rows, |f| rows.min(f as f64))
+        }
+        LogicalPlan::Aggregate {
+            input, group_exprs, ..
+        } => {
+            if group_exprs.is_empty() {
+                1.0
+            } else {
+                (estimate_leaf_rows(input, table_rows) * 0.5).max(1.0)
+            }
+        }
+        LogicalPlan::Join { left, right, .. } => {
+            estimate_leaf_rows(left, table_rows).max(estimate_leaf_rows(right, table_rows))
+        }
+        LogicalPlan::Union { inputs, .. } => inputs
+            .iter()
+            .map(|p| estimate_leaf_rows(p, table_rows))
+            .sum(),
+        LogicalPlan::WithCtes { body, .. } => estimate_leaf_rows(body, table_rows),
+        _ => goose_ir::stats::cardinality::DEFAULT_BASE_ROWS,
+    }
+}
 
 fn flatten_cross_leaves(plan: &LogicalPlan, leaves: &mut Vec<LogicalPlan>) {
     if let LogicalPlan::Join {
@@ -327,38 +376,66 @@ impl Rewrite {
             }
         }
 
-        // Build adjacency list and verify the join graph is acyclic (a forest).
-        // When `edge_map` is empty (e.g. `leading_plain` is empty or only constrains single
-        // leaves), every leaf is its own isolated component reduced to `LIMIT 1`.
+        // Build adjacency list, verify each connected component is acyclic (a forest),
+        // and root each component at its largest estimated leaf so fact tables stay on
+        // the `LIMIT 1` probe spine rather than being materialized into right-side mark CTEs.
         let n = leaves.len();
+        let leaf_est: Vec<f64> = leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                let rows = estimate_leaf_rows(leaf, &self.table_rows);
+                if leaf_preds[i].is_empty() {
+                    rows
+                } else {
+                    (rows * 0.1).max(1.0)
+                }
+            })
+            .collect();
         let mut adj: JoinAdj = vec![Vec::new(); n];
         for ((u, v), pairs) in edge_map {
             let rev: Vec<(ColumnId, ColumnId)> = pairs.iter().map(|&(a, b)| (b, a)).collect();
             adj[u].push((v, pairs));
             adj[v].push((u, rev));
         }
-        let mut visited = vec![false; n];
+        let mut seen = vec![false; n];
         let mut roots = Vec::new();
         let mut children: JoinAdj = vec![Vec::new(); n];
         for start in 0..n {
-            if visited[start] {
+            if seen[start] {
                 continue;
             }
-            roots.push(start);
+            let mut component = Vec::new();
             let mut stack = vec![(start, usize::MAX)];
-            visited[start] = true;
+            seen[start] = true;
             while let Some((u, parent)) = stack.pop() {
+                component.push(u);
+                for (v, _) in &adj[u] {
+                    if *v == parent {
+                        continue;
+                    }
+                    if seen[*v] {
+                        // Cycle detected — fail closed to existing guarded_expr.
+                        return Ok(None);
+                    }
+                    seen[*v] = true;
+                    stack.push((*v, u));
+                }
+            }
+            let root = component
+                .iter()
+                .copied()
+                .max_by(|&a, &b| leaf_est[a].total_cmp(&leaf_est[b]).then_with(|| b.cmp(&a)))
+                .expect("non-empty connected component");
+            roots.push(root);
+            let mut orient_stack = vec![(root, usize::MAX)];
+            while let Some((u, parent)) = orient_stack.pop() {
                 for (v, pairs) in &adj[u] {
                     if *v == parent {
                         continue;
                     }
-                    if visited[*v] {
-                        // Cycle detected — fail closed to existing guarded_expr.
-                        return Ok(None);
-                    }
-                    visited[*v] = true;
                     children[u].push((*v, pairs.clone()));
-                    stack.push((*v, u));
+                    orient_stack.push((*v, u));
                 }
             }
         }
@@ -584,6 +661,172 @@ impl Rewrite {
         let Some(kind) = UncorrelatedConjunctKind::classify(target, original) else {
             return Ok(None);
         };
+
+        let mut all_scalars_infallible = matches!(kind, UncorrelatedConjunctKind::Scalar);
+        let mut scalar_count = 0usize;
+        if all_scalars_infallible {
+            target.any_expr(&mut |node| {
+                if let Expr::ScalarSubquery(sub) = node {
+                    scalar_count += 1;
+                    if !plan_is_infallible_subquery_mut(sub, filter_safe_ctes) {
+                        all_scalars_infallible = false;
+                        return true;
+                    }
+                }
+                false
+            });
+        }
+
+        if all_scalars_infallible && scalar_count >= 1 {
+            // Every scalar subquery in `target` is internally infallible: only >1 row can
+            // error. Keep `permission`'s helper CTEs scoped inside `permission` and evaluate
+            // each `LIMIT 2` subquery first so the common `COUNT(*) <= 1` path skips the
+            // outer join-tree existence check completely.
+            let saved_lifted = std::mem::take(&mut self.lifted_ctes);
+            let perm_opt =
+                self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?;
+            let perm_ctes = std::mem::replace(&mut self.lifted_ctes, saved_lifted);
+            let Some(mut permission) = perm_opt else {
+                return Ok(None);
+            };
+            if !perm_ctes.is_empty() {
+                permission = super::super::inline_cte::wrap_or_merge_ctes(permission, perm_ctes);
+            }
+
+            let mut prepared: Vec<(LogicalPlan, LogicalPlan, LogicalPlan)> =
+                Vec::with_capacity(scalar_count);
+            let mut placeholders: Vec<Field> = Vec::with_capacity(scalar_count);
+            let rewritten = transform_expr_up(target.clone(), &mut |mut node| {
+                let Expr::ScalarSubquery(sub) = &mut node else {
+                    return Ok(Transformed::no(node));
+                };
+                if sub.schema().len() != 1 {
+                    return Err(one_column_error());
+                }
+                let planned = self.plan_unshared(sub.take())?;
+                let mut sub2 = LogicalPlan::Limit {
+                    input: Box::new(planned),
+                    skip: 0,
+                    fetch: Some(2),
+                };
+                self.share_outer(&mut sub2);
+                let cnt_field = Field::new(self.fresh(), DataType::Int64, false)
+                    .with_id(goose_ir::next_column_id());
+                let cnt_agg = LogicalPlan::Aggregate {
+                    input: Box::new(sub2.clone()),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![count_star()],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                    schema: Schema::new(vec![cnt_field.clone()]),
+                };
+                let ok_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let sub_ok = LogicalPlan::Project {
+                    input: Box::new(wrap_filter(
+                        cnt_agg.clone(),
+                        vec![goose_ir::binary(
+                            col_ref(&cnt_field),
+                            BinaryOp::LtEq,
+                            lit(1_i64),
+                        )],
+                    )),
+                    exprs: vec![lit(true)],
+                    schema: Schema::new(vec![ok_field]),
+                };
+                let multi_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let sub_multi = LogicalPlan::Project {
+                    input: Box::new(wrap_filter(
+                        cnt_agg,
+                        vec![goose_ir::binary(
+                            col_ref(&cnt_field),
+                            BinaryOp::Gt,
+                            lit(1_i64),
+                        )],
+                    )),
+                    exprs: vec![lit(true)],
+                    schema: Schema::new(vec![multi_field]),
+                };
+                let out_orig = sub2.schema().field(0).clone();
+                let (sub2_proj, mut sub2_fields) =
+                    self.project_fresh_cols(sub2, std::slice::from_ref(&out_orig));
+                let out_field = sub2_fields.remove(0).with_nullable(true);
+                prepared.push((sub2_proj, sub_ok, sub_multi));
+                placeholders.push(out_field.clone());
+                Ok(Transformed::yes(col_ref(&out_field)))
+            })?
+            .data;
+
+            // If multiple infallible scalar subqueries appear in one conjunct, evaluate
+            // `permission` at most once (gated by whether ANY subquery returned >1 row) so
+            // `permission`'s local `WithCtes` is never duplicated.
+            let (shared_perm, mut single_perm) = if prepared.len() > 1 {
+                let any_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let any_multi = LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Union {
+                        inputs: prepared.iter().map(|(_, _, m)| m.clone()).collect(),
+                        schema: Schema::new(vec![any_field]),
+                    }),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                let mut gated = left_semi(permission, any_multi, Vec::new());
+                self.share_outer(&mut gated);
+                (Some(gated), None)
+            } else {
+                (None, Some(permission))
+            };
+
+            let mut base = wrap_filter(input.take(), leading_plain.to_vec());
+            for ((sub2_proj, sub_ok, sub_multi), out_field) in
+                prepared.into_iter().zip(placeholders)
+            {
+                let perm_source = match &shared_perm {
+                    Some(shared) => shared.clone(),
+                    None => single_perm.take().expect("single permission consumed once"),
+                };
+                let perm_gated = left_semi(perm_source, sub_multi, Vec::new());
+                let perm_field = Field::new(self.fresh(), DataType::Boolean, false)
+                    .with_id(goose_ir::next_column_id());
+                let effective_perm = LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Union {
+                        inputs: vec![sub_ok, perm_gated],
+                        schema: Schema::new(vec![perm_field.clone()]),
+                    }),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                let single = LogicalPlan::Join {
+                    left: Box::new(effective_perm),
+                    right: Box::new(sub2_proj),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                    condition: None,
+                    schema: Schema::new(vec![perm_field, out_field.clone()]),
+                };
+                let scalar_row = LogicalPlan::Project {
+                    input: Box::new(single),
+                    exprs: vec![col_ref(&out_field)],
+                    schema: Schema::new(vec![out_field.clone()]),
+                };
+                let mut merged_fields = base.schema().fields.into_vec();
+                merged_fields.push(out_field);
+                base = LogicalPlan::Join {
+                    left: Box::new(base.take()),
+                    right: Box::new(scalar_row),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                    condition: None,
+                    schema: Schema::new(merged_fields),
+                };
+            }
+            base = wrap_filter(base, vec![rewritten]);
+            for expr in rest[1..].iter().cloned() {
+                base = self.lift_filter_conjunct(base, expr)?;
+            }
+            self.changed = true;
+            return Ok(Some(restore(base, original.clone())));
+        }
 
         let Some(mut permission) =
             self.exists_not_false_join_tree(input, leading_plain, filter_safe_ctes)?

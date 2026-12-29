@@ -61,13 +61,16 @@ impl OptimizerRule for SubqueryDecorrelation {
         &self,
         plan: LogicalPlan,
         root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
         _memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         if !plan.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }) || is_subquery(e)) {
             return Ok((plan, false, Some(root_id)));
         }
         let mut rewrite = Rewrite::default();
+        if let Some(stats) = stats {
+            collect_table_rows(&plan, stats, &mut rewrite.table_rows);
+        }
         domain::reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
@@ -85,6 +88,27 @@ impl OptimizerRule for SubqueryDecorrelation {
     }
 }
 
+#[stacksafe::stacksafe]
+fn collect_table_rows(
+    plan: &LogicalPlan,
+    stats: &dyn goose_ir::StatisticsProvider,
+    out: &mut HashMap<String, f64>,
+) {
+    if let LogicalPlan::TableScan(scan) = plan
+        && !out.contains_key(&scan.table_name)
+        && let Some(rows) = stats
+            .table_stats(&scan.table_name)
+            .and_then(|t| t.num_rows)
+            .map(|n| n.costing_value() as f64)
+    {
+        out.insert(scan.table_name.clone(), rows);
+    }
+    plan.visit_direct_subqueries(&mut |sub| collect_table_rows(sub, stats, out));
+    for child in plan.children() {
+        collect_table_rows(child, stats, out);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Rewrite {
     next: usize,
@@ -92,6 +116,7 @@ pub(crate) struct Rewrite {
     reserved: HashSet<String>,
     pub(crate) lifted_ctes: Vec<CteDef>,
     pub(crate) cte_ids: HashSet<u64>,
+    pub(crate) table_rows: HashMap<String, f64>,
     safe_ctes: crate::algebra::Scope,
     domain_source: Option<LogicalPlan>,
     guarded_domain: bool,

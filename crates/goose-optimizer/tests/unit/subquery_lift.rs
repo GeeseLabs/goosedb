@@ -826,3 +826,161 @@ fn values_subquery_keys_keep_literal_representation() {
     assert!(!LiteralIdentity::needs_representation_identity(&integer));
     assert_eq!(key(&integer).literal_count(), 0);
 }
+
+#[test]
+fn infallible_scalar_subquery_guard_keeps_permission_ctes_scoped_and_roots_largest_leaf() {
+    use goose_ir::StatisticsProvider;
+    use goose_ir::TableStatistics;
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+
+    struct FactStats;
+    impl StatisticsProvider for FactStats {
+        fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+            let rows = match table {
+                "dim_a" => 100,
+                "fact_sales" => 10_000_000,
+                "dim_d" => 500,
+                _ => return None,
+            };
+            Some(TableStatistics {
+                num_rows: Some(Estimate::Exact {
+                    value: rows,
+                    source: Provenance::Catalog,
+                }),
+                total_byte_size: Some(rows * 32),
+            })
+        }
+    }
+
+    let a_k = Field::new("a_k", DataType::Int32, true).with_id(next_column_id());
+    let f_ak = Field::new("f_ak", DataType::Int32, true).with_id(next_column_id());
+    let f_dk = Field::new("f_dk", DataType::Int32, true).with_id(next_column_id());
+    let d_k = Field::new("d_k", DataType::Int32, true).with_id(next_column_id());
+    let d_seq = Field::new("d_seq", DataType::Int32, true).with_id(next_column_id());
+
+    let dim_a = LogicalPlan::TableScan(TableScanSpec::new("dim_a", Schema::new(vec![a_k.clone()])));
+    let fact = LogicalPlan::TableScan(TableScanSpec::new(
+        "fact_sales",
+        Schema::new(vec![f_ak.clone(), f_dk.clone()]),
+    ));
+    let dim_d = LogicalPlan::TableScan(TableScanSpec::new(
+        "dim_d",
+        Schema::new(vec![d_k.clone(), d_seq.clone()]),
+    ));
+
+    let cross_ab = LogicalPlan::Join {
+        left: Box::new(dim_a),
+        right: Box::new(fact),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+        schema: Schema::new(vec![a_k.clone(), f_ak.clone(), f_dk.clone()]),
+    };
+    let cross_all = LogicalPlan::Join {
+        left: Box::new(cross_ab),
+        right: Box::new(dim_d),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+        schema: Schema::new(vec![
+            a_k.clone(),
+            f_ak.clone(),
+            f_dk.clone(),
+            d_k.clone(),
+            d_seq.clone(),
+        ]),
+    };
+
+    // Case 1: Internally infallible `SELECT DISTINCT d_seq FROM dim_d` scalar subquery (`DS06`
+    // shape).
+    let sub_d_seq = Field::new("d_seq", DataType::Int32, true).with_id(next_column_id());
+    let sub_scan = LogicalPlan::TableScan(TableScanSpec::new(
+        "dim_d",
+        Schema::new(vec![sub_d_seq.clone()]),
+    ));
+    let distinct_sub = LogicalPlan::Aggregate {
+        input: Box::new(sub_scan),
+        group_exprs: vec![col_ref(&sub_d_seq)],
+        aggr_exprs: vec![],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![sub_d_seq.clone()]),
+    };
+    let ds06_pred = col_ref(&a_k)
+        .eq(col_ref(&f_ak))
+        .and(col_ref(&f_dk).eq(col_ref(&d_k)))
+        .and(col_ref(&d_seq).eq(Expr::ScalarSubquery(Box::new(distinct_sub))));
+    let ds06_plan = LogicalPlan::Filter {
+        input: Box::new(cross_all.clone()),
+        predicate: ds06_pred,
+    };
+    let opt = Optimizer::new();
+    let ds06_out = opt
+        .optimize_with_stats(ds06_plan, Some(&FactStats))
+        .unwrap();
+    // Top-level CTEs must NOT include `fact_sales` (the outer permission CTEs stay scoped
+    // inside the `LeftSemi(permission, sub_multi)` branch and are skipped when `COUNT(*) <= 1`).
+    if let LogicalPlan::WithCtes { ctes, .. } = &ds06_out {
+        for cte in ctes {
+            assert_eq!(
+                count_table_scans(&cte.plan, "fact_sales"),
+                0,
+                "top-level CTE {} must not materialize fact_sales: {ds06_out:#?}",
+                cte.id
+            );
+        }
+    }
+
+    // Case 2: Internally fallible `SELECT DISTINCT d_seq + 1 FROM dim_d` (`DS54` shape).
+    // Even though permission must be hoisted, largest-leaf rooting puts `fact_sales` on the
+    // `LIMIT 1` probe spine rather than materializing `fact_sales` as a child LeftMark CTE.
+    let sub_d_seq2 = Field::new("d_seq", DataType::Int32, true).with_id(next_column_id());
+    let sub_plus_field = Field::new("plus_one", DataType::Int32, true).with_id(next_column_id());
+    let sub_scan2 = LogicalPlan::TableScan(TableScanSpec::new(
+        "dim_d",
+        Schema::new(vec![sub_d_seq2.clone()]),
+    ));
+    let sub_proj = LogicalPlan::Project {
+        input: Box::new(sub_scan2),
+        exprs: vec![binary(col_ref(&sub_d_seq2), BinaryOp::Add, lit(1i32))],
+        schema: Schema::new(vec![sub_plus_field.clone()]),
+    };
+    let fallible_distinct_sub = LogicalPlan::Aggregate {
+        input: Box::new(sub_proj),
+        group_exprs: vec![col_ref(&sub_plus_field)],
+        aggr_exprs: vec![],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![sub_plus_field]),
+    };
+    let ds54_pred = col_ref(&a_k)
+        .eq(col_ref(&f_ak))
+        .and(col_ref(&f_dk).eq(col_ref(&d_k)))
+        .and(col_ref(&d_seq).eq(Expr::ScalarSubquery(Box::new(fallible_distinct_sub))));
+    let ds54_plan = LogicalPlan::Filter {
+        input: Box::new(cross_all),
+        predicate: ds54_pred,
+    };
+    let ds54_out = opt
+        .optimize_with_stats(ds54_plan, Some(&FactStats))
+        .unwrap();
+    let mut fact_in_left_mark_build = false;
+    fn check_left_mark_build(plan: &LogicalPlan, hit: &mut bool) {
+        if let LogicalPlan::Join {
+            right,
+            kind: JoinKind::Regular(JoinType::LeftMark),
+            ..
+        } = plan
+            && count_table_scans(right, "fact_sales") > 0
+        {
+            *hit = true;
+        }
+        for child in plan.children() {
+            check_left_mark_build(child, hit);
+        }
+    }
+    check_left_mark_build(&ds54_out, &mut fact_in_left_mark_build);
+    assert!(
+        !fact_in_left_mark_build,
+        "largest-leaf root selection must never place fact_sales on a LeftMark build side: {ds54_out:#?}"
+    );
+}
