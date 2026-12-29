@@ -138,6 +138,15 @@ impl SqlDiagnostic {
     }
 }
 
+pub(crate) fn is_sql_syntax_error(message: &str) -> bool {
+    message.starts_with("SQL parse error")
+        || message.starts_with("Expected a SQL statement")
+        || message.starts_with("Unterminated ")
+        || message.starts_with("Invalid or unterminated escape string")
+        || message.starts_with("Expected hexadecimal digits")
+        || message.starts_with("Invalid SQL token")
+        || message.starts_with("Invalid numeric literal")
+}
 pub(crate) fn classify_agent_error(
     code: ErrorCode,
     message: &str,
@@ -158,9 +167,7 @@ pub(crate) fn classify_agent_error(
     }
     match code {
         ErrorCode::InvalidSql => {
-            if message.starts_with("SQL parse error")
-                || message.starts_with("Expected a SQL statement")
-            {
+            if is_sql_syntax_error(message) {
                 let hint = if has_location {
                     "Check SQL syntax near the reported line and column."
                 } else {
@@ -188,6 +195,22 @@ pub(crate) fn classify_agent_error(
                     "file_not_found",
                     Some(
                         "Verify the file path exists, is readable, and is wrapped in single quotes (e.g. SELECT * FROM 'path/to/file.parquet').",
+                    ),
+                )
+            } else if (message.contains("Worker '") && message.contains("is not registered"))
+                || message.contains("Unknown worker")
+            {
+                (
+                    "table_not_found",
+                    Some(
+                        "Run 'goose worker list' to inspect registered workers on the coordinator.",
+                    ),
+                )
+            } else if message.contains("Unknown job") || message.contains("Job '") {
+                (
+                    "table_not_found",
+                    Some(
+                        "Run 'goose job list' to inspect jobs on the coordinator, or verify the job ID and --connect (-C) target.",
                     ),
                 )
             } else {
@@ -224,7 +247,17 @@ pub(crate) fn classify_agent_error(
             Some("Cast intermediate values to a wider numeric type (such as BIGINT or DOUBLE)."),
         ),
         ErrorCode::AuthRequired | ErrorCode::AccessDenied => {
-            if message.starts_with("Missing workspace environment variable")
+            if message.contains("ownership conflict")
+                || message.contains("goose.managed_by")
+                || message.contains("does not match write origin")
+            {
+                (
+                    code.as_str(),
+                    Some(
+                        "Pass --write-origin managed:<owner> for the table's recorded manager, or --write-origin override for an explicit operator override.",
+                    ),
+                )
+            } else if message.starts_with("Missing workspace environment variable")
                 || message.starts_with("Cannot read workspace credential file")
             {
                 (
@@ -285,7 +318,8 @@ pub fn format_agent_error(err: &crate::error::CliError) -> String {
     let (line, column, raw_message) = err.agent_location();
     let redacted = goose_io::redact_uri_in_text(raw_message);
     let clean_message = redacted.lines().next().unwrap_or(&redacted).trim();
-    let (code, hint) = classify_agent_error(err.code, clean_message, line.is_some());
+    let (code, classified_hint) = classify_agent_error(err.code, clean_message, line.is_some());
+    let hint = err.remote_hint().or(classified_hint);
     json!({
         "error": {
             "code": code,
@@ -307,9 +341,9 @@ const GENERIC_INVALID_SQL_HINT: &str =
 const GENERIC_INVALID_REQUEST_HINT: &str =
     "Verify the command-line arguments, configuration values, or request parameters.";
 
-const SCAN_BUDGET_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile.";
+const SCAN_BUDGET_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile.";
 
-const READ_ONLY_HINT: &str = "The target is read-only, so credentials will not help. Remove `read_only = true` from the catalog or table in Goosefile.toml, select a writable --profile, or drop --read-only / GOOSE_READ_ONLY.";
+const READ_ONLY_HINT: &str = "The target is read-only, so credentials will not help. Set read_only = false on the catalog in Goosefile.toml, or check table read_only settings, select a writable --profile, or drop --read-only / GOOSE_READ_ONLY.";
 
 const SESSION_READ_ONLY_HINT: &str = "This session is read-only. An automatically discovered Goosefile opens read-only until you pass -w <Goosefile> after review; --read-only, GOOSE_READ_ONLY and read-only profiles also disable writes.";
 
@@ -340,12 +374,14 @@ pub fn format_human_error(err: &crate::error::CliError) -> String {
     let first_line = raw_message.lines().next().unwrap_or(raw_message).trim();
     let (code, _) = classify_agent_error(err.code, first_line, line.is_some());
     let hint = err
-        .hint()
-        .filter(|hint| {
-            !matches!(
-                *hint,
-                GENERIC_INVALID_SQL_HINT | GENERIC_INVALID_REQUEST_HINT
-            )
+        .remote_hint()
+        .or_else(|| {
+            err.hint().filter(|hint| {
+                !matches!(
+                    *hint,
+                    GENERIC_INVALID_SQL_HINT | GENERIC_INVALID_REQUEST_HINT
+                )
+            })
         })
         .filter(|_| !err.message.to_ascii_lowercase().contains("hint:"));
     let mut text = format!("error [{code}]: {}", err.message.trim_end());

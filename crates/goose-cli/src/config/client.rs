@@ -285,12 +285,13 @@ pub(crate) fn resolve_admin_coordinator_target(
 pub(crate) fn resolve_workspace_only(
     files: &crate::cli::ConfigFiles,
     workspace: Option<String>,
+    no_workspace: bool,
 ) -> exn::Result<(Option<String>, bool), CliError> {
     let settings = Settings::load(files, false)?;
     let configured = settings.file.client.workspace.clone();
     let explicit =
         workspace.is_some() || non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some();
-    let location = crate::workspace::location(workspace, configured, true)?;
+    let location = crate::workspace::location(workspace, configured, !no_workspace)?;
     Ok((location, explicit))
 }
 

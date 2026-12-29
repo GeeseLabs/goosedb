@@ -138,7 +138,7 @@ fn online(
     posture: TrustPosture,
 ) -> exn::Result<(), CliError> {
     spec.validate_all_auth(posture.clone())
-        .map_err(CliError::from_io)?;
+        .map_err(crate::workspace::from_workspace_io)?;
     let mut remote_targets = std::collections::BTreeSet::new();
     for catalog in spec.catalogs.values() {
         if let Some((endpoint, auth)) = catalog.remote_target() {
@@ -358,7 +358,7 @@ fn explain_workspace_error(message: &str) -> String {
         return message.to_owned();
     }
     format!(
-        "{message}\n  hint: valid catalog `type` values are \"cas\", \"iceberg\", \"iceberg_rest\", \"directory\", \"sample\" and \"remote\"; omit `type` to mount a local directory or .goose file"
+        "{message}\n  hint: valid catalog `type` values are \"cas\", \"iceberg\", \"iceberg_rest\", \"directory\", \"sample\" and \"remote\"; omit `type` to mount a local directory"
     )
 }
 
@@ -386,7 +386,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
         Tools::Diff { old, new, profile } => {
             let read = |path: &PathBuf| {
                 workspace::load_from_path(path, profile.as_deref(), TrustPosture::TrustedHost)
-                    .map_err(CliError::from_io)
+                    .map_err(crate::workspace::from_workspace_io)
             };
             Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
         }
@@ -405,7 +405,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             let path = match explicit {
                 Some(p) => p.clone(),
                 None => workspace::discover_in_dir(".")
-                    .map_err(CliError::from_io)?
+                    .map_err(crate::workspace::from_workspace_io)?
                     .ok_or_else(|| CliError::invalid_arg("No Goosefile found"))?,
             };
             let posture = match opts.posture {
@@ -418,7 +418,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             if show_spec {
                 let (mut loaded, sources) =
                     workspace::load_with_sources(&path, profile, posture.clone())
-                        .map_err(CliError::from_io)?;
+                        .map_err(crate::workspace::from_workspace_io)?;
                 if *probe {
                     online(
                         &mut loaded.spec,
@@ -441,7 +441,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                     }
                     CheckFormat::Text | CheckFormat::Toml => {
                         let mut text = workspace::to_string(&spec, WorkspaceFormat::Toml)
-                            .map_err(CliError::from_io)?;
+                            .map_err(crate::workspace::from_workspace_io)?;
                         text.push_str("\n# Field sources\n");
                         for (key, source) in sources {
                             text.push_str(&format!("# {key:?} <- {source:?}\n"));
@@ -452,7 +452,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             }
 
             let mut spec = workspace::load_from_path(&path, profile, posture.clone())
-                .map_err(CliError::from_io)?
+                .map_err(crate::workspace::from_workspace_io)?
                 .spec;
             let requires_trust = !spec.auth.is_empty()
                 || spec
@@ -463,7 +463,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             if *probe {
                 online(&mut spec, files, explicit.map(PathBuf::as_path), posture)?;
             }
-            let note = requires_trust.then(|| {
+            let note = (explicit.is_none() && requires_trust).then(|| {
                 format!(
                     "Auto-discovery treats projects as untrusted and read-only. After review, use -w {} to allow writes or authentication.",
                     path.strip_prefix(".").unwrap_or(&path).display()
@@ -489,7 +489,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
     }
 }
 
-pub(crate) fn run(args: &Tools) -> i32 {
+pub(crate) fn run(args: &Tools, json_errors: bool) -> i32 {
     let (output, status) = match execute(args) {
         Ok(text) => (text, 0),
         Err(e) => {
@@ -516,11 +516,14 @@ pub(crate) fn run(args: &Tools) -> i32 {
                     1,
                 )
             } else {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "{}",
-                    explain_workspace_error(&e.message)
-                );
+                let mut err = (*e).clone();
+                err.message = explain_workspace_error(&err.message);
+                let formatted = if json_errors {
+                    crate::diagnostic::format_agent_error(&err)
+                } else {
+                    crate::diagnostic::format_human_error(&err)
+                };
+                let _ = writeln!(io::stderr().lock(), "{formatted}");
                 return 1;
             }
         }

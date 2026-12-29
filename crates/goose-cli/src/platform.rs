@@ -79,18 +79,18 @@ pub(crate) fn default_threads() -> usize {
     goose_ir::GlobalContext::current().available_parallelism()
 }
 
-pub(crate) fn resolve_threads(
-    cli: Option<usize>,
-    toml: Option<usize>,
-) -> exn::Result<usize, CliError> {
+pub fn resolve_threads(cli: Option<usize>, toml: Option<usize>) -> exn::Result<usize, CliError> {
     resolve_optional_threads(cli, toml).map(|n| n.unwrap_or_else(default_threads))
 }
 
-pub(crate) fn resolve_optional_threads(
+pub fn resolve_optional_threads(
     cli: Option<usize>,
     toml: Option<usize>,
 ) -> exn::Result<Option<usize>, CliError> {
-    Ok(resolve_usize(cli, "GOOSE_THREADS", toml)?.map(|n| n.max(1)))
+    match resolve_usize(cli, "GOOSE_THREADS", toml)? {
+        Some(0) => exn::bail!(CliError::invalid_arg("thread count must be at least 1")),
+        other => Ok(other),
+    }
 }
 
 pub(crate) fn detect_memory_capacity_bytes() -> Option<usize> {

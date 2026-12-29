@@ -1338,3 +1338,35 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
         "{recovered}"
     );
 }
+
+#[test]
+fn resolve_threads_rejects_zero_across_cli_env_and_toml() {
+    let clean = goose_ir::GlobalContext::isolated().build();
+    {
+        let _guard = clean.enter();
+        for (cli, toml) in [(Some(0), None), (Some(0), Some(4)), (None, Some(0))] {
+            let err = api::platform::resolve_optional_threads(cli, toml).unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
+            assert_eq!(err.message, "thread count must be at least 1");
+            let err2 = api::platform::resolve_threads(cli, toml).unwrap_err();
+            assert_eq!(err2.code, goose_ir::ErrorCode::InvalidRequest);
+            assert_eq!(err2.message, "thread count must be at least 1");
+        }
+        assert_eq!(
+            api::platform::resolve_optional_threads(Some(1), None).unwrap(),
+            Some(1)
+        );
+    }
+
+    let zero_env = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_THREADS", "0")
+        .build();
+    {
+        let _guard = zero_env.enter();
+        let err = api::platform::resolve_threads(None, Some(4)).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
+        assert_eq!(err.message, "thread count must be at least 1");
+        // Explicit valid `--threads 2` on the command line overrides `GOOSE_THREADS=0`.
+        assert_eq!(api::platform::resolve_threads(Some(2), None).unwrap(), 2);
+    }
+}

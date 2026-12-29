@@ -742,3 +742,698 @@ finally:
         String::from_utf8_lossy(&py_out.stderr)
     );
 }
+
+#[test]
+fn pass7_copy_no_workspace_write_origin_inspect_filtering_log_purity_and_diagnostics() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let outside = CliFixture::new();
+
+    // --- A. Pure local file/stdin/stdout `goose copy` + `--no-workspace` across
+    // `copy`/`inspect`/`diff` ---
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("raw_a.csv"), "id,val\n1,10\n2,20\n").unwrap();
+    fs::write(root.join("raw_b.csv"), "id,val\n1,10\n2,99\n").unwrap();
+    // Auto-discovered `./Goosefile.toml` with untrusted `[auth.s3]` (`aws_chain`) AND writable
+    // catalog (which fails if loaded under auto-discovery unless ignored or bypassed).
+    fs::write(
+        root.join("Goosefile.toml"),
+        r#"
+[defaults]
+read_only = true
+
+[auth.cloud]
+type = "aws_chain"
+
+[catalogs.lake]
+type = "directory"
+uri = "./data"
+read_only = false
+"#,
+    )
+    .unwrap();
+
+    // 1. Pure file->file (inside and outside CWD), stdin->file, and stdin->stdout succeed WITHOUT
+    //    `-w` or `--no-workspace` despite the untrusted `./Goosefile.toml` in CWD!
+    let out_inside = root.join("pure_inside.parquet");
+    let out_outside = outside.0.join("pure_outside.parquet");
+    for dst in [&out_inside, &out_outside] {
+        let cp = goose(root)
+            .args(["copy", "raw_a.csv", dst.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            cp.status.success(),
+            "pure file copy to {} failed:\n{}",
+            dst.display(),
+            String::from_utf8_lossy(&cp.stderr)
+        );
+        assert!(dst.is_file());
+    }
+    let _ = pipe(
+        goose(root),
+        &["copy", "-", "from_stdin.parquet"],
+        "id,val\n7,70\n",
+    );
+    assert!(root.join("from_stdin.parquet").is_file());
+
+    let stdin_to_stdout = pipe(
+        goose(root),
+        &["copy", "-", "-", "--to-format", "jsonl"],
+        "id,val\n9,90\n",
+    );
+    assert_eq!(stdin_to_stdout.trim(), r#"{"id":9,"val":90}"#);
+
+    // Copying into a workspace catalog table WITHOUT `-w` still enforces untrusted Goosefile fence.
+    let untrusted_tbl = goose(root)
+        .args(["copy", "raw_a.csv", "lake.blocked_tbl"])
+        .output()
+        .unwrap();
+    assert!(!untrusted_tbl.status.success());
+
+    // 2. `--no-workspace` is accepted and disables `./Goosefile.toml` discovery on `copy`,
+    //    `inspect`, and `diff` (including `--show-sql`).
+    let cp_nw = goose(root)
+        .args(["copy", "--no-workspace", "raw_a.csv", "nw_out.jsonl"])
+        .output()
+        .unwrap();
+    assert!(
+        cp_nw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cp_nw.stderr)
+    );
+    let insp_nw = goose(root)
+        .args(["inspect", "--no-workspace", "--format", "json", "raw_a.csv"])
+        .output()
+        .unwrap();
+    assert!(
+        insp_nw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&insp_nw.stderr)
+    );
+    let diff_nw = goose(root)
+        .args([
+            "diff",
+            "--no-workspace",
+            "--key",
+            "id",
+            "--format",
+            "json",
+            "raw_a.csv",
+            "raw_b.csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_nw.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&diff_nw.stderr)
+    );
+    let diff_sql_nw = goose(root)
+        .args([
+            "diff",
+            "--no-workspace",
+            "--show-sql",
+            "raw_a.csv",
+            "raw_b.csv",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_sql_nw.status.success());
+
+    // --- B. Local & remote `--write-origin`, `--idempotency-key`, `goose.managed_by`, & inspect
+    // dir SSOT ---
+    let cas_root = root.join("cas_wh");
+    fs::create_dir_all(&cas_root).unwrap();
+    let cas_ws = root.join("CasGoosefile.toml");
+    fs::write(
+        &cas_ws,
+        format!(
+            "[defaults]\ncatalog = \"cas_lake\"\n\n[catalogs.cas_lake]\ntype = \"cas\"\nuri = {:?}\nread_only = false\n",
+            cas_root.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1. Local `goose sql --write-origin managed:gooseflow` stamps `goose.managed_by`.
+    let create_managed = goose(root)
+        .args([
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--write-origin",
+            "managed:gooseflow",
+            "-c",
+            "CREATE TABLE cas_lake.core.kpi AS SELECT 1 AS id, 10 AS val",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        create_managed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create_managed.stderr)
+    );
+
+    // Ad-hoc local `goose sql` AND ad-hoc/mismatched `goose copy` fail with `access_denied` and
+    // `--write-origin managed:<owner>` / `--write-origin override` hint (NEVER `--token`!).
+    for bad_args in [
+        vec![
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "-c",
+            "INSERT INTO cas_lake.core.kpi VALUES (2, 20)",
+        ],
+        vec![
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.kpi",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--append",
+        ],
+        vec![
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.kpi",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--append",
+            "--write-origin",
+            "managed:other_owner",
+        ],
+    ] {
+        let denied = goose(root).args(&bad_args).output().unwrap();
+        assert!(
+            !denied.status.success(),
+            "expected failure for {bad_args:?}"
+        );
+        let stderr = String::from_utf8(denied.stderr).unwrap();
+        assert!(
+            stderr.contains("error [access_denied]:")
+                && stderr.contains("--write-origin managed:<owner>")
+                && stderr.contains("--write-origin override")
+                && !stderr.contains("--token"),
+            "args={bad_args:?} stderr:\n{stderr}"
+        );
+    }
+    let denied_agent = goose(root)
+        .args([
+            "--agent",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "-c",
+            "INSERT INTO cas_lake.core.kpi VALUES (2, 20)",
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied_agent.status.success());
+    let denied_json: Value = serde_json::from_slice(&denied_agent.stderr).unwrap();
+    assert_eq!(denied_json["error"]["code"], "access_denied");
+    assert!(
+        denied_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--write-origin managed:<owner>"),
+        "{denied_json}"
+    );
+
+    // Matching `--write-origin managed:gooseflow` and `--write-origin override` on local `goose
+    // copy` succeed!
+    let copy_managed = goose(root)
+        .args([
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.kpi",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--append",
+            "--write-origin",
+            "managed:gooseflow",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        copy_managed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy_managed.stderr)
+    );
+    let copy_override = goose(root)
+        .args([
+            "copy",
+            "raw_b.csv",
+            "cas_lake.core.kpi",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--overwrite",
+            "--write-origin",
+            "override",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        copy_override.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy_override.stderr)
+    );
+
+    // Local `--idempotency-key` without `-C` and empty `--idempotency-key` fail cleanly on both
+    // `sql` and `copy`.
+    for idem_args in [
+        &[
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--idempotency-key",
+            "k1",
+            "-c",
+            "SELECT 1",
+        ][..],
+        &[
+            "copy",
+            "raw_a.csv",
+            "out_idem.parquet",
+            "--idempotency-key",
+            "k1",
+        ][..],
+        &[
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.kpi",
+            "-w",
+            cas_ws.to_str().unwrap(),
+            "--append",
+            "--idempotency-key",
+            "k1",
+        ][..],
+        &[
+            "copy",
+            "raw_a.csv",
+            "out_idem.parquet",
+            "--idempotency-key",
+            "   ",
+        ][..],
+    ] {
+        let idem_err = goose(root).args(idem_args).output().unwrap();
+        assert!(!idem_err.status.success(), "{idem_args:?}");
+        assert!(
+            String::from_utf8_lossy(&idem_err.stderr).contains("error [invalid_request]:"),
+            "{}",
+            String::from_utf8_lossy(&idem_err.stderr)
+        );
+    }
+
+    // 2. `goose inspect <cas_wh>`: skips `_catalog/`, `_gooseflow/`, `.hidden/`, `target/`,
+    //    `node_modules/`!
+    fs::create_dir_all(cas_root.join("_gooseflow/runs")).unwrap();
+    fs::write(
+        cas_root.join("_gooseflow/runs/state.json"),
+        r#"{"internal":true}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(cas_root.join(".hidden")).unwrap();
+    fs::write(cas_root.join(".hidden/secret.csv"), "a\n1\n").unwrap();
+    fs::create_dir_all(cas_root.join("target")).unwrap();
+    fs::write(cas_root.join("target/build.json"), r#"{"artifact":1}"#).unwrap();
+    fs::create_dir_all(cas_root.join("node_modules/pkg")).unwrap();
+    fs::write(
+        cas_root.join("node_modules/pkg/package.json"),
+        r#"{"name":"x"}"#,
+    )
+    .unwrap();
+    fs::write(cas_root.join("user_export.csv"), "k,v\nx,1\n").unwrap();
+    assert!(
+        cas_root.join("_catalog").is_dir(),
+        "CAS catalog must have created _catalog/ with JSON pointer files"
+    );
+
+    let inspect_cas_dir = goose(root)
+        .args([
+            "inspect",
+            "--no-workspace",
+            "--format",
+            "json",
+            cas_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inspect_cas_dir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_cas_dir.stderr)
+    );
+    let inspect_doc: Value = serde_json::from_slice(&inspect_cas_dir.stdout).unwrap();
+    let rel_names: Vec<&str> = inspect_doc["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        rel_names.iter().any(|n| n.ends_with("user_export.csv")),
+        "{rel_names:?}"
+    );
+    for forbidden in [
+        "_catalog",
+        "_gooseflow",
+        ".hidden",
+        "target",
+        "node_modules",
+    ] {
+        assert!(
+            !rel_names.iter().any(|n| n.contains(forbidden)),
+            "inspect leaked skipped directory `{forbidden}` in {rel_names:?}"
+        );
+    }
+
+    // 3. Remote `-C` `goose copy` with `--write-origin` and `--idempotency-key` + control-plane 404
+    //    hints!
+    let (_cas_srv, cas_url) = start_server(
+        goose(root),
+        &["-w", cas_ws.to_str().unwrap(), "--allow-local-paths"],
+    );
+    let remote_create = goose(root)
+        .args([
+            "-C",
+            &cas_url,
+            "--write-origin",
+            "managed:pipeline_x",
+            "-c",
+            "CREATE TABLE cas_lake.core.remote_fenced AS SELECT 100 AS id, 1000 AS val",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        remote_create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote_create.stderr)
+    );
+    let remote_denied = goose(root)
+        .args([
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.remote_fenced",
+            "-C",
+            &cas_url,
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(!remote_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&remote_denied.stderr).contains("--write-origin managed:<owner>"),
+        "{}",
+        String::from_utf8_lossy(&remote_denied.stderr)
+    );
+
+    // Remote upload `goose copy` with `--write-origin` succeeds, and repeating a remote table
+    // `goose copy` twice with the same `--idempotency-key` deduplicates onto the original job!
+    let remote_upload_ok = goose(root)
+        .args([
+            "copy",
+            "raw_a.csv",
+            "cas_lake.core.remote_fenced",
+            "-C",
+            &cas_url,
+            "--append",
+            "--write-origin",
+            "managed:pipeline_x",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        remote_upload_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote_upload_ok.stderr)
+    );
+    let seed_remote_src = goose(root)
+        .args([
+            "-C",
+            &cas_url,
+            "-c",
+            "CREATE TABLE cas_lake.core.remote_batch AS SELECT 300 AS id, 3000 AS val",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        seed_remote_src.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_remote_src.stderr)
+    );
+    for _ in 0..2 {
+        let remote_idem = goose(root)
+            .args([
+                "copy",
+                "cas_lake.core.remote_batch",
+                "cas_lake.core.remote_fenced",
+                "-C",
+                &cas_url,
+                "--append",
+                "--write-origin",
+                "managed:pipeline_x",
+                "--idempotency-key",
+                "copy-remote-idem-key-1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            remote_idem.status.success(),
+            "{}",
+            String::from_utf8_lossy(&remote_idem.stderr)
+        );
+    }
+    let count_out = goose(root)
+        .args([
+            "-C",
+            &cas_url,
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT COUNT(*) AS n FROM cas_lake.core.remote_fenced",
+        ])
+        .output()
+        .unwrap();
+    assert!(count_out.status.success());
+    assert_eq!(
+        String::from_utf8(count_out.stdout).unwrap().trim(),
+        r#"{"n":4}"#,
+        "1 initial + 2 uploaded + 1 idempotent remote batch (not 2!) = 4 rows"
+    );
+
+    // Control-plane worker & job 404 errors must guide to `goose worker list` / `goose job list`,
+    // NEVER `SHOW TABLES`.
+    let worker_404 = goose(root)
+        .args(["worker", "drain", "ghost-worker", "-C", &cas_url])
+        .output()
+        .unwrap();
+    assert!(!worker_404.status.success());
+    let w404_err = String::from_utf8(worker_404.stderr).unwrap();
+    assert!(
+        w404_err.contains("worker") && !w404_err.contains("SHOW TABLES"),
+        "{w404_err}"
+    );
+    let job_404 = goose(root)
+        .args(["job", "show", "job_does_not_exist_999", "-C", &cas_url])
+        .output()
+        .unwrap();
+    assert!(!job_404.status.success());
+    let j404_err = String::from_utf8(job_404.stderr).unwrap();
+    assert!(
+        j404_err.contains("job") && !j404_err.contains("SHOW TABLES"),
+        "{j404_err}"
+    );
+    let job_404_agent = goose(root)
+        .args([
+            "job",
+            "--agent",
+            "show",
+            "job_does_not_exist_999",
+            "-C",
+            &cas_url,
+        ])
+        .output()
+        .unwrap();
+    assert!(!job_404_agent.status.success());
+    let j404_json: Value = serde_json::from_slice(&job_404_agent.stderr).unwrap();
+    assert!(
+        !j404_json["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SHOW TABLES"),
+        "{j404_json}"
+    );
+
+    // --- C. Structured JSON log purity (`raise_file_limit`), `GOOSE_LOG_LEVEL` `CliError`,
+    // `workspace check`, & `--threads 0` ---
+    // 1. `goose serve --log-format json --log-level error` never leaks raw `File descriptor
+    //    limit:`.
+    {
+        use std::io::BufRead;
+        let mut srv = goose(root)
+            .args([
+                "serve",
+                "--http",
+                "127.0.0.1:0",
+                "--token",
+                "tok-json-purity",
+                "--log-format",
+                "json",
+                "--log-level",
+                "error",
+                "--drain-timeout-secs",
+                "2",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = srv.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let collector = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            let mut notified = false;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if !notified && line.contains("Console & HTTP API :") {
+                    notified = true;
+                    let _ = tx.send(());
+                }
+                lines.push(line);
+            }
+            lines
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(srv.id() as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        let _ = srv.kill();
+        let _ = srv.wait();
+        let lines = collector.join().unwrap();
+        assert!(
+            !lines.iter().any(|l| l.contains("File descriptor limit:")),
+            "raw File descriptor limit leaked under --log-level error: {lines:?}"
+        );
+    }
+
+    // 2. Invalid `GOOSE_LOG_LEVEL` formats through `CliError` in both human and JSON modes.
+    let bad_log_human = goose(root)
+        .env("GOOSE_LOG_LEVEL", "verbose")
+        .args(["--no-workspace", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!bad_log_human.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_log_human.stderr)
+            .starts_with("error [invalid_request]: Invalid GOOSE_LOG_LEVEL="),
+        "{}",
+        String::from_utf8_lossy(&bad_log_human.stderr)
+    );
+    let bad_log_agent = goose(root)
+        .env("GOOSE_LOG_LEVEL", "verbose")
+        .args(["--agent", "--no-workspace", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!bad_log_agent.status.success());
+    let bad_log_json: Value = serde_json::from_slice(&bad_log_agent.stderr).unwrap();
+    assert_eq!(bad_log_json["error"]["code"], "invalid_request");
+
+    // 3. `goose workspace check`: auto-discovery prints `-w` trust note, explicit `-w` or `FILE`
+    //    suppresses it, errors use `error [invalid_request]: ...`, and `.goose` catalog hints are
+    //    gone.
+    let check_ws = root.join("Goosefile.toml");
+    fs::write(
+        &check_ws,
+        "[catalogs.lake]\ntype = \"directory\"\nuri = \"./data\"\nread_only = false\n",
+    )
+    .unwrap();
+    let auto_chk = goose(root).args(["workspace", "check"]).output().unwrap();
+    assert!(auto_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&auto_chk.stdout)
+            .contains("Auto-discovery treats projects as untrusted"),
+        "{}",
+        String::from_utf8_lossy(&auto_chk.stdout)
+    );
+    for explicit_args in [
+        &["workspace", "check", "-w", "Goosefile.toml"][..],
+        &["workspace", "check", "Goosefile.toml"][..],
+    ] {
+        let exp_chk = goose(root).args(explicit_args).output().unwrap();
+        assert!(exp_chk.status.success());
+        assert!(
+            !String::from_utf8_lossy(&exp_chk.stdout).contains("Auto-discovery"),
+            "explicit {explicit_args:?} must not print auto-discovery note:\n{}",
+            String::from_utf8_lossy(&exp_chk.stdout)
+        );
+    }
+    let exp_json_chk = goose(root)
+        .args([
+            "workspace",
+            "check",
+            "--format",
+            "json",
+            "-w",
+            "Goosefile.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_json_chk.status.success());
+    let exp_json_doc: Value = serde_json::from_slice(&exp_json_chk.stdout).unwrap();
+    assert!(exp_json_doc["note"].is_null(), "{exp_json_doc}");
+
+    let bad_type_ws = root.join("bad_type.toml");
+    fs::write(
+        &bad_type_ws,
+        "[catalogs.lake]\ntype = \"bogus\"\nuri = \"./data\"\n",
+    )
+    .unwrap();
+    let bad_ws_out = goose(root)
+        .args(["workspace", "check", bad_type_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_ws_out.status.success());
+    let bad_ws_err = String::from_utf8(bad_ws_out.stderr).unwrap();
+    assert!(
+        bad_ws_err.starts_with("error [invalid_request]:") && !bad_ws_err.contains(".goose"),
+        "{bad_ws_err}"
+    );
+
+    let sql_help = goose(root).args(["sql", "--help"]).output().unwrap();
+    let sql_help_txt = String::from_utf8(sql_help.stdout).unwrap();
+    let catalog_help_line = sql_help_txt
+        .lines()
+        .find(|l| l.contains("--catalog"))
+        .unwrap_or_default();
+    assert!(
+        !sql_help_txt.contains("Use a local .goose file"),
+        "{catalog_help_line}\n{sql_help_txt}"
+    );
+
+    // 4. `--threads 0` and `GOOSE_THREADS=0` fail with `[invalid_request]: thread count must be at
+    //    least 1`.
+    let zero_flag = goose(root)
+        .args(["--no-workspace", "--threads", "0", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!zero_flag.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_flag.stderr)
+            .contains("error [invalid_request]: thread count must be at least 1"),
+        "{}",
+        String::from_utf8_lossy(&zero_flag.stderr)
+    );
+    let zero_env_agent = goose(root)
+        .env("GOOSE_THREADS", "0")
+        .args(["--agent", "--no-workspace", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!zero_env_agent.status.success());
+    let zero_env_json: Value = serde_json::from_slice(&zero_env_agent.stderr).unwrap();
+    assert_eq!(zero_env_json["error"]["code"], "invalid_request");
+    assert_eq!(
+        zero_env_json["error"]["message"],
+        "thread count must be at least 1"
+    );
+}

@@ -518,7 +518,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
         sec("DOT-COMMANDS & SAMPLES"),
         row(
             ".connect [target]",
-            "Switch to `local`, local .goose/dir, or HTTP coordinator",
+            "Switch to `local`, local directory, or HTTP coordinator",
         ),
         row(
             ".use / .tables",

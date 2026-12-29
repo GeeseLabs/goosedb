@@ -347,6 +347,18 @@ pub fn parse_http_error(
     }
     if let Some(body) = parsed.as_ref() {
         err = err.with_remote_location(body).with_remote_detail(body);
+        if status.as_u16() == 404
+            && (snippet.contains("Worker '")
+                || snippet.contains("Unknown worker")
+                || snippet.contains("Unknown job")
+                || snippet.contains("Job '"))
+            && let Some(hint) = body["error"]["hint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && *h != "Check the resource path or identifier.")
+        {
+            err = err.with_remote_hint(hint);
+        }
     }
     err
 }

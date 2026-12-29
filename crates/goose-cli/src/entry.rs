@@ -74,8 +74,8 @@ fn raise_file_limit() {
     };
     // SAFETY: limit points to writable storage of the required type.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        eprintln!(
-            "Warning: cannot read file descriptor limit: {}",
+        log::warn!(
+            "cannot read file descriptor limit: {}",
             std::io::Error::last_os_error()
         );
         return;
@@ -97,8 +97,8 @@ fn raise_file_limit() {
             )
         };
         if rc != 0 || maximum <= 0 {
-            eprintln!(
-                "Warning: could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}"
+            log::warn!(
+                "could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}"
             );
             return;
         }
@@ -116,18 +116,34 @@ fn raise_file_limit() {
         // SAFETY: requested holds a soft limit no greater than its hard limit, and the hard
         // limit never exceeds the inherited one.
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &requested) } != 0 {
-            eprintln!(
-                "Warning: cannot raise file descriptor limit from {previous} to {soft}: {}",
+            log::warn!(
+                "cannot raise file descriptor limit from {previous} to {soft}: {}",
                 std::io::Error::last_os_error()
             );
             return;
         }
         limit = requested;
     }
-    eprintln!(
+    log::debug!(
         "File descriptor limit: soft={}, hard={} (inherited soft={previous})",
-        limit.rlim_cur, limit.rlim_max
+        limit.rlim_cur,
+        limit.rlim_max
     );
+}
+
+fn emit_cli_error(e: &crate::error::CliError, json_errors: bool) {
+    if json_errors {
+        eprintln!("{}", crate::diagnostic::format_agent_error(e));
+    } else {
+        let show_trace = goose_ir::GlobalContext::current()
+            .env_var("GOOSE_ERROR_TRACE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if show_trace {
+            eprintln!("{}", e.format_trace());
+        } else {
+            eprintln!("{}", crate::diagnostic::format_human_error(e));
+        }
+    }
 }
 
 pub fn main() {
@@ -142,20 +158,29 @@ pub fn main() {
         Command::Serve(_) | Command::Flock(cli::FlockCommand::ServeInternal { .. })
     ) || matches!(&cli.command, Command::Worker(w) if w.command.is_none());
 
+    let log_json = cli.log_format.or_else(|| {
+        goose_ir::GlobalContext::current()
+            .non_empty_env("GOOSE_LOG_FORMAT")
+            .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
+    }) == Some(cli::LogFormatArg::Json);
+    let json_errors = cli::json_error_mode(&cli.command, log_json);
+    let is_diff = matches!(cli.command, Command::Diff(_));
+    let default_error_exit = if is_diff { 2 } else { 1 };
+
     if let Err(err) = execution_log::install(cli.log_level, cli.log_format, is_daemon) {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+        emit_cli_error(&err, json_errors);
+        std::process::exit(default_error_exit);
     }
 
     if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(args));
+        std::process::exit(workspace_tools::run(args, json_errors));
     }
     if let Command::Completions(args) = cli.command {
         match completions::run(args) {
             Ok(()) => return,
             Err(e) if e.is_broken_pipe() => return,
             Err(e) => {
-                eprintln!("error: {e}");
+                emit_cli_error(&e, json_errors);
                 std::process::exit(1);
             }
         }
@@ -164,12 +189,6 @@ pub fn main() {
     if is_daemon || matches!(cli.command, Command::Ui(_)) {
         raise_file_limit();
     }
-    let log_json = cli.log_format.or_else(|| {
-        goose_ir::GlobalContext::current()
-            .non_empty_env("GOOSE_LOG_FORMAT")
-            .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
-    }) == Some(cli::LogFormatArg::Json);
-    let json_errors = cli::json_error_mode(&cli.command, log_json);
     let control_threads = goose_ir::GlobalContext::current()
         .available_parallelism()
         .clamp(1, 8);
@@ -179,7 +198,6 @@ pub fn main() {
         .build()
         .expect("Failed to create Tokio runtime");
 
-    let is_diff = matches!(cli.command, Command::Diff(_));
     let exit_code = rt.block_on(async {
         let res: exn::Result<i32, crate::error::CliError> = match cli.command {
             Command::Workspace(_) | Command::Completions(_) => {
@@ -199,25 +217,14 @@ pub fn main() {
             Command::Serve(args) => serve::run(*args).await.map(|()| 0),
             Command::Worker(args) => worker::run(*args).await.map(|()| 0),
         };
-        let error_code = if is_diff { 2 } else { 1 };
+        let error_code = default_error_exit;
         match res {
             Ok(code) => code,
             Err(e) if e.is_broken_pipe() => 0,
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => error_code,
             Err(e) => {
-                if json_errors {
-                    eprintln!("{}", crate::diagnostic::format_agent_error(&e));
-                } else {
-                    let show_trace = goose_ir::GlobalContext::current()
-                        .env_var("GOOSE_ERROR_TRACE")
-                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                    if show_trace {
-                        eprintln!("{}", e.format_trace());
-                    } else {
-                        eprintln!("{}", crate::diagnostic::format_human_error(&e));
-                    }
-                }
+                emit_cli_error(&e, json_errors);
                 error_code
             }
         }

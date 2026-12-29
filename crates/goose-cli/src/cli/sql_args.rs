@@ -153,7 +153,7 @@ pub struct SqlOptions {
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Use a local .goose file, local directory, or remote catalog URI (env: GOOSE_CATALOG)
+    /// Use a local warehouse directory, `:memory:`, or remote catalog URI (env: GOOSE_CATALOG)
     #[arg(
         help_heading = "Workspace & Data",
         long,
@@ -414,9 +414,23 @@ pub struct CopyArgs {
     /// Choose a Goosefile for workspace relations, local tables, or remote URI auth
     #[arg(short = 'w', long, value_name = "FILE")]
     pub workspace: Option<String>,
+    /// Disable automatic Goosefile discovery
+    #[arg(long)]
+    pub no_workspace: bool,
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
+    /// Writer identity for table mutations: adhoc (default), override, or managed:<owner>
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        value_parser = WriteOriginArg::parse,
+        help_heading = "Connection"
+    )]
+    pub write_origin: Option<WriteOriginArg>,
+    /// Idempotency key for one remote copy job; requires --connect (-C)
+    #[arg(long, value_name = "KEY", help_heading = "Connection")]
+    pub idempotency_key: Option<String>,
     /// Explicit source format (defaults to file extension or stdin auto-detection)
     #[arg(long = "from-format", value_enum, value_name = "FMT")]
     pub from_format: Option<CopyFormat>,
@@ -488,6 +502,15 @@ impl WriteOriginArg {
             Self::Managed(owner) => serde_json::json!({ "managed": owner }),
         }
     }
+
+    /// Wire representation passed directly to local embedded sessions.
+    pub fn to_wire(&self) -> goose_ir::WriteOriginWire {
+        match self {
+            Self::Adhoc => goose_ir::WriteOriginWire::Adhoc,
+            Self::Override => goose_ir::WriteOriginWire::Override,
+            Self::Managed(owner) => goose_ir::WriteOriginWire::Managed(owner.clone()),
+        }
+    }
 }
 
 #[derive(Args, Default)]
@@ -516,8 +539,8 @@ pub struct SqlArgs {
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
     #[arg(long, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
-    /// Writer identity for remote table mutations and maintenance: adhoc (default), override,
-    /// or managed:<owner>. Requires --connect.
+    /// Writer identity for table mutations and maintenance: adhoc (default), override, or
+    /// managed:<owner>.
     #[arg(
         long,
         value_name = "ORIGIN",

@@ -131,14 +131,13 @@ pub(crate) async fn run_sql_with_upload(
     let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let target = settings.target()?;
-    if !job_options.is_empty() {
+    if job_options.idempotency_key.is_some() {
         if target.is_none() && !args.detach {
             exn::bail!(CliError::invalid_arg(
-                "--write-origin and --idempotency-key apply to remote jobs; select a coordinator with --connect (-C) <TARGET>"
+                "--idempotency-key applies to remote jobs; select a coordinator with --connect (-C) <TARGET>"
             ));
         }
-        if job_options.idempotency_key.is_some()
-            && !args.detach
+        if !args.detach
             && script
                 .as_deref()
                 .is_none_or(|sql| split_sql_statement_ranges(sql).len() != 1)
@@ -681,6 +680,7 @@ pub(crate) async fn run_sql_with_upload(
         cache: settings.cache,
         timeout: settings.timeout,
         max_scan_bytes: settings.max_scan_bytes,
+        write_origin: args.write_origin,
         mode,
         tui_startup,
     })
@@ -774,6 +774,7 @@ struct LocalSqlConfig {
     cache: goose_io::CacheSettings,
     timeout: Option<std::time::Duration>,
     max_scan_bytes: Option<u64>,
+    write_origin: Option<crate::cli::WriteOriginArg>,
     mode: repl::ReplSettings,
     tui_startup: crate::tui::TuiStartupMode,
 }
@@ -803,7 +804,12 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         db_opts.memory_limit_bytes = memory_limit_bytes;
         let db = Database::open(cfg.warehouse.as_deref().unwrap_or(":memory:"), db_opts)
             .map_err(CliError::from_dataframe)?;
-        let local = LocalSql::new_with_posture_and_timeout(&db, cfg.posture, cfg.timeout)?;
+        let local = LocalSql::new_with_posture_timeout_and_origin(
+            &db,
+            cfg.posture,
+            cfg.timeout,
+            cfg.write_origin,
+        )?;
         let _scan_budget = goose_vector::ScanByteBudget::new(cfg.max_scan_bytes).enter();
         local
             .session

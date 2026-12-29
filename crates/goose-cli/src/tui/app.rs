@@ -210,6 +210,7 @@ pub struct WorkbenchApp {
     pub theme_kind: ThemeKind,
     pub(super) detected_theme: ThemeKind,
     pub last_sql: String,
+    pub(super) last_output: Option<Arc<QueryOutput>>,
     pub explore: ExplorePipeline,
     pub(super) explore_rollback: Option<ExplorePipeline>,
     pub(super) pending_explore_dispatch: bool,
@@ -302,6 +303,7 @@ impl WorkbenchApp {
             theme_kind,
             detected_theme: theme_kind,
             last_sql: String::new(),
+            last_output: None,
             explore: ExplorePipeline::default(),
             explore_rollback: None,
             pending_explore_dispatch: false,
@@ -455,22 +457,37 @@ impl WorkbenchApp {
                 self.sync_catalog(connection_label, catalogs, catalog);
                 let force_expanded = std::mem::take(&mut self.pending_force_expanded);
                 let mut render_opts = self.session.settings.render.clone();
+                if output.profile.is_none() {
+                    render_opts.profile_export = None;
+                } else if self.session.settings.render.profile_export.take().is_some() {
+                    // Armed `.perf export <file>` in TUI is one-shot (like `.once`): disarm it on
+                    // the live session immediately so future queries do not silently overwrite
+                    // `<file>`.
+                    self.session.settings.render.no_sql = false;
+                }
                 render_opts.table_pattern = table_pattern;
                 if force_expanded {
                     render_opts.expanded = crate::config::ExpandedMode::On;
                 }
-                if let Err(err) =
-                    render_opts.export_artifacts(&output, &sql, self.session.settings.profile)
-                {
-                    self.transcript
-                        .push_notice(format!("artifact export failed: {err}"));
-                }
+                let exported_profile = match render_opts.export_artifacts(
+                    &output,
+                    &sql,
+                    self.session.settings.profile,
+                ) {
+                    Ok(exported) => exported,
+                    Err(err) => {
+                        self.transcript
+                            .push_notice(format!("artifact export failed: {err}"));
+                        None
+                    }
+                };
                 if let Some(ref explain_txt) = output.explain_text {
                     self.plan.set_text(explain_txt);
                 } else if !output.plans.is_empty() {
                     self.plan.set_text(&output.plans);
                 }
                 self.profile.load(&output);
+                self.last_output = Some(output.clone());
                 self.last_sql = sql.clone();
                 let was_explore = std::mem::take(&mut self.pending_explore_dispatch);
                 self.explore_rollback = None;
@@ -509,6 +526,11 @@ impl WorkbenchApp {
                         );
                         self.status_detail = msg.clone();
                         self.transcript.finish_running(TurnBody::Message(msg));
+                        if let Some(exported) = &exported_profile {
+                            let notice = format!("Exported profile report: {}", exported.display());
+                            self.transcript.push_notice(notice.clone());
+                            self.status_detail = format!("{notice} · {}", self.status_detail);
+                        }
                         self.pump_script_queue(now_ns);
                     }
                     Err(err) => {
@@ -532,6 +554,11 @@ impl WorkbenchApp {
                             wall_ms: output.wall_ms,
                             text: plan_text,
                         });
+                        if let Some(exported) = &exported_profile {
+                            let notice = format!("Exported profile report: {}", exported.display());
+                            self.transcript.push_notice(notice.clone());
+                            self.status_detail = format!("{notice} · {}", self.status_detail);
+                        }
                         self.pump_script_queue(now_ns);
                     }
                     Ok(None) => {
@@ -560,6 +587,11 @@ impl WorkbenchApp {
                         self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
                         self.transcript
                             .finish_running(TurnBody::Table(Box::new(inline)));
+                        if let Some(exported) = &exported_profile {
+                            let notice = format!("Exported profile report: {}", exported.display());
+                            self.transcript.push_notice(notice.clone());
+                            self.status_detail = format!("{notice} · {}", self.status_detail);
+                        }
                         self.pump_script_queue(now_ns);
                     }
                 }

@@ -375,7 +375,7 @@ fn agent_diagnostic_classifies_workspace_env_and_quota_exceeded() {
     assert_eq!(
         quota_err.hint(),
         Some(
-            "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+            "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile."
         )
     );
     let quota_json: Value =
@@ -387,7 +387,7 @@ fn agent_diagnostic_classifies_workspace_env_and_quota_exceeded() {
     );
     assert_eq!(
         quota_json["error"]["hint"],
-        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile."
     );
 
     let concurrency_quota = api::error::CliError::new(
