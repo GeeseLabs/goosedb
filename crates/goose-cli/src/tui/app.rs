@@ -112,6 +112,19 @@ pub enum BackendEvent {
         snapshot: ExecutionProgressSnapshot,
         requested_workers: u64,
     },
+    /// Completed output of an earlier statement in a multi-statement submission;
+    /// subsequent statements in the same submission are still running.
+    StatementOutput {
+        sql: String,
+        output: Arc<QueryOutput>,
+        table_pattern: Option<String>,
+        plan_only: bool,
+        expanded: bool,
+    },
+    /// Completed status message of an earlier statement in a multi-statement submission.
+    StatementMessage {
+        text: String,
+    },
     QueryFinished {
         sql: String,
         output: Arc<QueryOutput>,
@@ -226,6 +239,15 @@ pub struct WorkbenchApp {
     pub(super) run_started_ns: Option<u64>,
     pub(super) last_interrupt_empty: bool,
     pub(crate) hitbox: LayoutHitbox,
+}
+
+struct QueryOutputRecord {
+    sql: String,
+    output: Arc<QueryOutput>,
+    table_pattern: Option<String>,
+    plan_only: bool,
+    expanded: bool,
+    is_final: bool,
 }
 
 impl WorkbenchApp {
@@ -429,6 +451,197 @@ impl WorkbenchApp {
         self.is_running() || !self.pending_requests.is_empty()
     }
 
+    fn record_query_output(&mut self, record: QueryOutputRecord, now_ns: u64) {
+        let QueryOutputRecord {
+            sql,
+            output,
+            table_pattern,
+            plan_only,
+            expanded,
+            is_final,
+        } = record;
+        let force_expanded = if is_final {
+            std::mem::take(&mut self.pending_force_expanded) || expanded
+        } else {
+            expanded
+        };
+        let mut render_opts = self.session.settings.render.clone();
+        if output.profile.is_none() {
+            render_opts.profile_export = None;
+        } else if self.session.settings.render.profile_export.take().is_some() {
+            // Armed `.perf export <file>` in TUI is one-shot (like `.once`): disarm it on
+            // the live session immediately so future queries do not silently overwrite
+            // `<file>`.
+            self.session.settings.render.no_sql = false;
+        }
+        render_opts.table_pattern = table_pattern;
+        if force_expanded {
+            render_opts.expanded = crate::config::ExpandedMode::On;
+        }
+        let exported_profile =
+            match render_opts.export_artifacts(&output, &sql, self.session.settings.profile) {
+                Ok(exported) => exported,
+                Err(err) => {
+                    self.transcript
+                        .push_notice(format!("artifact export failed: {err}"));
+                    None
+                }
+            };
+        if let Some(ref explain_txt) = output.explain_text {
+            self.plan.set_text(explain_txt);
+        } else if !output.plans.is_empty() {
+            self.plan.set_text(&output.plans);
+        }
+        self.profile.load(&output);
+        self.last_output = Some(output.clone());
+        self.last_sql = sql.clone();
+        let was_explore = if is_final {
+            self.explore_rollback = None;
+            std::mem::take(&mut self.pending_explore_dispatch)
+        } else {
+            false
+        };
+        let prev_col = was_explore
+            .then(|| self.grid.selected_column_name().map(str::to_owned))
+            .flatten();
+        if !was_explore {
+            self.explore = ExplorePipeline::new(&sql);
+        }
+
+        let is_explain_stmt = plan_only || output.explain_text.is_some();
+        match self.session.write_output_if_redirected(
+            &output,
+            &render_opts,
+            self.session.settings.explain,
+            self.session.settings.profile,
+        ) {
+            Ok(Some(path)) => {
+                let rows = output.total_rows;
+                let wall_ms = output.wall_ms;
+                self.grid = ResultGrid::from_output(output, &render_opts);
+                if let Some(col_name) = &prev_col {
+                    self.grid.select_column_by_name(col_name);
+                }
+                let timing = if self.session.settings.timer {
+                    format!(" · {wall_ms:.2} ms")
+                } else {
+                    String::new()
+                };
+                let msg = format!(
+                    "Wrote {rows} rows ({}) to {}{timing}",
+                    render_opts.format.name(),
+                    path.display()
+                );
+                if is_final {
+                    self.auto_open_inspector = false;
+                    self.status = StatusKind::Ready;
+                    self.status_detail = msg.clone();
+                    self.transcript.finish_running(TurnBody::Message(msg));
+                    if let Some(exported) = &exported_profile {
+                        let notice = format!("Exported profile report: {}", exported.display());
+                        self.transcript.push_notice(notice.clone());
+                        self.status_detail = format!("{notice} · {}", self.status_detail);
+                    }
+                    self.pump_script_queue(now_ns);
+                } else {
+                    self.transcript.push_intermediate(TurnBody::Message(msg));
+                    if let Some(exported) = &exported_profile {
+                        self.transcript.push_intermediate(TurnBody::Message(format!(
+                            "Exported profile report: {}",
+                            exported.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                let body = TurnBody::Error(err.to_string());
+                if is_final {
+                    self.auto_open_inspector = false;
+                    self.status = StatusKind::Error;
+                    self.status_detail = "Error".to_owned();
+                    self.transcript.finish_running(body);
+                    self.script_queue.clear();
+                    self.script_depth = 0;
+                } else {
+                    self.transcript.push_intermediate(body);
+                }
+            }
+            Ok(None) if is_explain_stmt => {
+                let plan_text = output
+                    .explain_text
+                    .clone()
+                    .unwrap_or_else(|| output.plans.clone());
+                let body = TurnBody::Plan {
+                    wall_ms: output.wall_ms,
+                    text: plan_text,
+                };
+                if is_final {
+                    self.auto_open_inspector = false;
+                    self.status = StatusKind::Ready;
+                    self.status_detail = format!("Plan · {:.2} ms", output.wall_ms);
+                    self.transcript.finish_running(body);
+                    if let Some(exported) = &exported_profile {
+                        let notice = format!("Exported profile report: {}", exported.display());
+                        self.transcript.push_notice(notice.clone());
+                        self.status_detail = format!("{notice} · {}", self.status_detail);
+                    }
+                    self.pump_script_queue(now_ns);
+                } else {
+                    self.transcript.push_intermediate(body);
+                    if let Some(exported) = &exported_profile {
+                        self.transcript.push_intermediate(TurnBody::Message(format!(
+                            "Exported profile report: {}",
+                            exported.display()
+                        )));
+                    }
+                }
+            }
+            Ok(None) => {
+                let rows = output.total_rows;
+                let wall_ms = output.wall_ms;
+                let inline = InlineTable::from_output(
+                    &output,
+                    &render_opts,
+                    self.session.settings.explain,
+                    self.session.settings.profile,
+                    self.session.settings.timer,
+                );
+                self.grid = ResultGrid::from_output(output, &render_opts);
+                if let Some(col_name) = &prev_col {
+                    self.grid.select_column_by_name(col_name);
+                }
+                let body = TurnBody::Table(Box::new(inline));
+                if is_final {
+                    if std::mem::take(&mut self.auto_open_inspector)
+                        && self.modal.is_none()
+                        && self.grid.has_data()
+                    {
+                        self.modal = Some(Modal::Inspector {
+                            tab: InspectorTab::Results,
+                        });
+                    }
+                    self.status = StatusKind::Ready;
+                    self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
+                    self.transcript.finish_running(body);
+                    if let Some(exported) = &exported_profile {
+                        let notice = format!("Exported profile report: {}", exported.display());
+                        self.transcript.push_notice(notice.clone());
+                        self.status_detail = format!("{notice} · {}", self.status_detail);
+                    }
+                    self.pump_script_queue(now_ns);
+                } else {
+                    self.transcript.push_intermediate(body);
+                    if let Some(exported) = &exported_profile {
+                        self.transcript.push_intermediate(TurnBody::Message(format!(
+                            "Exported profile report: {}",
+                            exported.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_backend_event(&mut self, event: BackendEvent, now_ns: u64) {
         match event {
             BackendEvent::Progress {
@@ -440,6 +653,32 @@ impl WorkbenchApp {
                         Duration::from_nanos(now_ns.saturating_sub(s))
                     });
                     self.live.observe(elapsed, snapshot, requested_workers);
+                }
+            }
+            BackendEvent::StatementOutput {
+                sql,
+                output,
+                table_pattern,
+                plan_only,
+                expanded,
+            } => {
+                self.record_query_output(
+                    QueryOutputRecord {
+                        sql,
+                        output,
+                        table_pattern,
+                        plan_only,
+                        expanded,
+                        is_final: false,
+                    },
+                    now_ns,
+                );
+            }
+            BackendEvent::StatementMessage { text } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    self.transcript
+                        .push_intermediate(TurnBody::Message(trimmed.to_owned()));
                 }
             }
             BackendEvent::QueryFinished {
@@ -455,146 +694,17 @@ impl WorkbenchApp {
                 self.run_started_ns = None;
                 self.pending_meta_suffix = None;
                 self.sync_catalog(connection_label, catalogs, catalog);
-                let force_expanded = std::mem::take(&mut self.pending_force_expanded);
-                let mut render_opts = self.session.settings.render.clone();
-                if output.profile.is_none() {
-                    render_opts.profile_export = None;
-                } else if self.session.settings.render.profile_export.take().is_some() {
-                    // Armed `.perf export <file>` in TUI is one-shot (like `.once`): disarm it on
-                    // the live session immediately so future queries do not silently overwrite
-                    // `<file>`.
-                    self.session.settings.render.no_sql = false;
-                }
-                render_opts.table_pattern = table_pattern;
-                if force_expanded {
-                    render_opts.expanded = crate::config::ExpandedMode::On;
-                }
-                let exported_profile = match render_opts.export_artifacts(
-                    &output,
-                    &sql,
-                    self.session.settings.profile,
-                ) {
-                    Ok(exported) => exported,
-                    Err(err) => {
-                        self.transcript
-                            .push_notice(format!("artifact export failed: {err}"));
-                        None
-                    }
-                };
-                if let Some(ref explain_txt) = output.explain_text {
-                    self.plan.set_text(explain_txt);
-                } else if !output.plans.is_empty() {
-                    self.plan.set_text(&output.plans);
-                }
-                self.profile.load(&output);
-                self.last_output = Some(output.clone());
-                self.last_sql = sql.clone();
-                let was_explore = std::mem::take(&mut self.pending_explore_dispatch);
-                self.explore_rollback = None;
-                let prev_col = was_explore
-                    .then(|| self.grid.selected_column_name().map(str::to_owned))
-                    .flatten();
-                if !was_explore {
-                    self.explore = ExplorePipeline::new(&sql);
-                }
-
-                let is_explain_stmt = plan_only || output.explain_text.is_some();
-                match self.session.write_output_if_redirected(
-                    &output,
-                    &render_opts,
-                    self.session.settings.explain,
-                    self.session.settings.profile,
-                ) {
-                    Ok(Some(path)) => {
-                        let rows = output.total_rows;
-                        let wall_ms = output.wall_ms;
-                        self.grid = ResultGrid::from_output(output, &render_opts);
-                        if let Some(col_name) = &prev_col {
-                            self.grid.select_column_by_name(col_name);
-                        }
-                        self.auto_open_inspector = false;
-                        self.status = StatusKind::Ready;
-                        let timing = if self.session.settings.timer {
-                            format!(" · {wall_ms:.2} ms")
-                        } else {
-                            String::new()
-                        };
-                        let msg = format!(
-                            "Wrote {rows} rows ({}) to {}{timing}",
-                            render_opts.format.name(),
-                            path.display()
-                        );
-                        self.status_detail = msg.clone();
-                        self.transcript.finish_running(TurnBody::Message(msg));
-                        if let Some(exported) = &exported_profile {
-                            let notice = format!("Exported profile report: {}", exported.display());
-                            self.transcript.push_notice(notice.clone());
-                            self.status_detail = format!("{notice} · {}", self.status_detail);
-                        }
-                        self.pump_script_queue(now_ns);
-                    }
-                    Err(err) => {
-                        self.auto_open_inspector = false;
-                        self.status = StatusKind::Error;
-                        self.status_detail = "Error".to_owned();
-                        self.transcript
-                            .finish_running(TurnBody::Error(err.to_string()));
-                        self.script_queue.clear();
-                        self.script_depth = 0;
-                    }
-                    Ok(None) if is_explain_stmt => {
-                        self.auto_open_inspector = false;
-                        let plan_text = output
-                            .explain_text
-                            .clone()
-                            .unwrap_or_else(|| output.plans.clone());
-                        self.status = StatusKind::Ready;
-                        self.status_detail = format!("Plan · {:.2} ms", output.wall_ms);
-                        self.transcript.finish_running(TurnBody::Plan {
-                            wall_ms: output.wall_ms,
-                            text: plan_text,
-                        });
-                        if let Some(exported) = &exported_profile {
-                            let notice = format!("Exported profile report: {}", exported.display());
-                            self.transcript.push_notice(notice.clone());
-                            self.status_detail = format!("{notice} · {}", self.status_detail);
-                        }
-                        self.pump_script_queue(now_ns);
-                    }
-                    Ok(None) => {
-                        let rows = output.total_rows;
-                        let wall_ms = output.wall_ms;
-                        let inline = InlineTable::from_output(
-                            &output,
-                            &render_opts,
-                            self.session.settings.explain,
-                            self.session.settings.profile,
-                            self.session.settings.timer,
-                        );
-                        self.grid = ResultGrid::from_output(output, &render_opts);
-                        if let Some(col_name) = &prev_col {
-                            self.grid.select_column_by_name(col_name);
-                        }
-                        if std::mem::take(&mut self.auto_open_inspector)
-                            && self.modal.is_none()
-                            && self.grid.has_data()
-                        {
-                            self.modal = Some(Modal::Inspector {
-                                tab: InspectorTab::Results,
-                            });
-                        }
-                        self.status = StatusKind::Ready;
-                        self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
-                        self.transcript
-                            .finish_running(TurnBody::Table(Box::new(inline)));
-                        if let Some(exported) = &exported_profile {
-                            let notice = format!("Exported profile report: {}", exported.display());
-                            self.transcript.push_notice(notice.clone());
-                            self.status_detail = format!("{notice} · {}", self.status_detail);
-                        }
-                        self.pump_script_queue(now_ns);
-                    }
-                }
+                self.record_query_output(
+                    QueryOutputRecord {
+                        sql,
+                        output,
+                        table_pattern,
+                        plan_only,
+                        expanded: false,
+                        is_final: true,
+                    },
+                    now_ns,
+                );
             }
             BackendEvent::Message {
                 text,

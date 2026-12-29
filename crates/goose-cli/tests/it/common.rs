@@ -61,7 +61,15 @@ impl Drop for ServerGuard {
     }
 }
 
-pub fn start_server(mut command: Command, args: &[&str]) -> (ServerGuard, String) {
+pub fn start_server(command: Command, args: &[&str]) -> (ServerGuard, String) {
+    let (server, url, _logs) = start_server_with_logs(command, args);
+    (server, url)
+}
+
+pub fn start_server_with_logs(
+    mut command: Command,
+    args: &[&str],
+) -> (ServerGuard, String, std::sync::mpsc::Receiver<String>) {
     let mut server = ServerGuard(
         command
             .args(["serve", "--http", "127.0.0.1:0"])
@@ -73,10 +81,12 @@ pub fn start_server(mut command: Command, args: &[&str]) -> (ServerGuard, String
     );
     let stderr = server.0.stderr.take().unwrap();
     let (ready, endpoint) = std::sync::mpsc::channel();
+    let (log_tx, log_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut ready = Some(ready);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("{line}");
+            let _ = log_tx.send(line.clone());
             let Some(url) = line.trim_start().strip_prefix("Console & HTTP API : ") else {
                 continue;
             };
@@ -88,7 +98,7 @@ pub fn start_server(mut command: Command, args: &[&str]) -> (ServerGuard, String
     let url = endpoint
         .recv_timeout(Duration::from_secs(5))
         .expect("Server did not announce its HTTP endpoint");
-    (server, url)
+    (server, url, log_rx)
 }
 
 pub fn pipe(mut cmd: Command, args: &[&str], input: &str) -> String {

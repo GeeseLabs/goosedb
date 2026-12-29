@@ -654,8 +654,9 @@ for target in [csv_path, dir_path]:
         proc.stdin.close()
         os.close(master_fd)
 
-# 1b. Delayed concurrent pipe writer (`cat script.sql | goose ./dir` arriving ~15 ms after spawn)
-#     wakes the bounded poll and executes piped SQL rather than dumping file inventory.
+# 1b. Slow upstream pipe writers (> 50 ms probe budget) deterministically block for SQL when
+#     stdout is non-TTY OR when `--format` is explicitly set (even on a TTY stdout), while a
+#     closed empty pipe still renders the directory inventory cleanly.
 delayed_proc = subprocess.Popen(
     [binary, dir_path, "--format", "jsonl"],
     stdin=subprocess.PIPE,
@@ -663,10 +664,77 @@ delayed_proc = subprocess.Popen(
     stderr=subprocess.PIPE,
     close_fds=True,
 )
-time.sleep(0.015)
+time.sleep(0.12)
 delayed_out, delayed_err = delayed_proc.communicate(b"SELECT COUNT(*) AS n FROM tiny;\n", timeout=10)
 assert delayed_proc.returncode == 0, f"delayed writer failed ({delayed_proc.returncode}): {delayed_err!r}"
 assert delayed_out.strip() == b'{"n":1}', f"expected piped SQL output, got: {delayed_out!r}"
+
+# Non-TTY stdout without explicit `--format` also blocks past 50 ms for slow upstream SQL.
+delayed_pipe = subprocess.Popen(
+    [binary, dir_path],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+time.sleep(0.12)
+pipe_out, pipe_err = delayed_pipe.communicate(b"SELECT 919 AS slow_pipe_val;\n", timeout=10)
+assert delayed_pipe.returncode == 0, f"delayed non-TTY pipe failed ({delayed_pipe.returncode}): {pipe_err!r}"
+assert b"919" in pipe_out, f"expected piped SQL result, got: {pipe_out!r}"
+
+# TTY stdout with explicit `--format jsonl` also blocks past 50 ms for slow upstream SQL.
+master_fd, slave_fd = pty.openpty()
+delayed_tty = subprocess.Popen(
+    [binary, dir_path, "--format", "jsonl"],
+    stdin=subprocess.PIPE,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    close_fds=True,
+)
+os.close(slave_fd)
+tty_out = bytearray()
+try:
+    time.sleep(0.12)
+    delayed_tty.stdin.write(b"SELECT COUNT(*) AS n FROM tiny;\n")
+    delayed_tty.stdin.close()
+    deadline = time.monotonic() + 10
+    rc = None
+    while time.monotonic() < deadline:
+        if select.select([master_fd], [], [], 0.03)[0]:
+            try:
+                chunk = os.read(master_fd, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                tty_out.extend(chunk)
+        rc = delayed_tty.poll()
+        if rc is not None:
+            while select.select([master_fd], [], [], 0.02)[0]:
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                tty_out.extend(chunk)
+            break
+    assert rc == 0, f"delayed TTY+--format failed ({rc}): {tty_out!r}"
+    assert b'{"n":1}' in tty_out, f"expected piped JSONL on TTY stdout, got: {tty_out!r}"
+finally:
+    os.close(master_fd)
+
+# Closed empty pipe with explicit `--format jsonl` reaches EOF (0 bytes) and prints directory
+# inventory rather than erroring or hanging.
+empty_pipe = subprocess.Popen(
+    [binary, dir_path, "--format", "jsonl"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+empty_out, empty_err = empty_pipe.communicate(b"", timeout=10)
+assert empty_pipe.returncode == 0, f"empty pipe failed ({empty_pipe.returncode}): {empty_err!r}"
+assert b'"name":"tiny.csv"' in empty_out, f"expected directory inventory on empty EOF pipe, got: {empty_out!r}"
 
 # 2. Interactive TUI (`\q`, `.exit`, and `Ctrl-D`) exits 0 even after interactive SQL errors.
 for quit_bytes in [b"\\q\r", b".exit\r", b"\x04"]:

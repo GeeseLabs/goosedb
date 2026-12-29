@@ -171,15 +171,17 @@ impl LocalSql {
         check_interrupt()?;
         let clock = goose_ir::GlobalContext::current();
         let started_ns = clock.monotonic_ns();
-        let stream = self
-            .session
-            .query(sql, &[])
-            .map_err(CliError::from_dataframe)?;
+        let map_df_err = |err: exn::Exn<goose_dataframe::DataFrameError>| {
+            if interrupted.load(Ordering::Acquire) && err.code == goose_ir::ErrorCode::Cancelled {
+                exn::Exn::new(CliError::interrupted())
+            } else {
+                CliError::from_dataframe(err)
+            }
+        };
+        let stream = self.session.query(sql, &[]).map_err(&map_df_err)?;
         let schema = stream.schema().clone();
         let explain_text = stream.explain_text().map(str::to_owned);
-        let (batches, profile) = stream
-            .collect_with_profile()
-            .map_err(CliError::from_dataframe)?;
+        let (batches, profile) = stream.collect_with_profile().map_err(&map_df_err)?;
         if !is_read_only_sql_verb(first_word) || profile.sink_summary.is_some() {
             self.invalidate_catalog();
         }

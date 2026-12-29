@@ -86,6 +86,192 @@ fn tui_interactive_errors_do_not_poison_clean_exit() {
     assert!(app.exit_result().is_ok());
 }
 
+#[test]
+fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
+    use std::sync::Arc;
+
+    use goose_cli::test_utils::output::QueryOutput;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    let make_output = |col: &str, val: i64| -> Arc<QueryOutput> {
+        let schema = Arc::new(Schema::new(vec![Field::new(col, DataType::Int64, false)]));
+        let batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(val)]).unwrap()],
+        )
+        .unwrap();
+        Arc::new(QueryOutput {
+            query_id: String::new(),
+            wall_ms: 0.1,
+            schema: (*schema).clone(),
+            batches: vec![batch],
+            routing_mode: goose_control::RoutingMode::LocalScaleUp,
+            total_rows: 1,
+            bytes_scanned: 0,
+            io_bytes: None,
+            pruned_files: 0,
+            file_counts_incomplete: false,
+            pruned_row_groups: 0,
+            plans: String::new(),
+            profile: None,
+            sink_summary: None,
+            explain_text: None,
+        })
+    };
+
+    let render_screen = |app: &mut WorkbenchApp| -> String {
+        let backend = ratatui::backend::TestBackend::new(80, 48);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    };
+
+    let settings = ReplSettings::new(OutputFormat::Table, false, false, true);
+    let mut app = WorkbenchApp::new(
+        "local".into(),
+        "memory".into(),
+        vec!["memory".into()],
+        Default::default(),
+        settings,
+        None,
+    );
+
+    // Emit intermediate message + expanded card + normal table + final table.
+    app.handle_backend_event(
+        BackendEvent::StatementMessage {
+            text: "Prepared sample".into(),
+        },
+        1,
+    );
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 111 AS exp_col".into(),
+            output: make_output("exp_col", 111),
+            table_pattern: None,
+            plan_only: false,
+            expanded: true,
+        },
+        2,
+    );
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 222 AS b".into(),
+            output: make_output("b", 222),
+            table_pattern: None,
+            plan_only: false,
+            expanded: false,
+        },
+        3,
+    );
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: "SELECT 333 AS c".into(),
+            output: make_output("c", 333),
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: "local".into(),
+            catalogs: vec!["memory".into()],
+        },
+        4,
+    );
+
+    let screen = render_screen(&mut app);
+    let p_msg = screen
+        .find("Prepared sample")
+        .expect("statement message must render");
+    let p_exp = screen
+        .find("──[ Row 1 ]──")
+        .expect("expanded \\G intermediate statement must render as card");
+    let p_111 = screen.find("111").expect("first table must render");
+    let p_222 = screen.find("222").expect("second table must render");
+    let p_333 = screen.find("333").expect("final table must render");
+    assert!(
+        p_msg < p_exp && p_exp < p_111 && p_111 < p_222 && p_222 < p_333,
+        "outputs must render in statement order:\n{screen}"
+    );
+    assert!(!app.is_running(), "final QueryFinished must mark app ready");
+    assert_eq!(app.last_sql, "SELECT 333 AS c");
+
+    // Opening ^O Inspector shows the last statement's result (`333`, column `c`).
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('o'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        5,
+    );
+    let inspector_screen = render_screen(&mut app);
+    assert!(
+        inspector_screen.contains("333"),
+        "^O inspector must display the final statement's result:\n{inspector_screen}"
+    );
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        6,
+    );
+
+    // Mid-batch error preserves prior StatementOutput in transcript and active grid.
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 444 AS kept".into(),
+            output: make_output("kept", 444),
+            table_pattern: None,
+            plan_only: false,
+            expanded: false,
+        },
+        7,
+    );
+    app.handle_backend_event(
+        BackendEvent::SqlError(CliError::invalid_arg("boom_mid_batch").into()),
+        8,
+    );
+    let screen2 = render_screen(&mut app);
+    let p_444 = screen2.find("444").expect("pre-error table must render");
+    let p_err = screen2
+        .find("boom_mid_batch")
+        .expect("mid-batch error must render");
+    assert!(
+        p_444 < p_err,
+        "pre-error output must precede error:\n{screen2}"
+    );
+    assert_eq!(app.last_sql, "SELECT 444 AS kept");
+
+    // Mid-batch Ctrl+C cancellation preserves prior output and records Cancelled status.
+    app.handle_backend_event(
+        BackendEvent::StatementOutput {
+            sql: "SELECT 555 AS before_cancel".into(),
+            output: make_output("before_cancel", 555),
+            table_pattern: None,
+            plan_only: false,
+            expanded: false,
+        },
+        9,
+    );
+    app.handle_backend_event(BackendEvent::SqlError(CliError::interrupted().into()), 10);
+    assert_eq!(
+        app.status,
+        goose_cli::test_utils::tui::StatusKind::Cancelled
+    );
+    assert_eq!(app.last_sql, "SELECT 555 AS before_cancel");
+}
+
 async fn respond_capture_bytes(
     server: &TcpListener,
     request: &str,

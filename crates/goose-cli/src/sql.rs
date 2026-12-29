@@ -322,11 +322,29 @@ pub(crate) async fn run_sql_with_upload(
     if args.options.max_rows.is_some() {
         mode.render.max_rows_explicit = true;
     }
+    let mut dir_piped_sql_prefix: Option<Vec<u8>> = None;
     if let Some(ExploreTarget::Dir(ref dir)) = args.explore_target
         && script.is_none()
         && target.is_none()
     {
-        let stdin_empty = stdin_is_tty || !stdin_has_queued_input();
+        let explicit_format = args.options.format;
+        let stdin_empty = if stdin_is_tty {
+            true
+        } else if stdout_is_tty && explicit_format.is_none() {
+            // Keep interactive TTY preview responsive when a parent process leaves an idle
+            // `stdin=PIPE` open without writing.
+            !stdin_has_queued_input()
+        } else {
+            // Non-TTY stdout or explicit `--format` expects deterministic piped SQL or EOF:
+            // block for the first byte instead of timing out slow upstream pipelines.
+            match read_first_stdin_byte()? {
+                Some(byte) => {
+                    dir_piped_sql_prefix = Some(vec![byte]);
+                    false
+                }
+                None => true,
+            }
+        };
         if stdin_empty && (!stdout_is_tty || !stdin_is_tty) {
             let scan = crate::local_scan::scan_local_data_files(dir);
             if !scan.files.is_empty() || stdin_is_tty {
@@ -542,7 +560,7 @@ pub(crate) async fn run_sql_with_upload(
 
     let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
     let mut empty_stdin_bytes: Option<usize> = None;
-    let mut piped_sql_prefix: Option<Vec<u8>> = None;
+    let mut piped_sql_prefix: Option<Vec<u8>> = dir_piped_sql_prefix;
     let mut stdin_hint: Option<String> = None;
     let mut warehouse = settings.catalog;
     let mut tui_startup = crate::tui::TuiStartupMode::Prompt;
@@ -991,8 +1009,30 @@ pub(crate) fn local_workspace_posture(
     Ok(WorkspacePosture::UntrustedProject { root })
 }
 
+/// Blocks until non-TTY `stdin` yields its first byte or reaches EOF for a positional directory
+/// target (`goose <directory>`) when deterministic piped execution is requested (`!stdout_is_tty`
+/// or explicit `--format`).
+fn read_first_stdin_byte() -> exn::Result<Option<u8>, CliError> {
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    let mut buf = [0u8; 1];
+    loop {
+        match handle.read(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(buf[0])),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            // On Windows, reading an anonymous pipe whose write end closed without writing
+            // surfaces `ERROR_BROKEN_PIPE` instead of `Ok(0)`.
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(None),
+            Err(err) => {
+                return Err(CliError::transport(format!("Could not read stdin: {err}")).into());
+            }
+        }
+    }
+}
+
 /// Checks without consuming bytes whether non-TTY `stdin` supplies piped SQL for a positional
-/// directory target (`goose <directory>`).
+/// directory target (`goose <directory>`) when `stdout` is a TTY with no explicit `--format`.
 ///
 /// Regular files (`< script.sql`), `/dev/null`, and closed empty pipes (`POLLHUP`) resolve in
 /// `0 ms`. Non-regular open pipes wait up to a short `50 ms` budget so concurrent pipeline writers

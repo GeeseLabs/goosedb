@@ -14,6 +14,7 @@
 
 """Exercise the TUI REPL and non-interactive progress line on a real PTY."""
 
+import codecs
 import errno
 import fcntl
 import json
@@ -36,6 +37,11 @@ ANSI_OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 def strip_ansi(raw: bytes) -> bytes:
     return ANSI_OSC_RE.sub(b"", ANSI_CSI_RE.sub(b"", raw))
+
+
+def decode_utf8_prefix(raw: bytes) -> str:
+    """Decode complete leading UTF-8 bytes without failing on a trailing partial PTY split."""
+    return codecs.getincrementaldecoder("utf-8")().decode(raw, final=False)
 
 
 def respond_terminal_queries(fd, chunk):
