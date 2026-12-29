@@ -1049,10 +1049,14 @@ fn map_child_exprs_mut(kind: &mut ExprKind, f: &mut impl FnMut(&mut SqlExpr)) {
         }
         ExprKind::In { expr, target, .. } => {
             f(expr);
-            if let ast::InTarget::List(list) = target {
-                for item in list {
-                    f(item);
+            match target {
+                ast::InTarget::List(list) => {
+                    for item in list {
+                        f(item);
+                    }
                 }
+                ast::InTarget::QuantifiedArray(_, arr) => f(arr),
+                ast::InTarget::Subquery(_) | ast::InTarget::Quantified(..) => {}
             }
         }
         ExprKind::CompoundFieldAccess { root, access_chain } => {

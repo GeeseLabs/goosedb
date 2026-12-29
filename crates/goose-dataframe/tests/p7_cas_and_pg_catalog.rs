@@ -938,3 +938,166 @@ fn pg_compat_functions_and_pg_catalog_views_preserve_types_oids_and_security_inv
         );
     }
 }
+
+#[test]
+fn quantified_array_comparisons_work_in_general_sql() {
+    let mut ctx = SessionContext::new();
+
+    // 1. Standard SQL quantified `= ANY(current_schemas(true))` over `pg_catalog.pg_namespace`.
+    let ns_rows = query_rows(
+        &mut ctx,
+        "SELECT nspname FROM pg_catalog.pg_namespace \
+         WHERE nspname = ANY(current_schemas(true)) \
+         ORDER BY nspname",
+    );
+    assert_eq!(
+        ns_rows,
+        vec![vec![utf8("default")], vec![utf8("pg_catalog")]]
+    );
+
+    // 2. Full 3VL matrix for `ANY`, `SOME`, and `ALL` with empty arrays, NULL arrays, NULL
+    //    elements, NULL LHS, and relational operators (`=`, `<>`, `<`, `<=`, `>`, `>=`).
+    let matrix = query_rows(
+        &mut ctx,
+        "SELECT \
+            1 = ANY(ARRAY[1, 2, 3]), \
+            4 = SOME(ARRAY[1, 2, 3]), \
+            1 = ANY(ARRAY[1, NULL]), \
+            4 = ANY(ARRAY[1, NULL]), \
+            NULL = ANY(ARRAY[]), \
+            NULL = ALL(ARRAY[]), \
+            1 = ANY(CAST(NULL AS VARIANT)), \
+            NULL = ANY(ARRAY[1, 2]), \
+            5 > ALL(ARRAY[1, 2, 3]), \
+            2 > ALL(ARRAY[1, 2, 3]), \
+            5 > ALL(ARRAY[1, NULL]), \
+            1 > ALL(ARRAY[2, NULL]), \
+            2 <> ALL(ARRAY[1, 3])",
+    );
+    assert_eq!(
+        matrix,
+        vec![vec![
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+            ScalarValue::Null(DataType::Boolean),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+            ScalarValue::Null(DataType::Boolean),
+            ScalarValue::Null(DataType::Boolean),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(false),
+            ScalarValue::Null(DataType::Boolean),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+        ]]
+    );
+
+    // 3. Column-driven dynamic arrays and non-constant LHS.
+    let col_rows = query_rows(
+        &mut ctx,
+        "SELECT id, x = ANY(arr), x < ALL(arr) FROM (\
+            VALUES \
+              (1, 2, ARRAY[1, 2, 3]), \
+              (2, 0, ARRAY[1, 2]), \
+              (3, NULL, ARRAY[]), \
+              (4, 1, CAST(NULL AS VARIANT))\
+         ) t(id, x, arr) ORDER BY id",
+    );
+    assert_eq!(
+        col_rows,
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(true),
+            ],
+            vec![
+                ScalarValue::Int64(3),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(true),
+            ],
+            vec![
+                ScalarValue::Int64(4),
+                ScalarValue::Null(DataType::Boolean),
+                ScalarValue::Null(DataType::Boolean),
+            ],
+        ]
+    );
+
+    // 4. Negative cases: non-array Variant and incompatible element types fail closed regardless of
+    //    element order or typed-NULL LHS.
+    for bad_sql in [
+        "SELECT 1 = ANY(PARSE_JSON('42'))",
+        "SELECT 1 = ANY(PARSE_JSON('{\"a\": 1}'))",
+        "SELECT 1 = ANY(ARRAY['abc'])",
+        "SELECT 1 = ANY(ARRAY[1, 'abc'])",
+        "SELECT 1 = ANY(ARRAY['abc', 1])",
+        "SELECT 1 = ALL(ARRAY[2, 'abc'])",
+        "SELECT CAST(NULL AS BIGINT) = ANY(ARRAY['abc'])",
+        "SELECT x = ANY(arr) FROM (VALUES (1, ARRAY[1, 'abc'])) t(x, arr)",
+        "SELECT x = ANY(arr) FROM (VALUES (CAST(NULL AS BIGINT), ARRAY['abc'])) t(x, arr)",
+        "SELECT 1 = ANY(123)",
+    ] {
+        assert!(
+            ctx.execute_etl_sql(bad_sql).is_err(),
+            "expected error for `{bad_sql}`"
+        );
+    }
+
+    // 4b. Untyped NULL, empty-array 3VL, ISO date Utf8-vs-Date32 comparison, pipeline subquery
+    //     suffixes, and parenthesized subquery expressions with postfix casts/subscripts inside
+    //     `ANY(...)`.
+    let edge_rows = query_rows(
+        &mut ctx,
+        "SELECT \
+            NULL = ANY(ARRAY['abc']), \
+            CAST(NULL AS BIGINT) = ANY(ARRAY[]), \
+            CAST(NULL AS BIGINT) = ALL(ARRAY[]), \
+            '2024-01-01' = ANY(ARRAY[DATE '2024-01-01']), \
+            1 = ANY((SELECT ARRAY[1, 2])::VARIANT), \
+            'default' = ANY((SELECT current_schemas(true))[1:2]), \
+            1 = ANY((SELECT 1) UNION (SELECT 2)), \
+            1 = ANY((SELECT 1 AS x) WHERE x = 1), \
+            1 = ANY((SELECT 1) SAMPLE 100 PERCENT)",
+    );
+    assert_eq!(
+        edge_rows,
+        vec![vec![
+            ScalarValue::Null(DataType::Boolean),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(true),
+        ]]
+    );
+    // Constant-array and streaming-array quantified comparisons must raise the same parse error
+    // regardless of element order instead of short-circuiting past an incompatible element.
+    for bad_sql in [
+        "SELECT 'bad' = ANY(ARRAY['bad', DATE '2024-01-01'])",
+        "SELECT 'bad' = ANY(ARRAY[DATE '2024-01-01', 'bad'])",
+        "SELECT s = ANY(ARRAY['bad', DATE '2024-01-01']) FROM (VALUES ('bad')) t(s)",
+        "SELECT s = ANY(ARRAY[DATE '2024-01-01', 'bad']) FROM (VALUES ('bad')) t(s)",
+    ] {
+        assert!(
+            ctx.execute_etl_sql(bad_sql).is_err(),
+            "expected date parse error for {bad_sql}"
+        );
+    }
+
+    // 5. `system.functions` exposes `array`.
+    let fns = query_rows(
+        &mut ctx,
+        "SELECT function_name FROM system.functions WHERE function_name = 'array'",
+    );
+    assert_eq!(fns, vec![vec![utf8("array")]]);
+}

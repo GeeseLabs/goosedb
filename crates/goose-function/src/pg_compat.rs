@@ -30,8 +30,14 @@ pub struct CompatSqlScalar {
     pub max_args: Option<usize>,
 }
 
-/// Standard session/BI compatibility scalar functions lowered by the SQL binder.
+/// Standard session/BI compatibility and syntax-lowered scalar functions surfaced in
+/// `system.functions` and SQL function typo suggestions.
 pub const COMPAT_SQL_SCALARS: &[CompatSqlScalar] = &[
+    CompatSqlScalar {
+        name: "ARRAY",
+        min_args: 0,
+        max_args: None,
+    },
     CompatSqlScalar {
         name: "CURRENT_DATABASE",
         min_args: 0,

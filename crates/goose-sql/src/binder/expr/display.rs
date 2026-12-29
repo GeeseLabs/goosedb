@@ -131,18 +131,34 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
             expr,
             target,
             negated,
-        } => {
-            let InTarget::List(items) = target else {
-                return None;
-            };
-            write_expr(out, expr)?;
-            if *negated {
-                out.push_str(" NOT");
+        } => match target {
+            InTarget::List(items) => {
+                write_expr(out, expr)?;
+                if *negated {
+                    out.push_str(" NOT");
+                }
+                out.push_str(" IN (");
+                write_expr_list(out, items)?;
+                out.push(')');
             }
-            out.push_str(" IN (");
-            write_expr_list(out, items)?;
-            out.push(')');
-        }
+            InTarget::QuantifiedArray(op, arr) => {
+                write_expr(out, expr)?;
+                out.push(' ');
+                out.push_str(match op {
+                    BinaryOperator::Eq => "=",
+                    BinaryOperator::NotEq => "<>",
+                    BinaryOperator::Lt => "<",
+                    BinaryOperator::LtEq => "<=",
+                    BinaryOperator::Gt => ">",
+                    BinaryOperator::GtEq => ">=",
+                    _ => return None,
+                });
+                out.push_str(if *negated { " ALL (" } else { " ANY (" });
+                write_expr(out, arr)?;
+                out.push(')');
+            }
+            InTarget::Subquery(_) | InTarget::Quantified(..) => return None,
+        },
         ExprKind::IsNull(inner) => {
             write_expr(out, inner)?;
             out.push_str(" IS NULL");

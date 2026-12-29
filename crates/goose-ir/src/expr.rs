@@ -779,6 +779,7 @@ impl Expr {
                 | ScalarFunc::ArraySlice
                 | ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayPosition
+                | ScalarFunc::QuantifiedArray
                 | ScalarFunc::ObjectKeys => true,
                 ScalarFunc::MakeArray
                 | ScalarFunc::JsonObject

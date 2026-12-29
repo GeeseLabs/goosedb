@@ -16,7 +16,7 @@ mod arith;
 mod between;
 mod cast;
 mod cmp;
-mod cmp_words;
+pub(crate) mod cmp_words;
 mod decimal_arith;
 mod hash;
 

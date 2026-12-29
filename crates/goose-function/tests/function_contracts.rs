@@ -719,6 +719,7 @@ fn registry_sql_metadata_invariants() {
         ScalarFunc::IsNullValue,
         ScalarFunc::JsonExtractString,
         ScalarFunc::JsonExtractScalar,
+        ScalarFunc::QuantifiedArray,
     ]
     .into_iter()
     .collect();

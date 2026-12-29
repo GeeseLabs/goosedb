@@ -398,6 +398,42 @@ pub(super) fn check_scalar_function(
                 )));
             }
         }
+        ScalarArguments::QuantifiedArray => {
+            let at = args[1].get_type();
+            if !matches!(at, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "Quantified ANY/ALL comparison expects a Variant array, got {at}"
+                )));
+            }
+            for idx in [2, 3] {
+                let dt = args[idx].get_type();
+                if dt != DataType::Utf8 {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "Quantified ANY/ALL metadata argument must be VARCHAR, got {dt}"
+                    )));
+                }
+            }
+            if let goose_ir::Expr::Literal(sv) = &args[2] {
+                match sv {
+                    goose_ir::ScalarValue::Utf8(op)
+                        if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => {}
+                    _ => exn::bail!(FunctionError::invalid_sql(
+                        "Quantified ANY/ALL operator literal must be a valid comparison operator"
+                    )),
+                }
+            }
+            if let goose_ir::Expr::Literal(sv) = &args[3] {
+                match sv {
+                    goose_ir::ScalarValue::Utf8(quant)
+                        if quant.eq_ignore_ascii_case("ANY")
+                            || quant.eq_ignore_ascii_case("SOME")
+                            || quant.eq_ignore_ascii_case("ALL") => {}
+                    _ => exn::bail!(FunctionError::invalid_sql(
+                        "Quantified ANY/ALL quantifier literal must be ANY, SOME, or ALL"
+                    )),
+                }
+            }
+        }
     }
     Ok(goose_ir::scalar_fn(func, args))
 }

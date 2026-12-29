@@ -42,7 +42,7 @@ pub(super) fn op_matches_ord(op: BinaryOp, ord: Ordering) -> bool {
     }
 }
 
-pub(super) fn compare_constants(
+pub(crate) fn compare_constants(
     lhs: &ScalarValue,
     op: BinaryOp,
     rhs: &ScalarValue,
