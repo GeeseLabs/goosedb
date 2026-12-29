@@ -96,7 +96,8 @@ goose serve -w /etc/goose/bi-goosefile.toml \
 
 ```sql
 -- 合并小文件，仅清理 24 小时之前的旧快照，并始终保留最近 10 个快照
-OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' WITH (
+-- 请使用已挂载的 Catalog 表名，以便复用 catalogs.lake 绑定的 internal s3_writer 凭据
+OPTIMIZE TABLE lake.analytics.orders WITH (
   ALL,
   TARGET_FILE_SIZE '128MiB',
   EXPIRE_SNAPSHOTS,

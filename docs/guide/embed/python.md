@@ -132,7 +132,7 @@ Use `sql()` for streaming and `submit()` for retained results. A reference conta
 
 ## Arrow, Polars and pandas interoperability
 
-Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
+Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. On embedded sessions, `db.register(name, obj)` imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames in-process without intermediate serialization (on remote HTTP sessions, `db.register(name, source)` streams local file paths directly without `pyarrow`, while uploading frames or Arrow producers requires `pyarrow` and serializes batches over Arrow IPC):
 
 ```python
 import polars as pl
@@ -195,7 +195,7 @@ with pygoose.connect(
 
 - **Per-query execution mode**: Pass `stage_execution_mode="auto"`, `"interactive"` (low-latency pipelined execution), or `"batch"` (materialized stage boundaries with stage-level fault replay) on `cluster.sql(...)` or `cluster.submit(...)`.
 - **Remote `Job` telemetry & notebooks**: Displaying a remote `Job` in a Jupyter notebook renders an HTML summary table of its live state and timings. After `job.wait()`, inspect `job.elapsed_ms`, `job.queue_ms`, `job.wall_ms`, `job.bytes_scanned`, and `job.profile` (the JSON operator profile tree).
-- **Interrupt propagation**: Pressing `Ctrl-C` (`KeyboardInterrupt`) during `sql()` or `job.wait()` sends an asynchronous `DELETE /api/v1/jobs/{id}` cancellation to the coordinator.
+- **Interrupt propagation**: Pressing `Ctrl-C` (`KeyboardInterrupt`) during `sql()`, `job.wait()`, or `job.result()` sends a synchronous best-effort `DELETE /api/v1/jobs/{id}` request before re-raising, which can briefly delay interrupt delivery and does not guarantee server-side cancellation.
 
 ## Complete API Reference
 

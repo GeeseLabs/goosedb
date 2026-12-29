@@ -25,8 +25,9 @@ use clap::ValueEnum;
 use crate::cli::Cli;
 use crate::error::CliError;
 
-const DATA_FILE_EXTENSIONS: &[&str] =
-    &["parquet", "csv", "tsv", "json", "jsonl", "ndjson", "goose"];
+const DATA_FILE_EXTENSIONS: &[&str] = &[
+    "parquet", "pq", "csv", "tsv", "json", "jsonl", "ndjson", "goose",
+];
 
 const FILE_COMPLETING_COMMANDS: &[&str] =
     &["goose", "sql", "inspect", "diff", "copy", "ui", "serve"];

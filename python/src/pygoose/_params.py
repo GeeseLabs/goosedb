@@ -247,6 +247,16 @@ def referenced_params(sql, params):
     return {name: value for name, value in params.items() if name in used}
 
 
+def validate_no_placeholders(sql):
+    """Reject unbound `$name` placeholders when a DB-API cursor receives no parameters."""
+    if "$" not in sql:
+        return
+    for match in _tokens(sql):
+        token = match.group()
+        if token.startswith("$"):
+            raise ValueError(f"Missing parameter '{token[1:]}'")
+
+
 def prepare(sql, params, *, remote=False):
     if params is None:
         return sql, None
@@ -261,7 +271,7 @@ def prepare(sql, params, *, remote=False):
     bindings = {name: _binding(value, remote) for name, value in params.items()}
     values = {name: value for name, (value, _) in bindings.items()}
     needs_rewrite = positional or any(wrapper != "{}" for _, wrapper in bindings.values())
-    if not needs_rewrite and ":" not in sql and "?" not in sql:
+    if not needs_rewrite and ":" not in sql and "?" not in sql and "$" not in sql:
         return sql, values
     parts = []
     copied = 0
@@ -281,6 +291,8 @@ def prepare(sql, params, *, remote=False):
             if not name.isdigit() or name not in bindings:
                 raise ValueError("positional parameter count does not match SQL")
             positional_names.add(name)
+        elif name not in bindings:
+            raise ValueError(f"Missing parameter '{name}'")
         if needs_rewrite and name in bindings:
             parts.extend((sql[copied:match.start()], " " + bindings[name][1].format("$" + name) + " "))
             copied = match.end()

@@ -214,7 +214,7 @@ COPY lake.sales.orders FROM 's3://landing/orders/*.csv.gz'
 WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',', OVERWRITE FALSE);
 ```
 
-- `COPY ... TO` defaults to `OVERWRITE = TRUE` for directory/Parquet/CSV/JSONL targets (`OVERWRITE = FALSE` default for single-file `.goose`) and infers format from `.parquet`, `.csv`, `.jsonl`/`.ndjson`, or `.goose` (falling back to `PARQUET`).
+- `COPY ... TO` defaults to `OVERWRITE = TRUE` for directory/Parquet/CSV/JSONL targets (`OVERWRITE = FALSE` default for single-file `.goose`) and infers format from `.parquet`/`.pq`, `.csv`, `.jsonl`/`.ndjson`, or `.goose`. Extensionless destinations (such as `'./out/'`) have no implicit fallback and require an explicit `WITH (FORMAT PARQUET)` (or another format).
 - `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces rows), infers `.parquet`, `.csv`, `.tsv`, `.jsonl`/`.ndjson`, `.avro`, or `.goose` (including `.gz` and `.zst` text), and accepts [file scan options](../formats/open-formats.md#csv-tsv-jsonl-ndjson).
 - Executing any DML or `COPY` sink returns `(rows_written BIGINT, files_written BIGINT, bytes_written BIGINT, target VARCHAR)`. `EXPLAIN [ANALYZE] [VERBOSE] [FORMAT {TEXT | JSON}]` inspects `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, and `CREATE TABLE ... AS`.
 
@@ -241,7 +241,7 @@ Unrecognized `WITH (...)` keys on Iceberg `CREATE TABLE` persist as Iceberg tabl
 ## `OPTIMIZE`
 
 ```sql
-OPTIMIZE [TABLE] [<target>] [WITH (<options>)];
+OPTIMIZE [TABLE] <target> [WITH (<options>)];
 ```
 
 ```sql
@@ -259,7 +259,7 @@ Compacts writable Apache Iceberg tables (locally or distributed across Flock wor
 | `remove_orphans` | `false` (`true` with `all`) | Delete unreferenced files under the table root (defaults to `72h` age threshold; enforces a `24h` minimum floor except under `override` / `cluster:admin`). |
 | `all` | `false` | Run `data`, `manifests`, `expire_snapshots`, and `remove_orphans` in one command. |
 | `dry_run` | `false` | Plan and report file/byte counts without mutating storage. |
-| `force` (`force_rewrite_all`) | `false` | Rewrite all live data files even when already sized within bounds. |
+| `force` | `false` | Rewrite all live data files even when already sized within bounds. |
 | `target_file_size` / `min_file_size` | Format default | Compaction target and eligibility byte thresholds (e.g. `'128MiB'`, `'16MiB'`). |
 | `profile` | Table setting / `balanced` | `fast_query`, `balanced`, or `compact_archive`. |
 | `sort_by` | none | Clustering sort keys `(c1, c2)` or `'c1,c2'`. |

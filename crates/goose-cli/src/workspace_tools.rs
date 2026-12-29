@@ -384,9 +384,14 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             Ok(format!("Created {}", file.display()))
         }
         Tools::Diff { old, new, profile } => {
+            let resolved_profile = crate::workspace::profile(profile.as_deref());
             let read = |path: &PathBuf| {
-                workspace::load_from_path(path, profile.as_deref(), TrustPosture::TrustedHost)
-                    .map_err(crate::workspace::from_workspace_io)
+                workspace::load_from_path(
+                    path,
+                    resolved_profile.as_deref(),
+                    TrustPosture::TrustedHost,
+                )
+                .map_err(crate::workspace::from_workspace_io)
             };
             Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
         }
@@ -401,18 +406,27 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                 return serde_json::to_string_pretty(&workspace::json_schema())
                     .map_err(|_| CliError::internal("Cannot render schema").into());
             }
-            let explicit = opts.explicit_file();
-            let path = match explicit {
-                Some(p) => p.clone(),
-                None => workspace::discover_in_dir(".")
-                    .map_err(crate::workspace::from_workspace_io)?
-                    .ok_or_else(|| CliError::invalid_arg("No Goosefile found"))?,
+            let explicit_arg = opts
+                .explicit_file()
+                .map(|p| p.to_string_lossy().into_owned());
+            let (Some(loc), is_explicit) =
+                crate::config::client::resolve_workspace_only(files, explicit_arg, false)?
+            else {
+                exn::bail!(CliError::invalid_arg("No Goosefile found"));
             };
+            if goose_io::is_remote_uri(&loc) {
+                exn::bail!(CliError::invalid_arg(
+                    "workspace check requires a local Goosefile path, not a remote URI"
+                ));
+            }
+            let path = goose_io::local_path_from_location(&loc).map_err(CliError::from_io)?;
+            let explicit_path = is_explicit.then_some(path.as_path());
             let posture = match opts.posture {
                 Posture::Trusted => TrustPosture::TrustedHost,
                 Posture::Remote => TrustPosture::RemoteUntrusted,
             };
-            let profile = opts.profile.as_deref();
+            let resolved_profile = crate::workspace::profile(opts.profile.as_deref());
+            let profile = resolved_profile.as_deref();
             let show_spec = *show || matches!(opts.format, CheckFormat::Toml);
 
             if show_spec {
@@ -420,12 +434,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                     workspace::load_with_sources(&path, profile, posture.clone())
                         .map_err(crate::workspace::from_workspace_io)?;
                 if *probe {
-                    online(
-                        &mut loaded.spec,
-                        files,
-                        explicit.map(PathBuf::as_path),
-                        posture,
-                    )?;
+                    online(&mut loaded.spec, files, explicit_path, posture)?;
                 }
                 let mut spec = loaded.spec.redacted();
                 tidy_resolved_uris(&mut spec);
@@ -461,9 +470,9 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                     .any(|catalog| !catalog.is_read_only())
                 || spec.tables.values().any(|table| !table.read_only);
             if *probe {
-                online(&mut spec, files, explicit.map(PathBuf::as_path), posture)?;
+                online(&mut spec, files, explicit_path, posture)?;
             }
-            let note = (explicit.is_none() && requires_trust).then(|| {
+            let note = (!is_explicit && requires_trust).then(|| {
                 format!(
                     "Auto-discovery treats projects as untrusted and read-only. After review, use -w {} to allow writes or authentication.",
                     path.strip_prefix(".").unwrap_or(&path).display()

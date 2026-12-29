@@ -852,19 +852,58 @@ SELECT 7, CAST(NULL AS BIGINT), 0, 0.0, 'x'
         "{long_top}"
     );
 
-    // 4. `--show-sql` prints runnable GooseDB SQL and exits 0.
+    // 4. `--show-sql` preserves `--max-scan-rows` (default 100,000, explicit N, or 0 unbounded) and
+    //    prints runnable GooseDB SQL.
     let show = run_ok(
         root,
         &["inspect", "metrics.tsv", "--sample", "3", "--show-sql"],
     );
     let sql = String::from_utf8(show.stdout).unwrap();
-    assert!(sql.contains("SUMMARIZE read_tsv('metrics.tsv');"), "{sql}");
+    assert!(
+        sql.contains("SUMMARIZE SELECT * FROM read_tsv('metrics.tsv') LIMIT 100000;"),
+        "{sql}"
+    );
     assert!(
         sql.contains("FROM read_tsv('metrics.tsv') LIMIT 3;"),
         "{sql}"
     );
     let exec = run_ok(root, &["sql", "-c", &sql]);
     assert!(!exec.stdout.is_empty());
+
+    let bounded_show = run_ok(
+        root,
+        &[
+            "inspect",
+            "metrics.tsv",
+            "--max-scan-rows",
+            "10",
+            "--sample",
+            "0",
+            "--show-sql",
+        ],
+    );
+    let bounded_sql = String::from_utf8(bounded_show.stdout).unwrap();
+    assert_eq!(
+        bounded_sql.trim(),
+        "SUMMARIZE SELECT * FROM read_tsv('metrics.tsv') LIMIT 10;"
+    );
+    run_ok(root, &["sql", "-c", &bounded_sql]);
+
+    let full_show = run_ok(
+        root,
+        &[
+            "inspect",
+            "metrics.tsv",
+            "--max-scan-rows",
+            "0",
+            "--sample",
+            "0",
+            "--show-sql",
+        ],
+    );
+    let full_sql = String::from_utf8(full_show.stdout).unwrap();
+    assert_eq!(full_sql.trim(), "SUMMARIZE read_tsv('metrics.tsv');");
+    run_ok(root, &["sql", "-c", &full_sql]);
 }
 
 #[test]
@@ -1105,6 +1144,92 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     let pq_sql = String::from_utf8(show_pq.stdout).unwrap();
     run_ok(root, &["sql", "-c", &pq_sql]);
     assert!(root.join("shown.parquet").is_file());
+
+    // Without `--overwrite`, file and remote COPY SQL emit `OVERWRITE false` explicitly.
+    let show_remote_no_overwrite = run_ok(
+        root,
+        &[
+            "copy",
+            "raw.csv",
+            "s3://bucket/existing.parquet",
+            "--show-sql",
+        ],
+    );
+    let remote_no_ow_sql = String::from_utf8(show_remote_no_overwrite.stdout).unwrap();
+    assert!(
+        remote_no_ow_sql.contains("FORMAT PARQUET, OVERWRITE false"),
+        "{remote_no_ow_sql}"
+    );
+
+    // Remote `.json` array output and `--show-sql` for `.json` file targets fail with a `.jsonl`
+    // hint, while local `.json` copy still writes a valid JSON array.
+    for bad_json_args in [
+        &["copy", "raw.csv", "s3://bucket/out.json"][..],
+        &["copy", "raw.csv", "s3://bucket/out.json", "--show-sql"][..],
+        &["copy", "raw.csv", "local_preview.json", "--show-sql"][..],
+    ] {
+        let err = goose(root).args(bad_json_args).output().unwrap();
+        assert!(!err.status.success(), "{bad_json_args:?} should fail");
+        let stderr = String::from_utf8_lossy(&err.stderr);
+        assert!(
+            stderr.contains(".jsonl") && stderr.contains("jsonl"),
+            "{bad_json_args:?}: {stderr}"
+        );
+    }
+    run_ok(root, &["copy", "raw.csv", "local_array.json"]);
+    let arr: Value =
+        serde_json::from_slice(&fs::read(root.join("local_array.json")).unwrap()).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 4);
+
+    // `.pq` extension works symmetrically across copy, inspect, diff, shorthand preview, and
+    // directory inventory.
+    let pq_dir = root.join("pq_dir");
+    fs::create_dir(&pq_dir).unwrap();
+    let pq_file = pq_dir.join("sales.pq");
+    run_ok(root, &["copy", "raw.csv", pq_file.to_str().unwrap()]);
+    let pq_insp: Value = serde_json::from_slice(
+        &run_ok(
+            root,
+            &["inspect", pq_file.to_str().unwrap(), "--format", "json"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(pq_insp["row_count"], 4);
+    let pq_diff = goose(root)
+        .args([
+            "diff",
+            pq_file.to_str().unwrap(),
+            pq_file.to_str().unwrap(),
+            "--key",
+            "id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pq_diff.status.code(), Some(0));
+    let pq_preview = run_ok(root, &[pq_file.to_str().unwrap(), "--format", "jsonl"]);
+    assert_eq!(parse_jsonl(&pq_preview.stdout).len(), 4);
+    let pq_inv = run_ok(root, &[pq_dir.to_str().unwrap(), "--format", "jsonl"]);
+    let pq_inv_rows = parse_jsonl(&pq_inv.stdout);
+    assert_eq!(pq_inv_rows.len(), 1);
+    assert_eq!(pq_inv_rows[0]["name"], "sales.pq");
+    for query in [
+        format!(
+            "SELECT COUNT(*) AS n FROM '{}'",
+            pq_file.to_str().unwrap().replace('\'', "''")
+        ),
+        format!(
+            "SELECT COUNT(*) AS n FROM '{}'",
+            pq_dir.to_str().unwrap().replace('\'', "''")
+        ),
+        format!(
+            "SELECT COUNT(*) AS n FROM read_parquet('{}')",
+            pq_dir.to_str().unwrap().replace('\'', "''")
+        ),
+    ] {
+        let out = run_ok(root, &["sql", "-c", &query, "--format", "jsonl"]);
+        assert_eq!(parse_jsonl(&out.stdout), vec![json!({"n": 4})], "{query}");
+    }
 
     // Local table <-> file and table <-> table copy via unified `goose copy`.
     let wh = root.join("wh");
@@ -1540,10 +1665,31 @@ fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
     assert!(sql.contains("IS DISTINCT FROM"), "{sql}");
     run_ok(root, &["sql", "-c", &sql]);
 
+    // Duplicate keys (including duplicate NULL keys) are rejected on `--key` diff instead of
+    // producing false-positive MODIFIED cross-join rows against the same file.
+    fs::write(root.join("dup.csv"), "id,v\n1,a\n1,b\n").unwrap();
+    let dup_err = goose(root)
+        .args(["diff", "dup.csv", "dup.csv", "--key", "id"])
+        .output()
+        .unwrap();
+    assert_eq!(dup_err.status.code(), Some(2));
+    let dup_stderr = String::from_utf8_lossy(&dup_err.stderr);
+    assert!(
+        dup_stderr.contains("Duplicate key values") && dup_stderr.contains("omit --key"),
+        "{dup_stderr}"
+    );
+    fs::write(root.join("dup_null.csv"), "id,v\n,a\n,b\n").unwrap();
+    let dup_null_err = goose(root)
+        .args(["diff", "dup_null.csv", "dup_null.csv", "--key", "id"])
+        .output()
+        .unwrap();
+    assert_eq!(dup_null_err.status.code(), Some(2));
+
     // 6. Runtime / usage errors return exit code 2.
     for bad in [
         &["diff", "a.csv", "missing.csv"][..],
         &["diff", "a.csv", "b.csv", "--key", "nonexistent"][..],
+        &["diff", "a.csv", "missing.csv", "--key", "id", "--show-sql"][..],
         &["diff", "a.csv"][..],
     ] {
         let err = goose(root).args(bad).output().unwrap();
@@ -1661,6 +1807,47 @@ fn remote_inspect_and_diff_connect_ephemeral_queries_config_and_upload_staging()
     let remote_schema = insp_json["relations"][0]["schema"].as_array().unwrap();
     assert_eq!(remote_schema[1]["distinct_count"], 2);
     assert_eq!(remote_schema[2]["distinct_count"], 3);
+
+    // Remote `diff --show-sql` resolves schemas via the coordinator (preserving non-key value
+    // comparisons) and fails explicitly when a remote relation cannot be described.
+    let remote_diff_sql_out = run_ok(
+        root,
+        &[
+            "diff",
+            "--config",
+            cfg,
+            "-C",
+            "srv",
+            "sales_v1",
+            "sales_v2",
+            "--key",
+            "id",
+            "--show-sql",
+        ],
+    );
+    let remote_diff_sql = String::from_utf8(remote_diff_sql_out.stdout).unwrap();
+    assert!(
+        remote_diff_sql.contains("\"left.region\"")
+            && remote_diff_sql.contains("\"right.region\"")
+            && remote_diff_sql.contains("IS DISTINCT FROM"),
+        "{remote_diff_sql}"
+    );
+    let missing_remote_diff_sql = goose(root)
+        .args([
+            "diff",
+            "--config",
+            cfg,
+            "-C",
+            "srv",
+            "sales_v1",
+            "missing_remote_tbl",
+            "--key",
+            "id",
+            "--show-sql",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_remote_diff_sql.status.code(), Some(2));
 
     // 0-row remote table inspection and diff preserve exact schema without row batches.
     let empty_insp: Value = serde_json::from_slice(

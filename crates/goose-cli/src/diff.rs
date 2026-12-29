@@ -537,39 +537,20 @@ fn resolve_remote_source(
 
 async fn describe_columns(
     runner: &mut QueryRunner,
-    describe_expr: &str,
+    src: &ResolvedSource,
 ) -> exn::Result<Vec<ColumnDef>, CliError> {
-    let (_, batches) = runner
-        .query_batches(&format!("DESCRIBE {describe_expr}"))
+    let (schema, _) = runner
+        .query_batches(&format!("SELECT * FROM {} LIMIT 0", src.from_expr))
         .await?;
-    let mut cols = Vec::new();
-    for batch in batches {
-        let batch = batch.compact();
-        for i in 0..batch.num_rows {
-            let row = batch.get_row(i);
-            let name = match row.first() {
-                Some(ScalarValue::Utf8(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => continue,
-            };
-            let data_type = match row.get(1) {
-                Some(ScalarValue::Utf8(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "UNKNOWN".to_owned(),
-            };
-            let nullable = match row.get(2) {
-                Some(ScalarValue::Boolean(b)) => *b,
-                Some(ScalarValue::Utf8(s)) => !s.eq_ignore_ascii_case("NO"),
-                _ => true,
-            };
-            cols.push(ColumnDef {
-                name,
-                data_type,
-                nullable,
-            });
-        }
-    }
-    Ok(cols)
+    Ok(schema
+        .fields
+        .iter()
+        .map(|f| ColumnDef {
+            name: f.name.clone(),
+            data_type: f.data_type.sql_name(),
+            nullable: f.nullable,
+        })
+        .collect())
 }
 
 #[derive(Default)]
@@ -795,20 +776,38 @@ fn render_table(report: &DiffReport, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-async fn execute_diff(
+async fn ensure_unique_keys(
     runner: &mut QueryRunner,
-    left: ResolvedSource,
-    right: ResolvedSource,
-    keys: Vec<String>,
-    limit: usize,
-    agent: bool,
-    format_opt: Option<DiffFormat>,
-) -> exn::Result<DiffOutcome, CliError> {
-    let left_cols = describe_columns(runner, &left.describe_expr).await?;
-    let right_cols = describe_columns(runner, &right.describe_expr).await?;
-    let schema_diff = compute_schema_diff(&left_cols, &right_cols);
+    side: &str,
+    display: &str,
+    from_expr: &str,
+    keys: &[String],
+) -> exn::Result<(), CliError> {
+    let quoted_keys = keys
+        .iter()
+        .map(|k| quote_ident(k))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT 1 FROM {from_expr} GROUP BY {quoted_keys} HAVING COUNT(*) > 1 LIMIT 1");
+    let (_, batches) = runner.query_batches(&sql).await?;
+    if batches.iter().any(|b| b.num_rows > 0) {
+        let key_list = keys.join(", ");
+        exn::bail!(CliError::invalid_arg(format!(
+            "Duplicate key values for --key {key_list} in {side} target '{display}'; add more --key columns to uniquely identify rows or omit --key for multiset diff"
+        )));
+    }
+    Ok(())
+}
 
-    for key in &keys {
+fn validate_key_columns(
+    keys: &[String],
+    left: &ResolvedSource,
+    right: &ResolvedSource,
+    left_cols: &[ColumnDef],
+    right_cols: &[ColumnDef],
+) -> exn::Result<(), CliError> {
+    for key in keys {
         if !left_cols.iter().any(|c| c.name == *key) {
             exn::bail!(CliError::invalid_arg(format!(
                 "Key column '{key}' not found in left target '{}'",
@@ -822,6 +821,22 @@ async fn execute_diff(
             )));
         }
     }
+    Ok(())
+}
+
+async fn execute_diff(
+    runner: &mut QueryRunner,
+    left: ResolvedSource,
+    right: ResolvedSource,
+    keys: Vec<String>,
+    limit: usize,
+    agent: bool,
+    format_opt: Option<DiffFormat>,
+) -> exn::Result<DiffOutcome, CliError> {
+    let left_cols = describe_columns(runner, &left).await?;
+    let right_cols = describe_columns(runner, &right).await?;
+    let schema_diff = compute_schema_diff(&left_cols, &right_cols);
+    validate_key_columns(&keys, &left, &right, &left_cols, &right_cols)?;
 
     let left_summary = run_summary(runner, &left.from_expr, &schema_diff.shared).await?;
     let right_summary = run_summary(runner, &right.from_expr, &schema_diff.shared).await?;
@@ -878,6 +893,8 @@ async fn execute_diff(
             truncated: false,
         }
     } else if !keys.is_empty() {
+        ensure_unique_keys(runner, "left", &left.display, &left.from_expr, &keys).await?;
+        ensure_unique_keys(runner, "right", &right.display, &right.from_expr, &keys).await?;
         let sql = build_keyed_diff_sql(
             &left.from_expr,
             &right.from_expr,
@@ -949,51 +966,6 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         .filter(|k| !k.is_empty())
         .collect();
 
-    if args.show_sql {
-        let left = resolve_source(&args.left, true)?;
-        let right = resolve_source(&args.right, true)?;
-        let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
-            &args.remote.files,
-            args.workspace,
-            args.no_workspace,
-        )?;
-        let posture =
-            crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
-        let spec = if workspace_loc.is_some() {
-            Some(
-                crate::workspace::load_with_profile(
-                    workspace_loc.as_deref(),
-                    args.profile.as_deref(),
-                    posture.clone(),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        let mut opts = DatabaseOptions::default().with_trust_posture(posture);
-        opts.workspace = spec;
-        let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
-        let mut runner = QueryRunner::Local(db);
-        let shared = match (
-            describe_columns(&mut runner, &left.describe_expr).await,
-            describe_columns(&mut runner, &right.describe_expr).await,
-        ) {
-            (Ok(l_cols), Ok(r_cols)) => compute_schema_diff(&l_cols, &r_cols).shared,
-            _ => keys
-                .iter()
-                .map(|name| SharedColumn {
-                    name: name.clone(),
-                    left_type: "VARCHAR".to_owned(),
-                    right_type: "VARCHAR".to_owned(),
-                })
-                .collect(),
-        };
-        let sql = render_show_sql(&left, &right, &keys, &shared, args.limit);
-        crate::output::stdout_line(format_args!("{sql}"))?;
-        return Ok(DiffOutcome::Identical);
-    }
-
     let left_is_local = !(goose_io::is_remote_uri(&args.left)
         || goose_io::is_sample_uri(&args.left))
         && Path::new(&args.left).is_file();
@@ -1013,6 +985,100 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
             }
             None
         };
+
+    if args.show_sql {
+        let left = resolve_source(&args.left, true)?;
+        let right = resolve_source(&args.right, true)?;
+        let shared = if let Some(target) = remote_target {
+            let settings = crate::config::layers::Settings::load(&args.remote.files, false)?;
+            let ws_loc = crate::workspace::location(
+                args.workspace,
+                settings.file.client.workspace.clone(),
+                args.no_workspace,
+            )?;
+            let spec = crate::workspace::load_with_profile(
+                ws_loc.as_deref(),
+                args.profile.as_deref(),
+                goose_io::workspace::TrustPosture::RemoteUntrusted,
+            )
+            .await?;
+            let client = crate::client::Remote::from_target(&target)?
+                .with_stage_execution_mode(settings.file.execution.stage_execution_mode)
+                .with_workspace(spec)?;
+            let mut remote_runner = QueryRunner::Remote {
+                client: Box::new(client),
+                inputs: BTreeMap::new(),
+                coordinator_id: None,
+                confirmed_terminal: true,
+            };
+            let mut local_runner = (left_is_local || right_is_local)
+                .then(|| Database::open(":memory:", DatabaseOptions::default()))
+                .transpose()
+                .map_err(CliError::from_dataframe)?
+                .map(QueryRunner::Local);
+            let l_cols = if left_is_local {
+                describe_columns(
+                    local_runner.as_mut().expect("local runner for local file"),
+                    &left,
+                )
+                .await?
+            } else {
+                describe_columns(&mut remote_runner, &left).await?
+            };
+            let r_cols = if right_is_local {
+                describe_columns(
+                    local_runner.as_mut().expect("local runner for local file"),
+                    &right,
+                )
+                .await?
+            } else {
+                describe_columns(&mut remote_runner, &right).await?
+            };
+            validate_key_columns(&keys, &left, &right, &l_cols, &r_cols)?;
+            compute_schema_diff(&l_cols, &r_cols).shared
+        } else {
+            let (workspace_loc, workspace_explicit) =
+                crate::config::client::resolve_workspace_only(
+                    &args.remote.files,
+                    args.workspace,
+                    args.no_workspace,
+                )?;
+            let posture =
+                crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
+            let spec = if workspace_loc.is_some() {
+                Some(
+                    crate::workspace::load_with_profile(
+                        workspace_loc.as_deref(),
+                        args.profile.as_deref(),
+                        posture.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let mut opts = DatabaseOptions::default().with_trust_posture(posture);
+            opts.workspace = spec;
+            let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
+            let mut runner = QueryRunner::Local(db);
+            let l_res = describe_columns(&mut runner, &left).await;
+            let r_res = describe_columns(&mut runner, &right).await;
+            if !keys.is_empty() {
+                let l_cols = l_res?;
+                let r_cols = r_res?;
+                validate_key_columns(&keys, &left, &right, &l_cols, &r_cols)?;
+                compute_schema_diff(&l_cols, &r_cols).shared
+            } else {
+                match (l_res, r_res) {
+                    (Ok(l_cols), Ok(r_cols)) => compute_schema_diff(&l_cols, &r_cols).shared,
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let sql = render_show_sql(&left, &right, &keys, &shared, args.limit);
+        crate::output::stdout_line(format_args!("{sql}"))?;
+        return Ok(DiffOutcome::Identical);
+    }
 
     if let Some(target) = remote_target {
         let settings = crate::config::layers::Settings::load(&args.remote.files, false)?;

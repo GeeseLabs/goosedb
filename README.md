@@ -158,19 +158,25 @@ GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d --wait
 # (Or build locally: docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build -d --wait)
 ```
 
-Submit interactive or detached jobs from the CLI or Python:
+Submit interactive or detached jobs from the CLI or Python (the Docker Compose stack enables client auth with default token `goose-dev-token`, whereas standalone loopback `goose serve` runs unauthenticated):
 
 ```sh
 export GOOSE_CONNECT=http://127.0.0.1:8080
+# Required for the Docker Compose stack (omit for unauthenticated loopback `goose serve`):
+export GOOSE_TOKEN="${GOOSE_CLIENT_TOKEN:-goose-dev-token}"
 job_id=$(goose sql --detach "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1")
 goose job result "$job_id" --format jsonl
 ```
 
 ```python
+import os
 import pygoose
 
-# Connect to an unauthenticated local loopback coordinator (pass token=... for remote auth)
-with pygoose.connect("http://127.0.0.1:8080") as db:
+# Pass token= when connecting to the Compose cluster or any authenticated coordinator
+with pygoose.connect(
+    "http://127.0.0.1:8080",
+    token=os.environ.get("GOOSE_TOKEN"),
+) as db:
     db.sql("SHOW CATALOGS").show()
 
 # Or manage a local shared Flock (requires the `goose` CLI binary on PATH or GOOSE_BIN)

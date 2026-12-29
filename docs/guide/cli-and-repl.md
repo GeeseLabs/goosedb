@@ -14,7 +14,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose sql` | Run SQL, preview bare files/directories, auto-sniff piped `stdin`, profile with `--perf` / `--perf-out`, or open the TUI REPL |
 | `goose inspect` | Profile schema, row counts, distinct counts, top values, numeric percentiles, and data diagnostics |
 | `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset row deltas (`0` identical, `1` diff, `2` error) |
-| `goose copy` | Copy or convert between CSV, TSV, JSON/JSONL, Parquet, `.goose`, `stdin`/`stdout` (`-`), and local or remote tables (`--where`, `--limit`, `--show-sql`, `-C`/`--connect`) |
+| `goose copy` | Copy or convert between CSV, TSV, JSON (local/stdout array), JSONL, Parquet (`.parquet`/`.pq`), `.goose`, `stdin`/`stdout` (`-`), and local or remote tables (`--where`, `--limit`, `--show-sql`, `-C`/`--connect`) |
 | `goose completions` | Generate shell completions for `bash`, `zsh`, `fish`, or `powershell` |
 | `goose mcp` | Serve bounded MCP (`2025-03-26`) catalog, plan, and SQL tools over stdio for AI clients |
 | `goose ui` | Launch the loopback local Web Console on `127.0.0.1` (`--watch` hot-reloads `Goosefile`) |
@@ -56,7 +56,7 @@ Run `goose` (or `goose sql`) in an interactive terminal to open the modern inlin
 
 - **Native Scrollback & Inline Results**: Runs inline in your terminal without entering the alternate screen or capturing the mouse, so native scrollback, text selection, and copy-paste work naturally and completed output stays visible after exit. Every query commits syntax-highlighted SQL, crisp hairline tables with column type subtitles, execution timing, and bytes scanned to scrollback, while live scan/CPU progress renders above the prompt (`Ctrl+C` cancels without exiting).
 - **Auto-Growing Prompt & Query-Aware Completions**: Press `Enter` to run complete SQL (ending with `;` or `\G`) or dot-commands, or auto-continue incomplete multiline SQL (`Shift+Enter` / `Alt+Enter` forces a newline). Type `.` or `table.` or press `Tab` for a floating completion menu that expands level by level (`catalog.` → `schema.` → `table` → `column`, directory paths, `.set` keys/values, and active relation columns — press `Right`/`Enter` to drill down and `Left` to step back), accept dimmed history ghost hints with `Right` / `End`, browse history with `Up` / `Down`, or fuzzy-search `~/.goose_history` (mode `0600`) with `Ctrl+R`.
-- **Inline Data Explorer (`ResultGrid`) & Auto Light/Dark Theme**: Startup auto-detects light or dark terminal backgrounds (OSC 11 / `COLORFGBG`) and selects **Paper Light** or **Studio Dark** automatically (`Ctrl+T` / `F8` toggles anytime; `NO_COLOR` selects `Mono`). Press `Ctrl+O` (`F2`) — or run `goose ./orders.parquet` in a TTY — to focus the inline 2D `ResultGrid` Data Explorer: press `f` for column filters, `=` for exact cell match, `s` (or click a column header) to cycle sort, `g` for group-by top-50 counts, `n` to cycle null filters, `S` to toggle `SUMMARIZE`, `u` (`Backspace`) to undo, `e` to load the compiled SQL query into the prompt editor, `x` (`Ctrl+S`) to export, and `Enter` for the Cell Inspector (`Variant`, Plan, and White-Box Operator Profile bars). Press `Ctrl+B` for the Catalog & Schema Explorer (`/` filter, `Enter` preview, `i` insert), `F1` for shortcuts, and `Ctrl+Q` to exit (`Esc` collapses any panel back to the prompt without touching scrollback).
+- **Inline Data Explorer (`ResultGrid`) & Auto Light/Dark Theme**: Startup auto-detects light or dark terminal backgrounds (OSC 11 / `COLORFGBG`) and selects **Paper Light** or **Studio Dark** automatically (`Ctrl+T` / `F8` toggles anytime; `NO_COLOR` selects `Mono`). Press `Ctrl+O` (`F2`) — or run `goose ./orders.parquet` in a TTY — to focus the inline 2D `ResultGrid` Data Explorer: press `f` for column filters, `=` for exact cell match, `s` to cycle sort (column-header click sorting is available in the mouse-enabled alternate-screen fallback), `g` for group-by top-50 counts, `n` to cycle null filters, `S` to toggle `SUMMARIZE`, `u` (`Backspace`) to undo, `e` to load the compiled SQL query into the prompt editor, `x` (`Ctrl+S`) to export, and `Enter` for the Cell Inspector (`Variant`, Plan, and White-Box Operator Profile bars). Press `Ctrl+B` for the Catalog & Schema Explorer (`/` filter, `Enter` preview, `i` insert), `F1` for shortcuts, and `Ctrl+Q` to exit (`Esc` collapses any panel back to the prompt without touching scrollback).
 - **Optional Natural-Language Hook (`? <question>`)**: Set `GOOSE_AI_CMD` to an external helper executable and type `? <question>` at the prompt. GooseDB pipes a bounded (`<= 16 KiB`) schema-only JSON payload (`dialect: "goosedb"`, active catalog/schema, and column types — never row values or credentials) to `stdin` and places the returned SQL into the prompt editor without auto-executing it. Bare `?` runs `.help`.
 
 All dot-commands work directly at the prompt (and in piped scripts):
@@ -101,12 +101,14 @@ Through a named connection or Flock, `--detach` prints `<connection>:<job_id>`, 
 goose sql -C flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
 goose -C flock://analytics --input prior=@daily "SELECT count(*) FROM prior"
-goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
+# Unset GOOSE_CONNECT so the local `job('@daily')` join executes against your local workspace
+unset GOOSE_CONNECT
+goose sql -w ./Goosefile.toml -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
 ## Resource Flags, `--cache-dir` Scopes & Config Files
 
-Pass `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-dir` on any local command. When `--cache-dir <DIR>` (or `--scratch-dir`) is enabled, GooseDB isolates cache files inside `<DIR>/<scope>` — defaulting to `<DIR>/sql` for `goose sql`, `<DIR>/coordinator` for `goose serve`, and `<DIR>/workers/<blake3>` for `goose worker` — so co-located processes never contend on cache locks.
+Pass `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-dir` on `goose sql`, `goose serve`, and `goose worker` (`goose ui` accepts `--threads`, `--memory-limit`, and `--scratch-dir`, not `--cache-dir`; zero-SQL verbs such as `inspect`, `copy`, and `diff` do not accept these execution flags directly and inherit defaults from `goose.toml` / `GOOSE_*`). When `--cache-dir <DIR>` (or `--scratch-dir`) is enabled, GooseDB isolates cache files inside `<DIR>/<scope>` — defaulting to `<DIR>/sql` for `goose sql`, `<DIR>/coordinator` for `goose serve`, and `<DIR>/workers/<blake3>` for `goose worker` — so co-located processes never contend on cache locks.
 
 Client and server settings follow 4 clean precedence layers: built-in defaults → `~/.config/goose/goose.toml` → `--config <FILE>` → `GOOSE_*` env vars and CLI flags. Inside the REPL, inspect or export client settings with `.set` and `.config export`.
 

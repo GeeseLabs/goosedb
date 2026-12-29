@@ -44,7 +44,7 @@ GooseDB 将运维侧挂载的受信任基线与客户端按请求提交的不可
 回环地址 `--http`（`127.0.0.1`、`::1`、`localhost`）默认允许免认证本地调试（仍启用 `Host`、`Origin` 与 `415` 校验）；绑定非回环地址时，必须显式配置以下三种互斥模式之一，否则拒绝启动：
 
 1. **生产客户端认证**（通过 CLI 参数、环境变量或 `--config` TOML 的 `[auth]` 段配置）：
-   - **单静态令牌**：`--token` 或 `--token-file`（`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`[auth].token_file`），授予全部六个权限作用域。
+   - **单静态令牌**：`--token` 或 `--token-file`（`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`[auth].token_file`），授予全部八个运维权限作用域。
    - **多租户作用域令牌（`[[auth.tokens]]`）**：声明 `subject`、可选 `tenant`（省略时默认为 `"default"`）、明文 `token` 或 64 位十六进制 `sha256` 摘要（禁止空值或重复摘要），可选 `roles`、`scopes`（空数组 `scopes = []` 表示零权限；省略 `scopes` 时按 `roles` 映射，两者均省略时授予全部作用域）及 `quota`。
    - **HMAC（`HS256`）或 OIDC + JWKS（`RS256`、`ES256`）**：配置 `[auth].hmac_secret*`（至少 `32` 字节）加签发方/受众（`GOOSE_HMAC_*`），或配置 `oidc_jwks_uri`、`oidc_issuer`、`oidc_audience`（`GOOSE_OIDC_*`，拒绝 `alg: none` / `crit` / `b64`，公钥缓存 `300 s` TTL、`5 s` 刷新冷却、上限 `256 KiB` / `128` 把密钥）。校验项涵盖 `iss`、`aud`、`exp`/`nbf`（允许 `60 s` 时钟偏移）、`sub`、`tenant_claim`（`GOOSE_TENANT_CLAIM`，默认 `"tenant"`，自定义声明缺失时直接拒绝）、`roles`/`scope`/`scp` 与配额声明。
 2. **临时开发令牌（`--dev-token`）**：启动时向 `stderr` 打印一次性 256 位随机 Bearer 令牌。
@@ -74,7 +74,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 
-六个活跃权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
+八个受支持的权限作用域（含六个活跃 HTTP 作用域与两个预留 Notebook 作用域）彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
@@ -82,6 +82,8 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 | `query:maintain` | 执行语句级 `OPTIMIZE` 压缩与表维护（配合 `managed-writer:<owner>` 角色可用于 `goose.managed_by` 受管表），不授予通用 DML/DDL 写权限 |
 | `query:write` | 创建和删除上传文件，以及引擎支持的写与维护 SQL（`CREATE`、`CLONE`、`ALTER`、`DROP`、`INSERT`、`UPDATE`、`DELETE`、`MERGE`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL` 样本装载） |
 | `workspace:override` | 提交作业或 `dry_run` 查询时提供非空的 `workspace` 叠加层 |
+| `notebook:read` | 预留 Notebook 只读作用域（静态/JWT 配置接受该标签，`1.0` 暂无独立 HTTP 端点） |
+| `notebook:write` | 预留 Notebook 写入作用域（静态/JWT 配置接受该标签，`1.0` 暂无独立 HTTP 端点） |
 | `metrics:read` | 仅抓取 Prometheus `GET /metrics`（面向监控采集的最小权限作用域） |
 | `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空/恢复）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业、`override` 写入以及 `X-Goose-Tenant` 请求头 |
 

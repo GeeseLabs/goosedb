@@ -124,7 +124,6 @@ pub(crate) fn apply_setting(
         }
         "max_rows" => {
             settings.render.max_rows = parse_limit(value, &["off", "unlimited"])?;
-            settings.render.max_rows_explicit = true;
         }
         "max_width" => {
             settings.render.max_width = parse_limit(value, &["auto"])?;

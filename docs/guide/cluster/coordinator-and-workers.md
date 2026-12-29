@@ -98,7 +98,7 @@ goose job wait "$job_id"
 curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```
 
-The job's `needed_workers` describes that query and `progress.pool_wait_ms` reports time spent waiting in the admission queue when workers were saturated. The cluster response field `metrics` summarizes healthy/draining workers, active/queued queries, and total cores.
+The job's `needed_workers` describes that query and `progress.pool_wait_ms` reports time spent waiting to acquire a worker lease when workers were saturated (use `job.queue_ms` or submission/start timestamps to diagnose coordinator admission queue delay). The cluster response field `metrics` summarizes healthy/draining workers, active/queued queries, and total cores.
 
 ## Connect PostgreSQL clients
 
@@ -113,8 +113,8 @@ The password is a client token. It alone selects the principal, so the user and 
 
 - The listener does not offer TLS. Use a private network or a TLS tunnel for remote clients, because the token is sent in clear text.
 - `BEGIN`, `COMMIT` and `ROLLBACK` are accepted around queries, but each query reads its own snapshot. Statements that change data fail inside a transaction block, because they could not be rolled back. Enable autocommit in the driver to write.
-- `SET statement_timeout` and `SET default_transaction_read_only` take effect. Other session settings are accepted for compatibility and do not change query results.
-- Read-only `system.*` (`catalogs`, `schemas`, `tables`, `views`, `columns`, `table_properties`, `settings`, `functions`) and ANSI `information_schema.{schemata, tables, views, columns}` views are available alongside `SHOW` and `DESCRIBE`. `pg_catalog` system tables do not exist (only basic connection probes such as `version()`, `current_database()`, `current_schema()`, and `current_user` are answered), so schema browsers that rely on `pg_catalog` may stay empty or report an error.
+- `SET statement_timeout`, `SET default_transaction_read_only`, and `SET search_path` (selecting the primary schema for unqualified table references) take effect. Other session settings are accepted for compatibility and do not change query results.
+- Read-only `system.*` (`catalogs`, `schemas`, `tables`, `views`, `columns`, `table_properties`, `settings`, `functions`) and ANSI `information_schema.{schemata, tables, views, columns}` views are available alongside `SHOW` and `DESCRIBE`. Partial `pg_catalog` compatibility is also provided: `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_tables`, `pg_views`, and `pg_am` are populated alongside empty compatibility relations (`pg_index`, `pg_description`, `pg_attrdef`, `pg_constraint`) and basic connection probes (`version()`, `current_database()`, `current_schema()`, `current_user`); clients querying unsupported `pg_catalog` relations may still see errors.
 - `UINT64` columns are sent as `NUMERIC` and `VARIANT` columns as `JSON`. `TIMESTAMP` values have no time zone and are in UTC.
 
 ## Pool Routing & Lifecycle Flags

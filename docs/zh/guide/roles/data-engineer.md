@@ -10,19 +10,32 @@ source: /guide/roles/data-engineer
 
 ## 1. 日常增量写入 Iceberg v3
 
-在 `Goosefile.toml` 挂载 S3 目录型 Iceberg 仓库或 Iceberg REST Catalog 后，直接用 SQL 跑幂等增量装载：
+在 `Goosefile.toml` 挂载 S3 目录型 Iceberg 仓库或 Iceberg REST Catalog 后，若需支持重试不重复的**幂等**增量装载，请按唯一键 `event_id` 使用 `MERGE INTO`（普通 `INSERT INTO` 仅执行追加写，对同一批落地数据重复执行会产生重复行）：
 
 ```sql
--- 将当日落地层 Parquet 增量写入分区 Iceberg v3 表
-INSERT INTO lake.silver.events
-SELECT
-  event_id,
-  CAST(event_ts AS TIMESTAMP) AS event_ts,
-  CAST(event_ts AS DATE) AS event_date,
-  service,
-  amount
-FROM landing.raw_events
-WHERE event_date = DATE '2026-12-24';
+-- 按 event_id 幂等写入分区 Iceberg v3 表（安全可重跑）
+MERGE INTO lake.silver.events AS dst
+USING (
+  SELECT
+    event_id,
+    CAST(event_ts AS TIMESTAMP) AS event_ts,
+    CAST(event_ts AS DATE) AS event_date,
+    service,
+    amount
+  FROM landing.raw_events
+  WHERE event_date = DATE '2026-12-24'
+) AS src
+ON dst.event_id = src.event_id
+WHEN MATCHED THEN UPDATE SET
+  event_ts = src.event_ts,
+  event_date = src.event_date,
+  service = src.service,
+  amount = src.amount
+WHEN NOT MATCHED THEN INSERT (event_id, event_ts, event_date, service, amount)
+VALUES (src.event_id, src.event_ts, src.event_date, src.service, src.amount);
+
+-- 仅在确保批次输入不重叠的纯追加场景使用 INSERT INTO：
+-- INSERT INTO lake.silver.events SELECT ... FROM landing.raw_events WHERE ...;
 ```
 
 需要回刷分区时使用 `INSERT OVERWRITE` 或 `COPY ... TO ... WITH (OVERWRITE TRUE)`。若仓库中已有仅含 `v*.metadata.json` 的存量 Iceberg 目录，先执行一次 `REGISTER TABLE` 纳入目录指针管理再进行写入。

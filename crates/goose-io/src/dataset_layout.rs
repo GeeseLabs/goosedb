@@ -276,11 +276,12 @@ pub fn is_native_goose_component(name: &str) -> bool {
     lower.ends_with(".goose") || lower.contains(".goose.") || lower.starts_with(".goose-")
 }
 
-/// Case-insensitive extension comparison (including `.parq` alias for `.parquet` and `.ndjson`
-/// alias for `.jsonl`).
+/// Case-insensitive extension comparison (including `.pq`/`.parq` aliases for `.parquet` and
+/// `.ndjson` alias for `.jsonl`).
 pub fn matches_dataset_extension(ext: &str, expected_ext: &str) -> bool {
     ext.eq_ignore_ascii_case(expected_ext)
-        || (expected_ext.eq_ignore_ascii_case("parquet") && ext.eq_ignore_ascii_case("parq"))
+        || (expected_ext.eq_ignore_ascii_case("parquet")
+            && (ext.eq_ignore_ascii_case("parq") || ext.eq_ignore_ascii_case("pq")))
         || (expected_ext.eq_ignore_ascii_case("jsonl") && ext.eq_ignore_ascii_case("ndjson"))
 }
 
@@ -291,9 +292,7 @@ pub fn is_goose_writer_part_stem(stem: &str) -> bool {
         return false;
     };
     let Some((run, shard)) = part.split_once("-w") else {
-        return part
-            .strip_suffix("-00000")
-            .is_some_and(is_generated_run_id_str);
+        return part.strip_suffix("-00000").is_some_and(is_generated_run_id);
     };
     let Some((worker, rest)) = shard.split_once("-d") else {
         return false;
@@ -302,13 +301,15 @@ pub fn is_goose_writer_part_stem(stem: &str) -> bool {
         return false;
     };
     let index = |s: &str| s.parse::<usize>().is_ok_and(|n| n.to_string() == s);
-    is_generated_run_id_str(run)
+    is_generated_run_id(run)
         && index(worker)
         && index(driver)
         && seq.parse::<usize>().is_ok_and(|n| format!("{n:05}") == seq)
 }
 
-fn is_generated_run_id_str(id: &str) -> bool {
+/// Checks the canonical representation produced by `sink::new_run_id`. Caller-supplied
+/// staging IDs can be more permissive and do not establish dataset ownership.
+pub(crate) fn is_generated_run_id(id: &str) -> bool {
     let Some((pid, rest)) = id.split_once('-') else {
         return false;
     };

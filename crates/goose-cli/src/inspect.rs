@@ -675,7 +675,7 @@ pub(crate) fn reader(path: &Path) -> Option<&'static str> {
         .or_else(|| lower.strip_suffix(".zst"))
         .unwrap_or(&lower);
     match Path::new(clean).extension()?.to_str()? {
-        "parquet" => Some("read_parquet"),
+        "parquet" | "pq" => Some("read_parquet"),
         "csv" => Some("read_csv"),
         "tsv" => Some("read_tsv"),
         "json" | "jsonl" | "ndjson" => Some("read_jsonl"),
@@ -717,11 +717,16 @@ pub(crate) fn uri_reader(uri: &str) -> Option<&'static str> {
     reader(Path::new(without_query))
 }
 
-fn format_show_sql(source: &str, sample: u32) -> String {
-    if sample == 0 {
+fn format_show_sql(source: &str, sample: u32, max_scan_rows: usize) -> String {
+    let summarize = if max_scan_rows == 0 {
         format!("SUMMARIZE {source};")
     } else {
-        format!("SUMMARIZE {source};\nFROM {source} LIMIT {sample};")
+        format!("SUMMARIZE SELECT * FROM {source} LIMIT {max_scan_rows};")
+    };
+    if sample == 0 {
+        summarize
+    } else {
+        format!("{summarize}\nFROM {source} LIMIT {sample};")
     }
 }
 
@@ -757,7 +762,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         let source = stdin_show_sql_source(args.input_format);
         return crate::output::stdout_line(format_args!(
             "{}",
-            format_show_sql(&source, args.sample)
+            format_show_sql(&source, args.sample, args.max_scan_rows)
         ));
     }
 
@@ -960,6 +965,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 blocks.push(format_show_sql(
                     &format!("{function}('{quoted}')"),
                     args.sample,
+                    max_scan_rows,
                 ));
             }
             return crate::output::stdout_line(format_args!("{}", blocks.join("\n\n")));
@@ -1004,7 +1010,7 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         if args.show_sql {
             return crate::output::stdout_line(format_args!(
                 "{}",
-                format_show_sql(&source, args.sample)
+                format_show_sql(&source, args.sample, max_scan_rows)
             ));
         }
         let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(

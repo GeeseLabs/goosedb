@@ -36,14 +36,14 @@ goose mcp -w ./Goosefile.toml --max-scan-bytes 64MiB
 goose mcp -C "$GOOSE_CONNECT" --token-file /run/secrets/agent-token
 ```
 
-To register GooseDB in Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`), configure `goose mcp` under `mcpServers` — exposing `workspace_status`, `list_catalogs`, `list_tables`, `describe_table`, `summarize_table`, `sample_table`, `explain_query`, and `query` (read-only by default unless `--allow-writes` is passed):
+To register GooseDB in Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`), configure `goose mcp` under `mcpServers` with an **absolute** path to `Goosefile.toml` (desktop hosts do not guarantee the process working directory; omitting `--workspace` enables current-directory discovery and otherwise starts with an in-memory workspace) — exposing `workspace_status`, `list_catalogs`, `list_tables`, `describe_table`, `summarize_table`, `sample_table`, `explain_query`, and `query` (read-only by default unless `--allow-writes` is passed):
 
 ```json
 {
   "mcpServers": {
     "goosedb": {
       "command": "goose",
-      "args": ["mcp", "--workspace", "./Goosefile.toml", "--max-scan-bytes", "64MiB"]
+      "args": ["mcp", "--workspace", "/absolute/path/to/Goosefile.toml", "--max-scan-bytes", "64MiB"]
     }
   }
 }
@@ -69,14 +69,25 @@ JOB_ID=$(curl -fsS -X POST "$GOOSE_CONNECT/api/v1/jobs" \
     "limits": { "timeout_ms": 15000 }
   }' | python3 -c 'import sys, json; print(json.load(sys.stdin)["job_id"])')
 
-# 2. Long-poll until terminal state (SUCCEEDED / FAILED / CANCELLED)
-curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000"
+# 2. Long-poll in a loop until terminal state (SUCCEEDED / FAILED / CANCELLED)
+while true; do
+  STATUS_JSON=$(curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+    "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID?wait_ms=5000")
+  STATE=$(printf '%s' "$STATUS_JSON" | python3 -c 'import sys, json; print(json.load(sys.stdin)["state"])')
+  case "$STATE" in
+    SUCCEEDED|FAILED|CANCELLED) break ;;
+  esac
+done
 
-# 3. Fetch lossless NDJSON (or request application/vnd.apache.arrow.stream for Arrow IPC)
-curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
-  -H "Accept: application/x-ndjson" \
-  "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
+# 3. Fetch lossless NDJSON only on SUCCEEDED (or print the error record on failure)
+if [ "$STATE" = "SUCCEEDED" ]; then
+  curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+    -H "Accept: application/x-ndjson" \
+    "$GOOSE_CONNECT/api/v1/jobs/$JOB_ID/results"
+else
+  printf '%s\n' "$STATUS_JSON" >&2
+  exit 1
+fi
 ```
 
 Need low-latency streaming for large result sets without coordinator materialization? Set `"result_mode": "stream_arrow"` and attach once to `/api/v1/jobs/{id}/results`—GooseDB withholds the Arrow EOS marker until the job's terminal state commits so your client never mistakes a mid-stream failure for a clean end-of-stream.

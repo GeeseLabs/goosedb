@@ -194,15 +194,14 @@ ORDER BY content;
 
 ```sh
 # 先以 DRY_RUN 预览待合并文件数与字节变化，零存储变更
-GOOSE_TOKEN="$(cat /run/secrets/compactor.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/compactor.token --write-origin managed:gooseflow "
 OPTIMIZE TABLE curated.default.clean_orders
 WITH (DATA, MANIFESTS, TARGET_FILE_SIZE '128MiB', DRY_RUN)
 "
 
 # 在线合并小数据文件、重写碎片清单并物理折叠 Puffin 删除向量
-GOOSE_TOKEN="$(cat /run/secrets/compactor.token)" \
 goose -C writer-flock \
+  --token-file /run/secrets/compactor.token \
   --write-origin managed:gooseflow \
   --idempotency-key compact-clean-orders-20261228-04 \
   "OPTIMIZE TABLE curated.default.clean_orders WITH (DATA, MANIFESTS, TARGET_FILE_SIZE '128MiB', SORT_BY (customer_id, updated_at))"

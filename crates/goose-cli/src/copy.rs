@@ -133,6 +133,7 @@ fn build_copy_options(
     no_header: bool,
     compression: Option<&str>,
     overwrite: bool,
+    for_copy_to: bool,
 ) -> exn::Result<String, CliError> {
     if compression.is_some() && !dst_format.is_binary() {
         exn::bail!(CliError::invalid_arg(
@@ -143,6 +144,11 @@ fn build_copy_options(
     match dst_format {
         CopyFormat::Parquet => parts.push("FORMAT PARQUET".to_owned()),
         CopyFormat::Goose => parts.push("FORMAT GOOSE".to_owned()),
+        CopyFormat::Json if for_copy_to => {
+            exn::bail!(CliError::invalid_arg(
+                "SQL COPY TO does not support JSON array output; use a .jsonl destination or pass --to-format jsonl"
+            ));
+        }
         CopyFormat::Json | CopyFormat::Jsonl => parts.push("FORMAT JSONL".to_owned()),
         CopyFormat::Csv => {
             parts.push("FORMAT CSV".to_owned());
@@ -169,8 +175,12 @@ fn build_copy_options(
         let escaped = trimmed.replace('\'', "''");
         parts.push(format!("COMPRESSION '{escaped}'"));
     }
-    if overwrite {
-        parts.push("OVERWRITE true".to_owned());
+    if for_copy_to {
+        parts.push(if overwrite {
+            "OVERWRITE true".to_owned()
+        } else {
+            "OVERWRITE false".to_owned()
+        });
     }
     Ok(parts.join(", "))
 }
@@ -211,6 +221,7 @@ pub fn compile_copy_sql(
             args.no_header,
             args.compression.as_deref(),
             args.overwrite,
+            true,
         )?;
         let escaped_dst = dst.replace('\'', "''");
         Some(format!(
@@ -224,6 +235,7 @@ pub fn compile_copy_sql(
             args.no_header,
             args.compression.as_deref(),
             args.overwrite,
+            false,
         )?;
         None
     };
@@ -594,6 +606,12 @@ async fn run_copy_to_file_or_stdout(
     {
         exn::bail!(CliError::invalid_arg(
             "Compressed .gz/.zst output is supported for csv and jsonl destinations (or use --compression with parquet/goose)"
+        ));
+    }
+
+    if dst_is_remote && dst_format == CopyFormat::Json {
+        exn::bail!(CliError::invalid_arg(
+            "Remote JSON array output is not supported; use a .jsonl destination or pass --to-format jsonl"
         ));
     }
 
@@ -979,6 +997,7 @@ fn execute_local_db_copy(
             delimiter,
             args.no_header,
             args.compression.as_deref(),
+            true,
             true,
         )?;
         let plan = compile_copy_sql(args, source_expr, None, dst_format)?;

@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from itertools import islice
 
 from ._ffi import GooseError
-from ._params import _ParameterDataValueError, prepare, statements
+from ._params import _ParameterDataValueError, prepare, statements, validate_no_placeholders
 from .dbapi import DataError, ProgrammingError
 
 
@@ -41,6 +41,10 @@ def _validate_operation(connection, operation):
 
 def _validate_parameters(connection, operation, parameters):
     if parameters is None:
+        try:
+            validate_no_placeholders(operation)
+        except ValueError as exc:
+            raise ProgrammingError(str(exc)) from exc
         return
     try:
         if getattr(connection, "_compute", None) and len(statements(operation)) > 1:

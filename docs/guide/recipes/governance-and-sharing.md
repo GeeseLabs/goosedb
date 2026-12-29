@@ -29,8 +29,7 @@ Tables built by automated pipelines should never be altered or dropped by intera
 
 ```sh
 # Create a fenced base table containing raw PII as the managed pipeline principal
-GOOSE_TOKEN="$(cat /run/secrets/gooseflow.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/gooseflow.token --write-origin managed:gooseflow "
 CREATE TABLE IF NOT EXISTS curated.core.customers (
   customer_id BIGINT NOT NULL,
   tenant_region VARCHAR NOT NULL,
@@ -64,8 +63,7 @@ ORDER BY catalog_name, schema_name, table_name;
 Publish tenant-safe views in a dedicated `shared` catalog so analysts query clean relational projections without touching raw PII base tables. Persisted views in `cas` (`iceberg`) and `iceberg_rest` catalogs store Apache Iceberg View Spec v1 pointers and execute under `SECURITY INVOKER` semantics.
 
 ```sh
-GOOSE_TOKEN="$(cat /run/secrets/gooseflow.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/gooseflow.token --write-origin managed:gooseflow "
 CREATE OR REPLACE VIEW shared.finance.eu_customers_masked AS
 SELECT
   customer_id,
@@ -81,7 +79,7 @@ WHERE tenant_region = 'eu-central'
 
 Persisted views enforce two governance guarantees:
 
-1. **Zero SQL-definition leakage:** Querying `SHOW VIEWS`, `system.views`, or `information_schema.views` returns only `(catalog_name, schema_name, view_name)`. Raw view SQL text, hashing salts, and row-filter literals are never exposed to callers or BI drivers.
+1. **Zero SQL-definition leakage:** View discovery exposes only metadata names, never raw view SQL text, hashing salts, or row-filter predicates (`SHOW VIEWS` returns `(view_name, schema_name)`, `system.views` returns `(catalog_name, schema_name, view_name)`, and `information_schema.views` returns `(table_catalog, table_schema, table_name, table_type)`).
 2. **Live schema binding:** Views re-bind against upstream column types by Iceberg field ID on every query, and stamps placed via `--write-origin managed:gooseflow` protect the view pointer itself from ad-hoc replacement.
 
 ```sql
@@ -163,7 +161,8 @@ Inspect any team overlay's merged, redacted configuration before rollout:
 
 ```sh
 goose workspace check /etc/goose/Goosefile.toml --profile finance --show --format json
-goose workspace diff /etc/goose/Goosefile.toml /etc/goose/Goosefile.toml --profile support
+goose workspace check /etc/goose/Goosefile.toml --profile support --show
+goose workspace diff /etc/goose/Goosefile.prev.toml /etc/goose/Goosefile.toml --profile support
 ```
 
 ## 4. Enforce Multi-Principal RBAC in 5-Section `goose.toml`

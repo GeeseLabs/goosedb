@@ -96,7 +96,8 @@ Always configure a snapshot retention window larger than your longest reader que
 ```sql
 -- Compact small files and expire only snapshots older than 24 hours,
 -- while always retaining at least the last 10 snapshots.
-OPTIMIZE TABLE 's3://company-analytics/warehouse/orders' WITH (
+-- Target the mounted catalog table so the configured internal s3_writer credential applies.
+OPTIMIZE TABLE lake.analytics.orders WITH (
   ALL,
   TARGET_FILE_SIZE '128MiB',
   EXPIRE_SNAPSHOTS,

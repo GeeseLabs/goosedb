@@ -44,7 +44,6 @@ pub use lock::commit_custom_single_file;
 use lock::delete_remote_objects;
 use lock::dir_is_empty;
 pub(crate) use lock::ensure_directories;
-pub(crate) use lock::is_generated_run_id;
 pub(crate) use lock::lock_sink_target;
 pub use lock::new_run_id;
 pub use lock::open_lock_file;
@@ -460,11 +459,10 @@ impl SinkConfig {
     pub fn is_single_parquet_file(&self) -> bool {
         let loc = self.target_location();
         self.format == SinkFormat::Parquet
-            && loc
-                .trim_end_matches('/')
-                .rsplit('.')
-                .next()
-                .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+            && std::path::Path::new(loc.trim_end_matches('/'))
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| crate::dataset_layout::matches_dataset_extension(e, "parquet"))
     }
 
     pub fn is_single_file_target(&self) -> bool {
@@ -472,9 +470,12 @@ impl SinkConfig {
         if let Some(driver) = self.lookup_custom_driver() {
             return driver.is_single_file_sink_target(&loc);
         }
-        let ext = loc.trim_end_matches('/').rsplit('.').next().unwrap_or("");
+        let ext = std::path::Path::new(loc.trim_end_matches('/'))
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
         match self.format {
-            SinkFormat::Parquet => ext.eq_ignore_ascii_case("parquet"),
+            SinkFormat::Parquet => crate::dataset_layout::matches_dataset_extension(ext, "parquet"),
             SinkFormat::Jsonl | SinkFormat::Csv => self.text_file_compression().is_some(),
             SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
             SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom(_) => false,

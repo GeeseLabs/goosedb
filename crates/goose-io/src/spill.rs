@@ -226,7 +226,7 @@ impl DiskSpillRuntime {
                 let Some(id) = name.to_str().and_then(|s| s.strip_prefix(SPILL_DIR_PREFIX)) else {
                     continue;
                 };
-                if !crate::sink::is_generated_run_id(id) {
+                if !crate::dataset_layout::is_generated_run_id(id) {
                     continue;
                 }
                 match entry.file_type() {

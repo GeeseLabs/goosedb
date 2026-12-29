@@ -15,7 +15,7 @@ Engine, closed-handle, and coordinator errors raise `pygoose.GooseError`, a subc
 
 | Function | Return Type | Description |
 | --- | --- | --- |
-| `pygoose.connect(target=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None, flock=None)` | `Session` | Opens an embedded `Session` (`:memory:`, directory, or `sample://`), connects to a remote coordinator (`http(s)://...`), or attaches to a Flock (`flock://<name>` or `flock=...`). |
+| `pygoose.connect(target=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None, flock=None)` | `Session` | Opens an embedded `Session` (`:memory:`, directory, or `sample://`), connects to a remote coordinator (`http(s)://...`), or attaches to a Flock (`flock://<name>` or `flock=...`). Flock attachment rejects incompatible embedded/HTTP options (`workspace`, `memory_limit_bytes`, `num_threads`, `scratch_dir`, `allow_local_paths=False`, `tenant_id`, `token`, `tls_ca_file`, `ssl_context`, or combining `flock=` with a non-default `target`). Joining a CLI-managed local Flock uses reader credentials, so `.read_only` is `True`. |
 | `pygoose.sql(sql, params=None, *, timeout=None)` | `QueryResult` | Runs `sql` in a fresh in-memory `Session` (`timeout` in positive seconds) and returns the final statement's `QueryResult`. |
 | `pygoose.table(name)` | `Relation` | Creates a lazy `Relation` scanning `name` on the default embedded session. |
 | `pygoose.read(source, *, format=None, **options)` | `Relation` | Creates a lazy `Relation` scanning a file, glob, or URI (`format` inferred from extension including `.gz`/`.zst` or `"parquet"`, `"csv"`, `"tsv"`, `"json"`, `"jsonl"`, `"goose"`). |
@@ -27,17 +27,17 @@ Every `pygoose.connect(...)` call returns a context-managed `Session` (`with pyg
 
 | Method / Property | Return Type | Description |
 | --- | --- | --- |
-| `.read_only` / `.tenant_id` | `bool` / `str \| None` | Effective read-only flag and tenant label (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"` locally). |
+| `.read_only` / `.tenant_id` | `bool` / `str \| None` | Effective read-only flag (`True` on CLI-managed reader Flocks) and tenant label (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"` locally, `None` on Flock sessions). |
 | `fork(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None)` *(alias `session(...)`)* | `Session` | Opens an isolated Copy-on-Write child session (remote sessions accept `workspace=`, `tenant_id=`, `read_only=`; Flock sessions accept `read_only=`). Read-only posture is monotonic across forks. |
 | `sql(sql, params=None, *, timeout=None)` *(remote adds `inputs=`, `stage_execution_mode=`, `limits=`, `write_origin=`)* | `QueryResult` | Executes one or more SQL statements and returns a streaming `QueryResult` (embedded SQL auto-discovers `pyarrow`, `Polars`, and `pandas` frames from caller locals/globals when referenced by table name). |
 | `table(name)` / `relation(sql, params=None)` / `read(source, *, format=None, **options)` | `Relation` | Creates an immutable lazy `Relation` bound to this `Session`. |
 | `submit(sql, params=None)` *(remote adds `inputs=`, `stage_execution_mode=`, `limits=`, `write_origin=`)* | `Job` | Starts an asynchronous local background job or remote coordinator job and returns its `Job` handle. |
 | `resume(compute, job_id, *, coordinator_id)` *(or `resume(job_id, *, coordinator_id)` on remote/Flock)* | `Job` | Reattaches to a retained remote job (`**job.reference`) without re-executing SQL. |
-| `apply_workspace(workspace)` | `None` | Applies a `Goosefile.toml` path, TOML text, or Python `dict` workspace (`read_only=True` enforces `RemoteUntrusted` rules). |
-| `register(name, obj)` / `unregister(name)` *(remote)* | `None` | Imports any `__arrow_c_stream__`, `__arrow_c_array__`, `__dataframe__`, `pyarrow`, `Polars`, `pandas`, or `Relation` object (or stages a local file upload on remote sessions). |
+| `apply_workspace(workspace)` *(embedded & remote; unsupported on Flock)* | `None` | Applies a `Goosefile.toml` path, TOML text, or Python `dict` workspace (`read_only=True` enforces `RemoteUntrusted` rules). Raises `NotSupportedError` on Flock sessions, which use the workspace configured on their compute binding. |
+| `register(name, obj)` *(embedded)* / `register(name, source)` & `unregister(name)` *(remote; unsupported on Flock)* | `None` | Embedded sessions import any `__arrow_c_stream__`, `__arrow_c_array__`, `__dataframe__`, `pyarrow`, `Polars`, `pandas`, or `Relation` object in-process without serialization. Remote sessions stage a local file path (`str`/`Path`, streamed directly without `pyarrow`) or serialize an Arrow/DataFrame producer as Arrow IPC (requires `pyarrow`). Raises `NotSupportedError` on Flock sessions. |
 | `mount(name, kind, uri, **options)` / `unmount(name)` *(remote)* | `None` | Mutates the remote session's per-request workspace catalog overlay (`cas`/`iceberg`, `iceberg_rest`, `directory`, `remote`, `sample`). |
 | `cursor()` | `Cursor` | Opens a PEP 249 row cursor on this session. |
-| `progress()` | `dict` | Atomic snapshot of `phase` (`idle`, `planning`, `running`, `succeeded`, `failed`, `cancelled`), stages, splits, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes`. |
+| `progress()` | `dict` | Atomic snapshot of execution progress. Embedded sessions return `phase` (`idle`, `planning`, `running`, `succeeded`, `failed`, `cancelled`), stages, splits, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes` (embedded-only). Remote and Flock sessions return `{"phase": "idle"}` before any job runs and the remote job progress fields (`phase`, `stages_completed`, `stages_total`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, `pool_wait_ms`, etc., without `remaining_table_bytes`) while active. |
 | `cancel()` / `close()` | `None` | Lock-free cancellation of the active query, or graceful handle release. |
 
 - **Parameters (`params`)**: Pass a `dict` for `$name` placeholders or a `list`/`tuple` for `$1`, `$2`, ... placeholders. Accepts `None`, `bool`, `int`, finite `float`, `Decimal`, `str`, `bytes`, `datetime.date`, `datetime.datetime` (normalized to UTC microseconds), `uuid.UUID`, and homogeneous lists.
@@ -72,9 +72,9 @@ Wraps a live `ArrowArrayStream`. Non-destructive previews (`show()`, `format_tab
 
 ### `Job`
 
-Returned by `session.submit(...)`. `KeyboardInterrupt` during `wait()` or `result()` cancels the underlying job automatically before re-raising:
+Returned by `session.submit(...)`. `KeyboardInterrupt` during `wait()` or `result()` issues a synchronous best-effort cancellation request (`DELETE /api/v1/jobs/{id}` on remote sessions) before re-raising, which can briefly delay interrupt delivery and does not guarantee server-side cancellation:
 - **Local & remote**: `.job_id`, `.state` (`QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`), `progress()`, `wait(timeout=None) -> Job`, `result() -> QueryResult`, `cancel()`.
-- **Remote job inspection & chaining**: `.reference` (`{"job_id": ..., "coordinator_id": ...}`), `preview(limit=10, *, offset=0)`, `sql(sql, params=None, *, alias="prior")`, `to_local(target_session, alias, *, max_bytes=64<<20, max_rows=None)`, `.elapsed_ms`, `.queue_ms`, `.pool_wait_ms`, `.wall_ms`, `.routing_mode`, `.routing_reason`, `.needed_workers`, `.bytes_scanned`, `.stage_execution_mode`, and `.profile`.
+- **Remote job inspection & chaining**: `.reference` (`{"job_id": ..., "coordinator_id": ...}`), `preview(limit=10, *, offset=0)`, `sql(sql, params=None, *, alias="prior")`, `to_local(target, alias, *, max_bytes=64<<20, max_rows=None) -> dict` (returns `{"alias", "rows", "bytes"}`), `.elapsed_ms`, `.queue_ms`, `.pool_wait_ms`, `.wall_ms`, `.routing_mode`, `.routing_reason`, `.needed_workers`, `.bytes_scanned`, `.stage_execution_mode`, and `.profile`.
 
 ### `Flock` & `pygoose.compute`
 

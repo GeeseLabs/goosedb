@@ -193,15 +193,14 @@ Grant your maintenance service principal `scopes = ["query:read", "query:maintai
 
 ```sh
 # Dry-run compaction plan first to inspect files_before / files_after without mutating storage
-GOOSE_TOKEN="$(cat /run/secrets/compactor.token)" \
-goose -C writer-flock --write-origin managed:gooseflow "
+goose -C writer-flock --token-file /run/secrets/compactor.token --write-origin managed:gooseflow "
 OPTIMIZE TABLE curated.default.clean_orders
 WITH (DATA, MANIFESTS, TARGET_FILE_SIZE '128MiB', DRY_RUN)
 "
 
 # Execute online data + manifest compaction folding Puffin Deletion Vectors
-GOOSE_TOKEN="$(cat /run/secrets/compactor.token)" \
 goose -C writer-flock \
+  --token-file /run/secrets/compactor.token \
   --write-origin managed:gooseflow \
   --idempotency-key compact-clean-orders-20261228-04 \
   "OPTIMIZE TABLE curated.default.clean_orders WITH (DATA, MANIFESTS, TARGET_FILE_SIZE '128MiB', SORT_BY (customer_id, updated_at))"

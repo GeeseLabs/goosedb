@@ -304,3 +304,40 @@ fn hive_null_partition_pruning_handles_casts_and_empty_in_lists() {
     };
     assert!(spec.can_prune_file(1, &full_schema, 1, &[not_in_nonempty]));
 }
+
+#[test]
+fn parquet_extension_ssot_recognizes_pq_and_parq_across_local_and_remote_uris() {
+    for path in [
+        "sales.parquet",
+        "sales.parq",
+        "sales.pq",
+        "sales.PQ",
+        "./pq_dir/sales.pq",
+        "s3://bucket/sales.pq",
+        "s3://bucket/sales.pq?versionId=1#frag",
+        "file:///tmp/sales.parq",
+    ] {
+        assert!(
+            goose_io::glob_hive::is_parquet_extension(path),
+            "expected parquet ext for {path}"
+        );
+        assert!(
+            goose_io::glob_hive::is_supported_data_extension(path),
+            "expected supported data ext for {path}"
+        );
+    }
+    for non_parquet in [
+        "pq",
+        "parquet",
+        "s3://bucket/pq",
+        "s3://bucket/dir.pq/",
+        "./dir.pq/",
+        "s3://bucket/dir.v1/pq",
+        "sales.csv",
+    ] {
+        assert!(
+            !goose_io::glob_hive::is_parquet_extension(non_parquet),
+            "expected non-parquet for {non_parquet}"
+        );
+    }
+}

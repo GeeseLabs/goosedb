@@ -16,7 +16,7 @@ description: goose 命令行工具的子命令概览、管道与输出格式、g
 | `goose sql` | 非交互式执行 SQL/管道、用 `--perf` / `--perf-out` 导出执行剖析，或打开本地/远程交互式 TUI REPL |
 | `goose inspect` | 分析文件、目录、URI 或工作区表的 Schema、行数、基数、Top 值与数值分位数 |
 | `goose diff` | 对比两份数据的 Schema、行数、列摘要与按主键/多重集行级差异（退出码 `0`/`1`/`2`） |
-| `goose copy` | 在 CSV、TSV、JSON/JSONL、Parquet、`.goose`、`stdin`/`stdout`（`-`）与本地/远端表之间复制或转换（支持 `--where`、`--limit`、`--show-sql`、`-C`/`--connect`） |
+| `goose copy` | 在 CSV、TSV、JSON（本地/标准输出数组）、JSONL、Parquet（`.parquet`/`.pq`）、`.goose`、`stdin`/`stdout`（`-`）与本地/远端表之间复制或转换（支持 `--where`、`--limit`、`--show-sql`、`-C`/`--connect`） |
 | `goose completions` | 生成 `bash`、`zsh`、`fish`、`powershell` 补全脚本 |
 | `goose mcp` | 通过 stdio 暴露受限的 MCP (`2025-03-26`) 目录、执行计划与 SQL 工具 |
 | `goose ui` | 启动本地回环 Web Console（`127.0.0.1`，支持 `--watch` 热重载 `Goosefile`） |
@@ -56,7 +56,9 @@ goose job result "$job_id" -o result.jsonl
 goose sql -C flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
 goose -C flock://analytics --input prior=@daily "SELECT count(*) FROM prior"
-goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
+# 先清除 GOOSE_CONNECT，使本地 `job('@daily')` 与本地工作区中的 targets 表关联执行
+unset GOOSE_CONNECT
+goose sql -w ./Goosefile.toml -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
 ### 非交互式 SQL 的耗时摘要
@@ -129,7 +131,7 @@ goose inspect ./sales.parquet --sample 3
 goose inspect lake.orders -w Goosefile.toml --agent
 ```
 
-`inspect` 支持 Parquet、CSV、JSON、JSONL、NDJSON、`.goose`、本地目录、远程 URI 和工作区中的表或视图。检查会分批扫描完整数据，统计行数、空值比例和极值。`--sample` 只限制整个目标的预览行数，默认 5，设为 0 可省略样本。
+`inspect` 支持 Parquet（`.parquet`/`.pq`）、CSV、TSV、JSON、JSONL、NDJSON、`.goose`、本地目录、远程 URI 和工作区中的表或视图。默认每张表最多扫描 `100,000` 行来统计行数、空值比例和极值（超出时返回 `stats_truncated: true`）；如需计算全量完整统计，请显式传入 `--max-scan-rows 0`。`--sample` 只限制整个目标的预览行数，默认 5，设为 0 可省略样本。
 
 传入 `--agent`（或在编码代理环境下自动启用）时：`goose sql` 在省略 `--format` 时默认输出带列类型的紧凑 Markdown 表格（默认 50 行上限并附截断说明），并在 `stderr` 输出 `[goose] elapsed=…` 耗时与扫描字节摘要；亦可与 `--format json` 或 `--format jsonl` 自由组合。`goose inspect --agent` 与 `goose diff --agent` 则输出有界截断的 JSON 报告。
 

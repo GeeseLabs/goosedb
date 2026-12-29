@@ -75,7 +75,7 @@ fn local_mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
 fn detect_data_file_kind(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "parquet" => Some("parquet"),
+        "parquet" | "pq" => Some("parquet"),
         "csv" => Some("csv"),
         "tsv" => Some("tsv"),
         "json" => Some("json"),

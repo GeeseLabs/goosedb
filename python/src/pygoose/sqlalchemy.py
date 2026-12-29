@@ -62,8 +62,8 @@ class _Preparer(IdentifierPreparer):
         return None if obj.schema == "default" else obj.schema
 
     def quote_schema(self, schema, force=None):
-        # Mounted schemas are exposed as catalog.schema.
-        return ".".join(self.quote_identifier(part) for part in schema.split("."))
+        # Mounted schemas are exposed as catalog.schema (nested namespaces stay one schema ident).
+        return ".".join(self.quote_identifier(part) for part in schema.split(".", 1))
 
 
 class GooseDBDialect(DefaultDialect):
