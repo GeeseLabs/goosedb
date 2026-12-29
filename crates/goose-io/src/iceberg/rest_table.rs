@@ -48,6 +48,7 @@ use super::writer::publish::RemoteMetadataPublish;
 use super::writer::serialize_iceberg_metadata_json;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::error_detail::is_rest_stage_create_unsupported;
 use crate::object_store::before_deadline;
 use crate::opendal_store::retry_backoff;
 use crate::run_io;
@@ -226,7 +227,7 @@ impl RestTable {
         match self.stage_in_namespace(None, create_namespace) {
             Ok(staged) => Ok(staged.location),
             // Catalogs without staged creation reject the request itself.
-            Err(error) if error.code == ErrorCode::InvalidSql => Ok(String::new()),
+            Err(error) if is_rest_stage_create_unsupported(&error) => Ok(String::new()),
             Err(error) => Err(error),
         }
     }
@@ -276,7 +277,9 @@ impl RestTable {
                     staged.credentials
                 }
                 // A catalog without staged creation can still create the table at commit.
-                Err(error) if error.code == ErrorCode::InvalidSql => StorageCredentials::default(),
+                Err(error) if is_rest_stage_create_unsupported(&error) => {
+                    StorageCredentials::default()
+                }
                 Err(error) => return Err(error),
             },
         };

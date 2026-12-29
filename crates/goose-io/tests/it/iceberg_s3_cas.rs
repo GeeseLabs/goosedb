@@ -34,7 +34,9 @@ use goose_io::IcebergTableWriter;
 use goose_io::OpenDalObjectStore;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::iceberg::writer::IcebergCommitResult;
 use goose_io::iceberg::writer::IcebergStagedFile;
 use goose_io::run_io;
@@ -1838,4 +1840,253 @@ async fn s3_cas_conditional_write_probe_rejects_broken_gateways_and_caches_compl
         .unwrap();
         s1_handle.abort();
     }
+}
+
+/// The manifests of a commit are deleted only when the catalog proves that nothing refers to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_creations_delete_manifests_only_after_a_proven_failure() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        /// The pointer write succeeds, but the check that follows it does not.
+        Landed,
+        /// The pointer write gets no usable answer.
+        Unanswered,
+        /// The catalog fails before the pointer write.
+        NotSent,
+    }
+    with_rebase_table(|table| {
+        table.append(1).unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let source = CatalogTableTarget::S3Cas(S3CasTableTarget {
+            warehouse: format!("s3://{BUCKET}/rebase"),
+            namespace: table.ns.clone(),
+            name: "events".into(),
+        });
+        let mut destination = 0;
+        for clone in [false, true] {
+            for fault in [Fault::Landed, Fault::Unanswered, Fault::NotSent] {
+                destination += 1;
+                let name = format!("copy{destination}");
+                let location = format!("s3://{BUCKET}/rebase/ns/{name}");
+                let prefix = format!("rebase/ns/{name}/");
+                let bound = table
+                    .catalog
+                    .bind_write(&table.ns, &name, &location, false)
+                    .unwrap();
+                let schema = RebaseTable::schema("id");
+                let staged = table.stage(&schema, 2);
+                let create = || {
+                    if clone {
+                        return goose_io::iceberg::clone_iceberg_table(
+                            &table.location,
+                            Some(source.clone()),
+                            &table.creds,
+                            &location,
+                            &table.creds,
+                            goose_io::iceberg::IcebergCloneRequest {
+                                target_catalog: Some(bound.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .map(drop);
+                    }
+                    IcebergTableWriter::commit_parquet_files_location_with_options(
+                        &location,
+                        &schema,
+                        &[],
+                        std::slice::from_ref(&staged),
+                        SinkWriteMode::Append,
+                        &SinkOptions {
+                            iceberg_catalog: Some(Box::new(bound.clone())),
+                            ..SinkOptions::default()
+                        },
+                        &table.creds,
+                    )
+                    .map(drop)
+                };
+                let pointer = format!("rebase/_catalog/tables/ns/{name}.json");
+                let gate = match fault {
+                    Fault::NotSent => table.state.pause_next("PUT", format!("{prefix}metadata/")),
+                    _ => table.state.pause_next("PUT", &pointer),
+                };
+                let result = std::thread::scope(|scope| {
+                    let writer = scope.spawn(create);
+                    runtime.block_on(gate.wait());
+                    if fault == Fault::Unanswered {
+                        let suffix: &'static str = pointer.clone().leak();
+                        table
+                            .state
+                            .put_errors
+                            .lock()
+                            .push((suffix, Some("403 Forbidden")));
+                    } else {
+                        let suffix: &'static str = format!("views/ns/{name}.json").leak();
+                        table
+                            .state
+                            .head_errors
+                            .lock()
+                            .push((suffix, "403 Forbidden"));
+                    }
+                    gate.release.set();
+                    writer.join().unwrap()
+                });
+                assert!(
+                    table.state.put_errors.lock().is_empty(),
+                    "{clone} {fault:?}"
+                );
+                assert!(
+                    table.state.head_errors.lock().is_empty(),
+                    "{clone} {fault:?}"
+                );
+                let kept = table.state.keys_with_prefix(&prefix);
+                let manifests = kept.iter().filter(|key| key.ends_with(".avro")).count();
+                match fault {
+                    Fault::Landed => {
+                        result.unwrap();
+                        assert!(manifests > 0, "{clone}: {kept:?}");
+                        let loaded = table.catalog.load_table(&table.ns, &name).unwrap();
+                        assert_eq!(loaded.unwrap().metadata.snapshots().len(), 1);
+                    }
+                    Fault::Unanswered => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::CommitUnknown, "{clone}: {error}");
+                        assert!(manifests > 0, "{clone}: {kept:?}");
+                    }
+                    Fault::NotSent => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::AuthRequired, "{clone}: {error}");
+                        assert_eq!(kept, Vec::<String>::new(), "{clone}");
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Errors keep the code and message of the request that failed, also through catalog calls that
+/// flatten them to text and while other requests fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_cas_errors_keep_their_own_code_and_message() {
+    with_rebase_table(|table| {
+        let clean = |error: &goose_io::IoError| {
+            assert!(!error.message.contains(char::is_control), "{error:?}");
+            assert!(!error.message.contains("goose-io-error"), "{error:?}");
+        };
+        // Two callers fail at the same time for different reasons.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..32 {
+                    let denied = ("denied/_namespace.json", "403 Forbidden");
+                    table.state.head_errors.lock().push(denied);
+                    let error = table
+                        .catalog
+                        .namespace_exists(&["denied".to_owned()])
+                        .unwrap_err();
+                    assert_eq!(error.code, ErrorCode::AuthRequired, "{error}");
+                    clean(&error);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..32 {
+                    let missing = table.catalog.drop_table(&table.ns, "missing", false);
+                    let error = missing.unwrap_err();
+                    assert_eq!(error.code, ErrorCode::TableNotFound, "{error}");
+                    clean(&error);
+                }
+            });
+        });
+
+        // The check after a rejected pointer write fails as well. The report names the write.
+        table.append(1).unwrap();
+        let garbage = format!("s3://{BUCKET}/rebase/garbage.json");
+        table
+            .state
+            .insert("rebase/garbage.json", b"not json".to_vec());
+        let error = table
+            .append_against(2, || {
+                let pointer = serde_json::json!({ "metadata_location": garbage });
+                table
+                    .state
+                    .insert(REBASE_POINTER, serde_json::to_vec(&pointer).unwrap());
+                *table.state.put_errors.lock() = vec![(REBASE_POINTER, Some("403 Forbidden"))];
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CommitUnknown, "{error}");
+        assert!(error.message.contains("write rejected"), "{error}");
+        assert!(!error.message.contains("Failed to parse"), "{error}");
+        clean(&error);
+    })
+    .await;
+}
+
+/// Only a missing bucket carries the marker. A missing object does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_bucket_is_told_apart_from_a_missing_object() {
+    for (served, bucket_missing) in [(BUCKET, false), ("another-bucket", true)] {
+        let state = Arc::new(MockS3Server::new(HashMap::new()));
+        let (addr, shutdown, handle) = mock_s3::start(state, served, None).await;
+        let error = tokio::task::spawn_blocking(move || {
+            let store = OpenDalObjectStore::with_credentials(s3_credentials(addr));
+            let uri = format!("s3://{BUCKET}/none.json");
+            run_io(async move { store.read_all(&uri).await }).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.code, ErrorCode::TableNotFound, "{error}");
+        let marked = goose_io::is_missing_bucket_or_container(&error);
+        assert_eq!(marked, bucket_missing, "{error}");
+        shutdown.request_shutdown();
+        let _ = handle.await;
+    }
+}
+
+#[test]
+fn storage_location_canonicalizes_s3a_and_text_purge_is_fail_closed() {
+    // 1. StorageLocation normalizes s3a://, s3n://, trailing slashes, and child containment.
+    let s3 = goose_io::StorageLocation::parse_s3_warehouse("s3://bucket/wh/").unwrap();
+    let s3a = goose_io::StorageLocation::parse_s3_warehouse("s3a://bucket/wh").unwrap();
+    let s3n = goose_io::StorageLocation::parse_s3_warehouse("s3n://bucket/wh/").unwrap();
+    assert_eq!(s3, s3a);
+    assert_eq!(s3, s3n);
+    let child = goose_io::StorageLocation::parse("s3a://bucket/wh/ns/tbl/").unwrap();
+    assert!(child.is_child_of(&s3));
+    assert!(!s3.is_child_of(&child));
+
+    // 2. Text dataset purge deletes owned part files or refuses everything if a foreign file sits
+    //    inside the directory.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("csv_tbl");
+    let part = root.join("p=A/part-00000.csv");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "id\n1\n").unwrap();
+    let foreign = root.join("notes.txt");
+    std::fs::write(&foreign, "keep me").unwrap();
+
+    let loc = root.to_str().unwrap();
+    let source = goose_io::TextTableSource::open_locations(
+        "csv_tbl",
+        vec![loc.to_owned()],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    assert!(goose_io::is_text_dataset(loc, source.keys(), "csv").unwrap());
+    let err = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+    assert!(part.exists() && foreign.exists());
+
+    std::fs::remove_file(&foreign).unwrap();
+    let outcome = goose_io::purge_dataset_directory_with_outcome(
+        loc,
+        &source,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome, goose_io::PurgeOutcome::Purged { files_deleted: 1 });
+    assert!(!root.exists());
 }

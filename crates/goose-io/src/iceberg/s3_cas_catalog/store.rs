@@ -100,17 +100,20 @@ impl OpenDalCasStore {
         let failure = match outcome {
             Ok(Some(etag)) => return Ok(ConditionalWrite::Written { etag }),
             Ok(None) => None,
-            Err(error) => Some(io_to_anyhow(error)),
+            Err(error) => Some(error),
         };
         let target = json_str(payload, "metadata_location");
         if target.is_none() && !path.ends_with(".metadata.json") {
-            return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), Err);
+            return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), |error| {
+                Err(io_to_anyhow(error))
+            });
         }
         match (self.landed(path, payload, target.as_deref()), failure) {
             (Ok(Some(etag)), _) => Ok(ConditionalWrite::Written { etag }),
             (Ok(None), None) => Ok(ConditionalWrite::PreconditionFailed),
             // The outcome stays unknown, so the caller keeps every file it may refer to.
-            (_, Some(failure)) | (Err(failure), None) => Err(failure),
+            (_, Some(failure)) => Err(io_to_anyhow(failure)),
+            (Err(error), None) => Err(error),
         }
     }
 
@@ -382,8 +385,11 @@ impl CasObjectStore for OpenDalCasStore {
             .location_policy()
             .check_read_path(prefix)
             .map_err(io_to_anyhow)?;
+        // The listing names objects by their canonical URI, also below an `s3a://` prefix.
+        let prefix = crate::canonicalize_remote_uri(prefix).map_err(io_to_anyhow)?
+            + if prefix.ends_with('/') { "/" } else { "" };
         let store = self.store.clone();
-        let key = prefix.to_owned();
+        let key = prefix.clone();
         let entries = match run_io(async move { store.list_entries(&key, true).await }) {
             Ok(entries) => entries,
             Err(err) if err.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
@@ -391,7 +397,7 @@ impl CasObjectStore for OpenDalCasStore {
         };
         let mut paths: Vec<String> = entries
             .into_iter()
-            .filter(|e| !e.is_dir && e.uri.starts_with(prefix))
+            .filter(|e| !e.is_dir && e.uri.starts_with(&prefix))
             .map(|e| e.uri)
             .collect();
         paths.sort();
@@ -742,7 +748,7 @@ impl LocalFsCasStore {
         let _guard = local_cas_shard_guard(&path);
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
-        let _lock = acquire_local_cas_lock(&lock_path)?;
+        let lock = acquire_local_cas_lock(&lock_path)?;
         // Never unlink the lock while a live CAS pointer may have concurrent waiters.
         let current = read(&path)?;
         if (expected.is_some() || bytes.is_some())
@@ -769,7 +775,10 @@ impl LocalFsCasStore {
             etag(bytes)
         } else if let Some(obj) = current {
             remove_file_resilient(&path)?;
-            obj.etag
+            crate::local_io::sync_parent_dir(&path)?;
+            drop(lock);
+            try_cleanup_local_lock_file(&path, &lock_path);
+            return Ok(ConditionalWrite::Written { etag: obj.etag });
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
         };
@@ -897,7 +906,9 @@ impl CasObjectStore for LocalFsCasStore {
         match metadata_resilient(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(S3CasError::Operation(e.to_string())),
+            Err(e) => Err(S3CasError::from(io_to_anyhow(
+                crate::local_access_error(&path, e).into(),
+            ))),
         }
     }
 

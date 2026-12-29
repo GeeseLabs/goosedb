@@ -14,21 +14,22 @@
 
 //! Optimistic commit handle and rebase validation for `S3CasCatalog`.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use goose_iceberg_catalog::s3_cas::LoadedTable;
 use goose_iceberg_spec::TableMetadata;
 use goose_ir::CommitPrecondition;
+use goose_ir::ErrorCode;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
 use super::S3CasCatalogAdapter;
-use super::canonical_s3_warehouse;
 use super::map_cas_error;
+use crate::CommitOutcome;
 use crate::IoError;
 use crate::OpenDalObjectStore;
+use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -44,15 +45,6 @@ pub(crate) struct S3CasCommit {
     write_origin: WriteOriginWire,
     /// Whether the table changed between binding and opening.
     stale: bool,
-}
-
-/// Whether the catalog holds a snapshot whose publication reported a conflict.
-pub(crate) enum ConflictOutcome {
-    /// A repeated conditional write lost to its own first attempt.
-    Landed,
-    NotCommitted,
-    /// The pointer is gone, names another table, or could not be read.
-    Unknown,
 }
 
 impl S3CasCommit {
@@ -94,21 +86,15 @@ impl S3CasCommit {
         same_layout: bool,
     ) -> exn::Result<Self, IoError> {
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
-        let canonical = canonical_s3_warehouse(location)?;
+        let canonical = StorageLocation::parse_s3_warehouse(location)?;
         catalog.check_warehouse_child(&canonical)?;
         let previous = catalog.load_table(&target.namespace, &target.name)?;
         let mut stale = false;
         let matches = match (&previous, &target.base) {
             (None, None) => true,
             (Some(loaded), None) => {
-                let table_loc = loaded
-                    .metadata
-                    .json()
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('/'))
-                    .unwrap_or_default();
-                if table_loc == canonical
+                let at_target = canonical.matches(table_location(loaded));
+                if at_target
                     && let Some(key) = policy.idempotency_key
                     && find_idempotent_snapshot(&goose_metadata(loaded)?, key).is_some()
                 {
@@ -119,13 +105,7 @@ impl S3CasCommit {
                 }
             }
             (Some(loaded), Some((expected_etag, expected_meta))) => {
-                let table_loc = loaded
-                    .metadata
-                    .json()
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('/'))
-                    .unwrap_or_default();
+                let at_target = canonical.matches(table_location(loaded));
                 let current = loaded.etag == *expected_etag
                     && loaded.pointer.metadata_location == *expected_meta;
                 let may_inspect = policy.same_layout
@@ -134,7 +114,7 @@ impl S3CasCommit {
                         policy.expected_snapshot,
                         CommitPrecondition::RequireVersion(_)
                     );
-                if table_loc == canonical && !current && may_inspect {
+                if at_target && !current && may_inspect {
                     // The binding names a revision. Its metadata file identifies the table.
                     let bound = catalog
                         .load_goose_metadata(expected_meta)
@@ -146,8 +126,7 @@ impl S3CasCommit {
                         })?;
                     let latest = goose_metadata(loaded)?;
                     let same_table = bound.table_uuid == latest.table_uuid
-                        && bound.location.trim_end_matches('/')
-                            == latest.location.trim_end_matches('/');
+                        && crate::same_storage_location(&bound.location, &latest.location);
                     let idempotent_match = same_table
                         && policy
                             .idempotency_key
@@ -176,7 +155,7 @@ impl S3CasCommit {
                         }
                     }
                 }
-                table_loc == canonical && (current || stale)
+                at_target && (current || stale)
             }
             _ => false,
         };
@@ -184,16 +163,8 @@ impl S3CasCommit {
             if policy.expected_snapshot.is_checked() {
                 match &previous {
                     Some(loaded) => {
-                        let table_loc = loaded
-                            .metadata
-                            .json()
-                            .get("location")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim_end_matches('/'))
-                            .unwrap_or_default();
-                        if table_loc == canonical
-                            && let Ok(latest) = goose_metadata(loaded)
-                        {
+                        let at_target = canonical.matches(table_location(loaded));
+                        if at_target && let Ok(latest) = goose_metadata(loaded) {
                             crate::iceberg::writer::prepare::validate_expected_snapshot_id(
                                 Some(&latest),
                                 policy.expected_snapshot,
@@ -329,20 +300,42 @@ impl S3CasCommit {
         Ok(true)
     }
 
-    /// Looks for `snapshot_id` in the current revision after its publication conflicted.
-    pub(crate) fn conflict_outcome(&self, snapshot_id: i64) -> ConflictOutcome {
-        let uuid = |table: &LoadedTable| table.metadata.json()["table-uuid"].clone();
-        let Ok(latest) = self.catalog.load_table(&self.namespace, &self.name) else {
-            return ConflictOutcome::Unknown;
+    /// Publishes `bytes`, and on an error reads the pointer again to decide what happened. The
+    /// new snapshot identifies the commit. A commit without one is identified by its metadata.
+    pub(crate) fn publish_outcome(
+        &self,
+        bytes: Vec<u8>,
+        snapshot_id: Option<i64>,
+    ) -> CommitOutcome<String> {
+        let error = match self.publish(bytes.clone()) {
+            Ok(location) => return CommitOutcome::Committed(location),
+            Err(error) => error,
         };
-        match (&self.previous, latest) {
-            (_, Some(latest)) if latest.metadata.snapshots().contains_key(&snapshot_id) => {
-                ConflictOutcome::Landed
+        let Ok(latest) = self.catalog.load_table(&self.namespace, &self.name) else {
+            return CommitOutcome::Unknown(error);
+        };
+        let uuid = |table: &LoadedTable| table.metadata.json()["table-uuid"].clone();
+        if let Some(latest) = &latest {
+            let landed = match snapshot_id {
+                Some(id) => latest.metadata.snapshots().contains_key(&id),
+                None => TableMetadata::parse(&bytes)
+                    .is_ok_and(|next| next.json() == latest.metadata.json()),
+            };
+            if landed {
+                return CommitOutcome::Committed(latest.pointer.metadata_location.clone());
             }
-            (Some(previous), Some(latest)) if uuid(previous) == uuid(&latest) => {
-                ConflictOutcome::NotCommitted
+        }
+        match (&self.previous, &latest, error.code) {
+            // A request without an answer may still arrive.
+            (_, _, ErrorCode::CommitUnknown) => CommitOutcome::Unknown(error),
+            (Some(previous), Some(latest), _) if uuid(previous) == uuid(latest) => {
+                CommitOutcome::NotCommitted(error)
             }
-            _ => ConflictOutcome::Unknown,
+            // The creation failed before it reached the pointer.
+            (None, None, code) if code != ErrorCode::CasConflict => {
+                CommitOutcome::NotCommitted(error)
+            }
+            _ => CommitOutcome::Unknown(error),
         }
     }
 
@@ -397,7 +390,7 @@ fn check_rebase(
     latest: &IcebergTableMetadata,
 ) -> exn::Result<(), IoError> {
     if bound.table_uuid != latest.table_uuid
-        || bound.location.trim_end_matches('/') != latest.location.trim_end_matches('/')
+        || !crate::same_storage_location(&bound.location, &latest.location)
     {
         exn::bail!(IoError::cas_conflict(
             "Iceberg catalog table was replaced during the write"
@@ -457,9 +450,9 @@ pub(crate) fn pinned_write_metadata(
         // The catalog names its metadata files and may keep them on any storage service.
         metadata.to_owned()
     } else {
-        let path = canonical_s3_warehouse(metadata)?;
-        check_metadata_location(&canonical_s3_warehouse(root)?, &path)?;
-        path
+        let path = StorageLocation::parse_s3_warehouse(metadata)?;
+        check_metadata_location(&StorageLocation::parse_s3_warehouse(root)?, &path)?;
+        path.into()
     };
     credentials.location_policy().check_read_path(&path)?;
     if crate::is_remote_uri(&path) {
@@ -471,26 +464,27 @@ pub(crate) fn pinned_write_metadata(
     }
 }
 
-pub(super) fn check_metadata_location(root: &str, location: &str) -> exn::Result<(), IoError> {
-    let inside_metadata = if crate::is_remote_uri(root) {
-        location
-            .strip_prefix(root)
-            .and_then(|s| s.strip_prefix("/metadata/"))
-            .is_some_and(|rel| !rel.is_empty())
-    } else {
-        Path::new(location)
-            .strip_prefix(Path::new(root))
-            .ok()
-            .is_some_and(|rel| {
-                let mut parts = rel.components();
-                matches!(parts.next(), Some(std::path::Component::Normal(dir)) if dir == "metadata")
-                    && parts.next().is_some()
-            })
-    };
-    if !inside_metadata || !location.ends_with(".metadata.json") {
+pub(super) fn check_metadata_location(
+    root: &StorageLocation,
+    location: &StorageLocation,
+) -> exn::Result<(), IoError> {
+    let inside_metadata = location
+        .relative_to(root)
+        .and_then(|path| path.strip_prefix("metadata/"))
+        .is_some_and(|name| !name.is_empty());
+    if !inside_metadata || !location.as_str().ends_with(".metadata.json") {
         exn::bail!(IoError::invalid_sql(
             "Iceberg metadata file is outside the table metadata directory"
         ));
     }
     Ok(())
+}
+
+fn table_location(table: &LoadedTable) -> &str {
+    table
+        .metadata
+        .json()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
 }

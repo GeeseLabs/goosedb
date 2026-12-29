@@ -48,6 +48,7 @@ use super::snapshot::PreparedStagedEntry;
 use super::snapshot::build_snapshot_artifacts;
 use super::stats::compute_data_file_stats;
 use super::stats::validate_precomputed_footer_stats;
+use crate::CommitOutcome;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
@@ -63,7 +64,6 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::normalize_data_file_key;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
 use crate::iceberg::rest_table::commit_backoff;
-use crate::iceberg::s3_cas_catalog::ConflictOutcome;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -413,23 +413,17 @@ impl IcebergTableWriter {
                 // the catalog shows that this attempt did not commit.
                 let attempts = std::mem::take(&mut attempt_artifacts.keys);
                 let mut uploads = std::mem::take(&mut uploaded_data_artifacts.keys);
-                let Err(err) = commit.publish(meta_bytes) else {
-                    return Ok(result);
-                };
-                let outcome = match err.code {
-                    goose_ir::ErrorCode::CasConflict => commit.conflict_outcome(result.snapshot_id),
-                    goose_ir::ErrorCode::CommitUnknown => ConflictOutcome::Unknown,
-                    // The pointer did not move, so nothing refers to the files of this attempt.
-                    _ => {
+                let err = match commit.publish_outcome(meta_bytes, Some(result.snapshot_id)) {
+                    CommitOutcome::Committed(_) => return Ok(result),
+                    CommitOutcome::NotCommitted(err)
+                        if err.code != goose_ir::ErrorCode::CasConflict =>
+                    {
                         attempt_artifacts.keys = attempts;
                         retain_worker_files(worker_uris(), &mut uploads);
                         uploaded_data_artifacts.keys = uploads;
                         return Err(err);
                     }
-                };
-                match outcome {
-                    ConflictOutcome::Landed => return Ok(result),
-                    ConflictOutcome::NotCommitted => {
+                    CommitOutcome::NotCommitted(err) => {
                         let ctx = IdempotentConflictCtx {
                             s3_cas: Some(commit),
                             rest: None,
@@ -508,7 +502,7 @@ impl IcebergTableWriter {
                         }
                         return Err(err);
                     }
-                    ConflictOutcome::Unknown => {
+                    CommitOutcome::Unknown(err) => {
                         if err.code == goose_ir::ErrorCode::CasConflict {
                             let ctx = IdempotentConflictCtx {
                                 s3_cas: Some(commit),
@@ -536,8 +530,9 @@ impl IcebergTableWriter {
                                 }
                             }
                         }
+                        err
                     }
-                }
+                };
                 crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                 if err.code == goose_ir::ErrorCode::CommitUnknown {
                     let detail = err.message.clone();
