@@ -731,3 +731,148 @@ fn optimize_cluster_ranges_and_curves() {
             .is_err()
     );
 }
+
+#[test]
+fn direct_path_and_mounted_iceberg_metadata_sql_reads_zero_avro_files() {
+    let dir = TestDir::new("iceberg_metadata_zero_avro");
+
+    // 1. Create a standalone Iceberg table inside a directory mount and an attached CAS Iceberg
+    //    catalog table.
+    let dir_mount = dir.path().join("dir_mount");
+    let direct_dir = dir_mount.join("direct_sales");
+    let direct_loc = direct_dir.to_string_lossy().replace('\'', "''");
+    let warehouse_dir = dir.path().join("warehouse");
+    std::fs::create_dir_all(&dir_mount).unwrap();
+    std::fs::create_dir_all(&warehouse_dir).unwrap();
+    let ws_toml = format!(
+        r#"version = 1
+[catalogs.lake]
+type = "cas"
+uri = "{}"
+read_only = false
+
+[catalogs.files]
+type = "directory"
+uri = "{}"
+read_only = false
+"#,
+        warehouse_dir.to_string_lossy().replace('\\', "/"),
+        dir_mount.to_string_lossy().replace('\\', "/"),
+    );
+    {
+        let mut setup = fixed_ctx(BASE_TS_MS);
+        setup
+            .apply_workspace_text(&ws_toml, goose_io::workspace::TrustPosture::TrustedHost)
+            .unwrap();
+        setup
+            .execute_etl_sql(&format!(
+                "CREATE TABLE s (id BIGINT, region VARCHAR) USING ICEBERG LOCATION '{direct_loc}' PARTITION BY (region); \
+                 INSERT INTO s VALUES (1, 'us'), (2, 'eu'); \
+                 INSERT INTO s VALUES (3, 'us')"
+            ))
+            .unwrap();
+        setup
+            .execute_etl_sql(
+                "CREATE TABLE lake.default.orders (id BIGINT, region VARCHAR) USING ICEBERG PARTITION BY (region); \
+                 INSERT INTO lake.default.orders VALUES (10, 'ap'), (20, 'eu')",
+            )
+            .unwrap();
+    }
+
+    // Collect and hide every `.avro` file under both tables.
+    let mut hidden = Vec::new();
+    let mut stack = vec![direct_dir.clone(), warehouse_dir.clone()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("avro") {
+                let off = path.with_extension("avro.off");
+                std::fs::rename(&path, &off).unwrap();
+                hidden.push((off, path));
+            }
+        }
+    }
+    assert!(!hidden.is_empty(), "expected Avro metadata files to hide");
+
+    // 2. Fresh SQL session: direct-path, directory-mount, and CAS-catalog queries on `$snapshots`,
+    //    `$history`, and `EXPLAIN` on `$manifests`/`$partitions` must succeed with zero `.avro`.
+    let mut ctx = fixed_ctx(BASE_TS_MS + 1000);
+    ctx.apply_workspace_text(&ws_toml, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+
+    for (target, expected_snaps) in [
+        (direct_loc.as_str(), 2),
+        ("files.direct_sales", 2),
+        ("lake.default.orders", 1),
+    ] {
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM iceberg_snapshots('{target}')")
+            ),
+            expected_snaps,
+            "{target}"
+        );
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM iceberg_history('{target}')")
+            ),
+            expected_snaps,
+            "{target}"
+        );
+        ctx.execute_etl_sql(&format!(
+            "EXPLAIN SELECT * FROM iceberg_manifests('{target}')"
+        ))
+        .unwrap();
+        ctx.execute_etl_sql(&format!(
+            "EXPLAIN SELECT * FROM iceberg_partitions('{target}')"
+        ))
+        .unwrap();
+        assert!(
+            query_rows(
+                &mut ctx,
+                &format!("SELECT * FROM iceberg_manifests('{target}') LIMIT 0")
+            )
+            .is_empty(),
+            "{target}"
+        );
+        assert!(
+            query_rows(
+                &mut ctx,
+                &format!("SELECT * FROM iceberg_partitions('{target}') LIMIT 0")
+            )
+            .is_empty(),
+            "{target}"
+        );
+    }
+
+    // 3. Restore `.avro` files and verify full direct-path, directory-mount & CAS queries.
+    for (off, orig) in hidden {
+        std::fs::rename(off, orig).unwrap();
+    }
+    for (target, expected_manifests, expected_rows) in [
+        (direct_loc.as_str(), 2, 3),
+        ("files.direct_sales", 2, 3),
+        ("lake.default.orders", 1, 2),
+    ] {
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                &format!("SELECT COUNT(*) FROM iceberg_manifests('{target}')")
+            ),
+            expected_manifests,
+            "{target}"
+        );
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                &format!("SELECT SUM(record_count) FROM iceberg_partitions('{target}')")
+            ),
+            expected_rows,
+            "{target}"
+        );
+    }
+}

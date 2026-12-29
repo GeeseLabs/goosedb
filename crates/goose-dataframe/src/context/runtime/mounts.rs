@@ -62,6 +62,115 @@ impl SessionContext {
             .map(|table| table.source))
     }
 
+    /// Resolves the metadata location and credentials of a mounted Iceberg table without opening
+    /// a base [`IcebergTableSource`] or reading any manifest list `.avro` files. Returns `Ok(None)`
+    /// when `name` is not a mounted Iceberg table (including non-Iceberg mounts so callers can
+    /// report the standard format error via `with_iceberg_source_checked`).
+    pub(crate) fn mounted_iceberg_metadata_location(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<(String, StorageCredentials)>, IoError> {
+        let Some((mount, namespace, table)) = self.runtime.name_parts(name) else {
+            return Ok(None);
+        };
+        let check = |path: &str| -> exn::Result<(), IoError> {
+            if self
+                .catalog_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(name, Some(&mount.alias), Some(path), true))
+            {
+                exn::bail!(IoError::access_denied("Table access denied"));
+            }
+            Ok(())
+        };
+        check(&mount.source)?;
+        mount.check_caller(self.caller.as_ref())?;
+        match mount.kind {
+            MountKind::Sample => Ok(None),
+            MountKind::Directory => {
+                let root = self.resolve_directory_namespace_root(mount, namespace)?;
+                let location = safe_child(root.as_deref().unwrap_or(&mount.source), table)?;
+                if self.is_active_namespace_root(mount, &location)? {
+                    return Ok(None);
+                }
+                if goose_io::is_remote_uri(&location) {
+                    check(&location)?;
+                    let credentials = self.mount_credentials(mount, &location)?;
+                    let opendal =
+                        goose_io::OpenDalObjectStore::from_uri(&location, credentials.clone())?;
+                    match goose_io::iceberg::metadata::find_latest_metadata_location_in_store(
+                        &opendal, &location,
+                    ) {
+                        Ok(Some((_, meta_uri, _))) => {
+                            check(&meta_uri)?;
+                            Ok(Some((meta_uri, credentials)))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(err) if err.code == ErrorCode::TableNotFound => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.location_policy().check_read_path(&location)?;
+                    check(&location)?;
+                    let path = goose_io::local_path_from_location(&location)?;
+                    if path.is_dir()
+                        && !contains_child_tables(&path)?
+                        && goose_io::iceberg::metadata::try_is_iceberg_table_dir(&path)?
+                    {
+                        let credentials = self.mount_credentials(mount, &location)?;
+                        Ok(Some((location, credentials)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            MountKind::Iceberg => {
+                let credentials = self.mount_credentials(mount, &mount.source)?;
+                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    &mount.source,
+                    credentials.clone(),
+                )?;
+                let identifier = directory_table_id(namespace, table);
+                match catalog.load_table_entry(&identifier.namespace, &identifier.name)? {
+                    Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(loaded)) => {
+                        let location = loaded.pointer.metadata_location;
+                        check(&location)?;
+                        Ok(Some((location, credentials)))
+                    }
+                    Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(_)) => {
+                        Ok(None)
+                    }
+                    None => {
+                        let Some(location) =
+                            catalog.discover(&identifier.namespace, &identifier.name)?
+                        else {
+                            return Ok(None);
+                        };
+                        check(&location)?;
+                        Ok(Some((location, credentials)))
+                    }
+                }
+            }
+            MountKind::IcebergRest => {
+                let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
+                let ns_owned = namespace.unwrap_or("default").to_owned();
+                let table_owned = table.to_owned();
+                let found = goose_io::run_io(async move {
+                    client.load_registration(&ns_owned, &table_owned).await
+                });
+                let (location, grants) = match found {
+                    Ok(value) => value,
+                    Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                check(&location)?;
+                self.location_policy().check_read_path(&location)?;
+                let grants = self.rest_credentials(mount, &location, grants)?;
+                Ok(Some((location, grants)))
+            }
+        }
+    }
+
     /// Resolves one table in an attached mount without adding it to the session catalog.
     pub fn inspect_mount_table(
         &self,
