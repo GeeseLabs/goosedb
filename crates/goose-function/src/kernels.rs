@@ -23,8 +23,6 @@ mod hash;
 use std::fmt;
 
 pub(crate) use arith::FloatCanonical;
-pub use arith::canonicalize_f32_nan;
-pub use arith::canonicalize_f64_nan;
 #[cfg(feature = "test-utils")]
 pub use arith::eval_abs;
 pub(crate) use arith::eval_abs_active;
@@ -66,6 +64,8 @@ pub use decimal_arith::try_adjusted_decimal_product_selected;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantRef;
+pub use goose_ir::types::canonicalize_f32_nan;
+pub use goose_ir::types::canonicalize_f64_nan;
 use goose_vector::bitmap::Bitmap;
 use goose_vector::bitmap::MutableBitmap;
 use goose_vector::bitmap::combine_nulls;

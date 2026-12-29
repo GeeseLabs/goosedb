@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_function::kernels::canonicalize_f64_nan;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
+use goose_ir::types::canonicalize_f64_nan;
 
 use super::CmpOp;
 use super::KernelErrorKind;

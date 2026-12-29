@@ -1434,3 +1434,133 @@ fn float_arithmetic_canonicalizes_nan_and_preserves_signed_zero() {
     };
     assert_eq!(res32.to_bits(), pos_nan32.to_bits());
 }
+
+#[test]
+fn decimal_float_arithmetic_canonicalizes_nan_and_preserves_signed_zero() {
+    use goose_function::FuncRegistry;
+    use goose_ir::Expr;
+
+    let reg = FuncRegistry::get();
+    let payload_nan = f64::from_bits(0xfff8_0000_0000_0042);
+    let canon_nan_bits = f64::NAN.to_bits();
+    let dec_dt = DataType::Decimal(10, 2);
+
+    // Every (Decimal128 op Float64) case that produces NaN (including x86 `-NaN` from 0/0, 0*inf,
+    // x%0, and arbitrary payload NaNs) must match bit-for-bit across ConstEval, Const-Const,
+    // Flat-Const, Const-Flat, and Flat-Flat.
+    let nan_cases = [
+        (
+            BinaryOp::Add,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(payload_nan),
+        ),
+        (
+            BinaryOp::Sub,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(payload_nan),
+        ),
+        (
+            BinaryOp::Mul,
+            ScalarValue::Decimal128(0, 10, 2),
+            ScalarValue::Float64(f64::INFINITY),
+        ),
+        (
+            BinaryOp::Mul,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(payload_nan),
+        ),
+        (
+            BinaryOp::Div,
+            ScalarValue::Decimal128(0, 10, 2),
+            ScalarValue::Float64(0.0),
+        ),
+        (
+            BinaryOp::Div,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(payload_nan),
+        ),
+        (
+            BinaryOp::Mod,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(0.0),
+        ),
+        (
+            BinaryOp::Mod,
+            ScalarValue::Decimal128(100, 10, 2),
+            ScalarValue::Float64(payload_nan),
+        ),
+    ];
+    for (op, lhs_sv, rhs_sv) in nan_cases {
+        let expr = Expr::BinaryExpr {
+            left: Box::new(Expr::Literal(lhs_sv.clone())),
+            op,
+            right: Box::new(Expr::Literal(rhs_sv.clone())),
+            data_type: DataType::Float64,
+        };
+        let ScalarValue::Float64(ce) = reg.eval_constant_expr(&expr).unwrap() else {
+            panic!("expected Float64 from ConstEval for {op}");
+        };
+        let c_lhs = Vector::new_constant(lhs_sv.clone(), 2);
+        let c_rhs = Vector::new_constant(rhs_sv.clone(), 2);
+        let f_lhs = Vector::from_scalars(&dec_dt, &[lhs_sv.clone(), lhs_sv]).unwrap();
+        let f_rhs = Vector::from_scalars(&DataType::Float64, &[rhs_sv.clone(), rhs_sv]).unwrap();
+        for (label, vec) in [
+            ("const-const", eval_binary(&c_lhs, op, &c_rhs).unwrap()),
+            ("flat-const", eval_binary(&f_lhs, op, &c_rhs).unwrap()),
+            ("const-flat", eval_binary(&c_lhs, op, &f_rhs).unwrap()),
+            ("flat-flat", eval_binary(&f_lhs, op, &f_rhs).unwrap()),
+        ] {
+            let ScalarValue::Float64(v) = vec.get_scalar(0) else {
+                panic!("expected Float64 for {label} {op}");
+            };
+            assert_eq!(ce.to_bits(), canon_nan_bits, "ConstEval {op}");
+            assert_eq!(v.to_bits(), canon_nan_bits, "{label} {op}");
+        }
+    }
+
+    // Signed zero `-0.0` is preserved identically across ConstEval, Const-Const, Flat-Const,
+    // Flat-Flat.
+    let neg_zero_cases = [
+        (
+            BinaryOp::Mul,
+            ScalarValue::Decimal128(0, 10, 2),
+            ScalarValue::Float64(-1.0),
+        ),
+        (
+            BinaryOp::Mul,
+            ScalarValue::Decimal128(-100, 10, 2),
+            ScalarValue::Float64(0.0),
+        ),
+        (
+            BinaryOp::Div,
+            ScalarValue::Decimal128(0, 10, 2),
+            ScalarValue::Float64(-2.0),
+        ),
+    ];
+    for (op, lhs_sv, rhs_sv) in neg_zero_cases {
+        let expr = Expr::BinaryExpr {
+            left: Box::new(Expr::Literal(lhs_sv.clone())),
+            op,
+            right: Box::new(Expr::Literal(rhs_sv.clone())),
+            data_type: DataType::Float64,
+        };
+        let ScalarValue::Float64(ce) = reg.eval_constant_expr(&expr).unwrap() else {
+            panic!("expected Float64");
+        };
+        let c_lhs = Vector::new_constant(lhs_sv.clone(), 2);
+        let c_rhs = Vector::new_constant(rhs_sv.clone(), 2);
+        let f_lhs = Vector::from_scalars(&dec_dt, &[lhs_sv.clone(), lhs_sv]).unwrap();
+        let f_rhs = Vector::from_scalars(&DataType::Float64, &[rhs_sv.clone(), rhs_sv]).unwrap();
+        assert_eq!(ce.to_bits(), (-0.0_f64).to_bits(), "ConstEval -0.0 {op}");
+        for (label, vec) in [
+            ("const-const", eval_binary(&c_lhs, op, &c_rhs).unwrap()),
+            ("flat-const", eval_binary(&f_lhs, op, &c_rhs).unwrap()),
+            ("flat-flat", eval_binary(&f_lhs, op, &f_rhs).unwrap()),
+        ] {
+            let ScalarValue::Float64(v) = vec.get_scalar(0) else {
+                panic!("expected Float64");
+            };
+            assert_eq!(v.to_bits(), (-0.0_f64).to_bits(), "{label} -0.0 {op}");
+        }
+    }
+}

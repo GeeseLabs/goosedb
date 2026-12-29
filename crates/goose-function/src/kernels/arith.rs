@@ -38,27 +38,6 @@ use crate::kernels::decimal_arith::Coefficients;
 use crate::kernels::decimal_arith::eval_decimal_binary;
 use crate::kernels::decimal_arith::eval_fixed_decimal;
 
-/// Canonicalizes any IEEE-754 `f32` `NaN` sign bit or payload (e.g. `-NaN`) to the single
-/// canonical quiet `NaN` (`f32::NAN`), while preserving `-0.0` vs `+0.0` and all finite or
-/// infinite values bit-for-bit.
-///
-/// IEEE-754 leaves the sign bit and payload of `NaN` results unspecified across scalar vs SIMD
-/// codegen and commutative operand orderings (e.g. `(-NaN) * NaN` under `-O3`, or `inf / inf`
-/// producing `-NaN` on x86_64). Shared by `goose-function` kernels and `goose-exec` `lane_ir` so
-/// `ConstEval`, `ConstantFolding`, and vectorized execution agree bit-for-bit.
-#[inline(always)]
-pub fn canonicalize_f32_nan(value: f32) -> f32 {
-    if value.is_nan() { f32::NAN } else { value }
-}
-
-/// Canonicalizes any IEEE-754 `f64` `NaN` sign bit or payload (e.g. `-NaN`) to the single
-/// canonical quiet `NaN` (`f64::NAN`), while preserving `-0.0` vs `+0.0` and all finite or
-/// infinite values bit-for-bit.
-#[inline(always)]
-pub fn canonicalize_f64_nan(value: f64) -> f64 {
-    if value.is_nan() { f64::NAN } else { value }
-}
-
 pub(crate) trait FloatCanonical: Copy {
     fn canonicalize_nan(self) -> Self;
 }
@@ -66,14 +45,14 @@ pub(crate) trait FloatCanonical: Copy {
 impl FloatCanonical for f32 {
     #[inline(always)]
     fn canonicalize_nan(self) -> Self {
-        canonicalize_f32_nan(self)
+        goose_ir::types::canonicalize_f32_nan(self)
     }
 }
 
 impl FloatCanonical for f64 {
     #[inline(always)]
     fn canonicalize_nan(self) -> Self {
-        canonicalize_f64_nan(self)
+        goose_ir::types::canonicalize_f64_nan(self)
     }
 }
 
