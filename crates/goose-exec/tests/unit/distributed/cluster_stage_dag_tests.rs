@@ -140,6 +140,8 @@ fn empty_stage(exchange: u64) -> StageSpec {
         observed_limit: None,
         promote_from: None,
         on_decline: None,
+        gate_by: None,
+        is_gate: false,
     }
 }
 
@@ -304,6 +306,8 @@ fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks()
         observed_limit: None,
         promote_from: None,
         on_decline: None,
+        gate_by: None,
+        is_gate: false,
     };
 
     for max_heavy in [1usize, 2usize] {

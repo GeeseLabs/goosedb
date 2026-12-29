@@ -983,4 +983,182 @@ fn infallible_scalar_subquery_guard_keeps_permission_ctes_scoped_and_roots_large
         !fact_in_left_mark_build,
         "largest-leaf root selection must never place fact_sales on a LeftMark build side: {ds54_out:#?}"
     );
+    // Case 2 (`DS54` shape) now also scopes `permission`'s helper CTEs inside `LeftSemi(...,
+    // sub_fail)` so no un-gated top-level CTE scans `fact_sales`!
+    fn has_ungated_fact_scan(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::TableScan(scan) => scan.table_name == "fact_sales",
+            LogicalPlan::Join {
+                kind: JoinKind::Regular(JoinType::LeftSemi),
+                condition: None,
+                ..
+            } => false,
+            _ => plan.children().into_iter().any(has_ungated_fact_scan),
+        }
+    }
+    if let LogicalPlan::WithCtes { ctes, .. } = &ds54_out {
+        for cte in ctes {
+            assert!(
+                !has_ungated_fact_scan(&cte.plan),
+                "DS54 top-level CTE {} must not scan fact_sales outside a LeftSemi gate: {ds54_out:#?}",
+                cte.id
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_expr_error_predicate_is_exact_across_all_i8_and_u8_pairs() {
+    use goose_ir::ScalarValue;
+    use goose_ir::UnaryOp;
+    use goose_optimizer::test_utils::subquery::checked_expr_error_predicate;
+
+    fn eval_bool_i8(expr: &Expr, x: i8) -> bool {
+        match expr {
+            Expr::Literal(ScalarValue::Boolean(b)) => *b,
+            Expr::BinaryExpr {
+                left,
+                op: BinaryOp::Or,
+                right,
+                ..
+            } => eval_bool_i8(left, x) || eval_bool_i8(right, x),
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } => {
+                let Expr::Column { .. } = left.as_ref() else {
+                    panic!("unexpected lhs: {left:?}");
+                };
+                let Expr::Literal(ScalarValue::Int8(rhs)) = right.as_ref() else {
+                    panic!("unexpected rhs: {right:?}");
+                };
+                match op {
+                    BinaryOp::Eq => x == *rhs,
+                    BinaryOp::Lt => x < *rhs,
+                    BinaryOp::Gt => x > *rhs,
+                    _ => panic!("unexpected op: {op:?}"),
+                }
+            }
+            _ => panic!("unexpected expr: {expr:?}"),
+        }
+    }
+
+    fn eval_bool_u8(expr: &Expr, x: u8) -> bool {
+        match expr {
+            Expr::Literal(ScalarValue::Boolean(b)) => *b,
+            Expr::BinaryExpr {
+                left,
+                op: BinaryOp::Or,
+                right,
+                ..
+            } => eval_bool_u8(left, x) || eval_bool_u8(right, x),
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } => {
+                let Expr::Column { .. } = left.as_ref() else {
+                    panic!("unexpected lhs: {left:?}");
+                };
+                let Expr::Literal(ScalarValue::UInt8(rhs)) = right.as_ref() else {
+                    panic!("unexpected rhs: {right:?}");
+                };
+                match op {
+                    BinaryOp::Eq => x == *rhs,
+                    BinaryOp::Lt => x < *rhs,
+                    BinaryOp::Gt => x > *rhs,
+                    _ => panic!("unexpected op: {op:?}"),
+                }
+            }
+            _ => panic!("unexpected expr: {expr:?}"),
+        }
+    }
+
+    let f_i8 = Field::new("x", DataType::Int8, true).with_id(next_column_id());
+    let s_i8 = Schema::new(vec![f_i8.clone()]);
+    let neg_expr = Expr::UnaryExpr {
+        op: UnaryOp::Neg,
+        expr: Box::new(col_ref(&f_i8)),
+        data_type: DataType::Int8,
+    };
+    let neg_pred = checked_expr_error_predicate(&neg_expr, &s_i8).unwrap();
+    for x in i8::MIN..=i8::MAX {
+        assert_eq!(eval_bool_i8(&neg_pred, x), x.checked_neg().is_none());
+    }
+
+    type I8Case = (Expr, fn(i8, i8) -> Option<i8>);
+    for c in i8::MIN..=i8::MAX {
+        let cases: [I8Case; 5] = [
+            (
+                binary(col_ref(&f_i8), BinaryOp::Add, lit(c)),
+                i8::checked_add,
+            ),
+            (binary(lit(c), BinaryOp::Add, col_ref(&f_i8)), |x, k| {
+                k.checked_add(x)
+            }),
+            (
+                binary(col_ref(&f_i8), BinaryOp::Sub, lit(c)),
+                i8::checked_sub,
+            ),
+            (binary(lit(c), BinaryOp::Sub, col_ref(&f_i8)), |x, k| {
+                k.checked_sub(x)
+            }),
+            (
+                binary(col_ref(&f_i8), BinaryOp::Mul, lit(c)),
+                i8::checked_mul,
+            ),
+        ];
+        for (expr, oracle) in cases {
+            let pred = checked_expr_error_predicate(&expr, &s_i8).unwrap();
+            for x in i8::MIN..=i8::MAX {
+                assert_eq!(
+                    eval_bool_i8(&pred, x),
+                    oracle(x, c).is_none(),
+                    "i8 mismatch for x={x}, c={c}, expr={expr:?}, pred={pred:?}"
+                );
+            }
+        }
+    }
+
+    let f_u8 = Field::new("x", DataType::UInt8, true).with_id(next_column_id());
+    let s_u8 = Schema::new(vec![f_u8.clone()]);
+    type U8Case = (Expr, fn(u8, u8) -> Option<u8>);
+    for c in u8::MIN..=u8::MAX {
+        let cases: [U8Case; 4] = [
+            (
+                binary(col_ref(&f_u8), BinaryOp::Add, lit(c)),
+                u8::checked_add,
+            ),
+            (
+                binary(col_ref(&f_u8), BinaryOp::Sub, lit(c)),
+                u8::checked_sub,
+            ),
+            (binary(lit(c), BinaryOp::Sub, col_ref(&f_u8)), |x, k| {
+                k.checked_sub(x)
+            }),
+            (
+                binary(col_ref(&f_u8), BinaryOp::Mul, lit(c)),
+                u8::checked_mul,
+            ),
+        ];
+        for (expr, oracle) in cases {
+            let pred = checked_expr_error_predicate(&expr, &s_u8).unwrap();
+            for x in u8::MIN..=u8::MAX {
+                assert_eq!(
+                    eval_bool_u8(&pred, x),
+                    oracle(x, c).is_none(),
+                    "u8 mismatch for x={x}, c={c}, expr={expr:?}, pred={pred:?}"
+                );
+            }
+        }
+    }
+
+    // Negative guardrail: division or variable-by-variable checked arithmetic returns `None`.
+    let f_y = Field::new("y", DataType::Int8, true).with_id(next_column_id());
+    let s_xy = Schema::new(vec![f_i8.clone(), f_y.clone()]);
+    assert!(
+        checked_expr_error_predicate(&binary(col_ref(&f_i8), BinaryOp::Div, lit(0i8)), &s_xy)
+            .is_none()
+    );
+    assert!(
+        checked_expr_error_predicate(&binary(col_ref(&f_i8), BinaryOp::Add, col_ref(&f_y)), &s_xy)
+            .is_none()
+    );
 }

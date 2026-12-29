@@ -754,6 +754,7 @@ pub mod subquery {
     pub use crate::rules::subquery::SubqueryDecorrelation;
     pub use crate::rules::subquery::domain::reserve_cte_ids;
     pub use crate::rules::subquery::guard_tree::UncorrelatedConjunctKind;
+    pub use crate::rules::subquery::guard_tree::checked_expr_error_predicate;
     pub use crate::rules::subquery::lift::SubqueryGuardPolicy;
     pub use crate::rules::subquery::lift::TEST_IDENTITY_FIELDS;
     pub use crate::rules::subquery::lift::TEST_IDENTITY_PLANS;

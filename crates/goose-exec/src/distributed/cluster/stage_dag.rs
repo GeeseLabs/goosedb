@@ -61,6 +61,13 @@ pub struct StageSpec {
     pub observed_limit: Option<f64>,
     pub promote_from: Option<usize>,
     pub on_decline: Option<Alternate>,
+    /// Optional upstream stage whose 0-row output guarantees this stage's output is never needed
+    /// (e.g. the probe subgraph of a keyless `LeftSemi` guard whose right trigger emitted 0 rows).
+    pub gate_by: Option<usize>,
+    /// Whether downstream stages depend on this stage's exact row count as a `gate_by` trigger;
+    /// forces materialization so the scheduler observes exact row counts before releasing gated
+    /// stages.
+    pub is_gate: bool,
 }
 
 #[derive(Default)]
@@ -82,6 +89,8 @@ impl StageSpec {
             && !self.track_null_key
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
+            && self.gate_by.is_none()
+            && !self.is_gate
     }
 
     fn can_pipeline(&self) -> bool {
@@ -297,6 +306,7 @@ pub struct StageDag {
     pub local_ctes: Vec<PhysicalCteDef>,
     pub scan_edges: HashMap<usize, Vec<(usize, u32, usize, FilterKind)>>,
     pub composite_scan_edges: HashMap<usize, Vec<CompositeScanEdgeEntry>>,
+    pub active_gate: Option<usize>,
 }
 
 pub enum Definition {

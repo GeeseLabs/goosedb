@@ -15,6 +15,7 @@
 //! Stage DAG compilation from physical plans into exchange-bounded stages.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use goose_ir::Partitioning;
@@ -165,8 +166,14 @@ impl StageDag {
                 let mut plan = match self.definitions.get_mut(id) {
                     Some(Definition::Local) => return Ok(()),
                     Some(Definition::Shared(stage, source)) => {
-                        inputs.data.push(*stage);
+                        let stage_idx = *stage;
                         let mut source = source.clone();
+                        if let Some(old_gate) = self.stages[stage_idx].gate_by
+                            && self.active_gate != Some(old_gate)
+                        {
+                            self.clear_gate_matching(stage_idx, old_gate);
+                        }
+                        inputs.data.push(stage_idx);
                         if let PhysicalPlan::ExchangeSource { schema, .. } = &mut source {
                             *schema = consumer_schema;
                         }
@@ -246,6 +253,89 @@ impl StageDag {
                     }
                 }
                 inputs.scans += 1;
+            }
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                on,
+                filter,
+                ..
+            } if !build.local_ctes
+                && on.is_empty()
+                && filter.is_none()
+                && crate::engine::pipeline::decompose::empty_right_means_empty_output(
+                    *join_type,
+                )
+                && self.plan_emits_stages(left)
+                && self.plan_is_gateable_left(left)
+                && (matches!(
+                    right.as_ref(),
+                    PhysicalPlan::Exchange { .. } | PhysicalPlan::CteRef { .. }
+                ) || crate::planner::properties::delivered_distribution(right)
+                    == crate::planner::properties::Distribution::Single) =>
+            {
+                let gate_stage = if matches!(
+                    right.as_ref(),
+                    PhysicalPlan::Exchange { .. } | PhysicalPlan::CteRef { .. }
+                ) {
+                    let before = inputs.data.len();
+                    self.cut(right, inputs, false, build)?;
+                    (inputs.data.len() == before + 1).then(|| inputs.data[before])
+                } else {
+                    Some(self.emit(
+                        right,
+                        inputs,
+                        EmitExchangeSpec {
+                            extra: Some(Partitioning::Broadcast),
+                            ..Default::default()
+                        },
+                        build,
+                    )?)
+                };
+                if let Some(gate_stage) = gate_stage {
+                    let stage_start = self.stages.len();
+                    let prev_gate = self.active_gate;
+                    self.active_gate = Some(gate_stage);
+                    // Keep the entire gated `left` subtree behind a single gated exchange boundary
+                    // so skipping `gate_stage` replaces `left` with `EmptyRelation` directly at
+                    // this keyless join rather than leaving inner keyed joins exposed in the
+                    // un-gated consumer fragment.
+                    let res = if matches!(
+                        left.as_ref(),
+                        PhysicalPlan::Exchange { .. } | PhysicalPlan::CteRef { .. }
+                    ) {
+                        self.cut(left, inputs, keep, build)
+                    } else {
+                        let left_part = if crate::planner::properties::delivered_distribution(left)
+                            == crate::planner::properties::Distribution::Single
+                        {
+                            Partitioning::Single
+                        } else {
+                            Partitioning::RoundRobin(build.workers)
+                        };
+                        self.emit(
+                            left,
+                            inputs,
+                            EmitExchangeSpec {
+                                extra: Some(left_part),
+                                ..Default::default()
+                            },
+                            build,
+                        )
+                        .map(|_| ())
+                    };
+                    self.active_gate = prev_gate;
+                    res?;
+                    if self.stages[stage_start..]
+                        .iter()
+                        .any(|s| s.gate_by == Some(gate_stage))
+                    {
+                        self.stages[gate_stage].is_gate = true;
+                    }
+                } else {
+                    self.cut(left, inputs, keep, build)?;
+                }
             }
             PhysicalPlan::HashJoin { .. } if build.tcp.is_some() => {
                 let tcp_env = build.tcp.expect("TCP graph");
@@ -492,9 +582,94 @@ impl StageDag {
             observed_limit,
             promote_from,
             on_decline: None,
+            gate_by: self.active_gate,
+            is_gate: false,
         });
         parent.data.push(stage);
         Ok(stage)
+    }
+
+    fn plan_emits_stages(&self, plan: &PhysicalPlan) -> bool {
+        let mut emits = false;
+        plan.visit(&mut |node| {
+            if matches!(
+                node,
+                PhysicalPlan::Exchange { .. } | PhysicalPlan::CteRef { .. }
+            ) {
+                emits = true;
+            }
+        });
+        emits
+    }
+
+    fn plan_is_gateable_left(&self, plan: &PhysicalPlan) -> bool {
+        fn check(
+            plan: &PhysicalPlan,
+            defs: &[Definition],
+            stages: &[StageSpec],
+            visited: &mut HashSet<usize>,
+        ) -> bool {
+            if crate::engine::pipeline::decompose::plan_may_error(plan)
+                || crate::engine::pipeline::decompose::plan_is_volatile_or_oneshot(plan)
+            {
+                return false;
+            }
+            let mut ok = true;
+            plan.visit(&mut |node| {
+                if !ok {
+                    return;
+                }
+                if let PhysicalPlan::CteRef { id, .. } = node {
+                    let idx = *id as usize;
+                    if !visited.insert(idx) {
+                        return;
+                    }
+                    match defs.get(idx) {
+                        Some(Definition::Pending(def_plan)) => {
+                            if !check(def_plan, defs, stages, visited) {
+                                ok = false;
+                            }
+                        }
+                        Some(Definition::Shared(stage_idx, _))
+                            if crate::engine::pipeline::decompose::plan_may_error(
+                                &stages[*stage_idx].plan,
+                            ) =>
+                        {
+                            ok = false;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            ok
+        }
+        check(plan, &self.definitions, &self.stages, &mut HashSet::new())
+    }
+
+    fn clear_gate_matching(&mut self, stage_idx: usize, target_gate: usize) {
+        if self.stages[stage_idx].gate_by != Some(target_gate) {
+            return;
+        }
+        self.stages[stage_idx].gate_by = None;
+        let mut deps = self.stages[stage_idx].inputs.data.clone();
+        deps.extend(
+            self.stages[stage_idx]
+                .inputs
+                .filter_edges
+                .iter()
+                .map(|e| e.producer),
+        );
+        deps.extend(
+            self.stages[stage_idx]
+                .inputs
+                .composite_filter_edges
+                .iter()
+                .map(|e| e.producer),
+        );
+        deps.extend(self.stages[stage_idx].promote_from);
+        for dep in deps {
+            self.clear_gate_matching(dep, target_gate);
+        }
     }
 
     /// Marks every hash-partitioned producer stage that feeds the right side of an
@@ -545,7 +720,7 @@ impl StageDag {
         run: &(impl Fn(&PhysicalPlan, u64, Partitioning, bool) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
         state.check_aborted()?;
-        let (graph, _) = Self::compile(
+        let (graph, inputs) = Self::compile(
             plan,
             Build {
                 state,
@@ -554,9 +729,16 @@ impl StageDag {
                 local_ctes: workers == 1,
             },
         )?;
-        graph.run(
+        let inline: HashMap<u64, usize> = graph
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| stage.gate_by.is_some())
+            .map(|(i, stage)| (stage.exchange, i))
+            .collect();
+        let outputs = graph.run(
             state,
-            &HashMap::new(),
+            &inline,
             MAX_CONCURRENT_STAGES,
             &|_, _| true,
             &|mut stage, _, _| {
@@ -578,6 +760,7 @@ impl StageDag {
             },
             &|| {},
         )?;
+        inputs.prepare(plan, &outputs, &inline, state.catalog);
         layouts.check_fragment(plan, workers, state, &mut |p, id, part, track_null_key| {
             run(p, id, part, track_null_key)
         })?;
@@ -990,7 +1173,9 @@ impl StageDag {
             .iter()
             .enumerate()
             .filter(|(_, stage)| {
-                stage.promote_from.is_some() || stage.on_decline.as_ref().is_some_and(|f| f.promote)
+                stage.promote_from.is_some()
+                    || stage.on_decline.as_ref().is_some_and(|f| f.promote)
+                    || stage.gate_by.is_some()
             })
             .map(|(i, stage)| (stage.exchange, i))
             .collect();
