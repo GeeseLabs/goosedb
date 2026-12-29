@@ -15,8 +15,9 @@
 //! Consolidated end-to-end integration tests for CLI/REPL/TUI polish contracts:
 //! 1. Non-empty SVG profile export (`--perf-out` local/multi-stmt/remote & `.perf export`) with
 //!    strict XML escaping.
-//! 2. Zero open-pipe `stdin` hang on `goose ./dir` and `goose ./file.parquet`, and skipping
-//!    internal `_catalog` / `_gooseflow` directories in inventory scans.
+//! 2. Zero open-pipe `stdin` hang on `goose ./file.parquet` and TTY-stdout `goose ./dir`,
+//!    deterministic EOF / slow-pipe handling for non-TTY or explicit `--format` `goose ./dir`, and
+//!    skipping internal `_catalog` / `_gooseflow` directories in inventory scans.
 //! 3. Backslash shortcuts (`\h`, `\dn`, `\dv`, `\c`), bare `.connect` / `\c` parity, and bare `?`
 //!    AI usage/setup hint.
 //! 4. Ad-hoc `-C http://...` URL persistence in `recent_jobs.jsonl` for `--detach --tag` (`@<tag>`
@@ -114,13 +115,16 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
         String::from_utf8_lossy(&gen_pq.stderr)
     );
 
-    // 2. Open-pipe stdin (write end kept open in parent -> zero EOF!) on `goose ./lake_dir`, `goose
-    //    sql ./lake_dir`, `goose ./lake_dir/sales.parquet`, and internal-only CAS dir.
+    // 2. Closed empty pipe (EOF) on non-TTY / explicit `--format` `goose ./lake_dir`, `goose sql
+    //    ./lake_dir`, and internal-only CAS dir resolves cleanly, while file preview (`goose
+    //    ./lake_dir/sales.parquet`) never reads or blocks on an open unclosed stdin pipe. Open-pipe
+    //    stdin with TTY stdout on directory targets is covered in the PTY test below.
     for dir_args in [
         &["./lake_dir", "--format", "jsonl"][..],
         &["sql", "./lake_dir", "--format", "jsonl"][..],
     ] {
-        let (stdin_read, _keep_write_open) = std::io::pipe().unwrap();
+        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
+        drop(stdin_write);
         let out = goose(root)
             .args(dir_args)
             .stdin(Stdio::from(stdin_read))
@@ -167,14 +171,15 @@ fn svg_perf_export_open_pipe_dir_file_and_internal_dir_filtering() {
     assert_eq!(file_rows.len(), 5);
     assert_eq!(file_rows[0], json!({"id": 1, "label": "row_1"}));
 
-    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and never hangs on
-    // open stdin pipe.
+    // Directory containing ONLY `_catalog` and `_gooseflow` has 0 user files and reports the
+    // missing-SQL diagnostic on empty EOF stdin.
     let cas_only = root.join("cas_only");
     fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
     fs::create_dir_all(cas_only.join("_gooseflow")).unwrap();
     fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
     fs::write(cas_only.join("_gooseflow/run.json"), "{}").unwrap();
-    let (cas_stdin_read, _keep_cas_write_open) = std::io::pipe().unwrap();
+    let (cas_stdin_read, cas_stdin_write) = std::io::pipe().unwrap();
+    drop(cas_stdin_write);
     let cas_out = goose(root)
         .args(["./cas_only"])
         .stdin(Stdio::from(cas_stdin_read))
@@ -551,6 +556,9 @@ fn pty_interactive_tui_and_dumb_repl_exit_zero_after_recovered_sql_errors_and_op
     let root = &home.0;
     let csv = root.join("tiny.csv");
     fs::write(&csv, "id,name\n1,goose\n").unwrap();
+    let cas_only = root.join("cas_only");
+    fs::create_dir_all(cas_only.join("_catalog/main")).unwrap();
+    fs::write(cas_only.join("_catalog/main/t.json"), "{}").unwrap();
 
     let driver = root.join("pty_exit_and_pipe_check.py");
     fs::write(
@@ -611,11 +619,15 @@ def wait_exit(child, fd, buf, timeout=15):
             return os.waitstatus_to_exitcode(status)
     raise AssertionError("child process did not exit within timeout")
 
-binary, csv_path, dir_path = sys.argv[1], sys.argv[2], sys.argv[3]
+binary, csv_path, dir_path, cas_dir_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
-# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv` and `goose ./dir`) must
-#    never block waiting for stdin bytes/EOF.
-for target in [csv_path, dir_path]:
+# 1. Subprocess with open stdin=PIPE and TTY stdout (`goose ./tiny.csv`, `goose ./dir`, and
+#    `goose ./cas_only`) must never block waiting for stdin bytes/EOF.
+for target, expect_ok, marker in [
+    (csv_path, True, b"goose"),
+    (dir_path, True, b"tiny.csv"),
+    (cas_dir_path, False, b"A catalog directory needs SQL input."),
+]:
     master_fd, slave_fd = pty.openpty()
     proc = subprocess.Popen(
         [binary, target],
@@ -648,8 +660,11 @@ for target in [csv_path, dir_path]:
                         break
                     out.extend(chunk)
                 break
-        assert rc == 0, f"{target} exited {rc}: {out!r}"
-        assert b"tiny.csv" in out or b"goose" in out, f"missing preview output for {target}: {out!r}"
+        if expect_ok:
+            assert rc == 0, f"{target} exited {rc}: {out!r}"
+        else:
+            assert rc is not None and rc != 0, f"{target} unexpectedly exited {rc}: {out!r}"
+        assert marker in out, f"missing {marker!r} for {target}: {out!r}"
     finally:
         proc.stdin.close()
         os.close(master_fd)
@@ -801,6 +816,7 @@ finally:
         .arg(env!("CARGO_BIN_EXE_goose"))
         .arg(&csv)
         .arg(root)
+        .arg(&cas_only)
         .output()
         .unwrap();
     assert!(
