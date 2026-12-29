@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -692,7 +693,7 @@ func TestLiveNDJSONStreamAndFallback(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if body.SQL == "ddl" && body.ResultMode == "stream" {
 				w.WriteHeader(http.StatusBadRequest)
-				io.WriteString(w, `{"error":{"code":"invalid_sql","message":"stream result_mode requires a single read-only statement","retryable":false}}`)
+				io.WriteString(w, `{"error":{"code":"stream_unsupported","message":"wording is not part of the contract","retryable":false}}`)
 				return
 			}
 			if body.SQL == "ddl" {
@@ -741,6 +742,149 @@ func TestLiveNDJSONStreamAndFallback(t *testing.T) {
 	_ = collect(t, ddlRows)
 	if ddlRows.Err() != nil {
 		t.Fatal(ddlRows.Err())
+	}
+}
+
+func TestStreamUnsupportedAndLegacyPreflightFallback(t *testing.T) {
+	// Legacy preflight message still falls back cleanly during rolling upgrades.
+	var legacyPosts atomic.Int32
+	legacy := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if legacyPosts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"code":"invalid_sql","message":"stream result_mode requires a single read-only statement","retryable":false}}`)
+				return
+			}
+			io.WriteString(w, `{"job_id":"job_legacy","state":"SUCCEEDED","schema":[]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+	}))
+	rows, err := legacy.QueryStream(context.Background(), "ddl")
+	if err != nil {
+		t.Fatalf("legacy fallback failed: %v", err)
+	}
+	_ = collect(t, rows)
+	if legacyPosts.Load() != 2 {
+		t.Fatalf("expected 2 posts for legacy fallback, got %d", legacyPosts.Load())
+	}
+
+	// Unrelated invalid_sql errors must never trigger fallback.
+	var posts atomic.Int32
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"code":"invalid_sql","message":"syntax error near SELECT","retryable":false}}`)
+	}))
+	_, err = c.QueryStream(context.Background(), "ddl")
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "invalid_sql" || posts.Load() != 1 {
+		t.Fatalf("unexpected fallback: err=%v posts=%d", err, posts.Load())
+	}
+}
+
+func TestWideSchemaFramedAsFirstLine(t *testing.T) {
+	const columns = 2000
+	types := []string{"BIGINT", "UINT64", "DECIMAL(38,2)", "TIMESTAMP"}
+	values := []string{"9007199254740993", "18446744073709551615", `"123456789012345678901234567890123456.78"`, `"2026-03-15 12:30:00.123456"`}
+	decoded := []any{int64(9007199254740993), uint64(18446744073709551615), "123456789012345678901234567890123456.78", "2026-03-15T12:30:00.123456Z"}
+	schema := make([]Field, columns)
+	cells := make([]string, columns)
+	expected := make(map[string]any, columns)
+	for i := range schema {
+		schema[i] = Field{Name: fmt.Sprintf("metric_column_with_a_long_name_%d", i), DataType: types[i%4]}
+		cells[i] = fmt.Sprintf("%q:%s", schema[i].Name, values[i%4])
+		expected[schema[i].Name] = decoded[i%4]
+	}
+	encoded, err := json.Marshal(map[string]any{"__goose_schema__": schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, row := string(encoded), "{"+strings.Join(cells, ",")+"}"
+	if len(frame) <= 64<<10 {
+		t.Fatalf("schema frame is only %d bytes", len(frame))
+	}
+	open := func(t *testing.T, body, state, final string, totalRows int, opts ...QueryOption) (*Job, *Rows, error) {
+		t.Helper()
+		record := func(state string) string {
+			total := ""
+			if totalRows >= 0 {
+				total = fmt.Sprintf(`,"total_rows":%d`, totalRows)
+			}
+			return fmt.Sprintf(`{"job_id":"job_wide","state":%q,"schema":[],"error_code":"overflow","error":"too big"%s}`, state, total)
+		}
+		c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost:
+				io.WriteString(w, record(state))
+			case strings.HasSuffix(r.URL.Path, "/results"):
+				if got := r.Header.Get("X-Goose-Schema-Framing"); got != "first-line" {
+					t.Errorf("expected X-Goose-Schema-Framing=first-line request header, got %q", got)
+				}
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.Header().Set("X-Goose-Schema-Framing", "First-Line")
+				io.WriteString(w, body)
+			default:
+				io.WriteString(w, record(final))
+			}
+		}))
+		job, err := c.Submit(context.Background(), "SELECT *", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := job.Rows(context.Background())
+		return job, rows, err
+	}
+	for _, tc := range []struct {
+		name, body string
+		rows       int
+	}{
+		{"rows", frame + "\n" + row + "\n" + row + "\n", 2},
+		{"no trailing newline", "\n" + frame + "\n" + row, 1},
+		{"zero rows", frame + "\n", 0},
+	} {
+		for _, state := range []string{"RUNNING", "SUCCEEDED"} {
+			t.Run(tc.name+" "+state, func(t *testing.T) {
+				total, opts := tc.rows, []QueryOption(nil)
+				if state == "RUNNING" {
+					total, opts = -1, []QueryOption{WithResultMode("stream")}
+				}
+				job, rows, err := open(t, tc.body, state, "SUCCEEDED", total, opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := job.Record().Schema; len(got) != columns || got[columns-1] != schema[columns-1] {
+					t.Fatalf("unexpected schema with %d fields", len(got))
+				}
+				got := collect(t, rows)
+				if rows.Err() != nil || len(got) != tc.rows {
+					t.Fatalf("got %d rows, want %d: %v", len(got), tc.rows, rows.Err())
+				}
+				for _, value := range got {
+					if !reflect.DeepEqual(value, expected) {
+						t.Fatal("wide row lost precision")
+					}
+				}
+			})
+		}
+	}
+	t.Run("schema line is not a row", func(t *testing.T) {
+		_, rows, err := open(t, frame+"\n"+row+"\n", "SUCCEEDED", "SUCCEEDED", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collect(t, rows); len(got) != 1 || !errors.Is(rows.Err(), io.ErrUnexpectedEOF) {
+			t.Fatalf("got %d rows and error %v", len(got), rows.Err())
+		}
+	})
+	for _, body := range []string{"", row + "\n", "{\n", "null\n"} {
+		if _, _, err := open(t, body, "SUCCEEDED", "SUCCEEDED", 0); err == nil {
+			t.Fatalf("accepted a stream without a schema frame: %.20q", body)
+		}
+	}
+	var jobErr *JobError
+	if _, _, err := open(t, "", "RUNNING", "FAILED", -1, WithResultMode("stream")); !errors.As(err, &jobErr) || jobErr.Code != "overflow" {
+		t.Fatalf("expected the job failure, got %v", err)
 	}
 }
 

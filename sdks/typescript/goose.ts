@@ -234,6 +234,14 @@ function decodeRow(line: string, types: Map<string, string>): Row {
   }));
 }
 
+// A schema too large for a response header arrives as the first NDJSON line instead.
+function schemaFrame(line: string): Field[] {
+  let fields: unknown;
+  try { fields = JSON.parse(line)?.__goose_schema__; } catch { /* Rejected below. */ }
+  if (!Array.isArray(fields)) throw new Error("Invalid NDJSON schema frame");
+  return fields as Field[];
+}
+
 async function httpError(response: Response): Promise<Error> {
   const defaultRetryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
   const fallback = new GooseHttpError(response.status, undefined, undefined, defaultRetryable);
@@ -396,8 +404,12 @@ function isDefinitePreCreationRejection(error: unknown): boolean {
     !error.retryable;
 }
 
+// The coordinator rejects an unstreamable statement before creating a job.
+// Retains the exact legacy preflight messages for rolling upgrades against older coordinators.
 function isStreamPreflightRejection(error: unknown): boolean {
-  if (!(error instanceof GooseHttpError) || error.status !== 400) return false;
+  if (!(error instanceof GooseHttpError)) return false;
+  if (error.code === "stream_unsupported") return true;
+  if (error.status !== 400) return false;
   if (error.code !== "invalid_sql" && error.code !== "invalid_request") return false;
   return error.detail === "Invalid result_mode" ||
     error.detail === "stream result_mode requires a single read-only statement" ||
@@ -792,6 +804,7 @@ export class JobHandle {
         coordinator: this.coordinator,
         signal: this.combineSignals(signal),
         accept: "application/x-ndjson",
+        headers: {"X-Goose-Schema-Framing": "first-line"},
       });
     }
     const effective = this.combineSignals(signal);
@@ -802,6 +815,7 @@ export class JobHandle {
         coordinator: this.coordinator,
         signal: effective,
         accept: "application/x-ndjson",
+        headers: {"X-Goose-Schema-Framing": "first-line"},
       });
       if (response.status !== 202) return response;
       this.update(await readJobRecord(response));
@@ -828,9 +842,21 @@ export class JobHandle {
         } catch { /* Fall back to untyped decoding if header is malformed. */ }
       }
     }
-    const types = fieldTypes(schema);
-    const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
+    let types = fieldTypes(schema);
+    let framed = response.headers.get("x-goose-schema-framing")?.toLowerCase() === "first-line";
     let received = 0;
+    const decode = (line: string): Row | undefined => {
+      if (framed) {
+        framed = false;
+        schema = schemaFrame(line);
+        this.#record.schema = schema;
+        types = fieldTypes(schema);
+        return undefined;
+      }
+      received++;
+      return decodeRow(line, types);
+    };
+    const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
     let pending = "";
     try {
       for (;;) {
@@ -840,19 +866,18 @@ export class JobHandle {
         pending = lines.pop()!;
         for (const line of lines) {
           effective?.throwIfAborted();
-          if (line.trim()) {
-            received++;
-            yield decodeRow(line, types);
-          }
+          const row = line.trim() ? decode(line) : undefined;
+          if (row) yield row;
         }
         if (pending.length > 64 << 20) throw new Error("NDJSON row is too large");
       }
       effective?.throwIfAborted();
-      if (pending.trim()) {
-        received++;
-        yield decodeRow(pending, types);
+      const last = pending.trim() ? decode(pending) : undefined;
+      if (last) {
+        yield last;
         effective?.throwIfAborted();
       }
+      if (framed) throw new Error("Truncated NDJSON result: missing schema frame");
       const expected = this.#record.total_rows;
       if (expected != null && received < expected) {
         throw new Error("Truncated NDJSON result: received " + received + " of " + expected + " rows");

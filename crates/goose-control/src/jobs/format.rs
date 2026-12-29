@@ -97,6 +97,35 @@ impl Format {
             .map(|(_, f)| f)
     }
 }
+/// The result schema as an HTTP header value, or `None` when it is too large for one. Negotiated
+/// clients (`first_line_schema == true`) switch to the first NDJSON line above `8 KiB` so total
+/// response headers stay safely below common `16 KiB` client limits (e.g. Node/undici), while
+/// un-negotiated legacy clients retain the `64 KiB` header cap.
+pub(crate) fn schema_header(fields: &[crate::FieldDto], first_line_schema: bool) -> Option<String> {
+    let max_bytes: usize = if first_line_schema {
+        8 * 1024
+    } else {
+        64 * 1024
+    };
+    let raw = serde_json::to_string(fields).ok()?;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+        if out.len() > max_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 fn io_error(e: impl std::fmt::Display) -> PageError {
     PageError::Io(e.to_string())
 }
@@ -226,6 +255,19 @@ impl<W: Write> Encoder<W> {
             keys,
             first: true,
         })
+    }
+
+    /// Writes the schema as a line of its own, before any row.
+    pub(crate) fn schema_line(&mut self, fields: &[crate::FieldDto]) -> Result<(), PageError> {
+        let Self::Text { out, .. } = self else {
+            return Ok(());
+        };
+        serde_json::to_writer(
+            &mut *out,
+            &serde_json::json!({ "__goose_schema__": fields }),
+        )
+        .map_err(io_error)?;
+        out.write_all(b"\n").map_err(io_error)
     }
 
     pub(crate) fn push(&mut self, batch: &goose_vector::RowVector) -> Result<(), PageError> {

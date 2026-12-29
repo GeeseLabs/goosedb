@@ -31,6 +31,7 @@ use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
 use crate::jobs::format::JsonWindow;
+use crate::jobs::format::schema_header;
 
 fn error(code: u16, message: impl ToString) -> HttpOut {
     let message = goose_io::redact_uri_in_text(&message.to_string());
@@ -84,8 +85,9 @@ fn spawn_result_stream(
     source: crate::jobs::ResultData,
     format: Format,
     window: Window,
+    schema_line: Option<Vec<crate::FieldDto>>,
 ) -> crate::jobs::live::Body {
-    spawn_chunk_producer(move |writer| stream_results(source, format, window, writer))
+    spawn_chunk_producer(move |writer| stream_results(source, format, window, schema_line, writer))
 }
 
 /// Runs `produce` on a blocking thread. Any failure, including a panic, reaches the response as
@@ -119,6 +121,7 @@ fn stream_results(
     data: crate::jobs::ResultData,
     format: Format,
     window: Window,
+    schema_line: Option<Vec<crate::FieldDto>>,
     writer: ChunkWriter,
 ) -> Result<(), PageError> {
     let mut encoder = Encoder::new(
@@ -132,6 +135,9 @@ fn stream_results(
             next: window.next,
         }),
     )?;
+    if let Some(fields) = schema_line {
+        encoder.schema_line(&fields)?;
+    }
     data.visit(window.offset, window.rows, |batch| encoder.push(&batch))?;
     encoder.finish()
 }
@@ -184,25 +190,23 @@ fn ensure_materialized(record: &JobRecord, subject: &str) -> Result<(), HttpOut>
     Ok(())
 }
 
-fn encode_ascii_json_header<T: serde::Serialize>(value: &T) -> Option<String> {
-    const MAX_SCHEMA_HEADER_BYTES: usize = 64 * 1024;
-    let raw = serde_json::to_string(value).ok()?;
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii() && !ch.is_ascii_control() {
-            out.push(ch);
-        } else {
-            let mut buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut buf) {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-        }
-        if out.len() > MAX_SCHEMA_HEADER_BYTES {
-            return None;
-        }
+/// Whether the client opted into first-line NDJSON schema framing when the schema exceeds the
+/// response header limit.
+fn accepts_first_line_schema(req: &ParsedHttpRequest) -> bool {
+    req.headers.get("x-goose-schema-framing").is_some_and(|v| {
+        v.split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("first-line"))
+    })
+}
+
+/// Tells the client where to find the column types of an NDJSON result.
+fn with_schema(out: HttpOut, header: Option<String>, first_line_schema: bool) -> HttpOut {
+    let out = out.with_vary("X-Goose-Schema-Framing");
+    match header {
+        Some(header) => out.with_header("X-Goose-Schema", header),
+        None if first_line_schema => out.with_header("X-Goose-Schema-Framing", "first-line"),
+        None => out,
     }
-    Some(out)
 }
 
 async fn results(
@@ -229,17 +233,19 @@ async fn results(
             Err(e) => return error(400, e),
         };
         output.wait(Duration::from_millis(wait as u64)).await;
+        let first_line_schema = accepts_first_line_schema(req);
         use crate::jobs::live::Attachment;
-        match output.attach(format) {
+        match output.attach_with_schema_framing(format, first_line_schema) {
             Attachment::Attached(body, guard) => {
-                let mut out = HttpOut::streamed(format.media(), body, Some(guard));
-                if format == Format::Ndjson
-                    && let Some(fields) = output.schema()
-                    && let Some(header) = encode_ascii_json_header(&fields)
-                {
-                    out = out.with_header("X-Goose-Schema", header);
-                }
-                return out;
+                let out = HttpOut::streamed(format.media(), body, Some(guard));
+                return match output.schema() {
+                    Some(fields) if format == Format::Ndjson => with_schema(
+                        out,
+                        schema_header(&fields, first_line_schema),
+                        first_line_schema,
+                    ),
+                    _ => out,
+                };
             }
             Attachment::AlreadyAttached => return error(409, "Result stream already attached"),
             Attachment::Pending | Attachment::Closed => {}
@@ -303,6 +309,11 @@ async fn results(
         index: offset / crate::jobs::CHUNK_ROWS,
         count,
     };
+    let first_line_schema = accepts_first_line_schema(req);
+    let header =
+        (format == Format::Ndjson).then(|| schema_header(&record.columns, first_line_schema));
+    let schema_line =
+        (first_line_schema && matches!(header, Some(None))).then(|| record.columns.clone());
     let manager = control.jobs.clone();
     let source = match spawn_checked("Result fetch failed", move || {
         manager.data(&record).map_err(|e| exn::Exn::new(e.into()))
@@ -312,11 +323,12 @@ async fn results(
         Ok(s) => s,
         Err(e) => return HttpOut::error(&e),
     };
-    HttpOut::streamed(
-        format.media(),
-        spawn_result_stream(source, format, window),
-        None,
-    )
+    let body = spawn_result_stream(source, format, window, schema_line);
+    let out = HttpOut::streamed(format.media(), body, None);
+    match header {
+        Some(header) => with_schema(out, header, first_line_schema),
+        None => out,
+    }
 }
 
 pub(super) async fn route(
