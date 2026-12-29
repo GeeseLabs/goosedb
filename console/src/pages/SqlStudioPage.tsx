@@ -20,19 +20,23 @@ import {
   type TabExecutionState,
 } from "../components/sql/types";
 import { makeEditorIssue } from "../lib/editorIssue";
-import { downloadBlob, fmtMs, quoteIdent, type SqlSnippet } from "../lib/format";
+import { downloadBlob, fmtMs, quoteSingleIdent, type SqlSnippet } from "../lib/format";
 import { getConsoleCapabilities } from "../lib/posture";
 import { pollUntilTerminal, RunGate } from "../lib/runGate";
 import {
   extractNamedParams,
   extractTargetStatement,
+  hasExecutableSql,
+  hasUnterminatedBlockComment,
   parseByteSizeInput,
   parseParamValue,
   splitSqlStatements,
   type ParamKind,
 } from "../lib/sql";
 import {
+  catalogHasRootSchema,
   invalidateTableSummaryCache,
+  isImplicitDefaultSchema,
   relationPartsForSystemEntry,
   type TableSummaryTarget,
 } from "../lib/tableSummary";
@@ -358,16 +362,17 @@ export function SqlStudioPage({
         populatedCatalogs.add(t.catalog_name);
         const catInfo = catMeta.get(t.catalog_name);
         const catType = catInfo?.catalog_type ?? (t.catalog_name === "memory" ? "memory" : "custom");
-        const isDefaultSchema = !t.schema_name || t.schema_name.toLowerCase() === "default";
-        const ns =
-          isDefaultSchema && catType !== "iceberg" && catType !== "iceberg_rest"
-            ? t.catalog_name
-            : `${t.catalog_name}.${t.schema_name || "default"}`;
+        const hasRootSchema = catalogHasRootSchema(catalog, t.catalog_name);
+        const ns = isImplicitDefaultSchema(catType, t.schema_name, hasRootSchema)
+          ? t.catalog_name
+          : `${t.catalog_name}.${t.schema_name || "default"}`;
         const relationParts = relationPartsForSystemEntry(
           t.catalog_name,
           catType,
           t.schema_name,
           t.table_name,
+          hasRootSchema,
+          { tableType: t.table_type, format: t.format || t.kind },
         );
         const fields = t.schema_fields.length > 0 ? t.schema_fields : (loadedColumnsByFq[t.name] ?? []);
         let grp = map.get(ns);
@@ -387,6 +392,7 @@ export function SqlStudioPage({
             fq: t.name,
             namespace: ns,
             catalogName: t.catalog_name,
+            catalogType: catType,
             schemaName: t.schema_name,
             tableName: t.table_name,
             relationParts,
@@ -402,7 +408,7 @@ export function SqlStudioPage({
       }
 
       for (const c of catalog.catalogs) {
-        if (c.catalog_name.toLowerCase() === "memory" || populatedCatalogs.has(c.catalog_name)) continue;
+        if (c.catalog_type === "memory" || populatedCatalogs.has(c.catalog_name)) continue;
         if (!map.has(c.catalog_name)) {
           map.set(c.catalog_name, {
             ns: c.catalog_name,
@@ -427,7 +433,7 @@ export function SqlStudioPage({
             it.fields.some((f) => f.name.toLowerCase().includes(q)),
         ),
       }))
-      .filter((g) => (q ? g.items.length > 0 || g.ns.toLowerCase().includes(q) : g.items.length > 0 || g.catalogName !== "memory"));
+      .filter((g) => (q ? g.items.length > 0 || g.ns.toLowerCase().includes(q) : g.items.length > 0 || g.catalogType !== "memory"));
   }, [catalog, explorerFilter, loadedColumnsByFq]);
 
   const activeInspectedTable = useMemo<TableSummaryTarget | null>(() => {
@@ -473,9 +479,13 @@ export function SqlStudioPage({
       const targetTabId = activeTabId;
       const sel = editorRef.current?.getSelection() ?? selection;
       const docSnapshot = sqlOverride ?? sql;
+      if (!sqlOverride && mode === "run" && forceAll && hasUnterminatedBlockComment(docSnapshot)) {
+        onToast("Unterminated block comment (/* ... */).", "err");
+        return;
+      }
       const spans = splitSqlStatements(docSnapshot);
       const runSequence =
-        !sqlOverride && mode === "run" && forceAll && spans.length > 1
+        !sqlOverride && mode === "run" && forceAll
           ? spans.map((sp, idx) => ({
               sql: sp.sql,
               from: docSnapshot.indexOf(sp.sql, sp.from),
@@ -493,7 +503,7 @@ export function SqlStudioPage({
                   }
                 : extractTargetStatement(docSnapshot, sel.from, sel.to, forceAll);
               const trimmed = extracted.sql.trim();
-              return trimmed
+              return trimmed && hasExecutableSql(trimmed)
                 ? [
                     {
                       sql: trimmed,
@@ -1084,7 +1094,7 @@ export function SqlStudioPage({
               onToast(label ? `Loaded query for ${label}` : "Loaded query in editor");
             }}
             onInsertColumn={(colName) => {
-              editorRef.current?.insertAtCursor(quoteIdent(colName));
+              editorRef.current?.insertAtCursor(quoteSingleIdent(colName));
               onToast(`Inserted ${colName}`);
             }}
             onClose={() => setInspectedTable(null)}

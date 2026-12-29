@@ -1,7 +1,7 @@
 import { Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SQL_SNIPPETS } from "../lib/format";
-import { quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
+import { catalogHasRootSchema, quoteRelation, relationPartsForSystemEntry } from "../lib/tableSummary";
 import type { CatalogView, PageId, Palette } from "../types";
 
 interface CommandItem {
@@ -68,7 +68,14 @@ export function CommandPalette({
         const catType = catTypeByName.get(t.catalog_name) ?? "custom";
         tableEntries.set(
           t.name,
-          relationPartsForSystemEntry(t.catalog_name, catType, t.schema_name, t.table_name),
+          relationPartsForSystemEntry(
+            t.catalog_name,
+            catType,
+            t.schema_name,
+            t.table_name,
+            catalogHasRootSchema(catalog, t.catalog_name),
+            { tableType: t.table_type, format: t.format || t.kind },
+          ),
         );
       }
     }

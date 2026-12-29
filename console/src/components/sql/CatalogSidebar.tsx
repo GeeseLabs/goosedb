@@ -12,8 +12,13 @@ import {
 } from "lucide-react";
 import { WidthHandle } from "../WidthHandle";
 import { useEffect, useRef, useState } from "react";
-import { fmtBytes, fmtNum, quoteIdent, statePillTone } from "../../lib/format";
-import { quoteRelation, type TableSummaryTarget } from "../../lib/tableSummary";
+import { fmtBytes, fmtNum, quoteSingleIdent, statePillTone } from "../../lib/format";
+import {
+  buildReadParquetSql,
+  isParquetPath,
+  quoteRelation,
+  type TableSummaryTarget,
+} from "../../lib/tableSummary";
 import {
   getVisibleSidebarTabs,
   storageBadgeForUri,
@@ -371,8 +376,8 @@ export function CatalogSidebar({
                                             title={`Click to insert query for ${item.location}`}
                                             onClick={() => {
                                               const q =
-                                                item.kind === "parquet"
-                                                  ? `SELECT * FROM read_parquet('${item.location}') LIMIT 100;`
+                                                item.kind === "parquet" && item.location
+                                                  ? buildReadParquetSql(item.location)
                                                   : previewSql;
                                               onLoadSql(q);
                                             }}
@@ -390,9 +395,7 @@ export function CatalogSidebar({
                                               title={`Click to query ${p}`}
                                               onClick={() =>
                                                 onLoadSql(
-                                                  p.endsWith(".parquet")
-                                                    ? `SELECT * FROM read_parquet('${p}') LIMIT 100;`
-                                                    : previewSql,
+                                                  isParquetPath(p) ? buildReadParquetSql(p) : previewSql,
                                                 )
                                               }
                                             >
@@ -418,8 +421,8 @@ export function CatalogSidebar({
                                           key={f.name}
                                           className="mono flex w-full items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-[var(--surface-subtle)]"
                                           style={{ color: "var(--ink-3)" }}
-                                          title={`Click to insert ${quoteIdent(f.name)} at cursor`}
-                                          onClick={() => onInsertAtCursor(quoteIdent(f.name), f.name)}
+                                          title={`Click to insert ${quoteSingleIdent(f.name)} at cursor`}
+                                          onClick={() => onInsertAtCursor(quoteSingleIdent(f.name), f.name)}
                                         >
                                           <span className="truncate">
                                             {matches(f.name) ? <mark>{f.name}</mark> : f.name}

@@ -35,11 +35,32 @@ export function fmtPct(pct: number | null | undefined): string {
   return `${pct.toFixed(1)}%`;
 }
 
+const SQL_KEYWORDS = new Set(
+  (
+    "aggregate all alter analyze and anti any array as asc asof attach between both by call case " +
+    "cast catalog ceil check cluster column connect constraint copy create cross cube " +
+    "current_catalog current_database current_date current_role current_schema current_time " +
+    "current_timestamp current_user database date default delete desc describe detach distinct " +
+    "distribute div drop else end except exclude exists explain extract false fetch filter first " +
+    "flatten floor following for foreign format from full group grouping groups having ignore " +
+    "ilike in include index inner insert intersect interval into is join key last lateral leading " +
+    "left like limit location match_condition matched merge natural next not null nulls offset on " +
+    "only or order ordinality outer over partition percent pivot position preceding prewhere " +
+    "primary qualify range recursive references rename repeatable replace reset respect returning " +
+    "right rollup rows schema select semi session_user set sets settings show some sort substr " +
+    "substring summarize table tablesample temp temporary then ties time timestamp timestamptz to " +
+    "trailing trim true try_cast type unbounded union unique unnest unpivot update use user using " +
+    "values verbose view when where window with within x"
+  ).split(" "),
+);
+
+/** Quote one identifier unless it is a lowercase non-keyword, which SQL folds to itself. */
+export function quoteSingleIdent(part: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(part) && !SQL_KEYWORDS.has(part) ? part : `"${part.replaceAll('"', '""')}"`;
+}
+
 export function quoteIdent(name: string): string {
-  return name
-    .split(".")
-    .map((part) => (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(part) ? part : `"${part.replaceAll('"', '""')}"`))
-    .join(".");
+  return name.split(".").map(quoteSingleIdent).join(".");
 }
 
 export function isTerminalJobState(state: string): boolean {

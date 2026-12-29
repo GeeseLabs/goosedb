@@ -8,6 +8,8 @@ import {
   formatNumericText,
   isNumericDataType,
   isTerminalJobState,
+  quoteIdent,
+  quoteSingleIdent,
 } from "../src/lib/format.ts";
 import { parseParamValue, rowsToTsv } from "../src/lib/sql.ts";
 
@@ -97,4 +99,52 @@ test("read-goose starter snippet uses single-table .goose syntax", () => {
       `read_goose must use single-argument .goose path in snippet ${snippet.id}: ${snippet.sql}`,
     );
   }
+});
+
+test("identifiers are bare only when SQL folds them to themselves", () => {
+  for (const name of ["id", "_x9", "o_orderdate"]) assert.equal(quoteSingleIdent(name), name);
+  for (const name of [
+    "UpperIce",
+    "select",
+    "current_timestamp",
+    "current_role",
+    "interval",
+    "try_cast",
+    "unnest",
+    "lateral",
+    "div",
+    "asof",
+    "tablesample",
+    "filter",
+    "settings",
+    "prewhere",
+    "exclude",
+    "replace",
+    "rename",
+    "within",
+    "summarize",
+    "both",
+    "cube",
+    "grouping",
+    "ignore",
+    "leading",
+    "ordinality",
+    "percent",
+    "respect",
+    "rollup",
+    "sets",
+    "ties",
+    "trailing",
+    "9a",
+    "a-b",
+    "a b",
+    "a.b",
+    "é",
+    "a$b",
+    "",
+  ]) {
+    assert.equal(quoteSingleIdent(name), `"${name}"`);
+  }
+  assert.equal(quoteSingleIdent('a"b'), '"a""b"');
+  assert.equal(quoteIdent("lake.Sales.order"), 'lake."Sales"."order"');
 });

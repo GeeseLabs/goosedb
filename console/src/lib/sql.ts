@@ -49,144 +49,177 @@ export function getRuntimeOrigin(): string {
   return ["http:", "127.0.0.1:8080"].join("//");
 }
 
+const DOLLAR_QUOTE = /\$(?:[\p{Alphabetic}_][\p{Alphabetic}\p{N}_]*)?\$/uy;
+const PARAM_TOKEN = /\$[\p{Alphabetic}\p{N}_]+/uy;
+const ASCII_PARAM = /^\$[A-Za-z0-9_]+$/;
+const WORD = /[\p{Alphabetic}\p{N}_][\p{Alphabetic}\p{N}_$]*/uy;
+
+function matchAt(pattern: RegExp, text: string, at: number): string | undefined {
+  pattern.lastIndex = at;
+  return pattern.exec(text)?.[0];
+}
+
+/** End of the line comment or nested block comment starting at `at`, or `at` when there is none. */
+function skipComment(text: string, at: number): number {
+  const len = text.length;
+  let i = at;
+  if (text.startsWith("--", i)) {
+    while (i < len && text[i] !== "\n" && text[i] !== "\r") i += 1;
+  } else if (text.startsWith("/*", i)) {
+    let depth = 1;
+    i += 2;
+    while (i < len && depth > 0) {
+      if (text.startsWith("/*", i)) {
+        depth += 1;
+        i += 2;
+      } else if (text.startsWith("*/", i)) {
+        depth -= 1;
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+  }
+  return i;
+}
+
 /**
- * Split a SQL buffer on top-level semicolons, respecting single-quoted strings,
- * double-quoted identifiers, dollar-quoted strings, line comments (--), and
- * nested block comments.
+ * End of the comment, string, quoted identifier or word starting at `at`, or `at` for any
+ * other character. An unterminated token extends to the end of the text.
  */
-export function splitSqlStatements(doc: string, lineComments?: Set<number>): SqlStatementSpan[] {
-  const spans: SqlStatementSpan[] = [];
+function skipLexeme(text: string, at: number): number {
+  const comment = skipComment(text, at);
+  if (comment > at) return comment;
+  const len = text.length;
+  const ch = text[at];
+
+  if (ch === "$") {
+    const tag = matchAt(DOLLAR_QUOTE, text, at);
+    if (tag) {
+      const end = text.indexOf(tag, at + tag.length);
+      return end < 0 ? len : end + tag.length;
+    }
+    // Consume a whole $token so `$e'...'` cannot trigger an E'...' string.
+    const param = matchAt(PARAM_TOKEN, text, at);
+    return param ? at + param.length : at;
+  }
+
+  // E'...' strings also accept backslash escapes.
+  const escaped = (ch === "e" || ch === "E") && text[at + 1] === "'";
+  const quote = escaped ? "'" : ch;
+  if (quote === "'" || quote === '"' || quote === "`") {
+    let i = at + (escaped ? 2 : 1);
+    while (i < len) {
+      if (escaped && text[i] === "\\") {
+        i += 2;
+      } else if (text[i] !== quote) {
+        i += 1;
+      } else if (text[i + 1] === quote) {
+        i += 2;
+      } else {
+        return i + 1;
+      }
+    }
+    return len;
+  }
+
+  // Consume whole words so that `$` or a trailing `e` inside one cannot open another token.
+  return at + (matchAt(WORD, text, at)?.length ?? 0);
+}
+
+interface SqlSlotSpan extends SqlStatementSpan {
+  executable: boolean;
+}
+
+function scanSqlSlots(doc: string, lineComments?: Set<number>): SqlSlotSpan[] {
+  const slots: SqlSlotSpan[] = [];
   const len = doc.length;
   let start = 0;
   let i = 0;
 
   while (i < len) {
-    const ch = doc[i];
-    const next = i + 1 < len ? doc[i + 1] : "";
-
-    // Line comment: -- ... \n
-    if (ch === "-" && next === "-") {
-      lineComments?.add(i);
-      i += 2;
-      while (i < len && doc[i] !== "\n") i += 1;
+    const end = skipLexeme(doc, i);
+    if (end > i) {
+      if (doc.startsWith("--", i)) lineComments?.add(i);
+      i = end;
       continue;
-    }
-
-    // Block comment: /* ... */
-    if (ch === "/" && next === "*") {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (doc[i] === "/" && doc[i + 1] === "*") {
-          depth += 1;
-          i += 2;
-        } else if (doc[i] === "*" && doc[i + 1] === "/") {
-          depth -= 1;
-          i += 2;
-        } else {
-          i += 1;
-        }
-      }
-      continue;
-    }
-
-    // Single-quoted string literal ('...' with '' escape)
-    if (ch === "'") {
-      i += 1;
-      while (i < len) {
-        if (doc[i] === "'") {
-          if (doc[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-
-    // Double-quoted identifier ("..." with "" escape)
-    if (ch === '"') {
-      i += 1;
-      while (i < len) {
-        if (doc[i] === '"') {
-          if (doc[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "$") {
-      const tag = /^\$(?:[a-z_]\w*)?\$/i.exec(doc.slice(i))?.[0];
-      if (tag) {
-        const end = doc.indexOf(tag, i + tag.length);
-        i = end < 0 ? len : end + tag.length;
-        continue;
-      }
     }
 
     // Statement terminator
-    if (ch === ";") {
-      const slice = doc.slice(start, i + 1);
-      if (stripLeadingCommentsAndWhitespace(slice).length > 0) {
-        spans.push({ sql: slice.trim(), from: start, to: i + 1 });
-      }
+    if (doc[i] === ";") {
+      slots.push({
+        sql: doc.slice(start, i + 1).trim(),
+        from: start,
+        to: i + 1,
+        executable: stripLeadingCommentsAndWhitespace(doc.slice(start, i)).length > 0,
+      });
       start = i + 1;
-      i += 1;
-      continue;
     }
-
     i += 1;
   }
 
   if (start < len) {
     const slice = doc.slice(start);
-    if (stripLeadingCommentsAndWhitespace(slice).length > 0) {
-      spans.push({ sql: slice.trim(), from: start, to: len });
-    }
+    slots.push({
+      sql: slice.trim(),
+      from: start,
+      to: len,
+      executable: stripLeadingCommentsAndWhitespace(slice).length > 0,
+    });
   }
 
-  return spans;
+  return slots;
 }
 
-function stripLeadingCommentsAndWhitespace(text: string): string {
+/**
+ * Split a SQL buffer on top-level semicolons into executable statements, respecting string
+ * literals ('...', E'...', $tag$...$tag$), quoted identifiers ("..." and `...`), line comments
+ * (--), and nested block comments.
+ */
+export function splitSqlStatements(doc: string, lineComments?: Set<number>): SqlStatementSpan[] {
+  return scanSqlSlots(doc, lineComments)
+    .filter((slot) => slot.executable)
+    .map(({ sql, from, to }) => ({ sql, from, to }));
+}
+
+export function hasExecutableSql(sql: string): boolean {
+  return splitSqlStatements(sql).length > 0;
+}
+
+/** Whether `doc` contains an unclosed `/* ...` block comment outside strings and line comments. */
+export function hasUnterminatedBlockComment(doc: string): boolean {
+  const len = doc.length;
   let i = 0;
-  const len = text.length;
   while (i < len) {
-    if (/\s/.test(text[i])) {
-      i += 1;
-      continue;
-    }
-    if (text[i] === "-" && text[i + 1] === "-") {
-      i += 2;
-      while (i < len && text[i] !== "\n") i += 1;
-      continue;
-    }
-    if (text[i] === "/" && text[i + 1] === "*") {
+    if (doc.startsWith("/*", i)) {
       let depth = 1;
       i += 2;
       while (i < len && depth > 0) {
-        if (text[i] === "/" && text[i + 1] === "*") {
+        if (doc.startsWith("/*", i)) {
           depth += 1;
           i += 2;
-        } else if (text[i] === "*" && text[i + 1] === "/") {
+        } else if (doc.startsWith("*/", i)) {
           depth -= 1;
           i += 2;
         } else {
           i += 1;
         }
       }
+      if (depth > 0) return true;
       continue;
     }
-    break;
+    const end = skipLexeme(doc, i);
+    i = end > i ? end : i + 1;
+  }
+  return false;
+}
+
+function stripLeadingCommentsAndWhitespace(text: string): string {
+  let i = 0;
+  while (i < text.length) {
+    const end = /\s/.test(text[i]) ? i + 1 : skipComment(text, i);
+    if (end === i) break;
+    i = end;
   }
   return text.slice(i).trim();
 }
@@ -200,7 +233,8 @@ export function extractTargetStatement(
   selTo: number,
   forceAll = false,
 ): TargetStatement {
-  const spans = splitSqlStatements(doc);
+  const slots = scanSqlSlots(doc);
+  const spans = slots.filter((slot) => slot.executable);
   if (forceAll) {
     return {
       from: doc.length - doc.trimStart().length,
@@ -226,44 +260,57 @@ export function extractTargetStatement(
     }
   }
 
-  if (spans.length <= 1) {
+  if (spans.length === 0) {
     return {
-      from: spans[0] ? doc.indexOf(spans[0].sql, spans[0].from) : 0,
-      sql: spans[0]?.sql ?? doc.trim(),
+      from: 0,
+      sql: "",
       mode: "all",
-      statementCount: spans.length,
-      statementIndex: 1,
+      statementCount: 0,
+      statementIndex: 0,
     };
   }
 
-  // Find statement enclosing cursor, or nearest preceding non-empty statement.
-  for (let idx = 0; idx < spans.length; idx += 1) {
-    const sp = spans[idx];
-    if (lo >= sp.from && lo <= sp.to) {
+  // Respect empty/comment statement boundaries so Ctrl+Enter inside `/* note */; DELETE ...;`
+  // or on trailing whitespace right after `DELETE ...; /* note */;\n` never jumps across a
+  // comment-only slot into a neighboring statement.
+  let execIdx = 0;
+  for (let slotIdx = 0; slotIdx < slots.length; slotIdx += 1) {
+    const slot = slots[slotIdx];
+    if (slot.executable) execIdx += 1;
+    if (lo >= slot.from && lo <= slot.to) {
+      if (slot.executable) {
+        return {
+          from: doc.indexOf(slot.sql, slot.from),
+          sql: slot.sql,
+          mode: spans.length <= 1 ? "all" : "statement",
+          statementCount: spans.length,
+          statementIndex: execIdx,
+        };
+      }
+      if (slot.sql.length === 0 && slotIdx > 0 && slots[slotIdx - 1].executable) {
+        const prev = slots[slotIdx - 1];
+        return {
+          from: doc.indexOf(prev.sql, prev.from),
+          sql: prev.sql,
+          mode: spans.length <= 1 ? "all" : "statement",
+          statementCount: spans.length,
+          statementIndex: execIdx,
+        };
+      }
       return {
-        from: doc.indexOf(sp.sql, sp.from),
-        sql: sp.sql,
+        from: slot.from,
+        sql: "",
         mode: "statement",
         statementCount: spans.length,
-        statementIndex: idx + 1,
+        statementIndex: 0,
       };
     }
   }
-  for (let idx = spans.length - 1; idx >= 0; idx -= 1) {
-    if (spans[idx].to <= lo) {
-      return {
-        from: doc.indexOf(spans[idx].sql, spans[idx].from),
-        sql: spans[idx].sql,
-        mode: "statement",
-        statementCount: spans.length,
-        statementIndex: idx + 1,
-      };
-    }
-  }
+
   return {
     from: doc.indexOf(spans[0].sql, spans[0].from),
     sql: spans[0].sql,
-    mode: "statement",
+    mode: spans.length <= 1 ? "all" : "statement",
     statementCount: spans.length,
     statementIndex: 1,
   };
@@ -273,81 +320,38 @@ export function extractTargetStatement(
  * Extract unique ordered `$name` named query parameters outside strings and comments.
  */
 export function extractNamedParams(sql: string): string[] {
-  const names: string[] = [];
-  const seen = new Set<string>();
-  const len = sql.length;
+  const names = new Set<string>();
   let i = 0;
-
-  while (i < len) {
-    const ch = sql[i];
-    const next = i + 1 < len ? sql[i + 1] : "";
-
-    if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < len && sql[i] !== "\n") i += 1;
+  while (i < sql.length) {
+    if (sql[i] === "$" && !matchAt(DOLLAR_QUOTE, sql, i)) {
+      const token = matchAt(PARAM_TOKEN, sql, i);
+      // Only ASCII alphanumeric/underscore tokens (excluding positional $1) are named parameters.
+      if (token && ASCII_PARAM.test(token) && !/^\$[0-9]+$/.test(token)) names.add(token.slice(1));
+      i += token?.length ?? 1;
       continue;
     }
-    if (ch === "/" && next === "*") {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (sql[i] === "/" && sql[i + 1] === "*") {
-          depth += 1;
-          i += 2;
-        } else if (sql[i] === "*" && sql[i + 1] === "/") {
-          depth -= 1;
-          i += 2;
-        } else {
-          i += 1;
-        }
-      }
-      continue;
-    }
-    if (ch === "'") {
-      i += 1;
-      while (i < len) {
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      i += 1;
-      while (i < len) {
-        if (sql[i] === '"') {
-          if (sql[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "$" && i + 1 < len && /[A-Za-z_]/.test(sql[i + 1])) {
-      let j = i + 2;
-      while (j < len && /[A-Za-z0-9_]/.test(sql[j])) j += 1;
-      const name = sql.slice(i + 1, j);
-      if (!seen.has(name)) {
-        seen.add(name);
-        names.push(name);
-      }
-      i = j;
-      continue;
-    }
-    i += 1;
+    const end = skipLexeme(sql, i);
+    i = end > i ? end : i + 1;
   }
+  return [...names];
+}
 
-  return names;
+/**
+ * Expand a completion replacement range to include an immediately preceding `"` (and a matching
+ * auto-closed trailing `"`) so applying a pre-quoted identifier never doubles delimiters.
+ */
+export function quotedCompletionRange(
+  doc: string,
+  from: number,
+  to: number,
+): { from: number; to: number } {
+  if (from > 0 && doc[from - 1] === '"') {
+    return {
+      from: from - 1,
+      to: to < doc.length && doc[to] === '"' ? to + 1 : to,
+    };
+  }
+  return { from, to };
 }
 
 export function parseParamValue(entry: ParamEntry): { ok: true; value: unknown } | { ok: false; error: string } {
