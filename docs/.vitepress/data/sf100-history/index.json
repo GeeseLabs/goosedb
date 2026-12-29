@@ -78,6 +78,32 @@
         "resident_input_bytes": 0,
         "source": "raw"
       }
+    },
+    {
+      "revision": "0d12e994",
+      "commit": "0d12e994c03a71455068f3d4dd9913081a574c37",
+      "file": "0d12e994.json",
+      "date": "2026-12-29",
+      "date_source": "measured",
+      "commit_date": "2026-12-29T13:33:45+08:00",
+      "duckdb_version": "2.0.1",
+      "count": 121,
+      "goose_total_s": 94.306,
+      "duck_total_s": 156.37,
+      "total_ratio": 0.6031,
+      "geomean_ratio": 0.5448,
+      "faster": 117,
+      "slower": 4,
+      "near_tie": 0,
+      "rss_higher": 13,
+      "rss_geomean_ratio": 0.6012,
+      "parity": {
+        "pairs": 367,
+        "verified_pairs": 367,
+        "spill_bytes": 0,
+        "resident_input_bytes": 0,
+        "source": "raw"
+      }
     }
   ]
 }

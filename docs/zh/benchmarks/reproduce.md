@@ -1,17 +1,17 @@
 ---
 title: 复现基准测试
-description: 复现 GooseDB 948434d7 对比 DuckDB 2.0.1 的 AWS Graviton4 m8gd 四档公开基准测试（S-64 / S-32 / D-64 / D-128）及本地 SF100 冷启动配对测试的完整步骤与脚本。
+description: 复现 GooseDB 0d12e994 对比 DuckDB 2.0.1 的 AWS Graviton4 m8gd 四档公开基准测试（S-64 / S-32 / D-64 / D-128）及本地 SF100 冷启动配对测试的完整步骤与脚本。
 source: /benchmarks/reproduce
 ---
 
 # 复现基准测试
 
-复现 GooseDB [单机性能](./index.md)、[弹性扩展](./scale-out.md)与[云成本对比](./cost.md)公开基准套件（`GooseDB 948434d7` & `03e7a275` 对比 `DuckDB 2.0.1` 与 `Amazon Athena`）以及历史 `SF100` 配对测试所需的全部脚本均位于仓库的 `benchmarks/` 与 `scripts/bench/` 目录下。
+复现 GooseDB [单机性能](./index.md)、[弹性扩展](./scale-out.md)与[云成本对比](./cost.md)公开基准套件（`GooseDB 0d12e994` & `03e7a275` 对比 `DuckDB 2.0.1` 与 `Amazon Athena`）以及历史 `SF100` 配对测试所需的全部脚本均位于仓库的 `benchmarks/` 与 `scripts/bench/` 目录下。
 
-## 1. 公开基准基线（`2026-12-23`）
+## 1. 公开基准基线（`2026-12-29`）
 
-- **测试日期**：`2026-12-23`
-- **GooseDB 提交**：[`948434d74f697e7eab907adadb915d486a14552d`](https://github.com/GeeseLabs/GooseDB/commit/948434d74f697e7eab907adadb915d486a14552d)（`aarch64` `--release`，四档共用同一预编译二进制）
+- **测试日期**：`2026-12-29`
+- **GooseDB 提交**：[`0d12e994c03a71455068f3d4dd9913081a574c37`](https://github.com/GeeseLabs/GooseDB/commit/0d12e994c03a71455068f3d4dd9913081a574c37)（`aarch64` `--release`，四档共用同一预编译二进制）
 - **对比引擎**：`DuckDB 2.0.1`（`aarch64`）
 - **云环境与机型**：AWS `us-east-1`，Graviton4 `m8gd` 系列本地 NVMe（XFS；`S-64` 两块 NVMe 组 `mdadm` RAID-0）
 - **零手调公平契约**：开箱默认参数（自动探测全部 CPU 线程与 `80%` 宿主机/cgroup 内存预算，无逐题调优或手动内存覆盖）
@@ -31,8 +31,8 @@ source: /benchmarks/reproduce
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git
 cd GooseDB
-# 2026-12-23 AWS Graviton4 m8gd 四档公开基准对应的精确提交：
-git checkout 948434d74f697e7eab907adadb915d486a14552d
+# 2026-12-29 AWS Graviton4 m8gd 四档公开基准对应的精确提交：
+git checkout 0d12e994c03a71455068f3d4dd9913081a574c37
 
 # 以 release 模式构建 GooseDB CLI 二进制与 Python 扩展（pygoose）
 cargo build --release --bin goose -p goose-dataframe
@@ -76,7 +76,7 @@ python3 benchmarks/runners/single_node.py \
   --goose-bin ./target/release/goose --engines goose,duckdb \
   --out ./results/S-64-tpch-sf1000-P2.json
 
-# S-64-Flock 控制面开销对照（验证相对嵌入式 P2 <= 3%，实测 +0.565%）
+# S-64-Flock 控制面开销对照（验证相对嵌入式 P2 <= 3%，实测 +1.611%）
 python3 benchmarks/runners/single_node.py \
   --tier S-64 --profile S64-Flock --suite tpch --scale 1000 \
   --data-dir /mnt/nvme/data/tpch-sf1000 --scratch-dir /mnt/nvme/scratch \

@@ -14,7 +14,8 @@ const props = withDefaults(defineProps<{ lang?: 'en' | 'zh' }>(), { lang: 'en' }
 const isZh = computed(() => props.lang === 'zh')
 const pub = publicBenchmarks
 
-const s64Run = allMatrixRuns.find((r) => r.run_id === 'sf1000-m8gd16xl-948434d7') ?? allMatrixRuns[0]
+const s64RunId = pub.tiers.find((t) => t.id === 'S-64')?.matrix_run_id
+const s64Run = allMatrixRuns.find((r) => r.run_id === s64RunId) ?? allMatrixRuns[0]
 
 type SuiteKey = 'all' | 'tpcds' | 'tpch'
 const selectedSuite = ref<SuiteKey>('all')
@@ -83,34 +84,45 @@ const cbColdG = findSingle('S-64', 'ClickBench 43Q', 'P1', 'goose')
 const cbColdD = findSingle('S-64', 'ClickBench 43Q', 'P1', 'duckdb')
 const cbMaxMs = Math.max(cbHotG.geomean_s, cbHotD.geomean_s, cbColdG.geomean_s, cbColdD.geomean_s) * 1000
 
-const clickbenchGroups = computed(() => [
-  {
-    id: 'hot',
-    kicker: isZh.value ? '热内存（HOT-MEM · P2）· 单题几何平均延迟' : 'HOT-MEM (P2) · GEOMEAN LATENCY PER QUERY',
-    gooseMs: Math.round(cbHotG.geomean_s * 1000),
-    duckMs: Math.round(cbHotD.geomean_s * 1000),
-    speedup: `${fmt2(cbHotG.gm_speedup_vs_duck ?? 3.86)}×`,
-    gooseMeta: isZh.value
-      ? `${cbHotG.wins}/${cbHotG.total_queries} 题胜 · 全套总耗时 ${fmt1(cbHotG.total_wall_s)} s`
-      : `${cbHotG.wins}/${cbHotG.total_queries} wins · ${fmt1(cbHotG.total_wall_s)} s total wall`,
-    duckMeta: isZh.value
-      ? `全套总耗时 ${fmt1(cbHotD.total_wall_s)} s`
-      : `${fmt1(cbHotD.total_wall_s)} s total wall`,
-  },
-  {
-    id: 'cold',
-    kicker: isZh.value ? '冷 NVMe（COLD-NVME · P1）· 单题几何平均延迟' : 'COLD-NVME (P1) · GEOMEAN LATENCY PER QUERY',
-    gooseMs: Math.round(cbColdG.geomean_s * 1000),
-    duckMs: Math.round(cbColdD.geomean_s * 1000),
-    speedup: `${fmt2(cbColdG.gm_speedup_vs_duck ?? 2.33)}×`,
-    gooseMeta: isZh.value
-      ? `${cbColdG.wins}/${cbColdG.total_queries} 题胜 · 全套总耗时 ${fmt1(cbColdG.total_wall_s)} s`
-      : `${cbColdG.wins}/${cbColdG.total_queries} wins · ${fmt1(cbColdG.total_wall_s)} s total wall`,
-    duckMeta: isZh.value
-      ? `全套总耗时 ${fmt1(cbColdD.total_wall_s)} s`
-      : `${fmt1(cbColdD.total_wall_s)} s total wall`,
-  },
-])
+const clickbenchGroups = computed(() => {
+  const winOrDone = (row: { wins: number | null; completed: number; total_queries: number }) =>
+    row.wins != null
+      ? isZh.value
+        ? `${row.wins}/${row.total_queries} 题胜`
+        : `${row.wins}/${row.total_queries} wins`
+      : isZh.value
+        ? `${row.completed}/${row.total_queries} 题完成`
+        : `${row.completed}/${row.total_queries} completed`
+
+  return [
+    {
+      id: 'hot',
+      kicker: isZh.value ? '热内存（HOT-MEM · P2）· 单题几何平均延迟' : 'HOT-MEM (P2) · GEOMEAN LATENCY PER QUERY',
+      gooseMs: Math.round(cbHotG.geomean_s * 1000),
+      duckMs: Math.round(cbHotD.geomean_s * 1000),
+      speedup: `${fmt2(cbHotG.gm_speedup_vs_duck ?? 1)}×`,
+      gooseMeta: isZh.value
+        ? `${winOrDone(cbHotG)} · 全套总耗时 ${fmt1(cbHotG.total_wall_s)} s`
+        : `${winOrDone(cbHotG)} · ${fmt1(cbHotG.total_wall_s)} s total wall`,
+      duckMeta: isZh.value
+        ? `全套总耗时 ${fmt1(cbHotD.total_wall_s)} s`
+        : `${fmt1(cbHotD.total_wall_s)} s total wall`,
+    },
+    {
+      id: 'cold',
+      kicker: isZh.value ? '冷 NVMe（COLD-NVME · P1）· 单题几何平均延迟' : 'COLD-NVME (P1) · GEOMEAN LATENCY PER QUERY',
+      gooseMs: Math.round(cbColdG.geomean_s * 1000),
+      duckMs: Math.round(cbColdD.geomean_s * 1000),
+      speedup: `${fmt2(cbColdG.gm_speedup_vs_duck ?? 1)}×`,
+      gooseMeta: isZh.value
+        ? `${winOrDone(cbColdG)} · 全套总耗时 ${fmt1(cbColdG.total_wall_s)} s`
+        : `${winOrDone(cbColdG)} · ${fmt1(cbColdG.total_wall_s)} s total wall`,
+      duckMeta: isZh.value
+        ? `全套总耗时 ${fmt1(cbColdD.total_wall_s)} s`
+        : `${fmt1(cbColdD.total_wall_s)} s total wall`,
+    },
+  ]
+})
 
 /* Section 03: Tight RAM — 1 TB TPC-DS on 128 GiB Node (m8gd.8xlarge) */
 const s32TpcdsG = findSingle('S-32', 'TPC-DS SF1000 99Q', 'P1', 'goose')
@@ -330,8 +342,8 @@ function fmtCellSec(v: number | null | undefined) {
               <h2 id="perf-s02" class="sb-h2">
                 {{
                   isZh
-                    ? 'ClickBench 43 题：热读快 3.86×，冷读快 2.33×'
-                    : 'ClickBench (100M Rows, 43Q): 3.86× hot · 2.33× cold'
+                    ? `ClickBench 43 题：热读快 ${fmt2(cbHotG.gm_speedup_vs_duck ?? 1)}×，冷读快 ${fmt2(cbColdG.gm_speedup_vs_duck ?? 1)}×`
+                    : `ClickBench (100M Rows, 43Q): ${fmt2(cbHotG.gm_speedup_vs_duck ?? 1)}× hot · ${fmt2(cbColdG.gm_speedup_vs_duck ?? 1)}× cold`
                 }}
               </h2>
             </div>
@@ -397,8 +409,8 @@ function fmtCellSec(v: number | null | undefined) {
               <h2 id="perf-s03" class="sb-h2">
                 {{
                   isZh
-                    ? '128 GiB 紧内存跑 1 TB：99/99 零 OOM，落盘省 39%'
-                    : 'Tight RAM (1 TB on 128 GiB): 99/99 zero OOM · -39% spill'
+                    ? `128 GiB 紧内存跑 1 TB：99/99 零 OOM，落盘省 ${s32SpillDropPct}%`
+                    : `Tight RAM (1 TB on 128 GiB): 99/99 zero OOM · -${s32SpillDropPct}% spill`
                 }}
               </h2>
             </div>
