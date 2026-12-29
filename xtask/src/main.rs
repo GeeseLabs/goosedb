@@ -35,12 +35,23 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 fn lint(fix: bool) -> Result<(), String> {
-    let mut clippy = vec!["clippy", "--workspace", "--all-targets", "--all-features"];
-    if fix {
-        clippy.extend(["--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs"]);
+    // Test targets and `goose-bench` enable `test-utils`, which can hide warnings
+    // in default builds. The first pass covers `goose-bench` and all tests; the
+    // second checks the remaining libraries and binaries without `test-utils`.
+    let passes: [&[&str]; 2] = [
+        &["--all-targets", "--all-features"],
+        &["--lib", "--bins", "--exclude", "goose-bench"],
+    ];
+    for targets in passes {
+        let mut clippy = vec!["clippy", "--workspace"];
+        clippy.extend(targets);
+        clippy.push("--locked");
+        if fix {
+            clippy.extend(["--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs"]);
+        }
+        clippy.extend(["--", "-D", "warnings"]);
+        run("cargo", &clippy)?;
     }
-    clippy.extend(["--", "-D", "warnings"]);
-    run("cargo", &clippy)?;
     let mut fmt = vec!["+nightly", "fmt", "--all"];
     if !fix {
         fmt.extend(["--", "--check"]);
