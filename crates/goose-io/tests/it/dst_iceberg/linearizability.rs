@@ -1182,8 +1182,8 @@ impl Env {
         )
     }
 
-    fn close(self) {
-        if let Some(world) = self.world {
+    fn close(mut self) {
+        if let Some(world) = self.world.take() {
             world.close();
         }
     }
@@ -1231,6 +1231,14 @@ impl Env {
             )
             .unwrap()
         })
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(world) = self.world.take() {
+            world.close();
+        }
     }
 }
 
@@ -1415,7 +1423,11 @@ fn verify_manifest_invariants(env: &Env, meta: &IcebergTableMetadata, ctx: &str)
             goose_io::LocalPathPolicy::Unrestricted,
         ))
     } else {
-        Arc::new(OpenDalObjectStore::from_uri(&env.location, env.operator_creds.clone()).unwrap())
+        env.run_operator(|| {
+            Arc::new(
+                OpenDalObjectStore::from_uri(&env.location, env.operator_creds.clone()).unwrap(),
+            )
+        })
     };
     let manifests = env
         .run_operator(|| read_manifest_list_from_store(&store, &cur_snap.manifest_list).unwrap());
@@ -3259,20 +3271,23 @@ fn execute_plan(plan: &HistoryPlan) {
                 state.snapshot_order.retain(|id| live_snap_ids.contains(id));
                 // Verify every zero-copy clone created earlier survived snapshot expiration intact!
                 for (cloc, cschema, crows) in &state.clones {
-                    let csrc = IcebergTableSource::open_location_at(
-                        "clone_post_expire",
-                        cloc,
-                        IcebergSnapshotSelector::Current,
-                        env.operator_creds.clone(),
-                    )
-                    .unwrap_or_else(|e| {
-                        panic!("{ctx}: clone {cloc} failed to open after ExpireSnapshots: {e}")
+                    let actual = env.run_operator(|| {
+                        let csrc = IcebergTableSource::open_location_at(
+                            "clone_post_expire",
+                            cloc,
+                            IcebergSnapshotSelector::Current,
+                            env.operator_creds.clone(),
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("{ctx}: clone {cloc} failed to open after ExpireSnapshots: {e}")
+                        });
+                        scan_plain(&csrc)
                     });
                     assert_rows_match(
                         &format!("{ctx} [clone survival after ExpireSnapshots]"),
                         cschema,
                         crows,
-                        &scan_plain(&csrc),
+                        &actual,
                     );
                 }
             }
@@ -3318,20 +3333,23 @@ fn execute_plan(plan: &HistoryPlan) {
                 }
                 // Verify all zero-copy clones survived orphan cleanup intact!
                 for (cloc, cschema, crows) in &state.clones {
-                    let csrc = IcebergTableSource::open_location_at(
-                        "clone_post_orphan_gc",
-                        cloc,
-                        IcebergSnapshotSelector::Current,
-                        env.operator_creds.clone(),
-                    )
-                    .unwrap_or_else(|e| {
-                        panic!("{ctx}: clone {cloc} failed after RemoveOrphans: {e}")
+                    let actual = env.run_operator(|| {
+                        let csrc = IcebergTableSource::open_location_at(
+                            "clone_post_orphan_gc",
+                            cloc,
+                            IcebergSnapshotSelector::Current,
+                            env.operator_creds.clone(),
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("{ctx}: clone {cloc} failed after RemoveOrphans: {e}")
+                        });
+                        scan_plain(&csrc)
                     });
                     assert_rows_match(
                         &format!("{ctx} [clone survival after RemoveOrphans]"),
                         cschema,
                         crows,
-                        &scan_plain(&csrc),
+                        &actual,
                     );
                 }
             }
@@ -3355,30 +3373,32 @@ fn execute_plan(plan: &HistoryPlan) {
                     };
                     let batch = rows_to_batch(&state.schema, &[&grow], None);
                     let ir_schema = batch.schema.clone();
-                    let dml_meta = DmlStagingMetadata::load_location(
-                        &env.location,
-                        &env.operator_creds,
-                        &WriteOriginWire::Adhoc,
-                    )
-                    .unwrap();
-                    let staged = stage_dml_batches_to_parquet(
-                        &dml_meta,
-                        &[batch],
-                        &env.location,
-                        &env.operator_creds,
-                    )
-                    .unwrap();
-                    let (files, _guard) = staged.into_files_with_guard();
-                    IcebergTableWriter::commit_parquet_files_location_with_options(
-                        &env.location,
-                        &ir_schema,
-                        &[],
-                        &files,
-                        SinkWriteMode::Append,
-                        &opts,
-                        &env.operator_creds,
-                    )
-                    .unwrap();
+                    env.run_operator(|| {
+                        let dml_meta = DmlStagingMetadata::load_location(
+                            &env.location,
+                            &env.operator_creds,
+                            &WriteOriginWire::Adhoc,
+                        )
+                        .unwrap();
+                        let staged = stage_dml_batches_to_parquet(
+                            &dml_meta,
+                            &[batch],
+                            &env.location,
+                            &env.operator_creds,
+                        )
+                        .unwrap();
+                        let (files, _guard) = staged.into_files_with_guard();
+                        IcebergTableWriter::commit_parquet_files_location_with_options(
+                            &env.location,
+                            &ir_schema,
+                            &[],
+                            &files,
+                            SinkWriteMode::Append,
+                            &opts,
+                            &env.operator_creds,
+                        )
+                        .unwrap();
+                    });
                     state.live_rows.insert(nid, grow);
                 }
             }
@@ -3429,24 +3449,28 @@ fn execute_plan(plan: &HistoryPlan) {
                     write_origin: WriteOriginWire::Adhoc,
                     target_catalog: None,
                 };
-                clone_iceberg_table(
-                    &env.location,
-                    None,
-                    &env.operator_creds,
-                    &clone_loc,
-                    &env.operator_creds,
-                    req,
-                )
+                env.run_operator(|| {
+                    clone_iceberg_table(
+                        &env.location,
+                        None,
+                        &env.operator_creds,
+                        &clone_loc,
+                        &env.operator_creds,
+                        req,
+                    )
+                })
                 .unwrap_or_else(|e| panic!("{ctx}: clone failed: {e}"));
 
-                let clone_src = IcebergTableSource::open_location_at(
-                    "clone",
-                    &clone_loc,
-                    IcebergSnapshotSelector::Current,
-                    env.operator_creds.clone(),
-                )
-                .unwrap();
-                let initial_rows = scan_plain(&clone_src);
+                let initial_rows = env.run_operator(|| {
+                    let clone_src = IcebergTableSource::open_location_at(
+                        "clone",
+                        &clone_loc,
+                        IcebergSnapshotSelector::Current,
+                        env.operator_creds.clone(),
+                    )
+                    .unwrap();
+                    scan_plain(&clone_src)
+                });
                 assert_rows_match(
                     &format!("{ctx} [clone initial]"),
                     &clone_schema,
@@ -3484,43 +3508,48 @@ fn execute_plan(plan: &HistoryPlan) {
                         }
                     }
                 }
-                let dml_meta = DmlStagingMetadata::load_location(
-                    &clone_loc,
-                    &env.operator_creds,
-                    &WriteOriginWire::Adhoc,
-                )
-                .unwrap();
-                let staged = stage_dml_batches_to_parquet(
-                    &dml_meta,
-                    &[batch],
-                    &clone_loc,
-                    &env.operator_creds,
-                )
-                .unwrap();
-                let (files, _guard) = staged.into_files_with_guard();
-                IcebergTableWriter::commit_parquet_files_location_with_options(
-                    &clone_loc,
-                    dml_meta.schema(),
-                    &[],
-                    &files,
-                    SinkWriteMode::Append,
-                    &clone_opts,
-                    &env.operator_creds,
-                )
-                .unwrap();
+                env.run_operator(|| {
+                    let dml_meta = DmlStagingMetadata::load_location(
+                        &clone_loc,
+                        &env.operator_creds,
+                        &WriteOriginWire::Adhoc,
+                    )
+                    .unwrap();
+                    let staged = stage_dml_batches_to_parquet(
+                        &dml_meta,
+                        &[batch],
+                        &clone_loc,
+                        &env.operator_creds,
+                    )
+                    .unwrap();
+                    let (files, _guard) = staged.into_files_with_guard();
+                    IcebergTableWriter::commit_parquet_files_location_with_options(
+                        &clone_loc,
+                        dml_meta.schema(),
+                        &[],
+                        &files,
+                        SinkWriteMode::Append,
+                        &clone_opts,
+                        &env.operator_creds,
+                    )
+                    .unwrap();
+                });
                 clone_rows.insert(cid, crow);
-                let after_clone_src = IcebergTableSource::open_location_at(
-                    "clone_after",
-                    &clone_loc,
-                    IcebergSnapshotSelector::Current,
-                    env.operator_creds.clone(),
-                )
-                .unwrap();
+                let after_rows = env.run_operator(|| {
+                    let after_clone_src = IcebergTableSource::open_location_at(
+                        "clone_after",
+                        &clone_loc,
+                        IcebergSnapshotSelector::Current,
+                        env.operator_creds.clone(),
+                    )
+                    .unwrap();
+                    scan_plain(&after_clone_src)
+                });
                 assert_rows_match(
                     &format!("{ctx} [clone post-append]"),
                     &clone_schema,
                     &clone_rows,
-                    &scan_plain(&after_clone_src),
+                    &after_rows,
                 );
                 state.clones.push((clone_loc, clone_schema, clone_rows));
             }
@@ -4360,7 +4389,10 @@ fn iceberg_v2_v3_linearizability_fuzzer() {
 
     let queue = Mutex::new(seeds);
     let failures: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
-    let workers = PARALLEL_WORKERS.min(total);
+    let host_parallelism = goose_ir::GlobalContext::current()
+        .available_parallelism()
+        .max(1);
+    let workers = PARALLEL_WORKERS.min(host_parallelism).min(total);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {

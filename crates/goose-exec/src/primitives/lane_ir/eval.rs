@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::kernels::canonicalize_f64_nan;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 
@@ -378,7 +379,8 @@ pub(crate) unsafe fn eval_tile_masked(
                     }
                     LaneType::F64 => {
                         for i in 0..TILE_LANES {
-                            let res = f64::from_bits(al[i]) + f64::from_bits(ar[i]);
+                            let res =
+                                canonicalize_f64_nan(f64::from_bits(al[i]) + f64::from_bits(ar[i]));
                             dst[i] = res.to_bits();
                         }
                     }
@@ -457,7 +459,8 @@ pub(crate) unsafe fn eval_tile_masked(
                     }
                     LaneType::F64 => {
                         for i in 0..TILE_LANES {
-                            let res = f64::from_bits(al[i]) - f64::from_bits(ar[i]);
+                            let res =
+                                canonicalize_f64_nan(f64::from_bits(al[i]) - f64::from_bits(ar[i]));
                             dst[i] = res.to_bits();
                         }
                     }
@@ -532,7 +535,8 @@ pub(crate) unsafe fn eval_tile_masked(
                     }
                     LaneType::F64 => {
                         for i in 0..TILE_LANES {
-                            let res = f64::from_bits(al[i]) * f64::from_bits(ar[i]);
+                            let res =
+                                canonicalize_f64_nan(f64::from_bits(al[i]) * f64::from_bits(ar[i]));
                             dst[i] = res.to_bits();
                         }
                     }
@@ -609,7 +613,7 @@ pub(crate) unsafe fn eval_tile_masked(
                                 dst[i] = if is_zero {
                                     0
                                 } else {
-                                    (f64::from_bits(al[i]) / b).to_bits()
+                                    canonicalize_f64_nan(f64::from_bits(al[i]) / b).to_bits()
                                 };
                             }
                             if any_dz != 0 {
@@ -627,7 +631,9 @@ pub(crate) unsafe fn eval_tile_masked(
                             }
                         } else {
                             for i in 0..TILE_LANES {
-                                let res = f64::from_bits(al[i]) / f64::from_bits(ar[i]);
+                                let res = canonicalize_f64_nan(
+                                    f64::from_bits(al[i]) / f64::from_bits(ar[i]),
+                                );
                                 dst[i] = res.to_bits();
                             }
                         }
@@ -718,7 +724,7 @@ pub(crate) unsafe fn eval_tile_masked(
                     }
                     LaneType::F64 => {
                         for i in 0..TILE_LANES {
-                            dst[i] = (-f64::from_bits(src_lo[i])).to_bits();
+                            dst[i] = canonicalize_f64_nan(-f64::from_bits(src_lo[i])).to_bits();
                         }
                     }
                     _ => {}

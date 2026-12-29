@@ -33,6 +33,7 @@ use goose_vector::vector::FlatVector;
 use goose_vector::vector::Vector;
 
 use crate::error::FunctionError;
+use crate::kernels::arith::FloatCanonical;
 use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::cast::cast_vector;
 use crate::kernels::cast::eval_cast;
@@ -804,13 +805,15 @@ pub(super) fn eval_decimal_binary(
                     let out = if exact_pow2 {
                         let denom = d * y;
                         goose_vector::AlignedBuffer::from_fn(len, |i| {
-                            (slice[i] as i64) as f64 / denom
+                            ((slice[i] as i64) as f64 / denom).canonicalize_nan()
                         })
                     } else if *scale == 0 {
-                        goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / y)
+                        goose_vector::AlignedBuffer::from_fn(len, |i| {
+                            ((slice[i] as i64) as f64 / y).canonicalize_nan()
+                        })
                     } else {
                         goose_vector::AlignedBuffer::from_fn(len, |i| {
-                            ((slice[i] as i64) as f64 / d) / y
+                            (((slice[i] as i64) as f64 / d) / y).canonicalize_nan()
                         })
                     };
                     return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
@@ -822,11 +825,21 @@ pub(super) fn eval_decimal_binary(
             };
             let slice = a.as_slice();
             let out = match op {
-                BinaryOp::Add => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] + y),
-                BinaryOp::Sub => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] - y),
-                BinaryOp::Mul => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] * y),
-                BinaryOp::Div => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] / y),
-                BinaryOp::Mod => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] % y),
+                BinaryOp::Add => {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] + y).canonicalize_nan())
+                }
+                BinaryOp::Sub => {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] - y).canonicalize_nan())
+                }
+                BinaryOp::Mul => {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] * y).canonicalize_nan())
+                }
+                BinaryOp::Div => {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] / y).canonicalize_nan())
+                }
+                BinaryOp::Mod => {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] % y).canonicalize_nan())
+                }
                 _ => unreachable!(),
             };
             return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
@@ -848,14 +861,14 @@ pub(super) fn eval_decimal_binary(
                 0.0
             } else {
                 match op {
-                    BinaryOp::Add => x + y,
-                    BinaryOp::Sub => x - y,
-                    BinaryOp::Mul => x * y,
+                    BinaryOp::Add => (x + y).canonicalize_nan(),
+                    BinaryOp::Sub => (x - y).canonicalize_nan(),
+                    BinaryOp::Mul => (x * y).canonicalize_nan(),
                     BinaryOp::Div if !lt.is_float() && !rt.is_float() && y == 0.0 => {
                         exn::bail!(VectorError::division_by_zero("Division by zero"));
                     }
-                    BinaryOp::Div => x / y,
-                    BinaryOp::Mod => x % y,
+                    BinaryOp::Div => (x / y).canonicalize_nan(),
+                    BinaryOp::Mod => (x % y).canonicalize_nan(),
                     _ => unreachable!(),
                 }
             };

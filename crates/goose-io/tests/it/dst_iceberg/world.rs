@@ -274,6 +274,8 @@ pub struct World {
     deleted: Mutex<Vec<(usize, String, i64)>>,
     conflicts: AtomicUsize,
     closed: AtomicBool,
+    operator_clock: Arc<SimRuntime>,
+    operator_context: Mutex<Option<Arc<GlobalContext>>>,
 }
 
 impl World {
@@ -285,6 +287,12 @@ impl World {
             bucket: BUCKET,
             credentials: Value::Null,
         };
+        let operator_clock = SimRuntime::from_seed(SplitMix64::mix(seed ^ 0x4F50_4552_4154_4F52));
+        let operator_context = GlobalContext::isolated()
+            .unix_micros(EPOCH_MS * 1_000)
+            .parallelism(1)
+            .simulation(Arc::clone(&operator_clock))
+            .build();
         let world = Arc::new(Self {
             seed,
             objects,
@@ -309,6 +317,8 @@ impl World {
             deleted: Mutex::default(),
             conflicts: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            operator_clock,
+            operator_context: Mutex::new(Some(operator_context)),
         });
         let server = Arc::clone(&world);
         std::thread::spawn(move || {
@@ -316,8 +326,11 @@ impl World {
                 if server.closed.load(Ordering::Acquire) {
                     break;
                 }
+                let Ok(stream) = stream else {
+                    continue;
+                };
                 let server = Arc::clone(&server);
-                std::thread::spawn(move || server.serve(stream.unwrap()));
+                std::thread::spawn(move || server.serve(stream));
             }
         });
         world
@@ -326,6 +339,9 @@ impl World {
     /// Stops accepting connections, which releases the port and the listener thread.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        // Drop the persistent operator context (and its keep-alive HTTP pool) before waking the
+        // listener so idle keep-alive server threads observe EOF promptly.
+        *self.operator_context.lock() = None;
         let _ = TcpStream::connect(self.addr);
     }
 
@@ -377,14 +393,18 @@ impl World {
     }
 
     /// Runs `body` as the operator: no other client, no faults, and the current virtual time.
+    ///
+    /// Reuses a single per-world isolated `GlobalContext` (and its persistent HTTP keep-alive
+    /// client) so high-iteration fuzzers do not churn thousands of `reqwest::Client` pools and
+    /// ephemeral loopback sockets.
     pub fn operate<T>(&self, body: impl FnOnce() -> T) -> T {
-        let clock = SimRuntime::from_seed(SplitMix64::mix(self.seed ^ self.trace().len() as u64));
-        clock.advance_to(self.schedule.lock().now_ms * 1_000_000);
-        let context = GlobalContext::isolated()
-            .unix_micros(EPOCH_MS * 1_000)
-            .parallelism(1)
-            .simulation(clock)
-            .build();
+        self.operator_clock
+            .advance_to(self.schedule.lock().now_ms * 1_000_000);
+        let context = self
+            .operator_context
+            .lock()
+            .clone()
+            .expect("World::operate called after World::close");
         let _context = context.enter();
         body()
     }
@@ -508,53 +528,67 @@ impl World {
     }
 
     fn serve(&self, mut stream: TcpStream) {
-        stream.set_nodelay(true).unwrap();
-        let Some(request) = read_request(&mut stream) else {
-            return;
-        };
-        let path = request.target.split('?').next().unwrap_or_default();
-        let object = path
-            .strip_prefix(&format!("/{BUCKET}/"))
-            .map_or_else(|| path.to_owned(), goose_io::percent::decode_lossy);
-        let op = classify(&request, &object);
-        // Data files never change, so reading them has no order to explore.
-        let actor = actor_of(&request).filter(|_| op != Op::Read || !object.ends_with(".parquet"));
-        let fault = actor.and_then(|actor| self.enter(actor, op, object.clone()));
-        let apply = || {
-            if object.starts_with("/v1/") {
-                self.serve_catalog(&request)
-            } else {
-                self.serve_object(&request, &object)
-            }
-        };
-        let applied = match fault {
-            Some(Fault::Refuse(_) | Fault::Drop) => None,
-            None | Some(Fault::RefuseApplied(_) | Fault::DropApplied) => Some(apply()),
-        };
-        if actor.is_some() {
-            self.leave();
-        }
-        let response = match (fault, applied) {
-            (Some(Fault::Refuse(status) | Fault::RefuseApplied(status)), _) => refusal(status),
-            (None, Some(response)) => {
-                if op == Op::Publish && matches!(response.status, 409 | 412) {
-                    self.conflicts.fetch_add(1, Ordering::Relaxed);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut pending = Vec::new();
+        while let Some(request) = read_request(&mut stream, &mut pending, &self.closed) {
+            let client_wants_close = request
+                .headers
+                .get("connection")
+                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+            let path = request.target.split('?').next().unwrap_or_default();
+            let object = path
+                .strip_prefix(&format!("/{BUCKET}/"))
+                .map_or_else(|| path.to_owned(), goose_io::percent::decode_lossy);
+            let op = classify(&request, &object);
+            // Data files never change, so reading them has no order to explore.
+            let actor =
+                actor_of(&request).filter(|_| op != Op::Read || !object.ends_with(".parquet"));
+            let fault = actor.and_then(|actor| self.enter(actor, op, object.clone()));
+            let apply = || {
+                if object.starts_with("/v1/") {
+                    self.serve_catalog(&request)
+                } else {
+                    self.serve_object(&request, &object)
                 }
-                response
+            };
+            let applied = match fault {
+                Some(Fault::Refuse(_) | Fault::Drop) => None,
+                None | Some(Fault::RefuseApplied(_) | Fault::DropApplied) => Some(apply()),
+            };
+            if actor.is_some() {
+                self.leave();
             }
-            _ => return,
-        };
-        let mut head = format!(
-            "HTTP/1.1 {} Simulated\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            response.status,
-            response.headers,
-            response.body.len(),
-        )
-        .into_bytes();
-        if request.method != "HEAD" {
-            head.extend(response.body);
+            let response = match (fault, applied) {
+                (Some(Fault::Refuse(status) | Fault::RefuseApplied(status)), _) => refusal(status),
+                (None, Some(response)) => {
+                    if op == Op::Publish && matches!(response.status, 409 | 412) {
+                        self.conflicts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    response
+                }
+                // Drop / DropApplied intentionally terminates the TCP connection without a reply.
+                _ => return,
+            };
+            let connection = if client_wants_close || self.closed.load(Ordering::Acquire) {
+                "close"
+            } else {
+                "keep-alive"
+            };
+            let mut head = format!(
+                "HTTP/1.1 {} Simulated\r\n{}Content-Length: {}\r\nConnection: {connection}\r\n\r\n",
+                response.status,
+                response.headers,
+                response.body.len(),
+            )
+            .into_bytes();
+            if request.method != "HEAD" {
+                head.extend(response.body);
+            }
+            if stream.write_all(&head).is_err() || connection == "close" {
+                return;
+            }
         }
-        let _ = stream.write_all(&head);
     }
 
     fn serve_catalog(&self, request: &Request) -> Response {
@@ -745,21 +779,38 @@ fn refusal(status: u16) -> Response {
     )
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    let mut bytes = Vec::new();
+fn read_request(
+    stream: &mut TcpStream,
+    bytes: &mut Vec<u8>,
+    closed: &AtomicBool,
+) -> Option<Request> {
     let mut chunk = [0; 16 * 1024];
-    let mut fill = |bytes: &mut Vec<u8>| match stream.read(&mut chunk) {
-        Ok(0) | Err(_) => None,
-        Ok(read) => {
-            bytes.extend_from_slice(&chunk[..read]);
-            Some(())
+    let mut fill = |bytes: &mut Vec<u8>| loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                return Some(());
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if closed.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
     };
     let split = loop {
         if let Some(split) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
             break split;
         }
-        fill(&mut bytes)?;
+        fill(bytes)?;
     };
     let head = String::from_utf8(bytes[..split].to_vec()).ok()?;
     let mut line = head.lines().next()?.split_whitespace();
@@ -773,14 +824,17 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let length = headers
         .get("content-length")
         .map_or(0, |length| length.parse().unwrap());
-    while bytes.len() < split + 4 + length {
-        fill(&mut bytes)?;
+    let total = split + 4 + length;
+    while bytes.len() < total {
+        fill(bytes)?;
     }
+    let body = bytes[split + 4..total].to_vec();
+    bytes.drain(..total);
     Some(Request {
         method,
         target,
         headers,
-        body: bytes[split + 4..split + 4 + length].to_vec(),
+        body,
         head,
     })
 }

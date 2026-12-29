@@ -41,6 +41,7 @@ use goose_vector::Vector;
 use goose_vector::bitmap::combine_nulls;
 
 use crate::error::FunctionError;
+use crate::kernels::FloatCanonical;
 use crate::kernels::cast_vector;
 use crate::kernels::cast_vector_with_active;
 use crate::kernels::mask_vector;
@@ -298,13 +299,13 @@ pub(crate) fn eval_round(
                 })+
                 FlatVector::Float32 { values, .. } => {
                     let (values, nulls) = round_values(values.as_slice(), valid.as_ref(), &digits, |value, digits| {
-                        Ok(round_float(f64::from(value), digits) as f32)
+                        Ok((round_float(f64::from(value), digits) as f32).canonicalize_nan())
                     })?;
                     FlatVector::Float32 { values, nulls }
                 }
                 FlatVector::Float64 { values, .. } => {
                     let (values, nulls) = round_values(values.as_slice(), valid.as_ref(), &digits, |value, digits| {
-                        Ok(round_float(value, digits))
+                        Ok(round_float(value, digits).canonicalize_nan())
                     })?;
                     FlatVector::Float64 { values, nulls }
                 }
@@ -841,11 +842,14 @@ pub(crate) fn eval_numeric_func(
             ($ty:ident, $kind:ident) => {{
                 let input = arg.view::<goose_vector::$ty>().ok_or_else(invalid)?;
                 vectorize_1::<goose_vector::$ty, goose_vector::$ty, _>(input, active, (), |x| {
-                    goose_vector::$kind(match func {
-                        ScalarFunc::Floor => x.0.floor(),
-                        ScalarFunc::Ceil => x.0.ceil(),
-                        _ => x.0.trunc(),
-                    })
+                    goose_vector::$kind(
+                        match func {
+                            ScalarFunc::Floor => x.0.floor(),
+                            ScalarFunc::Ceil => x.0.ceil(),
+                            _ => x.0.trunc(),
+                        }
+                        .canonicalize_nan(),
+                    )
                 })
             }};
         }
@@ -891,7 +895,7 @@ pub(crate) fn eval_numeric_func(
                         "POWER expects an integral exponent for a negative base"
                     ));
                 }
-                Ok(Float64(base.powf(exp)))
+                Ok(Float64(base.powf(exp).canonicalize_nan()))
             },
         );
     }
@@ -913,7 +917,7 @@ pub(crate) fn eval_numeric_func(
                         "LOG expects a positive argument"
                     ));
                 }
-                Ok(Float64(x.log(base)))
+                Ok(Float64(x.log(base).canonicalize_nan()))
             },
         );
     }
@@ -924,7 +928,13 @@ pub(crate) fn eval_numeric_func(
             divisor,
             active,
             (),
-            |Float64(a), Float64(b)| Float64(if b == 0.0 { 0.0 } else { a / b }),
+            |Float64(a), Float64(b)| {
+                Float64(if b == 0.0 {
+                    0.0
+                } else {
+                    (a / b).canonicalize_nan()
+                })
+            },
         ));
     }
     if func == ScalarFunc::Atan2 {
@@ -934,39 +944,44 @@ pub(crate) fn eval_numeric_func(
             x,
             active,
             (),
-            |Float64(y), Float64(x)| Float64(y.atan2(x)),
+            |Float64(y), Float64(x)| Float64(y.atan2(x).canonicalize_nan()),
         ));
     }
     vectorize_1_fallible::<Float64Type, Float64Type, _>(input, active, (), |Float64(x)| {
-        Ok(Float64(match func {
-            ScalarFunc::Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
-                "SQRT expects a non-negative argument"
-            )),
-            ScalarFunc::Ln | ScalarFunc::Log10 | ScalarFunc::Log2 if x <= 0.0 => {
-                exn::bail!(FunctionError::invalid_sql(format!(
-                    "{func} expects a positive argument"
-                )))
+        Ok(Float64(
+            match func {
+                ScalarFunc::Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
+                    "SQRT expects a non-negative argument"
+                )),
+                ScalarFunc::Ln | ScalarFunc::Log10 | ScalarFunc::Log2 if x <= 0.0 => {
+                    exn::bail!(FunctionError::invalid_sql(format!(
+                        "{func} expects a positive argument"
+                    )))
+                }
+                ScalarFunc::Asin | ScalarFunc::Acos
+                    if !x.is_nan() && !(-1.0..=1.0).contains(&x) =>
+                {
+                    exn::bail!(FunctionError::invalid_sql(format!(
+                        "{func} expects an argument in [-1, 1]"
+                    )))
+                }
+                ScalarFunc::Sqrt => x.sqrt(),
+                ScalarFunc::Cbrt => x.cbrt(),
+                ScalarFunc::Exp => x.exp(),
+                ScalarFunc::Ln => x.ln(),
+                ScalarFunc::Log10 => x.log10(),
+                ScalarFunc::Log2 => x.log2(),
+                ScalarFunc::Sin => x.sin(),
+                ScalarFunc::Cos => x.cos(),
+                ScalarFunc::Tan => x.tan(),
+                ScalarFunc::Asin => x.asin(),
+                ScalarFunc::Acos => x.acos(),
+                ScalarFunc::Atan => x.atan(),
+                ScalarFunc::Degrees => x.to_degrees(),
+                ScalarFunc::Radians => x.to_radians(),
+                _ => exn::bail!(invalid()),
             }
-            ScalarFunc::Asin | ScalarFunc::Acos if !x.is_nan() && !(-1.0..=1.0).contains(&x) => {
-                exn::bail!(FunctionError::invalid_sql(format!(
-                    "{func} expects an argument in [-1, 1]"
-                )))
-            }
-            ScalarFunc::Sqrt => x.sqrt(),
-            ScalarFunc::Cbrt => x.cbrt(),
-            ScalarFunc::Exp => x.exp(),
-            ScalarFunc::Ln => x.ln(),
-            ScalarFunc::Log10 => x.log10(),
-            ScalarFunc::Log2 => x.log2(),
-            ScalarFunc::Sin => x.sin(),
-            ScalarFunc::Cos => x.cos(),
-            ScalarFunc::Tan => x.tan(),
-            ScalarFunc::Asin => x.asin(),
-            ScalarFunc::Acos => x.acos(),
-            ScalarFunc::Atan => x.atan(),
-            ScalarFunc::Degrees => x.to_degrees(),
-            ScalarFunc::Radians => x.to_radians(),
-            _ => exn::bail!(invalid()),
-        }))
+            .canonicalize_nan(),
+        ))
     })
 }

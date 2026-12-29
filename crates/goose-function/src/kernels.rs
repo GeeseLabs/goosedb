@@ -22,6 +22,9 @@ mod hash;
 
 use std::fmt;
 
+pub(crate) use arith::FloatCanonical;
+pub use arith::canonicalize_f32_nan;
+pub use arith::canonicalize_f64_nan;
 #[cfg(feature = "test-utils")]
 pub use arith::eval_abs;
 pub(crate) use arith::eval_abs_active;
