@@ -153,6 +153,7 @@ pub(crate) struct ParquetAlignment {
     pub(crate) phys_col_to_inner_pos: HashMap<usize, usize>,
     pub(crate) physical_col_count: usize,
     pub(crate) hive_values: Vec<ScalarValue>,
+    pub(crate) missing_physical_values: HashMap<usize, ScalarValue>,
     pub(crate) promoted_filters: Vec<(usize, Vec<crate::parquet_decoder::EarlyPredicate>)>,
 }
 
@@ -513,7 +514,10 @@ pub(super) fn align_parquet_batch(
         if col_idx < hm.physical_col_count {
             let vector = match hm.phys_col_to_inner_pos.get(&col_idx) {
                 Some(&pos) => compact.columns[pos].clone(),
-                None => Vector::new_null(out_schema.field(out_idx).data_type.clone(), n),
+                None => match hm.missing_physical_values.get(&col_idx) {
+                    Some(sv) => Vector::Constant(ConstantVector::new(sv.clone(), n)),
+                    None => Vector::new_null(out_schema.field(out_idx).data_type.clone(), n),
+                },
             };
             cols.push(vector);
         } else {

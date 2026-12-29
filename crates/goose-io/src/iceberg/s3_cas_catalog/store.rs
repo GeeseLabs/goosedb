@@ -568,6 +568,31 @@ fn same_catalog_path(path: &Path, resolved: &Path) -> bool {
     path == resolved
 }
 
+static LOCAL_CAS_SHARDS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+
+fn local_cas_shard_guard(path: &Path) -> parking_lot::MutexGuard<'static, ()> {
+    LOCAL_CAS_SHARDS[digest(&SHA256, path.as_os_str().as_encoded_bytes()).as_ref()[0] as usize]
+        .lock()
+}
+
+/// Removes the advisory `.{name}.lock` sidecar for a dropped local CAS pointer file once the
+/// pointer itself has been deleted and no table data remains to be rediscovered.
+pub(super) fn cleanup_local_pointer_lock(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let _guard = local_cas_shard_guard(path);
+    if !path.exists() {
+        let lock_path = parent.join(format!(".{name}.lock"));
+        if !lock_path.is_symlink() {
+            let _ = remove_file_resilient(&lock_path);
+        }
+    }
+}
+
 impl LocalFsCasStore {
     pub fn new(root: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
         let root = LocalPathPolicy::resolve_path(&crate::local_path_from_location(root)?)?;
@@ -623,7 +648,6 @@ impl LocalFsCasStore {
         expected: Option<&str>,
         bytes: Option<&[u8]>,
     ) -> anyhow::Result<ConditionalWrite> {
-        static SHARDS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
         if self.maintain_only {
@@ -638,9 +662,7 @@ impl LocalFsCasStore {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow::anyhow!("invalid filename"))?;
-        let _guard = SHARDS
-            [digest(&SHA256, path.as_os_str().as_encoded_bytes()).as_ref()[0] as usize]
-            .lock();
+        let _guard = local_cas_shard_guard(&path);
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".{name}.lock"));
         anyhow::ensure!(!lock_path.is_symlink(), "invalid catalog lock");
@@ -651,7 +673,7 @@ impl LocalFsCasStore {
             .write(true)
             .open(lock_path)?;
         lock.lock()?;
-        // Never unlink the lock. Other processes may be waiting on this inode.
+        // Never unlink the lock while a live CAS pointer may have concurrent waiters.
         let current = read(&path)?;
         if (expected.is_some() || bytes.is_some())
             && current.as_ref().map(|o| o.etag.as_str()) != expected
@@ -683,6 +705,71 @@ impl LocalFsCasStore {
         };
         crate::local_io::sync_parent_dir(&path)?;
         Ok(ConditionalWrite::Written { etag: tag })
+    }
+
+    /// Writes an immutable write-once object (unique UUID data/manifest/metadata file) using
+    /// atomic exclusive link (`persist_noclobber`) without emitting a persistent `.{name}.lock`
+    /// sidecar file on disk.
+    fn put_immutable(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let path = self.path(key)?;
+        let policy = self.credentials.location_policy();
+        if self.maintain_only {
+            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+        } else {
+            policy.check_write_path(key).map_err(io_to_anyhow)?;
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+        let _guard = local_cas_shard_guard(&path);
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        match persist_temp_file(tmp, &path, false) {
+            Ok(()) => {
+                crate::local_io::sync_parent_dir(&path)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    read_bytes_resilient(&path)? == bytes,
+                    "immutable catalog object exists"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e)
+                .with_context(|| format!("failed to persist temporary file to {}", path.display())),
+        }
+    }
+
+    /// Unconditionally deletes an object without creating a new `.{name}.lock` sidecar, and
+    /// sweeps any pre-existing `.{name}.lock` left by older versions.
+    fn delete_unconditional(&self, key: &str) -> anyhow::Result<()> {
+        let path = self.path(key)?;
+        let policy = self.credentials.location_policy();
+        if self.maintain_only {
+            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+        } else {
+            policy.check_write_path(key).map_err(io_to_anyhow)?;
+        }
+        let _guard = local_cas_shard_guard(&path);
+        match remove_file_resilient(&path) {
+            Ok(()) => {
+                let _ = crate::local_io::sync_parent_dir(&path);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if let (Some(parent), Some(name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            let lock_path = parent.join(format!(".{name}.lock"));
+            if !lock_path.is_symlink() {
+                let _ = remove_file_resilient(&lock_path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -724,13 +811,7 @@ impl ObjectIO for LocalFsCasStore {
     }
 
     fn put(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        if matches!(
-            self.put_if_not_exists(key, bytes)?,
-            ConditionalWrite::PreconditionFailed
-        ) {
-            anyhow::ensure!(self.get(key)? == bytes, "immutable catalog object exists")
-        }
-        Ok(())
+        self.put_immutable(key, bytes)
     }
 }
 
@@ -761,8 +842,7 @@ impl CasObjectStore for LocalFsCasStore {
     }
 
     fn delete(&self, key: &str) -> anyhow::Result<()> {
-        self.change(key, None, None)?;
-        Ok(())
+        self.delete_unconditional(key)
     }
 
     fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {

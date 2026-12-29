@@ -31,6 +31,7 @@ mod dataframe_exec_regressions;
 mod dataframe_io_regressions;
 mod ddl;
 mod distributed_exchange;
+mod external_dataset_interop;
 mod external_spill;
 mod ffi;
 mod format_spi;

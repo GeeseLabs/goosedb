@@ -86,11 +86,15 @@ use self::page_index::PageIndexProbeState;
 use self::page_index::PageScanPlan;
 use self::prefetch::ObjectStoreScanOptions;
 use crate::IoError;
+use crate::dataset_layout::PartitionLayoutSpec;
+use crate::dataset_layout::detect_partition_encoding;
 use crate::glob_hive::ExpandedFile;
 use crate::glob_hive::HivePartitionSpec;
 use crate::glob_hive::contains_glob;
 use crate::glob_hive::discover_hive_partitions;
+use crate::glob_hive::discover_hive_partitions_full;
 use crate::glob_hive::expand_with_listed_sizes;
+use crate::glob_hive::parse_hive_value_for_type;
 use crate::object_store::ObjectStore;
 use crate::object_store::memory::MemoryBytesStore;
 use crate::pread::ColumnChunkSlice;
@@ -431,6 +435,8 @@ pub struct ParquetTableSource {
     schema: Schema,
     visible_schema: Option<Schema>,
     hive: HivePartitionSpec,
+    partition_layout: PartitionLayoutSpec,
+    pub(crate) physical_hive_values: Vec<HashMap<usize, goose_ir::ScalarValue>>,
     pub(crate) files: ParquetFiles,
     pub(crate) total_rows: Estimate<u64>,
     total_bytes: u64,
@@ -448,7 +454,9 @@ pub(crate) fn is_parquet_ext(location: &str) -> bool {
         .split(['?', '#'])
         .next()
         .and_then(|path| path.rsplit_once('.'))
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
+        .is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("parq")
+        })
 }
 
 pub(crate) struct ParquetListing {
@@ -532,6 +540,8 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
+            partition_layout: PartitionLayoutSpec::default(),
+            physical_hive_values: Vec::new(),
             files: ParquetFiles::Eager(files),
             total_rows: Estimate::Exact {
                 value: total_rows,
@@ -652,7 +662,45 @@ impl ParquetTableSource {
             metadata::load_local_files_parallel(&local_keys, None)?
         };
         let physical_schema = unify_file_schemas(&mut files)?;
-        let hive = discover_hive_partitions(partition_files, &physical_schema);
+        let discovered = discover_hive_partitions_full(partition_files, &physical_schema);
+        if hive_partitioning {
+            let virtual_names: std::collections::BTreeSet<String> = discovered
+                .virtual_hive
+                .fields
+                .iter()
+                .map(|f| f.name.to_ascii_lowercase())
+                .collect();
+            crate::dataset_layout::validate_hive_key_hierarchy(
+                &discovered.per_file_key_order,
+                &discovered.per_file_has_duplicate,
+                &virtual_names,
+            )?;
+            validate_physical_hive_consistency(&files, &physical_schema, &discovered.raw_per_file)?;
+        }
+        let hive = discovered.virtual_hive;
+        let file_schema_refs: Vec<&Schema> = files.iter().map(|f| &f.file_schema).collect();
+        let encoding = detect_partition_encoding(&file_schema_refs, &discovered.all_path_keys);
+        let partition_layout = PartitionLayoutSpec::merge(&[], &discovered.all_path_keys, encoding);
+        let physical_hive_values: Vec<HashMap<usize, goose_ir::ScalarValue>> = files
+            .iter()
+            .enumerate()
+            .map(|(file_idx, cf)| {
+                let mut map = HashMap::new();
+                if let Some(raw_map) = discovered.raw_per_file.get(file_idx) {
+                    for (phys_idx, field) in physical_schema.fields().iter().enumerate() {
+                        if cf.col_map[phys_idx].is_none()
+                            && let Some(raw_opt) = raw_map.get(&field.name.to_ascii_lowercase())
+                        {
+                            map.insert(
+                                phys_idx,
+                                parse_hive_value_for_type(raw_opt.as_deref(), &field.data_type),
+                            );
+                        }
+                    }
+                }
+                map
+            })
+            .collect();
         let mut schema = physical_schema.clone();
         schema.fields.extend(hive.fields.iter().cloned());
         Ok(Self {
@@ -664,6 +712,8 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive,
+            partition_layout,
+            physical_hive_values,
             total_rows: Estimate::Exact {
                 value: files.iter().map(|f| f.total_rows).sum(),
                 source: Provenance::ParquetFooter,
@@ -730,6 +780,8 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
+            partition_layout: PartitionLayoutSpec::default(),
+            physical_hive_values: Vec::new(),
             files: ParquetFiles::Eager(files),
             total_rows: Estimate::Exact {
                 value: total_rows,
@@ -771,6 +823,8 @@ impl ParquetTableSource {
             schema: self.schema.clone(),
             visible_schema: self.visible_schema.clone(),
             hive: self.hive.clone(),
+            partition_layout: self.partition_layout.clone(),
+            physical_hive_values: self.physical_hive_values.clone(),
             column_estimates: self.column_estimates.clone(),
             files: self.files.clone_files(),
             total_rows: self.total_rows,
@@ -783,12 +837,56 @@ impl ParquetTableSource {
         }
     }
 
+    /// Returns a cloned `ParquetTableSource` whose [`PartitionLayoutSpec`] merges catalog-declared
+    /// partition columns with any path-discovered Hive partition keys.
+    pub fn with_declared_partition_columns(&self, declared: &[String]) -> Self {
+        let mut cloned = self.with_object_store_options(self.object_store_opts.clone());
+        let encoding = cloned.partition_layout.encoding.or_else(|| {
+            if declared.is_empty() {
+                None
+            } else {
+                let all_present = declared
+                    .iter()
+                    .all(|name| cloned.physical_schema.index_of(name).is_some());
+                Some(if all_present {
+                    crate::dataset_layout::PartitionColumnEncoding::InFileAndPath
+                } else {
+                    crate::dataset_layout::PartitionColumnEncoding::PathOnlyHive
+                })
+            }
+        });
+        cloned.partition_layout =
+            PartitionLayoutSpec::merge(declared, &cloned.partition_layout.columns, encoding);
+        cloned
+    }
+
+    pub fn physical_schema(&self) -> &Schema {
+        &self.physical_schema
+    }
+
+    pub fn partition_layout(&self) -> &PartitionLayoutSpec {
+        &self.partition_layout
+    }
+
     pub fn partition_columns(&self) -> Vec<String> {
         // The implicit filename column is hidden and is never a sink partition key.
+        let visible = self.schema();
+        if !self.partition_layout.is_empty() {
+            return self
+                .partition_layout
+                .columns
+                .iter()
+                .filter_map(|name| {
+                    visible
+                        .index_of(name)
+                        .map(|idx| visible.field(idx).name.clone())
+                })
+                .collect();
+        }
         self.hive
             .fields
             .iter()
-            .filter(|field| self.schema().index_of(&field.name).is_some())
+            .filter(|field| visible.index_of(&field.name).is_some())
             .map(|field| field.name.clone())
             .collect()
     }
@@ -1069,6 +1167,8 @@ impl ParquetTableSource {
             schema,
             visible_schema,
             hive,
+            partition_layout: PartitionLayoutSpec::default(),
+            physical_hive_values: Vec::new(),
             files,
             total_rows: match row_source {
                 Provenance::ParquetFooter => Estimate::Exact {
@@ -1272,6 +1372,120 @@ impl ParquetTableSource {
     }
 }
 
+fn validate_physical_hive_consistency(
+    files: &[CachedParquetFile],
+    physical_schema: &Schema,
+    raw_per_file: &[HashMap<String, Option<String>>],
+) -> exn::Result<(), IoError> {
+    for (file_idx, cf) in files.iter().enumerate() {
+        let Some(raw_map) = raw_per_file.get(file_idx) else {
+            continue;
+        };
+        if raw_map.is_empty() || cf.total_rows == 0 {
+            continue;
+        }
+        for (phys_idx, field) in physical_schema.fields().iter().enumerate() {
+            let Some(file_col) = cf.col_map[phys_idx] else {
+                continue;
+            };
+            let Some(raw_opt) = raw_map.get(&field.name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let expected = parse_hive_value_for_type(raw_opt.as_deref(), &field.data_type);
+            if raw_opt.is_some() && expected.is_null() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Partition value conflict in '{}': path value {:?} is incompatible with column '{}' type {}",
+                    crate::redact_uri(&cf.key),
+                    raw_opt,
+                    field.name,
+                    field.data_type.sql_name()
+                )));
+            }
+            for rg_idx in 0..cf.metadata.num_row_groups() {
+                let rg_rows = row_group_rows(cf.metadata.row_group(rg_idx))? as u64;
+                if rg_rows == 0 {
+                    continue;
+                }
+                if let Some(stats) = cf.rg_col_stats(rg_idx, phys_idx) {
+                    if expected.is_null() {
+                        if stats.min.is_some()
+                            || stats.max.is_some()
+                            || stats.null_count.is_some_and(|n| n < rg_rows)
+                        {
+                            exn::bail!(IoError::data_corruption(format!(
+                                "Partition value conflict in '{}': path expects NULL for '{}' but file contains non-null values",
+                                crate::redact_uri(&cf.key),
+                                field.name
+                            )));
+                        }
+                        if stats.null_count == Some(rg_rows) {
+                            continue;
+                        }
+                    } else {
+                        if stats.null_count.is_some_and(|n| n > 0)
+                            || stats.min.as_ref().is_some_and(|m| m != &expected)
+                            || stats.max.as_ref().is_some_and(|m| m != &expected)
+                        {
+                            exn::bail!(IoError::data_corruption(format!(
+                                "Partition value conflict in '{}': path expects '{}' = {} but file contains conflicting values",
+                                crate::redact_uri(&cf.key),
+                                field.name,
+                                expected
+                            )));
+                        }
+                        if stats.null_count == Some(0)
+                            && stats.min.as_ref() == Some(&expected)
+                            && stats.max.as_ref() == Some(&expected)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                // Fallback when row-group min/max/null_count stats are absent or incomplete:
+                // decode the partition column for this local row group to enforce fail-closed
+                // consistency even when the query projects away the partition column.
+                if let Some(pread) = &cf.pread
+                    && cf.root_leaf_ranges[file_col].len() == 1
+                {
+                    let leaf_col = cf.root_leaf_ranges[file_col].start;
+                    let reader = SerializedFileReader::new(pread.clone()).map_err(|e| {
+                        IoError::data_corruption(format!("Failed to read Parquet file: {e}"))
+                    })?;
+                    let rg_reader = reader.get_row_group(rg_idx).map_err(|e| {
+                        IoError::data_corruption(format!("Failed to read Parquet row group: {e}"))
+                    })?;
+                    let batch = morsel::decode_rg_column_slice(
+                        rg_reader.as_ref(),
+                        leaf_col,
+                        &cf.file_schema.field(file_col).data_type,
+                        0,
+                        rg_rows as usize,
+                    )?;
+                    let col = if batch.data_type() != field.data_type {
+                        goose_function::cast_vector(&batch, &field.data_type)
+                            .map_err(IoError::from_vector)?
+                    } else {
+                        batch
+                    };
+                    for row in 0..col.len() {
+                        let actual = col.get_scalar(row);
+                        if actual != expected {
+                            exn::bail!(IoError::data_corruption(format!(
+                                "Partition value conflict in '{}': path expects '{}' = {} but row {row} has {}",
+                                crate::redact_uri(&cf.key),
+                                field.name,
+                                expected,
+                                actual
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "test-utils")]
 pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> ParquetTableSource {
     let schema = cached.file_schema.clone();
@@ -1285,6 +1499,8 @@ pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> Parqu
         schema,
         visible_schema: None,
         hive: HivePartitionSpec::default(),
+        partition_layout: PartitionLayoutSpec::default(),
+        physical_hive_values: Vec::new(),
         files: ParquetFiles::Eager(vec![cached]),
         total_rows: Estimate::Exact {
             value: total,

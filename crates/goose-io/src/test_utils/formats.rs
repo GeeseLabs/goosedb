@@ -697,3 +697,335 @@ pub mod text_source {
 pub mod text_stream {
     pub use crate::text_stream::text_read_error;
 }
+
+pub mod dirty_parquet {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use parquet::basic::Repetition;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::column::writer::ColumnWriter;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::Int96;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type;
+
+    /// Writes a Parquet file containing an optional `id: INT64` column and an optional legacy
+    /// `ts: INT96` timestamp column (`(id, Option<(julian_day, nanos_since_midnight)>)`),
+    /// supporting pre-1970, epoch, post-1970, and NULL values.
+    pub fn write_int96_timestamp_parquet_nullable(
+        path: &Path,
+        rows: &[(i64, Option<(i32, u64)>)],
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let id_col = Arc::new(
+            Type::primitive_type_builder("id", PhysicalType::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let ts_col = Arc::new(
+            Type::primitive_type_builder("ts", PhysicalType::INT96)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_col, ts_col])
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let file = std::fs::File::create(path)?;
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut writer =
+            SerializedFileWriter::new(file, schema, props).map_err(std::io::Error::other)?;
+        let mut rg = writer.next_row_group().map_err(std::io::Error::other)?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let def_levels: Vec<i16> = rows.iter().map(|(_, ts)| i16::from(ts.is_some())).collect();
+        let int96s: Vec<Int96> = rows
+            .iter()
+            .filter_map(|(_, ts)| {
+                ts.map(|(julian_day, nanos)| {
+                    let lo = (nanos & 0xFFFF_FFFF) as u32;
+                    let mid = (nanos >> 32) as u32;
+                    Int96::from(vec![lo, mid, julian_day as u32])
+                })
+            })
+            .collect();
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::Int64ColumnWriter(w) = col.untyped() {
+                w.write_batch(&ids, None, None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::Int96ColumnWriter(w) = col.untyped() {
+                w.write_batch(&int96s, Some(&def_levels), None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        rg.close().map_err(std::io::Error::other)?;
+        writer.close().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Writes a Parquet file with an all-null dictionary-encoded `tag: UTF8` column (0 dictionary
+    /// entries, RLE_DICTIONARY data page) alongside `id: INT32` (`G25`).
+    pub fn write_all_null_dict_parquet(path: &Path, ids: &[i32]) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let id_col = Arc::new(
+            Type::primitive_type_builder("id", PhysicalType::INT32)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let tag_col = Arc::new(
+            Type::primitive_type_builder("tag", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(parquet::basic::LogicalType::String))
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_col, tag_col])
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .build(),
+        );
+        let file = std::fs::File::create(path)?;
+        let mut writer =
+            SerializedFileWriter::new(file, schema, props).map_err(std::io::Error::other)?;
+        let mut rg = writer.next_row_group().map_err(std::io::Error::other)?;
+        let id_defs = vec![1i16; ids.len()];
+        let tag_defs = vec![0i16; ids.len()];
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::Int32ColumnWriter(w) = col.untyped() {
+                w.write_batch(ids, Some(&id_defs), None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() {
+                w.write_batch(&[], Some(&tag_defs), None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        rg.close().map_err(std::io::Error::other)?;
+        writer.close().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Writes a Parquet file with `id: INT32` and two `UNKNOWN` logical-type null-only columns
+    /// (`label`, `total`) backed by physical `INT32` with all definition levels = 0 (`G27`).
+    pub fn write_unknown_null_logical_parquet(path: &Path, ids: &[i32]) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let id_col = Arc::new(
+            Type::primitive_type_builder("id", PhysicalType::INT32)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let mk_null_col = |name: &str| {
+            Arc::new(
+                Type::primitive_type_builder(name, PhysicalType::INT32)
+                    .with_logical_type(Some(parquet::basic::LogicalType::Unknown))
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_col, mk_null_col("label"), mk_null_col("total")])
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let props = Arc::new(WriterProperties::builder().build());
+        let file = std::fs::File::create(path)?;
+        let mut writer =
+            SerializedFileWriter::new(file, schema, props).map_err(std::io::Error::other)?;
+        let mut rg = writer.next_row_group().map_err(std::io::Error::other)?;
+        let id_defs = vec![1i16; ids.len()];
+        let null_defs = vec![0i16; ids.len()];
+        for idx in 0..3 {
+            if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+                if let ColumnWriter::Int32ColumnWriter(w) = col.untyped() {
+                    if idx == 0 {
+                        w.write_batch(ids, Some(&id_defs), None)
+                            .map_err(std::io::Error::other)?;
+                    } else {
+                        w.write_batch(&[], Some(&null_defs), None)
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+                col.close().map_err(std::io::Error::other)?;
+            }
+        }
+        rg.close().map_err(std::io::Error::other)?;
+        writer.close().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Writes a Parquet file containing an `id: INT64` column and a legacy `ts: INT96` timestamp
+    /// column (`(id, julian_day, nanos_since_midnight)`).
+    pub fn write_int96_timestamp_parquet(
+        path: &Path,
+        rows: &[(i64, i32, u64)],
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let id_col = Arc::new(
+            Type::primitive_type_builder("id", PhysicalType::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let ts_col = Arc::new(
+            Type::primitive_type_builder("ts", PhysicalType::INT96)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_col, ts_col])
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let file = std::fs::File::create(path)?;
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut writer =
+            SerializedFileWriter::new(file, schema, props).map_err(std::io::Error::other)?;
+        let mut rg = writer.next_row_group().map_err(std::io::Error::other)?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+        let int96s: Vec<Int96> = rows
+            .iter()
+            .map(|&(_, julian_day, nanos)| {
+                let lo = (nanos & 0xFFFF_FFFF) as u32;
+                let mid = (nanos >> 32) as u32;
+                Int96::from(vec![lo, mid, julian_day as u32])
+            })
+            .collect();
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            match col.untyped() {
+                ColumnWriter::Int64ColumnWriter(w) => {
+                    w.write_batch(&ids, None, None)
+                        .map_err(std::io::Error::other)?;
+                }
+                _ => unreachable!("id column is INT64"),
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            match col.untyped() {
+                ColumnWriter::Int96ColumnWriter(w) => {
+                    w.write_batch(&int96s, None, None)
+                        .map_err(std::io::Error::other)?;
+                }
+                _ => unreachable!("ts column is INT96"),
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        rg.close().map_err(std::io::Error::other)?;
+        writer.close().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Writes a Pandas-style Parquet file with `id: INT64`, `label: UTF8`, and
+    /// `__index_level_0__: INT64`, plus footer `pandas` JSON key-value metadata.
+    pub fn write_pandas_index_parquet(
+        path: &Path,
+        rows: &[(i64, &str, i64)],
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let id_col = Arc::new(
+            Type::primitive_type_builder("id", PhysicalType::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let label_col = Arc::new(
+            Type::primitive_type_builder("label", PhysicalType::BYTE_ARRAY)
+                .with_converted_type(parquet::basic::ConvertedType::UTF8)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let idx_col = Arc::new(
+            Type::primitive_type_builder("__index_level_0__", PhysicalType::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_col, label_col, idx_col])
+                .build()
+                .map_err(std::io::Error::other)?,
+        );
+        let pandas_meta = r#"{"index_columns":["__index_level_0__"],"column_indexes":[{"name":null,"field_name":null,"pandas_type":"unicode","numpy_type":"object","metadata":{"encoding":"UTF-8"}}],"columns":[{"name":"id","field_name":"id","pandas_type":"int64","numpy_type":"int64","metadata":null},{"name":"label","field_name":"label","pandas_type":"unicode","numpy_type":"object","metadata":null},{"name":null,"field_name":"__index_level_0__","pandas_type":"int64","numpy_type":"int64","metadata":null}],"creator":{"library":"pyarrow","version":"16.1.0"},"pandas_version":"2.2.2"}"#;
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    "pandas".to_owned(),
+                    Some(pandas_meta.to_owned()),
+                )]))
+                .build(),
+        );
+        let file = std::fs::File::create(path)?;
+        let mut writer =
+            SerializedFileWriter::new(file, schema, props).map_err(std::io::Error::other)?;
+        let mut rg = writer.next_row_group().map_err(std::io::Error::other)?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+        let labels: Vec<ByteArray> = rows
+            .iter()
+            .map(|(_, label, _)| ByteArray::from(*label))
+            .collect();
+        let idxs: Vec<i64> = rows.iter().map(|(_, _, idx)| *idx).collect();
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::Int64ColumnWriter(w) = col.untyped() {
+                w.write_batch(&ids, None, None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() {
+                w.write_batch(&labels, None, None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        if let Some(mut col) = rg.next_column().map_err(std::io::Error::other)? {
+            if let ColumnWriter::Int64ColumnWriter(w) = col.untyped() {
+                w.write_batch(&idxs, None, None)
+                    .map_err(std::io::Error::other)?;
+            }
+            col.close().map_err(std::io::Error::other)?;
+        }
+        rg.close().map_err(std::io::Error::other)?;
+        writer.close().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}

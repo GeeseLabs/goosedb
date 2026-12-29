@@ -837,8 +837,7 @@ impl S3CasCatalogAdapter {
         name: &str,
         purge: bool,
     ) -> exn::Result<(), IoError> {
-        let ident = build_ident(namespace, name)?;
-        self.with_table_err(&ident, false, |inner| inner.drop_table(&ident, purge))
+        self.drop_table_with_origin(namespace, name, purge, &WriteOriginWire::Adhoc)
     }
 
     /// Drops a table after checking the caller against the current catalog metadata.
@@ -850,9 +849,50 @@ impl S3CasCatalogAdapter {
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         let ident = build_ident(namespace, name)?;
+        let mut local_purge_dir = None;
+        if purge
+            && !crate::is_remote_uri(&self.warehouse)
+            && let Some(loaded) = self.load_table(namespace, name)?
+            && let Some(loc) = loaded
+                .metadata
+                .json()
+                .get("location")
+                .and_then(|v| v.as_str())
+            && self.check_warehouse_child(loc).is_ok()
+            && let Ok(path) = crate::local_path_from_location(loc)
+            && path.is_dir()
+        {
+            local_purge_dir = Some(path);
+        }
         self.with_table_err(&ident, false, |inner| {
             inner.drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
-        })
+        })?;
+        if purge {
+            self.cleanup_purged_local_artifacts(&ident, local_purge_dir.as_deref());
+        }
+        Ok(())
+    }
+
+    fn cleanup_purged_local_artifacts(
+        &self,
+        ident: &TableIdent,
+        table_dir: Option<&std::path::Path>,
+    ) {
+        if crate::is_remote_uri(&self.warehouse) {
+            return;
+        }
+        if let Some(dir) = table_dir {
+            cleanup_local_table_dir_and_locks(dir);
+        }
+        if let Ok(root) = crate::local_path_from_location(&self.warehouse)
+            && let Ok(relative) = self.encoded_table_relative_path(ident)
+        {
+            let pointer_path = root
+                .join("_catalog")
+                .join("tables")
+                .join(format!("{relative}.json"));
+            store::cleanup_local_pointer_lock(&pointer_path);
+        }
     }
 
     pub fn rename_table(
@@ -1288,8 +1328,8 @@ impl S3CasCatalogAdapter {
                 &crate::governance::write_origin(origin),
             )
         })?;
-        if let Some(dir) = local_purge_dir {
-            let _ = std::fs::remove_dir_all(dir);
+        if purge {
+            self.cleanup_purged_local_artifacts(&ident, local_purge_dir.as_deref());
         }
         Ok(())
     }
@@ -1323,7 +1363,7 @@ impl S3CasCatalogAdapter {
             } else {
                 reg.credentials
             };
-        let _ = crate::open_with_format(
+        let source = crate::open_with_format(
             name,
             &canonical,
             &normalized_format,
@@ -1331,6 +1371,7 @@ impl S3CasCatalogAdapter {
             effective_credentials,
             registry,
         )?;
+        let discovered_partitions = crate::source_partition_columns(source.as_ref());
         if let Some(existing) = self.load_generic_table(namespace, name)?
             && existing.pointer.format == normalized_format
             && existing.pointer.location == canonical
@@ -1342,11 +1383,19 @@ impl S3CasCatalogAdapter {
             )?;
             return Ok(existing);
         }
-        let properties = crate::governance::build_created_table_properties(
+        let mut properties = crate::governance::build_created_table_properties(
             &ident.to_string(),
             &BTreeMap::new(),
             reg.origin,
         )?;
+        if let Some(encoded) =
+            crate::dataset_layout::encode_cas_partition_columns(&discovered_partitions)
+        {
+            properties.insert(
+                crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+                encoded,
+            );
+        }
         self.ensure_namespace_path(namespace)?;
         let pointer =
             GenericTablePointer::with_generated_uuid(normalized_format, canonical, properties)
@@ -1513,6 +1562,34 @@ impl S3CasCatalogAdapter {
         table_properties: &BTreeMap<String, Option<String>>,
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
+        self.publish_generic_sink_with_layout(
+            bound,
+            format,
+            location,
+            schema,
+            &[],
+            table_properties,
+            origin,
+        )
+    }
+
+    /// Publishes or CAS-replaces the `_catalog/tables/<ns>/<table>.json` generic table pointer,
+    /// persisting declared column types on non-self-describing text formats (`jsonl`, `csv`,
+    /// `tsv`) and declared partition column metadata for partitioned generic tables.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Generic CAS sink publication mirrors catalog target, format, location, schema, partition layout, properties, and write origin."
+    )]
+    pub fn publish_generic_sink_with_layout(
+        &self,
+        bound: &CasGenericCatalogWrite,
+        format: &str,
+        location: &str,
+        schema: Option<&goose_ir::Schema>,
+        partition_by: &[String],
+        table_properties: &BTreeMap<String, Option<String>>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
         let ident = build_ident(&bound.namespace, &bound.name)?;
         let label = ident.to_string();
         if bound.is_dml_write {
@@ -1523,11 +1600,21 @@ impl S3CasCatalogAdapter {
         let declared_cols = schema.and_then(|s| schema_to_generic_column_specs(format, s));
         match &bound.base {
             None => {
-                let props = crate::governance::build_created_table_properties(
+                let mut props = crate::governance::build_created_table_properties(
                     &label,
                     table_properties,
                     origin,
                 )?;
+                if let Some(encoded) =
+                    crate::dataset_layout::encode_cas_partition_columns(partition_by)
+                {
+                    props.insert(
+                        crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+                        encoded,
+                    );
+                } else {
+                    props.remove(crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY);
+                }
                 self.ensure_namespace_path(&bound.namespace)?;
                 let mut pointer =
                     GenericTablePointer::with_generated_uuid(format, canonical, props)
@@ -1544,12 +1631,22 @@ impl S3CasCatalogAdapter {
                 .map(drop)
             }
             Some(base) => {
-                let next_props = crate::governance::build_replaced_table_properties(
+                let mut next_props = crate::governance::build_replaced_table_properties(
                     &label,
                     &base.properties,
                     table_properties,
                     origin,
                 )?;
+                if let Some(encoded) =
+                    crate::dataset_layout::encode_cas_partition_columns(partition_by)
+                {
+                    next_props.insert(
+                        crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY.to_owned(),
+                        encoded,
+                    );
+                } else {
+                    next_props.remove(crate::dataset_layout::CAS_PARTITION_COLUMNS_PROPERTY);
+                }
                 let mut pointer =
                     GenericTablePointer::new(format, &base.table_uuid, canonical, next_props)
                         .map_err(map_cas_error)?;
@@ -1600,6 +1697,22 @@ impl S3CasCatalogAdapter {
             self.credentials.clone(),
         ));
         IcebergTableMetadata::load_from_store(&store, metadata_location)
+    }
+}
+
+fn cleanup_local_table_dir_and_locks(dir: &std::path::Path) {
+    if dir.is_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
+        for candidate in [
+            parent.join(format!(".{name}.lock")),
+            parent.join(format!(".goose-lock-{name}")),
+        ] {
+            if !candidate.is_symlink() {
+                let _ = std::fs::remove_file(candidate);
+            }
+        }
     }
 }
 

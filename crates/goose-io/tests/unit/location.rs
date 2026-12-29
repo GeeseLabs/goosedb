@@ -34,13 +34,14 @@ fn flat_parquet_ownership_requires_a_complete_generated_part_name() {
     }
     for name in [
         ".archive=1/orders.parquet",
-        "_archive=1/orders.parquet",
         "__HIVE_DEFAULT_PARTITION__=1/orders.parquet",
         "bucket=/.private.parquet",
         "bucket=/_private.parquet",
     ] {
         assert!(!parquet_member(name));
     }
+    assert!(parquet_member("_archive=1/orders.parquet"));
+    assert!(parquet_member("_dt=2026-01-01/part-0.parquet"));
     assert!(parquet_member("bucket=foo.goose/part.parquet"));
     assert!(!parquet_member("bucket=/db.goose.tmp.parquet"));
 }

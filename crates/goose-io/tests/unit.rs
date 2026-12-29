@@ -26,6 +26,7 @@ mod unit {
     mod cached_reader;
     mod caching;
     mod credentials;
+    mod dataset_layout;
     mod delegation;
     mod glob_hive;
     mod global;

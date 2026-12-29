@@ -41,6 +41,7 @@ pub(crate) mod avro_source;
 pub mod aws_credentials;
 mod cached_reader;
 pub mod credentials;
+pub mod dataset_layout;
 mod decoded_cache;
 mod delegation;
 pub mod execution_log;
@@ -102,6 +103,9 @@ pub use cached_reader::CachedChunkReader;
 pub use cached_reader::CachedObjectReader;
 pub use cached_reader::CachedObjectStream;
 pub use cached_reader::ReadOptions;
+pub use dataset_layout::DatasetEntryKind;
+pub use dataset_layout::PartitionColumnEncoding;
+pub use dataset_layout::PartitionLayoutSpec;
 pub use format_spi::FormatDriver;
 pub use format_spi::FormatOpenContext;
 pub use format_spi::FormatRegistry;
@@ -727,7 +731,8 @@ pub fn generic_pointer_declared_schema(
 }
 
 /// Opens a CAS generic table pointer, honoring any persisted [`goose_ir::Schema`] on text
-/// formats (`jsonl`, `csv`, `tsv`) so empty or header-only files retain their declared types.
+/// formats (`jsonl`, `csv`, `tsv`) and any persisted partition column layout in
+/// `pointer.properties`.
 pub fn open_cas_generic_table(
     name: impl Into<String>,
     pointer: &iceberg::s3_cas_catalog::GenericTablePointer,
@@ -735,6 +740,7 @@ pub fn open_cas_generic_table(
     credentials: credentials::StorageCredentials,
     registry: &FormatRegistry,
 ) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
+    let cas_partitions = dataset_layout::decode_cas_partition_columns(&pointer.properties);
     if let Some(declared_schema) = generic_pointer_declared_schema(pointer)? {
         let fmt = pointer.format.trim().to_ascii_lowercase();
         if registry.resolve(&fmt).is_none()
@@ -749,24 +755,39 @@ pub fn open_cas_generic_table(
                 ));
             }
             ensure_wire_chunk_compression();
-            return Ok(std::sync::Arc::new(
-                TextTableSource::open_locations_with_schema(
-                    name,
-                    vec![location.to_owned()],
-                    forced_format,
-                    TextScanOptions::default(),
-                    declared_schema,
-                    credentials,
-                )?,
-            ));
+            let mut source = TextTableSource::open_locations_with_schema(
+                name,
+                vec![location.to_owned()],
+                forced_format,
+                TextScanOptions::default(),
+                declared_schema,
+                credentials,
+            )?;
+            if !cas_partitions.is_empty() {
+                source = source.with_declared_partition_columns(&cas_partitions);
+            }
+            return Ok(std::sync::Arc::new(source));
         }
     }
-    open_with_format(
+    let source = open_with_format(
         name,
         &pointer.location,
         &pointer.format,
         options,
         credentials,
         registry,
-    )
+    )?;
+    if !cas_partitions.is_empty() {
+        if let Some(parquet) = source.as_any().downcast_ref::<ParquetTableSource>() {
+            return Ok(std::sync::Arc::new(
+                parquet.with_declared_partition_columns(&cas_partitions),
+            ));
+        }
+        if let Some(text) = source.as_any().downcast_ref::<TextTableSource>() {
+            return Ok(std::sync::Arc::new(
+                text.clone_with_declared_partition_columns(&cas_partitions),
+            ));
+        }
+    }
+    Ok(source)
 }

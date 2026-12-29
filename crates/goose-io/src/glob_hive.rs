@@ -31,16 +31,21 @@ use goose_ir::parse_date32;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+pub(crate) use crate::dataset_layout::HIVE_DEFAULT_PARTITION;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 
-pub(crate) const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
-
 /// Entries skipped during recursive dataset discovery, including staging paths.
+///
+/// Preserves underscore-prefixed Hive partition directories (`_dt=2026-01-01/`, `_tenant=a/`)
+/// while skipping dotfiles, non-partition underscore directories, and foreign benign sidecars.
 pub fn hidden_entry(name: &str) -> bool {
-    name.starts_with(['.', '_']) && name != HIVE_DEFAULT_PARTITION
+    if crate::dataset_layout::is_hive_partition_dir(name) {
+        return false;
+    }
+    crate::dataset_layout::should_skip_on_read(name, false)
 }
 
 /// One concrete file URI/path produced by glob or directory expansion, paired with the scan root
@@ -214,11 +219,14 @@ pub fn is_avro_extension(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("avro"))
 }
 
-/// Returns `true` when `path` ends with `.parquet`, `.avro`, or a supported text dataset extension.
+/// Returns `true` when `path` ends with `.parquet`, `.parq`, `.avro`, or a supported text dataset
+/// extension.
 pub fn is_supported_data_extension(path: &str) -> bool {
     let clean = data_path(path);
     clean.rsplit_once('.').is_some_and(|(_, ext)| {
-        ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("avro")
+        ext.eq_ignore_ascii_case("parquet")
+            || ext.eq_ignore_ascii_case("parq")
+            || ext.eq_ignore_ascii_case("avro")
     }) || is_text_data_extension(clean)
 }
 
@@ -523,7 +531,7 @@ where
                     let Some(rel) = entry.uri.strip_prefix(&prefix) else {
                         continue;
                     };
-                    if rel.split('/').any(hidden_entry) {
+                    if crate::dataset_layout::should_skip_relative_path_on_read(rel, false) {
                         continue;
                     }
                     if glob_matches(&rel_pat, rel) {
@@ -575,7 +583,7 @@ where
                             continue;
                         }
                         if let Some(rel) = entry.uri.strip_prefix(&prefix)
-                            && rel.split('/').any(hidden_entry)
+                            && crate::dataset_layout::should_skip_relative_path_on_read(rel, false)
                         {
                             continue;
                         }
@@ -683,14 +691,14 @@ fn collect_local_glob_matches(
     let entries = crate::local_io::read_dir(dir).map_err(|e| crate::local_access_error(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| crate::local_access_error(dir, e))?;
-        let name = entry.file_name();
-        if hidden_entry(&name.to_string_lossy()) {
-            continue;
-        }
         let path = entry.path();
         let ft = entry
             .file_type()
             .map_err(|e| crate::local_access_error(&path, e))?;
+        let name = entry.file_name();
+        if crate::dataset_layout::should_skip_on_read(&name.to_string_lossy(), ft.is_dir()) {
+            continue;
+        }
         if ft.is_symlink() {
             policy.check_path(&path)?;
         }
@@ -720,14 +728,14 @@ where
     let entries = crate::local_io::read_dir(dir).map_err(|e| crate::local_access_error(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| crate::local_access_error(dir, e))?;
-        let name = entry.file_name();
-        if hidden_entry(&name.to_string_lossy()) {
-            continue;
-        }
         let path = entry.path();
         let ft = entry
             .file_type()
             .map_err(|e| crate::local_access_error(&path, e))?;
+        let name = entry.file_name();
+        if crate::dataset_layout::should_skip_on_read(&name.to_string_lossy(), ft.is_dir()) {
+            continue;
+        }
         if ft.is_symlink() {
             policy.check_path(&path)?;
         }
@@ -747,6 +755,24 @@ where
     Ok(())
 }
 
+/// Full Hive path discovery result covering both virtual (path-only) columns and all path keys
+/// (including keys that also appear physically in some or all files).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiscoveredHiveLayout {
+    pub(crate) virtual_hive: HivePartitionSpec,
+    /// Ordered canonical names of all Hive partition keys discovered from directory segments
+    /// (including keys present in `physical_schema`).
+    pub(crate) all_path_keys: Vec<String>,
+    /// Per-file ordered lowercased partition key sequence (for hierarchy consistency validation).
+    pub(crate) per_file_key_order: Vec<Vec<String>>,
+    /// Per-file flag indicating a duplicate partition key within that file's directory path.
+    pub(crate) per_file_has_duplicate: Vec<bool>,
+    /// Per-file lowercased partition key -> decoded raw value (`None` for SQL NULL) across all
+    /// discovered path keys, used to backfill missing physical columns in mixed directories and
+    /// check `InFileAndPath` value conflicts.
+    pub(crate) raw_per_file: Vec<HashMap<String, Option<String>>>,
+}
+
 /// Discovers virtual Hive partition columns (`key=value` directory segments relative to each
 /// file's `scan_root`, or common ancestor directory when multiple files share `key=value` dirs),
 /// skipping any key that already exists case-insensitively in `physical_schema`.
@@ -754,8 +780,15 @@ pub fn discover_hive_partitions(
     files: &[ExpandedFile],
     physical_schema: &Schema,
 ) -> HivePartitionSpec {
+    discover_hive_partitions_full(files, physical_schema).virtual_hive
+}
+
+pub(crate) fn discover_hive_partitions_full(
+    files: &[ExpandedFile],
+    physical_schema: &Schema,
+) -> DiscoveredHiveLayout {
     if files.is_empty() {
-        return HivePartitionSpec::default();
+        return DiscoveredHiveLayout::default();
     }
 
     let physical_names: BTreeSet<String> = physical_schema
@@ -771,34 +804,41 @@ pub fn discover_hive_partitions(
         None
     };
 
+    let mut all_ordered_keys: Vec<String> = Vec::new();
+    let mut all_key_canon_map: HashMap<String, String> = HashMap::new();
     let mut ordered_keys: Vec<String> = Vec::new();
     let mut key_canon_map: HashMap<String, String> = HashMap::new();
     let mut raw_per_file: Vec<HashMap<String, Option<String>>> = Vec::with_capacity(files.len());
+    let mut raw_all_per_file: Vec<HashMap<String, Option<String>>> =
+        Vec::with_capacity(files.len());
+    let mut per_file_key_order: Vec<Vec<String>> = Vec::with_capacity(files.len());
+    let mut per_file_has_duplicate: Vec<bool> = Vec::with_capacity(files.len());
 
     for file in files {
         let root_opt = file.scan_root.as_deref().or(fallback_root.as_deref());
         let rel_dirs = extract_relative_dir_segments(&file.uri, root_opt);
         let mut map = HashMap::new();
+        let mut all_map = HashMap::new();
+        let mut file_keys = Vec::new();
+        let mut has_dup = false;
         let remote = is_remote_uri(&file.uri);
         for seg in rel_dirs {
-            // A listed object key already contains Hive escapes. Undo the URI
-            // encoding on each segment before interpreting the key and value.
-            // Keep the original file URI intact for reads and pruning.
-            let decoded;
-            let seg = if remote && seg.contains('%') {
-                decoded = crate::percent::decode_lossy(seg);
-                decoded.as_str()
-            } else {
-                seg
-            };
-            let Some((raw_k, raw_v)) = seg.split_once('=') else {
+            let Some((key_decoded, val_opt)) =
+                crate::dataset_layout::parse_hive_segment(seg, remote)
+            else {
                 continue;
             };
-            let key_decoded = crate::percent::decode_lossy(raw_k);
-            if key_decoded.is_empty() || hidden_entry(&key_decoded) {
-                continue;
-            }
             let lower = key_decoded.to_ascii_lowercase();
+            if all_map.contains_key(&lower) {
+                has_dup = true;
+            }
+            file_keys.push(lower.clone());
+            all_key_canon_map.entry(lower.clone()).or_insert_with(|| {
+                all_ordered_keys.push(key_decoded.clone());
+                key_decoded.clone()
+            });
+            all_map.insert(lower.clone(), val_opt.clone());
+
             if physical_names.contains(&lower) {
                 continue;
             }
@@ -809,27 +849,26 @@ pub fn discover_hive_partitions(
                     key_decoded
                 })
                 .clone();
-
-            let val_opt = if raw_v.is_empty() || raw_v == HIVE_DEFAULT_PARTITION {
-                None
-            } else {
-                let decoded = crate::percent::decode_lossy(raw_v);
-                if decoded.is_empty() {
-                    None
-                } else {
-                    Some(decoded)
-                }
-            };
             map.insert(canon_key, val_opt);
         }
         raw_per_file.push(map);
+        raw_all_per_file.push(all_map);
+        per_file_key_order.push(file_keys);
+        per_file_has_duplicate.push(has_dup);
     }
 
     if ordered_keys.is_empty() {
-        return HivePartitionSpec::default();
+        return DiscoveredHiveLayout {
+            virtual_hive: HivePartitionSpec::default(),
+            all_path_keys: all_ordered_keys,
+            per_file_key_order,
+            per_file_has_duplicate,
+            raw_per_file: raw_all_per_file,
+        };
     }
 
-    // Infer consistent DataType per Hive key: Int64 -> Date32 -> Utf8.
+    // Infer consistent DataType per Hive key: Boolean -> Int64 -> Date32 -> TimestampMicros ->
+    // Utf8.
     let mut fields = Vec::with_capacity(ordered_keys.len());
     let mut col_types = Vec::with_capacity(ordered_keys.len());
     for key in &ordered_keys {
@@ -859,9 +898,123 @@ pub fn discover_hive_partitions(
         per_file_values.push(row);
     }
 
-    HivePartitionSpec {
-        fields,
-        per_file_values,
+    DiscoveredHiveLayout {
+        virtual_hive: HivePartitionSpec {
+            fields,
+            per_file_values,
+        },
+        all_path_keys: all_ordered_keys,
+        per_file_key_order,
+        per_file_has_duplicate,
+        raw_per_file: raw_all_per_file,
+    }
+}
+
+pub(crate) fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
+    let (date_part, time_part) = raw.split_once(' ').or_else(|| raw.split_once('T'))?;
+    let days = parse_date32(date_part).ok()?;
+    let (hms, frac_opt) = match time_part.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time_part, None),
+    };
+    let mut parts = hms.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_str = parts.next()?;
+    if parts.next().is_some() || h_str.len() != 2 || m_str.len() != 2 || s_str.len() != 2 {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    let s: i64 = s_str.parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) {
+        return None;
+    }
+    let micros_frac: i64 = match frac_opt {
+        None => 0,
+        Some(frac)
+            if !frac.is_empty() && frac.len() <= 6 && frac.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let mut scaled: i64 = frac.parse().ok()?;
+            for _ in frac.len()..6 {
+                scaled *= 10;
+            }
+            scaled
+        }
+        _ => return None,
+    };
+    let day_micros = i64::from(days).checked_mul(86_400_000_000)?;
+    let sec_micros = (h * 3600 + m * 60 + s) * 1_000_000;
+    day_micros.checked_add(sec_micros)?.checked_add(micros_frac)
+}
+
+pub(crate) fn parse_hive_value_for_type(raw: Option<&str>, dt: &DataType) -> ScalarValue {
+    let Some(raw) = raw else {
+        return ScalarValue::Null(dt.clone());
+    };
+    match dt {
+        DataType::Boolean => {
+            if raw.eq_ignore_ascii_case("true") {
+                ScalarValue::Boolean(true)
+            } else if raw.eq_ignore_ascii_case("false") {
+                ScalarValue::Boolean(false)
+            } else {
+                ScalarValue::Null(dt.clone())
+            }
+        }
+        DataType::Int8 => raw
+            .parse::<i8>()
+            .map(ScalarValue::Int8)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Int16 => raw
+            .parse::<i16>()
+            .map(ScalarValue::Int16)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Int32 => raw
+            .parse::<i32>()
+            .map(ScalarValue::Int32)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Int64 => raw
+            .parse::<i64>()
+            .map(ScalarValue::Int64)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::UInt8 => raw
+            .parse::<u8>()
+            .map(ScalarValue::UInt8)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::UInt16 => raw
+            .parse::<u16>()
+            .map(ScalarValue::UInt16)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::UInt32 => raw
+            .parse::<u32>()
+            .map(ScalarValue::UInt32)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::UInt64 => raw
+            .parse::<u64>()
+            .map(ScalarValue::UInt64)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Float32 => raw
+            .parse::<f32>()
+            .map(ScalarValue::Float32)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Float64 => raw
+            .parse::<f64>()
+            .map(ScalarValue::Float64)
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::Decimal(p, s) => {
+            goose_ir::decimal::parse(raw, *p, *s).unwrap_or_else(|_| ScalarValue::Null(dt.clone()))
+        }
+        DataType::Date32 => parse_date32(raw)
+            .map(ScalarValue::Date32)
+            .or_else(|_| raw.parse::<i32>().map(ScalarValue::Date32))
+            .unwrap_or_else(|_| ScalarValue::Null(dt.clone())),
+        DataType::TimestampMicros => parse_hive_timestamp_micros(raw)
+            .or_else(|| raw.parse::<i64>().ok())
+            .map(ScalarValue::TimestampMicros)
+            .unwrap_or_else(|| ScalarValue::Null(dt.clone())),
+        DataType::Utf8 => ScalarValue::Utf8(raw.to_owned()),
+        _ => parse_hive_scalar(raw, dt),
     }
 }
 
@@ -869,11 +1022,23 @@ fn infer_hive_column_type(values: &[&str]) -> DataType {
     if values.is_empty() {
         return DataType::Utf8;
     }
+    if values
+        .iter()
+        .all(|v| v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false"))
+    {
+        return DataType::Boolean;
+    }
     if values.iter().all(|v| is_clean_i64(v)) {
         return DataType::Int64;
     }
     if values.iter().all(|v| parse_date32(v).is_ok()) {
         return DataType::Date32;
+    }
+    if values
+        .iter()
+        .all(|v| parse_hive_timestamp_micros(v).is_some())
+    {
+        return DataType::TimestampMicros;
     }
     DataType::Utf8
 }
@@ -887,15 +1052,20 @@ fn is_clean_i64(s: &str) -> bool {
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return false;
     }
-    // Avoid parsing leading-zero strings like "01" or "007" as integers (e.g. month=01).
-    if digits.len() > 1 && digits[0] == b'0' {
-        return false;
-    }
     s.parse::<i64>().is_ok()
 }
 
 fn parse_hive_scalar(raw: &str, dt: &DataType) -> ScalarValue {
     match dt {
+        DataType::Boolean => {
+            if raw.eq_ignore_ascii_case("true") {
+                ScalarValue::Boolean(true)
+            } else if raw.eq_ignore_ascii_case("false") {
+                ScalarValue::Boolean(false)
+            } else {
+                ScalarValue::Null(DataType::Boolean)
+            }
+        }
         DataType::Int64 => raw
             .parse::<i64>()
             .map(ScalarValue::Int64)
@@ -903,6 +1073,9 @@ fn parse_hive_scalar(raw: &str, dt: &DataType) -> ScalarValue {
         DataType::Date32 => parse_date32(raw)
             .map(ScalarValue::Date32)
             .unwrap_or_else(|_| ScalarValue::Null(DataType::Date32)),
+        DataType::TimestampMicros => parse_hive_timestamp_micros(raw)
+            .map(ScalarValue::TimestampMicros)
+            .unwrap_or_else(|| ScalarValue::Null(DataType::TimestampMicros)),
         _ => ScalarValue::Utf8(raw.to_owned()),
     }
 }

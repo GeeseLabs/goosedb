@@ -345,6 +345,7 @@ pub struct TextTableSource {
     schema: Schema,
     visible_schema: Option<Schema>,
     hive: HivePartitionSpec,
+    declared_partition_columns: Vec<String>,
     pub(crate) stripe_bytes: u64,
     pub(crate) store: Option<Arc<dyn ObjectStore>>,
     storage_credentials: StorageCredentials,
@@ -492,6 +493,7 @@ impl TextTableSource {
             schema,
             visible_schema: None,
             hive,
+            declared_partition_columns: Vec::new(),
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store,
             storage_credentials: credentials,
@@ -608,6 +610,7 @@ impl TextTableSource {
             schema,
             visible_schema: None,
             hive: HivePartitionSpec::default(),
+            declared_partition_columns: Vec::new(),
             stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
             store: None,
             storage_credentials: StorageCredentials::default(),
@@ -671,8 +674,72 @@ impl TextTableSource {
         &self.keys
     }
 
+    pub fn with_declared_partition_columns(mut self, declared: &[String]) -> Self {
+        let layout = crate::dataset_layout::PartitionLayoutSpec::merge(
+            declared,
+            &self.partition_columns(),
+            None,
+        );
+        self.declared_partition_columns = layout.columns;
+        self
+    }
+
+    pub fn clone_with_declared_partition_columns(&self, declared: &[String]) -> Self {
+        let layout = crate::dataset_layout::PartitionLayoutSpec::merge(
+            declared,
+            &self.partition_columns(),
+            None,
+        );
+        let files = self
+            .files
+            .iter()
+            .map(|f| TextFileEntry {
+                key: f.key.clone(),
+                file_len: f.file_len.clone(),
+                compression: f.compression.clone(),
+                json_document: f.json_document.clone(),
+                csv_stripes: Default::default(),
+                csv_positions: f.csv_positions.clone(),
+            })
+            .collect();
+        Self {
+            name: self.name.clone(),
+            options: Arc::clone(&self.options),
+            format: self.format,
+            keys: self.keys.clone(),
+            stdin: self.stdin.clone(),
+            files,
+            physical_schema: self.physical_schema.clone(),
+            schema: self.schema.clone(),
+            visible_schema: self.visible_schema.clone(),
+            hive: self.hive.clone(),
+            declared_partition_columns: layout.columns,
+            stripe_bytes: self.stripe_bytes,
+            store: self.store.clone(),
+            storage_credentials: self.storage_credentials.clone(),
+            pre_pruned_files: self.pre_pruned_files,
+        }
+    }
+
     pub fn partition_columns(&self) -> Vec<String> {
-        self.hive.fields.iter().map(|f| f.name.clone()).collect()
+        let visible = self.schema();
+        if !self.declared_partition_columns.is_empty() {
+            return self
+                .declared_partition_columns
+                .iter()
+                .filter_map(|name| {
+                    visible
+                        .index_of(name)
+                        .map(|idx| visible.field(idx).name.clone())
+                })
+                .collect();
+        }
+        self.hive
+            .fields
+            .iter()
+            .filter(|f| visible.index_of(&f.name).is_some())
+            .map(|f| f.name.clone())
+            .collect()
     }
 
     pub fn open_expanded(
@@ -821,6 +888,7 @@ impl TextTableSource {
             schema,
             visible_schema: None,
             hive,
+            declared_partition_columns: Vec::new(),
             stripe_bytes: stripe_bytes.max(1),
             store,
             storage_credentials: credentials,
@@ -1215,6 +1283,7 @@ impl TextTableSource {
             schema,
             visible_schema,
             hive,
+            declared_partition_columns: Vec::new(),
             stripe_bytes: scan.stripe_bytes.max(1),
             store,
             storage_credentials: credentials,

@@ -604,6 +604,7 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
         Err(error) => return Err(crate::local_access_error(&target, error).into()),
     }
     let custom = config.resolve_custom_driver()?;
+    let expected_ext = config.part_file_extension();
     let mut dirs = vec![target.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in
@@ -614,34 +615,77 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
             let kind = entry
                 .file_type()
                 .map_err(|e| crate::local_access_error(&path, e))?;
-            let name = entry.file_name();
-            let unrelated = || {
-                IoError::cas_conflict(format!(
-                    "Cannot overwrite dataset directory containing '{}'",
-                    path.display()
-                ))
+            let name_os = entry.file_name();
+            let display_path = path.display().to_string();
+            let Some(name) = name_os.to_str() else {
+                exn::bail!(crate::dataset_layout::destructive_entry_error(
+                    crate::dataset_layout::DatasetEntryKind::ForeignUnknown,
+                    &display_path
+                ));
             };
-            let name = name
-                .to_str()
-                .filter(|name| !crate::glob_hive::hidden_entry(name))
-                .ok_or_else(unrelated)?;
-            if kind.is_dir() && crate::location::hive_partition(name) {
-                dirs.push(path);
-                continue;
-            }
-            let matching = if let Some(driver) = &custom {
-                path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    e.eq_ignore_ascii_case(driver.sink_file_extension())
-                        || driver
-                            .extensions()
-                            .iter()
-                            .any(|ext| e.eq_ignore_ascii_case(ext))
-                })
-            } else {
-                crate::location::dataset_file(name, dir != target, config.part_file_extension())
-            };
-            if !kind.is_file() || !matching {
-                exn::bail!(unrelated());
+            let rel = path
+                .strip_prefix(&target)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(|s| s.replace('\\', "/"))
+                .unwrap_or_else(|| name.to_owned());
+            let entry_kind =
+                crate::dataset_layout::classify_relative_entry(&rel, kind.is_dir(), expected_ext);
+            match entry_kind {
+                crate::dataset_layout::DatasetEntryKind::HivePartitionDir if kind.is_dir() => {
+                    dirs.push(path);
+                }
+                crate::dataset_layout::DatasetEntryKind::ForeignBenignSidecar
+                | crate::dataset_layout::DatasetEntryKind::GooseLockSidecar => {
+                    if name.ends_with("$folder$") {
+                        let byte_len = if kind.is_file() {
+                            entry
+                                .metadata()
+                                .map_err(|e| crate::local_access_error(&path, e))?
+                                .len()
+                        } else {
+                            1
+                        };
+                        if !crate::dataset_layout::is_benign_folder_marker(
+                            name,
+                            kind.is_dir(),
+                            byte_len,
+                        ) {
+                            exn::bail!(crate::dataset_layout::destructive_entry_error(
+                                crate::dataset_layout::DatasetEntryKind::ForeignUnknown,
+                                &display_path
+                            ));
+                        }
+                    }
+                    // Benign foreign markers (`_SUCCESS`, `._SUCCESS.crc`, `_temporary/`, etc.)
+                    // and Goose lock sidecars are safe to sweep once the rest of the tree passes.
+                }
+                crate::dataset_layout::DatasetEntryKind::DataFile if kind.is_file() => {}
+                crate::dataset_layout::DatasetEntryKind::ForeignTableControlDir => {
+                    exn::bail!(crate::dataset_layout::destructive_entry_error(
+                        entry_kind,
+                        &display_path
+                    ));
+                }
+                _ => {
+                    let custom_match = kind.is_file()
+                        && !name.starts_with(['.', '_'])
+                        && custom.as_ref().is_some_and(|driver| {
+                            path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                                e.eq_ignore_ascii_case(driver.sink_file_extension())
+                                    || driver
+                                        .extensions()
+                                        .iter()
+                                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                            })
+                        });
+                    if !custom_match {
+                        exn::bail!(crate::dataset_layout::destructive_entry_error(
+                            entry_kind,
+                            &display_path
+                        ));
+                    }
+                }
             }
         }
     }
