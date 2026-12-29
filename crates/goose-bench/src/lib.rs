@@ -17,6 +17,7 @@
 
 pub mod adaptive;
 pub mod primitives_exec;
+#[cfg(feature = "test-utils")]
 pub mod primitives_sv;
 pub mod ssb;
 pub mod stats;

@@ -19,6 +19,7 @@ use x::policy::deps::check_inheritance;
 use x::policy::deps::check_normal_dependencies;
 use x::policy::deps::check_shipping_features;
 use x::policy::deps::check_workspace_manifest_sources;
+use x::policy::deps::check_workspace_shipping_features;
 use x::policy::deps::expected_normal_dependencies;
 use x::workspace::Dependency;
 use x::workspace::Package;
@@ -186,7 +187,13 @@ used-build = "1"
 #[test]
 fn shipping_crates_forbid_test_and_bench_features_in_normal_deps() {
     for feature in ["test-utils", "bench-internals", "credential-test-fixtures"] {
-        for crate_name in ["goose-io", "goose-dataframe", "goose-control", "goose-cli"] {
+        for crate_name in [
+            "goose-io",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "goose-bench",
+        ] {
             let manifest = format!(
                 "[dependencies]\ngoose-exec = {{ workspace = true, features = [\"{feature}\"] }}\n"
             );
@@ -211,10 +218,77 @@ fn shipping_crates_forbid_test_and_bench_features_in_normal_deps() {
                 err.contains(crate_name) && err.contains(feature),
                 "default {crate_name} / {feature}: {err}"
             );
+
+            let transitive_default =
+                format!("[features]\ndefault = [\"sim\"]\nsim = [\"goose-io/{feature}\"]\n");
+            let err = check_shipping_features(crate_name, &transitive_default).unwrap_err();
+            assert!(
+                err.contains(crate_name) && err.contains(feature),
+                "transitive default {crate_name} / {feature}: {err}"
+            );
         }
     }
 
-    // Opt-in features, [dev-dependencies], and non-shipping crates remain permitted.
+    let fuzz_dep =
+        "[dependencies]\ngoose-test-utils = { workspace = true, features = [\"fuzz\"] }\n";
+    let err = check_shipping_features("goose-cli", fuzz_dep).unwrap_err();
+    assert!(err.contains("goose-cli") && err.contains("fuzz"), "{err}");
+
+    let weak_fuzz_default = "[features]\ndefault = [\"goose-test-utils?/fuzz\"]\n";
+    let err = check_shipping_features("goose-cli", weak_fuzz_default).unwrap_err();
+    assert!(
+        err.contains("goose-cli") && err.contains("goose-test-utils?/fuzz"),
+        "{err}"
+    );
+
+    let renamed_fuzz = "[dependencies]\ntu = { package = \"goose-test-utils\", workspace = true, features = [\"fuzz\"] }\n";
+    let err = check_shipping_features("goose-cli", renamed_fuzz).unwrap_err();
+    assert!(err.contains("goose-cli") && err.contains("fuzz"), "{err}");
+
+    // Inherited [workspace.dependencies] features must not smuggle forbidden features.
+    let ws_root_forbidden = r#"
+[workspace.dependencies]
+goose-exec = { path = "crates/goose-exec", features = ["test-utils"] }
+"#;
+    let member_inherited = "[dependencies]\ngoose-exec = { workspace = true }\n";
+    let err = check_workspace_manifest_sources(
+        ws_root_forbidden,
+        &[("crates/goose-cli/Cargo.toml", member_inherited)],
+    )
+    .unwrap_err();
+    assert!(err.contains("test-utils"), "{err}");
+    let err =
+        check_workspace_shipping_features(ws_root_forbidden, &[("goose-cli", member_inherited)])
+            .unwrap_err();
+    assert!(
+        err.contains("goose-cli") && err.contains("test-utils"),
+        "{err}"
+    );
+
+    // Cross-crate transitive default feature activation (e.g., goose-bench -> goose-test-utils).
+    let bench_manifest = "[dependencies]\ngoose-test-utils = { workspace = true }\n";
+    let bad_test_utils = "[features]\ndefault = [\"fuzz\"]\nfuzz = [\"goose-exec/test-utils\"]\n";
+    let err = check_workspace_shipping_features(
+        "",
+        &[
+            ("goose-bench", bench_manifest),
+            ("goose-test-utils", bad_test_utils),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("goose-bench") && err.contains("fuzz"), "{err}");
+
+    let clean_test_utils = "[features]\nfuzz = [\"goose-exec/test-utils\"]\n";
+    check_workspace_shipping_features(
+        "",
+        &[
+            ("goose-bench", bench_manifest),
+            ("goose-test-utils", clean_test_utils),
+        ],
+    )
+    .unwrap();
+
+    // Opt-in features, [dev-dependencies], and test-only support crates remain permitted.
     let dev_and_opt_in = r#"
 [features]
 workspace-schema = ["dep:schemars"]
@@ -229,11 +303,11 @@ goose-io = { workspace = true, features = ["credential-test-fixtures", "test-uti
 "#;
     check_shipping_features("goose-cli", dev_and_opt_in).unwrap();
     check_shipping_features("goose-io", dev_and_opt_in).unwrap();
+    check_shipping_features("goose-bench", dev_and_opt_in).unwrap();
 
     let non_shipping = r#"
 [dependencies]
 goose-io = { workspace = true, features = ["test-utils"] }
 "#;
-    check_shipping_features("goose-bench", non_shipping).unwrap();
     check_shipping_features("goose-test-utils", non_shipping).unwrap();
 }
