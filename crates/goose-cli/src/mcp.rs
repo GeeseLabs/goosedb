@@ -425,11 +425,24 @@ fn validate_explainable_query(sql: &str) -> exn::Result<String, CliError> {
         exn::bail!(invalid());
     };
     let trimmed = &sql[range.clone()];
+    if !first_sql_token_starts_query(trimmed) {
+        exn::bail!(invalid());
+    }
+    if let Err(err) = goose_control::validate_read_only_sql(trimmed) {
+        let stripped = err
+            .message
+            .strip_prefix("Read-only guardrail: ")
+            .unwrap_or(&err.message);
+        if crate::diagnostic::is_sql_syntax_error(stripped) {
+            exn::bail!(CliError::new(
+                goose_ir::ErrorCode::InvalidSql,
+                stripped.to_owned(),
+            ));
+        }
+        exn::bail!(invalid());
+    }
     let explain = format!("EXPLAIN {trimmed}");
-    if !first_sql_token_starts_query(trimmed)
-        || goose_control::validate_read_only_sql(trimmed).is_err()
-        || goose_control::validate_read_only_sql(&explain).is_err()
-    {
+    if goose_control::validate_read_only_sql(&explain).is_err() {
         exn::bail!(invalid());
     }
     Ok(explain)
@@ -588,13 +601,15 @@ impl Server {
         let mut data = outcome.unwrap_or_else(|e| {
             let message = goose_io::redact_uri_in_text(&e.message);
             let message = message.lines().next().unwrap_or_default();
-            let message = message.strip_prefix("Read-only guardrail: ")
-                .filter(|s| s.starts_with("SQL parse error")).unwrap_or(message);
+            let message = message
+                .strip_prefix("Read-only guardrail: ")
+                .filter(|s| crate::diagnostic::is_sql_syntax_error(s))
+                .unwrap_or(message);
             let (code, hint) = crate::diagnostic::classify_agent_error(e.code, message, false);
             let hint = if message.contains("max_scan") || message.contains("scan budget") {
                 "Use explain_query, project fewer columns or filter partitions before increasing --max-scan-bytes."
             } else if message.starts_with("Read-only guardrail:") {
-                "Check the query syntax. Writes require --allow-writes."
+                "Writes are blocked in read-only mode; start with --allow-writes to permit DDL and DML."
             } else {
                 hint.unwrap_or("Check the SQL and workspace with list_tables and describe_table.")
             };
@@ -652,18 +667,43 @@ impl Server {
                 };
                 let name_at = column(&["name", "catalog_name"], Some(0));
                 let kind_at = column(&["kind", "catalog_type"], Some(1));
-                let read_only_at = column(&["read_only"], Some(3));
-                let default_at = column(&["is_default"], Some(4));
+                let read_only_at = column(&["read_only"], Some(2));
+                let default_at = column(&["is_default"], None);
                 let cell =
                     |row: &Value, at: Option<usize>| at.map_or(Value::Null, |i| row[i].clone());
+                let detected_default = self.active_default_catalog().await;
+                let has_detected = rows.iter().any(|row| {
+                    cell(row, name_at)
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&detected_default))
+                });
+                let effective_default = if has_detected {
+                    detected_default.as_str()
+                } else {
+                    "memory"
+                };
                 let catalogs: Vec<_> = rows
                     .iter()
                     .map(|row| {
+                        let name_val = cell(row, name_at);
+                        let is_memory = name_val
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("memory"));
+                        let read_only_val = match cell(row, read_only_at).as_bool() {
+                            Some(ro) => json!(ro || (is_memory && self.read_only)),
+                            None if is_memory => json!(self.read_only),
+                            None => Value::Null,
+                        };
+                        let is_default = cell(row, default_at).as_bool().unwrap_or_else(|| {
+                            name_val
+                                .as_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(effective_default))
+                        });
                         json!({
-                            "name": cell(row, name_at),
+                            "name": name_val,
                             "kind": cell(row, kind_at),
-                            "read_only": cell(row, read_only_at),
-                            "is_default": cell(row, default_at),
+                            "read_only": read_only_val,
+                            "is_default": is_default,
                         })
                     })
                     .collect();
@@ -777,9 +817,29 @@ impl Server {
             exn::bail!(CliError::invalid_arg("Expected exactly one SQL statement"));
         };
         let sql = &sql[range.clone()];
-        if self.read_only {
-            goose_control::validate_read_only_sql(sql)
-                .map_err(|e| CliError::invalid_arg(e.message.clone()))?;
+        if self.read_only
+            && let Err(err) = goose_control::validate_read_only_sql(sql)
+        {
+            let stripped = err
+                .message
+                .strip_prefix("Read-only guardrail: ")
+                .unwrap_or(&err.message);
+            let is_write_guardrail = matches!(
+                stripped,
+                "expected a query without writes or locks"
+                    | "sample loads write tables"
+                    | "session operation cannot be applied"
+            );
+            if is_write_guardrail {
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::AccessDenied,
+                    err.message.clone(),
+                ));
+            }
+            exn::bail!(CliError::new(
+                goose_ir::ErrorCode::InvalidSql,
+                stripped.to_owned(),
+            ));
         }
         let clock = goose_ir::GlobalContext::current();
         let start = clock.monotonic_ns();
@@ -839,4 +899,62 @@ impl Server {
             "elapsed_ms":clock.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
         )
     }
+
+    async fn active_default_catalog(&self) -> String {
+        match &self.backend {
+            Backend::Local(session) => session
+                .current_catalog()
+                .or_else(|| {
+                    session
+                        .workspace()
+                        .defaults
+                        .catalog
+                        .as_deref()
+                        .and_then(|cat| cat.split('.').next())
+                        .filter(|cat| !cat.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "memory".to_owned()),
+            Backend::Remote(remote) => {
+                if let Some(active) = remote
+                    .active_catalog_display()
+                    .as_deref()
+                    .and_then(|cat| cat.split('.').next())
+                    .filter(|cat| !cat.is_empty())
+                {
+                    return active.to_owned();
+                }
+                if let Ok(resp) = remote
+                    .query_ephemeral("SELECT current_catalog", false)
+                    .await
+                    && let Some(cat) = resp["rows"]
+                        .get(0)
+                        .and_then(|r| r.get(0))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    return cat.to_owned();
+                }
+                if let Ok(preview) = remote
+                    .call(
+                        reqwest::Method::POST,
+                        "/api/v1/query",
+                        Some(&json!({"sql": "SHOW TABLES", "dry_run": true})),
+                    )
+                    .await
+                    && let Some(summary) = preview["plan_summary"].as_str()
+                    && let Some(cat) = extract_catalog_from_show_tables_plan(summary)
+                {
+                    return cat;
+                }
+                "memory".to_owned()
+            }
+        }
+    }
+}
+
+fn extract_catalog_from_show_tables_plan(plan: &str) -> Option<String> {
+    let (_, after) = plan.split_once("catalog_name = '")?;
+    let (catalog, _) = after.split_once("')")?;
+    (!catalog.is_empty()).then(|| catalog.to_owned())
 }

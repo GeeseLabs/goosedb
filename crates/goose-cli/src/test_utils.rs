@@ -146,6 +146,8 @@ pub mod platform {
     pub use crate::platform::resolve_cache_settings;
     pub use crate::platform::resolve_memory_limit_bytes;
     pub use crate::platform::resolve_node_cache_settings;
+    pub use crate::platform::resolve_optional_threads;
+    pub use crate::platform::resolve_threads;
 }
 pub mod profile {
     pub use crate::profile::finish_reports;

@@ -87,7 +87,7 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
     assert!(
         sql_help.contains("SELECT r_name FROM sample.tpch.region ORDER BY r_name")
             && sql_help.contains("--write-origin")
-            && sql_help.contains("Writer identity for remote table mutations and maintenance")
+            && sql_help.contains("Writer identity for table mutations and maintenance")
             && !sql_help.contains("remote Iceberg mutations")
             && sql_help.contains("--idempotency-key")
             && !sql_help.contains("AGGREGATE "),
@@ -232,7 +232,7 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
     let goosefile = fs::read_to_string(home.0.join("Goosefile.toml")).unwrap();
     for snippet in [
         "\"cas\"",
-        "\"goose\"",
+        "\"directory\"",
         "type = \"iceberg\"",
         "[tables.events]",
         "[limits]",
@@ -317,7 +317,7 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
         assert!(
             err.contains("error [")
                 && err.contains("\n  hint: ")
-                && (err.contains("read_only = true") || err.contains("-w <Goosefile>"))
+                && (err.contains("read_only = false") || err.contains("-w <Goosefile>"))
                 && !err.contains("--token"),
             "args={args:?} stderr:\n{err}"
         );
@@ -380,11 +380,21 @@ token = "maint-secret"
     let (_server, endpoint) =
         start_server(goose(&home.0), &["--config", server_cfg.to_str().unwrap()]);
 
-    // W-5 negative boundaries: local mode without -C, empty key, and multi-statement key.
+    // W-5 negative boundaries: local --idempotency-key without -C, empty key, and multi-statement
+    // key. (`--write-origin` is supported locally as well as remotely.)
+    let local_origin_ok = goose(&home.0)
+        .args(["--write-origin", "managed:gooseflow", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(
+        local_origin_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local_origin_ok.stderr)
+    );
     for (args, expected) in [
         (
-            &["--write-origin", "managed:gooseflow", "-c", "SELECT 1"][..],
-            "apply to remote jobs",
+            &["--idempotency-key", "k1", "-c", "SELECT 1"][..],
+            "applies to remote jobs",
         ),
         (
             &[
@@ -823,7 +833,7 @@ token = "maint-secret"
     let scan_human_err = String::from_utf8(scan_human.stderr).unwrap();
     assert_eq!(
         scan_human_err.trim(),
-        "error [quota_exceeded]: Decompressed scan exceeds max_scan_bytes 4096\n  hint: Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+        "error [quota_exceeded]: Decompressed scan exceeds max_scan_bytes 4096\n  hint: Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile."
     );
 
     let scan_json_out = goose(&home.0)
@@ -845,6 +855,6 @@ token = "maint-secret"
     );
     assert_eq!(
         scan_env["error"]["hint"],
-        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, pass --max-scan-bytes, or select a larger --profile."
+        "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile."
     );
 }

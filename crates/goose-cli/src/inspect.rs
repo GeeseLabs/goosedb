@@ -77,6 +77,9 @@ pub struct Inspect {
     /// Choose a Goosefile for a workspace relation or remote URI auth
     #[arg(short = 'w', long)]
     workspace: Option<String>,
+    /// Disable automatic Goosefile discovery
+    #[arg(long)]
+    no_workspace: bool,
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
@@ -691,7 +694,7 @@ fn files(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+            if crate::local_scan::should_skip_entry_name(&entry.file_name()) {
                 continue;
             }
             if kind.is_dir() {
@@ -1004,8 +1007,11 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 format_show_sql(&source, args.sample)
             ));
         }
-        let (workspace_loc, workspace_explicit) =
-            crate::config::client::resolve_workspace_only(&args.remote.files, args.workspace)?;
+        let (workspace_loc, workspace_explicit) = crate::config::client::resolve_workspace_only(
+            &args.remote.files,
+            args.workspace,
+            args.no_workspace,
+        )?;
         let posture =
             crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
         let spec = if workspace_loc.is_some() {

@@ -2304,3 +2304,194 @@ fn tui_catalog_skips_local_scan_while_hidden_and_bounds_large_directories() {
 
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn tui_perf_export_handles_one_shot_arming_immediate_post_query_export_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let armed_svg = dir.path().join("armed_first.svg");
+    let immediate_html = dir.path().join("immediate.html");
+    let immediate_nosql_json = dir.path().join("immediate_nosql.json");
+    let cancel = AtomicBool::new(false);
+
+    let (mut app, local) = sample_app();
+
+    // 1. Negative validation boundaries before any query runs: missing path and bad extension.
+    for bad_cmd in [
+        ".perf export",
+        ".perf export --no-sql",
+        ".perf export bad.txt",
+    ] {
+        app.editor.set_text(bad_cmd);
+        app.submit_editor(false, 10);
+        assert_eq!(app.status, StatusKind::Error, "{bad_cmd}");
+    }
+
+    // 2. Running `EXPLAIN SELECT 1` (which produces `output.profile == None`) before `.perf export`
+    //    or while `.perf export` is armed must NOT export an empty profile or consume the one-shot
+    //    arm.
+    let explain_out = Arc::new(local.execute("EXPLAIN SELECT 1", false, &cancel).unwrap());
+    assert!(explain_out.profile.is_none());
+    app.editor.set_text("EXPLAIN SELECT 1;");
+    app.submit_editor(false, 15);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: "EXPLAIN SELECT 1".to_owned(),
+            output: explain_out.clone(),
+            table_pattern: None,
+            plan_only: true,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        18,
+    );
+
+    // Arm `.perf export --no-sql <file>` when no profiled query has run yet (`profile` is None).
+    app.editor
+        .set_text(&format!(".perf export --no-sql '{}'", armed_svg.display()));
+    app.submit_editor(false, 20);
+    assert_eq!(app.status, StatusKind::Ready);
+    assert!(
+        !armed_svg.exists(),
+        "arming without a profiled query must wait for next profiled query"
+    );
+
+    // Another `EXPLAIN` while armed must leave `armed_svg` untouched and keep the export armed.
+    app.editor.set_text("EXPLAIN SELECT 2;");
+    app.submit_editor(false, 22);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: "EXPLAIN SELECT 2".to_owned(),
+            output: explain_out,
+            table_pattern: None,
+            plan_only: true,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        25,
+    );
+    assert!(!armed_svg.exists());
+
+    // Execute Query 1 -> exports `armed_svg` once, omits SQL literal, displays status in TUI, and
+    // disarms `profile_export` so Query 2 will not overwrite `armed_svg`.
+    let q1 = "SELECT 'secret_tui_q1' AS tag, sum(i) AS total FROM generate_series(1, 5) t(i)";
+    let out1 = Arc::new(local.execute(q1, false, &cancel).unwrap());
+    app.editor.set_text(&format!("{q1};"));
+    app.submit_editor(false, 30);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: q1.to_owned(),
+            output: out1,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        40,
+    );
+    assert!(
+        armed_svg.is_file(),
+        "armed report must export on next query"
+    );
+    let svg1 = std::fs::read_to_string(&armed_svg).unwrap();
+    assert!(!svg1.contains("secret_tui_q1"), "{svg1}");
+    let screen1 = render_text(&mut app, 140, 34);
+    assert!(
+        screen1.contains("Exported profile report:"),
+        "TUI must display export confirmation in screen/status:\n{screen1}"
+    );
+
+    // Execute Query 2 -> must NOT overwrite `armed_svg`.
+    std::fs::write(&armed_svg, "SENTINEL_DO_NOT_OVERWRITE").unwrap();
+    let q2 = "SELECT 'visible_tui_q2' AS tag, count(*) AS n FROM generate_series(1, 8) t(i)";
+    let out2 = Arc::new(local.execute(q2, false, &cancel).unwrap());
+    app.editor.set_text(&format!("{q2};"));
+    app.submit_editor(false, 50);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: q2.to_owned(),
+            output: out2,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        60,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&armed_svg).unwrap(),
+        "SENTINEL_DO_NOT_OVERWRITE",
+        "armed .perf export must disarm after one query like .once"
+    );
+
+    // 3. When a completed query profile is already loaded, `.perf export <file>` exports
+    //    immediately without waiting for or sticking to future queries!
+    app.editor
+        .set_text(&format!(".perf export '{}'", immediate_html.display()));
+    app.submit_editor(false, 70);
+    assert_eq!(app.status, StatusKind::Ready);
+    assert!(
+        immediate_html.is_file(),
+        "post-query .perf export must write immediately"
+    );
+    let html = std::fs::read_to_string(&immediate_html).unwrap();
+    assert!(html.contains("visible_tui_q2"), "{html}");
+    let screen2 = render_text(&mut app, 140, 34);
+    assert!(
+        screen2.contains(&format!(
+            "Exported profile report: {}",
+            immediate_html.display()
+        )),
+        "{screen2}"
+    );
+
+    // `--no-sql` immediate export strips SQL immediately too.
+    app.editor.set_text(&format!(
+        ".perf export '{}' --no-sql",
+        immediate_nosql_json.display()
+    ));
+    app.submit_editor(false, 80);
+    assert_eq!(app.status, StatusKind::Ready);
+    let nosql_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&immediate_nosql_json).unwrap()).unwrap();
+    assert!(nosql_json["sql"].is_null(), "{nosql_json}");
+
+    // Unwritable destination directory reports a clean TUI error without panicking.
+    let unwritable = dir.path().join("no_such_subdir").join("report.html");
+    app.editor
+        .set_text(&format!(".perf export '{}'", unwritable.display()));
+    app.submit_editor(false, 90);
+    assert_eq!(app.status, StatusKind::Error);
+
+    // Subsequent query does NOT overwrite `immediate_html`.
+    std::fs::write(&immediate_html, "IMMEDIATE_SENTINEL").unwrap();
+    let q3 = "SELECT 99 AS x";
+    let out3 = Arc::new(local.execute(q3, false, &cancel).unwrap());
+    app.editor.set_text("SELECT 99 AS x;");
+    app.submit_editor(false, 100);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: q3.to_owned(),
+            output: out3,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        110,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&immediate_html).unwrap(),
+        "IMMEDIATE_SENTINEL",
+        "immediate .perf export must not leave profile_export sticky"
+    );
+}

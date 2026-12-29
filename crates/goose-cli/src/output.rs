@@ -108,8 +108,9 @@ impl RenderOptions {
         result: &QueryOutput,
         sql: &str,
         enabled: bool,
-    ) -> io::Result<()> {
-        self.render_and_export(result, sql, enabled, None)
+    ) -> io::Result<Option<std::path::PathBuf>> {
+        let mut silent_err = io::sink();
+        self.render_and_export_with_err(result, sql, enabled, None, &mut silent_err)
     }
 
     pub(crate) fn render_and_export(
@@ -119,6 +120,19 @@ impl RenderOptions {
         enabled: bool,
         output: Option<(&mut dyn Write, bool)>,
     ) -> io::Result<()> {
+        let mut stderr = io::stderr().lock();
+        let _ = self.render_and_export_with_err(result, sql, enabled, output, &mut stderr)?;
+        Ok(())
+    }
+
+    fn render_and_export_with_err(
+        &self,
+        result: &QueryOutput,
+        sql: &str,
+        enabled: bool,
+        output: Option<(&mut dyn Write, bool)>,
+        err_out: &mut dyn Write,
+    ) -> io::Result<Option<std::path::PathBuf>> {
         let drafts = self
             .drafts
             .as_deref()
@@ -141,38 +155,26 @@ impl RenderOptions {
             } else {
                 self
             };
-            render_sql_output(
-                result,
-                options,
-                explain,
-                enabled,
-                out,
-                &mut io::stderr().lock(),
-            )?;
+            render_sql_output(result, options, explain, enabled, out, err_out)?;
             out.flush()?;
         }
         if let Some(error) = refusal {
-            writeln!(
-                io::stderr().lock(),
-                "warning: scratch result skipped: {error}"
-            )?;
+            writeln!(err_out, "warning: scratch result skipped: {error}")?;
         } else if let Some(dir) = drafts {
             crate::drilldown::save(dir, result)?;
             if !self.agent_mode {
-                writeln!(io::stderr().lock(), "scratch: {}.goose", result.query_id)?;
+                writeln!(err_out, "scratch: {}.goose", result.query_id)?;
             }
         }
+        let mut exported_profile = None;
         if let Some(path) = self.profile_export.as_deref() {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
             if !self.agent_mode {
-                writeln!(
-                    io::stderr().lock(),
-                    "Exported profile report: {}",
-                    path.display()
-                )?;
+                writeln!(err_out, "Exported profile report: {}", path.display())?;
             }
+            exported_profile = Some(path.to_path_buf());
         }
-        Ok(())
+        Ok(exported_profile)
     }
 
     pub fn new(format: OutputFormat) -> Self {
