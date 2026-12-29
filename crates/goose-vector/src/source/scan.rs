@@ -952,11 +952,10 @@ impl TableSource for MemoryTableSource {
         *self.integer_bounds[index].get_or_init(|| {
             self.batches
                 .iter()
-                .flat_map(|batch| {
-                    let values = &batch.columns[index];
-                    (0..batch.num_rows).filter_map(move |row| values.get_scalar(row).as_integer())
+                .filter_map(|batch| {
+                    let (min, max) = crate::min_max(&batch.columns[index], None)?;
+                    min.as_integer().zip(max.as_integer())
                 })
-                .map(|n| (n, n))
                 .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
         })
     }

@@ -24,6 +24,8 @@ mod fastlanes;
 mod pfor;
 #[path = "paged/pruning.rs"]
 mod pruning;
+#[path = "paged/zone_maps.rs"]
+mod zone_maps;
 
 mod tests {
     use goose_format::EncoderProfile;
