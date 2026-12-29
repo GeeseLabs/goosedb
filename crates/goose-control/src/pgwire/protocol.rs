@@ -84,59 +84,144 @@ impl PgError {
     }
 }
 
+/// What a message says went wrong, where the error code alone is too broad for a SQLSTATE.
+/// The layers below report these cases only in text, so this is the one place that reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    NullViolation,
+    MissingColumn,
+    MissingRelation,
+    DuplicateSchema,
+    DuplicateRelation,
+    Other,
+}
+
+/// Strips the interiors of paired `'...'` and `"..."` literals (preserving the outer quotes) so
+/// identifier text such as `lake."concurrent"` or `lake."non-nullable"` cannot spoof error
+/// message keywords.
+fn strip_quoted_contents(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        let starts_quote =
+            q == b'"' || (q == b'\'' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()));
+        if starts_quote {
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < bytes.len() {
+                if bytes[j] == q {
+                    if j + 1 < bytes.len() && bytes[j + 1] == q {
+                        j += 2;
+                        continue;
+                    }
+                    closed = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                out.push(q as char);
+                out.push(q as char);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+impl Failure {
+    fn of(message: &str) -> Self {
+        let message = strip_quoted_contents(&message.to_ascii_lowercase());
+        let has = |any: &[&str]| any.iter().any(|text| message.contains(text));
+        let missing = has(&["not found", "does not exist"]);
+        let duplicate = has(&["already exists"]);
+        let race = has(&["changed meanwhile", "concurrent"]);
+        let relation = has(&["table '", "view '", "relation '", "iceberg table "]);
+        // Match anchored duplicate prefixes before null-constraint text so a quoted identifier
+        // such as `CREATE SCHEMA lake."non-nullable"` or `lake."concurrent"` maps to `42P06`.
+        if duplicate && !race && message.starts_with("schema '") {
+            Self::DuplicateSchema
+        } else if duplicate
+            && !race
+            && (message.starts_with("table '")
+                || message.starts_with("view '")
+                || message.starts_with("relation '")
+                || message.starts_with("iceberg table ")
+                || message.starts_with("destination iceberg table ")
+                || message.starts_with("view already exists"))
+        {
+            Self::DuplicateRelation
+        } else if has(&[
+            "null in non-nullable column",
+            "missing non-nullable column",
+            "declared as non-nullable",
+            "not null constraint",
+            "null in goose column",
+        ]) {
+            Self::NullViolation
+        } else if has(&["unknown column"])
+            || (has(&["column '"]) && (missing || has(&["unknown "])))
+        {
+            Self::MissingColumn
+        } else if missing && relation {
+            Self::MissingRelation
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The SQLSTATE of an error, and whether running the statement again could succeed.
+/// Clients retry `40001` on their own, so only a lost race may use it.
+fn classify(code: ErrorCode, kind: Failure) -> (&'static str, bool) {
+    use ErrorCode as C;
+    use Failure as K;
+    match (code, kind) {
+        (C::InvalidRequest | C::InvalidSql | C::TypeMismatch, K::NullViolation) => ("23502", false),
+        (C::InvalidSql | C::Conflict | C::CasConflict, K::DuplicateSchema) => ("42P06", false),
+        (C::InvalidSql | C::Conflict | C::CasConflict, K::DuplicateRelation) => ("42P07", false),
+        (C::InvalidSql, K::MissingColumn) => ("42703", false),
+        (C::InvalidSql, K::MissingRelation) | (C::TableNotFound, _) => ("42P01", false),
+        (C::CasConflict, _) => ("40001", true),
+        (C::Conflict, _) => ("55000", false),
+        (C::InvalidSql, _) => ("42601", false),
+        (C::AmbiguousColumn, _) => ("42702", false),
+        (C::TypeMismatch, _) => ("42804", false),
+        (C::Overflow, _) => ("22003", false),
+        (C::DivisionByZero, _) => ("22012", false),
+        (C::AuthRequired, _) => ("28000", false),
+        (C::Cancelled | C::Timeout, _) => ("57014", false),
+        (C::MemoryLimitExceeded, _) => ("53200", false),
+        (C::Transport, _) => ("58000", true),
+        (C::DataCorruption, _) => ("XX001", false),
+        (C::Expired, _) => ("55000", false),
+        (C::AccessDenied, _) => ("42501", false),
+        (C::QuotaExceeded, _) => ("53400", true),
+        (C::InvalidRequest, _) => ("22023", false),
+        (C::CommitUnknown, _) => ("40003", false),
+        _ => ("XX000", false),
+    }
+}
+
 impl From<&ControlError> for PgError {
     fn from(err: &ControlError) -> Self {
-        let message = err.message.to_ascii_lowercase();
-        let missing = message.contains("not found") || message.contains("does not exist");
-        let relation = ["table '", "view '", "relation '", "iceberg table "]
-            .iter()
-            .any(|kind| message.contains(kind));
-        let code = match err.code {
-            ErrorCode::InvalidRequest | ErrorCode::InvalidSql | ErrorCode::TypeMismatch
-                if message.contains("non-nullable")
-                    || message.contains("not null constraint")
-                    || message.contains("null in goose column") =>
-            {
-                "23502"
-            }
-            ErrorCode::InvalidSql
-                if message.contains("unknown column")
-                    || (message.contains("unknown ") && message.contains("column '"))
-                    || (missing && message.contains("column '")) =>
-            {
-                "42703"
-            }
-            ErrorCode::InvalidSql | ErrorCode::Conflict
-                if relation && message.contains("already exists") =>
-            {
-                "42P07"
-            }
-            ErrorCode::InvalidSql if relation && missing => "42P01",
-            ErrorCode::InvalidSql => "42601",
-            ErrorCode::TableNotFound => "42P01",
-            ErrorCode::AmbiguousColumn => "42702",
-            ErrorCode::TypeMismatch => "42804",
-            ErrorCode::Overflow => "22003",
-            ErrorCode::DivisionByZero => "22012",
-            ErrorCode::AuthRequired => "28000",
-            ErrorCode::CasConflict | ErrorCode::Conflict => "40001",
-            ErrorCode::Cancelled | ErrorCode::Timeout => "57014",
-            ErrorCode::MemoryLimitExceeded => "53200",
-            ErrorCode::Transport => "58000",
-            ErrorCode::DataCorruption => "XX001",
-            ErrorCode::Expired => "55000",
-            ErrorCode::AccessDenied => "42501",
-            ErrorCode::QuotaExceeded => "53400",
-            ErrorCode::InvalidRequest => "22023",
-            ErrorCode::CommitUnknown => "40003",
-            _ => "XX000",
-        };
+        let (code, retryable) = classify(err.code, Failure::of(&err.message));
         // The envelope applies the same redaction as HTTP error bodies.
         let envelope = ErrorEnvelope::from_control_error(err.code.http_status(), err);
+        // The hint for a lost race asks for a retry, which an existing name does not allow.
+        let hint = envelope
+            .hint
+            .filter(|_| retryable || err.code != ErrorCode::CasConflict);
         Self {
             code,
             message: envelope.message,
-            hint: envelope.hint,
+            hint,
             offset: envelope.span.map(|span| span.start),
             position: None,
         }

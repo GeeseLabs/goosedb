@@ -165,9 +165,7 @@ pub async fn accept_worker_channel_with_timeouts(
         engine_version.as_deref(),
         git_sha.as_deref(),
     ) {
-        let err_frame = encode_control_frame(&WorkerChannelServerMsg::Error {
-            message: err.message.clone(),
-        })?;
+        let err_frame = encode_control_frame(&WorkerChannelServerMsg::error(&err))?;
         let _ = writer
             .write_binary_timeout(&err_frame, timeouts.write_timeout)
             .await;
@@ -218,9 +216,7 @@ pub async fn accept_worker_channel_with_timeouts(
             let _global = control.global.enter();
             unregister_worker_tunnel(&tunnel_addr, &session);
         }
-        let err_frame = encode_control_frame(&WorkerChannelServerMsg::Error {
-            message: err.message.clone(),
-        })?;
+        let err_frame = encode_control_frame(&WorkerChannelServerMsg::error(&err))?;
         let _ = writer
             .write_binary_timeout(&err_frame, timeouts.write_timeout)
             .await;
@@ -327,9 +323,7 @@ pub async fn accept_worker_channel_with_timeouts(
                                 shuffle_reservoir: None,
                             }) {
                                 Ok(_) => WorkerChannelServerMsg::HeartbeatAck,
-                                Err(e) => WorkerChannelServerMsg::Error {
-                                    message: e.message.clone(),
-                                },
+                                Err(e) => WorkerChannelServerMsg::error(&e),
                             },
                             WorkerChannelClientMsg::Drain { generation: d_gen } => {
                                 match control
@@ -337,14 +331,14 @@ pub async fn accept_worker_channel_with_timeouts(
                                     .drain_worker_generation(&worker_id, Some(d_gen))
                                 {
                                     Ok(_) => WorkerChannelServerMsg::DrainAck,
-                                    Err(e) => WorkerChannelServerMsg::Error {
-                                        message: e.message.clone(),
-                                    },
+                                    Err(e) => WorkerChannelServerMsg::error(&e),
                                 }
                             }
-                            WorkerChannelClientMsg::Hello { .. } => WorkerChannelServerMsg::Error {
-                                message: "Duplicate Hello on active worker channel".into(),
-                            },
+                            WorkerChannelClientMsg::Hello { .. } => {
+                                WorkerChannelServerMsg::error(&ControlError::invalid_request(
+                                    "Duplicate Hello on active worker channel",
+                                ))
+                            }
                         };
                         if let Ok(encoded) = encode_control_frame(&response)
                             && !queue.push_control(OutboundWs::Binary(encoded))

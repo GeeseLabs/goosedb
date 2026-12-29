@@ -1716,6 +1716,128 @@ async fn pgwire_disconnect_during_submit_cancels_submitted_job_without_orphan() 
 }
 
 #[tokio::test]
+async fn duplicate_schema_and_table_return_non_retryable_sqlstates() {
+    let dir = TestDir::new("pgwire-duplicates");
+    let uri = goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
+    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{uri}\"\nread_only = false\n"
+    ))
+    .unwrap();
+    let config = ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    };
+    let control = plane(config, Default::default());
+    control.reload_workspace(None, Some(&ws)).unwrap();
+    let server = Server::start(control).await;
+    let mut client = server.client().await;
+
+    for (sql, code) in [
+        ("CREATE SCHEMA lake.s", "42P06"),
+        ("CREATE SCHEMA lake.\"non-nullable\"", "42P06"),
+        ("CREATE SCHEMA lake.\"concurrent\"", "42P06"),
+        (
+            "CREATE TABLE lake.s.t (id BIGINT NOT NULL, note VARCHAR)",
+            "42P07",
+        ),
+    ] {
+        assert_eq!(kinds(&client.query(sql).await), ['C', 'Z'], "{sql}");
+        let replies = client.query(sql).await;
+        assert_eq!(sqlstate(&replies), code, "{sql}: {replies:?}");
+    }
+    // Omitting a required NOT NULL column maps to 23502 (not_null_violation), not 42601.
+    let missing_not_null = client
+        .query("INSERT INTO lake.s.t (note) VALUES ('ok')")
+        .await;
+    assert_eq!(
+        sqlstate(&missing_not_null),
+        "23502",
+        "missing NOT NULL column: {missing_not_null:?}"
+    );
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_denied_default_catalog_stays_hidden_and_metadata_views_stay_open() {
+    let dir = TestDir::new("pgwire-denied-default");
+    let config = ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    };
+    let roles = |role: &str| Principal {
+        roles: [role.to_owned()].into_iter().collect(),
+        ..principal(role, &["query:read"])
+    };
+    let options = JobOptions {
+        authenticator: Some(tokens(vec![
+            ("member", roles("finance")),
+            ("outsider", roles("sales")),
+        ])),
+        ..Default::default()
+    };
+    let control = plane(config, options);
+    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        "[defaults]\ncatalog = \"finance.payroll\"\n\
+         [catalogs.finance]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+        goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap()
+    ))
+    .unwrap();
+    control.reload_workspace(None, Some(&ws)).unwrap();
+    for sql in [
+        "CREATE SCHEMA finance.payroll",
+        "CREATE TABLE finance.payroll.salaries (id BIGINT)",
+    ] {
+        control.session_overlay().execute_sql(sql, None).unwrap();
+    }
+    let rule = goose_control::CatalogAccessRule {
+        allow_roles: vec!["finance".into()],
+        ..Default::default()
+    };
+    control.set_access_policy(Some(goose_control::CatalogAccessPolicy::deny_by_default(
+        [("finance".to_owned(), rule)].into(),
+    )));
+    let server = Server::start(control).await;
+    for (token, catalog, schema, tables) in [
+        ("member", "finance", "payroll", "1"),
+        ("outsider", "memory", "default", "0"),
+    ] {
+        let mut client = server.login(token).await;
+        for sql in ["SHOW search_path", "SELECT current_schema()"] {
+            assert_eq!(rows(&client.query(sql).await), [[schema]], "{token}: {sql}");
+        }
+        // Engine-evaluated queries must share the same hidden default catalog/schema boundary.
+        assert_eq!(
+            rows(&client.query("SELECT current_schema(), 1").await),
+            [[schema, "1"]],
+            "{token}: SELECT current_schema(), 1"
+        );
+        assert_eq!(
+            rows(&client.query("SELECT current_database(), 1").await),
+            [[catalog, "1"]],
+            "{token}: SELECT current_database(), 1"
+        );
+        for view in ["system.tables", "information_schema.tables"] {
+            let sql = format!("SELECT COUNT(*) FROM {view} WHERE table_name = 'salaries'");
+            let replies = client.query(&sql).await;
+            assert_eq!(rows(&replies), [[tables]], "{token}: {view}: {replies:?}");
+        }
+        let replies = client
+            .query("SELECT nspname FROM pg_catalog.pg_namespace")
+            .await;
+        assert!(kinds(&replies).contains(&'C'), "{token}: {replies:?}");
+        let replies = client.query("SELECT * FROM salaries").await;
+        assert_eq!(
+            kinds(&replies).contains(&'E'),
+            token == "outsider",
+            "{replies:?}"
+        );
+    }
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pgwire_bi_schema_search_path_quoted_gucs_datestyle_and_show_all() {
     // 1. Default memory session: current_schema() and search_path are "default" (never "main") and
     //    `SELECT * FROM <current_schema>.<table>` resolves registered memory tables.

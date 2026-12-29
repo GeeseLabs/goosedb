@@ -15,6 +15,7 @@
 //! Statement authorization, table/location access guards, and `goose_scan://` URI extraction.
 
 use goose_dataframe::SessionContext;
+use goose_dataframe::context::is_builtin_metadata_table;
 use goose_ir::ErrorCode;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
@@ -221,6 +222,11 @@ impl ControlPlane {
                     self.check_resource(session, name, None, &uri, access)?;
                 }
             }
+            return Ok(());
+        }
+        // These views belong to no catalog, whatever the default one is. Each lists only what
+        // the caller may see.
+        if access == TableAccess::Select && is_builtin_metadata_table(name) {
             return Ok(());
         }
         let mount = session
