@@ -2118,3 +2118,73 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
         }
     }
 }
+
+#[test]
+fn approx_quantiles_checks_exact_decimal_bounds_and_widened_float32() {
+    use goose_ir::VariantBuilder;
+    use goose_ir::VariantRef;
+
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let rows: Vec<Vec<ScalarValue>> = (1..=5).map(|i| vec![ScalarValue::Int64(i * 10)]).collect();
+    let mut data = Data::default();
+    data.table("t", &schema, rows, 8);
+
+    let plan_with_quantiles = |q_arr: ScalarValue| LogicalPlan::Aggregate {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "t",
+            schema.clone(),
+        ))),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: AggFunc::ApproxQuantiles,
+            args: vec![col_typed(None, "x", DataType::Int64), Expr::Literal(q_arr)],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Variant,
+        }],
+        default_groups: vec![],
+        schema: Schema::new(vec![Field::new("aq", DataType::Variant, true)]),
+    };
+
+    let mut qb = VariantBuilder::new();
+    qb.begin_array();
+    qb.add_f32(0.0);
+    qb.add_f32(0.5);
+    qb.add_f32(1.0);
+    qb.end_array().unwrap();
+    let got = execute(
+        &plan_with_quantiles(ScalarValue::Variant(qb.finish().unwrap())),
+        &data.catalog,
+        Mode::Serial,
+    )
+    .rows
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    let ScalarValue::Variant(v) = &got[0][0] else {
+        panic!("expected variant array, got {:?}", got[0][0]);
+    };
+    let VariantRef::Array(items) = v.as_ref() else {
+        panic!("expected variant array, got {:?}", v.as_ref());
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items.get(0), Some(VariantRef::Float(10.0)));
+    assert_eq!(items.get(2), Some(VariantRef::Float(50.0)));
+
+    // 1.00000000000000001 rounds to 1.0 in f64; exact decimal range validation must reject it.
+    let mut bad = VariantBuilder::new();
+    bad.begin_array();
+    bad.add_decimal128(100_000_000_000_000_001_i128, 17);
+    bad.end_array().unwrap();
+    let err = execute(
+        &plan_with_quantiles(ScalarValue::Variant(bad.finish().unwrap())),
+        &data.catalog,
+        Mode::Serial,
+    )
+    .rows
+    .unwrap_err();
+    assert_eq!(err.0, ErrorCode::InvalidSql, "{err:?}");
+}

@@ -492,32 +492,13 @@ pub(crate) fn logical_schema(fields: &[crate::FieldDto]) -> Result<Schema, PageE
     let mut logical = Vec::with_capacity(fields.len());
     for f in fields {
         let dt = match f.data_type.as_str() {
-            "BOOLEAN" => DataType::Boolean,
-            "VARCHAR" | "UTF8" => DataType::Utf8,
             "NULL" => DataType::Null,
-            "BINARY" => DataType::Binary,
-            "TINYINT" | "INT8" => DataType::Int8,
-            "SMALLINT" | "INT16" => DataType::Int16,
-            "INTEGER" | "INT32" => DataType::Int32,
-            "BIGINT" | "INT64" => DataType::Int64,
-            "UINT8" => DataType::UInt8,
-            "UINT16" => DataType::UInt16,
-            "UINT32" => DataType::UInt32,
-            "UINT64" => DataType::UInt64,
-            "REAL" | "FLOAT32" => DataType::Float32,
-            "DOUBLE" | "FLOAT64" => DataType::Float64,
-            "DATE" => DataType::Date32,
-            "TIMESTAMP" => DataType::TimestampMicros,
-            "VARIANT" => DataType::Variant,
-            s => {
-                let (p, s) = s
-                    .strip_prefix("DECIMAL(")
-                    .and_then(|v| v.strip_suffix(')'))
-                    .and_then(|v| v.split_once(','))
-                    .and_then(|(p, s)| Some((p.parse().ok()?, s.parse().ok()?)))
-                    .ok_or_else(|| PageError::Io("Invalid stored result schema".into()))?;
-                DataType::Decimal(p, s)
-            }
+            "UTF8" => DataType::Utf8,
+            // Historical stored result schemas wrote uppercase `INT8` for 1-byte `Int8`.
+            "INT8" => DataType::Int8,
+            other => DataType::parse_canonical(other)
+                .or_else(|_| DataType::parse_sql_type(other))
+                .map_err(|_| PageError::Io("Invalid stored result schema".into()))?,
         };
         logical.push(Field::new(&f.name, dt, f.nullable));
     }

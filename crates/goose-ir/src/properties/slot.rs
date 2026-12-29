@@ -105,13 +105,9 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     }
     let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
     let ambiguous = if let Some(q) = qualifier.as_deref() {
-        schema.fields[i + 1..].iter().any(|f| {
-            (f.qualifier.as_deref() == Some(q) && f.name == *name)
-                || f.name
-                    .strip_prefix(q)
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    == Some(name.as_str())
-        })
+        schema.fields[i + 1..]
+            .iter()
+            .any(|f| f.qualifier.as_deref() == Some(q) && f.name == *name)
     } else {
         let field = &schema.fields[i].name;
         schema.fields[i + 1..].iter().any(|f| &f.name == field)
@@ -191,18 +187,7 @@ impl<'a> SchemaSlotIndex<'a> {
         }
         let names = self.name_index();
         let slot = if let Some(q) = qualifier {
-            // Evaluation also accepts a literal dotted field name. Probe it
-            // here so index construction never hashes every possible split.
-            let dotted = [q, name].join(".");
-            let qualified = names.by_qualified.get(&(q, name));
-            let literal = names.by_name.get(dotted.as_str());
-            match (qualified, literal) {
-                (Some(a), Some(b)) => ColumnMatch {
-                    first: a.first.min(b.first),
-                    unique: a.unique && b.unique && a.first == b.first,
-                },
-                _ => *qualified.or(literal)?,
-            }
+            *names.by_qualified.get(&(q, name))?
         } else {
             *names.by_name.get(name)?
         };

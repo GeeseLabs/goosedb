@@ -312,8 +312,22 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
 #[test]
 fn typed_params_preserve_float32_variant_binary_aliases_and_decimal38_38() {
     let c = ControlPlane::new(Default::default());
-    for ty in ["FLOAT", "FLOAT32", "FLOAT4", "REAL"] {
+    for (ty, expected) in [
+        ("FLOAT32", goose_ir::DataType::Float32),
+        ("FLOAT4", goose_ir::DataType::Float32),
+        ("FLOAT(24)", goose_ir::DataType::Float32),
+        ("REAL", goose_ir::DataType::Float32),
+        ("FLOAT", goose_ir::DataType::Float64),
+        ("INT8", goose_ir::DataType::Int64),
+        ("INT4", goose_ir::DataType::Int32),
+        ("INT2", goose_ir::DataType::Int16),
+    ] {
         for val in [json!(1.5), Value::Null] {
+            let val = if expected.is_integer() && !val.is_null() {
+                json!(42)
+            } else {
+                val
+            };
             let bound = bind_params(
                 "SELECT $v AS f",
                 &BTreeMap::from([("v".into(), json!({"type": ty, "value": val}))]),
@@ -322,11 +336,56 @@ fn typed_params_preserve_float32_variant_binary_aliases_and_decimal38_38() {
             let q = c.execute_sql(&bound, Some(1)).unwrap();
             assert_eq!(
                 q.schema.field(0).data_type,
-                goose_ir::DataType::Float32,
-                "typed param {ty} ({val}) must bind to Float32"
+                expected,
+                "typed param {ty} ({val}) must bind to {expected}"
             );
         }
     }
+
+    // FLOAT(24) preserves raw JSON digits so it rounds once to f32 (matching REAL), DEC(5,2)
+    // routes through the shared SQL type parser, and TIMESTAMP(6)WITH TIME ZONE keeps its zone.
+    let f24_req: JobRequest = serde_json::from_str(
+        r#"{"sql":"SELECT $v AS f","params":{"v":{"type":"FLOAT(24)","value":1.000000059604644775390624}}}"#,
+    )
+    .unwrap();
+    let f24_sql = bind_params(&f24_req.sql, &f24_req.params).unwrap();
+    let f24_res = c.execute_sql(&f24_sql, Some(1)).unwrap();
+    assert_eq!(
+        f24_res.batches[0].column(0).get_scalar(0),
+        goose_ir::ScalarValue::Float32(1.0_f32)
+    );
+
+    let dec_sql = bind_params(
+        "SELECT $v AS d",
+        &BTreeMap::from([("v".into(), json!({"type": "DEC(5, 2)", "value": "1.23"}))]),
+    )
+    .unwrap();
+    let dec_res = c.execute_sql(&dec_sql, Some(1)).unwrap();
+    assert_eq!(
+        dec_res.schema.field(0).data_type,
+        goose_ir::DataType::Decimal(5, 2)
+    );
+
+    assert!(
+        bind_params(
+            "SELECT $v",
+            &BTreeMap::from([(
+                "v".into(),
+                json!({"type": "TIMESTAMP(6)WITH TIME ZONE", "value": "2026-01-01T00:00:00Z"}),
+            )]),
+        )
+        .is_ok()
+    );
+    assert!(
+        bind_params(
+            "SELECT $v",
+            &BTreeMap::from([(
+                "v".into(),
+                json!({"type": "TIMESTAMP(6)WITH TIME ZONE", "value": "2026-01-01T00:00:00"}),
+            )]),
+        )
+        .is_err()
+    );
 
     for (ty, val, expected_typeof) in [
         ("VARIANT", json!({"a": 1, "k": "it's ok"}), "object"),

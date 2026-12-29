@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn dotted_names_have_one_index_entry_and_preserve_first_match() {
+    fn dotted_names_have_one_index_entry_and_never_match_a_qualified_reference() {
         let name = "x.".repeat(8192);
         let (q, suffix) = name.split_once('.').unwrap();
         let reference = goose_ir::qualified_col(q, suffix);
@@ -77,17 +77,17 @@ mod tests {
         let index = SchemaSlotIndex::new(&literal);
         assert_eq!(index_sizes(&index), (1, 0));
         assert_eq!(index.unique_slot(&col(&name)), Some(0));
-        assert_eq!(index.unique_slot(&reference), Some(0));
+        assert_eq!(index.unique_slot(&reference), None);
         let qualified = Field::new(suffix, DataType::Int64, false).with_qualifier(q);
         let mut schema = literal.merge(&Schema::new(vec![qualified]));
-        for _ in 0..2 {
+        for slot in [1, 0] {
             let index = SchemaSlotIndex::new(&schema);
             assert_eq!(index_sizes(&index).1, 1);
             assert_eq!(
                 index.resolve_column(goose_ir::ColumnId::UNBOUND, Some(q), suffix),
-                Some(0)
+                Some(slot)
             );
-            assert_eq!(index.unique_slot(&reference), None);
+            assert_eq!(index.unique_slot(&reference), Some(slot));
             schema.fields.swap(0, 1);
         }
     }

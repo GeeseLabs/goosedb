@@ -636,7 +636,7 @@ func TestTypedParamsAndUnsupportedRejection(t *testing.T) {
 	checkTyped("bin", "BINARY", "deadbeef")
 	checkTyped("empty", "BINARY", "")
 	checkTyped("f64", "DOUBLE", "2")
-	checkTyped("f32", "FLOAT", "1.5")
+	checkTyped("f32", "FLOAT32", "1.5")
 	checkTyped("nan", "DOUBLE", "NaN")
 	checkTyped("inf", "DOUBLE", "Infinity")
 	checkTyped("ninf", "DOUBLE", "-Infinity")

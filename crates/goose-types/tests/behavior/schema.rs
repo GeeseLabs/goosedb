@@ -63,3 +63,23 @@ fn qualified_column_lookup_never_binds_to_unrelated_table() {
     assert_eq!(bare.index_of_column(Some("b"), "id"), None);
     assert_eq!(bare.index_of_column(None, "id"), Some(0));
 }
+
+#[test]
+fn qualified_lookup_never_matches_a_dotted_column_name() {
+    // Wide schemas answer from an index and narrow ones from a scan.
+    for padding in [0, 64] {
+        let mut fields = vec![Field::new("a.b", DataType::Int64, false)];
+        fields.extend((0..padding).map(|i| Field::new(format!("p{i}"), DataType::Int64, false)));
+        let dotted = Schema::new(fields.clone());
+        assert_eq!(dotted.index_of_column(Some("a"), "b"), None);
+        assert_eq!(dotted.index_of_column(None, "a.b"), Some(0));
+
+        fields.push(Field::new("b", DataType::Int64, false).with_qualifier("a"));
+        fields.push(Field::new("c.d", DataType::Int64, false).with_qualifier("a.b"));
+        let both = Schema::new(fields);
+        assert_eq!(both.index_of_column(Some("a"), "b"), Some(padding + 1));
+        assert_eq!(both.index_of_column(Some("a.b"), "c.d"), Some(padding + 2));
+        assert_eq!(both.index_of_column(Some("a"), "b.c.d"), None);
+        assert_eq!(both.index_of_column(Some("a.b.c"), "d"), None);
+    }
+}

@@ -167,48 +167,22 @@ impl TextScanOptions {
     /// `Decimal(18,4)`, `DECIMAL(18, 4)`).
     pub fn parse_column_type(raw: &str) -> exn::Result<DataType, IoError> {
         let s = raw.trim();
-        let lower = s.to_ascii_lowercase();
-        if let Some(inner) = lower
-            .strip_prefix("decimal(")
-            .and_then(|v| v.strip_suffix(')'))
-        {
-            let Some((p, sc)) = inner.split_once(',') else {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Invalid Decimal scan column type '{raw}'"
-                )));
-            };
-            let precision = p.trim().parse::<i32>().map_err(|_| {
-                IoError::invalid_sql(format!("Invalid Decimal precision in '{raw}'"))
-            })?;
-            let scale = sc
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| IoError::invalid_sql(format!("Invalid Decimal scale in '{raw}'")))?;
-            return goose_ir::decimal::decimal_type(precision, scale)
-                .map_err(|e| IoError::invalid_sql(e.to_string()).into());
+        // Try exact canonical `DataType::Display` first so `"Int8"` keeps its canonical meaning
+        // while SQL `"INT8"` follows the authoritative SQL type parser (`Int64`).
+        if let Ok(dt) = DataType::parse_canonical(s) {
+            return Ok(dt);
         }
-        Ok(match lower.as_str() {
-            "boolean" | "bool" => DataType::Boolean,
-            "int8" | "tinyint" => DataType::Int8,
-            "int16" | "smallint" => DataType::Int16,
-            "int32" | "int" | "integer" => DataType::Int32,
-            "int64" | "bigint" => DataType::Int64,
-            "uint8" | "utinyint" => DataType::UInt8,
-            "uint16" | "usmallint" => DataType::UInt16,
-            "uint32" | "uinteger" => DataType::UInt32,
-            "uint64" | "ubigint" => DataType::UInt64,
-            "float32" | "real" | "float" => DataType::Float32,
-            "float64" | "double" => DataType::Float64,
-            "utf8" | "varchar" | "text" | "string" => DataType::Utf8,
-            "binary" | "varbinary" | "bytea" => DataType::Binary,
-            "date32" | "date" => DataType::Date32,
-            "timestampmicros" | "timestamp" => DataType::TimestampMicros,
-            "variant" | "json" => DataType::Variant,
-            "null" => DataType::Null,
-            _ => exn::bail!(IoError::invalid_sql(format!(
-                "Invalid scan column type '{raw}'"
-            ))),
-        })
+        if let Some(dt) = match s.to_ascii_lowercase().as_str() {
+            "utf8" => Some(DataType::Utf8),
+            "date32" => Some(DataType::Date32),
+            "timestampmicros" => Some(DataType::TimestampMicros),
+            "null" => Some(DataType::Null),
+            _ => None,
+        } {
+            return Ok(dt);
+        }
+        DataType::parse_sql_type(s)
+            .map_err(|_| IoError::invalid_sql(format!("Invalid scan column type '{raw}'")).into())
     }
 
     pub(super) fn delimiter_for(&self, format: TextFormat) -> u8 {

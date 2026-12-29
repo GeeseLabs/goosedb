@@ -199,13 +199,7 @@ fn qualifier_compatible(
         return false;
     };
     !output.fields.iter().enumerate().any(|(j, other)| {
-        j != idx
-            && ((other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name)
-                || other
-                    .name
-                    .strip_prefix(q.as_str())
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    == Some(dst.name.as_str()))
+        j != idx && other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name
     })
 }
 
