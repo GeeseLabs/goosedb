@@ -178,10 +178,10 @@ impl LocalSql {
                 CliError::from_dataframe(err)
             }
         };
-        let stream = self.session.query(sql, &[]).map_err(&map_df_err)?;
+        let stream = self.session.query(sql, &[]).map_err(map_df_err)?;
         let schema = stream.schema().clone();
         let explain_text = stream.explain_text().map(str::to_owned);
-        let (batches, profile) = stream.collect_with_profile().map_err(&map_df_err)?;
+        let (batches, profile) = stream.collect_with_profile().map_err(map_df_err)?;
         if !is_read_only_sql_verb(first_word) || profile.sink_summary.is_some() {
             self.invalidate_catalog();
         }
