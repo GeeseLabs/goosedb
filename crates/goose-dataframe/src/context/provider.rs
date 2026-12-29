@@ -265,7 +265,7 @@ impl SessionContext {
             .map_err(io_to_sql)
     }
 
-    ///Statistics lookups may inspect sources already opened by binding.
+    /// Statistics lookups may inspect sources already opened by binding.
     pub(super) fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         if is_builtin_metadata_table(name) {
             return None;
