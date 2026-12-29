@@ -68,6 +68,22 @@ class NotSupportedError(DatabaseError):
     """DB-API 2.0 not-supported error."""
 
 
+def Binary(value: bytes | bytearray | memoryview | str) -> bytes:
+    """Construct a PEP 249 binary value for DB-API parameter binding."""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    try:
+        return bytes(memoryview(value))
+    except TypeError:
+        raise TypeError(
+            f"Expected bytes-like object or str, got {type(value).__name__}"
+        ) from None
+
+
 def connect(*args, **kwargs):
     """Open a GooseDB session compatible with PEP 249 cursors."""
     from . import connect as _connect
@@ -76,6 +92,7 @@ def connect(*args, **kwargs):
 
 
 __all__ = [
+    "Binary",
     "Cursor",
     "DataError",
     "DatabaseError",
