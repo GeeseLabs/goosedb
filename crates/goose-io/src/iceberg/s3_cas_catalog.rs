@@ -36,6 +36,7 @@ pub use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
+pub use goose_iceberg_catalog::GenericColumnSpec;
 pub use goose_iceberg_catalog::GenericTablePointer;
 pub use goose_iceberg_catalog::GenericTablePropertiesUpdate;
 pub use goose_iceberg_catalog::LoadedGenericTable;
@@ -1490,6 +1491,28 @@ impl S3CasCatalogAdapter {
         table_properties: &BTreeMap<String, Option<String>>,
         origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
+        self.publish_generic_sink_with_schema(
+            bound,
+            format,
+            location,
+            None,
+            table_properties,
+            origin,
+        )
+    }
+
+    /// Publishes or CAS-replaces the `_catalog/tables/<ns>/<table>.json` generic table pointer,
+    /// persisting declared column types on non-self-describing text formats (`jsonl`, `csv`,
+    /// `tsv`).
+    pub fn publish_generic_sink_with_schema(
+        &self,
+        bound: &CasGenericCatalogWrite,
+        format: &str,
+        location: &str,
+        schema: Option<&goose_ir::Schema>,
+        table_properties: &BTreeMap<String, Option<String>>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
         let ident = build_ident(&bound.namespace, &bound.name)?;
         let label = ident.to_string();
         if bound.is_dml_write {
@@ -1497,6 +1520,7 @@ impl S3CasCatalogAdapter {
         }
         let canonical = canonical_generic_table_location(location)?;
         self.check_warehouse_child(&canonical)?;
+        let declared_cols = schema.and_then(|s| schema_to_generic_column_specs(format, s));
         match &bound.base {
             None => {
                 let props = crate::governance::build_created_table_properties(
@@ -1505,8 +1529,12 @@ impl S3CasCatalogAdapter {
                     origin,
                 )?;
                 self.ensure_namespace_path(&bound.namespace)?;
-                let pointer = GenericTablePointer::with_generated_uuid(format, canonical, props)
-                    .map_err(map_cas_error)?;
+                let mut pointer =
+                    GenericTablePointer::with_generated_uuid(format, canonical, props)
+                        .map_err(map_cas_error)?;
+                if let Some(cols) = declared_cols {
+                    pointer = pointer.with_schema(cols);
+                }
                 self.create_generic_table_with_origin(
                     &bound.namespace,
                     &bound.name,
@@ -1522,9 +1550,12 @@ impl S3CasCatalogAdapter {
                     table_properties,
                     origin,
                 )?;
-                let pointer =
+                let mut pointer =
                     GenericTablePointer::new(format, &base.table_uuid, canonical, next_props)
                         .map_err(map_cas_error)?;
+                if let Some(cols) = declared_cols {
+                    pointer = pointer.with_schema(cols);
+                }
                 self.replace_generic_table_with_origin(
                     &bound.namespace,
                     &bound.name,
@@ -1597,6 +1628,30 @@ fn strip_uuid_v4_suffix(path: &str) -> &str {
     let is_uuid = uuid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
         && uuid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
     if is_uuid { prefix } else { path }
+}
+
+fn schema_to_generic_column_specs(
+    format: &str,
+    schema: &goose_ir::Schema,
+) -> Option<Vec<GenericColumnSpec>> {
+    let normalized = format.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized.as_str(),
+        "jsonl" | "ndjson" | "json" | "csv" | "tsv"
+    ) {
+        return None;
+    }
+    Some(
+        schema
+            .fields()
+            .iter()
+            .map(|field| GenericColumnSpec {
+                name: field.name.clone(),
+                data_type: field.data_type.sql_name(),
+                nullable: field.nullable,
+            })
+            .collect(),
+    )
 }
 
 fn build_namespace(levels: &[String]) -> exn::Result<Namespace, IoError> {

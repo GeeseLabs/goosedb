@@ -469,9 +469,10 @@ impl SessionContext {
             ));
         }
         if mount.read_only {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot register a table on a read-only mount"
-            ));
+            exn::bail!(DataFrameError::access_denied(format!(
+                "Cannot write into read-only catalog '{}'",
+                mount.alias
+            )));
         }
         let credentials = self
             .mount_credentials(mount, &mount.source)

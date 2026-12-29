@@ -587,6 +587,7 @@ impl SourceCollector<'_> {
             let first_name = declared_name(first);
             if !first_name.eq_ignore_ascii_case("information_schema")
                 && !first_name.eq_ignore_ascii_case("system")
+                && !first_name.eq_ignore_ascii_case("pg_catalog")
                 && first_name != "sample"
                 && !rw.ctx.known_catalogs.contains(&first_name)
             {

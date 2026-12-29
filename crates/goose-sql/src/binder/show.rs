@@ -31,9 +31,13 @@ use crate::syntax::ast::Statement;
 /// Catalog listed by an unqualified `SHOW TABLES` when no mount is selected.
 pub(crate) const MEMORY_CATALOG: &str = "memory";
 
-/// Authoritative column definitions of the read-only `system.*` views, shared between the SQL
-/// binder (`SHOW` lowering and mock `SchemaProvider`s) and the session metadata provider.
+/// Authoritative column definitions of the read-only `system.*` and `pg_catalog.*` views, shared
+/// between the SQL binder (`SHOW` lowering and mock `SchemaProvider`s) and the session metadata
+/// provider.
 pub fn system_table_schema(name: &str) -> Option<Schema> {
+    if let Some(pg_view) = name.strip_prefix("pg_catalog.") {
+        return pg_catalog_table_schema(pg_view);
+    }
     let view = name.strip_prefix("system.")?;
     if view == "settings" {
         return Some(super::settings::settings_schema());
@@ -87,6 +91,141 @@ pub fn system_table_schema(name: &str) -> Option<Schema> {
     Some(Schema::new(
         cols.iter()
             .map(|(col, dt)| Field::new(*col, dt.clone(), false))
+            .collect(),
+    ))
+}
+
+fn pg_catalog_table_schema(view: &str) -> Option<Schema> {
+    let cols: &[(&str, DataType, bool)] = match view {
+        "pg_namespace" => &[
+            ("oid", DataType::Int32, false),
+            ("nspname", DataType::Utf8, false),
+            ("nspowner", DataType::Int32, false),
+            ("nspacl", DataType::Utf8, true),
+        ],
+        "pg_type" => &[
+            ("oid", DataType::Int32, false),
+            ("typname", DataType::Utf8, false),
+            ("typnamespace", DataType::Int32, false),
+            ("typowner", DataType::Int32, false),
+            ("typlen", DataType::Int16, false),
+            ("typbyval", DataType::Boolean, false),
+            ("typtype", DataType::Utf8, false),
+            ("typcategory", DataType::Utf8, false),
+            ("typisdefined", DataType::Boolean, false),
+            ("typdelim", DataType::Utf8, false),
+            ("typrelid", DataType::Int32, false),
+            ("typelem", DataType::Int32, false),
+            ("typarray", DataType::Int32, false),
+            ("typbasetype", DataType::Int32, false),
+            ("typtypmod", DataType::Int32, false),
+            ("typnotnull", DataType::Boolean, false),
+        ],
+        "pg_class" => &[
+            ("oid", DataType::Int32, false),
+            ("relname", DataType::Utf8, false),
+            ("relnamespace", DataType::Int32, false),
+            ("reltype", DataType::Int32, false),
+            ("relowner", DataType::Int32, false),
+            ("relam", DataType::Int32, false),
+            ("relfilenode", DataType::Int32, false),
+            ("reltablespace", DataType::Int32, false),
+            ("relpages", DataType::Int32, false),
+            ("reltuples", DataType::Float32, false),
+            ("relhasindex", DataType::Boolean, false),
+            ("relisshared", DataType::Boolean, false),
+            ("relpersistence", DataType::Utf8, false),
+            ("relkind", DataType::Utf8, false),
+            ("relnatts", DataType::Int16, false),
+            ("relchecks", DataType::Int16, false),
+            ("relhasrules", DataType::Boolean, false),
+            ("relhastriggers", DataType::Boolean, false),
+            ("relrowsecurity", DataType::Boolean, false),
+            ("relispartition", DataType::Boolean, false),
+        ],
+        "pg_attribute" => &[
+            ("attrelid", DataType::Int32, false),
+            ("attname", DataType::Utf8, false),
+            ("atttypid", DataType::Int32, false),
+            ("attstattarget", DataType::Int32, false),
+            ("attlen", DataType::Int16, false),
+            ("attnum", DataType::Int16, false),
+            ("attndims", DataType::Int32, false),
+            ("attcacheoff", DataType::Int32, false),
+            ("atttypmod", DataType::Int32, false),
+            ("attbyval", DataType::Boolean, false),
+            ("attalign", DataType::Utf8, false),
+            ("attstorage", DataType::Utf8, false),
+            ("attnotnull", DataType::Boolean, false),
+            ("atthasdef", DataType::Boolean, false),
+            ("atthasmissing", DataType::Boolean, false),
+            ("attidentity", DataType::Utf8, false),
+            ("attgenerated", DataType::Utf8, false),
+            ("attisdropped", DataType::Boolean, false),
+            ("attislocal", DataType::Boolean, false),
+            ("attinhcount", DataType::Int32, false),
+        ],
+        "pg_tables" => &[
+            ("schemaname", DataType::Utf8, false),
+            ("tablename", DataType::Utf8, false),
+            ("tableowner", DataType::Utf8, false),
+            ("tablespace", DataType::Utf8, true),
+            ("hasindexes", DataType::Boolean, false),
+            ("hasrules", DataType::Boolean, false),
+            ("hastriggers", DataType::Boolean, false),
+            ("rowsecurity", DataType::Boolean, false),
+        ],
+        "pg_views" => &[
+            ("schemaname", DataType::Utf8, false),
+            ("viewname", DataType::Utf8, false),
+            ("viewowner", DataType::Utf8, false),
+            ("definition", DataType::Utf8, true),
+        ],
+        "pg_am" => &[
+            ("oid", DataType::Int32, false),
+            ("amname", DataType::Utf8, false),
+            ("amtype", DataType::Utf8, false),
+        ],
+        "pg_index" => &[
+            ("indexrelid", DataType::Int32, false),
+            ("indrelid", DataType::Int32, false),
+            ("indnatts", DataType::Int16, false),
+            ("indnkeyatts", DataType::Int16, false),
+            ("indisunique", DataType::Boolean, false),
+            ("indisprimary", DataType::Boolean, false),
+            ("indisexclusion", DataType::Boolean, false),
+            ("indimmediate", DataType::Boolean, false),
+            ("indisclustered", DataType::Boolean, false),
+            ("indisvalid", DataType::Boolean, false),
+            ("indkey", DataType::Utf8, false),
+        ],
+        "pg_description" => &[
+            ("objoid", DataType::Int32, false),
+            ("classoid", DataType::Int32, false),
+            ("objsubid", DataType::Int32, false),
+            ("description", DataType::Utf8, true),
+        ],
+        "pg_attrdef" => &[
+            ("oid", DataType::Int32, false),
+            ("adrelid", DataType::Int32, false),
+            ("adnum", DataType::Int16, false),
+            ("adbin", DataType::Utf8, true),
+        ],
+        "pg_constraint" => &[
+            ("oid", DataType::Int32, false),
+            ("conname", DataType::Utf8, false),
+            ("connamespace", DataType::Int32, false),
+            ("contype", DataType::Utf8, false),
+            ("conrelid", DataType::Int32, false),
+            ("confrelid", DataType::Int32, false),
+            ("conkey", DataType::Variant, true),
+            ("confkey", DataType::Variant, true),
+        ],
+        _ => return None,
+    };
+    Some(Schema::new(
+        cols.iter()
+            .map(|(col, dt, nullable)| Field::new(*col, dt.clone(), *nullable))
             .collect(),
     ))
 }

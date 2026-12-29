@@ -100,6 +100,12 @@ impl SessionContext {
         name: &'a [String],
     ) -> exn::Result<(&'a MountSpec, &'a str), DataFrameError> {
         let mounts = &self.runtime.mounts;
+        if let [schema] = name
+            && let Some(msg) =
+                crate::context::builtin_metadata_readonly_error(&format!("{schema}._"))
+        {
+            exn::bail!(DataFrameError::invalid_sql(msg));
+        }
         let (mount, schema) = match name {
             [schema] => {
                 let mount = self.runtime.database().and_then(|db| mounts.resolve(db));
@@ -130,9 +136,10 @@ impl SessionContext {
             )));
         }
         if mount.read_only {
-            exn::bail!(DataFrameError::access_denied(
-                "Cannot modify a read-only mount"
-            ));
+            exn::bail!(DataFrameError::access_denied(format!(
+                "Cannot write into read-only catalog '{}'",
+                mount.alias
+            )));
         }
         Ok((mount, schema))
     }

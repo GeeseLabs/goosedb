@@ -404,9 +404,10 @@ impl SessionContext {
             .check_caller(self.caller.as_ref())
             .map_err(DataFrameError::from_io)?;
         if mount.read_only {
-            exn::bail!(DataFrameError::access_denied(
-                "Cannot modify a read-only mounted table"
-            ));
+            exn::bail!(DataFrameError::access_denied(format!(
+                "Cannot write into read-only catalog '{}'",
+                mount.alias
+            )));
         }
         let dropped = format!(
             "Dropped {}table '{name}'",

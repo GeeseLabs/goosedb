@@ -183,7 +183,13 @@ read_only=true"#,
         ),
     ] {
         let error = session.execute_etl_sql(&sql).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}: {error}");
+        assert_eq!(error.code, ErrorCode::AccessDenied, "{sql}: {error}");
+        assert!(
+            error
+                .message
+                .contains("Cannot write into read-only catalog 'mounted'"),
+            "{sql}: {error}"
+        );
         assert!(!target.exists());
     }
     session

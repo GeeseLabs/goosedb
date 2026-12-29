@@ -1232,18 +1232,18 @@ read_only = false
         Toml,
     )
     .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::InvalidRequest);
     assert!(
         err.to_string().contains("allow_roles")
-            && err
-                .to_string()
-                .contains("server.toml ([access] / policies_dir)"),
+            && err.to_string().contains("goose.toml ([auth.catalogs.*])"),
         "{err}"
     );
     let access_err = parse_str("[access]\ndefault_deny = true\n", Toml).unwrap_err();
+    assert_eq!(access_err.code, goose_ir::ErrorCode::InvalidRequest);
     assert!(
         access_err
             .to_string()
-            .contains("server.toml ([access] / policies_dir)"),
+            .contains("goose.toml ([auth.catalogs.*])"),
         "{access_err}"
     );
 }

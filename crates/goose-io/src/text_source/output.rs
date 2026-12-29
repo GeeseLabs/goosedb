@@ -535,6 +535,17 @@ impl<'a> TextOutput<'a> {
                 let b_idx = phys_pos_map[&col_idx];
                 if built[b_idx].is_none() {
                     let values = builders[b_idx].take(dt, num_rows.min(4096));
+                    if !out_schema.fields[out_idx].nullable
+                        && (values
+                            .null_bitmap()
+                            .is_some_and(|valid| valid.count_ones() != values.len())
+                            || matches!(values.get_scalar(0), ScalarValue::Null(_)))
+                    {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Null in non-nullable column '{}'",
+                            out_schema.fields[out_idx].name
+                        )));
+                    }
                     built[b_idx] = Some(values);
                 }
                 columns.push(built[b_idx].as_ref().expect("batch column built").clone());

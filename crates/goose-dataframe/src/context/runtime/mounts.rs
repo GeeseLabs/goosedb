@@ -144,17 +144,16 @@ impl SessionContext {
                         (Arc::new(source), location, credentials)
                     }
                     Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(loaded)) => {
-                        let location = loaded.pointer.location;
+                        let location = loaded.pointer.location.clone();
                         check(&location)?;
                         let table_creds = if location_within_directory(&mount.source, &location) {
                             self.mount_credentials(mount, &location)?
                         } else {
                             self.credentials_for_location(&location)?
                         };
-                        let source = goose_io::open_with_format(
+                        let source = goose_io::open_cas_generic_table(
                             name,
-                            &location,
-                            &loaded.pointer.format,
+                            &loaded.pointer,
                             &Default::default(),
                             table_creds.clone(),
                             &self.format_registry,

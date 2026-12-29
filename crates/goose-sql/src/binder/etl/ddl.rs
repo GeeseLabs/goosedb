@@ -117,6 +117,14 @@ impl SqlBinder<'_> {
             false,
             explaining,
         )?;
+        if matches!(spec.format, SinkFormat::Jsonl | SinkFormat::Csv)
+            && spec.options.cas_generic_catalog.is_none()
+        {
+            let fmt = spec.format.as_str();
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Schema-only CREATE TABLE ... USING {fmt} requires a 'cas' catalog to persist column types; use CREATE TABLE ... AS SELECT or a self-describing format ('parquet', 'goose', or 'iceberg')"
+            )));
+        }
         Ok(SqlStatement::CreateTable {
             name,
             temporary: false,
@@ -228,9 +236,10 @@ impl SqlBinder<'_> {
             }
         }
         if let Some(alias) = self.provider.read_only_catalog_for_table(table_name) {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Cannot create table '{table_name}' in read-only catalog '{alias}'"
-            )));
+            exn::bail!(SqlError::new(
+                goose_ir::ErrorCode::AccessDenied,
+                format!("Cannot write into read-only catalog '{alias}'"),
+            ));
         }
         let path = self
             .provider

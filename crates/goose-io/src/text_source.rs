@@ -386,6 +386,120 @@ impl TextTableSource {
         )
     }
 
+    /// Opens a text dataset (`csv`, `tsv`, `jsonl`) using an authoritative declared [`Schema`]
+    /// rather than sampling files for schema inference, succeeding cleanly even when the target
+    /// directory is empty, `.jsonl` files are 0 bytes, or `.csv` files contain only a header row.
+    pub fn open_locations_with_schema(
+        name: impl Into<String>,
+        locations: Vec<String>,
+        forced_format: Option<TextFormat>,
+        mut options: TextScanOptions,
+        declared_schema: Schema,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        if locations.iter().any(|loc| is_stdin_location(loc)) {
+            exn::bail!(IoError::invalid_sql(
+                "Stdin requires an enabled SQL session"
+            ));
+        }
+        let filter: fn(&str) -> bool = match forced_format {
+            None => is_text_data_extension,
+            Some(TextFormat::Csv) => |p| TextFormat::from_location(p) == Some(TextFormat::Csv),
+            Some(TextFormat::Tsv) => |p| TextFormat::from_location(p) == Some(TextFormat::Tsv),
+            Some(TextFormat::Jsonl) => |p| TextFormat::from_location(p) == Some(TextFormat::Jsonl),
+        };
+        let expanded = match expand_locations_with_roots(&locations, &credentials, Some(filter)) {
+            Ok(expanded) => expanded,
+            Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let format = if let Some(fmt) = forced_format {
+            fmt
+        } else if let Some(first) = expanded.first() {
+            let fmt = TextFormat::from_location(&first.uri).ok_or_else(|| {
+                IoError::invalid_sql(format!(
+                    "Unsupported text file extension for '{}'",
+                    first.uri
+                ))
+            })?;
+            for f in &expanded[1..] {
+                let f_fmt = TextFormat::from_location(&f.uri).ok_or_else(|| {
+                    IoError::invalid_sql(format!("Unsupported text file extension for '{}'", f.uri))
+                })?;
+                if f_fmt != fmt {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Mixed text formats in a single scan: expected {fmt:?}, found {f_fmt:?} at '{}'",
+                        f.uri
+                    )));
+                }
+            }
+            fmt
+        } else {
+            locations
+                .first()
+                .and_then(|loc| TextFormat::from_location(loc))
+                .ok_or_else(|| {
+                    IoError::invalid_sql("Declared-schema text table requires an explicit format")
+                })?
+        };
+        if options.positional_column_types.is_empty() && options.column_types.is_empty() {
+            options.positional_column_types = declared_schema
+                .fields()
+                .iter()
+                .map(|f| f.data_type.clone())
+                .collect();
+        }
+        let store = expanded
+            .iter()
+            .find(|f| is_remote_uri(&f.uri))
+            .map(|f| open_store_for_location(&f.uri, credentials.clone()))
+            .transpose()?;
+        let keys: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
+        let files: Vec<TextFileEntry> = keys
+            .iter()
+            .map(|key| TextFileEntry {
+                key: key.clone(),
+                json_document: if format != TextFormat::Jsonl {
+                    OnceLock::from(false)
+                } else if TextCompression::location(key)
+                    .0
+                    .rsplit_once('.')
+                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case("json"))
+                {
+                    OnceLock::from(true)
+                } else {
+                    OnceLock::new()
+                },
+                file_len: OnceLock::new(),
+                compression: OnceLock::new(),
+                csv_stripes: Default::default(),
+                csv_positions: OnceLock::new(),
+            })
+            .collect();
+        let hive = discover_hive_partitions(&expanded, &declared_schema);
+        let mut full_fields = declared_schema.fields.to_vec();
+        full_fields.extend(hive.fields.iter().cloned());
+        let schema = Schema::new(full_fields);
+        options.validate_column_types(&schema)?;
+        Ok(Self {
+            name: name.into(),
+            options: Arc::new(options),
+            format,
+            keys,
+            stdin: None,
+            files,
+            physical_schema: declared_schema,
+            schema,
+            visible_schema: None,
+            hive,
+            stripe_bytes: DEFAULT_TEXT_STRIPE_BYTES,
+            store,
+            storage_credentials: credentials,
+            pre_pruned_files: 0,
+        }
+        .with_virtual_filename())
+    }
+
     /// Captures a bounded input once so schema discovery and scans can replay it independently.
     #[cfg(feature = "test-utils")]
     pub(crate) fn open_reader(

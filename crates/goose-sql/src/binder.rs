@@ -406,6 +406,37 @@ pub trait SchemaProvider {
         None
     }
 
+    /// Active default catalog name reported by `current_database()`.
+    fn current_database(&self) -> String {
+        self.resolve_show_scope(None, None, true)
+            .ok()
+            .and_then(|(cat, _)| cat)
+            .unwrap_or_else(|| show::MEMORY_CATALOG.to_owned())
+    }
+
+    /// Active default schema name reported by `current_schema()`.
+    fn current_schema(&self) -> String {
+        self.resolve_show_scope(None, None, true)
+            .ok()
+            .and_then(|(_, ns)| ns)
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    /// Live session configuration `(name, value)` pairs exposed through `current_setting(...)`.
+    fn current_settings(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Whether the session is currently read-only (reflected in `transaction_read_only`).
+    fn is_session_read_only(&self) -> bool {
+        false
+    }
+
+    /// Effective statement timeout ceiling in milliseconds, if active.
+    fn session_timeout_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Validates the target catalog and optional schema of a `SHOW` statement and returns the
     /// canonical `(catalog, schema)` filter values for `system.*`.
     fn resolve_show_scope(

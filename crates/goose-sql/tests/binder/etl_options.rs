@@ -144,7 +144,7 @@ fn goose_sinks_reject_partitions_and_other_formats_reject_goose_targets() {
     );
     assert_eq!(
         error(SinkFormat::Goose, "t.goose", true),
-        "PARTITIONED BY is unsupported for Goose tables"
+        "PARTITION BY is unsupported for Goose tables"
     );
     assert!(error(SinkFormat::Parquet, "db/T.GOOSE", false).starts_with("A .goose target"));
     SinkFormat::Goose

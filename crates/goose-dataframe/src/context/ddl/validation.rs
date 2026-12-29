@@ -156,16 +156,28 @@ impl SessionContext {
         &self,
         name: Option<&str>,
     ) -> exn::Result<(), DataFrameError> {
-        if let Some((mount, _, _)) = name.and_then(|name| self.runtime_mount_for_table(name)) {
+        let Some(table_name) = name else {
+            return Ok(());
+        };
+        if self.registered_source(table_name).is_some() && self.sink_mount(table_name).is_none() {
+            return Ok(());
+        }
+        if let Some((mount, _, _)) = self.runtime_mount_for_table(table_name) {
             mount
                 .check_caller(self.caller.as_ref())
                 .map_err(DataFrameError::from_io)?;
             if !mount.read_only {
                 return Ok(());
             }
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot write to a read-only mount"
-            ));
+            if mount.kind == goose_io::mounts::MountKind::Sample {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Cannot write to a read-only mount"
+                ));
+            }
+            exn::bail!(DataFrameError::access_denied(format!(
+                "Cannot write into read-only catalog '{}'",
+                mount.alias
+            )));
         }
         Ok(())
     }

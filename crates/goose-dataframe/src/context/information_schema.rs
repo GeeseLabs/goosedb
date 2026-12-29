@@ -36,11 +36,12 @@ use super::runtime::MetadataScanKind;
 use super::runtime::rows_batch;
 use crate::DataFrameError;
 
-/// Built-in read-only metadata namespaces (`information_schema` and `system`).
+/// Built-in read-only metadata namespaces (`information_schema`, `system`, and `pg_catalog`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinMetadataSchema {
     InformationSchema,
     System,
+    PgCatalog,
 }
 
 impl BuiltinMetadataSchema {
@@ -48,15 +49,16 @@ impl BuiltinMetadataSchema {
         match self {
             Self::InformationSchema => "The information_schema is read-only",
             Self::System => "The system catalog is read-only",
+            Self::PgCatalog => "The pg_catalog schema is read-only",
         }
     }
 }
 
 /// Identifies the built-in metadata schema when `name` is a 2-part `<schema>.<view>` reference.
 ///
-/// Reserving 2-part `information_schema.<view>` and `system.<view>` names prevents any user mount
-/// aliased `system` from shadowing built-in metadata views while still allowing 3-part
-/// `system.<namespace>.<table>` references against such a mount.
+/// Reserving 2-part `information_schema.<view>`, `system.<view>`, and `pg_catalog.<view>` names
+/// prevents any user mount aliased with those names from shadowing built-in metadata views while
+/// still allowing 3-part `<mount>.<namespace>.<table>` references against such a mount.
 pub fn builtin_metadata_schema(name: &str) -> Option<BuiltinMetadataSchema> {
     if name.contains(['/', '\\', ':']) {
         return None;
@@ -69,6 +71,8 @@ pub fn builtin_metadata_schema(name: &str) -> Option<BuiltinMetadataSchema> {
         Some(BuiltinMetadataSchema::InformationSchema)
     } else if schema.eq_ignore_ascii_case("system") {
         Some(BuiltinMetadataSchema::System)
+    } else if schema.eq_ignore_ascii_case("pg_catalog") {
+        Some(BuiltinMetadataSchema::PgCatalog)
     } else {
         None
     }
@@ -114,7 +118,9 @@ impl MetadataScanScope {
                     | (Expr::Literal(ScalarValue::Utf8(val)), Expr::Column { name, .. }) => {
                         match name.as_str() {
                             "catalog_name" | "table_catalog" => out.catalog = Some(val.clone()),
-                            "schema_name" | "table_schema" => out.schema = Some(val.clone()),
+                            "schema_name" | "table_schema" | "schemaname" => {
+                                out.schema = Some(val.clone())
+                            }
                             _ => {}
                         }
                     }
@@ -169,6 +175,17 @@ pub(super) enum BuiltinMetadataView {
     SystemTableProperties,
     SystemSettings,
     SystemFunctions,
+    PgNamespace,
+    PgType,
+    PgClass,
+    PgAttribute,
+    PgTables,
+    PgViews,
+    PgAm,
+    PgIndex,
+    PgDescription,
+    PgAttrdef,
+    PgConstraint,
 }
 
 pub(super) type InformationView = BuiltinMetadataView;
@@ -187,6 +204,17 @@ impl BuiltinMetadataView {
         Self::SystemTableProperties,
         Self::SystemSettings,
         Self::SystemFunctions,
+        Self::PgNamespace,
+        Self::PgType,
+        Self::PgClass,
+        Self::PgAttribute,
+        Self::PgTables,
+        Self::PgViews,
+        Self::PgAm,
+        Self::PgIndex,
+        Self::PgDescription,
+        Self::PgAttrdef,
+        Self::PgConstraint,
     ];
 
     pub(super) const fn qualified_name(self) -> &'static str {
@@ -203,6 +231,17 @@ impl BuiltinMetadataView {
             Self::SystemTableProperties => "system.table_properties",
             Self::SystemSettings => "system.settings",
             Self::SystemFunctions => "system.functions",
+            Self::PgNamespace => "pg_catalog.pg_namespace",
+            Self::PgType => "pg_catalog.pg_type",
+            Self::PgClass => "pg_catalog.pg_class",
+            Self::PgAttribute => "pg_catalog.pg_attribute",
+            Self::PgTables => "pg_catalog.pg_tables",
+            Self::PgViews => "pg_catalog.pg_views",
+            Self::PgAm => "pg_catalog.pg_am",
+            Self::PgIndex => "pg_catalog.pg_index",
+            Self::PgDescription => "pg_catalog.pg_description",
+            Self::PgAttrdef => "pg_catalog.pg_attrdef",
+            Self::PgConstraint => "pg_catalog.pg_constraint",
         }
     }
 
@@ -214,6 +253,22 @@ impl BuiltinMetadataView {
                 "tables" => Some(Self::InfoTables),
                 "views" => Some(Self::InfoViews),
                 "columns" => Some(Self::InfoColumns),
+                _ => None,
+            };
+        }
+        if let Some(view) = name.strip_prefix("pg_catalog.") {
+            return match view {
+                "pg_namespace" => Some(Self::PgNamespace),
+                "pg_type" => Some(Self::PgType),
+                "pg_class" => Some(Self::PgClass),
+                "pg_attribute" => Some(Self::PgAttribute),
+                "pg_tables" => Some(Self::PgTables),
+                "pg_views" => Some(Self::PgViews),
+                "pg_am" => Some(Self::PgAm),
+                "pg_index" => Some(Self::PgIndex),
+                "pg_description" => Some(Self::PgDescription),
+                "pg_attrdef" => Some(Self::PgAttrdef),
+                "pg_constraint" => Some(Self::PgConstraint),
                 _ => None,
             };
         }
@@ -282,6 +337,16 @@ impl BuiltinMetadataView {
             Self::SystemTableProperties => super::system_schema::table_properties_rows(ctx, scope)?,
             Self::SystemSettings => super::system_schema::settings_rows(ctx),
             Self::SystemFunctions => super::system_schema::functions_rows(),
+            Self::PgNamespace => super::system_schema::pg_namespace_rows(ctx)?,
+            Self::PgType => super::system_schema::pg_type_rows(),
+            Self::PgClass => super::system_schema::pg_class_rows(ctx)?,
+            Self::PgAttribute => super::system_schema::pg_attribute_rows(ctx)?,
+            Self::PgTables => super::system_schema::pg_tables_rows(ctx, scope)?,
+            Self::PgViews => super::system_schema::pg_views_rows(ctx, scope)?,
+            Self::PgAm => super::system_schema::pg_am_rows(),
+            Self::PgIndex | Self::PgDescription | Self::PgAttrdef | Self::PgConstraint => {
+                Vec::new()
+            }
         };
         let schema = self.schema();
         let batch = rows_batch(&schema, rows)?;
