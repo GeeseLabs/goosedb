@@ -76,6 +76,9 @@ def test_cursor_and_inspection():
     results = {
         "SELECT $1 + $2": [(7,)],
         "SHOW SCHEMAS": [("memory", "default"), ("lake", "sales")],
+        "SHOW TABLES": [("orders", "sales"), ("v_orders", "sales")],
+        "SHOW VIEWS": [("v_orders", "sales")],
+        'DESCRIBE "orders"': [("id", "BIGINT", False, False)],
         'SHOW TABLES FROM "lake"."sales"': [('a"b', "sales"), ("v", "sales")],
         'SHOW VIEWS FROM "lake"."sales"': [("v", "sales")],
         'DESCRIBE "lake"."sales"."a""b"': [
@@ -92,6 +95,10 @@ def test_cursor_and_inspection():
         inspector = sa.inspect(engine)
         schema = "lake.sales"
         assert inspector.get_schema_names() == ["default", schema]
+        assert inspector.get_table_names("default") == ["orders"]
+        assert inspector.get_view_names("default") == ["v_orders"]
+        assert inspector.has_table("orders", "default")
+        assert [c["name"] for c in inspector.get_columns("orders", "default")] == ["id"]
         assert inspector.get_table_names(schema) == ['a"b']
         assert inspector.get_view_names(schema) == ["v"]
         assert inspector.has_table("v", schema)
@@ -106,7 +113,7 @@ def test_cursor_and_inspection():
 
 
 @pytest.mark.skipif(pygoose._ffi.find_library_path() is None, reason="No embedded library")
-def test_embedded():
+def test_embedded(tmp_path):
     engine = sa.create_engine("goosedb:///:memory:")
     with engine.connect() as conn:
         assert conn.execute(sa.text("SELECT :x + :x"), {"x": 21}).scalar_one() == 42
@@ -126,3 +133,28 @@ def test_embedded():
         assert isinstance(data_err.value, sa.exc.DBAPIError)
         assert isinstance(data_err.value.orig, pygoose.dbapi.DataError)
     engine.dispose()
+
+    goosefile = tmp_path / "Goosefile.toml"
+    goosefile.write_text('[defaults]\ncatalog = "sample.tpch"\n', encoding="utf-8")
+    ws_engine = sa.create_engine(f"goosedb:///{goosefile}")
+    try:
+        inspector = sa.inspect(ws_engine)
+        tables = inspector.get_table_names(schema="default")
+        assert "customer" in tables and "region" in tables
+        assert inspector.has_table("customer", schema="default")
+        assert not inspector.has_table("missing", schema="default")
+        cols = inspector.get_columns("customer", schema="default")
+        assert [c["name"] for c in cols][:2] == ["c_custkey", "c_name"]
+        with pytest.raises(sa.exc.NoSuchTableError):
+            inspector.get_columns("missing", schema="default")
+
+        metadata = sa.MetaData()
+        metadata.reflect(bind=ws_engine, schema="default")
+        assert {f"default.{t}" for t in tables} <= set(metadata.tables)
+        with ws_engine.connect() as conn:
+            count = conn.execute(
+                sa.select(sa.func.count()).select_from(metadata.tables["default.region"])
+            ).scalar_one()
+            assert count == 5
+    finally:
+        ws_engine.dispose()

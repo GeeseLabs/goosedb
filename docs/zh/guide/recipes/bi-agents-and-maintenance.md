@@ -18,7 +18,7 @@ BI 工具、交互式 Notebook 与受限 AI Agent 共享同一套 Binder、RBAC 
 
 | 接入面或维护闭环 | 核心原语 | 生产契约保证 |
 | --- | --- | --- |
-| **BI 看板与 SQL IDE** | `goose serve --pg-port 5432` + `information_schema.*` | Metabase、Apache Superset 与 DBeaver 直接读取标准 ANSI 元数据视图，零原始视图 SQL 泄露。 |
+| **BI 看板与 SQL IDE** | `goose serve --pg-port 5432` + `pg_catalog.*` 与 `information_schema.*` | Metabase、Apache Superset、DBeaver 与 `psql` 直接读取 `pg_catalog.*`（`pg_namespace`、`pg_class`、`pg_attribute`、`pg_type`）与标准 ANSI `information_schema.*` 视图，零原始视图 SQL 泄露。 |
 | **Python 交互式 Notebook** | `pygoose.connect()` + Arrow `PyCapsule`（`__arrow_c_stream__`） | 在 Marimo 与 Jupyter 中零拷贝导出至 Polars / PyArrow，本地进程内与远端 HTTP Arrow IPC 代码一致。 |
 | **受限 AI Agent** | `goose mcp --max-scan-bytes 64MiB` + `goose --agent` | 默认只读的 8 工具 MCP 服务与带类型表头输出，严格按 `system.*` 发现元数据并硬性封顶扫描字节。 |
 | **表物理健康度巡检** | `iceberg_snapshots('...')`（`goose.*` + `total-*`） | 每次提交自动维护 `goose.*` 快速水位线，并在外部引擎写入的表上平滑回退至标准 `total-*` 统计。 |
@@ -43,7 +43,7 @@ psql "host=127.0.0.1 port=5432 user=analyst dbname=curated" \
   -c "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'curated' ORDER BY 1, 2"
 ```
 
-- **ANSI 标准元数据发现**：BI 驱动通过 `information_schema.schemata`、`information_schema.tables`、`information_schema.views` 与 `information_schema.columns` 加载目录树。这组视图与 `system.*` 共用同一套 Binder 注册表，严格遵守调用方 `[auth.catalogs.*]` 角色权限，不计入外部存储 `ScanByteBudget` 账单，且绝不暴露持久化视图的底层 SQL 定义。
+- **PostgreSQL 与 ANSI 标准元数据发现**：BI 驱动通过 `pg_catalog.*`（`pg_namespace`、`pg_class`、`pg_attribute`、`pg_type`）以及 `information_schema.schemata`、`information_schema.tables`、`information_schema.views` 与 `information_schema.columns` 加载目录树。这组只读兼容视图与 `system.*` 共用同一套 Binder 注册表，严格遵守调用方 `[auth.catalogs.*]` 角色权限，不计入外部存储 `ScanByteBudget` 账单，且绝不暴露持久化视图的底层 SQL 定义。
 - **多图表跨查询快照对齐**：在 CDC 持续入湖期间，若管理层大盘要求多个图表严格对齐同一时间点，先从 `iceberg_snapshots('curated.default.regional_revenue')` 读取一次最新 `snapshot_id`，再在各图表查询中使用 `FROM curated.default.regional_revenue AT (VERSION => 48291042)` 即可。
 
 ## 2. 在 Marimo 与 Jupyter 中使用 `pygoose` 零拷贝对接 Polars
@@ -80,7 +80,7 @@ with pygoose.connect(
     result.show(max_rows=10)
 
     # 通过 Arrow PyCapsule 零拷贝导入 Polars DataFrame
-    df = pl.from_arrow(result)
+    df = result.to_polars()
     print(df.group_by("region").agg(pl.col("revenue_usd").sum()))
 ```
 

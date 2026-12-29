@@ -243,7 +243,7 @@ See [Parquet, Iceberg, CSV & JSONL](../formats/open-formats.md) for format detai
 | `read_tsv(path[, ...])` | Same options as `read_csv` (default `delimiter => '\t'`) | Scans plain, `.gz`, or `.zst` TSV files. |
 | `read_jsonl(path[, ...])` | `ignore_errors`, `filename` | Scans JSONL/NDJSON, multiline JSON objects, or JSON arrays (plain, `.gz`, `.zst`, or `'-'`). |
 | `read_avro(path[, filename => bool])` | `path` (`uri` / `location`), `filename` | Scans Apache Avro Object Container Files (`null`, `deflate`, `snappy`, `zstandard`). |
-| `read_goose(path[, table => name])` | `path`, optional `table` (or 2nd positional arg) | Scans an experimental `.goose` columnar file. |
+| `read_goose(path)` | `path` (`uri` / `location`) | Scans an experimental single-table `.goose` columnar file or glob. |
 | `read_iceberg(path[, ...])` | `path`, plus at most one selector: `snapshot_id` (`snapshot`, or 2nd positional arg), `branch`, or `tag` | Scans an Apache Iceberg v1–v3 table directory at its current head or a pinned snapshot, branch, or tag. |
 | `read_<driver>(path[, ...])` | Custom `key => 'value'` string options | Invokes a registered custom `TableSource` format plugin. |
 

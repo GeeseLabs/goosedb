@@ -84,8 +84,8 @@ catalog = "bench"
 当你需要测试真实磁盘或对象存储上的 Parquet、Iceberg、CSV、JSONL 或 `.goose` 读写性能时，可使用 `CALL load_sample` 将生成数据物化为物理表，返回 `(table_name, rows, format, bytes, status)` 汇总结果：
 
 ```sql
--- 将 SF0.1 的 TPC-H 八张表写入本地 .goose 数据库
-CALL load_sample('tpch', 0.1, location = './tpch_sf01.goose');
+-- 将 SF0.1 的 TPC-H 八张表写入本地目录
+CALL load_sample('tpch', 0.1, location = './demo_warehouse');
 
 -- 仅将指定两张表导出为本地 Parquet 文件目录
 CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'parquet', location = './out_parquet');
@@ -93,8 +93,8 @@ CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'parquet'
 -- 在本地会话内存中加载临时表（注意：无状态 goose serve 拒绝 temp = true）
 CALL load_sample('telemetry', sf = 0.05, temp = true);
 
--- 将 market 数据集以覆盖模式写入 .goose 文件
-CALL load_sample('market', 0.01, location = './market.goose', overwrite = true);
+-- 将 market 数据集以覆盖模式写入本地目录
+CALL load_sample('market', 0.01, location = './market_warehouse', overwrite = true);
 ```
 
 两个过程均支持 `key = value` 或 `key => value` 命名参数，常用选项包括 `sf`（别名 `scale_factor`）、`seed`、`tables`、`format`（`'goose'`、`'parquet'`、`'iceberg'`、`'csv'`、`'jsonl'`、`'temp'`）、`location`、`catalog`、`schema`、`prefix`、`suffix`、`overwrite` 与 `if_not_exists`。

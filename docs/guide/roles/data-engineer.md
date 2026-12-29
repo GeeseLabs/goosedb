@@ -46,16 +46,16 @@ Always coordinate retention windows with downstream read-only Flocks so active B
 
 ## 3. Materialize Hot Analytical Marts as `.goose`
 
-For frequently queried marts or dashboard tables on local NVMe or hot S3 prefixes where low-latency scans matter most, materialize a single-file `.goose` table with tuned per-column encodings:
+For frequently queried marts or dashboard tables on local NVMe or hot S3 prefixes where low-latency scans matter most, materialize a single-table `.goose` snapshot in a writable `cas` catalog (or export directly with `COPY ... TO './marts/orders_hot.goose' WITH (FORMAT GOOSE, OVERWRITE TRUE)`) using tuned per-column encodings:
 
 ```sql
-CREATE TABLE './marts/orders_hot.goose' (
+CREATE OR REPLACE TABLE lake.marts.orders_hot (
   order_id BIGINT NOT NULL ENCODING 'delta',
-  customer_id BIGINT NOT NULL ENCODING 'pfor',
+  customer_id BIGINT NOT NULL ENCODING 'for',
   order_date DATE NOT NULL,
-  region VARCHAR ENCODING 'dict',
+  region VARCHAR ENCODING 'dictionary',
   amount DECIMAL(15, 2) COMPRESSION 'zstd(3)'
-) AS
+) USING goose AS
 SELECT order_id, customer_id, order_date, region, amount
 FROM lake.silver.orders
 WHERE order_date >= DATE '2026-01-01';

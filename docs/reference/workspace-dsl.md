@@ -1,6 +1,6 @@
 ---
 title: Goosefile.toml
-description: Reference specification for Goosefile.toml workspaces — declarative catalogs (cas, iceberg_rest, directory, goose, sample, remote), tables, views, scoped auth, limits, profiles, and trust postures.
+description: Reference specification for Goosefile.toml workspaces — declarative catalogs (cas, iceberg_rest, directory, sample, remote), tables, views, scoped auth, limits, profiles, and trust postures.
 ---
 
 # `Goosefile.toml`
@@ -85,8 +85,7 @@ Storage catalogs default to `read_only = true`. Specify `read_only = false` expl
 | --- | --- | --- |
 | `"cas"` *(alias: `"iceberg"`, `"iceberg_s3"`)* | `uri`, optional `auth`, `read_only` (default `true`), `limits`, `description` | Built-in zero-ops object-store and local-directory CAS catalog storing atomic metadata under `_catalog/` (`_catalog/catalog_meta.json`, `_catalog/namespaces/`, `_catalog/tables/`, `_catalog/views/`). Supports multi-format tables (`iceberg`, `parquet`, `goose`, etc.) and Iceberg View v1 pointers using S3 conditional writes (`If-None-Match` / `If-Match`) or local lockfiles + atomic rename without an external catalog server. `type = "iceberg"` is supported as an alias. |
 | `"iceberg_rest"` | `uri`, optional `warehouse`, `prefix`, `auth`, `sigv4_region`, `sigv4_service`, `read_only`, `limits`, `description` | Apache Iceberg REST Catalog client supporting vended storage credentials (`X-Iceberg-Access-Delegation`) and AWS SigV4 signing (`s3tables`, `glue`, `execute-api`). |
-| `"directory"` *(inferred for local dirs)* | `uri`, optional `auth`, `read_only`, `limits`, `description` | Discovers Parquet, Hive-partitioned datasets, Iceberg directories, CSV/TSV, JSONL, Avro, and `.goose` files directly from a local directory or object-store prefix. Inferred automatically when `type` is omitted and `uri` is a local directory path without a `.goose` suffix. |
-| `.goose` file *(or `type = "goose"`)* | `uri = "./file.goose"`, optional `read_only`, `description` | Single-file local columnar working-set container (experimental; opens read-only by default and does not support multi-process concurrent writes). |
+| `"directory"` *(inferred for local dirs)* | `uri`, optional `auth`, `read_only`, `limits`, `description` | Discovers Parquet, Hive-partitioned datasets, Iceberg directories, CSV/TSV, JSONL, Avro, and single-table `.goose` files directly from a local directory or object-store prefix. Inferred automatically when `type` is omitted on a directory or object-store prefix (individual `.goose` files are single-table data files; bind them under `[tables.<name>]` rather than `[catalogs.<name>]`). |
 | `"sample"` | `dataset` (`"tpch"` \| `"telemetry"` \| `"market"`), optional `sf` (`0..=1000`), `seed`, `description` | Deterministic, zero-I/O in-memory benchmark and sample data generator (always read-only). |
 | `"remote"` | `endpoint`, optional `auth`, `read_only` (default `true`), `description` | Federated remote GooseDB coordinator (`http(s)://...`). Queries targeting a remote catalog route transparently to that endpoint. |
 

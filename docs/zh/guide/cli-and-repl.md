@@ -26,11 +26,11 @@ description: goose 命令行工具的子命令概览、管道与输出格式、g
 | `goose flock` | 管理本地共享 Flock 集群（`profiles`、`up`、`ls`、`status`、`down`） |
 | `goose workspace` | 管理 `Goosefile`：`init`、`check`（含 `--show` 与 `--schema`）、`diff` 与 `reload` |
 
-当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地 `.goose` 数据库、文件目录、`sample://` 或远端对象存储 URI 简写：
+当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地单表数据文件（自动绑定为 `_`）、目录 Catalog、`sample://` 或远端对象存储 URI 简写：
 
 ```sh
 goose "CALL sample_query('tpch', 6)"                                                  # 进程内执行单条 SQL
-goose app.goose "SELECT COUNT(*) FROM daily_events"                                   # 打开或创建 .goose 数据库后执行
+goose ./events.goose "SELECT COUNT(*) FROM _"                                         # 直接查询本地单表数据文件
 goose copy ./orders.parquet ./orders.jsonl --where "o_orderstatus = 'F'" --limit 100 --overwrite
 goose -C http://127.0.0.1:8080 --token "$TOKEN" "CALL sample_query('tpch', 6)"        # 提交至远程 Coordinator
 goose workspace check                                                                 # CI 离线校验 Goosefile
@@ -110,7 +110,7 @@ token_file = "prod.token"
 | **Catalog 探索** | `.catalogs`（`\l`）/ `.use <catalog[.ns]>` / `.tables [pattern]`（`\dt`） | 列出已挂载的 `Catalog`、切换默认 Catalog/Namespace（亦支持 SQL `USE <catalog>[.<ns>]`）或按通配符筛选表 |
 | **表结构与摘要** | `.schema [table]`（`\d`）/ `.describe <table>` / `.summarize <table>` | 查看表列定义或快速计算各列统计摘要 |
 | **工作区与会话** | `.workspace [show\|init\|load <file>\|save [path]\|reset]` / `.settings [key]` | 查看脱敏工作区、加载或保存 `Goosefile`、检查会话参数（用 `set k = v;` 修改） |
-| **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地 `.goose` 或远程 Coordinator；执行 SQL 文件 |
+| **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地目录 Catalog 或远程 Coordinator / Flock；执行 SQL 文件 |
 | **显示与重定向** | `.mode <fmt>` / `.maxrows <N\|off>` / `.output [path\|stdout]` / `.once <path>` | 切换输出格式、调整终端预览行数上限（默认 `40`）或将结果重定向到文件 |
 | **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.perf [on\|off\|export [--no-sql] FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 `.html`/`.gprof.jsonl`/`.svg`/`.json` 报告（`--no-sql` 脱敏） |
 | **退出** | `.quit`（`.exit`、`\q`） | 退出 REPL 会话 |
@@ -144,7 +144,7 @@ goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
 goose sql --format json --param n=10 -c 'SELECT $n AS n; SELECT $n + 1 AS next_n'
 ```
 
-显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到 `<查询 ID>.goose`，表名为 `result`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
+显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到单表列存文件 `<查询 ID>.goose`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
 
 本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID，路径禁止父目录跳转和符号链接。连接协调器（`-C`/`--connect`）时，`--input` 既支持保留的远端作业 ID/引用，也支持本地文件（自动通过 `POST /api/v1/uploads` 附带 `X-Content-SHA256` 校验上传，并在作业终态后释放）。
 

@@ -17,7 +17,7 @@ BI tools, notebooks, and AI agents share the same binder, RBAC policies, and Wei
 
 | Surface or Loop | Primitive | Production Contract |
 | --- | --- | --- |
-| **BI tools & SQL IDEs** | `goose serve --pg-port 5432` + `information_schema.*` | Metabase, Apache Superset, and DBeaver introspect catalogs via ANSI views without raw view-SQL leakage. |
+| **BI tools & SQL IDEs** | `goose serve --pg-port 5432` + `pg_catalog.*` & `information_schema.*` | Metabase, Apache Superset, DBeaver, and `psql` introspect catalogs via `pg_catalog.*` (`pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`) and ANSI `information_schema.*` views without raw view-SQL leakage. |
 | **Python notebooks** | `pygoose.connect()` + Arrow `PyCapsule` (`__arrow_c_stream__`) | Zero-copy Arrow handoff to Polars and PyArrow in Marimo and Jupyter, locally or over HTTP Arrow IPC. |
 | **Bounded AI agents** | `goose mcp --max-scan-bytes 64MiB` + `goose --agent` | Read-only 8-tool MCP server and typed CLI output discovering schemas via `system.*` under strict byte caps. |
 | **Physical health telemetry** | `iceberg_snapshots('...')` (`goose.*` + `total-*`) | Fast-path `goose.*` compaction watermarks on every commit, with standard Iceberg `total-*` stats fallback. |
@@ -42,7 +42,7 @@ psql "host=127.0.0.1 port=5432 user=analyst dbname=curated" \
   -c "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'curated' ORDER BY 1, 2"
 ```
 
-- **ANSI metadata discovery:** BI drivers populate their schema browsers from `information_schema.schemata`, `information_schema.tables`, `information_schema.views`, and `information_schema.columns`. These views share one binder registry with `system.*`, honor caller `[auth.catalogs.*]` RBAC, charge zero bytes against `ScanByteBudget`, and omit raw view SQL definitions.
+- **PostgreSQL & ANSI metadata discovery:** BI drivers populate their schema browsers from both `pg_catalog.*` (`pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`) and `information_schema.*` (`schemata`, `tables`, `views`, `columns`). These read-only compatibility views share one binder registry with `system.*`, honor caller `[auth.catalogs.*]` RBAC, charge zero bytes against `ScanByteBudget`, and omit raw view SQL definitions.
 - **Multi-chart snapshot consistency:** When a multi-tile executive dashboard requires every chart to reflect the exact same point in time during continuous CDC ingestion, read the current `snapshot_id` once from `iceberg_snapshots('curated.default.regional_revenue')` and query `FROM curated.default.regional_revenue AT (VERSION => 48291042)`.
 
 ## 2. Run Zero-Copy Interactive Notebooks With `pygoose` & Polars
@@ -79,7 +79,7 @@ with pygoose.connect(
     result.show(max_rows=10)
 
     # Zero-copy Arrow PyCapsule handoff straight into a Polars DataFrame
-    df = pl.from_arrow(result)
+    df = result.to_polars()
     print(df.group_by("region").agg(pl.col("revenue_usd").sum()))
 ```
 

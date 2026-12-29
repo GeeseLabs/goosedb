@@ -66,7 +66,7 @@ SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42
 ```sql
 CALL load_sample('tpch', sf = 0.01);
 CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'parquet', location = './out');
-CALL load_sample('tpch', 0.1, location = './demo.goose');
+CALL load_sample('tpch', 0.1, location = './demo_warehouse');
 CALL load_sample('telemetry', sf = 0.05, temp = true);
 CALL load_sample('market', 0.01, format = 'parquet', location = './market_out', overwrite = true);
 ```
@@ -83,13 +83,13 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `prefix` / `suffix` | — | `""` | Identifier prefix/suffix on leaf names |
 | `tables` | `table` | all tables | Subset (`'region, nation'` or `('region', 'nation')`) |
 | `format` | — | inferred | `'temp'`/`'memory'`, `'goose'`, `'parquet'`, `'iceberg'`, or custom format |
-| `location` | — | active default | `.goose` file, directory, or single file |
+| `location` | — | active default | Target directory (or single file when materializing one table) |
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
 GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Goosefile](../reference/workspace-dsl.md).
 
-With `if_not_exists = true`, existing relations are skipped even when they have no writable destination. The summary reports the existing storage format for rediscovered tables. Before writing the first table, GooseDB checks each overwrite destination for unrelated files and verifies the current Iceberg schema and next sequence number. For Iceberg v3, it checks that the row IDs can accommodate every generated row. GooseDB checks write access to each existing local `.goose` file it will modify, including files that will receive a new table. Each table commits separately.
+With `if_not_exists = true`, existing relations are skipped even when they have no writable destination. The summary reports the existing storage format for rediscovered tables. Before writing the first table, GooseDB checks each overwrite destination for unrelated files and verifies the current Iceberg schema and next sequence number. For Iceberg v3, it checks that the row IDs can accommodate every generated row. GooseDB checks write access to each existing local target path before writing. Each table commits separately.
 
 When you specify the active catalog and omit `schema`, the load keeps the active namespace. A load into a directory Iceberg catalog publishes both new and replaced tables to the catalog. For an existing table, an explicit `location` must resolve to the registered table directory after GooseDB appends the table name.
 

@@ -47,16 +47,16 @@ OPTIMIZE TABLE lake.silver.events WITH (ALL);
 
 ## 3. 物化 `.goose` 热分析集市
 
-针对高频查询的核心看板表或本地 NVMe 热数据层，可物化为单文件 `.goose` 表并按列定制编码与压缩：
+针对高频查询的核心看板表或本地 NVMe 热数据层，可在可写 `cas` Catalog 中物化为单表 `.goose` 快照（或使用 `COPY ... TO './marts/orders_hot.goose' WITH (FORMAT GOOSE, OVERWRITE TRUE)` 直接导出独立 `.goose` 文件），并按列定制编码与压缩：
 
 ```sql
-CREATE TABLE './marts/orders_hot.goose' (
+CREATE OR REPLACE TABLE lake.marts.orders_hot (
   order_id BIGINT NOT NULL ENCODING 'delta',
-  customer_id BIGINT NOT NULL ENCODING 'pfor',
+  customer_id BIGINT NOT NULL ENCODING 'for',
   order_date DATE NOT NULL,
-  region VARCHAR ENCODING 'dict',
+  region VARCHAR ENCODING 'dictionary',
   amount DECIMAL(15, 2) COMPRESSION 'zstd(3)'
-) AS
+) USING goose AS
 SELECT order_id, customer_id, order_date, region, amount
 FROM lake.silver.orders
 WHERE order_date >= DATE '2026-01-01';

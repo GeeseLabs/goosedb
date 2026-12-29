@@ -70,7 +70,7 @@ All dot-commands work directly at the prompt (and in piped scripts):
 | `.set [key [value]]` / `.settings [key]` / `.config export` | — | Inspect or change unified REPL settings and SQL workspace settings, or export redacted client TOML/JSON config |
 | `.mode <fmt>` / `.expanded [off\|on\|auto]` / `.maxrows <N\|off>` / `.timer [on\|off]` | `\x` / `\timing` | Quick-toggles for format, expanded cards (or trailing `\G`), row cap, or timing |
 | `.explain [on\|off]` / `.perf [on\|off\|export [--no-sql] FILE]` | — | Toggle query plans or export per-query HTML operator profiles |
-| `.connect [target\|local]` | — | Switch live between embedded `local`, a local `.goose`/directory, or an HTTP(S) coordinator |
+| `.connect [target\|local]` | — | Switch live between embedded `local` (`:memory:` or a local catalog directory) and an HTTP(S) coordinator or Flock |
 | `.read <path>` / `.output [path\|stdout]` / `.once <path>` | `\i` | Execute a SQL script or redirect results to a file |
 | `.quit` | `exit`, `quit`, `\q` | Exit the REPL |
 
