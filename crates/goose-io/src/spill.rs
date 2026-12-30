@@ -67,9 +67,8 @@ const EXCHANGE_SPILL_ASYNC_QUEUE_BYTES: usize = 32 * 1024;
 /// open-file descriptor limit is unavailable.
 const MAX_READ_CACHE_FDS: usize = 16;
 
-fn read_cache_fd_limit() -> usize {
-    goose_ir::GlobalContext::current()
-        .open_file_limit()
+fn read_cache_fd_limit_for_host(host: &goose_ir::GlobalContext) -> usize {
+    host.open_file_limit()
         .map_or(MAX_READ_CACHE_FDS, |limit| (limit / 64).clamp(16, 128))
 }
 const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
@@ -78,10 +77,13 @@ const COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const SPILL_DIR_PREFIX: &str = ".goose-spill-";
 
 struct SpillQueryDir {
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     dir: PathBuf,
     governor: Arc<SpillGovernor>,
     account: Arc<QuerySpillAccount>,
     pool: Arc<async_writer::SpillIoPool>,
+    read_cache_limit: usize,
     read_cache: Mutex<Vec<(PathBuf, PreadFile)>>,
     owner: Mutex<Option<SpillOwner>>,
     bytes_spilled: AtomicU64,
@@ -164,14 +166,34 @@ impl DiskSpillRuntime {
         Self::new_with_account(spill_root, QuerySpillAccount::anonymous())
     }
 
+    /// Creates a new isolated per-query spill runtime bound explicitly to `host` and `io`.
+    pub fn new_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        spill_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new_with_account_for_host(host, io, spill_root, QuerySpillAccount::anonymous())
+    }
+
     /// Creates a new per-query spill runtime attached to a shared [`QuerySpillAccount`]
     /// and the current host [`SpillGovernor`].
     pub fn new_with_account(
         spill_root: impl Into<PathBuf>,
         account: Arc<QuerySpillAccount>,
     ) -> Self {
-        let io = crate::IoGlobalContext::current();
-        Self::with_governor(spill_root, Arc::clone(io.spill_governor()), account)
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::new_with_account_for_host(host, io, spill_root, account)
+    }
+
+    /// Creates a new per-query spill runtime attached to `account` under explicit `host` and `io`.
+    pub fn new_with_account_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        spill_root: impl Into<PathBuf>,
+        account: Arc<QuerySpillAccount>,
+    ) -> Self {
+        let governor = Arc::clone(io.spill_governor());
+        Self::with_governor_for_host(host, io, spill_root, governor, account)
     }
 
     /// Creates a per-query spill runtime backed by an explicit [`SpillGovernor`] and
@@ -181,17 +203,36 @@ impl DiskSpillRuntime {
         governor: Arc<SpillGovernor>,
         account: Arc<QuerySpillAccount>,
     ) -> Self {
+        let host = Arc::clone(governor.host());
+        let io = crate::IoGlobalContext::of(&host);
+        Self::with_governor_for_host(host, io, spill_root, governor, account)
+    }
+
+    /// Creates a per-query spill runtime backed by an explicit `host`, `io`, [`SpillGovernor`],
+    /// and [`QuerySpillAccount`].
+    pub fn with_governor_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        spill_root: impl Into<PathBuf>,
+        governor: Arc<SpillGovernor>,
+        account: Arc<QuerySpillAccount>,
+    ) -> Self {
         crate::storage_provider::ensure_wire_chunk_compression();
-        let dir = spill_root
-            .into()
-            .join(format!("{SPILL_DIR_PREFIX}{}", crate::new_run_id()));
-        let pool = crate::IoGlobalContext::current().spill_io_pool();
+        let dir = spill_root.into().join(format!(
+            "{SPILL_DIR_PREFIX}{}",
+            crate::sink::lock::new_run_id_for_host(&host)
+        ));
+        let pool = io.spill_io_pool();
+        let read_cache_limit = read_cache_fd_limit_for_host(&host);
         Self {
             inner: Arc::new(SpillQueryDir {
+                host,
+                io,
                 dir,
                 governor,
                 account,
                 pool,
+                read_cache_limit,
                 read_cache: Mutex::default(),
                 owner: Mutex::default(),
                 bytes_spilled: AtomicU64::new(0),
@@ -213,6 +254,13 @@ impl DiskSpillRuntime {
     /// Reclaims scratch directories left by interrupted processes. Other processes can
     /// keep using the same root. Unrecognized entries and live leases stay untouched.
     pub fn reclaim_orphans(root: &Path) -> std::io::Result<()> {
+        let io = crate::object_store::ambient_io();
+        Self::reclaim_orphans_in(&io, root)
+    }
+
+    /// Reclaims scratch directories left by interrupted processes and initializes `io`'s spill
+    /// governor on `root`.
+    pub fn reclaim_orphans_in(io: &crate::IoGlobalContext, root: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             let _root_lease = match lock_spill_directory(root) {
@@ -260,9 +308,7 @@ impl DiskSpillRuntime {
         }
         #[cfg(not(unix))]
         let _ = root;
-        let _ = crate::IoGlobalContext::current()
-            .spill_governor()
-            .initialize_root(root);
+        let _ = io.spill_governor().initialize_root(root);
         Ok(())
     }
 
@@ -307,7 +353,7 @@ impl DiskSpillRuntime {
                 exn::Exn::new(IoError::internal(message))
             }
         })?;
-        let mut budget = goose_vector::ContainerMemory::current();
+        let mut budget = goose_vector::ContainerMemory::current_for_host(&self.inner.host);
         let spill_workspace = budget.as_ref().map(|b| b.spill_workspace());
         // Use compact 16 KiB synchronous per-partition buffers when constrained by a
         // container cgroup or a small (<= 8 GiB) effective memory envelope (including an active
@@ -317,9 +363,7 @@ impl DiskSpillRuntime {
         // synchronous writer in SpillWorkspace if saturated.
         const COMPACT_SPILL_BUDGET_LIMIT_BYTES: usize = 8 << 30;
         let compact_container_spill = budget.as_ref().is_some_and(|b| {
-            goose_ir::GlobalContext::current()
-                .cgroup_memory_limit_bytes()
-                .is_some()
+            self.inner.host.cgroup_memory_limit_bytes().is_some()
                 || b.effective_limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
         });
         let (mut buffer_capacity, mut max_queued_bytes) = if compact_container_spill {
@@ -379,10 +423,15 @@ impl DiskSpillRuntime {
             budget = None;
         }
         let force_lz4 = is_memory_backed;
-        let file = crate::local_io::AdmittedFile::new_spill(file)
-            .map_err(|e| crate::local_access_error(&path, e))?;
+        let file = {
+            let _entered = self.inner.host.enter();
+            crate::local_io::AdmittedFile::new_spill(file)
+                .map_err(|e| crate::local_access_error(&path, e))?
+        };
         let committed_bytes = Arc::new(AtomicU64::new(0));
         let sink = async_writer::AsyncSpillFile::new(
+            Arc::clone(&self.inner.host),
+            Arc::clone(&self.inner.io),
             Arc::clone(&self.inner.pool),
             path.clone(),
             file,
@@ -466,7 +515,10 @@ impl SpillFile {
         if let Some(reader) = lookup(&mut cache.lock()) {
             return Ok(reader);
         }
-        let reader = PreadFile::open_spill(&self.path)?;
+        let reader = {
+            let _entered = self.query_dir.host.enter();
+            PreadFile::open_spill(&self.path)?
+        };
         let evicted = {
             let mut entries = cache.lock();
             if let Some(existing) = lookup(&mut entries) {
@@ -475,7 +527,7 @@ impl SpillFile {
             let excess = entries
                 .len()
                 .saturating_add(1)
-                .saturating_sub(read_cache_fd_limit());
+                .saturating_sub(self.query_dir.read_cache_limit);
             let evicted: Vec<_> = entries.drain(..excess).collect();
             entries.push((self.path.clone(), reader.clone()));
             evicted

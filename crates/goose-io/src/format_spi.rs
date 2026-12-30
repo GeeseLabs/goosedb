@@ -356,14 +356,23 @@ impl FormatRegistry {
 
     /// Resolves a session or worker registration before consulting the host's registry.
     pub fn resolve(&self, name: &str) -> Option<Arc<dyn FormatDriver>> {
-        self.get(name)
-            .or_else(|| IoGlobalContext::current().format_registry().get(name))
+        let io = crate::object_store::ambient_io();
+        self.resolve_in(&io, name)
+    }
+
+    pub fn resolve_in(&self, io: &IoGlobalContext, name: &str) -> Option<Arc<dyn FormatDriver>> {
+        self.get(name).or_else(|| io.format_registry().get(name))
     }
 
     /// Lists recognized extensions in session-first order for directory mount discovery.
     pub fn extensions(&self) -> Vec<String> {
+        let io = crate::object_store::ambient_io();
+        self.extensions_in(&io)
+    }
+
+    pub fn extensions_in(&self, io: &IoGlobalContext) -> Vec<String> {
         let mut seen = BTreeSet::new();
-        self.candidates()
+        self.candidates_in(io)
             .iter()
             .flat_map(|driver| driver.extensions())
             .filter_map(|ext| {
@@ -373,9 +382,8 @@ impl FormatRegistry {
             .collect()
     }
 
-    fn candidates(&self) -> Vec<Arc<dyn FormatDriver>> {
+    fn candidates_in(&self, host: &IoGlobalContext) -> Vec<Arc<dyn FormatDriver>> {
         let local = self.snapshot();
-        let host = IoGlobalContext::current();
         let global = host.format_registry();
         if std::ptr::eq(self, global.as_ref()) {
             return local.into_values().collect();
@@ -402,7 +410,12 @@ pub(crate) struct FormatCandidates(Vec<Arc<dyn FormatDriver>>);
 
 impl FormatCandidates {
     pub(crate) fn new(registry: &FormatRegistry) -> Self {
-        Self(registry.candidates())
+        let io = crate::object_store::ambient_io();
+        Self::new_in(&io, registry)
+    }
+
+    pub(crate) fn new_in(io: &IoGlobalContext, registry: &FormatRegistry) -> Self {
+        Self(registry.candidates_in(io))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

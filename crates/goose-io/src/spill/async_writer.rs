@@ -48,7 +48,7 @@ pub(crate) struct SpillIoPool {
 
 impl SpillIoPool {
     pub(crate) fn new() -> Self {
-        Self::for_host(&GlobalContext::current())
+        Self::for_host(&crate::object_store::ambient_host())
     }
 
     pub(crate) fn for_host(host: &GlobalContext) -> Self {
@@ -62,7 +62,12 @@ impl SpillIoPool {
         }
     }
 
-    fn enqueue(&self, strand: Arc<FileStrand>, host: &Arc<GlobalContext>) {
+    fn enqueue(
+        &self,
+        strand: Arc<FileStrand>,
+        io: &crate::IoGlobalContext,
+        host: &Arc<GlobalContext>,
+    ) {
         let should_spawn = {
             let mut q = self.state.lock();
             q.strands.push_back(strand);
@@ -75,10 +80,14 @@ impl SpillIoPool {
         };
         if should_spawn {
             let state = Arc::clone(&self.state);
-            let _entered = host.enter();
-            drop(crate::object_store::spawn_blocking_io(move || {
-                drain_pool_worker(state);
-            }));
+            drop(crate::object_store::spawn_blocking_io_for_host(
+                io,
+                Arc::clone(host),
+                crate::object_store::io_deadline(),
+                move || {
+                    drain_pool_worker(state);
+                },
+            ));
         }
     }
 }
@@ -90,18 +99,31 @@ fn drain_pool_worker(state: Arc<Mutex<PoolQueue>>) {
             let mut q = self.0.lock();
             q.running_workers = q.running_workers.saturating_sub(1);
             let respawn = !q.strands.is_empty() && q.running_workers < q.max_workers;
-            let mut next_host = None;
+            let mut next_ctx = None;
             if respawn {
                 q.running_workers += 1;
-                next_host = q.strands.front().and_then(|strand| strand.pending_host());
+                next_ctx = q
+                    .strands
+                    .front()
+                    .and_then(|strand| strand.pending_context());
             }
             drop(q);
             if respawn {
                 let next = Arc::clone(&self.0);
-                let _entered = next_host.as_ref().map(|host| host.enter());
-                drop(crate::object_store::spawn_blocking_io(move || {
-                    drain_pool_worker(next);
-                }));
+                if let Some((host, io)) = next_ctx {
+                    drop(crate::object_store::spawn_blocking_io_for_host(
+                        &io,
+                        host,
+                        crate::object_store::io_deadline(),
+                        move || {
+                            drain_pool_worker(next);
+                        },
+                    ));
+                } else {
+                    drop(crate::object_store::spawn_blocking_io(move || {
+                        drain_pool_worker(next);
+                    }));
+                }
             }
         }
     }
@@ -124,13 +146,15 @@ fn drain_pool_worker(state: Arc<Mutex<PoolQueue>>) {
 
 struct WriteContext {
     host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     deadline: QueryDeadline,
 }
 
 impl WriteContext {
-    fn capture() -> Self {
+    fn capture(host: &Arc<GlobalContext>, io: &Arc<crate::IoGlobalContext>) -> Self {
         Self {
-            host: GlobalContext::current(),
+            host: Arc::clone(host),
+            io: Arc::clone(io),
             deadline: crate::object_store::io_deadline(),
         }
     }
@@ -191,12 +215,16 @@ impl FileStrand {
         })
     }
 
-    fn pending_host(&self) -> Option<Arc<GlobalContext>> {
+    fn pending_context(&self) -> Option<(Arc<GlobalContext>, Arc<crate::IoGlobalContext>)> {
         let st = self.inner.lock();
         st.queued
             .front()
-            .map(|chunk| Arc::clone(&chunk.ctx.host))
-            .or_else(|| st.flush_request.as_ref().map(|ctx| Arc::clone(&ctx.host)))
+            .map(|chunk| (Arc::clone(&chunk.ctx.host), Arc::clone(&chunk.ctx.io)))
+            .or_else(|| {
+                st.flush_request
+                    .as_ref()
+                    .map(|ctx| (Arc::clone(&ctx.host), Arc::clone(&ctx.io)))
+            })
     }
 
     /// Executes at most one queued write chunk (or trailing flush) for this file,
@@ -347,6 +375,8 @@ impl FileStrand {
 /// writers (`max_queued_bytes == 0`) perform zero background thread wakeups and write inline
 /// on the caller thread, preserving exact thread-local context and strict memory bounds.
 pub(crate) struct AsyncSpillFile {
+    host: Arc<GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     pool: Arc<SpillIoPool>,
     strand: Arc<FileStrand>,
     staging: Vec<u8>,
@@ -357,7 +387,13 @@ pub(crate) struct AsyncSpillFile {
 }
 
 impl AsyncSpillFile {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal async spill file constructor carrying explicit host and I/O contexts"
+    )]
     pub(crate) fn new(
+        host: Arc<GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         pool: Arc<SpillIoPool>,
         path: PathBuf,
         file: AdmittedFile,
@@ -369,6 +405,8 @@ impl AsyncSpillFile {
         let flush_threshold = flush_threshold.max(4096);
         let recycle_cap = flush_threshold;
         Self {
+            host,
+            io,
             pool,
             strand: FileStrand::new(path, file, governor, committed_bytes, recycle_cap),
             staging: Vec::with_capacity(flush_threshold),
@@ -495,7 +533,7 @@ impl AsyncSpillFile {
         reservation: SpillExtentReservation,
     ) -> exn::Result<(), IoError> {
         let chunk_len = bytes.len();
-        let ctx = WriteContext::capture();
+        let ctx = WriteContext::capture(&self.host, &self.io);
         let host = Arc::clone(&ctx.host);
         let schedule = {
             let mut st = self.strand.inner.lock();
@@ -531,7 +569,7 @@ impl AsyncSpillFile {
         };
         self.submitted_async = true;
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand), &host);
+            self.pool.enqueue(Arc::clone(&self.strand), &self.io, &host);
         }
         Ok(())
     }
@@ -589,7 +627,7 @@ impl AsyncSpillFile {
             .take()
             .expect("non-empty staging buffer must carry reservation");
         let chunk_len = self.staging.len();
-        let ctx = WriteContext::capture();
+        let ctx = WriteContext::capture(&self.host, &self.io);
         let host = Arc::clone(&ctx.host);
 
         let schedule = {
@@ -632,7 +670,7 @@ impl AsyncSpillFile {
         };
         self.submitted_async = true;
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand), &host);
+            self.pool.enqueue(Arc::clone(&self.strand), &self.io, &host);
         }
         Ok(())
     }
@@ -690,7 +728,7 @@ impl AsyncSpillFile {
         }
 
         // Async path: submit any trailing staged bytes + flush request and drain strand.
-        let ctx = WriteContext::capture();
+        let ctx = WriteContext::capture(&self.host, &self.io);
         let host = Arc::clone(&ctx.host);
         let schedule = {
             let mut st = self.strand.inner.lock();
@@ -706,7 +744,7 @@ impl AsyncSpillFile {
                     st.queued.push_back(PendingChunk {
                         bytes,
                         reservation,
-                        ctx: WriteContext::capture(),
+                        ctx: WriteContext::capture(&self.host, &self.io),
                     });
                 } else if let Some(res) = self.staging_reservation.take() {
                     res.commit(0);
@@ -725,7 +763,7 @@ impl AsyncSpillFile {
             }
         };
         if schedule {
-            self.pool.enqueue(Arc::clone(&self.strand), &host);
+            self.pool.enqueue(Arc::clone(&self.strand), &self.io, &host);
         }
 
         let mut st = self.strand.inner.lock();

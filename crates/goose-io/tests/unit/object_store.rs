@@ -1144,6 +1144,55 @@ fn run_io_rejects_nested_calls_from_inside_async_io_futures() {
     );
 }
 
+#[test]
+fn explicit_host_io_request_bypasses_ambient_context_across_polls_and_spawns() {
+    use goose_io::IoGlobalContext;
+    use goose_io::object_store::IoRequestContext;
+    use goose_io::object_store::run_io_with_request;
+    use goose_ir::GlobalContext;
+    use goose_ir::TenantTag;
+
+    let ambient = GlobalContext::isolated()
+        .env("EXPLICIT_IO_HOST", "ambient")
+        .build();
+    let _ambient_guard = ambient.enter();
+
+    let explicit = GlobalContext::isolated()
+        .env("EXPLICIT_IO_HOST", "explicit")
+        .build();
+    let explicit_io = IoGlobalContext::of(&explicit);
+    let tenant = TenantTag::new("explicit/tenant", 300).unwrap();
+    let request = IoRequestContext::for_host(Arc::clone(&explicit), Arc::clone(&explicit_io))
+        .with_tenant(tenant.clone());
+
+    let (polled_env, polled_tenant, child_env, child_tenant) =
+        run_io_with_request(request, async move {
+            tokio::task::yield_now().await;
+            let polled = IoRequestContext::for_poll().await;
+            let env_here = GlobalContext::current().env_var("EXPLICIT_IO_HOST");
+            let tenant_here = polled.tenant().clone();
+            let child = polled.spawn_io(async move {
+                tokio::task::yield_now().await;
+                (
+                    GlobalContext::current().env_var("EXPLICIT_IO_HOST"),
+                    IoRequestContext::for_poll().await.tenant().clone(),
+                )
+            });
+            let (c_env, c_tenant) = child.await.unwrap();
+            (env_here, tenant_here, c_env, c_tenant)
+        });
+    assert_eq!(polled_env.as_deref(), Some("explicit"));
+    assert_eq!(polled_tenant, tenant);
+    assert_eq!(child_env.as_deref(), Some("explicit"));
+    assert_eq!(child_tenant, tenant);
+    assert_eq!(
+        GlobalContext::current()
+            .env_var("EXPLICIT_IO_HOST")
+            .as_deref(),
+        Some("ambient")
+    );
+}
+
 mod wire_reads_tests {
     use std::sync::Arc;
 

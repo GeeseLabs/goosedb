@@ -263,6 +263,7 @@ fn extract_ordered_i128_bounds(
 
 /// Native table scan over one or more immutable single-table `.goose` v3 files.
 pub struct GooseTableSource {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
     pub(crate) name: String,
     pub(crate) keys: Vec<String>,
     pub(crate) files: Vec<GooseOpenedFile>,
@@ -759,6 +760,7 @@ impl GooseTableSource {
         }
         let col_count = schema.len();
         Ok(Self {
+            host: crate::object_store::ambient_host(),
             name: name.to_owned(),
             keys,
             files,

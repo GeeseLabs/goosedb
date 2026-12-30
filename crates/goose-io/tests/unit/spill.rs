@@ -588,3 +588,106 @@ fn disk_spill_writer_fences_quota_exceeded_without_poisoning_finish_disk() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn explicit_host_disk_spill_and_governor_bypass_ambient_context() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::DiskSpillRuntime;
+    use goose_io::IoGlobalContext;
+    use goose_io::QuerySpillAccount;
+    use goose_io::SpillCapacityPolicy;
+    use goose_io::SpillGovernor;
+    use goose_io::SpillVolumeProbe;
+    use goose_io::SpillVolumeSnapshot;
+    use goose_ir::runtime::Clock;
+
+    struct ManualClock(AtomicU64);
+    impl Clock for ManualClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    struct CountingProbe {
+        calls: AtomicU64,
+    }
+    impl SpillVolumeProbe for CountingProbe {
+        fn snapshot(
+            &self,
+            _path: &std::path::Path,
+        ) -> exn::Result<Option<SpillVolumeSnapshot>, goose_io::IoError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(SpillVolumeSnapshot {
+                device_id: 909,
+                total_bytes: 16 << 20,
+                available_bytes: 16 << 20,
+                available_inodes: Some(1024),
+                memory_backed: false,
+                shares_root: false,
+            }))
+        }
+    }
+
+    let ambient = goose_ir::GlobalContext::isolated()
+        .unix_micros(1_000_000)
+        .cgroup_memory_limit_bytes(None)
+        .build();
+    let _ambient_guard = ambient.enter();
+
+    let explicit_clock = Arc::new(ManualClock(AtomicU64::new(10_000_000_000)));
+    let explicit_host = goose_ir::GlobalContext::isolated()
+        .unix_micros(9_000_000)
+        .monotonic_clock(Arc::clone(&explicit_clock) as Arc<dyn Clock>)
+        .cgroup_memory_limit_bytes(Some(128 << 20))
+        .build();
+    let probe = Arc::new(CountingProbe {
+        calls: AtomicU64::new(0),
+    });
+    let gov = Arc::new(SpillGovernor::new_for_host(
+        Arc::clone(&explicit_host),
+        SpillCapacityPolicy::explicit(Some(8 << 20), 0)
+            .with_probe_interval(std::time::Duration::from_secs(5)),
+        Arc::clone(&probe) as Arc<dyn SpillVolumeProbe>,
+    ));
+    let explicit_io = IoGlobalContext::of(&explicit_host);
+
+    let root =
+        std::env::temp_dir().join(format!("goose_explicit_spill_{}", goose_io::new_run_id()));
+    let account = QuerySpillAccount::new("q-explicit-host", None);
+    let rt = DiskSpillRuntime::with_governor_for_host(
+        Arc::clone(&explicit_host),
+        explicit_io,
+        &root,
+        Arc::clone(&gov),
+        Arc::clone(&account),
+    );
+    // Run ID embeds explicit_host's 9s wall clock (9_000_000_000 ns = 0x218711a00), never ambient's
+    // 1s.
+    let dir_name = rt.query_dir().file_name().unwrap().to_string_lossy();
+    assert!(
+        dir_name.contains("-218711a00-"),
+        "expected explicit host timestamp in spill dir name, got {dir_name}"
+    );
+
+    let mut writer = rt.create_disk_spill_file("part").unwrap();
+    writer.write_wire_chunk(b"explicit-host-spill").unwrap();
+    let probes_after_first = probe.calls.load(Ordering::Acquire);
+    // Within the 5s interval on explicit_clock, a second reservation does not re-probe.
+    let r1 = gov.reserve(909, rt.query_dir(), &account, 64).unwrap();
+    r1.commit(0);
+    assert_eq!(probe.calls.load(Ordering::Acquire), probes_after_first);
+
+    // Advancing explicit_clock past 5s triggers a fresh probe even though ambient never moved.
+    explicit_clock.0.fetch_add(6_000_000_000, Ordering::AcqRel);
+    let r2 = gov.reserve(909, rt.query_dir(), &account, 64).unwrap();
+    r2.commit(0);
+    assert_eq!(probe.calls.load(Ordering::Acquire), probes_after_first + 1);
+
+    let reader = writer.finish_disk().unwrap();
+    assert_eq!(reader.read_wire_chunk(0).unwrap(), b"explicit-host-spill");
+    drop(reader);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&root);
+}

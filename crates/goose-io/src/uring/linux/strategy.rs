@@ -30,9 +30,8 @@ use crate::uring::linux::FileIoStrategy;
 use crate::uring::linux::LocalUring;
 use crate::uring::linux::align_down_u64;
 
-fn direct_cache_warm_budget_bytes() -> u64 {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
+fn direct_cache_warm_budget_bytes(host: &goose_ir::GlobalContext) -> u64 {
+    host.memory_capacity_bytes()
         .map_or(0, |bytes| (bytes as u64) / 4)
 }
 
@@ -44,11 +43,12 @@ fn direct_cache_warm_budget_bytes() -> u64 {
 /// promote it to buffered `io_uring` so repeated interactive queries populate
 /// the OS page cache instead of re-reading from disk on every run.
 pub(crate) fn resolve_auto_strategy(
+    host: &goose_ir::GlobalContext,
+    io: &crate::IoGlobalContext,
     fid: (u64, u64),
     file_len: u64,
     probed: FileIoStrategy,
 ) -> FileIoStrategy {
-    let io = crate::IoGlobalContext::current();
     let tracker = &io.services.rings.direct_seen;
     match probed {
         FileIoStrategy::BypassToPread => {
@@ -56,7 +56,7 @@ pub(crate) fn resolve_auto_strategy(
             FileIoStrategy::BypassToPread
         }
         FileIoStrategy::DirectUring => {
-            let budget = direct_cache_warm_budget_bytes();
+            let budget = direct_cache_warm_budget_bytes(host);
             let mut seen = tracker.lock();
             if seen.contains(fid) {
                 if file_len <= budget {
@@ -127,9 +127,17 @@ pub fn select_probe_offset(file_len: u64, hint_offset: u64) -> u64 {
 /// asynchronous kernel readahead that causes subsequent drivers probing the same file to
 /// observe a warm page and fall back to synchronous `pread`. Dropped when the scan finishes
 /// so later warm queries re-probe freshly.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScanStrategyCache {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     entries: Arc<Mutex<HashMap<(u64, u64), FileIoStrategy>>>,
+}
+
+impl Default for ScanStrategyCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub(crate) fn probe_file_strategy(
@@ -164,7 +172,16 @@ pub(crate) fn probe_file_strategy(
 
 impl ScanStrategyCache {
     pub fn new() -> Self {
-        Self::default()
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::for_host(host, io)
+    }
+
+    pub fn for_host(host: Arc<goose_ir::GlobalContext>, io: Arc<crate::IoGlobalContext>) -> Self {
+        Self {
+            host,
+            io,
+            entries: Arc::default(),
+        }
     }
 
     pub(crate) fn probe_file_is_uring(&self, file: &PreadFile) -> bool {
@@ -216,7 +233,7 @@ impl ScanStrategyCache {
             let mut entries = self.entries.lock();
             let final_strategy = *entries
                 .entry(fid)
-                .or_insert_with(|| resolve_auto_strategy(fid, len, strategy));
+                .or_insert_with(|| resolve_auto_strategy(&self.host, &self.io, fid, len, strategy));
             return (final_strategy, true);
         }
         (strategy, false)
@@ -256,7 +273,7 @@ impl LocalUring {
             let file_len = parquet::file::reader::Length::len(file);
             let (raw, cacheable) = probe_file_strategy(file, first_offset, probe_page_cold);
             let resolved = if cacheable {
-                resolve_auto_strategy(fid, file_len, raw)
+                resolve_auto_strategy(&self.host, &self.io, fid, file_len, raw)
             } else {
                 raw
             };

@@ -282,6 +282,7 @@ impl GooseFile {
             reader: self.reader.clone(),
         };
         GooseTableSource {
+            host: crate::object_store::ambient_host(),
             name: name.into(),
             keys: vec![self.location.clone()],
             files: vec![opened],

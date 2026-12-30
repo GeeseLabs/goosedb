@@ -36,7 +36,7 @@ use crate::uring::LocalIoMode;
 use crate::uring::PooledUring;
 use crate::uring::ScanStrategyCache;
 use crate::uring::UringBatchHandle;
-use crate::uring::uring_unavailable;
+use crate::uring::uring_unavailable_in;
 
 /// Number of large files a scan probes for cold pages before choosing `io_uring` reads.
 pub(crate) const LOCAL_URING_PROBED_FILES: usize = 4;
@@ -59,16 +59,26 @@ impl LocalUringDriver {
         files: impl IntoIterator<Item = &'a PreadFile>,
         num_drivers: usize,
     ) -> Vec<Self> {
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::acquire_for_files_for_host(host, io, files, num_drivers)
+    }
+
+    pub fn acquire_for_files_for_host<'a>(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        files: impl IntoIterator<Item = &'a PreadFile>,
+        num_drivers: usize,
+    ) -> Vec<Self> {
         if num_drivers == 0 {
             return Vec::new();
         }
-        let mode = LocalIoMode::from_env();
+        let mode = LocalIoMode::for_host(&host);
         let mut files = files.into_iter().peekable();
-        if mode == LocalIoMode::Pread || files.peek().is_none() || uring_unavailable() {
+        if mode == LocalIoMode::Pread || files.peek().is_none() || uring_unavailable_in(&io) {
             return Vec::new();
         }
         let shared_cache = if mode == LocalIoMode::Auto {
-            let cache = ScanStrategyCache::new();
+            let cache = ScanStrategyCache::for_host(Arc::clone(&host), Arc::clone(&io));
             // Probing each file once for the whole scan keeps a later driver from seeing the
             // readahead an earlier `preadv2(RWF_NOWAIT)` probe started.
             let has_cold_large_file = files
@@ -84,8 +94,12 @@ impl LocalUringDriver {
         };
         let mut drivers = Vec::with_capacity(num_drivers);
         for _ in 0..num_drivers {
-            let Some(ring) = PooledUring::acquire_with_mode_and_cache(mode, shared_cache.clone())
-            else {
+            let Some(ring) = PooledUring::acquire_for_host(
+                Arc::clone(&host),
+                Arc::clone(&io),
+                mode,
+                shared_cache.clone(),
+            ) else {
                 break;
             };
             drivers.push(Self {

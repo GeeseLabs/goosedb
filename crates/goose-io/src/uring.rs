@@ -44,8 +44,8 @@ pub enum LocalIoMode {
 }
 
 impl LocalIoMode {
-    pub(crate) fn from_env() -> Self {
-        match goose_ir::GlobalContext::current().env_var("GOOSE_LOCAL_IO") {
+    pub(crate) fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        match host.env_var("GOOSE_LOCAL_IO") {
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "" | "auto" => Self::Auto,
                 "uring_direct" | "direct" => Self::UringDirect,
@@ -166,6 +166,8 @@ mod stub;
 pub use imp::PooledUring;
 pub use imp::ScanStrategyCache;
 pub use imp::UringBatchHandle;
+#[cfg(feature = "test-utils")]
 pub use imp::uring_unavailable;
+pub use imp::uring_unavailable_in;
 #[cfg(not(target_os = "linux"))]
 use stub as imp;

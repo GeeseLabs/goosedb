@@ -31,31 +31,36 @@ use std::task::Poll;
 use std::task::Waker;
 
 use asyncband::event::ManualResetEvent;
+use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
 use crate::IoError;
 use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;
 use crate::object_store::BoxFuture;
+use crate::object_store::IoRequestContext;
 use crate::object_store::JoinAllResults;
-use crate::object_store::io_deadline;
 use crate::object_store::query_read;
-use crate::object_store::query_scan;
-use crate::object_store::spawn_io;
 
 const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;
 
 pub(crate) fn metadata_decode_threads(work_hint: usize) -> usize {
-    goose_ir::GlobalContext::current()
-        .available_parallelism()
+    metadata_decode_threads_for_host(&crate::object_store::ambient_host(), work_hint)
+}
+
+pub(crate) fn metadata_decode_threads_for_host(host: &GlobalContext, work_hint: usize) -> usize {
+    host.available_parallelism()
         .clamp(1, MAX_DECODE_WORKERS)
         .min(work_hint.max(1))
 }
 
 pub(crate) fn local_metadata_threads(work_hint: usize) -> usize {
-    goose_ir::GlobalContext::current()
-        .available_parallelism()
+    local_metadata_threads_for_host(&crate::object_store::ambient_host(), work_hint)
+}
+
+pub(crate) fn local_metadata_threads_for_host(host: &GlobalContext, work_hint: usize) -> usize {
+    host.available_parallelism()
         .clamp(1, MAX_LOCAL_METADATA_WORKERS)
         .min(work_hint.max(1))
 }
@@ -118,6 +123,35 @@ where
         + 'static,
     DecodeFn: Fn(&Item, Raw) -> exn::Result<Out, IoError> + Sync,
 {
+    run_interleaved_fetch_decode_with_request(
+        IoRequestContext::capture(),
+        ctx,
+        items,
+        io_concurrency,
+        fetch,
+        decode,
+    )
+}
+
+fn run_interleaved_fetch_decode_with_request<Ctx, Item, Raw, Out, FetchFn, DecodeFn>(
+    request: IoRequestContext,
+    ctx: Ctx,
+    items: Vec<Item>,
+    io_concurrency: usize,
+    fetch: FetchFn,
+    decode: DecodeFn,
+) -> exn::Result<Vec<Out>, IoError>
+where
+    Ctx: Send + Sync + 'static,
+    Item: Send + Sync + 'static,
+    Raw: Send + 'static,
+    Out: Send,
+    FetchFn: for<'a> Fn(&'a Ctx, &'a Item) -> BoxFuture<'a, exn::Result<Raw, IoError>>
+        + Send
+        + Sync
+        + 'static,
+    DecodeFn: Fn(&Item, Raw) -> exn::Result<Out, IoError> + Sync,
+{
     let total = items.len();
     if total == 0 {
         return Ok(Vec::new());
@@ -125,6 +159,7 @@ where
     let jobs: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
     let results: Mutex<Vec<Option<Out>>> = Mutex::new((0..total).map(|_| None).collect());
     run_staged_pipeline_inner(
+        request,
         ctx,
         jobs,
         Vec::new(),
@@ -267,6 +302,7 @@ where
 {
     let total_initial = initial_high.len() + initial_low.len();
     run_staged_pipeline_inner(
+        IoRequestContext::capture(),
         ctx,
         initial_high,
         initial_low,
@@ -277,7 +313,12 @@ where
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal staged metadata pipeline worker taking explicit request and callbacks"
+)]
 fn run_staged_pipeline_inner<Ctx, Job, Raw, FetchFn, DecodeFn>(
+    request: IoRequestContext,
     ctx: Ctx,
     initial_high: Vec<Job>,
     initial_low: Vec<Job>,
@@ -300,11 +341,12 @@ where
     if total_initial == 0 {
         return Ok(());
     }
+    let (host, _) = request.resolved_host_and_io();
     let io_workers = io_concurrency.max(1);
     let cpu_workers = if io_workers == 1 {
         1
     } else {
-        metadata_decode_threads(cpu_hint)
+        metadata_decode_threads_for_host(&host, cpu_hint)
     };
     let max_buffered = io_workers.clamp(8, 128);
 
@@ -314,14 +356,15 @@ where
     let shared_err = Arc::new(SharedError::new());
     let (tx, rx) = bounded_io_channel::<exn::Result<(Job, Raw), IoError>>(max_buffered);
 
-    let scan_budget = query_scan();
-    let deadline = io_deadline();
+    let scan_budget = request.budget.clone();
+    let deadline = request.deadline;
+    let request = Arc::new(request);
     let producer = {
         let ctx = Arc::clone(&ctx);
         let fetch = Arc::clone(&fetch);
         let staged_queue = Arc::clone(&staged_queue);
         let shared_err = Arc::clone(&shared_err);
-        spawn_io(async move {
+        request.spawn_io(async move {
             let run = query_read(&scan_budget, deadline, async {
                 let worker = || {
                     let ctx = Arc::clone(&ctx);
@@ -453,11 +496,10 @@ where
     if cpu_workers <= 1 {
         run_consumer(rx);
     } else {
-        let host = goose_ir::GlobalContext::current();
         std::thread::scope(|scope| {
             for _ in 0..cpu_workers.saturating_sub(1) {
                 let rx_worker = rx.clone();
-                let host = host.clone();
+                let host = Arc::clone(&host);
                 let run_ref = &run_consumer;
                 scope.spawn(move || {
                     let _host = host.enter();

@@ -148,6 +148,7 @@ struct GovernorState {
 /// Host-wide local spill capacity governor enforcing per-device reserve floors,
 /// per-query spill quotas, two-phase extent reservations, and failed-unlink reconciliation.
 pub struct SpillGovernor {
+    host: Arc<GlobalContext>,
     policy: SpillCapacityPolicy,
     probe: Arc<dyn SpillVolumeProbe>,
     state: Mutex<GovernorState>,
@@ -166,7 +167,24 @@ impl Default for SpillGovernor {
 
 impl SpillGovernor {
     pub fn new(policy: SpillCapacityPolicy, probe: Arc<dyn SpillVolumeProbe>) -> Self {
+        Self::new_for_host(crate::object_store::ambient_host(), policy, probe)
+    }
+
+    pub fn for_host(host: Arc<GlobalContext>) -> Self {
+        Self::new_for_host(
+            host,
+            SpillCapacityPolicy::default(),
+            Arc::new(OsVolumeProbe),
+        )
+    }
+
+    pub fn new_for_host(
+        host: Arc<GlobalContext>,
+        policy: SpillCapacityPolicy,
+        probe: Arc<dyn SpillVolumeProbe>,
+    ) -> Self {
         Self {
+            host,
             policy,
             probe,
             query_quota: None,
@@ -181,6 +199,15 @@ impl SpillGovernor {
             #[cfg(feature = "test-utils")]
             fault_hook: Mutex::new(None),
         }
+    }
+
+    pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
+        self.host = host;
+        self
+    }
+
+    pub fn host(&self) -> &Arc<GlobalContext> {
+        &self.host
     }
 
     pub fn with_policy(policy: SpillCapacityPolicy) -> Self {
@@ -359,7 +386,7 @@ impl SpillGovernor {
             .baseline_available
             .get_or_insert(snap.available_bytes);
         ledger.last_volume = Some(snap);
-        ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
+        ledger.last_probe_ns = Some(self.host.monotonic_ns());
         ledger.committed_since_probe = 0;
         (
             snap.shares_root && state.warned_root_devices.insert(snap.device_id),
@@ -495,9 +522,7 @@ impl SpillGovernor {
                         (Some(snap), Some(at_ns)) => {
                             let interval_ns = u64::try_from(self.policy.probe_interval.as_nanos())
                                 .unwrap_or(u64::MAX);
-                            let elapsed_ns = GlobalContext::current()
-                                .monotonic_ns()
-                                .saturating_sub(at_ns);
+                            let elapsed_ns = self.host.monotonic_ns().saturating_sub(at_ns);
                             let stale = interval_ns == 0 || elapsed_ns >= interval_ns;
                             if stale {
                                 true
@@ -548,7 +573,7 @@ impl SpillGovernor {
                         .baseline_available
                         .get_or_insert(snap.available_bytes);
                     ledger.last_volume = Some(snap);
-                    ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
+                    ledger.last_probe_ns = Some(self.host.monotonic_ns());
                     ledger.committed_since_probe = 0;
                 }
 
@@ -1127,7 +1152,7 @@ impl SpillGovernor {
                 .baseline_available
                 .get_or_insert(snap.available_bytes);
             ledger.last_volume = Some(snap);
-            ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
+            ledger.last_probe_ns = Some(self.host.monotonic_ns());
             if ledger.commit_seq == pre_probe_commit_seq {
                 ledger.committed_since_probe = 0;
             }

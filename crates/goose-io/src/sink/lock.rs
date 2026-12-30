@@ -49,8 +49,12 @@ pub(crate) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
+    new_run_id_for_host(&crate::object_store::ambient_host())
+}
+
+pub fn new_run_id_for_host(host: &goose_ir::GlobalContext) -> String {
     let seq = goose_ir::GlobalContext::next_opaque_id();
-    let nanos = goose_ir::GlobalContext::current()
+    let nanos = host
         .now_system_time()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -153,6 +157,15 @@ pub(crate) fn lock_dataset_target(
     config: &SinkConfig,
     outcomes: &[crate::sink::DriverSinkOutcome],
 ) -> exn::Result<SinkTargetLock, IoError> {
+    let io = crate::object_store::ambient_io();
+    lock_dataset_target_in(&io, config, outcomes)
+}
+
+pub(crate) fn lock_dataset_target_in(
+    io: &crate::IoGlobalContext,
+    config: &SinkConfig,
+    outcomes: &[crate::sink::DriverSinkOutcome],
+) -> exn::Result<SinkTargetLock, IoError> {
     let guard = lock_sink_target(&config.target_path)?;
     config.validate_dataset_target(&config.target_location())?;
     if config.write_mode == SinkWriteMode::Overwrite
@@ -160,7 +173,6 @@ pub(crate) fn lock_dataset_target(
         && !config.is_single_file_target()
     {
         let current = directory_inventory(&config.target_path)?;
-        let io = crate::IoGlobalContext::current();
         let baselines = io.services.baselines.lock();
         for outcome in outcomes {
             if let Some(baseline) = baselines.get(&outcome.staging_dir)
@@ -331,16 +343,25 @@ pub(crate) fn raw_staging_dir_for_location(target_location: &str, run_id: &str) 
 /// Computes a sibling staging directory path on the same filesystem as `target_path`
 /// so atomic renames never cross mount points and never pollute `target_path` on error.
 pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
+    let (host, io) = crate::object_store::ambient_host_and_io();
+    staging_dir_for_in(&host, &io, target_path, run_id)
+}
+
+pub fn staging_dir_for_in(
+    host: &goose_ir::GlobalContext,
+    io: &crate::IoGlobalContext,
+    target_path: &Path,
+    run_id: &str,
+) -> PathBuf {
     let location = target_path.to_string_lossy();
     let stage = raw_staging_dir_for_location(&location, run_id);
     // The coordinator allocates the stage before starting the input pipeline.
     // Drivers may open later, after a blocking aggregate has read the entire table.
     if !is_remote_uri(&location)
-        && let Ok(target) = crate::absolute_local_path(&location)
+        && let Ok(target) = crate::glob_hive::absolute_local_path_for_host(host, &location)
     {
         let version = directory_inventory(&target).map_err(|e| (*e).clone());
-        crate::IoGlobalContext::current()
-            .services
+        io.services
             .baselines
             .lock()
             .entry(stage.clone())
@@ -396,11 +417,12 @@ fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
 
 /// Best-effort cleanup of a temporary staging directory.
 pub fn cleanup_staging_dir(staging_dir: &Path) {
-    crate::IoGlobalContext::current()
-        .services
-        .baselines
-        .lock()
-        .remove(staging_dir);
+    let io = crate::object_store::ambient_io();
+    cleanup_staging_dir_in(&io, staging_dir);
+}
+
+pub fn cleanup_staging_dir_in(io: &crate::IoGlobalContext, staging_dir: &Path) {
+    io.services.baselines.lock().remove(staging_dir);
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(staging_dir);
     }

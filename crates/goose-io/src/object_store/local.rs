@@ -35,7 +35,6 @@ use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
 use crate::object_store::prepare_coalesced_requests;
 use crate::object_store::reassemble_span_into_outputs;
-use crate::object_store::spawn_blocking_at;
 use crate::object_store::verify_pinned_metadata;
 use crate::object_store::verify_pinned_ranges;
 
@@ -249,12 +248,18 @@ impl ObjectStore for LocalFileStore {
             let pread = self.open_pread(&path)?;
             let t0 = fastant::Instant::now();
             let request = IoRequestContext::for_poll().await;
+            let (host, io) = request.resolved_host_and_io();
             let pread = pread.with_tenant(request.tenant.clone());
-            let data = spawn_blocking_at(request.deadline, move || {
-                pread
-                    .read_column_chunk(start, len)
-                    .map(|slice| slice.data().clone())
-            })
+            let data = crate::object_store::spawn_blocking_io_for_host(
+                &io,
+                host,
+                request.deadline,
+                move || {
+                    pread
+                        .read_column_chunk(start, len)
+                        .map(|slice| slice.data().clone())
+                },
+            )
             .await
             .map_err(|e| IoError::transport(e.to_string()))??;
             self.metrics
@@ -298,22 +303,28 @@ impl ObjectStore for LocalFileStore {
             let count = ranges.len();
             let t0 = fastant::Instant::now();
             let request = IoRequestContext::for_poll().await;
+            let (host, io) = request.resolved_host_and_io();
             let reader = pread.clone().with_tenant(request.tenant.clone());
-            let result = spawn_blocking_at(request.deadline, move || -> exn::Result<_, IoError> {
-                let mut stripes = vec![Vec::new(); plan.spans.len()];
-                let mut transferred = 0;
-                let requests = plan.requests.len();
-                for (span, _, start, len) in plan.requests {
-                    let bytes = reader.read_column_chunk(start, len)?.data().clone();
-                    stripes[span].push((start, bytes));
-                    transferred += len as u64;
-                }
-                let mut outputs = vec![Bytes::new(); count];
-                for (span, stripes) in plan.spans.iter().zip(&stripes) {
-                    reassemble_span_into_outputs(span, stripes, &mut outputs)?;
-                }
-                Ok((outputs, transferred, requests))
-            })
+            let result = crate::object_store::spawn_blocking_io_for_host(
+                &io,
+                host,
+                request.deadline,
+                move || -> exn::Result<_, IoError> {
+                    let mut stripes = vec![Vec::new(); plan.spans.len()];
+                    let mut transferred = 0;
+                    let requests = plan.requests.len();
+                    for (span, _, start, len) in plan.requests {
+                        let bytes = reader.read_column_chunk(start, len)?.data().clone();
+                        stripes[span].push((start, bytes));
+                        transferred += len as u64;
+                    }
+                    let mut outputs = vec![Bytes::new(); count];
+                    for (span, stripes) in plan.spans.iter().zip(&stripes) {
+                        reassemble_span_into_outputs(span, stripes, &mut outputs)?;
+                    }
+                    Ok((outputs, transferred, requests))
+                },
+            )
             .await
             .map_err(|e| IoError::transport(e.to_string()))?;
             let elapsed_ns = t0.elapsed().as_nanos() as u64;

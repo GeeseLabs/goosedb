@@ -28,6 +28,13 @@ impl ScanStrategyCache {
         Self
     }
 
+    pub fn for_host(
+        _host: std::sync::Arc<goose_ir::GlobalContext>,
+        _io: std::sync::Arc<crate::IoGlobalContext>,
+    ) -> Self {
+        Self
+    }
+
     pub(crate) fn probe_file_is_uring(&self, _file: &PreadFile) -> bool {
         false
     }
@@ -37,12 +44,27 @@ pub struct UringBatchHandle;
 pub struct PooledUring;
 
 /// `io_uring` is Linux-only, so local scans always read through `PreadFile`.
+#[cfg(feature = "test-utils")]
 pub fn uring_unavailable() -> bool {
     true
 }
 
+pub fn uring_unavailable_in(_io: &crate::IoGlobalContext) -> bool {
+    true
+}
+
 impl PooledUring {
+    #[cfg(feature = "test-utils")]
     pub fn acquire_with_mode_and_cache(
+        _mode: LocalIoMode,
+        _shared_strategy_cache: Option<ScanStrategyCache>,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub fn acquire_for_host(
+        _host: std::sync::Arc<goose_ir::GlobalContext>,
+        _io: std::sync::Arc<crate::IoGlobalContext>,
         _mode: LocalIoMode,
         _shared_strategy_cache: Option<ScanStrategyCache>,
     ) -> Option<Self> {

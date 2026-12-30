@@ -261,11 +261,19 @@ pub(crate) fn shared_iceberg_write_layout(
     key: Option<IcebergLayoutKey>,
     resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,
 ) -> exn::Result<IcebergWriteLayout, IoError> {
+    let io = crate::object_store::ambient_io();
+    shared_iceberg_write_layout_in(&io, key, resolve)
+}
+
+pub(crate) fn shared_iceberg_write_layout_in(
+    io: &crate::IoGlobalContext,
+    key: Option<IcebergLayoutKey>,
+    resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,
+) -> exn::Result<IcebergWriteLayout, IoError> {
     let Some(key) = key.filter(|key| !key.run_id.is_empty()) else {
         return resolve();
     };
     let slot = {
-        let io = crate::IoGlobalContext::current();
         let mut layouts = io.layouts.lock();
         match layouts.iter().find(|(candidate, _)| *candidate == key) {
             Some((_, slot)) => Arc::clone(slot),
