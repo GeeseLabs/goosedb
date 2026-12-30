@@ -780,13 +780,23 @@ impl Session {
         if name.is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Table name must not be empty"));
         }
-        let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
-        let _tenant = ctx.tenant().enter();
+        let (tenant, check) = {
+            let ctx = self.ctx.lock();
+            (ctx.tenant().clone(), ctx.memory_table_budget(name))
+        };
+        let _tenant = tenant.enter();
         // SAFETY: The caller guarantees the stream contract and transfers ownership.
-        let registered = unsafe { ctx.register_arrow_c_stream(name, &mut stream) };
+        let (schema, batches) =
+            unsafe { goose_io::arrow_ffi::import_arrow_stream_checked(&mut stream, check) }
+                .map_err(DataFrameError::from_io)?;
+
+        // Callbacks may have changed the session catalog while producing batches.
+        let mut ctx = self.ctx.lock();
+        ctx.check_memory_table_size(name, &batches)?;
+        ctx.register_memory(name, schema, batches);
         self.table_budget.publish(&ctx);
-        registered
+        Ok(())
     }
 
     /// Returns the memory-table budget published when the session catalog last changed.

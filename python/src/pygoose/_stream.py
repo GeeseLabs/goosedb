@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from struct import iter_unpack
-from sys import byteorder
+from sys import byteorder, maxsize
 from threading import Lock
 from typing import Iterator, TextIO
 from unicodedata import combining, east_asian_width
@@ -557,6 +557,8 @@ class QueryResult:
             return []
         if size < 0:
             raise ValueError("size must be non-negative")
+        if size > maxsize:
+            raise ValueError("size exceeds sys.maxsize")
         if self._cursor is None:
             self._cursor = self._start_rows()
         return list(islice(self._cursor, size))

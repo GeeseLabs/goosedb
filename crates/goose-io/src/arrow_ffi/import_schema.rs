@@ -309,7 +309,9 @@ pub(super) fn column_kind(
     Ok(kind)
 }
 
-pub(super) fn import_arrow_schema_internal(
+/// # Safety
+/// The schema tree must meet the requirements of [`import_arrow_schema`].
+pub(super) unsafe fn import_arrow_schema_internal(
     schema: &ArrowSchema,
     named_parameters: bool,
 ) -> exn::Result<(Schema, Vec<ImportedColKind>), IoError> {
@@ -386,6 +388,13 @@ pub(super) fn import_arrow_schema_internal(
 }
 
 /// Imports an Apache Arrow C [`ArrowSchema`] (`+s` struct) into a Goose [`Schema`].
-pub fn import_arrow_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
-    Ok(import_arrow_schema_internal(schema, false)?.0)
+///
+/// # Safety
+/// Throughout the call, each non-null child or dictionary must point to a live schema
+/// satisfying this same contract. Non-null child arrays must cover `n_children` pointers,
+/// names and formats must be NUL-terminated, and metadata must be readable through its
+/// declared key/value pairs or the first negative length.
+pub unsafe fn import_arrow_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
+    // SAFETY: The caller guarantees the schema tree remains readable.
+    Ok(unsafe { import_arrow_schema_internal(schema, false)? }.0)
 }

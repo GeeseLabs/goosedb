@@ -545,7 +545,8 @@ pub unsafe fn import_arrow_batch(
     schema: &ArrowSchema,
     array: &ArrowArray,
 ) -> exn::Result<RowVector, IoError> {
-    let (goose_schema, kinds) = import_arrow_schema_internal(schema, false)?;
+    // SAFETY: The caller guarantees readable descriptors and schema storage.
+    let (goose_schema, kinds) = unsafe { import_arrow_schema_internal(schema, false)? };
     // SAFETY: Caller guarantees `array` conforms to `schema`.
     unsafe { import_arrow_array_with_schema(&goose_schema, &kinds, array) }
 }
@@ -566,7 +567,7 @@ pub unsafe fn import_arrow_parameter_row(
     row: &ArrowArray,
 ) -> exn::Result<RowVector, IoError> {
     if row.length != 1
-        || row.null_count != 0
+        || !matches!(row.null_count, -1 | 0)
         || row.n_buffers != 1
         || !row.dictionary.is_null()
         || !schema.dictionary.is_null()
@@ -575,13 +576,20 @@ pub unsafe fn import_arrow_parameter_row(
             "Expected one non-null Arrow parameter struct row"
         ));
     }
-    let (schema, kinds) = import_arrow_schema_internal(schema, true)?;
+    // SAFETY: The parameter schema and all its children are borrowed for this call.
+    let (schema, kinds) = unsafe { import_arrow_schema_internal(schema, true)? };
     let offset = usize::try_from(row.offset)
         .ok()
         .filter(|i| *i < isize::MAX as usize)
         .ok_or_else(|| IoError::invalid_sql("Invalid Arrow parameter offset"))?;
     // SAFETY: The caller supplies the buffer slots and the validity bitmap for this row.
     let validity = unsafe { read_buffer_ptr(row, 0)? };
+    if validity.is_null() && row.null_count == -1 {
+        exn::bail!(IoError::invalid_sql(
+            "Missing Arrow parameter validity bitmap"
+        ));
+    }
+    // SAFETY: The bitmap covers the sliced row at `offset`.
     if !validity.is_null() && !unsafe { arrow_bit_is_set(validity.cast(), offset) } {
         exn::bail!(IoError::invalid_sql("Arrow parameter struct row is null"));
     }
@@ -754,7 +762,8 @@ pub unsafe fn import_arrow_stream_checked(
             read_last_err(&mut owned, rc)
         )));
     }
-    let (mut schema, kinds) = import_arrow_schema_internal(&c_schema, false)?;
+    // SAFETY: The successful callback transferred a live schema tree to us.
+    let (mut schema, kinds) = unsafe { import_arrow_schema_internal(&c_schema, false)? };
     drop(c_schema);
 
     let mut batches: Vec<RowVector> = Vec::new();

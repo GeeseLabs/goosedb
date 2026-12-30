@@ -24,7 +24,7 @@ import os as _os
 import re as _re
 import sys as _sys
 from contextlib import contextmanager as _contextmanager
-from threading import Condition as _Condition, RLock as _RLock
+from threading import Condition as _Condition, RLock as _RLock, get_ident as _get_ident
 from typing import TYPE_CHECKING, Callable as _Callable
 
 from . import dbapi
@@ -176,7 +176,8 @@ class _Handle:
         self._close_native = close
         self._cancel_native = cancel
         self._condition = _Condition()
-        self._calls = 0
+        self._calls = []
+        self._deferred_close = None
 
     @_contextmanager
     def _borrow(self):
@@ -184,13 +185,17 @@ class _Handle:
             if not self._handle:
                 raise GooseError(f"Goose {type(self).__name__.lower()} is closed")
             handle = self._handle
-            self._calls += 1
+            thread = _get_ident()
+            self._calls.append(thread)
         try:
             yield handle
         finally:
             with self._condition:
-                self._calls -= 1
+                self._calls.remove(thread)
+                deferred = self._deferred_close if not self._calls else None
                 self._condition.notify_all()
+            if deferred is not None:
+                self._finish_close(handle, deferred)
 
     def __enter__(self):
         with self._borrow():
@@ -215,10 +220,18 @@ class _Handle:
             handle, self._handle = self._handle, None
             if not handle:
                 return False
+            if _get_ident() in self._calls:
+                # An Arrow callback cannot wait for its own native call to return.
+                self._deferred_close = cancel
+                return True
             while self._calls:
                 if self._cancel_native is not None:
                     self._cancel_native(handle)
                 self._condition.wait(timeout=0.02 if self._cancel_native else None)
+        self._finish_close(handle, cancel)
+        return True
+
+    def _finish_close(self, handle, cancel):
         # Returning an Arrow stream ends the handle borrow. The query can still
         # be running, including one that started during the last borrow.
         try:
@@ -227,7 +240,6 @@ class _Handle:
             self._close_native(handle)
         finally:
             self._on_closed(cancel=cancel)
-        return True
 
 
 def _timeout_ms(timeout: float | int | None) -> int | None:

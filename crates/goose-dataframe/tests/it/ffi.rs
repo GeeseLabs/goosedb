@@ -538,6 +538,35 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
 
         let plain_ptr = goose_session_last_error(session);
         let json_ptr = goose_session_last_error_json(session);
+        assert!(goose_last_error_json().is_null());
+        assert_eq!(goose_session_cancel(ptr::null_mut()), -1);
+        assert!(!goose_last_error_json().is_null());
+        // Another thread overwriting and reading this session's diagnostic must not free
+        // or clobber pointers already published on the current thread.
+        let session_addr = session as usize;
+        std::thread::spawn(move || {
+            let session = session_addr as *mut GooseSession;
+            let mut other_stream = std::mem::MaybeUninit::<ArrowArrayStream>::uninit();
+            let rc = goose_session_query_arrow_stream(
+                session,
+                c"SELECT * FROM other_missing_table".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                other_stream.as_mut_ptr(),
+            );
+            assert_ne!(rc, 0);
+            let other_plain = CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap();
+            let other_json = CStr::from_ptr(goose_session_last_error_json(session))
+                .to_str()
+                .unwrap();
+            assert!(other_plain.contains("other_missing_table"));
+            assert!(other_json.contains("other_missing_table"));
+        })
+        .join()
+        .unwrap();
+        // Both null-handle failures and concurrent threads must leave this thread's pointers valid.
         assert!(!plain_ptr.is_null());
         assert!(!json_ptr.is_null());
         let plain = CStr::from_ptr(plain_ptr).to_str().unwrap();
@@ -1502,6 +1531,11 @@ fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
             extra: [0, 0],
         };
         let mut out = ArrowArrayStream::empty();
+        // The explicit binding shadows a session table for this statement only.
+        (*session)
+            .session_for_test()
+            .register("bound_nums", [b1.clone()])
+            .unwrap();
         let rc = goose_session_query_arrow_stream_with_options(
             session,
             c"SELECT SUM(x) + $k AS total FROM bound_nums UNION ALL SELECT COUNT(*) FROM empty_nums"
@@ -1523,6 +1557,14 @@ fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
             .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r).remove(0)))
             .collect();
         assert_eq!(rows, vec![ScalarValue::Int64(42), ScalarValue::Int64(0)]);
+
+        assert_eq!(
+            query(session, c"SELECT x FROM bound_nums".as_ptr(), &mut out).0,
+            0
+        );
+        let (_, restored) = goose_io::import_arrow_stream(&mut out).unwrap();
+        assert_eq!(restored.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+        assert_eq!(restored[0].get_row(0), [ScalarValue::Int64(10)]);
 
         // Non-zero tail in ExtendedQueryOptions is rejected.
         let bad_ext = ExtendedQueryOptions {

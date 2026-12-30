@@ -97,7 +97,13 @@ fn parent_validity_widens_batch_nullability() {
     array.null_count = 1;
     // SAFETY: The replacement parent bitmap and exported children live through import.
     let imported = unsafe { import_arrow_batch(&schema, &array) }.unwrap();
-    assert!(!import_arrow_schema(&schema).unwrap().field(0).nullable);
+    // SAFETY: The exported schema still owns its entire tree.
+    assert!(
+        !unsafe { import_arrow_schema(&schema) }
+            .unwrap()
+            .field(0)
+            .nullable
+    );
     assert!(imported.schema.field(0).nullable);
     assert_eq!(imported.get_row(0), [ScalarValue::Int64(7)]);
     assert_eq!(imported.get_row(1), [ScalarValue::Null(DataType::Int64)]);

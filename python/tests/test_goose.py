@@ -968,6 +968,91 @@ class DatabaseTest(unittest.TestCase):
             actual = pl.DataFrame(result)
             self.assertEqual(actual.to_dict(as_series=False), {"k": [1, 2, 3], "doubled": [40, None, 20]})
 
+    def test_array_reader_schema_children_move_independently(self):
+        from struct import pack
+        from pygoose import _frames, _ipc
+
+        before = set(_frames._borrowed)
+        metadata = pack("=ii1si3s", 1, 1, b"k", 3, b"a\0b")
+        source = _ipc._schema([(b"code", "i", 2, metadata)])
+        dictionary = _ipc._export(_ffi.ArrowSchema(format=b"u"), [])
+        source.children[0].contents.dictionary = C.pointer(dictionary)
+        array = _ipc._export(_ffi.ArrowArray(), [])
+        for node in (source, dictionary, array):
+            self.addCleanup(node.release, C.byref(node))
+
+        class Producer:
+            def __arrow_c_array__(self):
+                return (_stream._capsule_new(C.addressof(source), b"arrow_schema", None),
+                        _stream._capsule_new(C.addressof(array), b"arrow_array", None))
+
+        reader = _frames.ArrayReader(Producer())
+        first, second = _ffi.ArrowSchema(), _ffi.ArrowSchema()
+        reader.get_schema(C.byref(first))
+        child = first.children[0].contents
+        moved = _ffi.ArrowSchema.from_buffer_copy(child)
+        child.release = type(child.release)()
+        first.release(C.byref(first))
+        original = source.children[0].contents
+        for field in ("format", "name", "metadata", "dictionary"):
+            offset = getattr(_ffi.ArrowSchema, field).offset
+            self.assertNotEqual(C.c_void_p.from_buffer(moved, offset).value,
+                                C.c_void_p.from_buffer(original, offset).value)
+        self.assertEqual((moved.format, moved.name, moved.flags), (b"i", b"code", 2))
+        self.assertEqual(C.string_at(moved.metadata, len(metadata)), metadata)
+        self.assertEqual(moved.dictionary.contents.format, b"u")
+        moved.release(C.byref(moved))
+        reader.get_schema(C.byref(second))
+        reader.close()
+        self.assertTrue(second.children[0].contents.release)
+        self.assertTrue(second.children[0].contents.dictionary.contents.release)
+        second.release(C.byref(second))
+        self.assertTrue(source.children[0].contents.release)
+        self.assertTrue(dictionary.release)
+        self.assertEqual(set(_frames._borrowed), before)
+
+    def test_fetchmany_invalid_size_keeps_stream_ownership(self):
+        from pygoose import _ipc
+
+        reader = _ipc.Reader.__new__(_ipc.Reader)
+        reader.source, reader.fields = None, []
+        result = reader.result()
+        for size, error in ((-1, ValueError), (1.5, TypeError), (sys.maxsize + 1, ValueError)):
+            with self.assertRaises(error):
+                result.fetchmany(size)
+            self.assertIsNotNone(result._stream)
+        del result
+        gc.collect()
+        self.assertNotIn(id(reader), _ipc._owners)
+
+    def test_register_callback_can_query_and_close_session(self):
+        from concurrent.futures import Future
+        from threading import Thread
+        from pygoose import _ipc
+
+        done = Future()
+
+        def register():
+            try:
+                with goose.connect() as db:
+                    class Reader(_ipc.Reader):
+                        def __init__(self):
+                            self.source, self.fields = None, []
+
+                        def next_batch(self, out):
+                            self.rows = db.sql("SELECT 42").fetchall()
+                            db.close()
+
+                    reader = Reader()
+                    db.register("incoming", reader.result())
+                    self.assertIsNone(db._db)
+                    done.set_result(reader.rows)
+            except BaseException as exc:
+                done.set_exception(exc)
+
+        Thread(target=register, daemon=True).start()
+        self.assertEqual(done.result(timeout=10), [(42,)])
+
     def test_arrow_stream_and_reader_lifecycle_and_callback_errors(self):
         from collections import deque
         import errno

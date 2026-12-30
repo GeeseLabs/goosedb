@@ -192,9 +192,7 @@ pub unsafe extern "C" fn stream_get_next(
                 return Ok(ArrowArray::empty());
             };
             let batch = batch?;
-            batch
-                .validate_schema(&data.schema)
-                .map_err(IoError::from_vector)?;
+            validate_export(&batch, &data.schema)?;
             data.pending = split_arrow_batch(batch, i32::MAX as usize)?;
             let head = data
                 .pending
@@ -754,11 +752,27 @@ fn export_flat_column(
     })
 }
 
+fn validate_export(batch: &RowVector, schema: &Schema) -> exn::Result<(), IoError> {
+    batch
+        .validate_schema(schema)
+        .map_err(IoError::from_vector)?;
+    for (field, column) in schema.fields.iter().zip(&batch.columns) {
+        if !field.nullable
+            && column.may_have_nulls()
+            && batch.active_indices().any(|row| column.is_null(row))
+        {
+            exn::bail!(IoError::data_corruption(format!(
+                "Null in non-nullable Arrow field '{}'",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Exports a Goose [`RowVector`] as an Apache Arrow C Data Interface struct [`ArrowArray`].
 pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError> {
-    batch
-        .validate_schema(&batch.schema)
-        .map_err(IoError::from_vector)?;
+    validate_export(batch, &batch.schema)?;
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut children = Vec::with_capacity(compact.columns.len());
@@ -783,9 +797,7 @@ pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError>
 
 /// Exports both schema and batch into a paired `(ArrowSchema, ArrowArray)`.
 pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowArray), IoError> {
-    batch
-        .validate_schema(&batch.schema)
-        .map_err(IoError::from_vector)?;
+    validate_export(batch, &batch.schema)?;
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut large_flags = vec![false; compact.columns.len()];

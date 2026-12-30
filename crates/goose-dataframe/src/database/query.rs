@@ -264,9 +264,7 @@ impl Session {
         });
         let ctx = local.as_mut().unwrap_or(&mut session);
         for table in tables {
-            if ctx.catalog().contains_key(&table.name) {
-                continue;
-            }
+            // The fork owns this override. The session keeps its original table.
             ctx.check_memory_table_size(&table.name, &table.batches)?;
             ctx.register_memory(table.name, table.schema, table.batches);
         }
