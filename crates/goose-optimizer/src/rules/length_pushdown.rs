@@ -451,18 +451,7 @@ fn length_call_kind(
     if args.len() != 1 || !is_tracked_column(&args[0], schema, tracked) {
         return None;
     }
-    match func {
-        ScalarFunc::Length => match dtype {
-            DataType::Utf8 => Some(LengthKind::Char),
-            DataType::Binary => Some(LengthKind::Byte),
-            _ => None,
-        },
-        ScalarFunc::OctetLength => match dtype {
-            DataType::Utf8 | DataType::Binary => Some(LengthKind::Byte),
-            _ => None,
-        },
-        _ => None,
-    }
+    LengthKind::for_scalar_function(*func, dtype)
 }
 
 fn empty_predicate_op(

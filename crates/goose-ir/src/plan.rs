@@ -32,6 +32,7 @@ pub use join::*;
 pub use sink::*;
 
 use crate::expr::Expr;
+use crate::expr::ScalarFunc;
 
 /// Advisory membership from a completed exchange. An exact set is indexed from a
 /// word-aligned signed base; a Bloom set hashes every key into a power-of-two ring.
@@ -56,6 +57,33 @@ pub enum LengthKind {
     Char,
 }
 
+impl LengthKind {
+    /// Whether this length kind can be computed for `data_type`.
+    pub fn supports_type(self, data_type: &DataType) -> bool {
+        matches!(
+            (self, data_type),
+            (Self::Char, DataType::Utf8) | (Self::Byte, DataType::Utf8 | DataType::Binary)
+        )
+    }
+
+    /// Length projection kind for a SQL length function over `data_type`, when supported.
+    pub fn for_scalar_function(func: ScalarFunc, data_type: &DataType) -> Option<Self> {
+        let kind = match func {
+            ScalarFunc::Length => match data_type {
+                DataType::Utf8 => Self::Char,
+                DataType::Binary => Self::Byte,
+                _ => return None,
+            },
+            ScalarFunc::OctetLength => match data_type {
+                DataType::Utf8 | DataType::Binary => Self::Byte,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(kind)
+    }
+}
+
 /// A virtual scan output returning the length of one variable-width column.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -67,6 +95,31 @@ pub struct LengthProjection {
     pub kind: LengthKind,
     /// Identity of the virtual output field appended to the scan schema.
     pub id: ColumnId,
+}
+
+impl LengthProjection {
+    /// Checks that the source column type can produce this length projection.
+    pub fn validate_source(&self, source: &Field) -> Result<(), IrError> {
+        if self.kind.supports_type(&source.data_type) {
+            Ok(())
+        } else {
+            Err(IrError::invalid_plan(format!(
+                "Length projection {:?} is incompatible with column '{}'",
+                self.kind, source.name
+            )))
+        }
+    }
+
+    /// The virtual output field appended after the raw projection at `index`.
+    pub fn output_field(&self, index: usize, source: &Field) -> Result<Field, IrError> {
+        self.validate_source(source)?;
+        Ok(Field::new(
+            format!("__goose_len_{index}"),
+            DataType::Int32,
+            source.nullable,
+        )
+        .with_id(self.id))
+    }
 }
 
 /// Pure IR table scan specification independent of any storage or I/O runtime.
@@ -102,11 +155,23 @@ impl TableScanSpec {
             .unwrap_or_else(|_| Schema::new(Vec::new()))
     }
 
+    fn try_raw_projected_schema(&self, projection: Option<&[usize]>) -> Result<Schema, IrError> {
+        match projection {
+            Some(indices) => self.schema.project(indices),
+            None => Ok(self.schema.clone()),
+        }
+    }
+
+    /// Output schema of a scan for `projection`: the raw fields followed by the virtual length
+    /// outputs, without qualifiers added.
+    pub fn try_scan_output_schema(&self, projection: Option<&[usize]>) -> Result<Schema, IrError> {
+        let mut schema = self.try_raw_projected_schema(projection)?;
+        schema.fields.extend(self.try_length_output_fields()?);
+        Ok(schema)
+    }
+
     pub fn try_projected_schema(&self) -> Result<Schema, IrError> {
-        let mut schema = match &self.projection {
-            Some(indices) => self.schema.project(indices)?,
-            None => self.schema.clone(),
-        };
+        let mut schema = self.try_raw_projected_schema(self.projection.as_deref())?;
         for field in &mut schema.fields {
             if field.qualifier.is_none() {
                 field.qualifier = Some(self.table_name.clone());
@@ -127,10 +192,7 @@ impl TableScanSpec {
                     .fields
                     .get(lp.column)
                     .ok_or_else(|| IrError::invalid_plan("Invalid length projection column"))?;
-                Ok(
-                    Field::new(format!("__goose_len_{i}"), DataType::Int32, src.nullable)
-                        .with_id(lp.id),
-                )
+                lp.output_field(i, src)
             })
             .collect()
     }

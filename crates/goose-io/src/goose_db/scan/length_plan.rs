@@ -19,8 +19,6 @@
 //! as a fallback, and on how many bytes each stripe reads.
 
 use exn::Result;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::LengthKind;
 use goose_ir::LengthProjection;
 use goose_ir::Schema;
@@ -36,7 +34,6 @@ pub(crate) struct LengthProjectionRead {
     pub(crate) kind: LengthKind,
     pub(crate) nullable: bool,
     pub(crate) fallback: bool,
-    pub(crate) id: ColumnId,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,12 +53,7 @@ impl LengthReadPlan {
                 .fields
                 .get(lp.column)
                 .ok_or_else(|| IoError::invalid_sql("Invalid Goose length projection"))?;
-            let valid = match (&src.data_type, lp.kind) {
-                (DataType::Utf8, LengthKind::Byte | LengthKind::Char) => true,
-                (DataType::Binary, LengthKind::Byte) => true,
-                _ => false,
-            };
-            if !valid {
+            if !lp.kind.supports_type(&src.data_type) {
                 exn::bail!(IoError::invalid_sql(format!(
                     "Goose length projection is incompatible with column '{}'",
                     src.name
@@ -86,7 +78,6 @@ impl LengthReadPlan {
                 kind: lp.kind,
                 nullable: src.nullable,
                 fallback: !has_region,
-                id: lp.id,
             });
         }
         Ok(Self { entries })

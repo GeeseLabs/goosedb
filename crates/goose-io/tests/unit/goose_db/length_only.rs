@@ -103,6 +103,32 @@ fn expected_len(s: &Option<String>, kind: LengthKind) -> ScalarValue {
 }
 
 #[test]
+fn length_projection_output_contract_is_shared_across_layers() {
+    let text = Field::new("s", DataType::Utf8, true);
+    let bytes = Field::new("b", DataType::Binary, false);
+    let lp_text = LengthProjection {
+        column: 0,
+        kind: LengthKind::Char,
+        id: ColumnId(7),
+    };
+    let output = lp_text.output_field(2, &text).unwrap();
+    assert_eq!(output.name, "__goose_len_2");
+    assert_eq!(output.data_type, DataType::Int32);
+    assert!(output.nullable);
+    assert_eq!(output.id, ColumnId(7));
+    assert!(lp_text.output_field(0, &bytes).is_err());
+
+    let mut spec = goose_ir::TableScanSpec::new("t", Schema::new(vec![text.clone()]));
+    spec.projection = Some(Vec::new());
+    spec.length_projections.push(lp_text);
+    let schema = spec.try_scan_output_schema(Some(&[])).unwrap();
+    assert_eq!(schema.len(), 1);
+    assert_eq!(schema.fields[0].name, "__goose_len_0");
+    assert_eq!(schema.fields[0].id, ColumnId(7));
+    assert_eq!(spec.try_projected_schema().unwrap().len(), 1);
+}
+
+#[test]
 fn goose_scan_serves_utf8_and_binary_length_projections() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lengths.goose");
@@ -345,7 +371,10 @@ fn goose_scan_estimators_use_normal_scan_bytes_and_shared_fallback() {
     let fallback_db = inspect(&fallback_path);
     let fallback_view = fallback_db.view();
     let fallback_summary = &fallback_view.column_summaries[1];
-    assert_eq!(fallback_summary.storage_bytes, fallback_summary.scan_storage_bytes);
+    assert_eq!(
+        fallback_summary.storage_bytes,
+        fallback_summary.scan_storage_bytes
+    );
     let fallback_source = fallback_db.open_table("t");
     let fallback_expected: u64 = (0..fallback_view.num_stripes())
         .map(|s_idx| {

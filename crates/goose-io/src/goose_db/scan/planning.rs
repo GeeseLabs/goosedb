@@ -21,9 +21,7 @@ use std::sync::atomic::Ordering;
 
 use exn::Result;
 use goose_function::predicate::EarlyPredicate;
-use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
 use goose_vector::LengthProjection;
@@ -38,10 +36,10 @@ use super::GooseMorselLease;
 use super::GooseMorselSourceCtx;
 use super::GooseTableSource;
 use super::LengthOutput;
-use super::length_plan::LengthReadPlan;
 use super::SharedStripeMeta;
 use super::SortedStripeBounds;
 use super::extract_ordered_i128_bounds;
+use super::length_plan::LengthReadPlan;
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::estimate_col_selectivity;
 use super::with_goose_delete_positions;
@@ -393,12 +391,16 @@ impl GooseTableSource {
                     .ok_or_else(|| IoError::invalid_sql("Invalid Goose scan projection"))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let length_plan =
-            LengthReadPlan::resolve(&self.schema, &self.files, length_projections)?;
-        for (i, entry) in length_plan.entries().iter().enumerate() {
+        let length_plan = LengthReadPlan::resolve(&self.schema, &self.files, length_projections)?;
+        for (i, lp) in length_projections.iter().enumerate() {
+            let src = self
+                .schema
+                .fields
+                .get(lp.column)
+                .ok_or_else(|| IoError::invalid_sql("Invalid Goose length projection"))?;
             output_fields.push(
-                Field::new(format!("__goose_len_{i}"), DataType::Int32, entry.nullable)
-                    .with_id(entry.id),
+                lp.output_field(i, src)
+                    .map_err(|e| IoError::invalid_sql(e.to_string()))?,
             );
         }
         let output_schema = Arc::new(Schema::new(output_fields));
@@ -587,11 +589,8 @@ impl GooseTableSource {
                 }
                 continue;
             }
-            let (stripe_lengths, est_bytes) = length_plan.stripe_scan_bytes(
-                &sv,
-                &raw_projection,
-                &predicate_cols,
-            )?;
+            let (stripe_lengths, est_bytes) =
+                length_plan.stripe_scan_bytes(&sv, &raw_projection, &predicate_cols)?;
             let mut split_pages: Option<usize> = None;
             let mut all_paged_splittable = !needed.is_empty();
             for &col_i in &needed {

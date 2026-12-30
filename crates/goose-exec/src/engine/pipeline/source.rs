@@ -577,17 +577,10 @@ pub fn build_scan_source(
     if !compiled_blooms.is_empty() && shared_count == 0 {
         rf_meta.applied_producer_join_ids.insert(0, 0);
     }
-    let mut scan_output_schema = match projection {
-        Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
-        None => Arc::new(spec.schema.clone()),
-    };
-    if !spec.length_projections.is_empty() {
-        let mut schema = (*scan_output_schema).clone();
-        schema
-            .fields
-            .extend(spec.try_length_output_fields().map_err(ExecError::from)?);
-        scan_output_schema = Arc::new(schema);
-    }
+    let scan_output_schema = Arc::new(
+        spec.try_scan_output_schema(projection)
+            .map_err(ExecError::from)?,
+    );
     let infallible_filters = spec
         .filters
         .iter()
