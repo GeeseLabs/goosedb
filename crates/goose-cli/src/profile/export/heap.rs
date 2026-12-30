@@ -25,9 +25,9 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 
-use super::charts::Bar;
-use super::charts::Chart;
-use super::charts::Lane;
+use crate::profile::export::charts::Bar;
+use crate::profile::export::charts::Chart;
+use crate::profile::export::charts::Lane;
 
 #[derive(Debug, Clone)]
 struct Mapping {
@@ -328,7 +328,7 @@ struct Node {
     children: BTreeMap<String, Node>,
 }
 
-pub(super) fn flame_from_file(path: &Path) -> io::Result<Chart> {
+pub(crate) fn flame_from_file(path: &Path) -> io::Result<Chart> {
     let text = std::fs::read_to_string(path)?;
     flame_from_str(&text)
 }

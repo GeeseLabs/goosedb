@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use super::ServerConfigFile;
+use crate::config::ServerConfigFile;
 use crate::error::CliError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

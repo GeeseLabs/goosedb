@@ -19,12 +19,12 @@ use std::io::Write;
 
 use serde_json::Value;
 
-use super::JobRef;
-use super::Remote;
-use super::http::COORDINATOR_HEADER;
-use super::http::check_affinity;
-use super::http::parse_http_error;
-use super::http::read_bounded_body;
+use crate::client::JobRef;
+use crate::client::Remote;
+use crate::client::http::COORDINATOR_HEADER;
+use crate::client::http::check_affinity;
+use crate::client::http::parse_http_error;
+use crate::client::http::read_bounded_body;
 use crate::error::CliError;
 use crate::repl;
 
@@ -174,7 +174,7 @@ impl Remote {
         Ok(response)
     }
 
-    pub(super) async fn decode_arrow_response(
+    pub(crate) async fn decode_arrow_response(
         mut response: reqwest::Response,
     ) -> exn::Result<(goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.

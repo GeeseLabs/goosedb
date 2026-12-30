@@ -14,8 +14,8 @@
 
 //! Elastic worker daemon runtime supporting both direct TCP and outbound tunnel transports.
 
-mod config;
-mod ops;
+pub(crate) mod config;
+pub(crate) mod ops;
 
 use std::time::Duration;
 
@@ -673,7 +673,7 @@ async fn refresh_coord_http_url(seed_urls: &[String], token: Option<&str>, coord
     }
 }
 
-pub(super) async fn worker_sleep(duration: Duration) {
+pub(crate) async fn worker_sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
 }
 

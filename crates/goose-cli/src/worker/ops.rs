@@ -20,7 +20,6 @@ use goose_control::http_post_json;
 use reqwest::Method;
 use serde_json::json;
 
-use super::worker_sleep;
 use crate::cli::ConfigFiles;
 use crate::cli::TableJsonFormat;
 use crate::cli::WorkerDrainArgs;
@@ -30,9 +29,10 @@ use crate::cli::WorkerUndrainArgs;
 use crate::client::Remote;
 use crate::config::client::resolve_admin_coordinator_target;
 use crate::error::CliError;
+use crate::worker::worker_sleep;
 
 // UDP connect selects a local route without sending a packet or contacting the coordinator.
-pub(super) async fn route_host(url: &str, bind: std::net::SocketAddr) -> Option<String> {
+pub(crate) async fn route_host(url: &str, bind: std::net::SocketAddr) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']);
     let port = url.port_or_known_default()?;
@@ -104,7 +104,7 @@ fn format_worker_version(engine_version: Option<&str>, git_sha: Option<&str>) ->
     }
 }
 
-pub(super) async fn run_worker_list(
+pub(crate) async fn run_worker_list(
     files: &ConfigFiles,
     args: WorkerListArgs,
     console: crate::execution_log::ConsoleLog,
@@ -208,7 +208,7 @@ pub(super) async fn run_worker_list(
     Ok(())
 }
 
-pub(super) async fn run_worker_drain(
+pub(crate) async fn run_worker_drain(
     files: &ConfigFiles,
     args: WorkerDrainArgs,
     console: crate::execution_log::ConsoleLog,
@@ -308,7 +308,7 @@ async fn drain_worker(
     }
 }
 
-pub(super) async fn run_worker_undrain(
+pub(crate) async fn run_worker_undrain(
     files: &ConfigFiles,
     args: WorkerUndrainArgs,
     console: crate::execution_log::ConsoleLog,
@@ -331,7 +331,7 @@ pub(super) async fn run_worker_undrain(
     ))
 }
 
-pub(super) async fn worker_post(
+pub(crate) async fn worker_post(
     url: &str,
     body: &serde_json::Value,
     token: Option<&str>,
@@ -355,7 +355,7 @@ pub(super) async fn worker_post(
         .map_err(CliError::from_control)
 }
 
-pub(super) async fn register_worker_session(
+pub(crate) async fn register_worker_session(
     url: &str,
     payload: &serde_json::Value,
     token: Option<&str>,

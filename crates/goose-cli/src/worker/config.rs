@@ -30,15 +30,15 @@ use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
 
 pub struct ResolvedWorkerConfig {
-    pub(super) scratch_dir: Option<PathBuf>,
+    pub(crate) scratch_dir: Option<PathBuf>,
     pub remote_spill_uri: Option<String>,
-    pub(super) cache: goose_io::caching::CacheSettings,
+    pub(crate) cache: goose_io::caching::CacheSettings,
     pub threads: usize,
     pub memory_limit_bytes: Option<usize>,
     pub shuffle_inbox_limit_bytes: Option<usize>,
     pub(crate) shuffle_force_spill: bool,
     pub idle_exit: Option<Duration>,
-    pub(super) drain_timeout: Duration,
+    pub(crate) drain_timeout: Duration,
     pub allow_local_paths: bool,
     pub grants: Vec<goose_io::policy::LocationGrant>,
 }

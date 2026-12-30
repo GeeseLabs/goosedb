@@ -41,7 +41,7 @@ pub struct ReplHistory {
 
 impl Default for ReplHistory {
     fn default() -> Self {
-        Self::with_limit(super::DEFAULT_HISTORY_SIZE)
+        Self::with_limit(crate::repl::DEFAULT_HISTORY_SIZE)
     }
 }
 
@@ -131,8 +131,8 @@ fn is_connect_command(entry: &str) -> bool {
         .split_whitespace()
         .next()
         .map(|w| w.trim_end_matches(';'))
-        .and_then(super::registry::lookup_command)
-        .is_some_and(|spec| spec.id == super::registry::CommandId::Connect)
+        .and_then(crate::repl::registry::lookup_command)
+        .is_some_and(|spec| spec.id == crate::repl::registry::CommandId::Connect)
 }
 
 pub fn should_persist_history(entry: &str) -> bool {
@@ -180,9 +180,9 @@ pub(crate) fn safe_to_echo_sql(entry: &str) -> bool {
 }
 
 fn contains_secret_ddl_or_literal(entry: &str) -> bool {
-    use super::syntax::Token;
+    use crate::repl::syntax::Token;
 
-    let tokens: Vec<(&str, Token)> = super::syntax::tokens(entry)
+    let tokens: Vec<(&str, Token)> = crate::repl::syntax::tokens(entry)
         .filter_map(|(start, end, token)| {
             let text = &entry[start..end];
             if token == Token::Comment || (token == Token::Other && text.trim().is_empty()) {

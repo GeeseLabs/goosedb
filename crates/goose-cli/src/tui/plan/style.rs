@@ -17,10 +17,10 @@
 use ratatui::style::Color;
 use ratatui::text::Span;
 
-use super::split_tree_prefix;
+use crate::tui::plan::split_tree_prefix;
 use crate::tui::theme::Theme;
 
-pub(super) fn parse_section_header(raw: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn parse_section_header(raw: &str) -> Option<(&str, Option<&str>)> {
     let trimmed = raw.trim();
     let rest = trimmed.strip_prefix("== ")?;
     let end = rest.find(" ==")?;
@@ -33,7 +33,7 @@ pub(super) fn parse_section_header(raw: &str) -> Option<(&str, Option<&str>)> {
     Some((title, suffix))
 }
 
-pub(super) fn section_title_color(title: &str, theme: Theme) -> Color {
+pub(crate) fn section_title_color(title: &str, theme: Theme) -> Color {
     if title.starts_with("Physical Plan") {
         theme.brand_orange
     } else if title.contains("Logical Plan") {
@@ -45,7 +45,7 @@ pub(super) fn section_title_color(title: &str, theme: Theme) -> Color {
     }
 }
 
-pub(super) fn style_standard_plan_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
+pub(crate) fn style_standard_plan_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
     // RBO trace header: `[iter 0] Rule PredicatePushdown APPLIED:`
     if let Some(spans) = try_style_rbo_trace_line(raw, theme) {
         return spans;
@@ -148,7 +148,7 @@ fn strip_colon_detail(s: &str) -> Option<&str> {
 
 /// Parses `<OpName>[ (<modifier>)][: <details>]` when `<OpName>` looks like a plan operator
 /// (starts with an ASCII uppercase letter and contains only alphanumeric / `_` chars).
-pub(super) fn parse_operator_line(rest: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+pub(crate) fn parse_operator_line(rest: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     if !rest.chars().next()?.is_ascii_uppercase() {
         return None;
     }
@@ -186,7 +186,7 @@ pub(super) fn parse_operator_line(rest: &str) -> Option<(&str, Option<&str>, Opt
     None
 }
 
-pub(super) fn operator_color(op: &str, theme: Theme) -> Color {
+pub(crate) fn operator_color(op: &str, theme: Theme) -> Color {
     const SCAN: &[&str] = &[
         "scan",
         "values",
@@ -236,7 +236,7 @@ pub(super) fn operator_color(op: &str, theme: Theme) -> Color {
 
 /// Tokenizes plan attribute payloads (`keys=[a], aggs=[COUNT(*), SUM(b)]`, `fetch=10`, etc.)
 /// into muted keys/punctuation, highlighted numbers/strings/keywords, and crisp identifiers.
-pub(super) fn push_detail_tokens(text: &str, theme: Theme, out: &mut Vec<Span<'static>>) {
+pub(crate) fn push_detail_tokens(text: &str, theme: Theme, out: &mut Vec<Span<'static>>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut plain_start = 0usize;
@@ -424,7 +424,7 @@ fn scan_quoted(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-pub(super) fn style_json_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
+pub(crate) fn style_json_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
     let bytes = raw.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;

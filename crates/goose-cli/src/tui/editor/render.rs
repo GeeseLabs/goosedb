@@ -24,14 +24,14 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar as _;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::SqlEditor;
-use super::completion::render_completion_menu;
-use super::display_width_up_to;
 use crate::repl::syntax::Token;
 use crate::repl::syntax::bracket_pair;
 use crate::repl::syntax::is_function;
 use crate::repl::syntax::is_keyword;
 use crate::repl::syntax::tokens;
+use crate::tui::editor::SqlEditor;
+use crate::tui::editor::completion::render_completion_menu;
+use crate::tui::editor::display_width_up_to;
 use crate::tui::theme::Theme;
 use crate::tui::theme::truncate_ellipsis;
 

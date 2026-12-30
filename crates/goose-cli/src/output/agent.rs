@@ -22,13 +22,13 @@ use goose_control::ProfileNodeDto;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
-use super::QueryOutput;
-use super::RenderOptions;
-use super::bytes;
-use super::cell::cell;
-use super::cell::cell_text;
-use super::cell::display_text;
-use super::cell::rows;
+use crate::output::QueryOutput;
+use crate::output::RenderOptions;
+use crate::output::bytes;
+use crate::output::cell::cell;
+use crate::output::cell::cell_text;
+use crate::output::cell::display_text;
+use crate::output::cell::rows;
 
 pub(crate) const DEFAULT_AGENT_MAX_ROWS: usize = 50;
 pub(crate) const AGENT_MAX_VALUE_CHARS: usize = 512;
@@ -42,7 +42,7 @@ fn agent_type_label(data_type: &str) -> &str {
 }
 
 /// Truncates a string to at most `AGENT_MAX_VALUE_CHARS` scalar values with a uniform marker.
-pub(super) fn truncate_agent_str(text: &str) -> (Cow<'_, str>, bool) {
+pub(crate) fn truncate_agent_str(text: &str) -> (Cow<'_, str>, bool) {
     let total = text.chars().count();
     if total > AGENT_MAX_VALUE_CHARS {
         let prefix: String = text.chars().take(AGENT_MAX_VALUE_CHARS).collect();
@@ -140,7 +140,7 @@ fn sum_profile_spilled_bytes(node: &ProfileNodeDto) -> u64 {
             .sum::<u64>()
 }
 
-pub(super) fn write_agent_cost_summary(
+pub(crate) fn write_agent_cost_summary(
     res: &QueryOutput,
     shown_rows: usize,
     total_rows: usize,

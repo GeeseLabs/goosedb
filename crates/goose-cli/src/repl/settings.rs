@@ -17,10 +17,6 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::ReplSettings;
-use super::ident::expand_path;
-use super::ident::unquote;
-use super::registry::SETTINGS;
 use crate::cli::OutputFormat;
 use crate::config::CompletionStyle;
 use crate::config::EditMode;
@@ -30,6 +26,10 @@ use crate::config::export::ConfigExportFormat;
 use crate::config::export::render_redacted_config;
 use crate::config::export::write_exported_file;
 use crate::error::CliError;
+use crate::repl::ReplSettings;
+use crate::repl::ident::expand_path;
+use crate::repl::ident::unquote;
+use crate::repl::registry::SETTINGS;
 
 /// Formats one REPL setting value from [`ReplSettings`].
 pub(crate) fn format_setting(settings: &ReplSettings, key: &str) -> Option<String> {

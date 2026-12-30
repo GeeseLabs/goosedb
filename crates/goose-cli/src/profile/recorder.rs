@@ -41,11 +41,11 @@ thread_local! {
 }
 
 struct Capture {
-    clock_start: super::sys::Clock,
-    scheduler_start: super::scheduler::Snapshot,
+    clock_start: crate::profile::sys::Clock,
+    scheduler_start: crate::profile::scheduler::Snapshot,
     origin_ns: u64,
-    counters: Option<super::sys::Counts>,
-    memory: Mutex<Option<super::memory::Sampler>>,
+    counters: Option<crate::profile::sys::Counts>,
+    memory: Mutex<Option<crate::profile::memory::Sampler>>,
     data: Mutex<Data>,
 }
 #[derive(Default)]
@@ -141,16 +141,16 @@ struct Lane {
 }
 
 pub fn start() -> Result<(), &'static str> {
-    let scheduler_start = super::scheduler::Snapshot::read();
+    let scheduler_start = crate::profile::scheduler::Snapshot::read();
     let origin_ns = goose_ir::GlobalContext::current().monotonic_ns();
-    let memory = super::memory::Sampler::start(origin_ns)
+    let memory = crate::profile::memory::Sampler::start(origin_ns)
         .map_err(|_| "could not start memory sampler thread")?;
     CAPTURE
         .set(Capture {
             scheduler_start,
-            clock_start: super::sys::Clock::now(),
+            clock_start: crate::profile::sys::Clock::now(),
             origin_ns,
-            counters: super::sys::read_counts(),
+            counters: crate::profile::sys::read_counts(),
             memory: Mutex::new(memory),
             data: Mutex::default(),
         })
@@ -227,7 +227,7 @@ fn record(event: Event) {
             let id = d.threads.len();
             d.threads.push((
                 std::thread::current().name().unwrap_or("worker").to_owned(),
-                super::sys::tid(),
+                crate::profile::sys::tid(),
             ));
             id
         });
@@ -399,14 +399,14 @@ pub(crate) fn finish(
     if let Some(sampler) = capture.memory.lock().take() {
         sampler.finish(dir)?;
     }
-    let clock_end = super::sys::Clock::now();
-    let counters = super::sys::read_counts()
+    let clock_end = crate::profile::sys::Clock::now();
+    let counters = crate::profile::sys::read_counts()
         .zip(capture.counters)
         .and_then(|(end, start)| end.since(start));
     let query_wall_ns = goose_ir::GlobalContext::current()
         .monotonic_ns()
         .saturating_sub(capture.origin_ns);
-    let scheduler_end = super::scheduler::Snapshot::read();
+    let scheduler_end = crate::profile::scheduler::Snapshot::read();
     let pid = std::process::id();
     let driver_pid = pid ^ (1 << 30);
     let mut data = capture.data.lock();

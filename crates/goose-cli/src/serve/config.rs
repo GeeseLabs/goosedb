@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use goose_control::ClusterTokens;
 
-use super::auth::cluster_tokens;
 use crate::cli::ServeArgs;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
@@ -38,39 +37,40 @@ use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_string;
 use crate::platform::resolve_usize;
+use crate::serve::auth::cluster_tokens;
 
 pub struct ResolvedServeConfig {
-    pub(super) allow_local_paths: bool,
+    pub(crate) allow_local_paths: bool,
     pub grants: Vec<goose_io::policy::LocationGrant>,
-    pub(super) read_only: bool,
-    pub(super) cors_allow_origins: Vec<String>,
-    pub(super) warehouse: Option<String>,
+    pub(crate) read_only: bool,
+    pub(crate) cors_allow_origins: Vec<String>,
+    pub(crate) warehouse: Option<String>,
     pub http_addr: String,
     pub pg_port: Option<u16>,
-    pub(super) scratch_dir: Option<PathBuf>,
-    pub(super) auto_compact: bool,
-    pub(super) shuffle_mode: ShuffleModeArg,
-    pub(super) shuffle_compression: ShuffleCompressionArg,
-    pub(super) shuffle_uri: Option<String>,
+    pub(crate) scratch_dir: Option<PathBuf>,
+    pub(crate) auto_compact: bool,
+    pub(crate) shuffle_mode: ShuffleModeArg,
+    pub(crate) shuffle_compression: ShuffleCompressionArg,
+    pub(crate) shuffle_uri: Option<String>,
     pub remote_spill_uri: Option<String>,
     pub slow_query_ms: Option<u64>,
     pub max_concurrent_jobs: Option<usize>,
     pub max_queued_jobs: Option<usize>,
     pub state_uri: Option<String>,
     pub job_store_tier: goose_control::JobStoreTier,
-    pub(super) default_timeout_ms: Option<u64>,
-    pub(super) default_max_scan_bytes: Option<u64>,
-    pub(super) max_input_rows: Option<usize>,
-    pub(super) max_input_bytes: Option<usize>,
-    pub(super) drain_timeout: Duration,
+    pub(crate) default_timeout_ms: Option<u64>,
+    pub(crate) default_max_scan_bytes: Option<u64>,
+    pub(crate) max_input_rows: Option<usize>,
+    pub(crate) max_input_bytes: Option<usize>,
+    pub(crate) drain_timeout: Duration,
     pub idle_exit: Option<Duration>,
     pub bearer: Option<String>,
-    pub(super) cluster_tokens: ClusterTokens,
-    pub(super) access_policy: Option<goose_control::CatalogAccessPolicy>,
+    pub(crate) cluster_tokens: ClusterTokens,
+    pub(crate) access_policy: Option<goose_control::CatalogAccessPolicy>,
     pub common_threads: Option<usize>,
     pub memory_limit_bytes: Option<usize>,
     pub result_cache: goose_control::ResultCacheConfig,
-    pub(super) cache: goose_io::caching::CacheSettings,
+    pub(crate) cache: goose_io::caching::CacheSettings,
     pub pool: goose_control::PoolConfig,
 }
 
@@ -138,7 +138,7 @@ pub fn resolve_serve_config(
     resolve_serve_config_with_console(args, file, ConsoleLog::default())
 }
 
-pub(super) fn resolve_serve_config_with_console(
+pub(crate) fn resolve_serve_config_with_console(
     args: &ServeArgs,
     file: &ServerConfigFile,
     console: ConsoleLog,
@@ -388,10 +388,10 @@ pub fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressio
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct StartupServeSnapshot {
+pub(crate) struct StartupServeSnapshot {
     http_addr: String,
     pg_port: Option<u16>,
-    pub(super) read_only: bool,
+    pub(crate) read_only: bool,
     allow_local_paths: bool,
     grants: Vec<goose_io::policy::LocationGrant>,
     cors_allow_origins: Vec<String>,
@@ -424,7 +424,7 @@ pub(super) struct StartupServeSnapshot {
 }
 
 impl StartupServeSnapshot {
-    pub(super) fn from_resolved(resolved: &ResolvedServeConfig) -> Self {
+    pub(crate) fn from_resolved(resolved: &ResolvedServeConfig) -> Self {
         Self {
             http_addr: resolved.http_addr.clone(),
             pg_port: resolved.pg_port,
@@ -465,7 +465,7 @@ impl StartupServeSnapshot {
         }
     }
 
-    pub(super) fn diff(&self, next: &Self) -> Vec<String> {
+    pub(crate) fn diff(&self, next: &Self) -> Vec<String> {
         let mut changed = Vec::new();
         macro_rules! check {
             ($field:ident, $name:literal) => {

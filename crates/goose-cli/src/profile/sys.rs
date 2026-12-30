@@ -17,13 +17,13 @@
 use serde::Serialize;
 
 #[derive(Clone, Copy, Serialize)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     monotonic_ns: Option<u64>,
     pub unix_ns: u64,
 }
 
 impl Clock {
-    pub(super) fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             monotonic_ns: monotonic_ns(),
             unix_ns: goose_ir::GlobalContext::current()
@@ -56,32 +56,32 @@ fn monotonic_ns() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn tid() -> Option<u64> {
+pub(crate) fn tid() -> Option<u64> {
     // SAFETY: gettid has no pointer arguments.
     u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).ok()
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn tid() -> Option<u64> {
+pub(crate) fn tid() -> Option<u64> {
     let mut id = 0;
     // SAFETY: pthread_self returns the live calling thread and id points to writable memory.
     (unsafe { libc::pthread_threadid_np(libc::pthread_self(), &mut id) } == 0).then_some(id)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn tid() -> Option<u64> {
+pub(crate) fn tid() -> Option<u64> {
     None
 }
 
 /// Process counters attributable to the one query in the isolated child.
 #[derive(Clone, Copy, Serialize)]
-pub(super) struct Counts {
+pub(crate) struct Counts {
     instructions: u64,
     cycles: u64,
 }
 
 impl Counts {
-    pub(super) fn since(self, start: Self) -> Option<Self> {
+    pub(crate) fn since(self, start: Self) -> Option<Self> {
         let delta = Self {
             instructions: self.instructions.checked_sub(start.instructions)?,
             cycles: self.cycles.checked_sub(start.cycles)?,
@@ -91,7 +91,7 @@ impl Counts {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn proc_rusage_v4() -> Option<libc::rusage_info_v4> {
+pub(crate) fn proc_rusage_v4() -> Option<libc::rusage_info_v4> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
     // SAFETY: `RUSAGE_INFO_V4` selects the exact layout matching `libc::rusage_info_v4` and
     // the kernel fills the caller-owned buffer before returning 0.
@@ -109,7 +109,7 @@ pub(super) fn proc_rusage_v4() -> Option<libc::rusage_info_v4> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn read_counts() -> Option<Counts> {
+pub(crate) fn read_counts() -> Option<Counts> {
     let usage = proc_rusage_v4()?;
     Some(Counts {
         instructions: usage.ri_instructions,
@@ -118,6 +118,6 @@ pub(super) fn read_counts() -> Option<Counts> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn read_counts() -> Option<Counts> {
+pub(crate) fn read_counts() -> Option<Counts> {
     None
 }

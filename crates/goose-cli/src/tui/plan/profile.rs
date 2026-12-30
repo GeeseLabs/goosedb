@@ -18,18 +18,18 @@ use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::text::Span;
 
-use super::bottom_border_line;
-use super::compute_rule_width;
-use super::continuation_prefix;
-use super::push_railed_wrapped;
-use super::section_border_line;
-use super::split_tree_prefix;
-use super::style::operator_color;
-use super::style::parse_operator_line;
-use super::style::push_detail_tokens;
+use crate::tui::plan::bottom_border_line;
+use crate::tui::plan::compute_rule_width;
+use crate::tui::plan::continuation_prefix;
+use crate::tui::plan::push_railed_wrapped;
+use crate::tui::plan::section_border_line;
+use crate::tui::plan::split_tree_prefix;
+use crate::tui::plan::style::operator_color;
+use crate::tui::plan::style::parse_operator_line;
+use crate::tui::plan::style::push_detail_tokens;
 use crate::tui::theme::Theme;
 
-pub(super) fn render_profile_plan_block(
+pub(crate) fn render_profile_plan_block(
     text: &str,
     indent: &str,
     max_rule_w: usize,
@@ -106,7 +106,7 @@ fn is_profile_summary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("Output rows:")
 }
 
-pub(super) fn style_profile_plan_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
+pub(crate) fn style_profile_plan_line(raw: &str, theme: Theme) -> Vec<Span<'static>> {
     let (prefix, rest) = split_tree_prefix(raw);
     let mut spans = Vec::new();
     if !prefix.is_empty() {

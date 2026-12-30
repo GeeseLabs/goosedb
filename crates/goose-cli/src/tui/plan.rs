@@ -15,8 +15,8 @@
 //! Formatted rendering for `EXPLAIN`, `EXPLAIN VERBOSE`, `EXPLAIN ANALYZE`, and `EXPLAIN FORMAT
 //! JSON`.
 
-mod profile;
-mod style;
+pub(crate) mod profile;
+pub(crate) mod style;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -297,13 +297,13 @@ fn render_standard_plan_block(
     }
 }
 
-pub(super) fn compute_rule_width(lines: &[&str], min_w: usize, max_w: usize) -> usize {
+pub(crate) fn compute_rule_width(lines: &[&str], min_w: usize, max_w: usize) -> usize {
     let longest = lines.iter().map(|l| l.width()).max().unwrap_or(0);
     // Add 4 for `│ ` plus a little breathing room on the right.
     longest.saturating_add(4).clamp(min_w.min(max_w), max_w)
 }
 
-pub(super) fn section_border_line(
+pub(crate) fn section_border_line(
     indent: &str,
     corner: char,
     title: &str,
@@ -371,14 +371,14 @@ fn section_rule_spans(
     spans
 }
 
-pub(super) fn bottom_border_line(indent: &str, rule_w: usize, theme: Theme) -> Line<'static> {
+pub(crate) fn bottom_border_line(indent: &str, rule_w: usize, theme: Theme) -> Line<'static> {
     Line::from(Span::styled(
         format!("{indent}╰{}", "─".repeat(rule_w.saturating_sub(1))),
         theme.rule_style(None),
     ))
 }
 
-pub(super) fn split_tree_prefix(raw: &str) -> (&str, &str) {
+pub(crate) fn split_tree_prefix(raw: &str) -> (&str, &str) {
     let mut byte_idx = 0usize;
     for (idx, ch) in raw.char_indices() {
         if matches!(ch, ' ' | '│' | '├' | '└' | '─') {
@@ -390,7 +390,7 @@ pub(super) fn split_tree_prefix(raw: &str) -> (&str, &str) {
     (&raw[..byte_idx], &raw[byte_idx..])
 }
 
-pub(super) fn continuation_prefix(raw: &str, content_w: usize) -> String {
+pub(crate) fn continuation_prefix(raw: &str, content_w: usize) -> String {
     let (tree_prefix, _) = split_tree_prefix(raw);
     let mut cont = String::with_capacity(tree_prefix.len() + 2);
     for ch in tree_prefix.chars() {
@@ -411,7 +411,7 @@ pub(super) fn continuation_prefix(raw: &str, content_w: usize) -> String {
 
 /// Wraps a sequence of styled spans into one or more left-railed lines (`  │ ...`) that fit
 /// within `content_w` display columns without truncating expressions.
-pub(super) fn push_railed_wrapped(
+pub(crate) fn push_railed_wrapped(
     indent: &str,
     spans: &[Span<'static>],
     cont_prefix: &str,

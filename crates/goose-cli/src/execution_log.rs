@@ -194,7 +194,7 @@ impl ConsoleLog {
     }
 }
 
-pub(super) fn install(
+pub(crate) fn install(
     level: Option<LogLevelArg>,
     format: Option<LogFormatArg>,
     daemon: bool,
@@ -239,20 +239,20 @@ pub(super) fn install(
     Ok(console)
 }
 
-pub(super) struct StartupMemory {
+pub(crate) struct StartupMemory {
     pub limit: Option<usize>,
     pub stage: Option<usize>,
     pub shuffle: Option<usize>,
     pub worker_pool: Option<usize>,
 }
 
-pub(super) struct StartupNetwork<'a> {
+pub(crate) struct StartupNetwork<'a> {
     pub listen_addr: Option<&'a str>,
     pub coordinator_url: Option<&'a str>,
     pub rpc_addr: Option<&'a str>,
 }
 
-pub(super) fn startup(
+pub(crate) fn startup(
     role: &str,
     worker: Option<&str>,
     threads: usize,
@@ -385,7 +385,7 @@ fn start_fd_sampler()
     Ok(sender)
 }
 
-pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::FragmentObserver {
+pub(crate) fn observe(worker: String) -> goose_exec::distributed::cluster::FragmentObserver {
     use goose_exec::distributed::protocol::WireMessage;
     #[cfg(target_os = "linux")]
     let samples = start_fd_sampler().ok();
