@@ -13,8 +13,8 @@
 // limitations under the License.
 
 mod concat;
-pub mod flat;
-pub mod string_view;
+mod flat;
+mod string_view;
 mod variant;
 
 use std::sync::Arc;
@@ -102,7 +102,7 @@ impl ConstantVector {
     }
 
     #[inline]
-    pub fn into_value(self) -> ScalarValue {
+    pub(crate) fn into_value(self) -> ScalarValue {
         self.storage.into_scalar()
     }
 
@@ -168,14 +168,14 @@ thread_local! {
     static DICTIONARY_FLATTENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Debug-build count of dictionary vectors materialized into flat buffers on the current thread.
 #[cfg(debug_assertions)]
-#[doc(hidden)]
 pub fn dictionary_flatten_count() -> usize {
     DICTIONARY_FLATTENS.get()
 }
 
+/// Resets the current thread's debug-build dictionary-materialization counter to zero.
 #[cfg(debug_assertions)]
-#[doc(hidden)]
 pub fn reset_dictionary_flatten_count() {
     DICTIONARY_FLATTENS.set(0);
 }
@@ -1359,7 +1359,7 @@ impl PartialEq for Vector {
 
 impl Eq for Vector {}
 
-#[doc(hidden)]
+/// Validates that an arena byte offset or length fits in `u32` (test-only).
 #[cfg(feature = "test-utils")]
 pub fn checked_arena_offset(value: usize) -> exn::Result<u32, VectorError> {
     checked_vector_u32(value, "arena")

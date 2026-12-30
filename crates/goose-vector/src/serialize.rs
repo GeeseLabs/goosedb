@@ -206,6 +206,7 @@ impl RowVectorChunkEncoder {
     }
 
     /// True when at least one pushed frame used a [`WireColumnEncoding`].
+    #[cfg(feature = "test-utils")]
     pub fn has_column_encoded_frames(&self) -> bool {
         self.used_column_encoding
     }
@@ -303,6 +304,7 @@ pub fn encode_row_vector_chunk_compressed(batches: &[RowVector]) -> Vec<u8> {
     try_encode_row_vector_chunk_compressed(batches).expect("validated wire chunk dimensions")
 }
 
+#[cfg(feature = "test-utils")]
 pub fn try_encode_row_vector_chunk_compressed(
     batches: &[RowVector],
 ) -> exn::Result<Vec<u8>, VectorError> {

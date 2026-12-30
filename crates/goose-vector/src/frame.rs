@@ -1109,6 +1109,7 @@ impl GooseFrame {
 
     /// Returns `true` when `frame` starts with a valid `GooseFrame` header whose
     /// [`GOOSE_FRAME_FLAG_COLUMN_ENCODED`] bit is set.
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_column_encoded(frame: &[u8]) -> bool {
         frame.len() >= GOOSE_FRAME_HEADER_LEN
@@ -1543,30 +1544,4 @@ impl GooseFrame {
 
         RowVector::new_with_rows(schema, cols, num_rows)
     }
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-utils")]
-pub fn remaining_frame_budget(limit: usize, charges: &[(usize, usize)]) -> Option<usize> {
-    let slab = AlignedSlab::from_slice(&[]);
-    let mut mount = BodyMount {
-        slab: &slab,
-        body_start: 0,
-        body_len: 0,
-        last_end: 0,
-        validate_untrusted: true,
-        logical_bytes_left: limit,
-        variant_bytes_left: limit,
-        column_decode_budget: None,
-    };
-    for &(width, rows) in charges {
-        mount.charge_logical_bytes(width, rows).ok()?;
-    }
-    Some(mount.logical_bytes_left)
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-utils")]
-pub fn is_ascii_frame(bytes: &[u8]) -> bool {
-    matches!(unicode_suffix(bytes), Ok(None))
 }
