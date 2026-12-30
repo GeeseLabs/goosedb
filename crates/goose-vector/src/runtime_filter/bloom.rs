@@ -301,3 +301,61 @@ impl BloomFilter {
         self.blocks.capacity() * size_of::<u64>() + self.sparse_keys.capacity() * size_of::<i64>()
     }
 }
+
+/// Eight little-endian words per Parquet split block.
+pub const SBBF_BLOCK_BYTES: usize = size_of::<[u32; 8]>();
+
+/// A headerless split-block Bloom filter over caller-provided bytes.
+/// The storage format determines how values are hashed.
+pub struct Sbbf256<B>(B);
+
+impl<B: AsRef<[u8]>> Sbbf256<B> {
+    /// Each block must be complete and addressable by the upper 32 hash bits.
+    pub fn new(bytes: B) -> Option<Self> {
+        let len = bytes.as_ref().len();
+        let blocks = u32::try_from(len / SBBF_BLOCK_BYTES).ok()?;
+        (blocks != 0 && len.is_multiple_of(SBBF_BLOCK_BYTES)).then_some(Self(bytes))
+    }
+
+    #[inline]
+    fn probe(&self, hash: u64) -> (usize, [u32; 8]) {
+        // Parquet split-block multipliers select one bit per lane from the low hash bits.
+        const SALT: [u32; 8] = [
+            0x47b6_137b,
+            0x4497_4d91,
+            0x8824_ad5b,
+            0xa2b7_289d,
+            0x7054_95c7,
+            0x2df1_424b,
+            0x9efc_4947,
+            0x5c6b_fb31,
+        ];
+        let blocks = self.0.as_ref().len() / SBBF_BLOCK_BYTES;
+        let index = (((hash >> 32) * blocks as u64) >> 32) as usize;
+        let bits = SALT.map(|salt| 1u32 << ((hash as u32).wrapping_mul(salt) >> 27));
+        (index, bits)
+    }
+
+    #[inline]
+    pub fn might_contain(&self, hash: u64) -> bool {
+        let (index, bits) = self.probe(hash);
+        let (blocks, _) = self.0.as_ref().as_chunks::<SBBF_BLOCK_BYTES>();
+        let (words, _) = blocks[index].as_chunks::<4>();
+        words
+            .iter()
+            .zip(bits)
+            .all(|(word, bit)| u32::from_le_bytes(*word) & bit != 0)
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Sbbf256<B> {
+    #[inline]
+    pub fn insert(&mut self, hash: u64) {
+        let (index, bits) = self.probe(hash);
+        let (blocks, _) = self.0.as_mut().as_chunks_mut::<SBBF_BLOCK_BYTES>();
+        let (words, _) = blocks[index].as_chunks_mut::<4>();
+        for (word, bit) in words.iter_mut().zip(bits) {
+            *word = (u32::from_le_bytes(*word) | bit).to_le_bytes();
+        }
+    }
+}

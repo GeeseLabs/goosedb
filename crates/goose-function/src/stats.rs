@@ -114,7 +114,7 @@ impl ColumnStats {
     }
 }
 
-fn is_nan(value: &ScalarValue) -> bool {
+pub(crate) fn is_nan(value: &ScalarValue) -> bool {
     match value {
         ScalarValue::Float32(v) => v.is_nan(),
         ScalarValue::Float64(v) => v.is_nan(),

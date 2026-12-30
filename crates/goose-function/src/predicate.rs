@@ -15,6 +15,8 @@
 //! Format-agnostic single-column early predicates and active-row evaluators shared across storage
 //! format decoders and skip-index pruners.
 
+use std::borrow::Cow;
+
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -39,6 +41,59 @@ pub enum EarlyPredicate {
     InSet(Vec<ScalarValue>),
     Like(String),
     NotLike(String),
+}
+
+/// Bound the work of hashing literals for each surviving stripe or row group.
+pub const MAX_BLOOM_PROBES: usize = 64;
+
+impl EarlyPredicate {
+    /// All literals needed to rule out this conjunct, in the column's type. Borrow the
+    /// original slice unless an exact numeric conversion or zero normalization is needed.
+    /// A NULL, NaN or incompatible literal invalidates the entire list.
+    pub fn bloom_probes(
+        &self,
+        column: &DataType,
+        max_probes: usize,
+    ) -> Option<Cow<'_, [ScalarValue]>> {
+        let values = match self {
+            Self::Cmp {
+                op: BinaryOp::Eq,
+                lit,
+            } => std::slice::from_ref(lit),
+            Self::InSet(values) => values.as_slice(),
+            _ => return None,
+        };
+        if values.is_empty() || values.len() > max_probes {
+            return None;
+        }
+        let mut probes = Cow::Borrowed(values);
+        for (i, value) in values.iter().enumerate() {
+            let source = value.data_type();
+            if value.is_null() || crate::stats::is_nan(value) {
+                return None;
+            }
+            if source != *column {
+                if !source.is_numeric() || !column.is_numeric() {
+                    return None;
+                }
+                let converted = value.cast_to(column).ok()?;
+                if !converted.sql_partial_cmp(value)?.is_eq() {
+                    return None;
+                }
+                probes.to_mut()[i] = converted;
+            }
+            match &probes[i] {
+                ScalarValue::Float32(f) if f.to_bits() == (-0.0f32).to_bits() => {
+                    probes.to_mut()[i] = ScalarValue::Float32(0.0);
+                }
+                ScalarValue::Float64(f) if f.to_bits() == (-0.0f64).to_bits() => {
+                    probes.to_mut()[i] = ScalarValue::Float64(0.0);
+                }
+                _ => {}
+            }
+        }
+        Some(probes)
+    }
 }
 
 fn from_function_error(error: exn::Exn<crate::FunctionError>) -> exn::Exn<IoError> {

@@ -180,7 +180,10 @@ pub(crate) fn eval_prim_slice_words<T: Copy>(
         active_bm,
         if fuse_nulls { nulls_bm } else { None },
         None,
-        |start, end, _| {
+        |start, end, mask| {
+            if active_bm.is_some() && mask != u64::MAX {
+                return eval_sparse_mask_bits(mask, |i| pred(vals[start + i]));
+            }
             let slice = &vals[start..end];
             if let Ok(chunk) = <&[T; 64]>::try_from(slice) {
                 let mut flags = [0u8; 64];
@@ -207,7 +210,10 @@ pub(super) fn eval_prim_pair_words<T: Copy>(
     right: Option<&Bitmap>,
     mut pred: impl FnMut(T, T) -> bool,
 ) -> Bitmap {
-    eval_masked_words(l_vals.len(), active_bm, left, right, |start, end, _| {
+    eval_masked_words(l_vals.len(), active_bm, left, right, |start, end, mask| {
+        if active_bm.is_some() && mask != u64::MAX {
+            return eval_sparse_mask_bits(mask, |i| pred(l_vals[start + i], r_vals[start + i]));
+        }
         let ls = &l_vals[start..end];
         let rs = &r_vals[start..end];
         if let (Ok(lc), Ok(rc)) = (<&[T; 64]>::try_from(ls), <&[T; 64]>::try_from(rs)) {
@@ -318,30 +324,28 @@ pub(super) fn eval_encoded_order(
     rhs: &Vector,
     active: Option<&Bitmap>,
     fuse_nulls_and_active: bool,
-    compare: impl FnMut(usize) -> Option<Ordering>,
+    mut compare: impl FnMut(usize) -> Option<Ordering>,
 ) -> (Bitmap, Option<Bitmap>) {
     let len = lhs.len();
-    let bits = eval_order_words(len, active, None, None, op, compare);
-    let valid = if fuse_nulls_and_active {
-        None
-    } else if !lhs.may_have_nulls() && !rhs.may_have_nulls() {
-        active.cloned()
-    } else {
-        // Construct combined validity (including active selection) in a single bitmap
-        // directly from borrowed lanes so encoded operands never allocate extra bitmaps
-        // alongside `bits` and the combined result.
-        let mut out = MutableBitmap::with_capacity(len);
-        let mut any_null = false;
-        for row in 0..len {
-            let v = active.is_none_or(|mask| mask.is_set(row))
-                && lhs.decoded_row(row).is_some()
-                && rhs.decoded_row(row).is_some();
-            if !v {
-                any_null = true;
-            }
-            out.push(v);
-        }
-        any_null.then(|| out.freeze())
-    };
-    (bits, valid)
+    if fuse_nulls_and_active || !(lhs.may_have_nulls() || rhs.may_have_nulls()) {
+        let valid = if fuse_nulls_and_active {
+            None
+        } else {
+            active.cloned()
+        };
+        return (
+            eval_order_words(len, active, None, None, op, compare),
+            valid,
+        );
+    }
+    // A missing ordering denotes a NULL operand. Record validity while the
+    // decoded lanes are live, including when the comparison itself is false.
+    let mut valid = MutableBitmap::new_all_unset(len);
+    let bits = eval_order_words(len, active, None, None, op, |row| {
+        let order = compare(row)?;
+        valid.set(row);
+        Some(order)
+    });
+    let valid = valid.freeze();
+    (bits, (!valid.all_set()).then_some(valid))
 }

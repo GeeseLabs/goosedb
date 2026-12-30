@@ -25,16 +25,140 @@ use goose_vector::ConcreteDatum;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteFlatView;
 use goose_vector::ConcreteType;
+use goose_vector::FlatVector;
 use goose_vector::InfallibleFlatVectorBuilder;
+use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::VectorView;
+use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::FunctionError;
 
-#[inline]
-fn lane_active(active: Option<&SelectivityVector>, row: usize) -> bool {
-    active.is_none_or(|sel| sel.is_selected(row))
+/// At or below one quarter density, build only selected slots and scatter them
+/// back into a zeroed flat result. Keep the dense path under scratch pressure.
+pub(crate) struct OutputRows<'a> {
+    len: usize,
+    active: Option<&'a SelectivityVector>,
+    compact: bool,
+    _scratch: EvalScratchGuard,
+}
+
+impl<'a> OutputRows<'a> {
+    pub(crate) fn new(len: usize, active: Option<&'a SelectivityVector>, ty: &DataType) -> Self {
+        let mut scratch = EvalScratchGuard::default();
+        let active = active.filter(|s| !s.is_all_selected());
+        let compact = active.is_some_and(|s| {
+            let n = s.active_count();
+            n <= len / 4
+                && scratch
+                    .try_reserve_total(
+                        n.saturating_mul(ty.nominal_byte_width())
+                            .saturating_add(n.div_ceil(64) * size_of::<u64>()),
+                    )
+                    .is_ok()
+        });
+        Self {
+            len,
+            active,
+            compact,
+            _scratch: scratch,
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.sparse()
+            .map_or(self.len, SelectivityVector::active_count)
+    }
+
+    pub(crate) fn sparse(&self) -> Option<&SelectivityVector> {
+        self.active.filter(|_| self.compact)
+    }
+
+    // Builders that admit their own storage charge only the compact slots.
+    // The scratch guard covers those slots while the full output is allocated.
+    pub(crate) fn reserve_expansion(
+        &self,
+        ty: &DataType,
+    ) -> exn::Result<(), goose_vector::VectorError> {
+        if self.compact {
+            let extra = self.len - self.capacity();
+            let width = match ty {
+                DataType::Utf8 | DataType::Binary => size_of::<goose_vector::StringView>(),
+                _ => ty.nominal_byte_width(),
+            };
+            goose_vector::eval_memory::try_reserve_eval_bytes(
+                extra
+                    .saturating_mul(width)
+                    .saturating_add(extra.div_ceil(8)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, mut flat: FlatVector) -> Vector {
+        let Some(rows) = self.sparse() else {
+            return Vector::Flat(flat);
+        };
+        let mut valid = MutableBitmap::new_all_unset(self.len);
+        for (i, row) in rows.iter_selected().enumerate() {
+            if !flat.is_null(i) {
+                valid.set(row);
+            }
+        }
+        // Move only fixed-size slots. String buffers and variant arenas stay shared.
+        macro_rules! scatter {
+            ($slots:ident) => {{
+                let mut out = MutableBuffer::zeroed(self.len);
+                for (i, row) in rows.iter_selected().enumerate() {
+                    out[row] = $slots[i];
+                }
+                *$slots = out.freeze();
+            }};
+        }
+        goose_vector::match_primitive_types!(|Kind, Prim| match &mut flat {
+            #(FlatVector::Kind { values, .. } => scatter!(values),)*
+            FlatVector::Decimal128 { values, .. } => scatter!(values),
+            FlatVector::Utf8 { views, .. } => scatter!(views),
+            FlatVector::Binary { views, .. } => scatter!(views),
+            FlatVector::Variant { slices, .. } => scatter!(slices),
+            FlatVector::Boolean { values, .. } => {
+                let mut out = MutableBitmap::new_all_unset(self.len);
+                for (i, row) in rows.iter_selected().enumerate() {
+                    out.set_val(row, values.is_set(i));
+                }
+                *values = out.freeze();
+            }
+        });
+        Vector::Flat(flat.with_validity(Some(valid.freeze())))
+    }
+}
+
+macro_rules! append_rows {
+    ($rows:ident, $null:expr, |$i:ident| $append:block) => {
+        if let Some(active) = $rows.active {
+            let mut next = 0;
+            for $i in active.iter_selected() {
+                if !$rows.compact {
+                    for _ in next..$i {
+                        $null;
+                    }
+                    next = $i + 1;
+                }
+                $append
+            }
+            if !$rows.compact {
+                for _ in next..$rows.len {
+                    $null;
+                }
+            }
+        } else {
+            for $i in 0..$rows.len {
+                $append
+            }
+        }
+    };
 }
 
 #[inline]
@@ -158,21 +282,17 @@ where
         let out_val = f(value);
         return folded_constant::<O>(out_val, len, out_meta, active);
     }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    let mask = active.and_then(SelectivityVector::bitmap);
+    let rows = OutputRows::new(len, active, &O::data_type_with_meta(out_meta));
+    let mut builder = O::Builder::with_capacity_and_meta(rows.capacity(), out_meta);
     with_getter!(arg, get => {
-        for i in 0..len {
-            if mask.is_some_and(|bits| !bits.is_set(i)) {
-                builder.append_null();
-                continue;
-            }
+        append_rows!(rows, builder.append_null(), |i| {
             match f(get(i)) {
                 Some(value) => builder.append(value.as_ref()),
                 None => builder.append_null(),
             }
-        }
+        });
     });
-    Vector::Flat(builder.finish())
+    rows.finish(builder.finish())
 }
 
 pub fn vectorize_1_nullable_fallible<I, O, F>(
@@ -194,23 +314,17 @@ where
         let out_val = f(value)?;
         return folded_constant_fallible::<O>(out_val, len, out_meta, active);
     }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    let mask = active.and_then(SelectivityVector::bitmap);
+    let rows = OutputRows::new(len, active, &O::data_type_with_meta(out_meta));
+    let mut builder = O::Builder::with_capacity_and_meta(rows.capacity(), out_meta);
     with_getter!(arg, get => {
-        for i in 0..len {
-            if mask.is_some_and(|bits| !bits.is_set(i)) {
-                builder.append_null();
-                continue;
-            }
+        append_rows!(rows, builder.append_null(), |i| {
             match f(get(i))? {
                 Some(value) => builder.try_append(value.as_ref()).map_err(FunctionError::from_vector)?,
                 None => builder.append_null(),
             }
-        }
+        });
     });
-    Ok(Vector::Flat(
-        builder.try_finish().map_err(FunctionError::from_vector)?,
-    ))
+    Ok(rows.finish(builder.try_finish().map_err(FunctionError::from_vector)?))
 }
 
 pub fn vectorize_2<L, R, O, F>(
@@ -272,21 +386,17 @@ where
         let out_val = f(lv, rv);
         return folded_constant::<O>(out_val, len, out_meta, active);
     }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    let mask = active.and_then(SelectivityVector::bitmap);
+    let rows = OutputRows::new(len, active, &O::data_type_with_meta(out_meta));
+    let mut builder = O::Builder::with_capacity_and_meta(rows.capacity(), out_meta);
     with_getter!(lhs, get_left => with_getter!(rhs, get_right => {
-        for i in 0..len {
-            if mask.is_some_and(|bits| !bits.is_set(i)) {
-                builder.append_null();
-                continue;
-            }
+        append_rows!(rows, builder.append_null(), |i| {
             match f(get_left(i), get_right(i)) {
                 Some(value) => builder.append(value.as_ref()),
                 None => builder.append_null(),
             }
-        }
+        });
     }));
-    Vector::Flat(builder.finish())
+    rows.finish(builder.finish())
 }
 
 pub fn vectorize_2_nullable_fallible<L, R, O, F>(
@@ -313,23 +423,17 @@ where
         let out_val = f(lv, rv)?;
         return folded_constant_fallible::<O>(out_val, len, out_meta, active);
     }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    let mask = active.and_then(SelectivityVector::bitmap);
+    let rows = OutputRows::new(len, active, &O::data_type_with_meta(out_meta));
+    let mut builder = O::Builder::with_capacity_and_meta(rows.capacity(), out_meta);
     with_getter!(lhs, get_left => with_getter!(rhs, get_right => {
-        for i in 0..len {
-            if mask.is_some_and(|bits| !bits.is_set(i)) {
-                builder.append_null();
-                continue;
-            }
+        append_rows!(rows, builder.append_null(), |i| {
             match f(get_left(i), get_right(i))? {
                 Some(value) => builder.try_append(value.as_ref()).map_err(FunctionError::from_vector)?,
                 None => builder.append_null(),
             }
-        }
+        });
     }));
-    Ok(Vector::Flat(
-        builder.try_finish().map_err(FunctionError::from_vector)?,
-    ))
+    Ok(rows.finish(builder.try_finish().map_err(FunctionError::from_vector)?))
 }
 
 pub fn vectorize_3_fallible<A, B, C, O, F>(
@@ -381,12 +485,9 @@ where
     {
         return vectorize_1_fallible::<C, O, _>(c, active, out_meta, |cv| f(av, bv, cv));
     }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    for i in 0..len {
-        if !lane_active(active, i) {
-            builder.append_null();
-            continue;
-        }
+    let rows = OutputRows::new(len, active, &O::data_type_with_meta(out_meta));
+    let mut builder = O::Builder::with_capacity_and_meta(rows.capacity(), out_meta);
+    append_rows!(rows, builder.append_null(), |i| {
         match (a.get(i), b.get(i), c.get(i)) {
             (Some(av), Some(bv), Some(cv)) => {
                 let out = f(av, bv, cv)?;
@@ -396,10 +497,8 @@ where
             }
             _ => builder.append_null(),
         }
-    }
-    Ok(Vector::Flat(
-        builder.try_finish().map_err(FunctionError::from_vector)?,
-    ))
+    });
+    Ok(rows.finish(builder.try_finish().map_err(FunctionError::from_vector)?))
 }
 
 /// Evaluate a scalar row callback over the active lanes, preserving constant vectors.
@@ -420,16 +519,15 @@ pub(crate) fn eval_masked_scalar(
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
+    let rows = OutputRows::new(len, active, out_type);
+    rows.reserve_expansion(out_type)
+        .map_err(FunctionError::from_vector)?;
     let mut row = Vec::with_capacity(args.len());
     match out_type {
         DataType::Utf8 => {
-            let mut builder = goose_vector::StringViewBuilder::try_with_capacity(len)
+            let mut builder = goose_vector::StringViewBuilder::try_with_capacity(rows.capacity())
                 .map_err(FunctionError::from_vector)?;
-            for i in 0..len {
-                if active.is_some_and(|s| !s.is_selected(i)) {
-                    builder.append_null();
-                    continue;
-                }
+            append_rows!(rows, builder.append_null(), |i| {
                 row.clear();
                 row.extend(args.iter().map(|v| v.get_scalar(i)));
                 match eval(&row)? {
@@ -441,17 +539,13 @@ pub(crate) fn eval_masked_scalar(
                         .try_append_str(&other.to_string())
                         .map_err(FunctionError::from_vector)?,
                 }
-            }
-            return Ok(Vector::Flat(builder.finish()));
+            });
+            return Ok(rows.finish(builder.finish()));
         }
         DataType::Binary => {
-            let mut builder = goose_vector::BinaryViewBuilder::try_with_capacity(len)
+            let mut builder = goose_vector::BinaryViewBuilder::try_with_capacity(rows.capacity())
                 .map_err(FunctionError::from_vector)?;
-            for i in 0..len {
-                if active.is_some_and(|s| !s.is_selected(i)) {
-                    builder.append_null();
-                    continue;
-                }
+            append_rows!(rows, builder.append_null(), |i| {
                 row.clear();
                 row.extend(args.iter().map(|v| v.get_scalar(i)));
                 match eval(&row)? {
@@ -464,20 +558,20 @@ pub(crate) fn eval_masked_scalar(
                         other.data_type()
                     ))),
                 }
-            }
-            return Ok(Vector::Flat(builder.finish()));
+            });
+            return Ok(rows.finish(builder.finish()));
         }
         _ => {}
     }
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        if active.is_some_and(|s| !s.is_selected(i)) {
-            out.push(ScalarValue::Null(out_type.clone()));
-            continue;
-        }
+    let mut out = Vec::with_capacity(rows.capacity());
+    append_rows!(rows, out.push(ScalarValue::Null(out_type.clone())), |i| {
         row.clear();
         row.extend(args.iter().map(|v| v.get_scalar(i)));
         out.push(eval(&row)?);
+    });
+    match Vector::from_scalars(out_type, &out).map_err(FunctionError::from_vector)? {
+        Vector::Flat(flat) => Ok(rows.finish(flat)),
+        Vector::Constant(c) => Ok(Vector::Constant(c.with_len(len))),
+        Vector::Dictionary(_) => unreachable!("scalar builder returns flat or constant"),
     }
-    Vector::from_scalars(out_type, &out).map_err(FunctionError::from_vector)
 }
