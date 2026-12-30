@@ -102,8 +102,9 @@ impl Drop for ArrowSchema {
     fn drop(&mut self) {
         if let Some(release) = self.release {
             // SAFETY: `self` is a valid initialized `ArrowSchema` whose `release` callback
-            // frees its own owned resources and sets `self.release = None`.
-            unsafe { release(self) };
+            // frees its own owned resources and clears `self.release` per the Arrow C Data spec.
+            unsafe { release(ptr::from_mut(self)) };
+            self.release = None;
         }
     }
 }
@@ -169,8 +170,9 @@ impl Drop for ArrowArray {
     fn drop(&mut self) {
         if let Some(release) = self.release {
             // SAFETY: `self` is a valid initialized `ArrowArray` whose `release` callback
-            // frees its own owned buffers/children and sets `self.release = None`.
-            unsafe { release(self) };
+            // frees its own owned buffers/children and clears `self.release` per the Arrow C spec.
+            unsafe { release(ptr::from_mut(self)) };
+            self.release = None;
         }
     }
 }
@@ -226,8 +228,9 @@ impl Drop for ArrowArrayStream {
     fn drop(&mut self) {
         if let Some(release) = self.release {
             // SAFETY: `self` is a valid initialized `ArrowArrayStream` whose `release` callback
-            // releases its private state and sets `self.release = None`.
-            unsafe { release(self) };
+            // releases its private state and clears `self.release` per the Arrow C Stream spec.
+            unsafe { release(ptr::from_mut(self)) };
+            self.release = None;
         }
     }
 }
