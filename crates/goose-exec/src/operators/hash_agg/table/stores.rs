@@ -48,6 +48,9 @@ use crate::operators::hash_agg::table::null_group_bitmap;
 use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_view_bytes;
+#[cfg(feature = "test-utils")]
+use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
+use crate::primitives::tuple_arena::eq_arena_views;
 pub struct I64KeyStore {
     key_type: DataType,
     pub(crate) keys: Vec<i64>,
@@ -438,18 +441,12 @@ impl GroupKeyStore for Utf8KeyStore {
 
     #[inline]
     fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, _ctx: &(u32, usize)) -> bool {
-        let sa = self.views[gid];
-        let sb = other.views[o_gid];
-        if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
-            return false;
-        }
-        if sa.is_inline() {
-            sa.eq_inline(&sb)
-        } else {
-            let a = stored_view_bytes(&sa, &self.arena);
-            let b = stored_view_bytes(&sb, &other.arena);
-            a.as_ptr() == b.as_ptr() || a == b
-        }
+        eq_arena_views(
+            self.views[gid],
+            &self.arena,
+            other.views[o_gid],
+            &other.arena,
+        )
     }
 
     #[inline]
@@ -505,7 +502,13 @@ impl Utf8AggTable {
         input_buffers: &[StringBuffer],
         hash: u64,
     ) -> u32 {
-        self.find_or_insert_view_with_base_paged(input, input_buffers, None, hash, 1024 * 1024)
+        self.find_or_insert_view_with_base_paged(
+            input,
+            input_buffers,
+            None,
+            hash,
+            MAX_UTF8_PAGE_BYTES,
+        )
     }
 
     #[inline]

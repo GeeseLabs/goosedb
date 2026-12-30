@@ -37,7 +37,6 @@ pub use self::arena::MAX_UTF8_PAGE_BYTES;
 #[cfg(feature = "test-utils")]
 pub use self::arena::MIN_UTF8_PAGE_BYTES;
 pub use self::arena::StringArena;
-use self::arena::eq_bytes_fast;
 pub(crate) use self::arena::eq_stored_str_view;
 pub(crate) use self::arena::rebase;
 pub use self::arena::store_str_bytes;
