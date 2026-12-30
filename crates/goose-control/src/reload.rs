@@ -118,7 +118,10 @@ impl ControlPlane {
     }
 
     pub fn with_workspace_file(self, path: PathBuf) -> Self {
-        self.with_workspace_source(Arc::new(LocalWorkspaceSource::new(path)))
+        let global = Arc::clone(&self.global);
+        self.with_workspace_source(Arc::new(LocalWorkspaceSource::with_global_context(
+            path, global,
+        )))
     }
 
     pub fn workspace_source(&self) -> Option<Arc<dyn WorkspaceSource>> {

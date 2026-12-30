@@ -82,6 +82,7 @@ fn aggregate_state_grows(expr: &Expr) -> bool {
 /// decoded input; a spillable operator may also own query state and encode a second
 /// copy of its input for replay. Pure scans and other streaming queries keep running.
 pub fn acquire(
+    host: &goose_ir::GlobalContext,
     plan: &LogicalPlan,
     scan_bytes: u64,
     config: &ExecutionConfig,
@@ -90,7 +91,7 @@ pub fn acquire(
     if scan_bytes == 0 || !matches!(config.execution_mode, ExecutionMode::Local) {
         return Ok(None);
     }
-    let Some(budget) = goose_vector::ContainerMemory::current() else {
+    let Some(budget) = goose_vector::ContainerMemory::current_for_host(host) else {
         return Ok(None);
     };
     if !materializes(plan) {
@@ -100,8 +101,7 @@ pub fn acquire(
     let input = usize::try_from(scan_bytes).unwrap_or(usize::MAX);
     let state = input.min(config.memory_limit_bytes.unwrap_or(capacity));
     let weight = input.saturating_mul(2).saturating_add(state).min(capacity);
-    let admission =
-        goose_ir::GlobalContext::current().extension_or_init(|_| LocalAdmission::default());
+    let admission = host.extension_or_init(|_| LocalAdmission::default());
     admission
         .wait(capacity, weight, config.query_deadline, cancel)
         .map(Some)

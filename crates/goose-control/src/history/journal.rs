@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::history::Entries;
 use crate::history::QueryHistory;
@@ -33,7 +34,21 @@ use crate::history::QueryRecord;
 impl QueryHistory {
     /// Recover a private, single-writer directory before accepting queries.
     pub fn open(dir: &Path, max_entries: usize) -> io::Result<Self> {
-        let dir = goose_ir::GlobalContext::current().absolute_path(dir)?;
+        Self::open_with_global_and_ids(
+            dir,
+            max_entries,
+            Arc::clone(goose_ir::GlobalContext::global()),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn open_with_global_and_ids(
+        dir: &Path,
+        max_entries: usize,
+        global: Arc<goose_ir::GlobalContext>,
+        ids: Arc<crate::jobs::JobIdGenerator>,
+    ) -> io::Result<Self> {
+        let dir = global.absolute_path(dir)?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -52,7 +67,7 @@ impl QueryHistory {
             return Err(io::Error::other("Expected a regular query history file"));
         }
         let file = open_file(&path, false)?;
-        let mut history = Self::new(max_entries);
+        let mut history = Self::with_global_and_ids(max_entries, Arc::clone(&global), ids);
         let mut lines = 0;
         let mut repair = false;
         let mut reader = BufReader::new(&file);
@@ -86,9 +101,11 @@ impl QueryHistory {
         // Repair the tail before any append can join it to a new record.
         log.flush(&history.entries)?;
         if let Some(last) = history.entries.lock().back() {
+            history.ids.resume_after(&last.record.query_id);
             crate::jobs::resume_after(&last.record.query_id);
         }
         history.writer = Some(Arc::new(Writer {
+            global: RwLock::new(global),
             queued: AtomicBool::new(false),
             log: Mutex::new(Some(log)),
         }));
@@ -112,22 +129,28 @@ fn open_file(path: &Path, fresh: bool) -> io::Result<File> {
 }
 
 pub(crate) struct Writer {
+    global: RwLock<Arc<goose_ir::GlobalContext>>,
     queued: AtomicBool,
     log: Mutex<Option<Log>>,
 }
 
 impl Writer {
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        *self.global.write() = global;
+    }
+
     // The ring itself is the bounded queue. At most one follow-up flush can
     // wait behind an active write, even if storage stalls.
     pub(crate) fn schedule(self: &Arc<Self>, entries: &Entries) {
         if self.queued.swap(true, Ordering::AcqRel) {
             return;
         }
+        let global = Arc::clone(&self.global.read());
         let writer = self.clone();
         let entries = entries.clone();
         let runtime = goose_io::io_runtime();
         let _guard = runtime.enter();
-        drop(crate::spawn_blocking(move || {
+        drop(crate::spawn_blocking(&global, move || {
             let mut guard = writer.log.lock();
             writer.queued.store(false, Ordering::Release);
             if let Some(log) = guard.as_mut() {

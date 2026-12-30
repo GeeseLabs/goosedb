@@ -50,7 +50,15 @@ pub fn is_usable_advertise_ip(ip: IpAddr) -> bool {
 /// Auto-detects the non-loopback advertise host via a non-sending UDP connect probe, falling back
 /// to `127.0.0.1` when offline or sandboxed.
 pub fn detect_advertise_host(bound_ip: Option<std::net::IpAddr>) -> String {
-    if let Some(ip) = goose_ir::GlobalContext::current()
+    detect_advertise_host_for_host(goose_ir::GlobalContext::global(), bound_ip)
+}
+
+/// Auto-detects the advertise host using an explicit [`goose_ir::GlobalContext`] for `POD_IP`.
+pub fn detect_advertise_host_for_host(
+    host: &goose_ir::GlobalContext,
+    bound_ip: Option<std::net::IpAddr>,
+) -> String {
+    if let Some(ip) = host
         .env_var("POD_IP")
         .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
         .map(|ip| ip.to_canonical())

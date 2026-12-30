@@ -28,7 +28,7 @@ use goose_io::OpenDalObjectStore;
 use parking_lot::Mutex;
 
 use crate::ControlError;
-use crate::now_epoch_ms;
+use crate::history::now_epoch_ms_for_host;
 
 /// Low bits of an epoch-scoped job ID that hold the per-epoch sequence.
 const SEQ_BITS: u32 = 40;
@@ -54,6 +54,7 @@ struct Held {
 }
 
 pub(crate) struct StateLease {
+    pub(crate) global: Arc<goose_ir::GlobalContext>,
     remote: Arc<OpenDalObjectStore>,
     path: String,
     holder: String,
@@ -89,6 +90,7 @@ fn lost_error() -> ControlError {
 impl StateLease {
     /// Takes the next epoch of the state root, creating the lease on first use.
     pub(crate) fn acquire(
+        global: Arc<goose_ir::GlobalContext>,
         remote: Arc<OpenDalObjectStore>,
         root: &str,
         holder: String,
@@ -118,7 +120,7 @@ impl StateLease {
                 state_id: state_id.clone(),
                 epoch,
                 holder: holder.clone(),
-                updated_at_ms: now_epoch_ms(),
+                updated_at_ms: now_epoch_ms_for_host(&global),
             })?;
             let store = remote.clone();
             let key = path.clone();
@@ -136,6 +138,7 @@ impl StateLease {
             if let Some(etag) = written {
                 log::info!("Coordinator {holder} holds state {state_id} at epoch {epoch}");
                 return Ok(Arc::new(Self {
+                    global,
                     remote,
                     path,
                     holder,
@@ -215,7 +218,7 @@ impl StateLease {
             state_id: self.state_id.clone(),
             epoch,
             holder: self.holder.clone(),
-            updated_at_ms: now_epoch_ms(),
+            updated_at_ms: now_epoch_ms_for_host(&self.global),
         })?;
         let store = self.remote.clone();
         let key = self.path.clone();

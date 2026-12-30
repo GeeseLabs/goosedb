@@ -216,8 +216,7 @@ impl PlanningPhase {
         }
     }
 
-    fn now_ns(self) -> u64 {
-        let host = goose_ir::GlobalContext::current();
+    fn now_ns(self, host: &goose_ir::GlobalContext) -> u64 {
         match self {
             Self::PlannerCpu => host.thread_cpu_time_ns(),
             Self::SourceRefresh | Self::WorkerLease => None,
@@ -227,34 +226,45 @@ impl PlanningPhase {
 }
 
 /// Time one statement spent in each [`PlanningPhase`], summed over its attempts.
-#[derive(Default)]
-pub(crate) struct PlanningPhases([Cell<u64>; PlanningPhase::ALL.len()]);
+pub(crate) struct PlanningPhases {
+    host: std::sync::Arc<goose_ir::GlobalContext>,
+    totals: [Cell<u64>; PlanningPhase::ALL.len()],
+}
 
 impl PlanningPhases {
+    pub(crate) fn new(host: std::sync::Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            host,
+            totals: Default::default(),
+        }
+    }
+
     /// Charges the time until the guard drops to `phase`, on failure too.
     #[must_use]
     pub(crate) fn enter(&self, phase: PlanningPhase) -> PhaseTimer<'_> {
         PhaseTimer {
-            total: &self.0[phase as usize],
+            host: &self.host,
+            total: &self.totals[phase as usize],
             phase,
-            started: phase.now_ns(),
+            started: phase.now_ns(&self.host),
         }
     }
 
     pub(crate) fn total_ns(&self, phase: PlanningPhase) -> u64 {
-        self.0[phase as usize].get()
+        self.totals[phase as usize].get()
     }
 
     /// Adds the statement to the totals of this host.
     pub(crate) fn publish(&self) {
-        let totals = PlanningTotals::current();
-        for (total, phase) in totals.0.iter().zip(&self.0) {
+        let totals = PlanningTotals::for_host(&self.host);
+        for (total, phase) in totals.0.iter().zip(&self.totals) {
             total.fetch_add(phase.get(), Ordering::Relaxed);
         }
     }
 }
 
 pub(crate) struct PhaseTimer<'a> {
+    host: &'a goose_ir::GlobalContext,
     total: &'a Cell<u64>,
     phase: PlanningPhase,
     started: u64,
@@ -262,7 +272,7 @@ pub(crate) struct PhaseTimer<'a> {
 
 impl Drop for PhaseTimer<'_> {
     fn drop(&mut self) {
-        let elapsed = self.phase.now_ns().saturating_sub(self.started);
+        let elapsed = self.phase.now_ns(self.host).saturating_sub(self.started);
         self.total.set(self.total.get().saturating_add(elapsed));
     }
 }
@@ -271,8 +281,8 @@ impl Drop for PhaseTimer<'_> {
 pub(crate) struct PlanningTotals([AtomicU64; PlanningPhase::ALL.len()]);
 
 impl PlanningTotals {
-    pub(crate) fn current() -> std::sync::Arc<Self> {
-        goose_ir::GlobalContext::current().extension_or_init(|_| Self::default())
+    pub(crate) fn for_host(host: &goose_ir::GlobalContext) -> std::sync::Arc<Self> {
+        host.extension_or_init(|_| Self::default())
     }
 
     pub(crate) fn seconds(&self, phase: PlanningPhase) -> f64 {

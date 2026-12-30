@@ -57,11 +57,11 @@ struct SandboxPosture {
 
 impl SandboxPosture {
     fn from_control(control: &ControlPlane) -> Self {
-        let _global = control.global_context().enter();
         let session = control.catalog.read_session();
         let job = &control.jobs.options;
         let baseline = control.baseline();
         let limits = baseline.runtime.workspace_limits();
+        let io = goose_io::IoGlobalContext::of(&control.global);
         Self {
             local_path_confinement: matches!(
                 session.location_policy().local,
@@ -77,7 +77,7 @@ impl SandboxPosture {
             default_timeout_ms: job.default_timeout_ms.or(limits.timeout_ms),
             scratch_enabled: control.spill_dir.is_some(),
             job_store_tier: job.job_store_tier.as_str().into(),
-            object_cache_enabled: goose_io::caching::process_cache().is_some(),
+            object_cache_enabled: goose_io::caching::process_cache_in(&io).is_some(),
             max_input_rows: job.max_input_rows,
             max_input_bytes: job.max_input_bytes,
         }
@@ -92,8 +92,8 @@ struct RegisterWorkerRequest {
     rpc_addr: String,
     #[serde(default)]
     http_addr: Option<String>,
-    #[serde(default = "default_cores")]
-    cpu_cores: usize,
+    #[serde(default)]
+    cpu_cores: Option<usize>,
     #[serde(default)]
     memory_budget_bytes: Option<u64>,
     #[serde(default)]
@@ -102,10 +102,6 @@ struct RegisterWorkerRequest {
     engine_version: Option<String>,
     #[serde(default)]
     git_sha: Option<String>,
-}
-
-fn default_cores() -> usize {
-    goose_ir::GlobalContext::current().available_parallelism()
 }
 
 #[derive(Deserialize)]
@@ -133,7 +129,11 @@ pub(crate) async fn cluster_reload(req: &ParsedHttpRequest, control: &ControlPla
         ));
     }
     let ctrl = control.clone();
-    match spawn_checked("Server reload task failed", move || ctrl.reload()).await {
+    match spawn_checked(&control.global, "Server reload task failed", move || {
+        ctrl.reload()
+    })
+    .await
+    {
         Ok(summary) => HttpOut::json(200, &summary),
         Err(error) => HttpOut::error(&error),
     }
@@ -173,6 +173,9 @@ pub(crate) async fn register_worker(req: &ParsedHttpRequest, control: &ControlPl
         return response;
     }
     let ctrl = control.clone();
+    let cpu_cores = parsed
+        .cpu_cores
+        .unwrap_or_else(|| control.global.available_parallelism());
     let worker_id = parsed.worker_id;
     let log_id = worker_id.clone();
     let memory_budget_bytes = parsed.memory_budget_bytes;
@@ -181,12 +184,12 @@ pub(crate) async fn register_worker(req: &ParsedHttpRequest, control: &ControlPl
         parsed.engine_version,
         parsed.git_sha,
     );
-    let res = spawn_checked("Join error", move || {
+    let res = spawn_checked(&control.global, "Join error", move || {
         let mut entry = ctrl.register_worker_instance(
             worker_id.clone(),
             parsed.rpc_addr,
             parsed.http_addr,
-            parsed.cpu_cores,
+            cpu_cores,
             parsed.instance_id,
             build,
         )?;
@@ -326,7 +329,7 @@ pub(crate) async fn worker_slots(
         }
     };
     let auth = control.cluster.rpc_auth();
-    let result = spawn_checked("Read worker slot counters", move || {
+    let result = spawn_checked(&control.global, "Read worker slot counters", move || {
         let _auth = transport::RpcAuthScope::enter(auth.as_ref());
         let message = transport::send_rpc(&worker.rpc_addr, &WireMessage::ReadWorkerSlots { after })
             .map_err(ControlError::from_distributed)?;

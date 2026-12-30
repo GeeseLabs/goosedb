@@ -23,10 +23,10 @@ use std::time::Duration;
 use goose_ir::GlobalContext;
 use goose_ir::TenantTag;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::ControlError;
 use crate::WorkloadClass;
-use crate::cluster::monotonic_now_ns;
 use crate::jobs::CANCELLED;
 use crate::jobs::StopReason;
 
@@ -111,10 +111,17 @@ impl QueryPoolQueue {
 }
 
 struct QueryPoolState {
+    global: RwLock<Arc<GlobalContext>>,
     thread_name: &'static str,
     max_workers: usize,
     queue: Mutex<QueryPoolQueue>,
     wake: parking_lot::Condvar,
+}
+
+impl QueryPoolState {
+    fn monotonic_now_ns(&self) -> u64 {
+        self.global.read().monotonic_ns()
+    }
 }
 
 pub(crate) struct QueryExecutionPool {
@@ -130,7 +137,12 @@ pub(crate) struct SyncExecSlotGuard {
 
 impl Drop for SyncExecSlotGuard {
     fn drop(&mut self) {
-        let elapsed_ms = (monotonic_now_ns().saturating_sub(self.started_ns) / 1_000_000).max(1);
+        let elapsed_ms = (self
+            .state
+            .monotonic_now_ns()
+            .saturating_sub(self.started_ns)
+            / 1_000_000)
+            .max(1);
         let mut q = self.state.queue.lock();
         q.running_jobs = q.running_jobs.saturating_sub(1);
         if self.class != WorkloadClass::Interactive {
@@ -143,13 +155,18 @@ impl Drop for SyncExecSlotGuard {
 }
 
 impl QueryExecutionPool {
-    pub(crate) fn new(max_workers: usize) -> Self {
-        Self::named(max_workers, "goose-query-exec")
+    pub(crate) fn new(global: Arc<GlobalContext>, max_workers: usize) -> Self {
+        Self::named(global, max_workers, "goose-query-exec")
     }
 
-    fn named(max_workers: usize, thread_name: &'static str) -> Self {
+    pub(crate) fn set_global_context(&self, global: Arc<GlobalContext>) {
+        *self.state.global.write() = global;
+    }
+
+    fn named(global: Arc<GlobalContext>, max_workers: usize, thread_name: &'static str) -> Self {
         Self {
             state: Arc::new(QueryPoolState {
+                global: RwLock::new(global),
                 thread_name,
                 max_workers: max_workers.max(1),
                 queue: Mutex::new(QueryPoolQueue {
@@ -273,7 +290,7 @@ impl QueryExecutionPool {
                     state: Arc::clone(&self.state),
                     class,
                     sched_tenant: sched_tenant.clone(),
-                    started_ns: monotonic_now_ns(),
+                    started_ns: self.state.monotonic_now_ns(),
                 });
             }
             let wait = deadline
@@ -316,11 +333,12 @@ impl QueryExecutionPool {
             let Some(task) = task else {
                 return;
             };
-            let started_ns = monotonic_now_ns();
+            let started_ns = state.monotonic_now_ns();
             let class = task.class;
             let sched_tenant = task.sched_tenant;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task.run));
-            let elapsed_ms = (monotonic_now_ns().saturating_sub(started_ns) / 1_000_000).max(1);
+            let elapsed_ms =
+                (state.monotonic_now_ns().saturating_sub(started_ns) / 1_000_000).max(1);
             let mut q = state.queue.lock();
             q.running_jobs = q.running_jobs.saturating_sub(1);
             if class != WorkloadClass::Interactive {
@@ -361,14 +379,14 @@ impl ControlPool {
     pub(crate) fn cancel(global: &Arc<GlobalContext>) -> Arc<Self> {
         Arc::new(Self {
             global: global.clone(),
-            pool: QueryExecutionPool::named(4, "goose-control-cancel"),
+            pool: QueryExecutionPool::named(global.clone(), 4, "goose-control-cancel"),
         })
     }
 
     pub(crate) fn io(global: &Arc<GlobalContext>) -> Arc<Self> {
         Arc::new(Self {
             global: global.clone(),
-            pool: QueryExecutionPool::named(8, "goose-control-io"),
+            pool: QueryExecutionPool::named(global.clone(), 8, "goose-control-io"),
         })
     }
 

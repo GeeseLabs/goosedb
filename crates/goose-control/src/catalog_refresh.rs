@@ -58,7 +58,7 @@ impl ControlPlane {
         let refreshed = {
             let staged = staged.clone();
             let tables = Arc::clone(&tables);
-            refresh_tables(tables.len(), remote, move |index, probes| {
+            refresh_tables(&self.global, tables.len(), remote, move |index, probes| {
                 let previous = &tables[index];
                 let fresh = staged.refresh_source(previous, Some(probes))?;
                 let record = fresh.as_ref().unwrap_or(previous);
@@ -175,6 +175,7 @@ impl<T, F: Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError>> RefreshPa
 /// After a failure no further table starts. Tables start in order, so the error returned is
 /// that of the first failing table however the threads interleave.
 pub fn refresh_tables<T: Send + 'static>(
+    host: &Arc<goose_ir::GlobalContext>,
     count: usize,
     workers: usize,
     refresh: impl Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError> + Send + Sync + 'static,
@@ -194,7 +195,7 @@ pub fn refresh_tables<T: Send + 'static>(
     // busy blocking pool delays the refresh without stalling it.
     let helpers = workers.min(count).min(MAX_CONCURRENT_TABLES);
     if helpers > 1 && tokio::runtime::Handle::try_current().is_ok() {
-        let slots = goose_ir::GlobalContext::current()
+        let slots = host
             .extension_or_init(|_| RefreshHelpers(Arc::new(Semaphore::new(MAX_REFRESH_HELPERS))));
         let deadline = goose_vector::QueryDeadline::current();
         let budget = goose_vector::ScanByteBudget::current();
@@ -204,7 +205,7 @@ pub fn refresh_tables<T: Send + 'static>(
             };
             let pass = Arc::clone(&pass);
             let budget = budget.clone();
-            drop(crate::spawn_blocking(move || {
+            drop(crate::spawn_blocking(host, move || {
                 let _slot = slot;
                 let _deadline = deadline.enter();
                 let _budget = budget.enter();

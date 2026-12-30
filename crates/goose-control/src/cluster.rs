@@ -30,7 +30,7 @@ use parking_lot::RwLock;
 
 pub use self::types::*;
 use crate::ControlError;
-use crate::history::now_epoch_ms;
+use crate::history::now_epoch_ms_for_host;
 use crate::metrics::metric;
 
 #[derive(Default)]
@@ -41,8 +41,7 @@ struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
-    fn active_snapshot(&self, timeout: std::time::Duration) -> Vec<WorkerEntry> {
-        let now_ns = monotonic_now_ns();
+    fn active_snapshot(&self, now_ns: u64, timeout: std::time::Duration) -> Vec<WorkerEntry> {
         self.active
             .values()
             .cloned()
@@ -134,6 +133,7 @@ impl WorkerRegistry {
 /// Manages registered workers, heartbeats, graceful drain, stale eviction,
 /// adaptive scale-up-first routing, and cluster metrics.
 pub struct ClusterState {
+    global: RwLock<Arc<goose_ir::GlobalContext>>,
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
     pub(crate) generation: RwLock<crate::ServerGeneration>,
     workers: RwLock<WorkerRegistry>,
@@ -178,7 +178,20 @@ impl Drop for WarmWorkerLease<'_> {
 
 impl ClusterState {
     pub fn new(scale_out_threshold_bytes: u64) -> Self {
+        Self::with_global_context(
+            scale_out_threshold_bytes,
+            Arc::clone(goose_ir::GlobalContext::global()),
+        )
+    }
+
+    pub fn with_global_context(
+        scale_out_threshold_bytes: u64,
+        global: Arc<goose_ir::GlobalContext>,
+    ) -> Self {
+        let seed = global.entropy_u64(goose_ir::runtime::EntropyDomain::Ids);
+        let now_ms = now_epoch_ms_for_host(&global);
         Self {
+            global: RwLock::new(global),
             pool: Default::default(),
             generation: RwLock::default(),
             workers: RwLock::default(),
@@ -186,23 +199,42 @@ impl ClusterState {
             shuffle_uri: RwLock::new(None),
             scale_out_threshold_bytes: AtomicU64::new(scale_out_threshold_bytes),
             stale_timeout_ms: AtomicU64::new(DEFAULT_STALE_TIMEOUT_MS),
-            worker_generation: AtomicU64::new(
-                goose_ir::GlobalContext::current()
-                    .entropy_u64(goose_ir::runtime::EntropyDomain::Ids),
-            ),
+            worker_generation: AtomicU64::new(seed),
             active_queries: AtomicUsize::new(0),
             tenant_queries: parking_lot::Mutex::new(goose_ir::WfqClock::new(0)),
-            last_activity_ms: AtomicU64::new(now_epoch_ms()),
+            last_activity_ms: AtomicU64::new(now_ms),
         }
+    }
+
+    pub(crate) fn global_context(&self) -> Arc<goose_ir::GlobalContext> {
+        Arc::clone(&self.global.read())
+    }
+
+    pub(crate) fn set_global_context(&self, global: Arc<goose_ir::GlobalContext>) {
+        if let Some(pool) = self.pool.get() {
+            pool.set_global_context(Arc::clone(&global));
+        }
+        let now_ms = now_epoch_ms_for_host(&global);
+        self.last_activity_ms.store(now_ms, Ordering::Relaxed);
+        *self.global.write() = global;
+    }
+
+    pub(crate) fn now_epoch_ms(&self) -> u64 {
+        now_epoch_ms_for_host(&self.global.read())
+    }
+
+    pub(crate) fn monotonic_now_ns(&self) -> u64 {
+        monotonic_now_ns(&self.global.read())
     }
 
     pub fn touch_activity(&self) {
         self.last_activity_ms
-            .store(now_epoch_ms(), Ordering::Relaxed);
+            .store(self.now_epoch_ms(), Ordering::Relaxed);
     }
 
     pub fn idle_elapsed_ms(&self) -> u64 {
-        now_epoch_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
+        self.now_epoch_ms()
+            .saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
     }
 
     pub fn set_shuffle_uri(&self, uri: Option<String>) {
@@ -260,7 +292,7 @@ impl ClusterState {
     pub fn begin_query_for(self: &Arc<Self>, tenant: goose_ir::TenantTag) -> ActiveQueryGuard {
         self.active_queries.fetch_add(1, Ordering::Relaxed);
         self.last_activity_ms
-            .store(now_epoch_ms(), Ordering::Relaxed);
+            .store(self.now_epoch_ms(), Ordering::Relaxed);
         self.tenant_queries.lock().activate(&tenant);
         ActiveQueryGuard {
             tenant,
@@ -290,7 +322,7 @@ impl ClusterState {
         let active_queries = self.active_queries.load(Ordering::Relaxed);
         let pool = self.pool.get().map(|p| p.metrics());
         let queued_queries = pool.as_ref().map_or(0, |p| p.queued);
-        let now = now_epoch_ms();
+        let now = self.now_epoch_ms();
         let last = self.last_activity_ms.load(Ordering::Relaxed);
         let idle_seconds = if active_queries > 0 || queued_queries > 0 {
             0
@@ -379,7 +411,7 @@ impl Drop for ActiveQueryGuard {
         self.cluster.active_queries.fetch_sub(1, Ordering::Relaxed);
         self.cluster
             .last_activity_ms
-            .store(now_epoch_ms(), Ordering::Relaxed);
+            .store(self.cluster.now_epoch_ms(), Ordering::Relaxed);
     }
 }
 
@@ -427,7 +459,7 @@ pub fn estimate_physical_scan_bytes(
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub fn monotonic_now_ns_for_test() -> u64 {
-    monotonic_now_ns()
+    monotonic_now_ns(goose_ir::GlobalContext::global())
 }
 
 #[cfg(feature = "test-utils")]

@@ -38,7 +38,6 @@ use crate::RboTraceDto;
 use crate::RoutingMode;
 use crate::WorkerLifecycleState;
 use crate::aggregate_bytes_scanned;
-use crate::cluster::monotonic_now_ns;
 use crate::execution::explain::ExplainAnalyzeInput;
 use crate::execution::explain::ExplainOnlyInput;
 use crate::execution::explain::FinalizePlanRequest;
@@ -588,7 +587,8 @@ impl ControlPlane {
             ..
         }) = explain_mode
         {
-            let wall_ms = (monotonic_now_ns().saturating_sub(ctx.started_ns) as f64) / 1_000_000.0;
+            let wall_ms =
+                (self.global.monotonic_ns().saturating_sub(ctx.started_ns) as f64) / 1_000_000.0;
             return Ok((
                 build_explain_only_response(ExplainOnlyInput {
                     query_id: ctx.query_id,
@@ -609,6 +609,7 @@ impl ControlPlane {
             .scan_byte_budget
             .set_cpu_capacity(exec_cfg.num_drivers);
         let _local_admission = crate::local_admission::acquire(
+            &self.global,
             &opt_plan,
             estimated_scan_bytes,
             &exec_cfg,
@@ -700,7 +701,7 @@ impl ControlPlane {
                 }
                 (other, _) => other,
             };
-            let planning_ns = monotonic_now_ns().saturating_sub(ctx.started_ns);
+            let planning_ns = self.global.monotonic_ns().saturating_sub(ctx.started_ns);
             let budget = &exec_cfg.scan_byte_budget;
             let before = budget.stage_progress().2;
             let result = self.coordinator.execute_plan_with_options(
@@ -722,7 +723,7 @@ impl ControlPlane {
             if !initial.is_empty()
                 && let Some((ns, _)) = budget.observed_query_cpu()
             {
-                crate::metrics::record_worker_cpu(ctx.scheduling_tenant, ns);
+                crate::metrics::record_worker_cpu(&self.global, ctx.scheduling_tenant, ns);
             }
             let observed = budget.stage_progress().2.saturating_sub(before);
             let reported = result
@@ -744,7 +745,7 @@ impl ControlPlane {
             };
             (batches, profile, emitted, captured)
         };
-        let post_exec_t0_ns = monotonic_now_ns();
+        let post_exec_t0_ns = self.global.monotonic_ns();
         if let Some(spec) = temp_sink {
             let (_, info) = self
                 .catalog
@@ -754,11 +755,12 @@ impl ControlPlane {
             profile.sink_summary = Some(info);
         }
         let rendered = render_plans();
-        let control_post_ns = monotonic_now_ns().saturating_sub(post_exec_t0_ns);
+        let control_post_ns = self.global.monotonic_ns().saturating_sub(post_exec_t0_ns);
         if let Some(timing) = profile.query_timing.as_mut() {
             timing.post_exec_ns = timing.post_exec_ns.saturating_add(control_post_ns);
         }
-        let wall_ms = (monotonic_now_ns().saturating_sub(ctx.started_ns) as f64) / 1_000_000.0;
+        let wall_ms =
+            (self.global.monotonic_ns().saturating_sub(ctx.started_ns) as f64) / 1_000_000.0;
         let bytes_scanned = aggregate_bytes_scanned(&profile);
         let pruned_row_groups = profile.aggregate_pruned_row_groups();
         let pruned_files = profile.aggregate_pruned_files();

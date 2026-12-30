@@ -300,8 +300,8 @@ impl Uploads {
         Ok(uploads)
     }
 
-    pub fn prune(&self) {
-        let now = now_epoch_ms();
+    pub fn prune(&self, host: &goose_ir::GlobalContext) {
+        let now = crate::history::now_epoch_ms_for_host(host);
         self.entries.lock().retain(|_, u| u.expires > now);
     }
 
@@ -310,11 +310,12 @@ impl Uploads {
         control: &ControlPlane,
         id: &str,
     ) -> exn::Result<Arc<Upload>, ControlError> {
+        let now = crate::history::now_epoch_ms_for_host(&control.global);
         self.entries
             .lock()
             .get(id)
             .filter(|u| {
-                u.expires > now_epoch_ms()
+                u.expires > now
                     && u.tenant == control.tenant().id()
                     && u.subject == control.principal.subject
             })
@@ -360,11 +361,12 @@ impl Uploads {
 
     pub fn publish(
         &self,
+        host: &goose_ir::GlobalContext,
         id: String,
         upload: Upload,
         limit: usize,
     ) -> exn::Result<(), ControlError> {
-        self.prune();
+        self.prune(host);
         let mut entries = self.entries.lock();
         if let Data::Memory(_, bytes) = &upload.data {
             let used: usize = entries
@@ -484,7 +486,8 @@ impl JobManager {
             tenant: control.tenant().id().into(),
             subject: control.principal.subject.clone(),
             format: logical_format,
-            expires: now_epoch_ms().saturating_add(3_600_000),
+            expires: crate::history::now_epoch_ms_for_host(&control.global)
+                .saturating_add(3_600_000),
             sha256: String::new(),
             data,
         })

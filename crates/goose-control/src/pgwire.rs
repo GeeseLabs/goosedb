@@ -96,7 +96,7 @@ impl PgWireServer {
         let failed = |e| ControlError::transport(format!("PostgreSQL bind error on {addr}: {e}"));
         let listener = TcpListener::bind(addr).await.map_err(failed)?;
         let local_addr = listener.local_addr().map_err(failed)?;
-        let (max_sessions, _) = http_server::default_http_connection_limits();
+        let (max_sessions, _) = http_server::default_http_connection_limits(&control.global);
         Ok(Self {
             listener,
             local_addr,

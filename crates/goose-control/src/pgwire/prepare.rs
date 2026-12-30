@@ -403,7 +403,8 @@ impl Session<'_> {
         let plane = self.plane().await?;
         let mut refusal = self.write_refusal(&plane);
         let request = self.request(refusal.as_ref(), sql, params);
-        let planned = spawn_checked("Query planning failed", move || {
+        let global = Arc::clone(&plane.global);
+        let planned = spawn_checked(&global, "Query planning failed", move || {
             let access = Access::classify(&request)?;
             if request.read_only && access.is_write() {
                 return Ok(None);

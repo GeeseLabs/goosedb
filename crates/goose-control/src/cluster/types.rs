@@ -251,15 +251,14 @@ pub(crate) struct HeartbeatAt {
     pub(crate) now_ns: u64,
 }
 
-/// The current reading of the context's monotonic clock.
-pub(crate) fn monotonic_now_ns() -> u64 {
-    goose_ir::GlobalContext::current().monotonic_ns()
+/// The current reading of `host`'s monotonic clock.
+pub(crate) fn monotonic_now_ns(host: &goose_ir::GlobalContext) -> u64 {
+    host.monotonic_ns()
 }
 
-/// Whether the current context runs under a simulation runtime.
-pub(crate) fn simulation_active() -> bool {
-    goose_ir::runtime::simulation_installed()
-        && goose_ir::GlobalContext::current().simulation().is_some()
+/// Whether `host` runs under a simulation runtime.
+pub(crate) fn simulation_active(host: &goose_ir::GlobalContext) -> bool {
+    goose_ir::runtime::simulation_installed() && host.simulation().is_some()
 }
 
 pub(crate) fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -302,7 +301,7 @@ pub struct WorkerEntry {
     pub(crate) last_seen: Instant,
     /// Liveness on the context's monotonic clock, so worker timeouts follow virtual
     /// time under a simulation runtime. `last_seen` orders load samples only.
-    #[serde(skip, default = "monotonic_now_ns")]
+    #[serde(skip)]
     pub(crate) seen_ns: u64,
     #[serde(skip)]
     pub(crate) drain_sample: Option<Instant>,

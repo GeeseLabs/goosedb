@@ -868,10 +868,11 @@ pub(crate) fn error_next_action(code: goose_ir::ErrorCode, retryable: bool) -> &
 }
 
 pub(crate) async fn spawn_checked<T: Send + 'static>(
+    global: &std::sync::Arc<goose_ir::GlobalContext>,
     panic_ctx: &'static str,
     f: impl FnOnce() -> exn::Result<T, ControlError> + Send + 'static,
 ) -> exn::Result<T, ControlError> {
-    crate::spawn_blocking(f)
+    crate::spawn_blocking(global, f)
         .await
         .map_err(|e| exn::Exn::new(ControlError::internal(format!("{panic_ctx}: {e}"))))
         .and_then(|r| r)

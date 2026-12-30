@@ -40,11 +40,10 @@ use crate::RoutingMode;
 use crate::WorkloadClass;
 use crate::batches_to_json_rows;
 use crate::catalog;
-use crate::cluster::monotonic_now_ns;
+use crate::history::now_epoch_ms_for_host;
 use crate::history::redaction::redact_log_preview;
 use crate::metrics::PlanningPhase;
 use crate::metrics::PlanningPhases;
-use crate::now_epoch_ms;
 use crate::planning::AdmissionPlan;
 use crate::planning::PlanCapture;
 use crate::planning::PreparedStatement;
@@ -132,10 +131,10 @@ impl ControlPlane {
                 .map_err(ControlError::from_io)?;
         }
         let _scan_scope = scan_budget.enter();
-        let started_at_ms = now_epoch_ms();
-        let started_ns = monotonic_now_ns();
+        let started_at_ms = now_epoch_ms_for_host(&self.global);
+        let started_ns = self.global.monotonic_ns();
         let _active_guard = self.cluster.begin_query_for(caller_tenant.clone());
-        let phases = PlanningPhases::default();
+        let phases = PlanningPhases::new(Arc::clone(&self.global));
 
         let mut chosen_route = RoutingMode::LocalScaleUp;
         let evicted_workers = std::cell::Cell::new(0);
@@ -570,7 +569,7 @@ impl ControlPlane {
             Err(_) => QueryStatus::Failed,
         };
         let wall_ms = response.map_or_else(
-            || (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0,
+            || (self.global.monotonic_ns().saturating_sub(started_ns) as f64) / 1_000_000.0,
             |r| r.wall_ms,
         );
         let routing_mode = response.map_or(chosen_route, |r| r.routing_mode);
@@ -682,7 +681,7 @@ impl ControlPlane {
                 "result_cache",
             )?;
         }
-        let wall_ms = (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
+        let wall_ms = (self.global.monotonic_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
         let (columns, rows, total_rows, truncated) =
             summarize_batches(&cached.schema, &cached.batches, max_rows);
         Ok(QueryExecutionResponse {

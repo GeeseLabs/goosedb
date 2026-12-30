@@ -45,9 +45,11 @@ use crate::result_cache;
 impl ControlPlane {
     pub fn new(cfg: ControlPlaneConfig) -> Self {
         let effective_shuffle_uri = cfg.shuffle_uri.clone().filter(|uri| !uri.trim().is_empty());
-        let mut exec_cfg = ExecutionConfig::default()
-            .with_num_drivers(cfg.num_threads.max(1))
-            .with_memory_limit_bytes(cfg.memory_limit_bytes);
+        let mut exec_cfg =
+            ExecutionConfig::default().with_memory_limit_bytes(cfg.memory_limit_bytes);
+        if cfg.num_threads > 0 {
+            exec_cfg = exec_cfg.with_num_drivers(cfg.num_threads);
+        }
         exec_cfg.shuffle_mode = cfg.shuffle_mode;
         exec_cfg.shuffle_wire_compression = cfg.shuffle_wire_compression;
         exec_cfg.shuffle_uri = effective_shuffle_uri.clone();
@@ -73,35 +75,49 @@ impl ControlPlane {
         if !cfg.default_storage_credentials.is_empty() {
             catalog.set_default_storage_credentials(cfg.default_storage_credentials.clone());
         }
+        let global = Arc::clone(catalog.read_session().global_context());
         let sink_runtime: Arc<dyn goose_vector::SinkRuntime> = Arc::new(
             goose_io::IoStorageProvider::with_credentials(cfg.default_storage_credentials.clone())
                 .with_spill_dir(cfg.spill_dir.clone())
                 .with_remote_spill_uri(cfg.remote_spill_uri.clone()),
         );
-        let cluster = Arc::new(ClusterState::new(cfg.scale_out_threshold_bytes));
+        let cluster = Arc::new(ClusterState::with_global_context(
+            cfg.scale_out_threshold_bytes,
+            Arc::clone(&global),
+        ));
         cluster.set_shuffle_uri(effective_shuffle_uri);
-        let global = goose_ir::GlobalContext::current();
+        let ids = Arc::new(jobs::JobIdGenerator::new());
+        let history = Arc::new(QueryHistory::with_global_and_ids(
+            cfg.max_history,
+            Arc::clone(&global),
+            Arc::clone(&ids),
+        ));
+        let job_requests = Arc::new(crate::http_server::JobRequests::with_global_context(
+            Arc::clone(&global),
+        ));
         let instance = Arc::new(crate::ControlInstance {
             portal_pool: Default::default(),
             cancel_pool: jobs::ControlPool::cancel(&global),
             io_pool: jobs::ControlPool::io(&global),
+            jobs: Arc::new(JobManager::in_memory_with_global(
+                Arc::new(MemoryJobStore::new(cfg.max_history)),
+                Arc::clone(&global),
+                ids,
+            )),
             global,
             coordinator: Arc::new(
                 Coordinator::with_sink_runtime(sink_runtime)
                     .with_worker_activity(cluster.clone())
                     .with_advertise_host(cfg.coordinator_advertise_host),
             ),
-            jobs: Arc::new(JobManager::in_memory(Arc::new(MemoryJobStore::new(
-                cfg.max_history,
-            )))),
             reloader: None,
             reload_lock: Arc::default(),
             table_authorizer: None,
-            history: Arc::new(QueryHistory::new(cfg.max_history)),
+            history,
             cluster,
             result_cache: Arc::new(result_cache::ResultCache::new(cfg.result_cache)),
             draining: Arc::default(),
-            job_requests: Arc::default(),
+            job_requests,
             coordinator_http_url: Arc::default(),
             spilled_bytes: Default::default(),
             query_metrics: Arc::default(),
@@ -151,6 +167,10 @@ impl ControlPlane {
             self.portal_pool = Default::default();
             self.cancel_pool = jobs::ControlPool::cancel(&global);
             self.io_pool = jobs::ControlPool::io(&global);
+            self.cluster.set_global_context(Arc::clone(&global));
+            self.jobs.set_global_context(Arc::clone(&global));
+            self.history.set_global_context(Arc::clone(&global));
+            self.job_requests.set_global_context(Arc::clone(&global));
             self.global = global;
         }
         self
@@ -522,23 +542,31 @@ impl ControlPlane {
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .map(|dir| dir.join("history"));
         }
+        let ids = Arc::clone(&self.history.ids);
         if let Some(dir) = &options.history_dir {
             if dir.as_os_str().is_empty() || dir.to_str().is_none() {
                 exn::bail!(ControlError::invalid_request(
                     "Expected a non-empty UTF-8 query history path"
                 ));
             }
+            let global = Arc::clone(&self.global);
             self.history = Arc::new(
-                QueryHistory::open(dir, self.history.max_entries).map_err(|e| {
-                    ControlError::internal(format!("Cannot open query history: {e}"))
-                })?,
+                QueryHistory::open_with_global_and_ids(
+                    dir,
+                    self.history.max_entries,
+                    global,
+                    Arc::clone(&ids),
+                )
+                .map_err(|e| ControlError::internal(format!("Cannot open query history: {e}")))?,
             );
         }
         if let Some(job) = store.list(None, 1).first() {
+            ids.resume_after(&job.job_id);
             jobs::resume_after(&job.job_id);
         }
         let auth = options.take_auth();
-        self.jobs = Arc::new(JobManager::new(store, options)?);
+        let global = Arc::clone(&self.global);
+        self.jobs = Arc::new(JobManager::new_with_global(store, options, global, ids)?);
         self.publish_auth(auth, None, None)?;
         self.cluster
             .set_coordinator_id(self.jobs.coordinator_id().to_owned());

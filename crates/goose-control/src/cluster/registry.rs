@@ -27,15 +27,13 @@ use crate::cluster::types::WorkerHeartbeat;
 use crate::cluster::types::WorkerLifecycleState;
 use crate::cluster::types::WorkerRegistration;
 use crate::cluster::types::WorkerTransport;
-use crate::cluster::types::monotonic_now_ns;
 use crate::cluster::types::simulation_active;
-use crate::history::now_epoch_ms;
 
 impl HeartbeatAt {
-    pub(crate) fn now() -> Self {
+    pub(crate) fn now(host: &goose_ir::GlobalContext) -> Self {
         Self {
             now: Instant::now(),
-            now_ns: monotonic_now_ns(),
+            now_ns: host.monotonic_ns(),
         }
     }
 }
@@ -44,7 +42,7 @@ impl goose_exec::distributed::cluster::WorkerActivityObserver for ClusterState {
     fn observe(&self, addr: &str, instance: u64, sampled_after: Instant, active: usize) {
         // `sampled_after` is a host timestamp, so under a simulation runtime its order
         // against heartbeats would follow host timing. Load then follows heartbeats only.
-        if simulation_active() {
+        if simulation_active(&self.global_context()) {
             return;
         }
         let mut workers = self.workers.write();
@@ -121,8 +119,8 @@ impl ClusterState {
                 "Worker advertised zero physical slots"
             ));
         }
-        let now = now_epoch_ms();
-        let at = HeartbeatAt::now();
+        let now = self.now_epoch_ms();
+        let at = HeartbeatAt::now(&self.global_context());
         let mut live = self.workers.write();
         live.evict_stale(at.now_ns, self.stale_timeout());
         if let Some(worker) = live.active.get(&reg.worker_id) {
@@ -198,8 +196,8 @@ impl ClusterState {
                 "Worker advertised zero physical slots"
             ));
         }
-        let now = now_epoch_ms();
-        let at = HeartbeatAt::now();
+        let now = self.now_epoch_ms();
+        let at = HeartbeatAt::now(&self.global_context());
         let mut live = self.workers.write();
         // Compare the pre-probe snapshot before this registration retires stale entries.
         if live
@@ -245,8 +243,8 @@ impl ClusterState {
         &self,
         worker: &WorkerEntry,
     ) -> exn::Result<WorkerEntry, ControlError> {
-        let at = HeartbeatAt::now();
-        let now_ms = now_epoch_ms();
+        let at = HeartbeatAt::now(&self.global_context());
+        let now_ms = self.now_epoch_ms();
         let mut live = self.workers.write();
         let entry = live
             .active
@@ -292,13 +290,14 @@ impl ClusterState {
 
     pub(crate) fn lease_warm_workers(&self) -> WarmWorkerLease<'_> {
         let timeout = self.stale_timeout();
+        let now_ns = self.monotonic_now_ns();
         let mut workers = self.workers.write();
         let entries = workers
             .active
             .values_mut()
             .filter_map(|entry| {
                 if entry.state != WorkerLifecycleState::Healthy
-                    || entry.silent_longer_than(monotonic_now_ns(), timeout)
+                    || entry.silent_longer_than(now_ns, timeout)
                 {
                     return None;
                 }
@@ -378,7 +377,7 @@ impl ClusterState {
         &self,
         hb: WorkerHeartbeat<'_>,
     ) -> exn::Result<WorkerEntry, ControlError> {
-        self.record_heartbeat_at(hb, HeartbeatAt::now())
+        self.record_heartbeat_at(hb, HeartbeatAt::now(&self.global_context()))
     }
 
     fn record_heartbeat_at(
@@ -414,7 +413,8 @@ impl ClusterState {
             ))
             .into());
         }
-        entry.touch_heartbeat(at, now_epoch_ms());
+        let now_ms = self.now_epoch_ms();
+        entry.touch_heartbeat(at, now_ms);
         entry.cache = hb.cache;
         entry.active_tasks = hb.active_tasks;
         if let Some(cores) = hb.cpu_cores {
@@ -468,7 +468,7 @@ impl ClusterState {
         generation: Option<u64>,
     ) -> exn::Result<WorkerEntry, ControlError> {
         let timeout = self.stale_timeout();
-        let now_ns = monotonic_now_ns();
+        let now_ns = self.monotonic_now_ns();
         let mut guard = self.workers.write();
         let Some(entry) = guard.active.get_mut(worker_id) else {
             if guard
@@ -532,7 +532,7 @@ impl ClusterState {
         generation: Option<u64>,
     ) -> exn::Result<WorkerEntry, ControlError> {
         let timeout = self.stale_timeout();
-        let now_ns = monotonic_now_ns();
+        let now_ns = self.monotonic_now_ns();
         let mut guard = self.workers.write();
         let Some(entry) = guard.active.get_mut(worker_id) else {
             if guard
@@ -595,7 +595,7 @@ impl ClusterState {
     }
 
     pub fn evict_stale_workers(&self) -> usize {
-        self.evict_stale_workers_at(monotonic_now_ns())
+        self.evict_stale_workers_at(self.monotonic_now_ns())
     }
 
     fn evict_stale_workers_at(&self, now_ns: u64) -> usize {
@@ -614,12 +614,16 @@ impl ClusterState {
     }
 
     pub(crate) fn active_workers(&self) -> Vec<WorkerEntry> {
-        self.workers.read().active_snapshot(self.stale_timeout())
+        let now_ns = self.monotonic_now_ns();
+        self.workers
+            .read()
+            .active_snapshot(now_ns, self.stale_timeout())
     }
 
     pub fn list_workers(&self) -> Vec<WorkerEntry> {
+        let now_ns = self.monotonic_now_ns();
         let workers = self.workers.read();
-        let mut snapshot = workers.active_snapshot(self.stale_timeout());
+        let mut snapshot = workers.active_snapshot(now_ns, self.stale_timeout());
         snapshot.extend(workers.retired.values().cloned());
         drop(workers);
         snapshot.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -628,13 +632,13 @@ impl ClusterState {
 
     pub fn healthy_workers(&self) -> Vec<WorkerEntry> {
         let timeout = self.stale_timeout();
+        let now_ns = self.monotonic_now_ns();
         self.workers
             .read()
             .active
             .values()
             .filter(|w| {
-                w.state == WorkerLifecycleState::Healthy
-                    && !w.silent_longer_than(monotonic_now_ns(), timeout)
+                w.state == WorkerLifecycleState::Healthy && !w.silent_longer_than(now_ns, timeout)
             })
             .cloned()
             .collect()

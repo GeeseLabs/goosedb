@@ -26,7 +26,7 @@ use crate::ProfileNodeDto;
 use crate::QueryExecutionResponse;
 use crate::RoutingMode;
 use crate::WorkloadClass;
-use crate::cluster::monotonic_now_ns;
+use crate::history::now_epoch_ms_for_host;
 use crate::jobs::CANCELLED;
 use crate::jobs::CHUNK_ROWS;
 use crate::jobs::JobManager;
@@ -41,7 +41,6 @@ use crate::jobs::results;
 use crate::jobs::results::Results;
 use crate::jobs::types::ResultMode;
 use crate::jobs::uploads;
-use crate::now_epoch_ms;
 use crate::planning::QueryPreview;
 
 const DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH: u64 = 10_000;
@@ -104,9 +103,13 @@ pub(crate) struct Active {
 impl Active {
     // Polling observes the current interval on a copy. Only transitions charge
     // the stored record, including cancellation and failures before dispatch.
-    pub(crate) fn observe_pool_wait(&self, progress: &mut JobProgressDto) {
+    pub(crate) fn observe_pool_wait(
+        &self,
+        host: &goose_ir::GlobalContext,
+        progress: &mut JobProgressDto,
+    ) {
         if let Some(start_ns) = self.pool_wait_ns {
-            let elapsed = monotonic_now_ns().saturating_sub(start_ns) / 1_000_000;
+            let elapsed = host.monotonic_ns().saturating_sub(start_ns) / 1_000_000;
             progress.pool_wait_ms += elapsed;
         }
     }
@@ -148,15 +151,17 @@ impl Drop for JobReservation {
                 if let Some(mut record) = self.manager.hot.get(&self.id)
                     && !record.state.terminal()
                 {
+                    let host = self.manager.global_context();
                     let reason = self.manager.active.lock().get_mut(&self.id).and_then(|a| {
-                        a.observe_pool_wait(&mut record.progress);
+                        a.observe_pool_wait(&host, &mut record.progress);
                         a.pool_wait_ns = None;
                         a.reason
                     });
                     if let Some(reason) = reason {
-                        record.finish_with_error(&reason.error(), None);
+                        record.finish_with_error(&host, &reason.error(), None);
                     } else {
                         record.finish_with_error(
+                            &host,
                             &ControlError::internal("Job execution interrupted"),
                             None,
                         );
@@ -610,11 +615,12 @@ impl JobManager {
         if let Some(reason) = a.reason {
             exn::bail!(reason.error());
         }
+        let host = self.global_context();
         let mut j = self
             .hot
             .get(id)
             .ok_or_else(|| ControlError::not_found("Unknown job"))?;
-        a.observe_pool_wait(&mut j.progress);
+        a.observe_pool_wait(&host, &mut j.progress);
         mutate(a, &mut j);
         self.hot.update(&j)
     }
@@ -625,8 +631,9 @@ impl JobManager {
         need: usize,
         state: JobState,
     ) -> exn::Result<(), ControlError> {
+        let now_ns = self.global_context().monotonic_ns();
         self.update_active(id, |a, j| {
-            a.pool_wait_ns = Some(monotonic_now_ns());
+            a.pool_wait_ns = Some(now_ns);
             j.state = state;
             j.progress.routing_reason = None;
             j.progress.active_workers = 0;
@@ -687,7 +694,7 @@ impl JobManager {
             if let Some(reason) = a.reason {
                 exn::bail!(reason.error());
             }
-            r.started_at_ms = Some(now_epoch_ms());
+            r.started_at_ms = Some(now_epoch_ms_for_host(&control.global));
             if control.cluster.pool.get().is_none() {
                 r.state = JobState::Running;
                 r.progress.phase = "running".into();
@@ -850,7 +857,7 @@ impl JobManager {
         {
             a.reason.get_or_insert(StopReason::Cancelled);
         }
-        a.observe_pool_wait(&mut r.progress);
+        a.observe_pool_wait(&control.global, &mut r.progress);
         r.observe_scan(&budget);
         let reason = a.reason;
         drop(active);
@@ -902,7 +909,7 @@ impl JobManager {
                 r.profile = q.profile.clone();
                 r.explain_text = q.explain_text.clone();
                 r.result_uri = uri;
-                r.finish_succeeded();
+                r.finish_succeeded(&control.global);
                 Ok(q)
             }
             other => {
@@ -930,7 +937,7 @@ impl JobManager {
                 } else {
                     err
                 };
-                r.finish_with_error(&err, Some(report));
+                r.finish_with_error(&control.global, &err, Some(report));
                 Err(err)
             }
         };

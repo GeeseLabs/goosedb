@@ -217,8 +217,8 @@ impl ControlPlane {
         self.write_shuffle_and_query_counters(&mut out, &result_cache);
         self.query_metrics.write_prometheus(&mut out);
         self.write_jobs_and_memory_gauges(&mut out, queued);
-        write_spill_governor_metrics(&mut out);
-        write_planning_and_io_metrics(&mut out, &result_cache);
+        write_spill_governor_metrics(&mut out, &self.global);
+        write_planning_and_io_metrics(&mut out, &self.global, &result_cache);
         write_tenant_metrics(&mut out, &self.cluster);
         let _ = writeln!(
             out,
@@ -227,8 +227,9 @@ impl ControlPlane {
              goose_draining {}",
             usize::from(self.is_draining()),
         );
+        let io = goose_io::IoGlobalContext::of(&self.global);
         let mut caches = Vec::new();
-        if let Some(coord) = goose_io::caching::process_stats() {
+        if let Some(coord) = goose_io::caching::process_stats_in(&io) {
             caches.push(("coordinator", String::new(), coord));
         }
         caches.extend(
@@ -246,12 +247,15 @@ impl ControlPlane {
         out: &mut String,
         result_cache: &crate::ResultCacheStats,
     ) {
-        let shuffle = goose_io::IoGlobalContext::current()
+        let shuffle = goose_io::IoGlobalContext::of(&self.global)
             .shuffle_metrics
             .snapshot();
-        let mut reservoir = goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
+        let exec = self
+            .global
+            .service_or_init(goose_exec::ExecGlobalContext::for_host);
+        let mut reservoir = exec.shuffle_reservoir_snapshot();
         reservoir.merge_add(&self.cluster.aggregate_worker_shuffle_reservoir());
-        let speculation = goose_exec::ExecGlobalContext::current().speculation();
+        let speculation = exec.speculation();
         for (name, help, value) in [
             (
                 "goose_shuffle_reservoir_mem_bytes",
@@ -439,7 +443,7 @@ impl ControlPlane {
         ] {
             metric(out, name, "gauge", help, value);
         }
-        if let Some(rss) = goose_ir::GlobalContext::current().process_rss_bytes() {
+        if let Some(rss) = self.global.process_rss_bytes() {
             metric(
                 out,
                 "goose_process_rss_bytes",
@@ -448,7 +452,7 @@ impl ControlPlane {
                 rss,
             );
         }
-        if let Some(mem) = goose_vector::ContainerMemory::current() {
+        if let Some(mem) = goose_vector::ContainerMemory::current_for_host(&self.global) {
             let ws = mem.spill_workspace();
             let ws_used = ws.writer_bytes().saturating_add(ws.active_scratch_bytes());
             for (name, help, value) in [
@@ -484,8 +488,8 @@ impl ControlPlane {
     }
 }
 
-fn write_spill_governor_metrics(out: &mut String) {
-    let spill_devices = goose_io::IoGlobalContext::current()
+fn write_spill_governor_metrics(out: &mut String, host: &goose_ir::GlobalContext) {
+    let spill_devices = goose_io::IoGlobalContext::of(host)
         .spill_governor()
         .all_device_snapshots();
     let spill_pressure_code = |state: goose_io::SpillPressureState| match state {
@@ -564,8 +568,12 @@ fn write_spill_governor_metrics(out: &mut String) {
     }
 }
 
-fn write_planning_and_io_metrics(out: &mut String, result_cache: &crate::ResultCacheStats) {
-    let phases = PlanningTotals::current();
+fn write_planning_and_io_metrics(
+    out: &mut String,
+    host: &goose_ir::GlobalContext,
+    result_cache: &crate::ResultCacheStats,
+) {
+    let phases = PlanningTotals::for_host(host);
     for phase in PlanningPhase::ALL {
         let (name, help) = phase.family();
         metric(out, name, "counter", help, phases.seconds(phase));
@@ -577,7 +585,7 @@ fn write_planning_and_io_metrics(out: &mut String, result_cache: &crate::ResultC
         "Bytes retained by the coordinator result cache.",
         result_cache.bytes,
     );
-    let reads = goose_io::IoGlobalContext::current().wire_reads.snapshot();
+    let reads = goose_io::IoGlobalContext::of(host).wire_reads.snapshot();
     for (name, help, value) in [
         (
             "goose_object_read_inflight",

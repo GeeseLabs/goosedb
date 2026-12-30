@@ -988,7 +988,7 @@ impl<'a> Session<'a> {
         };
         let submit_state_bg = Arc::clone(&submit_state);
         let control = plane.clone();
-        let submitted = spawn_checked("Query submission failed", move || {
+        let submitted = spawn_checked(&plane.global, "Query submission failed", move || {
             let access = Access::classify(&request)?;
             if request.read_only && access.is_write() {
                 return Ok(None);
@@ -1086,10 +1086,11 @@ impl<'a> Session<'a> {
 
     async fn pin_result(
         &self,
+        global: &Arc<goose_ir::GlobalContext>,
         jobs: Arc<JobManager>,
         job: JobRecord,
     ) -> Result<Arc<PinnedResult>, Fault> {
-        let (data, bytes) = spawn_checked("Opening portal result failed", move || {
+        let (data, bytes) = spawn_checked(global, "Opening portal result failed", move || {
             let data = jobs.data(&job).map_err(ControlError::from)?;
             let bytes = data.retained_bytes();
             Ok((data, bytes))
@@ -1130,10 +1131,13 @@ impl<'a> Session<'a> {
         let left = results.total_rows - results.sent;
         let count = if limit == 0 { left } else { left.min(limit) };
         if let Some(mut source) = results.source.take() {
-            let jobs = self.plane().await?.jobs.clone();
+            let plane = self.plane().await?;
+            let jobs = plane.jobs.clone();
             if count < left {
                 let pin = match source {
-                    RowSource::Fresh(job) => self.pin_result(jobs.clone(), *job).await?,
+                    RowSource::Fresh(job) => {
+                        self.pin_result(&plane.global, jobs.clone(), *job).await?
+                    }
                     RowSource::Suspended(pin) => pin,
                 };
                 results.source = Some(RowSource::Suspended(pin.clone()));
@@ -1141,7 +1145,7 @@ impl<'a> Session<'a> {
             }
             let offset = results.sent;
             let binary: Vec<bool> = (0..columns.len()).map(|i| formats.binary(i)).collect();
-            let mut chunks = spawn_chunk_producer(move |mut out| {
+            let mut chunks = spawn_chunk_producer(&plane.global, move |mut out| {
                 let mut rows = Vec::with_capacity(ROW_CHUNK_BYTES);
                 let failed = |e: std::io::Error| PageError::Io(e.to_string());
                 let data = match &source {

@@ -1118,11 +1118,10 @@ fn default_input_limit_scales_with_memory_capacity() {
         (Some(2 << 30), DEFAULT_MAX_INPUT_BYTES),
         (None, DEFAULT_MAX_INPUT_BYTES),
     ] {
-        let _guard = goose_ir::GlobalContext::isolated()
+        let host = goose_ir::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(capacity)
-            .build()
-            .enter();
-        assert_eq!(JobOptions::default().max_input_bytes, limit);
+            .build();
+        assert_eq!(JobOptions::for_host(&host).max_input_bytes, limit);
     }
 }
 
@@ -1136,10 +1135,8 @@ mod simulated_ids {
             let context = GlobalContext::isolated()
                 .simulation(SimRuntime::from_seed(seed))
                 .build();
-            let _entered = context.enter();
-            (0..4)
-                .map(|_| goose_control::jobs::new_job_id())
-                .collect::<Vec<_>>()
+            let generator = goose_control::jobs::JobIdGenerator::new();
+            (0..4).map(|_| generator.next(&context)).collect::<Vec<_>>()
         };
         let first = ids(5);
         assert_eq!(first, ids(5));

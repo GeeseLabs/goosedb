@@ -29,24 +29,28 @@ use crate::ProfileNodeDto;
 use crate::QueryExecutionResponse;
 use crate::RboTraceDto;
 use crate::RoutingMode;
+use crate::history::now_epoch_ms_for_host;
 use crate::jobs::auth::AuthState;
 use crate::jobs::auth::Authenticator;
 use crate::jobs::auth::BearerToken;
 use crate::jobs::auth::ClusterTokens;
 use crate::jobs::params::deserialize_params;
-use crate::now_epoch_ms;
 
 pub const CHUNK_ROWS: usize = 65_536;
 pub const DEFAULT_MAX_INPUT_ROWS: usize = 1_000_000;
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_MEMORY_PER_CONCURRENT_JOB_BYTES: usize = 512 << 20;
 
-/// Default inline input limit, capped at one eighth of memory with a 16 MiB floor.
-pub fn default_max_input_bytes() -> usize {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
+/// Default inline input limit for `host`, capped at one eighth of memory with a 16 MiB floor.
+pub fn default_max_input_bytes_for_host(host: &goose_ir::GlobalContext) -> usize {
+    host.memory_capacity_bytes()
         .map(|bytes| (bytes / 8).clamp(16 << 20, DEFAULT_MAX_INPUT_BYTES))
         .unwrap_or(DEFAULT_MAX_INPUT_BYTES)
+}
+
+/// Default inline input limit, capped at one eighth of memory with a 16 MiB floor.
+pub fn default_max_input_bytes() -> usize {
+    default_max_input_bytes_for_host(goose_ir::GlobalContext::global())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -571,7 +575,7 @@ impl JobRecord {
         }
     }
 
-    pub(crate) fn new(id: String, q: &JobRequest) -> Self {
+    pub(crate) fn new(id: String, q: &JobRequest, host: &goose_ir::GlobalContext) -> Self {
         Self {
             job_id: id,
             write_origin: q.write_origin.clone(),
@@ -596,7 +600,7 @@ impl JobRecord {
             publication_uncertain: false,
             routing_mode: None,
             needed_workers: 0,
-            submitted_at_ms: now_epoch_ms(),
+            submitted_at_ms: now_epoch_ms_for_host(host),
             started_at_ms: None,
             finished_at_ms: None,
             wall_ms: 0.,
@@ -625,12 +629,13 @@ impl JobRecord {
         }
     }
 
-    pub(crate) fn finish_succeeded(&mut self) {
-        self.finalize_record(JobState::Succeeded, None);
+    pub(crate) fn finish_succeeded(&mut self, host: &goose_ir::GlobalContext) {
+        self.finalize_record(host, JobState::Succeeded, None);
     }
 
     pub(crate) fn finish_with_error(
         &mut self,
+        host: &goose_ir::GlobalContext,
         error: &ControlError,
         report_override: Option<goose_ir::ErrorReport>,
     ) {
@@ -652,10 +657,15 @@ impl JobRecord {
         envelope.detail = Some(detail.clone());
         self.error_detail = Some(Box::new(detail));
         self.error_envelope = Some(Box::new(envelope));
-        self.finalize_record(state, Some((error.code, error.message.clone())));
+        self.finalize_record(host, state, Some((error.code, error.message.clone())));
     }
 
-    fn finalize_record(&mut self, state: JobState, error: Option<(goose_ir::ErrorCode, String)>) {
+    fn finalize_record(
+        &mut self,
+        host: &goose_ir::GlobalContext,
+        state: JobState,
+        error: Option<(goose_ir::ErrorCode, String)>,
+    ) {
         self.state = state;
         self.progress.phase = format!("{state:?}").to_ascii_lowercase();
         self.progress.active_workers = 0;
@@ -666,7 +676,7 @@ impl JobRecord {
                 &crate::http_protocol::sanitize_http_error_message(code, &message),
             )
         });
-        let now = now_epoch_ms();
+        let now = now_epoch_ms_for_host(host);
         self.finished_at_ms = Some(now);
         if state != JobState::Succeeded {
             self.wall_ms =
@@ -820,30 +830,64 @@ pub fn default_max_queued_jobs(max_concurrent_jobs: usize) -> usize {
 }
 
 impl JobOptions {
-    pub fn effective_max_concurrent_jobs(&self) -> usize {
+    /// Builds default job options sized against an explicit [`goose_ir::GlobalContext`].
+    pub fn for_host(host: &goose_ir::GlobalContext) -> Self {
+        Self {
+            max_input_bytes: default_max_input_bytes_for_host(host),
+            ..Self::default()
+        }
+    }
+
+    pub fn effective_max_concurrent_jobs_for_host(&self, host: &goose_ir::GlobalContext) -> usize {
         self.max_concurrent_jobs.map_or_else(
             || {
-                let ctx = goose_ir::GlobalContext::current();
                 default_max_concurrent_jobs(
-                    ctx.available_parallelism(),
-                    ctx.memory_capacity_bytes(),
+                    host.available_parallelism(),
+                    host.memory_capacity_bytes(),
                 )
             },
             |n| n.max(1),
         )
     }
 
+    pub fn effective_max_concurrent_jobs(&self) -> usize {
+        self.effective_max_concurrent_jobs_for_host(goose_ir::GlobalContext::global())
+    }
+
+    pub fn effective_max_queued_jobs_for_host(&self, host: &goose_ir::GlobalContext) -> usize {
+        self.max_queued_jobs.unwrap_or_else(|| {
+            default_max_queued_jobs(self.effective_max_concurrent_jobs_for_host(host))
+        })
+    }
+
     pub fn effective_max_queued_jobs(&self) -> usize {
-        self.max_queued_jobs
-            .unwrap_or_else(|| default_max_queued_jobs(self.effective_max_concurrent_jobs()))
+        self.effective_max_queued_jobs_for_host(goose_ir::GlobalContext::global())
+    }
+
+    pub(crate) fn memory_job_store_capacity(&self, host: &goose_ir::GlobalContext) -> usize {
+        let active = self
+            .effective_max_concurrent_jobs_for_host(host)
+            .saturating_add(self.effective_max_queued_jobs_for_host(host));
+        active.saturating_mul(2).max(200)
+    }
+
+    /// Keep two full waves of admitted jobs, with the previous history size as a floor.
+    pub fn memory_job_store_for_host(
+        &self,
+        host: &goose_ir::GlobalContext,
+    ) -> crate::jobs::MemoryJobStore {
+        crate::jobs::MemoryJobStore::new(self.memory_job_store_capacity(host))
     }
 
     /// Keep two full waves of admitted jobs, with the previous history size as a floor.
     pub fn memory_job_store(&self) -> crate::jobs::MemoryJobStore {
-        let active = self
-            .effective_max_concurrent_jobs()
-            .saturating_add(self.effective_max_queued_jobs());
-        crate::jobs::MemoryJobStore::new(active.saturating_mul(2).max(200))
+        if self.max_concurrent_jobs.is_none() {
+            crate::jobs::MemoryJobStore::auto_scaled(
+                self.memory_job_store_capacity(goose_ir::GlobalContext::global()),
+            )
+        } else {
+            self.memory_job_store_for_host(goose_ir::GlobalContext::global())
+        }
     }
 
     pub(crate) fn take_auth(&mut self) -> AuthState {
@@ -888,6 +932,6 @@ impl Default for JobOptions {
 #[doc(hidden)]
 impl JobRecord {
     pub fn new_for_test(id: String, q: &JobRequest) -> Self {
-        Self::new(id, q)
+        Self::new(id, q, goose_ir::GlobalContext::global())
     }
 }
