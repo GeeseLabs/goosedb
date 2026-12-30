@@ -169,9 +169,14 @@ def _credentials(directory):
 
 def _launch(stack, args, directory):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
+    reader = None
     proc = subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                             start_new_session=os.name != "nt")
+    # Stop the process before joining the pipe reader, even if setup fails.
+    stack.callback(proc.stderr.close)
+    stack.callback(lambda: reader.join() if reader is not None and reader.ident is not None else None)
+    stack.callback(stop, proc)
     ready = queue.Queue()
 
     def drain():
@@ -182,9 +187,6 @@ def _launch(stack, args, directory):
         ready.put(None)
 
     reader = Thread(target=drain, daemon=True)
-    stack.callback(proc.stderr.close)
-    stack.callback(lambda: reader.join() if reader.ident is not None else None)
-    stack.callback(stop, proc)
     reader.start()
     try:
         url = ready.get(timeout=15)

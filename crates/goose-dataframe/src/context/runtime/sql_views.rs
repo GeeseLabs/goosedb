@@ -321,6 +321,7 @@ impl SessionContext {
         name: &str,
         sql: &str,
         temporary: bool,
+        binder: Option<&SqlBinder<'_>>,
     ) -> exn::Result<LogicalPlan, DataFrameError> {
         if sql.trim().is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Missing view query SQL"));
@@ -348,7 +349,10 @@ impl SessionContext {
                 }
             }
         }
-        let plan = self.bind_view_query(name, sql, &SqlBinder::new(self))?;
+        let plan = match binder {
+            Some(binder) => self.bind_view_query(name, sql, binder)?,
+            None => self.bind_view_query(name, sql, &SqlBinder::new(self))?,
+        };
         for source in plan.referenced_tables() {
             if self.registered_source(&source).is_none()
                 && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&source)
@@ -374,8 +378,8 @@ impl SessionContext {
         };
         let namespace = directory_table_id(ns, leaf).namespace.join("\x1f");
         let key = format!("{}.{namespace}.{leaf}", m.alias);
-        let child = self.view_scope(&key, Some(m.alias.clone()), Some(namespace), true)?;
-        let plan = child.checked_view_plan(name, sql, false)?;
+        let child = self.view_scope(&key, Some(m.alias.clone()), Some(namespace), true, None)?;
+        let plan = child.checked_view_plan(name, sql, false, None)?;
         Ok(Some(child.qualify_view_scans(plan)))
     }
     fn view_scope(
@@ -384,6 +388,7 @@ impl SessionContext {
         db: Option<String>,
         ns: Option<String>,
         catalog: bool,
+        current_user: Option<&str>,
     ) -> exn::Result<Self, DataFrameError> {
         let mut child = self.fork();
         let rt = Arc::make_mut(&mut child.runtime);
@@ -395,6 +400,9 @@ impl SessionContext {
         }
         rt.database = db;
         rt.namespace = ns;
+        if let Some(user) = current_user {
+            rt.set_current_user(Some(user.to_owned()));
+        }
         if catalog {
             // A persisted definition never inherits session or workspace relations.
             rt.temp_views.clear();
@@ -409,14 +417,22 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        self.dynamic_view_with_binder(name, None)
+    }
+
+    fn dynamic_view_with_binder(
+        &self,
+        name: &str,
+        binder: Option<&SqlBinder<'_>>,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
         if self.runtime.expanding.is_empty() {
-            return self.bind_dynamic_view(name);
+            return self.bind_dynamic_view(name, binder);
         }
         // Schema lookup and scan replacement must agree on the same definition.
         if let Some(plan) = self.runtime.bound_dependencies.lock().get(name) {
             return Ok(plan.clone());
         }
-        let plan = self.bind_dynamic_view(name)?;
+        let plan = self.bind_dynamic_view(name, binder)?;
         self.runtime
             .bound_dependencies
             .lock()
@@ -424,7 +440,11 @@ impl SessionContext {
         Ok(plan)
     }
 
-    fn bind_dynamic_view(&self, name: &str) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+    fn bind_dynamic_view(
+        &self,
+        name: &str,
+        binder: Option<&SqlBinder<'_>>,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
         if self.registered_source(name).is_some() || crate::context::is_builtin_metadata_table(name)
         {
             return Ok(None);
@@ -438,9 +458,14 @@ impl SessionContext {
         if let Some(key) = temp_key
             && let Some(view) = self.runtime.temp_views.get(key)
         {
-            let child =
-                self.view_scope(key, view.database.clone(), view.namespace.clone(), false)?;
-            return self.finish_bound_view_plan(name, &child, &view.sql, None, Some(key));
+            let child = self.view_scope(
+                key,
+                view.database.clone(),
+                view.namespace.clone(),
+                false,
+                binder.map(SqlBinder::current_user),
+            )?;
+            return self.finish_bound_view_plan(name, &child, &view.sql, None, Some(key), binder);
         }
         let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
@@ -452,7 +477,7 @@ impl SessionContext {
         {
             return Ok(None);
         }
-        self.resolve_catalog_view_plan(m, ns, leaf, name)
+        self.resolve_catalog_view_plan_with_binder(m, ns, leaf, name, binder)
     }
 
     pub(in crate::context) fn resolve_catalog_view_plan(
@@ -461,6 +486,17 @@ impl SessionContext {
         ns: Option<&str>,
         leaf: &str,
         display_name: &str,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        self.resolve_catalog_view_plan_with_binder(m, ns, leaf, display_name, None)
+    }
+
+    fn resolve_catalog_view_plan_with_binder(
+        &self,
+        m: &MountSpec,
+        ns: Option<&str>,
+        leaf: &str,
+        display_name: &str,
+        binder: Option<&SqlBinder<'_>>,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
         let Some(store) = self.view_store(m).map_err(DataFrameError::from_io)? else {
             return Ok(None);
@@ -499,8 +535,9 @@ impl SessionContext {
             Some(default_catalog),
             Some(ver.default_namespace.join("\x1f")),
             true,
+            binder.map(SqlBinder::current_user),
         )?;
-        self.finish_bound_view_plan(display_name, &child, &sql, Some(md), None)
+        self.finish_bound_view_plan(display_name, &child, &sql, Some(md), None, binder)
     }
 
     fn finish_bound_view_plan(
@@ -510,12 +547,16 @@ impl SessionContext {
         sql: &str,
         metadata: Option<ViewMetadata>,
         temp_key: Option<&str>,
+        binder: Option<&SqlBinder<'_>>,
     ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
-        let mut plan = child.checked_view_plan(name, sql, metadata.is_none())?;
+        let mut plan = child.checked_view_plan(name, sql, metadata.is_none(), binder)?;
         if metadata.is_none() {
-            child.expand_workspace_views(&mut plan, &SqlBinder::new(child))?;
+            match binder {
+                Some(binder) => child.expand_workspace_views(&mut plan, binder)?,
+                None => child.expand_workspace_views(&mut plan, &SqlBinder::new(child))?,
+            }
         }
-        child.expand_dynamic_views(&mut plan)?;
+        child.expand_dynamic_views(&mut plan, binder)?;
         let plan = child.qualify_view_scans(plan);
         if metadata.is_none() {
             let child_adhoc = child.adhoc_sources.read();
@@ -603,11 +644,12 @@ impl SessionContext {
     pub(in crate::context) fn expand_dynamic_views(
         &self,
         plan: &mut LogicalPlan,
+        binder: Option<&SqlBinder<'_>>,
     ) -> exn::Result<(), DataFrameError> {
         let mut defs = Vec::new();
         let mut names = BTreeMap::new();
         for name in plan.referenced_tables() {
-            if let Some(inner) = self.dynamic_view(&name)? {
+            if let Some(inner) = self.dynamic_view_with_binder(&name, binder)? {
                 // Nested views must not overwrite the outer definition during optimization.
                 static NEXT_VIEW: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1u64 << 62);
@@ -834,9 +876,9 @@ impl SessionContext {
             self.check_owner(&name, properties.get(MANAGED_BY).map(String::as_str))
                 .map_err(DataFrameError::from_io)?;
         }
-        let child = self.view_scope(&key, db.clone(), ns.clone(), !temp)?;
-        let mut plan = child.checked_view_plan(&name, &sql, temp)?;
-        child.expand_dynamic_views(&mut plan)?;
+        let child = self.view_scope(&key, db.clone(), ns.clone(), !temp, None)?;
+        let mut plan = child.checked_view_plan(&name, &sql, temp, None)?;
+        child.expand_dynamic_views(&mut plan, None)?;
         let plan = child.qualify_view_scans(plan);
         for source in plan.referenced_tables() {
             if !child.visible_table(&source) {

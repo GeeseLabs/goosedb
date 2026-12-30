@@ -270,6 +270,13 @@ class TestSnapshotNewRecord(SnapshotCase):
         history = [(i, n, d, v == current) for i, n, d, v in self.history(project, columns)]
         assert history == [(1, "a", "False", False), (1, "A", "False", True), (2, "b", "False", False),
                            (2, "b", "True", True), (3, "c", "False", True)]
+        # Reactivate 2 with its original timestamp, then repeat the unchanged snapshot.
+        self.change(project, "id,name,at\n1,A,2026-01-02\n2,b,2026-01-01\n3,c,2026-01-01\n")
+        run_dbt(["snapshot"])
+        versions = [(scd, deleted, end) for i, scd, deleted, end in
+                    self.history(project, "id, dbt_scd_id, dbt_is_deleted, dbt_valid_to") if i == 2]
+        assert len(versions) == len({scd for scd, _, _ in versions}) == 3
+        assert [deleted for _, deleted, end in versions if end == current] == ["False"]
 
 
 class TestRelationMaintenance:

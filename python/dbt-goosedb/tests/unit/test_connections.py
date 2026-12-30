@@ -199,3 +199,21 @@ def test_cancel():
     assert session.cancelled == 1
     with patch.object(session, "cancel", side_effect=pygoose.GooseError("gone")):
         connections_.cancel(connections_.get_thread_connection())
+
+
+@pytest.mark.parametrize("command, count, expected", [
+    ("select", "abc", -1), ("select", 3, -1), ("insert into t select", "abc", -1),
+    ("insert into t select", True, -1), ("insert into t select", 3, 3),
+])
+def test_write_summary_requires_write_and_integer_counts(command, count, expected):
+    row = (count, 0, 0, "x")
+    cursor = connections.GooseDBCursor(Session([("select", (WRITE, [row]))]).cursor())
+    cursor.execute(f"/* insert */ -- dbt\n{command} $1 as rows_written, 0 as files_written, "
+                   "0 as bytes_written, 'x' as target", [count])
+    assert cursor.rowcount == expected
+    assert cursor.fetchall() == [row]
+
+
+def test_variant_type_code():
+    for code in ("goose.variant_json", "VARIANT"):
+        assert GooseDBConnectionManager.data_type_code_to_name(code) == "VARIANT"

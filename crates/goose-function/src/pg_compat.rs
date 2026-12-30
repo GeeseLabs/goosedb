@@ -39,6 +39,11 @@ pub const COMPAT_SQL_SCALARS: &[CompatSqlScalar] = &[
         max_args: None,
     },
     CompatSqlScalar {
+        name: "CURRENT_CATALOG",
+        min_args: 0,
+        max_args: Some(0),
+    },
+    CompatSqlScalar {
         name: "CURRENT_DATABASE",
         min_args: 0,
         max_args: Some(0),
@@ -57,6 +62,26 @@ pub const COMPAT_SQL_SCALARS: &[CompatSqlScalar] = &[
         name: "CURRENT_SETTING",
         min_args: 1,
         max_args: Some(2),
+    },
+    CompatSqlScalar {
+        name: "CURRENT_USER",
+        min_args: 0,
+        max_args: Some(0),
+    },
+    CompatSqlScalar {
+        name: "SESSION_USER",
+        min_args: 0,
+        max_args: Some(0),
+    },
+    CompatSqlScalar {
+        name: "USER",
+        min_args: 0,
+        max_args: Some(0),
+    },
+    CompatSqlScalar {
+        name: "VERSION",
+        min_args: 0,
+        max_args: Some(0),
     },
 ];
 

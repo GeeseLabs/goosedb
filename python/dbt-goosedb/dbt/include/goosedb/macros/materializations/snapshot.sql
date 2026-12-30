@@ -46,11 +46,24 @@
   union all
   select
     {%- for column in columns %}
-    {{ 'added.' ~ column if column in insert_cols else 'null' }}{{ ',' if not loop.last }}
+    {% if column == scd_id -%}
+    case when history.{{ scd_id }} is null then added.{{ scd_id }}
+         else {{ snapshot_hash_arguments(['added.' ~ scd_id, goosedb__sql_literal(invocation_id)]) }}
+    end as {{ scd_id }}
+    {%- else -%}
+    {{ 'added.' ~ column if column in insert_cols else 'null' }}
+    {%- endif -%}
+    {{ ',' if not loop.last }}
     {%- endfor %}
   from {{ source }} as added
+  left join (
+    select present.{{ scd_id }},
+           max(case when present.{{ valid_to }} is null
+               {%- if current_value %} or present.{{ valid_to }} = {{ current_value }}{% endif %}
+               then 1 else 0 end) as is_open
+    from {{ target.render() }} as present
+    group by present.{{ scd_id }}
+  ) as history on history.{{ scd_id }} = added.{{ scd_id }}
   where added.dbt_change_type = 'insert'
-    and not exists (
-      select 1 from {{ target.render() }} as present where present.{{ scd_id }} = added.{{ scd_id }}
-    )
+    and coalesce(history.is_open, 0) = 0
 {%- endmacro %}
