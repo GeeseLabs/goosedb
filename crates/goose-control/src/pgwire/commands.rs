@@ -17,6 +17,9 @@
 //! Drivers wrap queries in transactions and probe or change session settings. Engine SQL has
 //! neither, so these statements end here.
 
+use goose_sql::Kind;
+use goose_sql::Token;
+use goose_sql::lex;
 use goose_sql::strip_leading_sql_comments;
 
 use super::protocol::PgError;
@@ -83,38 +86,28 @@ pub(super) enum Probe {
 impl Command {
     /// Recognizes a session statement. Anything else, including `SHOW TABLES`, is engine SQL.
     pub fn parse(sql: &str) -> Option<Self> {
-        let sql = strip_leading_sql_comments(sql)
-            .trim()
-            .trim_end_matches(';')
-            .trim_end();
-        // Session statements are short. This keeps large queries from being copied.
-        let first = sql.split(|c: char| !c.is_ascii_alphabetic()).next()?;
-        const VERBS: [&str; 16] = [
-            "ABORT",
-            "BEGIN",
-            "CLOSE",
-            "COMMIT",
-            "DEALLOCATE",
-            "DISCARD",
-            "END",
-            "RELEASE",
-            "RESET",
-            "ROLLBACK",
-            "SAVEPOINT",
-            "SELECT",
-            "SET",
-            "SHOW",
-            "START",
-            "UNLISTEN",
-        ];
-        if sql.len() > 2 * MAX_SETTING_BYTES
-            || !VERBS.iter().any(|verb| verb.eq_ignore_ascii_case(first))
-        {
+        // Keep large engine queries out of the session command parser.
+        let sql = strip_leading_sql_comments(sql);
+        if sql.len() > 2 * MAX_SETTING_BYTES {
             return None;
         }
+        let mut tokens = lex_command(sql)?;
+        tokens.retain(|t| t.kind != Kind::Trivia);
+        while tokens.last().is_some_and(|t| t.text == ";") {
+            tokens.pop();
+        }
+        let (_, args) = tokens.split_first()?;
+        // Match only unquoted keywords and punctuation. Keep the original
+        // tokens for identifiers, values and case-sensitive aliases.
         let upper = sql.to_ascii_uppercase();
-        let words: Vec<&str> = upper.split_whitespace().collect();
-        let last = || sql.split_whitespace().next_back().map(identifier);
+        let words: Vec<_> = tokens
+            .iter()
+            .map(|t| match t.kind {
+                Kind::Word | Kind::Symbol => &upper[t.span.start..t.span.end],
+                _ => "",
+            })
+            .collect();
+        let last = || identifier(*args.last()?);
         Some(match words.as_slice() {
             ["BEGIN", modes @ ..] | ["START", "TRANSACTION", modes @ ..] => {
                 let modes = match modes {
@@ -147,11 +140,11 @@ impl Command {
                 },
                 None => Self::Nothing("SET"),
             },
-            ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
-            ["RESET", "ALL"] if !sql[first.len()..].trim_start().starts_with('"') => Self::ResetAll,
+            ["SET", ..] => assignment(args)?,
+            ["RESET", "ALL"] => Self::ResetAll,
             ["RESET", ..] => {
-                let (name, tail) = parse_guc_name(sql[first.len()..].trim_start())?;
-                if !tail.trim().is_empty() || is_sandbox_setting_name(&name) {
+                let name = guc_name(args)?;
+                if is_sandbox_setting_name(&name) {
                     return None;
                 }
                 Self::Set {
@@ -162,14 +155,8 @@ impl Command {
             }
             ["SHOW", "TRANSACTION", "ISOLATION", "LEVEL"] => Self::Show("transaction_isolation"),
             ["SHOW", "TIME", "ZONE"] => Self::Show("TimeZone"),
-            ["SHOW", "ALL"] if !sql[first.len()..].trim_start().starts_with('"') => Self::ShowAll,
-            ["SHOW", ..] => {
-                let (name, tail) = parse_guc_name(sql[first.len()..].trim_start())?;
-                if !tail.trim().is_empty() {
-                    return None;
-                }
-                Self::Show(definition(&name)?.name)
-            }
+            ["SHOW", "ALL"] => Self::ShowAll,
+            ["SHOW", ..] => Self::Show(definition(&guc_name(args)?)?.name),
             ["DISCARD", "ALL"] => Self::DiscardAll,
             ["DISCARD", "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY"] => Self::Nothing("DISCARD"),
             ["DEALLOCATE", "ALL"] | ["DEALLOCATE", "PREPARE", "ALL"] => Self::Deallocate(None),
@@ -179,15 +166,12 @@ impl Command {
             ["ROLLBACK", "TO", _] | ["ROLLBACK", "TO", "SAVEPOINT", _] => Self::RollbackTo(last()?),
             ["CLOSE", "ALL"] => Self::Nothing("CLOSE CURSOR ALL"),
             ["UNLISTEN", "*"] => Self::Nothing("UNLISTEN"),
-            ["SELECT", ..]
-                if upper.contains("PG_TYPE")
-                    && ["TYPNAME = 'HSTORE'", "TO_REGTYPE("]
-                        .iter()
-                        .any(|filter| upper.contains(filter)) =>
-            {
-                Self::TypeLookup
-            }
-            ["SELECT", ..] => Self::Constant(parse_probe_select(sql[first.len()..].trim_start())?),
+            ["SELECT", ..] if type_lookup(&words, &tokens) => Self::TypeLookup,
+            ["SELECT", ..] => Self::Constant(
+                args.split(|t| t.text == ",")
+                    .map(probe_column)
+                    .collect::<Option<_>>()?,
+            ),
             _ => return None,
         })
     }
@@ -222,180 +206,94 @@ impl Command {
     }
 }
 
-/// Parses a comma-separated list of known connection probes with optional `pg_catalog.`
-/// prefixes and optional `[AS] alias` names. Any unknown expression or SQL clause returns `None`.
-fn parse_probe_select(rest: &str) -> Option<Vec<ProbeColumn>> {
-    if rest.is_empty() || rest.contains('\'') || rest.contains("--") || rest.contains("/*") {
-        return None;
-    }
-    let mut columns = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_quotes = !in_quotes;
-            }
-            b',' if !in_quotes => {
-                columns.push(parse_probe_item(&rest[start..i])?);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if in_quotes {
-        return None;
-    }
-    columns.push(parse_probe_item(&rest[start..])?);
-    Some(columns)
+fn type_lookup(words: &[&str], tokens: &[Token<'_>]) -> bool {
+    let catalog = words.windows(2).any(|w| w == ["FROM", "PG_TYPE"])
+        || words
+            .windows(4)
+            .any(|w| w == ["FROM", "PG_CATALOG", ".", "PG_TYPE"]);
+    catalog
+        && (words.windows(2).any(|w| w == ["TO_REGTYPE", "("])
+            || tokens.windows(3).any(|w| {
+                w[0].text.eq_ignore_ascii_case("typname")
+                    && w[1].text == "="
+                    && w[2].kind == Kind::String
+                    && w[2].value().eq_ignore_ascii_case("hstore")
+            }))
 }
 
-fn parse_probe_item(raw: &str) -> Option<ProbeColumn> {
-    let text = raw.trim();
-    if text.is_empty() {
+/// One connection probe with an optional schema and alias.
+fn probe_column(tokens: &[Token<'_>]) -> Option<ProbeColumn> {
+    let tokens = match tokens {
+        [schema, dot, rest @ ..]
+            if schema.text.eq_ignore_ascii_case("pg_catalog") && dot.text == "." =>
+        {
+            rest
+        }
+        _ => tokens,
+    };
+    let (function, tail) = tokens.split_first()?;
+    if function.kind != Kind::Word {
         return None;
     }
-    // Split off the leading probe expression (optional `pg_catalog.` + name + optional `()`).
-    let (expr, tail) = split_probe_expr(text)?;
-    let normalized = expr.to_ascii_uppercase();
-    let bare = normalized
-        .strip_prefix("PG_CATALOG.")
-        .unwrap_or(normalized.as_str());
-    let (probe, default_name) = match bare {
-        "VERSION()" => (Probe::Version, "version"),
-        "CURRENT_DATABASE()" => (Probe::Database, "current_database"),
-        "CURRENT_CATALOG" => (Probe::Database, "current_catalog"),
-        "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => (Probe::Schema, "current_schema"),
-        "CURRENT_USER" => (Probe::User, "current_user"),
-        "SESSION_USER" => (Probe::User, "session_user"),
-        "USER" => (Probe::User, "user"),
-        "PG_ADVISORY_UNLOCK_ALL()" => (Probe::Unlock, "pg_advisory_unlock_all"),
+    let (call, tail) = match tail {
+        [open, close, rest @ ..] if open.text == "(" && close.text == ")" => (true, rest),
+        _ => (false, tail),
+    };
+    let (probe, default_name) = match (function.text.to_ascii_uppercase().as_str(), call) {
+        ("VERSION", true) => (Probe::Version, "version"),
+        ("CURRENT_DATABASE", true) => (Probe::Database, "current_database"),
+        ("CURRENT_CATALOG", false) => (Probe::Database, "current_catalog"),
+        ("CURRENT_SCHEMA", _) => (Probe::Schema, "current_schema"),
+        ("CURRENT_USER", false) => (Probe::User, "current_user"),
+        ("SESSION_USER", false) => (Probe::User, "session_user"),
+        ("USER", false) => (Probe::User, "user"),
+        ("PG_ADVISORY_UNLOCK_ALL", true) => (Probe::Unlock, "pg_advisory_unlock_all"),
         _ => return None,
     };
-    let tail = tail.trim_start();
-    if tail.is_empty() {
-        return Some(ProbeColumn {
-            probe,
-            name: default_name.to_owned(),
-        });
-    }
-    let (explicit_as, alias_raw) = if tail.len() >= 2
-        && tail[..2].eq_ignore_ascii_case("AS")
-        && tail[2..].starts_with(char::is_whitespace)
-    {
-        (true, tail[2..].trim_start())
-    } else {
-        (false, tail)
-    };
-    let alias = parse_probe_alias(alias_raw, explicit_as)?;
-    Some(ProbeColumn { probe, name: alias })
-}
-
-fn split_probe_expr(text: &str) -> Option<(String, &str)> {
-    let mut end = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    let mut expr = text[..end].to_owned();
-    let rest = &text[end..];
-    let after_ws = rest.trim_start();
-    if let Some(after_open) = after_ws.strip_prefix('(') {
-        let after_close = after_open.trim_start().strip_prefix(')')?;
-        expr.push_str("()");
-        if !after_close.is_empty() && !after_close.starts_with(char::is_whitespace) {
-            return None;
-        }
-        return Some((expr, after_close));
-    }
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    Some((expr, rest))
-}
-
-fn parse_probe_alias(text: &str, explicit_as: bool) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(inner) = text.strip_prefix('"') {
-        let bytes = inner.as_bytes();
-        let mut i = 0;
-        let mut out = String::new();
-        while i < bytes.len() {
-            if bytes[i] == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                return inner[i + 1..].trim().is_empty().then_some(out);
+    let name = match tail {
+        [] => default_name.to_owned(),
+        [keyword, alias] if keyword.text.eq_ignore_ascii_case("as") => identifier(*alias)?,
+        [alias] => {
+            const CLAUSE_KEYWORDS: &[&str] = &[
+                "FROM",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "FETCH",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "INTO",
+                "WINDOW",
+                "QUALIFY",
+                "FOR",
+            ];
+            if CLAUSE_KEYWORDS
+                .iter()
+                .any(|kw| alias.text.eq_ignore_ascii_case(kw))
+            {
+                return None;
             }
-            let ch = inner[i..].chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8();
+            identifier(*alias)?
         }
-        return None;
-    }
-    if !text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        || !text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
-    {
-        return None;
-    }
-    if !explicit_as {
-        const CLAUSE_KEYWORDS: &[&str] = &[
-            "FROM",
-            "WHERE",
-            "GROUP",
-            "HAVING",
-            "ORDER",
-            "LIMIT",
-            "OFFSET",
-            "FETCH",
-            "UNION",
-            "INTERSECT",
-            "EXCEPT",
-            "INTO",
-            "WINDOW",
-            "QUALIFY",
-            "FOR",
-        ];
-        if CLAUSE_KEYWORDS
-            .iter()
-            .any(|kw| text.eq_ignore_ascii_case(kw))
-        {
-            return None;
-        }
-    }
-    Some(text.to_ascii_lowercase())
+        _ => return None,
+    };
+    Some(ProbeColumn { probe, name })
 }
 
-/// Unquoted names compare without regard to case.
-fn identifier(name: &str) -> String {
-    match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\"\"", "\""),
-        None => name.to_ascii_lowercase(),
+fn identifier(token: Token<'_>) -> Option<String> {
+    match token.kind {
+        Kind::Word => Some(token.text.to_ascii_lowercase()),
+        Kind::Identifier => Some(token.value()),
+        _ => None,
     }
 }
 
 fn is_sandbox_setting_name(name: &str) -> bool {
-    let ident = identifier(name);
-    ident.eq_ignore_ascii_case("sandbox") || ident.to_ascii_lowercase().starts_with("sandbox_")
+    name.eq_ignore_ascii_case("sandbox") || name.to_ascii_lowercase().starts_with("sandbox_")
 }
 
 /// Returns the last access mode, or `None` for text that is not a list of transaction modes.
@@ -403,10 +301,7 @@ fn transaction_modes(words: &[&str]) -> Option<Option<bool>> {
     let mut read_only = None;
     let mut rest = words;
     while !rest.is_empty() {
-        let trim = |word: &&str| word.trim_end_matches(',').to_owned();
-        let head: Vec<String> = rest.iter().take(4).map(trim).collect();
-        let head: Vec<&str> = head.iter().map(String::as_str).collect();
-        let used = match head.as_slice() {
+        let used = match rest {
             ["READ", "ONLY", ..] => {
                 read_only = Some(true);
                 2
@@ -416,139 +311,105 @@ fn transaction_modes(words: &[&str]) -> Option<Option<bool>> {
                 2
             }
             ["ISOLATION", "LEVEL", "SERIALIZABLE", ..] => 3,
-            ["ISOLATION", "LEVEL", "REPEATABLE" | "READ", ..] if head.len() == 4 => 4,
+            ["ISOLATION", "LEVEL", "REPEATABLE", "READ", ..]
+            | [
+                "ISOLATION",
+                "LEVEL",
+                "READ",
+                "COMMITTED" | "UNCOMMITTED",
+                ..,
+            ] => 4,
             ["NOT", "DEFERRABLE", ..] => 2,
             ["DEFERRABLE", ..] => 1,
             _ => return None,
         };
         rest = &rest[used..];
+        rest = rest.strip_prefix(&[","]).unwrap_or(rest);
     }
     Some(read_only)
 }
 
 /// Parses an unquoted or double-quoted GUC parameter name (including `prefix.name`).
-fn parse_guc_name(text: &str) -> Option<(String, &str)> {
-    let mut out = String::new();
-    let mut rest = text;
-    loop {
-        let segment;
-        (segment, rest) = parse_guc_segment(rest)?;
-        if segment.is_empty() {
+fn guc_name(tokens: &[Token<'_>]) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in tokens.split(|t| t.text == ".") {
+        let [token] = part else { return None };
+        let name = identifier(*token)?;
+        if name.is_empty() {
             return None;
         }
-        if !out.is_empty() {
-            out.push('.');
-        }
-        out.push_str(&segment);
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            rest = after_dot;
-        } else {
-            break;
-        }
+        parts.push(name);
     }
-    Some((out, rest))
+    Some(parts.join("."))
 }
 
-fn parse_guc_segment(text: &str) -> Option<(String, &str)> {
-    if let Some(inner) = text.strip_prefix('"') {
-        return parse_double_quoted(inner);
-    }
-    let mut end = 0;
-    for (idx, ch) in text.char_indices() {
-        if idx == 0 {
-            if !(ch.is_ascii_alphabetic() || ch == '_') {
-                return None;
+/// Lexes a session command, allowing a single unquoted duration literal (e.g. `500ms`, `2s`)
+/// on `SET` statements that the strict SQL lexer rejects as a glued numeric literal.
+fn lex_command(sql: &str) -> Option<Vec<Token<'_>>> {
+    match lex(sql) {
+        Ok(tokens) => Some(tokens),
+        Err(err) => {
+            let span = err.span?;
+            let text = sql.get(span.start..span.end)?;
+            milliseconds(text)?;
+            let mut tokens = lex(&sql[..span.start]).ok()?;
+            tokens.push(Token {
+                kind: Kind::Number,
+                text,
+                span,
+            });
+            for mut token in lex(&sql[span.end..]).ok()? {
+                token.span.start += span.end;
+                token.span.end += span.end;
+                tokens.push(token);
             }
-        } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')) {
-            break;
+            Some(tokens)
         }
-        end = idx + ch.len_utf8();
     }
-    (end > 0).then(|| (text[..end].to_ascii_lowercase(), &text[end..]))
 }
 
-fn parse_double_quoted(inner: &str) -> Option<(String, &str)> {
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                out.push('"');
-                i += 2;
-                continue;
-            }
-            return Some((out, &inner[i + 1..]));
-        }
-        let ch = inner[i..].chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn parse_single_quoted(inner: &str) -> Option<(String, &str)> {
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                out.push('\'');
-                i += 2;
-                continue;
-            }
-            return Some((out, &inner[i + 1..]));
-        }
-        let ch = inner[i..].chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    None
-}
-
-/// Parses a GUC list value (either a single `'a, b'` string or comma-separated `'a', 'b'` /
-/// `"a", b` / `a, b` items). Each item records `(value, was_double_quoted)`.
-fn parse_guc_list(raw: &str) -> Option<Vec<(String, bool)>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+/// Splits an already-unquoted PostgreSQL GUC list (e.g. `'my-schema, 2026_q1, "a--b"'`)
+/// without re-lexing its payload as SQL.
+fn parse_guc_string_list(raw: &str) -> Option<Vec<(String, bool)>> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
         return Some(Vec::new());
     }
-    if let Some(inner) = trimmed.strip_prefix('\'')
-        && let Some((unwrapped, after)) = parse_single_quoted(inner)
-        && after.is_empty()
-    {
-        if unwrapped.trim().is_empty() {
-            return Some(Vec::new());
-        }
-        return parse_guc_items(&unwrapped, false);
-    }
-    parse_guc_items(trimmed, true)
-}
-
-fn parse_guc_items(raw: &str, allow_single_quotes: bool) -> Option<Vec<(String, bool)>> {
     let mut items = Vec::new();
-    let mut rest = raw;
     loop {
         rest = rest.trim_start();
         if rest.is_empty() {
             return None;
         }
-        let (item, double_quoted, after) =
-            if allow_single_quotes && let Some(inner) = rest.strip_prefix('\'') {
-                let (out, after) = parse_single_quoted(inner)?;
-                (out, false, after)
-            } else if let Some(inner) = rest.strip_prefix('"') {
-                let (out, after) = parse_double_quoted(inner)?;
-                (out, true, after)
-            } else {
-                let end = rest.find(',').unwrap_or(rest.len());
-                let token = rest[..end].trim_end();
-                if token.is_empty() || token.contains(['\'', '"']) {
-                    return None;
+        let (item, double_quoted, after) = if let Some(inner) = rest.strip_prefix('"') {
+            let bytes = inner.as_bytes();
+            let mut i = 0;
+            let mut out = String::new();
+            let mut closed = None;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    closed = Some(&inner[i + 1..]);
+                    break;
                 }
-                (token.to_owned(), false, &rest[end..])
-            };
+                let ch = inner[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            let after = closed?;
+            (out, true, after)
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            let token = rest[..end].trim_end();
+            if token.is_empty() || token.contains('"') {
+                return None;
+            }
+            (token.to_owned(), false, &rest[end..])
+        };
         if item.trim().is_empty() {
             return None;
         }
@@ -560,6 +421,36 @@ fn parse_guc_items(raw: &str, allow_single_quotes: bool) -> Option<Vec<(String, 
         rest = rest.strip_prefix(',')?;
     }
     Some(items)
+}
+
+/// List settings can themselves contain a quoted, comma-separated list.
+fn parse_guc_list(raw: &str) -> Option<Vec<(String, bool)>> {
+    let is_sql_string = |kind: Kind| {
+        matches!(
+            kind,
+            Kind::String | Kind::EscapedString | Kind::NationalString
+        )
+    };
+    let Ok(mut tokens) = lex(raw) else {
+        return (!raw.contains('\'')).then(|| parse_guc_string_list(raw))?;
+    };
+    tokens.retain(|t| t.kind != Kind::Trivia);
+    if let [literal] = tokens.as_slice()
+        && is_sql_string(literal.kind)
+    {
+        return parse_guc_string_list(&literal.value());
+    }
+    if tokens.iter().any(|t| is_sql_string(t.kind)) {
+        return tokens
+            .split(|t| t.text == ",")
+            .map(|item| {
+                let [t] = item else { return None };
+                let value = t.value();
+                (!value.trim().is_empty()).then_some((value, t.kind == Kind::Identifier))
+            })
+            .collect();
+    }
+    parse_guc_string_list(raw)
 }
 
 fn format_search_path(schemas: &[String]) -> String {
@@ -614,74 +505,62 @@ pub(super) fn primary_schema_from_search_path(search_path: &str, user: &str) -> 
 }
 
 /// Parses `[SESSION | LOCAL] name { TO | = } value`, `TIME ZONE value` or `NAMES value`.
-fn assignment(text: &str) -> Option<Command> {
-    let keyword = |text: &str, word: &str| {
-        let rest = text.get(word.len()..)?;
-        (text[..word.len()].eq_ignore_ascii_case(word) && rest.starts_with(char::is_whitespace))
-            .then(|| rest.trim_start().to_owned())
+fn assignment(args: &[Token<'_>]) -> Option<Command> {
+    let (local, args) = match args {
+        [scope, rest @ ..] if scope.text.eq_ignore_ascii_case("local") => (true, rest),
+        [scope, rest @ ..] if scope.text.eq_ignore_ascii_case("session") => (false, rest),
+        _ => (false, args),
     };
-    let local = keyword(text, "LOCAL");
-    let is_local = local.is_some();
-    let text = local
-        .or_else(|| keyword(text, "SESSION"))
-        .unwrap_or_else(|| text.to_owned());
-    let (name, value) = if !text.starts_with('"')
-        && let Some(zone) = keyword(&text, "TIME").and_then(|t| keyword(&t, "ZONE"))
-    {
-        ("TimeZone".to_owned(), zone)
-    } else if !text.starts_with('"')
-        && let Some(encoding) = keyword(&text, "NAMES")
-    {
-        ("client_encoding".to_owned(), encoding)
-    } else {
-        let (name, rest) = parse_guc_name(&text)?;
-        let consumed = text.len() - rest.len();
-        let trimmed = rest.trim_start();
-        let value = trimmed
-            .strip_prefix('=')
-            .map(|v| v.trim_start().to_owned())
-            .or_else(|| {
-                (rest.starts_with(char::is_whitespace) || text[..consumed].ends_with('"'))
-                    .then(|| keyword(trimmed, "TO"))?
-            })?;
-        (name, value)
+    let (name, values) = match args {
+        [time, zone, rest @ ..]
+            if time.text.eq_ignore_ascii_case("time") && zone.text.eq_ignore_ascii_case("zone") =>
+        {
+            ("TimeZone".to_owned(), rest)
+        }
+        [names, rest @ ..] if names.text.eq_ignore_ascii_case("names") => {
+            ("client_encoding".to_owned(), rest)
+        }
+        _ => {
+            let sep = args
+                .iter()
+                .position(|t| t.text == "=" || t.text.eq_ignore_ascii_case("to"))?;
+            let (key, tail) = args.split_at(sep);
+            (guc_name(key)?, tail.split_first()?.1)
+        }
     };
-    if name.is_empty() || value.is_empty() || is_sandbox_setting_name(&name) {
+    if values.is_empty() || is_sandbox_setting_name(&name) {
         return None;
     }
     if name.eq_ignore_ascii_case(TRANSACTION_READ_ONLY) {
-        let plain = match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-            Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
-            _ => value,
-        };
+        let [value] = values else { return None };
         return Some(Command::SetTransaction {
-            read_only: Some(switch(&plain)?),
+            read_only: Some(switch(&value.value())?),
         });
     }
-    if value.eq_ignore_ascii_case("DEFAULT") {
-        return Some(Command::Set {
-            local: is_local,
-            name,
-            value: None,
-        });
-    }
-    let value = match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-        // List parameters (`DateStyle`, `search_path`) parse single-quoted and multi-argument
-        // values directly so `'a, b'`, `'a', 'b'`, and `''` keep their exact quoting boundaries.
-        Some(inner)
-            if !name.eq_ignore_ascii_case("DateStyle")
-                && !name.eq_ignore_ascii_case("search_path")
-                && !inner.replace("''", "").contains('\'') =>
+    let value = match values {
+        [t] if t.text.eq_ignore_ascii_case("default") => None,
+        [t] if matches!(
+            t.kind,
+            Kind::String | Kind::EscapedString | Kind::NationalString
+        ) && !name.eq_ignore_ascii_case("DateStyle")
+            && !name.eq_ignore_ascii_case("search_path") =>
         {
-            inner.replace("''", "'")
+            Some(t.value())
         }
-        _ => value,
+        _ => {
+            let mut text = String::new();
+            let mut end = None;
+            for token in values {
+                if end.is_some_and(|offset| offset != token.span.start) {
+                    text.push(' ');
+                }
+                text.push_str(token.text);
+                end = Some(token.span.end);
+            }
+            Some(text)
+        }
     };
-    Some(Command::Set {
-        local: is_local,
-        name,
-        value: Some(value),
-    })
+    Some(Command::Set { local, name, value })
 }
 
 pub(super) struct Definition {

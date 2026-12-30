@@ -500,6 +500,7 @@ impl ControlPlane {
             _ => Vec::new(),
         };
         drop(session);
+        let mut sink_summary = None;
         let (schema, batches, label, workers_used, committed) = match stmt {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) = self
@@ -606,6 +607,19 @@ impl ControlPlane {
                     } => {
                         let committed = outcome.committed;
                         if committed {
+                            // Keep the status batch's row count separate from affected rows.
+                            sink_summary = Some(goose_io::SinkCommitSummary {
+                                target_path: goose_io::redact_uri(&outcome.target.location).into(),
+                                format: SinkFormat::Iceberg,
+                                write_mode: goose_ir::SinkWriteMode::Overwrite,
+                                rows_written: outcome.affected_rows,
+                                files_written: 0,
+                                bytes_written: 0,
+                                output_files: Vec::new(),
+                                snapshot_id: None,
+                                format_version: None,
+                                encode_reports: Vec::new(),
+                            });
                             let opt_target = outcome.target.as_optimize_location();
                             let epoch_before = self.catalog.read_state().memory_epoch;
                             let (staged, staged_names, staged_refreshes) =
@@ -751,6 +765,7 @@ impl ControlPlane {
         )?;
         response.referenced_tables = Some(referenced_tables);
         response.committed = committed;
+        response.sink_summary = sink_summary;
         if workers_used != 0 {
             response.routing_mode = RoutingMode::DistributedCluster;
         }

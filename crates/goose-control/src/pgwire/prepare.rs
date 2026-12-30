@@ -40,16 +40,40 @@ use crate::JobRecord;
 use crate::JobRequest;
 use crate::http_protocol::spawn_checked;
 
-/// SQL text and parameter values one session may keep.
+/// Prepared statement and portal storage one session may keep.
 const MAX_RETAINED_BYTES: usize = 32 << 20;
+
+impl Prepared {
+    fn retained_bytes(&self, name: &str) -> usize {
+        name.len()
+            + self.sql.len()
+            + (self.declared.capacity() + self.parameters.capacity()) * size_of::<u32>()
+    }
+}
+
+fn parameter_bytes(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| size_of::<String>() + key.capacity() + parameter_bytes(value))
+                .sum(),
+            Value::Array(items) => items.iter().map(parameter_bytes).sum(),
+            _ => 0,
+        }
+}
 
 impl Session<'_> {
     fn check_capacity(&self, entries: usize, bytes: usize) -> Result<(), PgError> {
-        let statements = self.statements.values().map(|s| s.sql.len());
+        let statements = self
+            .statements
+            .iter()
+            .map(|(name, s)| s.retained_bytes(name));
         let portals = self
             .portals
-            .values()
-            .map(|p| p.prepared.sql.len() + p.value_bytes);
+            .iter()
+            .map(|(name, p)| p.prepared.retained_bytes(name) + p.value_bytes);
         if entries >= MAX_PREPARED
             || statements.chain(portals).sum::<usize>() + bytes > MAX_RETAINED_BYTES
         {
@@ -63,8 +87,9 @@ impl Session<'_> {
 
     pub(super) fn parse(&mut self, mut message: Message) -> Result<(), Fault> {
         let (name, sql) = (message.text()?, message.text()?);
-        let mut declared = Vec::new();
-        for _ in 0..message.count()? {
+        let count = message.count()?;
+        let mut declared = Vec::with_capacity(count);
+        for _ in 0..count {
             declared.push(message.int32()? as u32);
         }
         if name.is_empty() {
@@ -72,7 +97,6 @@ impl Session<'_> {
         } else if self.statements.contains_key(&name) {
             return Err(PgError::new("42P05", "The prepared statement already exists").into());
         }
-        self.check_capacity(self.statements.len(), sql.len())?;
         let ranges = goose_sql::split_sql_statement_ranges(&sql);
         let statement = match ranges.as_slice() {
             [] => Statement::Empty,
@@ -106,6 +130,7 @@ impl Session<'_> {
             described: None,
             announced: false,
         };
+        self.check_capacity(self.statements.len(), prepared.retained_bytes(&name))?;
         self.statements.insert(name, prepared);
         self.wire.send(b'1', |_| {});
         Ok(())
@@ -152,7 +177,6 @@ impl Session<'_> {
                     prepared.described = None;
                 }
             }
-            value_bytes += raw.as_ref().map_or(0, |raw| raw.len());
             let mut value = types::decode_parameter(oid, binary, raw.as_deref())?;
             if row_counts.contains(&(i + 1))
                 && (prepared.declared[i] == 0
@@ -160,10 +184,16 @@ impl Session<'_> {
             {
                 value = types::row_count(value);
             }
-            values.insert((i + 1).to_string(), value);
+            let key = (i + 1).to_string();
+            let payload = parameter_bytes(&value).max(raw.as_ref().map_or(0, |v| v.len()));
+            value_bytes += size_of::<String>() + key.capacity() + payload;
+            values.insert(key, value);
         }
         crate::jobs::bind_params("", &values).map_err(|e| PgError::from(&*e).with_code("22P02"))?;
-        self.check_capacity(self.portals.len(), prepared.sql.len() + value_bytes)?;
+        self.check_capacity(
+            self.portals.len(),
+            prepared.retained_bytes(&portal) + value_bytes,
+        )?;
         let formats = Formats::read(&mut message)?;
         self.portals.insert(
             portal,
@@ -455,7 +485,7 @@ pub(super) fn write_tag(sql: &str, job: &JobRecord) -> String {
     let verb = words.next().unwrap_or_default();
     match verb.as_str() {
         "INSERT" => format!("INSERT 0 {rows}"),
-        "COPY" => format!("COPY {rows}"),
+        "COPY" | "UPDATE" | "DELETE" | "MERGE" => format!("{verb} {rows}"),
         "CREATE" | "DROP" | "ALTER" => {
             let object = words
                 .find(|word| !matches!(word.as_str(), "OR" | "REPLACE" | "TEMP" | "TEMPORARY"))

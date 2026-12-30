@@ -15,12 +15,12 @@
 //! Consumer-side shuffle partition store, local/remote fetchers, and hot eviction.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fastant::Instant;
 use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
@@ -31,6 +31,7 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 
 use super::super::DistributedError;
+use super::super::job_registry::lease_now;
 use super::super::protocol::ChunkPayload;
 use super::super::shuffle_reservoir::ShuffleReservoirConfig;
 use super::super::shuffle_reservoir::WorkerShuffleReservoir;
@@ -60,6 +61,12 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::spill_arbiter::SpillArbiter;
 
+// Attempts share a lease: a fetch of one partition can precede replay of any sibling.
+enum ShuffleLease {
+    Active(Instant),
+    Cancelled(Instant),
+}
+
 /// Per-worker unified pull-based shuffle partition store.
 pub struct ShufflePartitionStore {
     pub(super) pool: Arc<MemoryPool>,
@@ -67,7 +74,7 @@ pub struct ShufflePartitionStore {
     pub(super) reservoir: Arc<WorkerShuffleReservoir>,
     pub(super) attempts: Mutex<HashMap<(u64, u64), Arc<AttemptPartitions>>>,
     pub(super) aborted_attempts: Mutex<HashMap<(u64, u64), DistributedError>>,
-    pub(super) cancelled_jobs: Mutex<HashSet<u64>>,
+    leases: Mutex<HashMap<u64, ShuffleLease>>,
     pub(super) attempt_cv: Condvar,
     pub(super) space_mu: Mutex<()>,
     pub(super) space_cv: Condvar,
@@ -96,7 +103,7 @@ impl ShufflePartitionStore {
             reservoir: Arc::new(WorkerShuffleReservoir::new(cfg, metrics)),
             attempts: Mutex::default(),
             aborted_attempts: Mutex::default(),
-            cancelled_jobs: Mutex::default(),
+            leases: Mutex::default(),
             attempt_cv: Condvar::new(),
             space_mu: Mutex::new(()),
             space_cv: Condvar::new(),
@@ -140,12 +147,36 @@ impl ShufflePartitionStore {
 
     /// Marks `job_id` open for pipelined pull waits.
     pub fn open_job(&self, job_id: u64) {
-        self.cancelled_jobs.lock().remove(&job_id);
+        self.leases
+            .lock()
+            .insert(job_id, ShuffleLease::Active(lease_now()));
+    }
+
+    fn touch(&self, job_id: u64) {
+        if let Some(ShuffleLease::Active(last)) = self.leases.lock().get_mut(&job_id) {
+            *last = lease_now();
+        }
+    }
+
+    pub(in crate::distributed) fn idle(&self, job_id: u64, now: Instant, ttl: Duration) -> bool {
+        !matches!(self.leases.lock().get(&job_id), Some(ShuffleLease::Active(last))
+            if now.saturating_duration_since(*last) < ttl)
+    }
+
+    // Late pipelined fetches must still observe cancellation after the data is gone.
+    pub(in crate::distributed) fn expire_cancellations(&self, now: Instant) {
+        let mut leases = self.leases.lock();
+        leases.retain(|_, lease| {
+            !matches!(lease, ShuffleLease::Cancelled(at)
+            if now.saturating_duration_since(*at) >= super::super::transport::FRAME_TIMEOUT)
+        });
     }
 
     /// Cancels `job_id`, waking any waiting pipelined producers and consumers immediately.
     pub fn cancel_job(&self, job_id: u64) {
-        self.cancelled_jobs.lock().insert(job_id);
+        self.leases
+            .lock()
+            .insert(job_id, ShuffleLease::Cancelled(lease_now()));
         let active: Vec<Arc<AttemptPartitions>> = self
             .attempts
             .lock()
@@ -249,6 +280,7 @@ impl ShufflePartitionStore {
     ) -> Result<ShuffleAttemptWriter, DistributedError> {
         let job_id = spec.job_id;
         let attempt_id = spec.attempt_id;
+        self.touch(job_id);
         let count = usize::from(spec.num_partitions.max(1));
         let spill = spec.spill.clone();
         let attempt = Arc::new(AttemptPartitions::new(spec));
@@ -278,8 +310,23 @@ impl ShufflePartitionStore {
 
     /// Releases every attempt and spill file owned by `job_id`.
     pub fn clear_job(&self, job_id: u64) {
-        const CLEAR_DRAIN_TIMEOUT_NS: u64 = 5_000_000_000;
-        self.cancelled_jobs.lock().remove(&job_id);
+        self.leases.lock().remove(&job_id);
+        self.drain(self.detach(job_id));
+    }
+
+    /// Unlink under the job registry lock so a reopened ID cannot lose its new
+    /// attempts. Wait for spill I/O only after releasing that lock.
+    pub(in crate::distributed) fn retire(self: Arc<Self>, job_id: u64) -> impl FnOnce() {
+        let mut leases = self.leases.lock();
+        if matches!(leases.get(&job_id), Some(ShuffleLease::Active(_))) {
+            leases.remove(&job_id);
+        }
+        drop(leases);
+        let removed = self.detach(job_id);
+        move || self.drain(removed)
+    }
+
+    fn detach(&self, job_id: u64) -> Vec<Arc<AttemptPartitions>> {
         self.aborted_attempts
             .lock()
             .retain(|&(j, _), _| j != job_id);
@@ -293,6 +340,11 @@ impl ShufflePartitionStore {
             out
         };
         self.job_arbiters.lock().remove(&job_id);
+        removed
+    }
+
+    fn drain(&self, removed: Vec<Arc<AttemptPartitions>>) {
+        const CLEAR_DRAIN_TIMEOUT_NS: u64 = 5_000_000_000;
         for attempt in &removed {
             attempt.cleared.store(true, Ordering::Release);
             let mut aborted = attempt.aborted.lock();
@@ -712,6 +764,7 @@ impl ShufflePartitionStore {
         &self,
         req: FetchChunkRequest,
     ) -> Result<Option<Arc<AttemptPartitions>>, DistributedError> {
+        self.touch(req.job_id);
         if !req.pipelined {
             return self.get_attempt(req.job_id, req.attempt_id).map(Some);
         }
@@ -734,7 +787,10 @@ impl ShufflePartitionStore {
             {
                 return Err(err);
             }
-            if self.cancelled_jobs.lock().contains(&req.job_id) {
+            if matches!(
+                self.leases.lock().get(&req.job_id),
+                Some(ShuffleLease::Cancelled(_))
+            ) {
                 return Err(DistributedError::cancelled("Shuffle job cancelled"));
             }
             let Some(end_ns) = deadline_ns else {
