@@ -17,7 +17,6 @@
 pub mod authz;
 pub mod catalog;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod catalog_refresh;
 #[cfg(not(feature = "test-utils"))]
 mod catalog_refresh;
@@ -27,34 +26,28 @@ mod direct;
 pub mod error;
 mod execution;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod fuzzing;
 pub mod history;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod http_protocol;
 #[cfg(not(feature = "test-utils"))]
 mod http_protocol;
 pub mod http_server;
 pub mod jobs;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod local_admission;
 #[cfg(not(feature = "test-utils"))]
 mod local_admission;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod metrics;
 #[cfg(not(feature = "test-utils"))]
 mod metrics;
 pub mod pgwire;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod planning;
 #[cfg(not(feature = "test-utils"))]
 mod planning;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod pool;
 #[cfg(not(feature = "test-utils"))]
 mod pool;
@@ -62,13 +55,11 @@ pub mod profile_v1;
 mod reload;
 pub mod result_cache;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod routing;
 #[cfg(not(feature = "test-utils"))]
 mod routing;
 mod session;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub mod worker_bootstrap;
 #[cfg(not(feature = "test-utils"))]
 mod worker_bootstrap;
@@ -482,14 +473,13 @@ where
     })
 }
 
+/// Parses an optional tenant identifier into a [`goose_ir::TenantTag`] for integration tests.
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn parse_tenant_for_test(id: Option<&str>) -> Result<goose_ir::TenantTag, ControlError> {
     parse_tenant(id)
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ControlPlane {
     pub fn set_caller_for_test(&mut self, caller: Option<goose_io::auth::CallerIdentity>) {
         self.caller = caller;

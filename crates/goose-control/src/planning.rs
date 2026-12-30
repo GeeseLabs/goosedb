@@ -429,8 +429,8 @@ impl ControlPlane {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ControlPlane {
+    /// Prepares `sql` against a read snapshot of the shared control-plane catalog for tests.
     pub fn prepare_sql_for_test(
         &self,
         sql: &str,

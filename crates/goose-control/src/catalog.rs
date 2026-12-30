@@ -440,8 +440,8 @@ impl ControlCatalog {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ControlCatalog {
+    /// Runs `f` against the catalog's mutable root session while advancing `memory_epoch`.
     pub fn with_session_mut_for_test<R>(&self, f: impl FnOnce(&mut SessionContext) -> R) -> R {
         let mut state = self.write_state();
         state.memory_epoch = state.memory_epoch.wrapping_add(1);
