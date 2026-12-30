@@ -166,8 +166,8 @@ fn ratchets_reject_added_removed_and_stale_sites() {
 #[test]
 fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
     for path in [
-        "crates/goose-io/src/spill/codec.rs",
-        "crates/goose-io/src/spill/object.rs",
+        "crates/goose-io/src/exchange_spill/spill/codec.rs",
+        "crates/goose-io/src/exchange_spill/spill/object.rs",
         "crates/goose-exec/src/memory_pool/spill_arbiter.rs",
     ] {
         for bad in [
@@ -196,7 +196,7 @@ fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
         }
     }
 
-    let spill_rs = "crates/goose-io/src/spill.rs";
+    let spill_rs = "crates/goose-io/src/exchange_spill/spill.rs";
     let two_charges = "fn f(b: Option<ContainerMemory>) { let _ = IoMemoryCharge::new(b.clone()); let _ = IoMemoryCharge::new(b); }";
     assert!(check_spill_isolation(spill_rs, two_charges, &production_tokens(two_charges)).is_ok());
     let three_charges = format!(
@@ -227,7 +227,7 @@ fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
 
 #[test]
 fn spill_isolation_resolves_aliased_charges() {
-    let path = "crates/goose-io/src/spill/codec.rs";
+    let path = "crates/goose-io/src/exchange_spill/spill/codec.rs";
     for source in [
         "use crate::local_io::IoMemoryCharge as Alias; fn f() { Alias::new(b); }",
         "use crate::{IoMemoryCharge as A}; use A as B; fn f() { B::new(b); }",

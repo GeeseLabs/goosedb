@@ -29,15 +29,15 @@ pub const HOST_BOUNDARIES: &[&str] = &[
 pub const SIMD_DISPATCH_BOUNDARY: &str = "crates/goose-common/src/simd.rs";
 
 pub const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
-    "crates/goose-io/src/goose_db/scan/cursor.rs",
-    "crates/goose-io/src/goose_db/scan/cursor/aggregate.rs",
-    "crates/goose-io/src/goose_db/scan/cursor/decode.rs",
-    "crates/goose-io/src/goose_db/scan/cursor/meta.rs",
-    "crates/goose-io/src/parquet_reader/cursor.rs",
-    "crates/goose-io/src/parquet_reader/cursor/filter.rs",
-    "crates/goose-io/src/parquet_reader/cursor/object_fetch.rs",
-    "crates/goose-io/src/parquet_reader/cursor/windows.rs",
-    "crates/goose-io/src/range_source.rs",
+    "crates/goose-io/src/format/parquet_reader/cursor.rs",
+    "crates/goose-io/src/format/parquet_reader/cursor/filter.rs",
+    "crates/goose-io/src/format/parquet_reader/cursor/object_fetch.rs",
+    "crates/goose-io/src/format/parquet_reader/cursor/windows.rs",
+    "crates/goose-io/src/format/range_source.rs",
+    "crates/goose-io/src/lakehouse/goose_db/scan/cursor.rs",
+    "crates/goose-io/src/lakehouse/goose_db/scan/cursor/aggregate.rs",
+    "crates/goose-io/src/lakehouse/goose_db/scan/cursor/decode.rs",
+    "crates/goose-io/src/lakehouse/goose_db/scan/cursor/meta.rs",
 ];
 
 pub const LIBRARIES: &[&str] = &[
@@ -328,44 +328,89 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/pool/signal.rs", 1, 0, 0),
     ("crates/goose-exec/src/pool/worker.rs", 5, 0, 0),
     ("crates/goose-format/src/stripe.rs", 0, 0, 2),
-    ("crates/goose-io/src/adaptive_encoder.rs", 1, 0, 0),
-    ("crates/goose-io/src/auth.rs", 1, 0, 0),
-    ("crates/goose-io/src/caching.rs", 1, 0, 0),
-    ("crates/goose-io/src/caching/refill.rs", 4, 0, 0),
-    ("crates/goose-io/src/global.rs", 2, 0, 1),
-    ("crates/goose-io/src/goose_db/scan/cursor.rs", 1, 0, 0),
-    ("crates/goose-io/src/iceberg/compact/commit.rs", 3, 0, 0),
-    ("crates/goose-io/src/iceberg/compact/execute.rs", 2, 0, 0),
+    ("crates/goose-io/src/cache/caching.rs", 1, 0, 0),
+    ("crates/goose-io/src/cache/caching/refill.rs", 4, 0, 0),
     (
-        "crates/goose-io/src/iceberg/compact/maintenance.rs",
+        "crates/goose-io/src/exchange_spill/shuffle_store.rs",
+        4,
+        0,
+        1,
+    ),
+    ("crates/goose-io/src/format/adaptive_encoder.rs", 1, 0, 0),
+    (
+        "crates/goose-io/src/format/parquet_reader/cursor/filter.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-io/src/format/parquet_reader/metadata.rs",
+        0,
+        0,
+        2,
+    ),
+    ("crates/goose-io/src/global.rs", 2, 0, 1),
+    (
+        "crates/goose-io/src/lakehouse/goose_db/scan/cursor.rs",
+        1,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-io/src/lakehouse/iceberg/compact/commit.rs",
         3,
         0,
         0,
     ),
-    ("crates/goose-io/src/iceberg/rest_client.rs", 2, 0, 0),
     (
-        "crates/goose-io/src/iceberg/s3_cas_catalog/store.rs",
+        "crates/goose-io/src/lakehouse/iceberg/compact/execute.rs",
+        2,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-io/src/lakehouse/iceberg/compact/maintenance.rs",
+        3,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-io/src/lakehouse/iceberg/rest_client.rs",
+        2,
+        0,
+        0,
+    ),
+    (
+        "crates/goose-io/src/lakehouse/iceberg/s3_cas_catalog/store.rs",
         1,
         0,
         0,
     ),
-    ("crates/goose-io/src/object_store.rs", 2, 0, 3),
-    ("crates/goose-io/src/object_store/local.rs", 2, 0, 0),
-    ("crates/goose-io/src/object_store/meta_pipeline.rs", 0, 0, 2),
-    ("crates/goose-io/src/object_store/sim.rs", 7, 0, 0),
-    ("crates/goose-io/src/object_store/wire_reads.rs", 1, 0, 0),
-    ("crates/goose-io/src/opendal_store.rs", 7, 0, 0),
-    ("crates/goose-io/src/opendal_store/s3_ops.rs", 2, 0, 0),
-    ("crates/goose-io/src/opendal_store/transport.rs", 8, 0, 0),
+    ("crates/goose-io/src/lakehouse/sink/lock.rs", 2, 0, 0),
+    ("crates/goose-io/src/store/object_store.rs", 2, 0, 3),
+    ("crates/goose-io/src/store/object_store/local.rs", 2, 0, 0),
     (
-        "crates/goose-io/src/parquet_reader/cursor/filter.rs",
+        "crates/goose-io/src/store/object_store/meta_pipeline.rs",
+        0,
+        0,
+        2,
+    ),
+    ("crates/goose-io/src/store/object_store/sim.rs", 7, 0, 0),
+    (
+        "crates/goose-io/src/store/object_store/wire_reads.rs",
         1,
         0,
         0,
     ),
-    ("crates/goose-io/src/parquet_reader/metadata.rs", 0, 0, 2),
-    ("crates/goose-io/src/shuffle_store.rs", 4, 0, 1),
-    ("crates/goose-io/src/sink/lock.rs", 2, 0, 0),
+    ("crates/goose-io/src/store/opendal_store.rs", 7, 0, 0),
+    ("crates/goose-io/src/store/opendal_store/s3_ops.rs", 2, 0, 0),
+    (
+        "crates/goose-io/src/store/opendal_store/transport.rs",
+        8,
+        0,
+        0,
+    ),
+    ("crates/goose-io/src/workspace/auth.rs", 1, 0, 0),
     ("crates/goose-session/src/context/optimize.rs", 0, 0, 1),
     ("crates/goose-session/src/stream.rs", 0, 0, 1),
 ];
@@ -470,12 +515,13 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
 ];
 
 /// Exact allowlist of `IoMemoryCharge::new` calls inside spill production sources.
-/// Only `crates/goose-io/src/spill.rs` may charge the operator data pool directly, and only for:
+/// Only `crates/goose-io/src/exchange_spill/spill.rs` may charge the operator data pool directly,
+/// and only for:
 /// (1) large non-cgroup host (`> 8 GiB`) opportunistic 128 KiB async writer buffers (falling back
 ///     to compact `SpillWriterCharge` on saturation), and
 /// (2) `tmpfs`/`ramfs` memory-backed spill file pages.
 pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
-    &[("crates/goose-io/src/spill.rs", 2)];
+    &[("crates/goose-io/src/exchange_spill/spill.rs", 2)];
 
 /// Reviewed workspace dev-dependency cycles `(crate_a, crate_b)` where `crate_a`
 /// dev-depends on `crate_b` (`crate_a != crate_b`) and `crate_b` transitively
@@ -505,10 +551,10 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/primitives/span.rs", 1),
     ("crates/goose-format/src/paged/wire_codec.rs", 1),
     ("crates/goose-function/src/string/like.rs", 1),
-    ("crates/goose-io/src/iceberg/reader/deletes.rs", 1),
-    ("crates/goose-io/src/pread.rs", 1),
-    ("crates/goose-io/src/spill/codec.rs", 3),
-    ("crates/goose-io/src/uring/linux.rs", 1),
+    ("crates/goose-io/src/exchange_spill/spill/codec.rs", 3),
+    ("crates/goose-io/src/lakehouse/iceberg/reader/deletes.rs", 1),
+    ("crates/goose-io/src/store/pread.rs", 1),
+    ("crates/goose-io/src/store/uring/linux.rs", 1),
     ("crates/goose-ir/src/properties.rs", 2),
     ("crates/goose-ir/src/properties/plan_bounds.rs", 6),
     ("crates/goose-ir/src/properties/slot.rs", 1),
@@ -558,8 +604,8 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/metrics.rs", 2),
     ("crates/goose-format/src/stripe.rs", 1),
     ("crates/goose-function/src/registry.rs", 1),
-    ("crates/goose-io/src/mounts.rs", 1),
-    ("crates/goose-io/src/uring/linux.rs", 1),
+    ("crates/goose-io/src/store/uring/linux.rs", 1),
+    ("crates/goose-io/src/workspace/mounts.rs", 1),
     ("crates/goose-ir/src/plan.rs", 1),
     ("crates/goose-parquet/src/decoder.rs", 1),
     ("crates/goose-session/src/context.rs", 1),

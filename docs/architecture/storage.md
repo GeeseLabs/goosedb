@@ -27,7 +27,7 @@ Before touching a single path or URL, the caller stamps the workspace with one o
 
 ### Explicit Secrets & Identity Delegation
 
-**`SecretRegistry`** matches credentials to storage paths by the **longest matching prefix** of each secret's `scope` (`aws_credentials.rs` resolves AWS signing material). Crucially, **OpenDAL's ambient credential loading is disabled—including cloud instance metadata services (IMDS).** Credentials come strictly from the active workspace or server policy, never silently from the host environment.
+**`SecretRegistry`** matches credentials to storage paths by the **longest matching prefix** of each secret's `scope` (`workspace/aws_credentials.rs` resolves AWS signing material). Crucially, **OpenDAL's ambient credential loading is disabled—including cloud instance metadata services (IMDS).** Credentials come strictly from the active workspace or server policy, never silently from the host environment.
 
 For federated multi-tenant catalogs, verified caller JWTs can be exchanged for short-lived table grants:
 
@@ -99,7 +99,7 @@ Supported column encodings span `Constant`, `Plain`, `ForBitPack`, `PforFastLane
 
 - **CSV, TSV, JSON Lines** (`.gz` and `.zst` compressed) parse in parallel directly into primitive, binary, and `Variant` columns; JSONL emits sibling `Variant` leaves in a single pass per line.
 - `goose_io::arrow_ipc` streams lossless Arrow IPC; `range()`, `COPY`, and `DiskSpillRuntime` ([Ch. 8: Memory](./memory.md#spilling)) live here too.
-- **Custom format drivers (`format_spi.rs`):** embedders can register Rust formats via `FormatDriver` on `FormatRegistry` (driver name `[a-z0-9_-]`, 1–64 chars), automatically enabling `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` locally and across workers (`open_table` → `TableSource`, optional `magic_probe_len <= 64B` / `matches_location`, `decode_stage_source` on workers, `create_sink_writer` → `FormatSinkWriter` → `commit_sink`).
+- **Custom format drivers (`format/format_spi.rs`):** embedders can register Rust formats via `FormatDriver` on `FormatRegistry` (driver name `[a-z0-9_-]`, 1–64 chars), automatically enabling `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` locally and across workers (`open_table` → `TableSource`, optional `magic_probe_len <= 64B` / `matches_location`, `decode_stage_source` on workers, `create_sink_writer` → `FormatSinkWriter` → `commit_sink`).
 
 <a id="cache"></a>
 
@@ -131,13 +131,13 @@ Cached reads acquire admission only on an origin miss or metadata revalidation, 
 
 ## Code Entry Points & Further Reading
 
-- `crates/goose-io/src/workspace/`, `secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: Goosefile, trust postures, and credentials.
-- `crates/goose-io/src/mounts.rs`, `sample/`: lazy mounts and O(1) `SplitMix64` sample generators.
-- `crates/goose-format/src/` and `crates/goose-io/src/goose_db.rs`: `.goose` codecs and storage integration.
-- `crates/goose-parquet/src/` and `crates/goose-io/src/parquet_reader.rs`: Parquet decoding and cached scan integration.
-- `crates/goose-io/src/iceberg/`: Iceberg reader/writer, `directory_catalog.rs`, REST commits, and `reader/statistics.rs`.
-- `crates/goose-io/src/text_source.rs`, `text_stream.rs`, `format_spi.rs`: text parsers and custom `FormatDriver` SPI.
-- `crates/goose-io/src/opendal_store.rs`, `caching.rs`, `cached_reader.rs`: OpenDAL + `cache2` two-tier cache.
-- `crates/goose-vector/src/io_scheduler.rs` and `crates/goose-io/src/io_scheduler.rs`: `HostIoScheduler`.
+`crates/goose-io/src/` is organized into six subsystems (plus crate-root `lib.rs` and `global.rs`):
+
+- `crates/goose-io/src/workspace/` (`workspace.rs`, `auth.rs`, `secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`, `mounts.rs`, `policy.rs`, `grant.rs`, `governance.rs`): Goosefile, trust postures, lazy mounts, and credentials (built-in sample datasets live in `crates/goose-sample/`).
+- `crates/goose-io/src/store/` (`object_store.rs`, `opendal_store.rs`, `http_client.rs`, `local_io.rs`, `pread.rs`, `uring.rs`, `location.rs`, `io_scheduler.rs`) and `crates/goose-vector/src/io_scheduler.rs`: OpenDAL transport, local positional/`io_uring` I/O, and `HostIoScheduler`.
+- `crates/goose-io/src/cache/` (`caching.rs`, `cached_reader.rs`, `decoded_cache.rs`): two-tier `cache2` object cache, singleflight chunk readers, and decoded metadata/dictionary caches.
+- `crates/goose-io/src/format/` (`table_source.rs`, `format_spi.rs`, `dataset_layout.rs`, `glob_hive.rs`, `parquet_reader.rs`, `parquet_writer.rs`, `adaptive_encoder.rs`, `avro_source.rs`, `text_source.rs`, `text_stream.rs`, `arrow_ffi.rs`, `arrow_ipc.rs`) and `crates/goose-parquet/src/`: Parquet, Avro, text, Arrow interoperability, and custom `FormatDriver` SPI.
+- `crates/goose-io/src/lakehouse/` (`goose_db.rs`, `iceberg/`, `sink.rs`) and `crates/goose-format/src/`: native `.goose` storage integration, Iceberg v1–v3 catalogs/readers/writers/compaction, and atomic dataset sinks.
+- `crates/goose-io/src/exchange_spill/` (`spill.rs`, `shuffle_store.rs`, `storage_provider.rs`): local-disk and tiered object-store spill runtimes, distributed stage shuffle storage, and `IoStorageProvider`.
 - Related engineering deep-dive: [Why prefetch made our queries slower](../blog/2026/prefetch.md).
 - **Previous:** [← 8. Memory & External Spill](./memory.md) · **Next:** [10. `.goose` Wire Specification →](./goose-format-spec.md)

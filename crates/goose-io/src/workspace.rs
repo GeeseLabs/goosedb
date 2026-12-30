@@ -21,9 +21,19 @@
 //! `goose-io`'s `IoError`, `GlobalContext`, `TrustPosture`, `LocationPolicy`,
 //! and optional `schemars` schema surfaces.
 
-mod auth;
+pub mod auth;
+mod auth_spec;
+pub mod aws_credentials;
 mod codec;
 mod composition;
+pub mod credentials;
+pub(crate) mod delegation;
+pub mod execution_log;
+pub mod governance;
+pub mod grant;
+pub mod mounts;
+pub mod policy;
+pub mod secrets;
 mod shared_bridge;
 mod tooling;
 mod validate;
@@ -40,8 +50,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-pub use self::auth::compile_auth;
-pub use self::auth::compile_auth_for_host;
+pub use self::auth_spec::compile_auth;
+pub use self::auth_spec::compile_auth_for_host;
 pub use self::codec::WorkspaceFormat;
 pub use self::codec::parse_str;
 pub use self::codec::to_string;
@@ -550,7 +560,7 @@ impl WorkspaceSpec {
             if !self.is_auth_active(name, auth) {
                 continue;
             }
-            auth::compile_auth(name, auth, &posture)?;
+            auth_spec::compile_auth(name, auth, &posture)?;
         }
         Ok(())
     }
