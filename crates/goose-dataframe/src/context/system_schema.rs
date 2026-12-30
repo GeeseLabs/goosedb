@@ -18,14 +18,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 
-use goose_io::AvroTableSource;
-use goose_io::GooseTableSource;
 use goose_io::IcebergTableSource;
-use goose_io::MemoryTableSource;
-use goose_io::ParquetTableSource;
 use goose_io::TableSource;
-use goose_io::TextFormat;
-use goose_io::TextTableSource;
 use goose_io::iceberg::IcebergTableMetadata;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
@@ -37,6 +31,7 @@ use goose_ir::WindowFunc;
 use goose_sql::FuncRegistry;
 use goose_sql::SinkTableTarget;
 use goose_sql::TABLE_FUNCTIONS;
+use goose_vector::source::TableStorage;
 
 use super::SessionContext;
 use super::information_schema::MetadataScanScope;
@@ -182,26 +177,9 @@ fn detect_source_format(
     mount: Option<&MountSpec>,
     location: Option<&str>,
 ) -> String {
-    let any = source.as_any();
-    if any.is::<IcebergTableSource>() {
-        return "iceberg".into();
-    }
-    if any.is::<ParquetTableSource>() {
-        return "parquet".into();
-    }
-    if any.is::<GooseTableSource>() {
-        return "goose".into();
-    }
-    if let Some(text) = any.downcast_ref::<TextTableSource>() {
-        return match text.format() {
-            TextFormat::Csv => "csv",
-            TextFormat::Tsv => "tsv",
-            TextFormat::Jsonl => "jsonl",
-        }
-        .into();
-    }
-    if any.is::<AvroTableSource>() {
-        return "avro".into();
+    let storage = source.storage();
+    if !matches!(storage, TableStorage::Memory | TableStorage::External) {
+        return storage.format_name().into();
     }
     if mount.is_some_and(|m| m.kind == MountKind::Sample) {
         return "sample".into();
@@ -212,7 +190,7 @@ fn detect_source_format(
             .map(|driver| driver.name().to_ascii_lowercase())
             .unwrap_or_else(|| ext.to_ascii_lowercase());
     }
-    if any.is::<MemoryTableSource>() {
+    if matches!(storage, TableStorage::Memory) {
         return "memory".into();
     }
     "custom".into()

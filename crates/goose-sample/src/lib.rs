@@ -42,6 +42,7 @@ use goose_vector::ScanPlanStats;
 use goose_vector::StringViewBuilder;
 use goose_vector::TableSource;
 use goose_vector::Vector;
+use goose_vector::source::TableStorage;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -755,6 +756,10 @@ fn read_sample(
 macro_rules! sample_source {
     ($source:ty, $wire:ident) => {
         impl TableSource for $source {
+            fn storage(&self) -> TableStorage<'_> {
+                TableStorage::Sample
+            }
+
             fn as_any(&self) -> &dyn Any {
                 self
             }

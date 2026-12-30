@@ -26,6 +26,7 @@ use goose_vector::RuntimeFilter;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
+use goose_vector::source::TableStorage;
 
 use super::GooseMorsel;
 use super::GooseMorselLease;
@@ -41,6 +42,14 @@ use crate::stage_scan::encode_io_stage_scan;
 use crate::table_source::AdaptiveFilterFeedback;
 
 impl TableSource for GooseTableSource {
+    fn storage(&self) -> TableStorage<'_> {
+        TableStorage::Goose(self.keys())
+    }
+
+    fn append_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
+        Ok(Some(self.write_options().to_sink_options()))
+    }
+
     fn prefers_cache_affinity(&self) -> bool {
         true
     }

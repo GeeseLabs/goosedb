@@ -33,6 +33,7 @@ use goose_vector::RuntimeFilterKind;
 use goose_vector::ScanMorsels;
 use goose_vector::SelectivityVector;
 use goose_vector::TableSource;
+use goose_vector::source::TableStorage;
 
 use crate::distributed::dispatch::StageScanBloom;
 
@@ -220,6 +221,18 @@ pub(super) struct BloomFilteredTableSource {
 }
 
 impl TableSource for BloomFilteredTableSource {
+    fn storage(&self) -> TableStorage<'_> {
+        self.inner.storage()
+    }
+
+    fn partition_columns(&self) -> Vec<String> {
+        self.inner.partition_columns()
+    }
+
+    fn statistics_version(&self) -> Option<String> {
+        self.inner.statistics_version()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

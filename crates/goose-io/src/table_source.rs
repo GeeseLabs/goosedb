@@ -471,44 +471,12 @@ impl CustomMorsel for ParquetMorsel {
 
 /// Returns the storage format of a known source or `external` for custom sources.
 pub fn source_format_name(source: &dyn TableSource) -> &'static str {
-    let source = source.as_any();
-    if source.is::<crate::IcebergTableSource>() {
-        "iceberg"
-    } else if source.is::<crate::GooseTableSource>() {
-        "goose"
-    } else if source.is::<crate::ParquetTableSource>() {
-        "parquet"
-    } else if source.is::<crate::AvroTableSource>() {
-        "avro"
-    } else if let Some(text) = source.downcast_ref::<crate::TextTableSource>() {
-        match text.format() {
-            crate::TextFormat::Csv => "csv",
-            crate::TextFormat::Tsv => "tsv",
-            crate::TextFormat::Jsonl => "jsonl",
-        }
-    } else if source.is::<crate::MemoryTableSource>() {
-        "memory"
-    } else if source.is::<goose_sample::SampleTableSource>()
-        || source.is::<goose_sample::SampleMetadataSource>()
-    {
-        "sample"
-    } else {
-        "external"
-    }
+    source.storage().format_name()
 }
 
 /// Returns partition columns when the storage format provides them.
 pub fn source_partition_columns(source: &dyn TableSource) -> Vec<String> {
-    let source = source.as_any();
-    if let Some(ice) = source.downcast_ref::<crate::IcebergTableSource>() {
-        ice.partition_columns()
-    } else if let Some(parquet) = source.downcast_ref::<crate::ParquetTableSource>() {
-        parquet.partition_columns()
-    } else if let Some(text) = source.downcast_ref::<crate::TextTableSource>() {
-        text.partition_columns()
-    } else {
-        Vec::new()
-    }
+    source.partition_columns()
 }
 
 /// Accumulates [`goose_vector::TableSource::estimated_key_spread`] over storage units.

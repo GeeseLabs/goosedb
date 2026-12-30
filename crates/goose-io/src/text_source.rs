@@ -30,6 +30,7 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::source::TableStorage;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -1554,6 +1555,18 @@ impl TableSource for TextTableSource {
 
     fn snapshot_files(&self) -> Option<&[(String, u64, u64)]> {
         self.revision.as_deref()
+    }
+
+    fn storage(&self) -> TableStorage<'_> {
+        match self.format() {
+            TextFormat::Csv => TableStorage::Csv(self.keys()),
+            TextFormat::Tsv => TableStorage::Tsv(self.keys()),
+            TextFormat::Jsonl => TableStorage::Jsonl(self.keys()),
+        }
+    }
+
+    fn partition_columns(&self) -> Vec<String> {
+        self.partition_columns()
     }
 
     fn prefers_cache_affinity(&self) -> bool {
