@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_exec::distributed::decode_wire_chunk as decode_row_vector_chunk;
 use goose_exec::test_utils::ext::*;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::Vector;
-use goose_vector::decode_row_vector_chunk;
 
 use super::*;
 
@@ -1141,7 +1141,7 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     assert!(!dual_out.is_empty());
     assert!(dual_out.iter().all(|f| is_lz4(f) && is_col_enc(f)));
     for chunk in &dual_out {
-        let decoded = goose_vector::decode_row_vector_chunk(chunk).unwrap();
+        let decoded = decode_row_vector_chunk(chunk).unwrap();
         assert!(!decoded.is_empty());
     }
 }
@@ -1181,7 +1181,12 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
     ];
     let mut enc = goose_vector::RowVectorChunkEncoder::default();
     let outcome = enc
-        .try_push_with_column_codecs(&batch, &hints, None)
+        .try_push_with_column_codecs(
+            &batch,
+            &hints,
+            Some(&goose_format::FormatWireColumnCodec),
+            None,
+        )
         .unwrap();
     assert!(outcome.used_column_encoding);
     let cap_before = enc.capacity_bytes();
@@ -1231,7 +1236,7 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
     assert!(!chunks.is_empty());
     let total_rows: usize = chunks
         .iter()
-        .flat_map(|c| goose_vector::decode_row_vector_chunk(c).unwrap())
+        .flat_map(|c| decode_row_vector_chunk(c).unwrap())
         .map(|b| b.num_rows)
         .sum();
     assert_eq!(total_rows, n);

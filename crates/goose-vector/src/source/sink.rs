@@ -145,10 +145,6 @@ impl goose_ir::runtime::Service for WireCodec {
     const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.wire_chunks;
 }
 
-impl goose_ir::runtime::Service for WireColumnCodecSlot {
-    const SLOT: goose_ir::runtime::ServiceSlot = |s| &s.wire_columns;
-}
-
 /// Installs the codec in the current context and supplies a process default.
 pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
     let current = goose_ir::GlobalContext::current();
@@ -195,8 +191,7 @@ impl WireColumnEncoding {
 }
 
 /// Pluggable column-level lightweight encoder/decoder for [`crate::GooseFrame`]
-/// (`tags 4..=7`), implemented in `goose-format` and installed by `goose-io` without
-/// adding format dependencies to `goose-vector` or `goose-exec`.
+/// (`tags 4..=7`), implemented in `goose-format` and passed explicitly by callers.
 pub trait WireColumnCodec: Send + Sync {
     /// Encodes a flat numeric column's values (nulls are encoded separately by
     /// [`crate::GooseFrame`]) using `encoding` into `out`.
@@ -223,24 +218,6 @@ pub trait WireColumnCodec: Send + Sync {
         body: &[u8],
         validate_untrusted: bool,
     ) -> exn::Result<crate::vector::FlatVector, VectorError>;
-}
-
-struct WireColumnCodecSlot(Arc<dyn WireColumnCodec>);
-
-/// Installs the column codec in the current context and supplies a process default.
-pub fn install_wire_column_codec(codec: Arc<dyn WireColumnCodec>) {
-    let current = goose_ir::GlobalContext::current();
-    current.extension_or_init(|_| WireColumnCodecSlot(codec.clone()));
-    goose_ir::GlobalContext::global().extension_or_init(|_| WireColumnCodecSlot(codec));
-}
-
-/// Returns the active context's column codec or the process default.
-pub fn wire_column_codec() -> Option<Arc<dyn WireColumnCodec>> {
-    let current = goose_ir::GlobalContext::current();
-    current
-        .extension::<WireColumnCodecSlot>()
-        .or_else(|| goose_ir::GlobalContext::global().extension::<WireColumnCodecSlot>())
-        .map(|codec| codec.0.clone())
 }
 
 /// Serde-free object-store shuffle backend injected from `goose-io` into `goose-exec` without

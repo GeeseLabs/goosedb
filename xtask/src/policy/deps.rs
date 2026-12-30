@@ -149,6 +149,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "datasketches",
             "exn",
             "fastant",
+            "goose-format",
             "goose-function",
             "goose-ir",
             "goose-vector",

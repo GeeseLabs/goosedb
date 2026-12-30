@@ -30,6 +30,10 @@ pub use catalog::WriteOptions;
 pub use goose_function::stats::ColumnStats;
 pub use goose_vector::IoError;
 pub use paged::FormatWireColumnCodec;
+pub use paged::MAX_PFOR_PATCHED_ROWS;
+pub use paged::bit_width_u64;
+pub use paged::estimate_pfor_body_bytes;
+pub use paged::zigzag_encode;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 

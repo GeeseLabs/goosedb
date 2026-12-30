@@ -153,7 +153,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
         let WireMessage::StageResult { batches_bytes, .. } = result else {
             panic!("unexpected response {result:?}")
         };
-        shards.extend(goose_vector::decode_row_vector_chunk(&batches_bytes).unwrap());
+        shards.extend(goose_exec::distributed::decode_wire_chunk(&batches_bytes).unwrap());
         send_rpc(addr, &WireMessage::ClearJob { job_id }).unwrap();
     }
     verify(shards);

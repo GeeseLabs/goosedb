@@ -22,7 +22,7 @@ use crate::paged::MAX_ZSTD_WINDOW_LOG;
 use crate::paged::PageCodec;
 
 #[inline]
-pub fn bit_width_u64(max_val: u64) -> u8 {
+pub const fn bit_width_u64(max_val: u64) -> u8 {
     if max_val == 0 {
         0
     } else {
@@ -31,7 +31,7 @@ pub fn bit_width_u64(max_val: u64) -> u8 {
 }
 
 #[inline]
-pub(crate) fn zigzag_encode(v: i64) -> u64 {
+pub const fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 

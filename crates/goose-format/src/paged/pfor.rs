@@ -63,7 +63,7 @@ use crate::paged::int_like::IntLikeKind;
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;
 /// Exception rows are stored as `u16`, so pages above this many rows never patch.
-const MAX_PATCHED_ROWS: usize = 1 << 16;
+pub const MAX_PFOR_PATCHED_ROWS: usize = 1 << 16;
 /// At most one exception per this many rows, which bounds the scatter work of a decode.
 const ROWS_PER_EXCEPTION: usize = 16;
 
@@ -72,28 +72,31 @@ fn exception_bytes(exc: usize, exc_bw: usize) -> usize {
     if exc == 0 {
         0
     } else {
-        1 + 2 * exc + (exc * exc_bw).div_ceil(8)
+        1usize
+            .saturating_add(exc.saturating_mul(2))
+            .saturating_add(exc.saturating_mul(exc_bw).div_ceil(8))
     }
 }
 
 /// Picks the lane width minimizing the body size from `hist[w]`, the number of deltas whose bit
-/// width is exactly `w`. Ties keep the wider lanes (fewer patches). Returns `(bw, exceptions)`.
-fn choose_bit_width(hist: &[usize; 65], n: usize) -> (u8, usize) {
+/// width is exactly `w`. Ties keep the wider lanes (fewer patches). Returns
+/// `(bw, exceptions, total_body_bytes)`.
+fn choose_bit_width_with_cost(hist: &[usize; 65], n: usize) -> (u8, usize, usize) {
     let bw_max = hist.iter().rposition(|&c| c > 0).unwrap_or(0);
-    let max_exc = if n <= MAX_PATCHED_ROWS {
+    let max_exc = if n <= MAX_PFOR_PATCHED_ROWS {
         n / ROWS_PER_EXCEPTION
     } else {
         0
     };
     let size = |bw: usize, exc: usize| {
-        fastlanes_packed_len(n, bw as u8)
-            .unwrap_or(usize::MAX)
+        PFOR_HEADER_BYTES
+            .saturating_add(fastlanes_packed_len(n, bw as u8).unwrap_or(usize::MAX))
             .saturating_add(exception_bytes(exc, bw_max - bw))
     };
     let mut best = (bw_max, 0, size(bw_max, 0));
-    let mut exc = 0;
+    let mut exc = 0usize;
     for bw in (0..bw_max).rev() {
-        exc += hist[bw + 1];
+        exc = exc.saturating_add(hist[bw + 1]);
         if exc > max_exc {
             break;
         }
@@ -102,7 +105,19 @@ fn choose_bit_width(hist: &[usize; 65], n: usize) -> (u8, usize) {
             best = (bw, exc, cost);
         }
     }
-    (best.0 as u8, best.1)
+    (best.0 as u8, best.1, best.2)
+}
+
+fn choose_bit_width(hist: &[usize; 65], n: usize) -> (u8, usize) {
+    let (bw, exc, _) = choose_bit_width_with_cost(hist, n);
+    (bw, exc)
+}
+
+/// Estimates the exact encoded PFOR body size from a `min`-referenced unsigned delta bit-width
+/// histogram (`hist[w]` = count of rows with `bit_width_u64(delta) == w`).
+pub fn estimate_pfor_body_bytes(hist: &[u32; 65], n: usize) -> usize {
+    let counts = hist.map(|c| c as usize);
+    choose_bit_width_with_cost(&counts, n).2
 }
 
 /// Appends the PFOR body of `vals` (rows `start..start + vals.len()` of `nulls`).

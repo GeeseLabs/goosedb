@@ -25,7 +25,6 @@ use goose_vector::GooseFrame;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::RowVectorChunkEncoder;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::row_vector_chunk_decode_reservation;
 use parking_lot::Mutex;
 
@@ -44,6 +43,7 @@ use super::transport::tunnel::TunnelResultChannel;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
+use crate::distributed::decode_wire_chunk;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::RootOutput;
 
@@ -71,7 +71,7 @@ pub(super) fn decode(
         row_vector_chunk_decode_reservation(&bytes).map_err(DistributedError::from_vector)?;
     let mut charge = MemoryReservation::new(Some(pool), "Root result decode");
     charge.try_grow(needed)?;
-    let batches = decode_row_vector_chunk(&bytes).map_err(DistributedError::from_vector)?;
+    let batches = decode_wire_chunk(&bytes).map_err(DistributedError::from_vector)?;
     // Mounted vectors now own their buffers. A paused consumer must not hold
     // host-wide ingress bytes or transient decompression headroom.
     drop(bytes);

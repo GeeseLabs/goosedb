@@ -40,7 +40,6 @@ use std::time::Duration;
 
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
-use goose_vector::decode_row_vector_chunk;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -53,6 +52,7 @@ use super::partition_store::PartitionByteSlice;
 use super::partition_store::ShufflePartitionStore;
 use super::protocol::ChunkPayload;
 use super::stage_sessions::StageSessions;
+use crate::distributed::decode_wire_chunk;
 use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
 use crate::global::PullPrefetchTask;
@@ -874,7 +874,7 @@ impl PullInner {
                         .spill_arbiter
                         .retry(|| decode_charge.try_grow(decode_bytes), check_cancelled)?;
                     let mut batches =
-                        decode_row_vector_chunk(&payload).map_err(ExecError::from_vector)?;
+                        decode_wire_chunk(&payload).map_err(ExecError::from_vector)?;
                     drop(payload);
                     drop(_reservation);
                     batches.retain(|b| b.num_rows > 0);

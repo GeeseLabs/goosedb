@@ -50,7 +50,7 @@ Every package below is checked against an **exact** normal direct dependency all
 | `goose-optimizer` | `goose-function`, `goose-ir`, `stacksafe` | Core: logical rewrites and join ordering |
 | `goose-parser` | `exn`, `nom`, `nom-rule`, `stacksafe` | Core: SQL lexer, parser, and AST |
 | `goose-sql` | `exn`, `goose-function`, `goose-ir`, `goose-parser`, `stacksafe` | Front end: SQL binder and type-checker |
-| `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, morsel engine, memory pools, distributed runtime |
+| `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-format`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, morsel engine, memory pools, distributed runtime |
 | `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `rkyv`, `zstd` | Codec: native `.goose` metadata, encodings, and pruning indexes |
 | `goose-parquet` | `arrow-array`, `arrow-schema`, `bytes`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `parquet`, `snap`, `zstd` | Codec: synchronous Parquet decoding and pruning |
 | `goose-sample` | `exn`, `goose-ir`, `goose-vector`, `serde`, `serde_json` | Data: bundled sample datasets and sample URI helpers |

@@ -1049,7 +1049,7 @@ fn run_shuffle_partition_store_seed(seed: u64, rng: &mut SplitMix64, stats: &mut
                 for item in local_resp.items {
                     match item {
                         LocalFetchItem::Wire(chunk) => {
-                            let batches = goose_vector::decode_row_vector_chunk(&chunk)
+                            let batches = goose_exec::distributed::decode_wire_chunk(&chunk)
                                 .unwrap_or_else(|e| {
                                     panic!(
                                         "{}\npipelined wire decode failed: {e}",
@@ -1151,13 +1151,14 @@ fn run_shuffle_partition_store_seed(seed: u64, rng: &mut SplitMix64, stats: &mut
                             let step_res: Result<(u64, FetchStatus), _> = if use_wire_rpc {
                                 store.fetch_chunks(req).map(|wire_resp| {
                                     for chunk in &wire_resp.chunks {
-                                        let batches = goose_vector::decode_row_vector_chunk(chunk)
-                                            .unwrap_or_else(|e| {
-                                                panic!(
-                                                    "{}\nwire decode failed: {e}",
-                                                    replay_header(seed, &detail)
-                                                )
-                                            });
+                                        let batches =
+                                            goose_exec::distributed::decode_wire_chunk(chunk)
+                                                .unwrap_or_else(|e| {
+                                                    panic!(
+                                                        "{}\nwire decode failed: {e}",
+                                                        replay_header(seed, &detail)
+                                                    )
+                                                });
                                         for b in batches {
                                             let d = b.compact();
                                             for r in 0..d.num_rows {
@@ -1183,13 +1184,15 @@ fn run_shuffle_partition_store_seed(seed: u64, rng: &mut SplitMix64, stats: &mut
                                         match item {
                                             LocalFetchItem::Wire(chunk) => {
                                                 let batches =
-                                                    goose_vector::decode_row_vector_chunk(&chunk)
-                                                        .unwrap_or_else(|e| {
-                                                            panic!(
-                                                                "{}\nwire decode failed: {e}",
-                                                                replay_header(seed, &detail)
-                                                            )
-                                                        });
+                                                    goose_exec::distributed::decode_wire_chunk(
+                                                        &chunk,
+                                                    )
+                                                    .unwrap_or_else(|e| {
+                                                        panic!(
+                                                            "{}\nwire decode failed: {e}",
+                                                            replay_header(seed, &detail)
+                                                        )
+                                                    });
                                                 for b in batches {
                                                     let d = b.compact();
                                                     for r in 0..d.num_rows {
@@ -2783,7 +2786,7 @@ fn consume_once_fetch_failure_preserves_chunks_for_retry() {
             for item in resp.items {
                 match item {
                     LocalFetchItem::Wire(chunk) => {
-                        for b in goose_vector::decode_row_vector_chunk(&chunk).unwrap() {
+                        for b in goose_exec::distributed::decode_wire_chunk(&chunk).unwrap() {
                             got_rows += b.active_rows();
                         }
                     }
@@ -2794,7 +2797,7 @@ fn consume_once_fetch_failure_preserves_chunks_for_retry() {
             let resp = store.fetch_chunks(req).unwrap();
             assert_eq!(resp.status, FetchStatus::Eof);
             for chunk in &resp.chunks {
-                for b in goose_vector::decode_row_vector_chunk(chunk).unwrap() {
+                for b in goose_exec::distributed::decode_wire_chunk(chunk).unwrap() {
                     got_rows += b.active_rows();
                 }
             }

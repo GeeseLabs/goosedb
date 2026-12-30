@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use goose_exec::distributed::decode_wire_chunk as decode_row_vector_chunk;
 use goose_io::ensure_wire_chunk_compression;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -25,7 +26,6 @@ use goose_vector::COMPRESSED_CHUNK_FLAG;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;
 
@@ -526,7 +526,12 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     let mut enc = RowVectorChunkEncoder::default();
     let mut reports: Vec<ColEncodeReport> = Vec::new();
     let outcome = enc
-        .try_push_with_column_codecs(&batch, &hints, Some(&mut reports))
+        .try_push_with_column_codecs(
+            &batch,
+            &hints,
+            Some(&goose_format::FormatWireColumnCodec),
+            Some(&mut reports),
+        )
         .unwrap();
     assert!(outcome.used_column_encoding);
     assert!(outcome.decoded_column_bytes > 0);
@@ -601,6 +606,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
                 Some(WireColumnEncoding::PforFastLanes1024),
                 Some(WireColumnEncoding::DeltaBitPack),
             ],
+            Some(&goose_format::FormatWireColumnCodec),
             None,
         )
         .unwrap();
@@ -612,13 +618,23 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     assert_lossless(&decode_row_vector_chunk(&pure_wire).unwrap(), &[pure_num]);
 
     // 0-row and 1-row batches roundtrip cleanly through both direct codec and GooseFrame.
-    let codec = goose_vector::wire_column_codec().unwrap();
+    let codec: &dyn goose_vector::WireColumnCodec = &goose_format::FormatWireColumnCodec;
     for rows in [0usize, 1usize] {
         let sub = batch.slice(0, rows);
         let mut frame = Vec::new();
-        GooseFrame::try_encode_batch_with_column_codecs(&sub, &hints, None, &mut frame).unwrap();
-        let mounted =
-            GooseFrame::mount_slab(MutableAlignedSlab::from_slice(&frame).freeze()).unwrap();
+        GooseFrame::try_encode_batch_with_column_codecs(
+            &sub,
+            &hints,
+            Some(codec),
+            None,
+            &mut frame,
+        )
+        .unwrap();
+        let mounted = GooseFrame::mount_slab_with_codec(
+            MutableAlignedSlab::from_slice(&frame).freeze(),
+            Some(codec),
+        )
+        .unwrap();
         assert_lossless(&[mounted], std::slice::from_ref(&sub));
         for &col_enc in &[
             WireColumnEncoding::ForBitPack,
@@ -680,9 +696,14 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
 
     // Verify GooseFrame::is_column_encoded matches the header flag.
     let mut single_frame = Vec::new();
-    let f_out =
-        GooseFrame::try_encode_batch_with_column_codecs(&batch, &hints, None, &mut single_frame)
-            .unwrap();
+    let f_out = GooseFrame::try_encode_batch_with_column_codecs(
+        &batch,
+        &hints,
+        Some(codec),
+        None,
+        &mut single_frame,
+    )
+    .unwrap();
     assert!(f_out.used_column_encoding);
     assert!(GooseFrame::is_column_encoded(&single_frame));
     let flags = u16::from_le_bytes(single_frame[6..8].try_into().unwrap());
@@ -727,9 +748,10 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
         Some(WireColumnEncoding::DeltaBitPack),
         Some(WireColumnEncoding::ForBitPack),
     ];
+    let codec: &dyn goose_vector::WireColumnCodec = &goose_format::FormatWireColumnCodec;
     let mut enc = RowVectorChunkEncoder::default();
     let outcome = enc
-        .try_push_with_column_codecs(&batch, &hints, None)
+        .try_push_with_column_codecs(&batch, &hints, Some(codec), None)
         .unwrap();
     let wire = enc.finish_maybe_compressed(false);
 
@@ -767,15 +789,18 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
 
     // 4. Clearing GOOSE_FRAME_FLAG_COLUMN_ENCODED while keeping column tag 4..=7 fails closed.
     let mut frame = Vec::new();
-    GooseFrame::try_encode_batch_with_column_codecs(&batch, &hints, None, &mut frame).unwrap();
+    GooseFrame::try_encode_batch_with_column_codecs(&batch, &hints, Some(codec), None, &mut frame)
+        .unwrap();
     let mut bad_flag = frame.clone();
     bad_flag[6..8].copy_from_slice(&0u16.to_le_bytes());
-    let err =
-        GooseFrame::mount_slab(MutableAlignedSlab::from_slice(&bad_flag).freeze()).unwrap_err();
+    let err = GooseFrame::mount_slab_with_codec(
+        MutableAlignedSlab::from_slice(&bad_flag).freeze(),
+        Some(codec),
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
 
     // 5. Trailing garbage bytes on every WireColumnEncoding payload fail closed.
-    let codec = goose_vector::wire_column_codec().unwrap();
     let flat_i64 = batch.column(0).to_flat();
     for &col_enc in &[
         WireColumnEncoding::ForBitPack,
@@ -835,7 +860,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
     let mut bounded = RowVectorChunkEncoder::default();
     assert!(
         bounded
-            .try_push_bounded_with_column_codecs(&batch, res / 2, &hints, None)
+            .try_push_bounded_with_column_codecs(&batch, res / 2, &hints, Some(codec), None)
             .unwrap()
             .is_none()
     );
@@ -844,7 +869,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
     let generous = res * 3;
     assert!(
         bounded
-            .try_push_bounded_with_column_codecs(&batch, generous, &hints, None)
+            .try_push_bounded_with_column_codecs(&batch, generous, &hints, Some(codec), None)
             .unwrap()
             .is_some()
     );
@@ -890,6 +915,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
         .try_push_with_column_codecs(
             &mixed_batch,
             &[Some(WireColumnEncoding::DeltaBitPack)],
+            Some(codec),
             None,
         )
         .unwrap();

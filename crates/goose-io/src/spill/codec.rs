@@ -345,8 +345,9 @@ where
 {
     let mut frame = std::mem::take(frame_scratch);
     frame.clear();
-    let outcome = GooseFrame::try_encode_batch_with_column_codecs(batch, &[], None, &mut frame)
-        .map_err(IoError::from_vector)?;
+    let outcome =
+        GooseFrame::try_encode_batch_with_column_codecs(batch, &[], None, None, &mut frame)
+            .map_err(IoError::from_vector)?;
     let total_uncompressed = frame.len();
     let skip_adaptive_lz4 = outcome.skips_outer_lz4(total_uncompressed, ADAPTIVE_LZ4_MIN_BYTES);
     let needed = if mode == CompressionMode::Adaptive
@@ -396,8 +397,9 @@ where
 {
     let mut frame = std::mem::take(frame_scratch);
     frame.clear();
-    let outcome = GooseFrame::try_encode_batch_with_column_codecs(batch, &[], None, &mut frame)
-        .map_err(IoError::from_vector)?;
+    let outcome =
+        GooseFrame::try_encode_batch_with_column_codecs(batch, &[], None, None, &mut frame)
+            .map_err(IoError::from_vector)?;
     let skip_adaptive_lz4 = outcome.skips_outer_lz4(frame.len(), ADAPTIVE_LZ4_MIN_BYTES);
     let written = emit_frame_chunks(
         batch.active_rows(),

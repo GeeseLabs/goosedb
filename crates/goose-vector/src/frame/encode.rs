@@ -499,25 +499,28 @@ impl GooseFrame {
         batch: &RowVector,
         out: &mut Vec<u8>,
     ) -> exn::Result<(), VectorError> {
-        Self::try_encode_batch_with_schema_into(&batch.schema, batch, &[], None, out).map(|_| ())
+        Self::try_encode_batch_with_schema_into(&batch.schema, batch, &[], None, None, out)
+            .map(|_| ())
     }
 
     /// Appends one complete `GooseFrame` encoding of `batch` into `out`, applying per-column
-    /// [`WireColumnEncoding`] hints when a [`crate::WireColumnCodec`] is installed and the
-    /// encoded payload is strictly smaller than the raw flat values buffer.
+    /// [`WireColumnEncoding`] hints when `codec` is provided and the encoded payload is strictly
+    /// smaller than the raw flat values buffer.
     pub fn try_encode_batch_with_column_codecs(
         batch: &RowVector,
         hints: &[Option<WireColumnEncoding>],
+        codec: Option<&dyn crate::WireColumnCodec>,
         reports: Option<&mut Vec<ColEncodeReport>>,
         out: &mut Vec<u8>,
     ) -> exn::Result<FrameEncodeOutcome, VectorError> {
-        Self::try_encode_batch_with_schema_into(&batch.schema, batch, hints, reports, out)
+        Self::try_encode_batch_with_schema_into(&batch.schema, batch, hints, codec, reports, out)
     }
 
     fn try_encode_batch_with_schema_into(
         schema: &Schema,
         batch: &RowVector,
         hints: &[Option<WireColumnEncoding>],
+        col_codec: Option<&dyn crate::WireColumnCodec>,
         mut reports: Option<&mut Vec<ColEncodeReport>>,
         out: &mut Vec<u8>,
     ) -> exn::Result<FrameEncodeOutcome, VectorError> {
@@ -533,7 +536,7 @@ impl GooseFrame {
             batch
         };
         let col_codec = if hints.iter().any(Option::is_some) {
-            crate::source::wire_column_codec()
+            col_codec
         } else {
             None
         };
@@ -593,7 +596,7 @@ impl GooseFrame {
                     let mut col_report = ColEncodeReport::default();
                     let mut wrote_encoded = false;
                     if let (Some(enc), Some(codec), Some(raw_bytes)) =
-                        (hint, col_codec.as_deref(), flat_numeric_raw_bytes(&flat))
+                        (hint, col_codec, flat_numeric_raw_bytes(&flat))
                         && raw_bytes > 0
                     {
                         col_scratch.clear();
