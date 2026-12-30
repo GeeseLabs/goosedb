@@ -34,10 +34,10 @@
 //!   (`0.50x`)
 //! - Disk spill slowdown (`Sort` `2.74x`, `HashAgg` `4.22x` at 4 MiB pool): `3_500` milli (`3.50x`)
 
-use super::PhysicalCost;
+pub use goose_ir::stats::COST_SCALE_MILLI;
+use goose_ir::stats::ExchangeWeights;
 
-/// Fixed-point denominator for [`CostProfile`] weights (`1_000 = 1.000x`).
-pub const COST_SCALE_MILLI: u64 = 1_000;
+use super::PhysicalCost;
 
 /// Unified scalar cost weight converting wire exchange bytes to baseline scan-work units.
 ///
@@ -93,6 +93,7 @@ pub struct CostProfile {
 
 impl Default for CostProfile {
     fn default() -> Self {
+        let exchange = ExchangeWeights::default();
         Self {
             scan_per_byte_milli: 1_000,
             filter_per_byte_milli: 200,
@@ -104,31 +105,32 @@ impl Default for CostProfile {
             sort_per_byte_milli: 13_000,
             topn_per_byte_milli: 1_250,
             window_per_byte_milli: 24_000,
-            hash_exchange_per_byte_milli: 1_000,
-            broadcast_wire_per_byte_milli: 1_000,
-            broadcast_build_amp_milli: 500,
-            exchange_fixed_overhead_bytes_per_worker: 64 * 1024,
+            hash_exchange_per_byte_milli: exchange.hash_milli,
+            broadcast_wire_per_byte_milli: exchange.wire_milli,
+            broadcast_build_amp_milli: exchange.build_amp_milli,
+            exchange_fixed_overhead_bytes_per_worker: exchange.overhead_per_worker,
             spill_state_penalty_milli: 3_500,
         }
     }
 }
 
 impl CostProfile {
+    /// Streaming lookup work per probe row in the local orientation heuristic.
+    pub(in crate::planner) const PROBE_ROW_BYTES: f64 = 16.0;
+
     /// Multiply `bytes` by a fixed-point milli-unit weight (`weight_milli / 1_000`) without
     /// overflow, preserving non-zero work for non-zero inputs with non-zero weight.
     #[inline]
     pub const fn scale_milli(bytes: u64, weight_milli: u32) -> u64 {
-        if bytes == 0 || weight_milli == 0 {
-            return 0;
-        }
-        let scaled =
-            ((bytes as u128).saturating_mul(weight_milli as u128)) / (COST_SCALE_MILLI as u128);
-        if scaled == 0 {
-            1
-        } else if scaled > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            scaled as u64
+        goose_ir::stats::scale_milli(bytes, weight_milli)
+    }
+
+    pub(crate) fn exchange_weights(&self) -> ExchangeWeights {
+        ExchangeWeights {
+            hash_milli: self.hash_exchange_per_byte_milli,
+            wire_milli: self.broadcast_wire_per_byte_milli,
+            build_amp_milli: self.broadcast_build_amp_milli,
+            overhead_per_worker: self.exchange_fixed_overhead_bytes_per_worker,
         }
     }
 
@@ -160,14 +162,8 @@ impl CostProfile {
 
     /// Effective distributed network cost of hash-repartitioning `hash_bytes` across `workers`.
     pub fn repartition_net(&self, hash_bytes: u64, threshold: u64, workers: usize) -> u64 {
-        if hash_bytes == 0 || workers <= 1 {
-            return Self::scale_milli(hash_bytes, self.hash_exchange_per_byte_milli);
-        }
-        let per_worker = (threshold / 256).min(self.exchange_fixed_overhead_bytes_per_worker);
-        let overhead = per_worker
-            .saturating_mul(workers.saturating_sub(1) as u64)
-            .min(threshold);
-        Self::scale_milli(hash_bytes, self.hash_exchange_per_byte_milli).saturating_add(overhead)
+        self.exchange_weights()
+            .repartition(hash_bytes, threshold, workers)
     }
 
     /// Effective distributed network + N-copy build amplification cost of broadcasting `build`
@@ -180,21 +176,8 @@ impl CostProfile {
         threshold: u64,
         workers: usize,
     ) -> Option<u64> {
-        let extra_workers = workers.saturating_sub(1) as u64;
-        let wire = Self::scale_milli(
-            build.saturating_mul(extra_workers),
-            self.broadcast_wire_per_byte_milli,
-        );
-        let amp = Self::scale_milli(
-            build.saturating_mul(extra_workers),
-            self.broadcast_build_amp_milli,
-        );
-        let cost = wire.saturating_add(amp);
-        let allowed =
-            build <= threshold && (build <= threshold / 8 || probe >= build.saturating_mul(2));
-        let eligible_tie =
-            hash != Some(cost) || (cost > 0 && build <= (threshold / 64).min(256 * 1024));
-        (allowed && eligible_tie).then_some(cost)
+        self.exchange_weights()
+            .broadcast_net(build, probe, hash, threshold, workers)
     }
 
     /// Network-only exchange cost for a single-stream gather or hash shuffle.
@@ -210,11 +193,28 @@ impl CostProfile {
         probe_bytes: u64,
         memory_limit: Option<usize>,
     ) -> PhysicalCost {
-        let work = Self::scale_milli(build_bytes, self.hash_build_per_byte_milli).saturating_add(
+        self.hash_join_cost(
+            exchange_net,
+            build_bytes,
+            build_bytes,
+            probe_bytes,
+            memory_limit,
+        )
+    }
+
+    fn hash_join_cost(
+        &self,
+        exchange_net: u64,
+        cluster_build: u64,
+        worker_build: u64,
+        probe_bytes: u64,
+        memory_limit: Option<usize>,
+    ) -> PhysicalCost {
+        let work = Self::scale_milli(cluster_build, self.hash_build_per_byte_milli).saturating_add(
             Self::scale_milli(probe_bytes, self.hash_probe_per_byte_milli),
         );
-        let work = self.maybe_spill_work(work, build_bytes, memory_limit);
-        PhysicalCost::new(exchange_net, work, build_bytes)
+        let work = self.maybe_spill_work(work, worker_build, memory_limit);
+        PhysicalCost::new(exchange_net, work, cluster_build)
     }
 
     /// Cost of a broadcast hash/ASOF join operator (replicated build table on every worker).
@@ -248,11 +248,13 @@ impl CostProfile {
             / (ramp_span as u128))
             .min(u64::MAX as u128) as u64;
         let scaled_build = build_bytes.saturating_add(extra_bytes);
-        let work = Self::scale_milli(scaled_build, self.hash_build_per_byte_milli).saturating_add(
-            Self::scale_milli(probe_bytes, self.hash_probe_per_byte_milli),
-        );
-        let work = self.maybe_spill_work(work, build_bytes, memory_limit);
-        PhysicalCost::new(exchange_net, work, scaled_build)
+        self.hash_join_cost(
+            exchange_net,
+            scaled_build,
+            build_bytes,
+            probe_bytes,
+            memory_limit,
+        )
     }
 
     /// Cost of a single-stage or two-stage `HashAggExec` operator.

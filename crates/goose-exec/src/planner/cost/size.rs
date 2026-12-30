@@ -28,7 +28,11 @@ use goose_ir::SortExpr;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::ExchangeWeights;
+use goose_ir::stats::HASH_ENTRY_OVERHEAD_BYTES;
 use goose_ir::stats::cardinality as rows;
+use goose_ir::stats::cold_row_bytes;
+use goose_ir::stats::estimated_bytes;
 use goose_vector::TableSource;
 
 use super::PhysicalCost;
@@ -59,6 +63,8 @@ impl PlanSizeEstimate {
 #[derive(Clone, Debug, Default)]
 pub struct FanoutEstimate {
     pub(crate) exchanges: Vec<ExchangeVolume>,
+    weights: ExchangeWeights,
+    broadcast_limit: u64,
 }
 #[derive(Clone, Debug)]
 pub enum ExchangeVolume {
@@ -71,7 +77,8 @@ pub enum ExchangeVolume {
     Join {
         repartition: u64,
         hash_rows: u64,
-        broadcast: Option<u64>,
+        /// (Build admission bytes, probe bytes) for each legal orientation.
+        broadcast: [Option<(u64, u64)>; 2],
     },
 }
 
@@ -82,25 +89,34 @@ impl FanoutEstimate {
         stats: Option<&dyn goose_ir::StatisticsProvider>,
         config: &ExecutionConfig,
     ) -> Self {
-        let mut result = Self::default();
+        let mut result = Self::with_config(config);
         let mut sizes = PlanSizer::new_with_stats(catalog, stats);
-        result.collect(plan, &mut sizes, config);
+        result.collect(plan, &mut sizes);
         result
     }
 
-    fn collect(&mut self, plan: &LogicalPlan, sizes: &mut PlanSizer, config: &ExecutionConfig) {
+    pub(crate) fn with_config(config: &ExecutionConfig) -> Self {
+        Self {
+            weights: config.cost_profile.exchange_weights(),
+            // Apply the pool cap now and the cluster-width adjustment at admission.
+            broadcast_limit: config.effective_broadcast_threshold_bytes(2),
+            exchanges: Vec::new(),
+        }
+    }
+
+    fn collect(&mut self, plan: &LogicalPlan, sizes: &mut PlanSizer) {
         if let LogicalPlan::WithCtes { ctes, body } = plan {
             sizes.in_cte_scope(ctes, |sizes| {
                 for def in ctes {
-                    self.collect(&def.plan, sizes, config);
+                    self.collect(&def.plan, sizes);
                     sizes.record_cte(def.id, &def.plan);
                 }
-                self.collect(body, sizes, config);
+                self.collect(body, sizes);
             });
             return;
         }
         for child in plan.children() {
-            self.collect(child, sizes, config);
+            self.collect(child, sizes);
         }
         let movement = match plan {
             LogicalPlan::Aggregate {
@@ -111,29 +127,10 @@ impl FanoutEstimate {
             } => {
                 let source = sizes.size(input);
                 let grouped = sizes.size(plan);
-                let schema = input.schema();
-                let mut state_width = 0usize;
-                for key in group_exprs {
-                    state_width += key.data_type(&schema).map_or(0, |t| t.nominal_byte_width());
-                }
-                let partial = aggr_exprs.iter().enumerate().all(|(i, a)| {
-                    let Ok(spec) = AggSpec::from_expr(a, &schema) else {
-                        return false;
-                    };
-                    if spec.distinct || spec.func.is_holistic() {
-                        return false;
-                    }
-                    state_width += spec
-                        .partial_fields(i)
-                        .iter()
-                        .map(|f| f.data_type.nominal_byte_width())
-                        .sum::<usize>();
-                    true
-                });
-                if partial {
+                if let Some(width) = partial_state_width(input, group_exprs, aggr_exprs) {
                     ExchangeVolume::Partial {
-                        input: (source.est_rows * state_width as f64).ceil() as u64,
-                        groups: (grouped.est_rows * state_width as f64).ceil() as u64,
+                        input: estimated_bytes(source.est_rows, width),
+                        groups: estimated_bytes(grouped.est_rows, width),
                     }
                 } else {
                     ExchangeVolume::Partition(source.est_bytes)
@@ -152,17 +149,10 @@ impl FanoutEstimate {
                 let (l, r) = (sizes.size(left), sizes.size(right));
                 let (on, _) = sizes.split_join_condition(condition.as_ref(), left, right);
                 let has_keys = !on.is_empty() || kind.is_mark_in();
-                let threshold = config.effective_broadcast_threshold_bytes(2);
-                let eligible = |build, probe| {
-                    goose_ir::stats::broadcast_exchange_cost(build, probe, None, threshold, 2)
-                        .map(|_| build)
-                };
                 let right = (!matches!(join_type, JoinType::Right | JoinType::Full))
-                    .then(|| eligible(r.broadcast_bytes, l.est_bytes))
-                    .flatten();
+                    .then_some((r.broadcast_bytes, l.est_bytes));
                 let left = matches!(join_type, JoinType::Inner | JoinType::Right)
-                    .then(|| eligible(l.broadcast_bytes, r.est_bytes))
-                    .flatten();
+                    .then_some((l.broadcast_bytes, r.est_bytes));
                 ExchangeVolume::Join {
                     repartition: l.est_bytes.saturating_add(r.est_bytes),
                     hash_rows: if !has_keys {
@@ -170,7 +160,7 @@ impl FanoutEstimate {
                     } else {
                         (l.est_rows + r.est_rows).ceil() as u64
                     },
-                    broadcast: left.into_iter().chain(right).min(),
+                    broadcast: [right, left],
                 }
             }
             LogicalPlan::Sort { input, .. } => ExchangeVolume::Gather(sizes.size(input).est_bytes),
@@ -204,6 +194,8 @@ impl FanoutEstimate {
         if workers <= 1 {
             return 0;
         }
+        let threshold =
+            goose_ir::stats::effective_broadcast_threshold(self.broadcast_limit, None, workers);
         let n = workers as u128;
         let partition = |bytes: u128| bytes * (n - 1) / n;
         let cost = |wire: u128, scatter: u128| {
@@ -225,17 +217,35 @@ impl FanoutEstimate {
                     broadcast,
                     hash_rows,
                 } => {
-                    let hash = partition(u128::from(repartition));
-                    if let Some(wire) = broadcast
-                        .map(|b| u128::from(b) * (n - 1))
-                        .filter(|&b| b + b / 2 <= hash)
-                    {
-                        return cost(wire, 0);
+                    // Select on planner prices, then charge only actual wire and codec traffic.
+                    let hash = self.weights.repartition(repartition, threshold, workers);
+                    let best = broadcast
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(build, probe)| {
+                            let price = self.weights.broadcast_net(
+                                build,
+                                probe,
+                                Some(hash),
+                                threshold,
+                                workers,
+                            )?;
+                            (price <= hash).then_some(build)
+                        })
+                        .min();
+                    if let Some(build) = best {
+                        return cost(
+                            u128::from(goose_ir::stats::replicated_bytes(build, workers)),
+                            0,
+                        );
                     }
                     // partition_batch hashes all input rows and permutes their indices,
                     // even for locally owned buckets. Neither buffer is sent on the wire.
                     let index_bytes = size_of::<u64>() + size_of::<u32>();
-                    cost(hash, u128::from(hash_rows) * index_bytes as u128)
+                    cost(
+                        partition(u128::from(repartition)),
+                        u128::from(hash_rows) * index_bytes as u128,
+                    )
                 }
             })
             .fold(0, u128::saturating_add)
@@ -299,20 +309,23 @@ fn scaled(c: PlanSizeEstimate, rows: f64) -> PlanSizeEstimate {
     }
 }
 
-fn cold_row_bytes(schema: &Schema) -> usize {
-    // Allow longer decoded payloads on cold variable-width scans until measurement is available.
-    schema
-        .fields
-        .iter()
-        .map(|field| {
-            if field.data_type.is_variable_width() {
-                512
-            } else {
-                field.data_type.nominal_byte_width()
-            }
-        })
-        .sum::<usize>()
-        .max(1)
+/// Group keys and mergeable accumulator fields sent by a partial aggregate.
+fn partial_state_width(input: &LogicalPlan, groups: &[Expr], aggs: &[Expr]) -> Option<usize> {
+    let schema = input.schema_ref();
+    let mut width = 0usize;
+    for key in groups {
+        width = width.saturating_add(key.data_type(&schema).ok()?.nominal_byte_width());
+    }
+    for (i, expr) in aggs.iter().enumerate() {
+        let spec = AggSpec::from_expr(expr, &schema).ok()?;
+        if spec.distinct || spec.func.is_holistic() {
+            return None;
+        }
+        for field in spec.partial_fields(i) {
+            width = width.saturating_add(field.data_type.nominal_byte_width());
+        }
+    }
+    Some(width)
 }
 
 /// Carry decoded and admission estimates through row-shape changes. Fixed-width output
@@ -348,7 +361,7 @@ fn reshape(c: PlanSizeEstimate, rows: f64, input: &Schema, output: &Schema) -> P
             next.est_bytes = (c.est_bytes as f64 * ratio).ceil() as u64;
             next.broadcast_bytes = (c.broadcast_bytes as f64 * ratio).ceil() as u64;
         } else {
-            next.broadcast_bytes = (rows * cold_row_bytes(output) as f64).ceil() as u64;
+            next.broadcast_bytes = estimated_bytes(rows, cold_row_bytes(output));
         }
     }
     next
@@ -398,34 +411,13 @@ impl<'a> PlanSizer<'a> {
         workers: usize,
     ) -> u64 {
         let source = self.size(input);
-        let schema = input.schema();
-        let mut state_width = 0usize;
-        for key in group_exprs {
-            state_width += key.data_type(&schema).map_or(0, |t| t.nominal_byte_width());
-        }
-        let mut partial = true;
-        for (i, a) in aggr_exprs.iter().enumerate() {
-            let Ok(spec) = AggSpec::from_expr(a, &schema) else {
-                partial = false;
-                break;
-            };
-            if spec.distinct || spec.func.is_holistic() {
-                partial = false;
-                break;
-            }
-            state_width += spec
-                .partial_fields(i)
-                .iter()
-                .map(|f| f.data_type.nominal_byte_width())
-                .sum::<usize>();
-        }
-        if !partial {
+        let Some(width) = partial_state_width(input, group_exprs, aggr_exprs) else {
             return source.est_bytes;
-        }
+        };
         let ndvs: Vec<_> = group_exprs.iter().map(|k| self.ndv(input, k)).collect();
         let grouped_rows = goose_ir::stats::estimate_group_count(source.est_rows, &ndvs);
-        let input_state = (source.est_rows * state_width as f64).ceil() as u64;
-        let grouped_state = (grouped_rows * state_width as f64).ceil() as u64;
+        let input_state = estimated_bytes(source.est_rows, width);
+        let grouped_state = estimated_bytes(grouped_rows, width);
         source
             .est_bytes
             .min(input_state.min(grouped_state.saturating_mul(workers.max(1) as u64)))
@@ -641,7 +633,10 @@ impl<'a> PlanSizer<'a> {
             cardinality::split_equality_rows(&spec.filters, self.catalog.get(&spec.table_name))
                 .unwrap_or(estimate.est_rows);
         let width = estimate.est_bytes as f64 / estimate.est_rows.max(1.0);
-        Some(rows.min(spec.limit.map_or(f64::INFINITY, |limit| limit as f64)) * (width + 24.0))
+        Some(
+            rows.min(spec.limit.map_or(f64::INFINITY, |limit| limit as f64))
+                * (width + HASH_ENTRY_OVERHEAD_BYTES as f64),
+        )
     }
 
     pub fn scan(&self, s: &TableScanSpec, filters: &[Expr]) -> PlanSizeEstimate {
@@ -682,7 +677,7 @@ impl<'a> PlanSizer<'a> {
             size.broadcast_bytes = size
                 .est_bytes
                 .saturating_mul(4)
-                .max((rows * cold_row_bytes(&projected) as f64).ceil() as u64);
+                .max(estimated_bytes(rows, cold_row_bytes(&projected)));
         }
         size
     }

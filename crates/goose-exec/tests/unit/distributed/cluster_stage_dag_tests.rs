@@ -40,11 +40,20 @@ use crate::distributed::cluster::aqe::tests::with_test_tcp_env;
 
 #[test]
 fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
+    let weights = goose_ir::stats::ExchangeWeights::default();
     let limit = 32 * 1024 * 1024;
     // Zero limit disables promotion unconditionally.
-    assert!(!aqe_broadcast_worthwhile(1024, 1024, 0, 4, Some(1 << 30)));
+    assert!(!aqe_broadcast_worthwhile(
+        weights,
+        1024,
+        1024,
+        0,
+        4,
+        Some(1 << 30)
+    ));
     // Tiny builds (<= limit / 4) always promote even when probe cardinality is unknown.
     assert!(aqe_broadcast_worthwhile(
+        weights,
         512 * 1024,
         1024 * 1024,
         limit,
@@ -52,6 +61,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         Some(2 * 1024 * 1024)
     ));
     assert!(aqe_broadcast_worthwhile(
+        weights,
         512 * 1024,
         4 * 1024 * 1024,
         limit,
@@ -59,6 +69,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         None
     ));
     assert!(aqe_broadcast_worthwhile(
+        weights,
         4 * 1024 * 1024,
         8 * 1024 * 1024,
         limit,
@@ -66,6 +77,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         None
     ));
     assert!(!aqe_broadcast_worthwhile(
+        weights,
         4 * 1024 * 1024,
         9 * 1024 * 1024,
         limit,
@@ -78,6 +90,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
     let build_wire = 13 * 1024 * 1024;
     let build_est = 20 * 1024 * 1024;
     assert!(!aqe_broadcast_worthwhile(
+        weights,
         build_wire,
         build_est,
         limit,
@@ -85,6 +98,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         Some(32 * 1024 * 1024)
     ));
     assert!(!aqe_broadcast_worthwhile(
+        weights,
         build_wire,
         build_est,
         limit,
@@ -92,6 +106,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         Some(120 * 1024 * 1024)
     ));
     assert!(aqe_broadcast_worthwhile(
+        weights,
         build_wire,
         build_est,
         limit,
@@ -99,6 +114,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         Some(32 * 1024 * 1024)
     ));
     assert!(aqe_broadcast_worthwhile(
+        weights,
         build_wire,
         build_est,
         limit,
@@ -106,16 +122,29 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         Some(256 * 1024 * 1024)
     ));
     assert!(aqe_broadcast_worthwhile(
+        weights,
         build_wire,
         build_est,
         limit,
         1,
         Some(1024)
     ));
-    // Unknown probe cardinality (`None`) must reject medium builds (> limit / 8).
+    let expensive = goose_ir::stats::ExchangeWeights {
+        wire_milli: 2_000,
+        ..weights
+    };
+    assert!(!aqe_broadcast_worthwhile(
+        expensive,
+        build_wire,
+        build_est,
+        limit,
+        2,
+        Some(32 * 1024 * 1024)
+    ));
+    // Unknown probe cardinality (`None`) must reject medium builds (> limit / 4).
     for workers in [4, 16, 64] {
         assert!(
-            !aqe_broadcast_worthwhile(build_wire, build_est, limit, workers, None),
+            !aqe_broadcast_worthwhile(weights, build_wire, build_est, limit, workers, None),
             "workers={workers}: unknown probe must not blindly broadcast medium build"
         );
     }
@@ -709,6 +738,11 @@ fn estimate_plan_memory_tracks_stateful_ops_broadcast_builds_and_confidence() {
     let hash_est = estimate_plan_memory(&join_hash, 4, &catalog, &ex_info);
     assert!(bcast_est.has_stateful_op && bcast_est.low_confidence);
     assert!(hash_est.has_stateful_op && hash_est.low_confidence);
+    let model = goose_optimizer::rules::JoinCostModel::default();
+    assert_eq!(
+        bcast_est.stateful_bytes_per_worker,
+        64_000 + 4_000 * model.entry_overhead as u64
+    );
     assert_eq!(
         bcast_est.stateful_bytes_per_worker,
         hash_est.stateful_bytes_per_worker * 4

@@ -350,6 +350,7 @@ pub enum Definition {
 /// cardinality is unknown (`None`), medium builds stay hash-partitioned rather
 /// than blindly broadcasting.
 pub fn aqe_broadcast_worthwhile(
+    weights: goose_ir::stats::ExchangeWeights,
     build_wire_bytes: u64,
     build_est_bytes: u64,
     limit: u64,
@@ -365,7 +366,6 @@ pub fn aqe_broadcast_worthwhile(
     let Some(probe_bytes) = probe_bytes else {
         return false;
     };
-    let bcast_transfer = build_wire_bytes.saturating_mul((workers - 1) as u64);
-    let build_amp = goose_ir::stats::broadcast_build_amplification(build_est_bytes, workers);
-    bcast_transfer.saturating_add(build_amp) <= probe_bytes
+    weights.broadcast(build_wire_bytes, build_est_bytes, workers)
+        <= weights.repartition(probe_bytes, 0, workers)
 }

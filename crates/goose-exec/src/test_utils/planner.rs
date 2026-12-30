@@ -59,7 +59,9 @@ pub mod trace {
 }
 pub mod size {
     pub fn fanout(exchanges: Vec<ExchangeVolume>) -> FanoutEstimate {
-        FanoutEstimate { exchanges }
+        let mut estimate = FanoutEstimate::with_config(&crate::ExecutionConfig::default());
+        estimate.exchanges = exchanges;
+        estimate
     }
     pub use crate::planner::size::*;
 }

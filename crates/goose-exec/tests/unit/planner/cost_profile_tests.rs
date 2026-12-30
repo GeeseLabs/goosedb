@@ -483,6 +483,49 @@ fn calibrate_cost_profile() {
 }
 
 #[test]
+fn join_reorder_and_planner_price_the_same_exchanges() {
+    let profile = goose_exec::CostProfile::default();
+    for workers in [0, 1, 2, 8, usize::MAX] {
+        for (build, probe, limit) in [
+            (0, 0, 0),
+            (1, 1, 64),
+            (128, 255, 512),
+            (128, 256, 512),
+            (513, 4096, 512),
+            (u64::MAX, u64::MAX, u64::MAX),
+        ] {
+            let hash = goose_ir::stats::repartition_exchange_cost(probe, limit, workers);
+            assert_eq!(profile.repartition_net(probe, limit, workers), hash);
+            let price =
+                |h| goose_ir::stats::broadcast_exchange_cost(build, probe, h, limit, workers);
+            for candidate in [None, Some(hash), price(None)] {
+                assert_eq!(
+                    profile.broadcast_net(build, probe, candidate, limit, workers),
+                    price(candidate)
+                );
+            }
+        }
+    }
+    assert_eq!(profile.broadcast_net(1, 1, None, 64, 2), Some(2));
+}
+
+#[test]
+fn join_profile_scales_cluster_work_but_spills_on_worker_state() {
+    let profile = goose_exec::CostProfile {
+        hash_build_per_byte_milli: 2_000,
+        hash_probe_per_byte_milli: 500,
+        ..Default::default()
+    };
+    let build = 8 << 20;
+    let local = profile.hash_join_repartition_cost(7, build * 4, 100, None);
+    assert_eq!(local.work_bytes, build * 8 + 50);
+    assert_eq!(
+        profile.hash_join_broadcast_cost(7, build, 100, 4, Some(16 << 20)),
+        local
+    );
+}
+
+#[test]
 fn cost_profile_default_weights_are_empirically_ordered_and_spill_aware() {
     let p = goose_exec::CostProfile::default();
     let mib = 1024 * 1024;
@@ -555,7 +598,13 @@ fn cost_profile_config_override_steers_broadcast_vs_repartition_join() {
         exchange_fixed_overhead_bytes_per_worker: 0,
         ..goose_exec::CostProfile::default()
     };
+    let transfer = |config: &ExecutionConfig| {
+        goose_exec::planner::FanoutEstimate::new(&logical, &catalog, None, config)
+            .transfer_cost(4, 1, 4)
+    };
+    let default_transfer = transfer(&cfg_default);
     let cfg_override = cfg_default.with_cost_profile(heavy_bcast);
+    assert!(default_transfer < transfer(&cfg_override));
     let plan_override = goose_exec::PhysicalPlanner::new(&cfg_override, &catalog)
         .plan_for_workers(&logical, 4)
         .unwrap();

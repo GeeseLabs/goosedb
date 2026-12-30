@@ -438,7 +438,9 @@ pub(super) fn should_flip_local_join(
     right: size::PlanSizeEstimate,
 ) -> bool {
     let base_cost = |build: size::PlanSizeEstimate, probe: size::PlanSizeEstimate| -> f64 {
-        build.est_bytes as f64 + build.est_rows * 24.0 + probe.est_rows * 16.0
+        build.est_bytes as f64
+            + build.est_rows * goose_ir::stats::HASH_ENTRY_OVERHEAD_BYTES as f64
+            + probe.est_rows * crate::planner::CostProfile::PROBE_ROW_BYTES
     };
     // Row-count estimates alone can make a wide relation the build side even
     // when retaining the grouped keys and measures costs less.

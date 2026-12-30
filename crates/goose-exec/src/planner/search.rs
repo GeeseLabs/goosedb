@@ -473,11 +473,9 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         let movement = match action.partitioning() {
             None => PhysicalCost::ZERO,
             Some(Partitioning::Broadcast) => {
-                let net = super::cost_profile::CostProfile::scale_milli(
-                    est.broadcast_bytes
-                        .saturating_mul(self.workers.saturating_sub(1) as u64),
-                    profile.broadcast_wire_per_byte_milli,
-                );
+                let net = profile
+                    .exchange_weights()
+                    .broadcast_wire(est.broadcast_bytes, self.workers);
                 PhysicalCost::new(net, est.broadcast_bytes, est.broadcast_bytes)
             }
             Some(Partitioning::Single) => profile.exchange_cost(est.est_bytes),
