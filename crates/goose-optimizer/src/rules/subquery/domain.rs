@@ -534,7 +534,7 @@ impl Rewrite {
         self.guard_evaluation_with_permission(inner, permission)
     }
 
-    fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
+    pub(crate) fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
         #[stacksafe::stacksafe]
         fn has_cardinality_check(plan: &LogicalPlan) -> bool {
             matches!(
@@ -548,13 +548,90 @@ impl Rewrite {
         inner.any_expr(&mut |e| !e.is_infallible()) || has_cardinality_check(inner)
     }
 
+    /// Whether `inner` contains an internal join (or `CteRef`) whose empty-side error
+    /// short-circuiting would be suppressed if leaf/operator gates inside `inner` carried
+    /// `PERMISSION_CTE_ID_BIT`.
+    ///
+    /// Two shapes do not need an extra untagged wrapper CTE:
+    /// 1. Join-free / `CteRef`-free single-table plans (`SELECT 1 / (x - 1) FROM one_row`), where
+    ///    there is no internal join between two input relations.
+    /// 2. A join-free, `CteRef`-free, expression-infallible `JoinType::Single` filtered by a strict
+    ///    comparison that `join_reductions::reduce` hoists into `InnerJoin(left, Single(one_row,
+    ///    right))` (such as `d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT
+    ///    ...))`), because execution unconditionally short-circuits a hoisted `Single(one_row,
+    ///    ...)` when `left` is empty regardless of `PERMISSION_CTE_ID_BIT`.
+    fn inner_needs_untagged_permission_gate(inner: &LogicalPlan) -> bool {
+        #[stacksafe::stacksafe]
+        fn has_join_or_cte_ref(plan: &LogicalPlan) -> bool {
+            matches!(plan, LogicalPlan::Join { .. } | LogicalPlan::CteRef { .. })
+                || plan
+                    .try_for_each_child(|child| {
+                        if has_join_or_cte_ref(child) {
+                            Err(())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err()
+        }
+
+        fn is_reducible_infallible_single_join(mut plan: &LogicalPlan) -> bool {
+            loop {
+                match plan {
+                    LogicalPlan::Project { input, exprs, .. }
+                        if exprs.iter().all(Expr::is_infallible) =>
+                    {
+                        plan = input;
+                    }
+                    LogicalPlan::Limit { input, .. } => {
+                        plan = input;
+                    }
+                    LogicalPlan::Filter { input, predicate } if predicate.is_infallible() => {
+                        let Some((
+                            LogicalPlan::Join {
+                                left,
+                                right,
+                                kind: goose_ir::JoinKind::Regular(JoinType::Single),
+                                ..
+                            },
+                            _,
+                        )) = crate::support::outer::projected_join(input)
+                        else {
+                            return false;
+                        };
+                        return !has_join_or_cte_ref(left)
+                            && !has_join_or_cte_ref(right)
+                            && !Rewrite::plan_needs_evaluation_guard(left)
+                            && !Rewrite::plan_needs_evaluation_guard(right)
+                            && crate::rules::join_reductions::reduce(input, predicate).is_some();
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        has_join_or_cte_ref(inner) && !is_reducible_infallible_single_join(inner)
+    }
+
     pub(crate) fn guard_evaluation_with_permission(
         &mut self,
         inner: LogicalPlan,
-        permission: LogicalPlan,
+        mut permission: LogicalPlan,
     ) -> Result<LogicalPlan, IrError> {
         if !Self::plan_needs_evaluation_guard(&inner) {
             return Ok(inner);
+        }
+        // Keep `PERMISSION_CTE_ID_BIT` strictly at the outer 3VL boundary of the lifted subquery
+        // RHS whenever `inner` contains an internal join whose empty-side error short-circuiting
+        // depends on untagged leaf/operator gates (e.g. `sub_zero JOIN fallible_u` or an
+        // unhoisted `Single(sub_zero, two_rows)`).
+        if matches!(&permission, LogicalPlan::CteRef { id, .. } if goose_ir::is_permission_cte_id(*id))
+            && Self::inner_needs_untagged_permission_gate(&inner)
+        {
+            let orig = permission.schema().field(0).clone();
+            let (mut gate, _) = self.project_fresh_cols(permission, std::slice::from_ref(&orig));
+            self.share_outer(&mut gate);
+            permission = gate;
         }
         let flag = col_ref(permission.schema().field(0));
         Ok(transform_plan_up(inner, &mut |mut node| {
