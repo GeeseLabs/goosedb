@@ -266,7 +266,7 @@ impl StateLease {
         let lease = Arc::downgrade(self);
         // A timer-driven probe that issues one HEAD per interval and holds only a
         // weak reference, so it never runs query work and ends with the lease.
-        super::runtime().spawn(async move {
+        crate::jobs::runtime().spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
                 let Some(lease) = lease.upgrade() else {

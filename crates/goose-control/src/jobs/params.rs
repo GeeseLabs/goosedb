@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::ControlError;
 
-pub(super) fn deserialize_params<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_params<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
     let raw_map = BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
@@ -99,7 +99,7 @@ pub fn bind_params(
     Ok(bind_params_mapped(sql, params)?.sql.into_owned())
 }
 
-pub(super) fn bind_params_mapped<'a>(
+pub(crate) fn bind_params_mapped<'a>(
     sql: &'a str,
     params: &BTreeMap<String, Value>,
 ) -> exn::Result<goose_sql::BoundSql<'a>, ControlError> {

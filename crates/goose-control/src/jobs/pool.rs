@@ -24,11 +24,11 @@ use goose_ir::GlobalContext;
 use goose_ir::TenantTag;
 use parking_lot::Mutex;
 
-use super::CANCELLED;
-use super::StopReason;
 use crate::ControlError;
 use crate::WorkloadClass;
 use crate::cluster::monotonic_now_ns;
+use crate::jobs::CANCELLED;
+use crate::jobs::StopReason;
 
 /// Number of execution slots reserved exclusively for [`WorkloadClass::Interactive`] queries
 /// when total pool concurrency is at least `2`, preventing heavy batch/maintenance jobs from
@@ -117,11 +117,11 @@ struct QueryPoolState {
     wake: parking_lot::Condvar,
 }
 
-pub(super) struct QueryExecutionPool {
+pub(crate) struct QueryExecutionPool {
     state: Arc<QueryPoolState>,
 }
 
-pub(super) struct SyncExecSlotGuard {
+pub(crate) struct SyncExecSlotGuard {
     state: Arc<QueryPoolState>,
     class: WorkloadClass,
     sched_tenant: goose_ir::TenantTag,
@@ -143,7 +143,7 @@ impl Drop for SyncExecSlotGuard {
 }
 
 impl QueryExecutionPool {
-    pub(super) fn new(max_workers: usize) -> Self {
+    pub(crate) fn new(max_workers: usize) -> Self {
         Self::named(max_workers, "goose-query-exec")
     }
 
@@ -167,7 +167,7 @@ impl QueryExecutionPool {
         }
     }
 
-    pub(super) fn submit_with_class(
+    pub(crate) fn submit_with_class(
         &self,
         job_id: Option<String>,
         class: WorkloadClass,
@@ -230,7 +230,7 @@ impl QueryExecutionPool {
 
     /// Removes a queued (not yet started) job task so cancellation releases its admission slot
     /// and pinned resources immediately while running slots are occupied.
-    pub(super) fn cancel_queued(&self, job_id: &str) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+    pub(crate) fn cancel_queued(&self, job_id: &str) -> Option<Box<dyn FnOnce() + Send + 'static>> {
         let mut q = self.state.queue.lock();
         let pos = q
             .tasks
@@ -242,11 +242,11 @@ impl QueryExecutionPool {
         Some(removed.run)
     }
 
-    pub(super) fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
         self.state.wake.notify_all();
     }
 
-    pub(super) fn acquire_sync_slot_with_class(
+    pub(crate) fn acquire_sync_slot_with_class(
         &self,
         class: WorkloadClass,
         tenant: &TenantTag,
@@ -332,11 +332,11 @@ impl QueryExecutionPool {
         }
     }
 
-    pub(super) fn running_jobs(&self) -> usize {
+    pub(crate) fn running_jobs(&self) -> usize {
         self.state.queue.lock().running_jobs
     }
 
-    pub(super) fn queued_jobs(&self) -> usize {
+    pub(crate) fn queued_jobs(&self) -> usize {
         let q = self.state.queue.lock();
         q.tasks.len().saturating_add(q.sync_waiters)
     }

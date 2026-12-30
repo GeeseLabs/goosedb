@@ -34,11 +34,11 @@ use goose_vector::Vector;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use super::JobRecord;
-use super::JobState;
 use crate::ControlError;
 use crate::QueryExecutionResponse;
 use crate::history::scalar_to_wire_json;
+use crate::jobs::JobRecord;
+use crate::jobs::JobState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageError {
@@ -95,9 +95,9 @@ const MAX_CACHED_RESULT_ENTRIES: usize = 1024;
 const MAX_EPHEMERAL_RESULT_ENTRIES: usize = 64;
 
 pub struct Results {
-    pub(super) remote: Option<Arc<OpenDalObjectStore>>,
-    pub(super) lease: Option<Arc<super::lease::StateLease>>,
-    pub(super) directory: Option<PathBuf>,
+    pub(crate) remote: Option<Arc<OpenDalObjectStore>>,
+    pub(crate) lease: Option<Arc<crate::jobs::lease::StateLease>>,
+    pub(crate) directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
     files: Mutex<std::collections::HashMap<String, Arc<DiskResult>>>,
     inline_limit: usize,
@@ -111,7 +111,7 @@ impl Results {
     pub fn new(dir: Option<&Path>, inline: usize, total: usize) -> exn::Result<Self, ControlError> {
         let mut results = Self::memory(inline, total);
         if let Some(root) = dir {
-            let (path, lock) = super::scratch::prepare_owned_scratch_dir(root, "results")?;
+            let (path, lock) = crate::jobs::scratch::prepare_owned_scratch_dir(root, "results")?;
             results.directory_lock = Some(lock);
             results.directory = Some(path);
         }
@@ -158,7 +158,7 @@ impl Results {
         self.save_with_ephemeral(id, q, force, false, cancel)
     }
 
-    pub(super) fn save_with_ephemeral(
+    pub(crate) fn save_with_ephemeral(
         &self,
         id: &str,
         q: &QueryExecutionResponse,
@@ -176,7 +176,7 @@ impl Results {
         writer.finish(self)
     }
     /// Prunes Parquet spills and ephemeral entries whose owning jobs have been evicted.
-    pub fn prune_expired_files(&self, store: &dyn super::JobStore) {
+    pub fn prune_expired_files(&self, store: &dyn crate::jobs::JobStore) {
         self.files.lock().retain(|id, _| store.contains(id));
         let mut ephemeral = self.ephemeral_cache.lock();
         ephemeral.entries.retain(|entry| store.contains(&entry.id));
@@ -295,7 +295,7 @@ pub struct ResultWriter {
     id: String,
     schema: Schema,
     remote: Option<Arc<OpenDalObjectStore>>,
-    lease: Option<Arc<super::lease::StateLease>>,
+    lease: Option<Arc<crate::jobs::lease::StateLease>>,
     directory: Option<(PathBuf, Arc<File>)>,
     inline_limit: usize,
     force: bool,
@@ -337,7 +337,7 @@ impl ResultWriter {
     }
 
     fn start_spill(&mut self) -> exn::Result<(), ControlError> {
-        if !super::is_valid_job_id(&self.id) {
+        if !crate::jobs::is_valid_job_id(&self.id) {
             exn::bail!(ControlError::invalid_sql("Invalid job ID"));
         }
         if self.remote.is_some()
@@ -440,9 +440,11 @@ impl ResultWriter {
         if let Some(spill) = &mut self.spill {
             return spill.push(batch);
         }
-        for offset in (0..batch.num_rows).step_by(super::CHUNK_ROWS) {
-            self.inline
-                .push(batch.slice(offset, (batch.num_rows - offset).min(super::CHUNK_ROWS)));
+        for offset in (0..batch.num_rows).step_by(crate::jobs::CHUNK_ROWS) {
+            self.inline.push(batch.slice(
+                offset,
+                (batch.num_rows - offset).min(crate::jobs::CHUNK_ROWS),
+            ));
         }
         Ok(())
     }
@@ -631,7 +633,7 @@ impl ResultData {
         })
     }
 
-    pub(super) fn actual_bytes(&self) -> Option<usize> {
+    pub(crate) fn actual_bytes(&self) -> Option<usize> {
         match &self.storage {
             Storage::Inline(batches) => Some(
                 batches
@@ -736,7 +738,7 @@ impl ResultData {
                     .plan_morsels(goose_vector::ScanPlanRequest::new(
                         None,
                         &[],
-                        super::CHUNK_ROWS,
+                        crate::jobs::CHUNK_ROWS,
                     ))?
                     .0
                 {

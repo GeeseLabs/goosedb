@@ -76,7 +76,7 @@ pub(crate) fn redacted_auth_scheme(header: Option<&str>) -> &'static str {
     }
 }
 
-pub(super) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// A declared `Content-Length` reserves at most this much before body bytes arrive. Larger
 /// bodies grow as the peer actually sends them, so idle connections cannot claim the body limit.
@@ -505,12 +505,12 @@ impl HttpOut {
         Self::bytes(status, "application/json; charset=utf-8", body)
     }
 
-    pub(super) fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub(crate) fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.push((name.into(), value.into()));
         self
     }
 
-    pub(super) fn with_vary(mut self, token: &str) -> Self {
+    pub(crate) fn with_vary(mut self, token: &str) -> Self {
         if let Some((_, existing)) = self
             .extra_headers
             .iter_mut()
@@ -529,7 +529,7 @@ impl HttpOut {
         }
     }
 
-    pub(super) fn html(status: u16, content: &str) -> Self {
+    pub(crate) fn html(status: u16, content: &str) -> Self {
         Self::bytes(
             status,
             "text/html; charset=utf-8",
@@ -537,7 +537,7 @@ impl HttpOut {
         )
     }
 
-    pub(super) fn text(status: u16, content: String) -> Self {
+    pub(crate) fn text(status: u16, content: String) -> Self {
         Self::bytes(
             status,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -545,7 +545,7 @@ impl HttpOut {
         )
     }
 
-    pub(super) fn ndjson(status: u16, content: String) -> Self {
+    pub(crate) fn ndjson(status: u16, content: String) -> Self {
         Self::bytes(
             status,
             "application/x-ndjson; charset=utf-8",
@@ -553,7 +553,7 @@ impl HttpOut {
         )
     }
 
-    pub(super) fn streamed(
+    pub(crate) fn streamed(
         content_type: &'static str,
         stream: crate::jobs::live::Body,
         live: Option<crate::jobs::live::LiveBody>,
@@ -568,12 +568,12 @@ impl HttpOut {
         }
     }
 
-    pub(super) fn not_found(message: impl ToString) -> Self {
+    pub(crate) fn not_found(message: impl ToString) -> Self {
         let envelope = crate::error::ErrorEnvelope::not_found(message);
         Self::json(404, &json!({ "error": envelope }))
     }
 
-    pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
+    pub(crate) fn error_with_status(status: u16, err: &ControlError) -> Self {
         const MAX_HTTP_ERROR_BYTES: usize = 8192;
         Self::error_with_budget(status, err, MAX_HTTP_ERROR_BYTES)
     }
@@ -921,7 +921,7 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 async fn write_part(stream: &mut TcpStream, bytes: &[u8]) -> exn::Result<(), ControlError> {
-    super::http_server::http_timeout(stream.write_all(bytes))
+    crate::http_server::http_timeout(stream.write_all(bytes))
         .await
         .map_err(|_| ControlError::transport("HTTP response write timed out"))?
         .map_err(|e| ControlError::transport(format!("HTTP response write: {e}")).into())

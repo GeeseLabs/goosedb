@@ -17,20 +17,20 @@ use std::net::SocketAddr;
 use serde_json::json;
 use tokio::net::TcpStream;
 
-use super::CONSOLE_HTML;
-use super::HttpOut;
-use super::ParsedHttpRequest;
-use super::WORKER_PREFIX;
-use super::admin;
-use super::jobs;
-use super::query;
-use super::uploads;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::http_protocol::Authority;
 use crate::http_protocol::redacted_auth_scheme;
+use crate::http_server::CONSOLE_HTML;
+use crate::http_server::HttpOut;
+use crate::http_server::ParsedHttpRequest;
+use crate::http_server::WORKER_PREFIX;
+use crate::http_server::admin;
+use crate::http_server::jobs;
+use crate::http_server::query;
+use crate::http_server::uploads;
 
-pub(super) const WORKER_CHANNEL: &str = "/api/v1/internal/worker/channel";
+pub(crate) const WORKER_CHANNEL: &str = "/api/v1/internal/worker/channel";
 
 // Every dispatched method must be listed here. The integration matrix checks this
 // inventory independently, including the streaming upload and worker upgrade.
@@ -123,7 +123,7 @@ pub fn routes_for_test() -> impl Iterator<Item = (&'static str, &'static str)> {
     ROUTES.iter().map(|&(method, path, _)| (method, path))
 }
 
-pub(super) fn audit_auth_failure(
+pub(crate) fn audit_auth_failure(
     status: u16,
     method: &str,
     path: &str,
@@ -141,7 +141,7 @@ pub(super) fn audit_auth_failure(
     );
 }
 
-pub(super) fn audit_auth_failure_scheme(
+pub(crate) fn audit_auth_failure_scheme(
     status: u16,
     method: &str,
     path: &str,
@@ -173,7 +173,7 @@ pub(super) fn audit_auth_failure_scheme(
 
 /// Authorizes an internal worker HTTP or WebSocket upgrade request against UI mode,
 /// local host confinement, Origin prohibition, and cluster credentials.
-pub(super) fn authorize_internal_worker_request(
+pub(crate) fn authorize_internal_worker_request(
     req: &ParsedHttpRequest,
     local: SocketAddr,
     peer: Option<SocketAddr>,
@@ -235,7 +235,7 @@ pub(super) fn authorize_internal_worker_request(
     Ok(())
 }
 
-pub(super) async fn route_request_with_peer(
+pub(crate) async fn route_request_with_peer(
     req: ParsedHttpRequest,
     local: SocketAddr,
     peer: Option<SocketAddr>,
@@ -245,7 +245,7 @@ pub(super) async fn route_request_with_peer(
         || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
         || req.path.starts_with("/api/v1/uploads/");
-    let response = super::box_future(route_with_cors(
+    let response = crate::http_server::box_future(route_with_cors(
         req,
         local,
         peer,
@@ -263,7 +263,7 @@ pub(super) async fn route_request_with_peer(
     }
 }
 
-pub(super) async fn route_with_cors(
+pub(crate) async fn route_with_cors(
     req: ParsedHttpRequest,
     local: SocketAddr,
     peer: Option<SocketAddr>,
@@ -625,11 +625,11 @@ async fn route_authorized_request(
     response
 }
 
-pub(super) fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, HttpOut> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, HttpOut> {
     serde_json::from_slice(body).map_err(HttpOut::bad_json)
 }
 
-pub(super) fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64> {
+pub(crate) fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64> {
     let header = req
         .headers
         .get("x-goose-timeout-ms")
@@ -637,6 +637,6 @@ pub(super) fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> 
     header.into_iter().chain(body).min()
 }
 
-pub(super) fn unknown_route(req: &ParsedHttpRequest) -> HttpOut {
+pub(crate) fn unknown_route(req: &ParsedHttpRequest) -> HttpOut {
     HttpOut::not_found(format!("Route not found: {} {}", req.method, req.path))
 }

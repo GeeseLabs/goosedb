@@ -23,7 +23,7 @@ use crate::ControlError;
 
 /// Creates (or adopts) `<root>/<subdir>`, acquires an exclusive `.owner.lock`, enforces `0o700`
 /// permissions on Unix even for pre-existing directories, and purges stale files from prior runs.
-pub(super) fn prepare_owned_scratch_dir(
+pub(crate) fn prepare_owned_scratch_dir(
     root: &Path,
     subdir: &str,
 ) -> exn::Result<(PathBuf, Arc<File>), ControlError> {

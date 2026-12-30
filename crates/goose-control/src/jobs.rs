@@ -104,8 +104,8 @@ use crate::ControlPlane;
 use crate::now_epoch_ms;
 
 pub(crate) const IDEMPOTENCY_MISMATCH: &str = "Idempotency key already binds a different request";
-pub(super) const UNATTACHED: &str = "Result stream was not attached in time";
-pub(super) const CANCELLED: &str = "Job cancelled";
+pub(crate) const UNATTACHED: &str = "Result stream was not attached in time";
+pub(crate) const CANCELLED: &str = "Job cancelled";
 
 pub struct JobManager {
     pub(crate) submitted_jobs: AtomicU64,
@@ -1016,7 +1016,7 @@ fn payload_hash_matches(existing: Option<&str>, content_hex: Option<&str>, raw_h
     }
 }
 
-pub(super) fn payload_hashes_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn payload_hashes_compatible(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => split_payload_hash(a).0 == split_payload_hash(b).0,
         (None, None) => true,

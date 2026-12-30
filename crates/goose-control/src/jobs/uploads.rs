@@ -23,7 +23,7 @@ use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
 use parking_lot::Mutex;
 
-use super::*;
+use crate::jobs::*;
 
 /// Incremental FIPS 180-4 SHA-256 hasher for streaming upload digests.
 #[derive(Clone)]
@@ -293,7 +293,7 @@ impl Uploads {
     pub fn new(scratch_dir: Option<&Path>) -> exn::Result<Self, ControlError> {
         let mut uploads = Self::default();
         if let Some(root) = scratch_dir {
-            let (path, lock) = super::scratch::prepare_owned_scratch_dir(root, "uploads")?;
+            let (path, lock) = crate::jobs::scratch::prepare_owned_scratch_dir(root, "uploads")?;
             uploads.directory_lock = Some(lock);
             uploads.directory = Some(path);
         }
@@ -492,7 +492,7 @@ impl JobManager {
 }
 
 impl Upload {
-    pub(super) fn open(
+    pub(crate) fn open(
         &self,
         alias: &str,
         options: &JobOptions,

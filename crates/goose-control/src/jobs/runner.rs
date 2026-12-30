@@ -20,20 +20,6 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
-use super::CANCELLED;
-use super::CHUNK_ROWS;
-use super::JobManager;
-use super::JobProgressDto;
-use super::JobRecord;
-use super::JobRequest;
-use super::JobState;
-use super::UNATTACHED;
-use super::live;
-use super::params::bind_params_mapped;
-use super::results;
-use super::results::Results;
-use super::types::ResultMode;
-use super::uploads;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::ProfileNodeDto;
@@ -41,17 +27,31 @@ use crate::QueryExecutionResponse;
 use crate::RoutingMode;
 use crate::WorkloadClass;
 use crate::cluster::monotonic_now_ns;
+use crate::jobs::CANCELLED;
+use crate::jobs::CHUNK_ROWS;
+use crate::jobs::JobManager;
+use crate::jobs::JobProgressDto;
+use crate::jobs::JobRecord;
+use crate::jobs::JobRequest;
+use crate::jobs::JobState;
+use crate::jobs::UNATTACHED;
+use crate::jobs::live;
+use crate::jobs::params::bind_params_mapped;
+use crate::jobs::results;
+use crate::jobs::results::Results;
+use crate::jobs::types::ResultMode;
+use crate::jobs::uploads;
 use crate::now_epoch_ms;
 use crate::planning::QueryPreview;
 
 const DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH: u64 = 10_000;
 
-pub(super) struct DurableAttempt {
-    pub(super) writer: results::ResultWriter,
-    pub(super) logical_bytes: usize,
+pub(crate) struct DurableAttempt {
+    pub(crate) writer: results::ResultWriter,
+    pub(crate) logical_bytes: usize,
 }
 
-pub(super) enum ActiveOutput {
+pub(crate) enum ActiveOutput {
     Buffered,
     Stream(Arc<live::LiveArrow>),
     Durable {
@@ -62,14 +62,14 @@ pub(super) enum ActiveOutput {
 }
 
 impl ActiveOutput {
-    pub(super) fn stream(&self) -> Option<&Arc<live::LiveArrow>> {
+    pub(crate) fn stream(&self) -> Option<&Arc<live::LiveArrow>> {
         match self {
             Self::Stream(stream) => Some(stream),
             _ => None,
         }
     }
 
-    pub(super) fn take_stream(&mut self) -> Option<Arc<live::LiveArrow>> {
+    pub(crate) fn take_stream(&mut self) -> Option<Arc<live::LiveArrow>> {
         if matches!(self, Self::Stream(_)) {
             let Self::Stream(stream) = std::mem::replace(self, Self::Buffered) else {
                 unreachable!();
@@ -81,37 +81,37 @@ impl ActiveOutput {
     }
 }
 
-pub(super) struct Active {
-    pub(super) pool_wait_ns: Option<u64>,
-    pub(super) pending_key: Option<String>,
-    pub(super) admitted: bool,
+pub(crate) struct Active {
+    pub(crate) pool_wait_ns: Option<u64>,
+    pub(crate) pending_key: Option<String>,
+    pub(crate) admitted: bool,
     // Serialize terminal writes with cancellation and reservation cleanup.
     // Never wait for this lock while holding active.
-    pub(super) publication: Arc<Mutex<()>>,
-    pub(super) tenant: String,
-    pub(super) subject: String,
-    pub(super) cluster: std::sync::Weak<crate::ClusterState>,
-    pub(super) flag: Arc<AtomicBool>,
-    pub(super) output: ActiveOutput,
-    pub(super) budget: goose_vector::ScanByteBudget,
-    pub(super) deadline: goose_vector::QueryDeadline,
-    pub(super) reason: Option<StopReason>,
-    pub(super) done: Arc<asyncband::event::ManualResetEvent>,
-    pub(super) timer: Option<tokio::task::AbortHandle>,
-    pub(super) attach_timer: Option<tokio::task::AbortHandle>,
+    pub(crate) publication: Arc<Mutex<()>>,
+    pub(crate) tenant: String,
+    pub(crate) subject: String,
+    pub(crate) cluster: std::sync::Weak<crate::ClusterState>,
+    pub(crate) flag: Arc<AtomicBool>,
+    pub(crate) output: ActiveOutput,
+    pub(crate) budget: goose_vector::ScanByteBudget,
+    pub(crate) deadline: goose_vector::QueryDeadline,
+    pub(crate) reason: Option<StopReason>,
+    pub(crate) done: Arc<asyncband::event::ManualResetEvent>,
+    pub(crate) timer: Option<tokio::task::AbortHandle>,
+    pub(crate) attach_timer: Option<tokio::task::AbortHandle>,
 }
 
 impl Active {
     // Polling observes the current interval on a copy. Only transitions charge
     // the stored record, including cancellation and failures before dispatch.
-    pub(super) fn observe_pool_wait(&self, progress: &mut JobProgressDto) {
+    pub(crate) fn observe_pool_wait(&self, progress: &mut JobProgressDto) {
         if let Some(start_ns) = self.pool_wait_ns {
             let elapsed = monotonic_now_ns().saturating_sub(start_ns) / 1_000_000;
             progress.pool_wait_ms += elapsed;
         }
     }
 
-    pub(super) fn stop_timers(&mut self) {
+    pub(crate) fn stop_timers(&mut self) {
         if let Some(timer) = self.timer.take() {
             timer.abort();
         }
@@ -131,10 +131,10 @@ impl Drop for Active {
     }
 }
 
-pub(super) struct JobReservation {
-    pub(super) manager: Arc<JobManager>,
-    pub(super) id: String,
-    pub(super) published: bool,
+pub(crate) struct JobReservation {
+    pub(crate) manager: Arc<JobManager>,
+    pub(crate) id: String,
+    pub(crate) published: bool,
 }
 
 impl Drop for JobReservation {
@@ -170,14 +170,14 @@ impl Drop for JobReservation {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StopReason {
+pub(crate) enum StopReason {
     Timeout,
     Unattached,
     Cancelled,
 }
 
 impl StopReason {
-    pub(super) fn error(self) -> ControlError {
+    pub(crate) fn error(self) -> ControlError {
         match self {
             Self::Timeout => ControlError::timeout("Job timed out"),
             Self::Unattached => ControlError::cancelled(UNATTACHED),
@@ -216,7 +216,7 @@ fn invalid_job_syntax(
     }
 }
 
-pub(super) fn ceiling(request: Option<u64>, configured: Option<u64>) -> Option<u64> {
+pub(crate) fn ceiling(request: Option<u64>, configured: Option<u64>) -> Option<u64> {
     match (request, configured) {
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => request.or(configured),
@@ -347,7 +347,7 @@ impl JobManager {
         Ok((bound, checks))
     }
 
-    pub(super) fn session_for_request(
+    pub(crate) fn session_for_request(
         control: &ControlPlane,
         req: &mut JobRequest,
     ) -> ControlPlane {
@@ -658,7 +658,7 @@ impl JobManager {
         })
     }
 
-    pub(super) fn run(
+    pub(crate) fn run(
         &self,
         control: &ControlPlane,
         id: &str,
@@ -806,7 +806,7 @@ impl JobManager {
             && let Some(out) = &req.session_namespace_out
         {
             let rt = control.catalog.read_session().runtime_context();
-            *out.lock() = super::types::SessionNamespace {
+            *out.lock() = crate::jobs::types::SessionNamespace {
                 catalog: rt.database().map(str::to_owned),
                 schema: rt.namespace().map(str::to_owned),
             };

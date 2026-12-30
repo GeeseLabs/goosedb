@@ -18,7 +18,7 @@ use std::io::Write;
 
 use serde_json::Value;
 
-use super::PageError;
+use crate::jobs::PageError;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Arrow,
