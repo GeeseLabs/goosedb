@@ -227,7 +227,6 @@ pub(crate) fn row_vector_from_columns(
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn describe_fields_batch_for_test(
     schema: &Schema,
     partition_by: &[String],

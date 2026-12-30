@@ -917,15 +917,19 @@ impl SessionContext {
         } else {
             self.default_credentials()
         };
-        let mut runtime = goose_io::IoStorageProvider::with_credentials(credentials)
-            .with_spill_dir(self.spill_dir.clone())
-            .with_remote_spill_uri(self.remote_spill_uri.clone())
-            .with_format_registry(Arc::clone(&self.format_registry));
+        let io = goose_io::IoGlobalContext::of(&self.global);
+        let mut runtime = goose_io::IoStorageProvider::for_host(
+            Arc::clone(&self.global),
+            Arc::clone(&io),
+            credentials,
+        )
+        .with_spill_dir(self.spill_dir.clone())
+        .with_remote_spill_uri(self.remote_spill_uri.clone())
+        .with_format_registry(Arc::clone(&self.format_registry));
         if self.spill_dir.is_some() || self.remote_spill_uri.is_some() {
             runtime = runtime.with_spill_account(
                 self.execution.spill_account.clone().unwrap_or_else(|| {
-                    goose_io::IoGlobalContext::current()
-                        .spill_governor()
+                    io.spill_governor()
                         .open_query(self.execution.cancel_flag.clone())
                 }),
             );

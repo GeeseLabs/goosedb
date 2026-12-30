@@ -944,7 +944,6 @@ pub(crate) fn rows_batch(
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl SessionContext {
     pub fn mount_credentials_for_test(
         &self,

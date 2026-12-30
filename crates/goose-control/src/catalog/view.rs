@@ -283,7 +283,6 @@ fn mounted_table(
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl ControlPlane {
     pub fn resolve_catalog_table_error_for_test(
         &self,

@@ -206,7 +206,6 @@ impl SessionContext {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl SessionContext {
     pub fn external_source_for_test(
         &self,
