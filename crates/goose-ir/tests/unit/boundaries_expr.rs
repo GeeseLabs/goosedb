@@ -773,14 +773,21 @@ fn scalar_call_totality_checks_literal_arguments() {
         ),
         (f(DateTrunc, vec![lit("bogus"), day()]), false),
         (f(ExtractEpoch, vec![day()]), true),
+        (f(TypeOf, vec![typed("i", Int32)]), true),
         (f(Upper, vec![s()]), false),
     ];
     for (expr, total) in table {
         assert_eq!(expr.is_infallible(), total, "{expr}");
     }
     let coalesce = f(Coalesce, vec![typed("a", Int32), lit(1_i64)]);
-    assert!(coalesce.is_infallible_with(None, true, &|_| true, None));
-    assert!(!coalesce.is_infallible());
+    assert!(coalesce.is_infallible());
+    assert!(!coalesce.is_infallible_with(None, true, &|_| false, None));
+    let fallible_coalesce = Expr::ScalarFunction {
+        func: Coalesce,
+        args: vec![s(), lit(1_i64)],
+        data_type: Int64,
+    };
+    assert!(!fallible_coalesce.is_infallible());
 }
 
 #[test]

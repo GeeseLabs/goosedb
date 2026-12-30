@@ -23,6 +23,7 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::memo::CteEnv;
@@ -235,6 +236,19 @@ pub(crate) fn expr_is_infallible_folded(
     })
 }
 
+/// Conservative structural infallibility used on blocked outer-join paths (`!allow_inverse` /
+/// `!allow_registry`) where exposing new filters through registry-total scalar functions (such as
+/// `TRIM`) would allow `EquivalencePropagation` to suppress evaluation errors on a fallible outer
+/// join target.
+pub(crate) fn expr_is_structurally_infallible(expr: &Expr) -> bool {
+    expr.is_infallible_with(
+        None,
+        true,
+        &|f| matches!(f, ScalarFunc::ExtractEpoch | ScalarFunc::TryStrptime),
+        None,
+    )
+}
+
 fn node_infallible_inner(
     plan: &LogicalPlan,
     structural: bool,
@@ -244,7 +258,7 @@ fn node_infallible_inner(
 ) -> bool {
     let expr_ok = |e: &Expr, schema: &Schema| {
         if structural {
-            e.is_infallible()
+            expr_is_structurally_infallible(e)
         } else if outer_in_scope {
             expr_is_infallible_folded(e, schema, true)
         } else {
@@ -258,7 +272,7 @@ fn node_infallible_inner(
         LogicalPlan::Union { .. } => !structural,
         LogicalPlan::Filter { input, predicate } => {
             if structural {
-                predicate.is_infallible()
+                expr_is_structurally_infallible(predicate)
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
                 expr_ok(predicate, &source)
@@ -266,7 +280,7 @@ fn node_infallible_inner(
         }
         LogicalPlan::Project { input, exprs, .. } => {
             if structural {
-                exprs.iter().all(Expr::is_infallible)
+                exprs.iter().all(expr_is_structurally_infallible)
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
                 exprs.iter().all(|e| {
@@ -277,7 +291,9 @@ fn node_infallible_inner(
         }
         LogicalPlan::Sort { input, exprs } => {
             if structural {
-                exprs.iter().all(|s| s.expr.is_infallible())
+                exprs
+                    .iter()
+                    .all(|s| expr_is_structurally_infallible(&s.expr))
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
                 exprs.iter().all(|s| expr_ok(&s.expr, &source))
@@ -296,7 +312,7 @@ fn node_infallible_inner(
             let Some(c) = condition.as_ref() else {
                 return true;
             };
-            if structural && !c.is_infallible() {
+            if structural && !expr_is_structurally_infallible(c) {
                 return false;
             }
             let ls = child_schema_ref(child_schemas, 0, left);
@@ -333,7 +349,7 @@ fn node_infallible_inner(
             if !outer_in_scope && !aggr_exprs.iter().all(|e| e == &goose_ir::count_star()) {
                 return false;
             }
-            if structural && !group_exprs.iter().all(Expr::is_infallible) {
+            if structural && !group_exprs.iter().all(expr_is_structurally_infallible) {
                 return false;
             }
             let source = child_schema_ref(child_schemas, 0, input);
@@ -388,7 +404,7 @@ fn node_infallible_inner(
             if structural {
                 window_exprs
                     .iter()
-                    .all(|w| w.partition_by.iter().all(Expr::is_infallible))
+                    .all(|w| w.partition_by.iter().all(expr_is_structurally_infallible))
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
                 window_exprs.iter().all(|w| {

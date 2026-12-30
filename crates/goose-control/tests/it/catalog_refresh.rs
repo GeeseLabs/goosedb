@@ -540,3 +540,137 @@ fn mounted_tables_follow_external_schema_changes_in_every_statement() {
         assert!(control.execute_sql(sql, Some(10)).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn persistent_and_temp_views_share_principal_current_user_ssot() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("lake");
+    let workspace = lake_workspace(&warehouse);
+    let mut setup = lake_session(&workspace);
+    setup
+        .execute_etl_sql(
+            "CREATE VIEW lake.raw.who_am_i AS \
+             SELECT current_user AS u, pg_catalog.current_user AS pgu",
+        )
+        .unwrap();
+    setup
+        .execute_etl_sql(
+            "CREATE VIEW lake.raw.who_am_i_nested AS \
+             SELECT u, pgu FROM lake.raw.who_am_i",
+        )
+        .unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "test".into(),
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+
+    let mut alice = control.clone();
+    std::sync::Arc::make_mut(alice.principal_mut_for_test()).subject = "alice".to_owned();
+    alice
+        .execute_sql(
+            "CREATE TEMP VIEW tmp_who_am_i AS \
+             SELECT current_user AS u, pg_catalog.current_user AS pgu",
+            None,
+        )
+        .unwrap();
+    alice
+        .execute_sql(
+            "CREATE TEMP VIEW tmp_who_am_i_nested AS \
+             SELECT u, pgu FROM tmp_who_am_i",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        alice
+            .execute_sql(
+                "SELECT current_user, l.u, l.pgu, ln.u, ln.pgu, t.u, t.pgu, tn.u, tn.pgu \
+                 FROM lake.raw.who_am_i l \
+                 CROSS JOIN lake.raw.who_am_i_nested ln \
+                 CROSS JOIN tmp_who_am_i t \
+                 CROSS JOIN tmp_who_am_i_nested tn",
+                Some(10),
+            )
+            .unwrap()
+            .rows,
+        vec![vec![
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+            json!("alice"),
+        ]]
+    );
+
+    let alice_overlay = alice.session_overlay();
+    alice_overlay
+        .execute_sql(
+            "CREATE TEMP VIEW overlay_who_am_i AS \
+             SELECT current_user AS u, pg_catalog.current_user AS pgu",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        alice_overlay
+            .execute_sql(
+                "SELECT current_user, u, pgu FROM overlay_who_am_i",
+                Some(10),
+            )
+            .unwrap()
+            .rows,
+        vec![vec![json!("alice"), json!("alice"), json!("alice")]]
+    );
+
+    // Direct `ControlPlane::execute_sql` with a principal subject must preserve statement-scoped
+    // ad-hoc scan sources (such as `range(...)`) registered during principal binding.
+    assert_eq!(
+        alice
+            .execute_sql(
+                "SELECT current_user, i FROM range(3) t(i) ORDER BY i",
+                Some(10),
+            )
+            .unwrap()
+            .rows,
+        vec![
+            vec![json!("alice"), json!(0)],
+            vec![json!("alice"), json!(1)],
+            vec![json!("alice"), json!(2)],
+        ]
+    );
+
+    let mut bob = control.clone();
+    std::sync::Arc::make_mut(bob.principal_mut_for_test()).subject = "bob".to_owned();
+    assert_eq!(
+        bob.execute_sql(
+            "SELECT current_user, l.u, l.pgu, ln.u, ln.pgu, t.u, t.pgu, tn.u, tn.pgu \
+             FROM lake.raw.who_am_i l \
+             CROSS JOIN lake.raw.who_am_i_nested ln \
+             CROSS JOIN tmp_who_am_i t \
+             CROSS JOIN tmp_who_am_i_nested tn",
+            Some(10),
+        )
+        .unwrap()
+        .rows,
+        vec![vec![
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+            json!("bob"),
+        ]]
+    );
+}

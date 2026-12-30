@@ -158,9 +158,7 @@ pub mod test_utils {
 
 /// Whether a registered scalar function never errors on valid typed inputs.
 pub fn scalar_is_total(func: goose_ir::ScalarFunc) -> bool {
-    FuncRegistry::get()
-        .scalar(func)
-        .is_some_and(|entry| !entry.sig.fallible)
+    func.is_total()
 }
 
 /// Derives the complete algebraic [`goose_ir::ExprProperties`] (volatility, totality, and

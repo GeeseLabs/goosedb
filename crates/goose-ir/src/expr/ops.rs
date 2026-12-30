@@ -413,6 +413,150 @@ impl ScalarFunc {
         !matches!(self.volatility(), crate::Volatility::Volatile)
             && !self.effects().contains(crate::ExprEffects::SET_RETURNING)
     }
+
+    /// Single source of truth for whether this scalar function never raises a runtime error on
+    /// valid typed inputs (independent of argument fallibility, which callers check separately).
+    ///
+    /// Both [`crate::Expr::is_infallible`] and the `goose-function` builtin registry derive from
+    /// this exhaustive table so `goose-ir`, `goose-function`, and `goose-optimizer` never drift.
+    pub const fn is_total(self) -> bool {
+        match self {
+            Self::Ascii
+            | Self::Coalesce
+            | Self::ExtractYear
+            | Self::ExtractMonth
+            | Self::ExtractDay
+            | Self::ExtractEpoch
+            | Self::EpochMs
+            | Self::TryStrptime
+            | Self::Xxhash64
+            | Self::Md5
+            | Self::Sha256
+            | Self::TryBase64Decode
+            | Self::Uuid
+            | Self::UuidV7
+            | Self::TypeOf
+            | Self::Trim
+            | Self::Ltrim
+            | Self::Rtrim
+            | Self::SplitPart
+            | Self::StartsWith
+            | Self::EndsWith
+            | Self::Contains
+            | Self::Strpos
+            | Self::Left
+            | Self::Right
+            | Self::Reverse
+            | Self::Substring
+            | Self::Exp
+            | Self::Div0
+            | Self::ZeroIfNull
+            | Self::NullIfZero
+            | Self::Random
+            | Self::Cbrt
+            | Self::Pi
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Atan
+            | Self::Atan2
+            | Self::Degrees
+            | Self::Radians
+            | Self::IsNan
+            | Self::IsInf
+            | Self::Sign
+            | Self::Greatest
+            | Self::Least
+            | Self::TryParseJson
+            | Self::VariantTypeof
+            | Self::ArrayLength
+            | Self::IsNullValue
+            | Self::JsonValid => true,
+            Self::Upper
+            | Self::Lower
+            | Self::Length
+            | Self::OctetLength
+            | Self::Chr
+            | Self::Hex
+            | Self::Unhex
+            | Self::Abs
+            | Self::DateBin
+            | Self::TimeBucket
+            | Self::DateAdd
+            | Self::DateTrunc
+            | Self::DateDiff
+            | Self::DatePart
+            | Self::Strftime
+            | Self::Strptime
+            | Self::DateParse
+            | Self::FromUnixtime
+            | Self::ConvertTimezone
+            | Self::ToDate
+            | Self::ToTimestamp
+            | Self::MakeDate
+            | Self::MakeTimestamp
+            | Self::LastDay
+            | Self::Base64Encode
+            | Self::Base64Decode
+            | Self::JsonExtractScalar
+            | Self::StringSplit
+            | Self::GenerateSeries
+            | Self::Range
+            | Self::Replace
+            | Self::Lpad
+            | Self::Rpad
+            | Self::Repeat
+            | Self::ConcatWs
+            | Self::RegexpMatches
+            | Self::RegexpExtract
+            | Self::RegexpReplace
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Power
+            | Self::Sqrt
+            | Self::Ln
+            | Self::Log10
+            | Self::Log2
+            | Self::Log
+            | Self::Asin
+            | Self::Acos
+            | Self::WidthBucket
+            | Self::Unnest
+            | Self::Round
+            | Self::Concat
+            | Self::ConcatStrict
+            | Self::Like
+            | Self::NullIf
+            | Self::ParseJson
+            | Self::ToJson
+            | Self::ArrayElement
+            | Self::ArraySlice
+            | Self::VariantGet
+            | Self::VariantGetStr
+            | Self::VariantGetField
+            | Self::VariantGetFieldStr
+            | Self::JsonExtract
+            | Self::JsonExtractString
+            | Self::SamplePriority
+            | Self::MakeMap
+            | Self::MakeArray
+            | Self::ObjectKeys
+            | Self::JsonObject
+            | Self::JsonSet
+            | Self::JsonRemove
+            | Self::StripNullValues
+            | Self::ArrayContains
+            | Self::ArrayPosition
+            | Self::ArrayConcat
+            | Self::ArrayCompact
+            | Self::ArrayDistinct
+            | Self::ArraySort
+            | Self::ArrayToString
+            | Self::ArraysOverlap
+            | Self::QuantifiedArray => false,
+        }
+    }
 }
 
 scalar_functions! {

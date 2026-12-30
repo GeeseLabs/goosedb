@@ -96,11 +96,11 @@ macro_rules! fn_sig {
 }
 
 macro_rules! scalar_entry {
-    ($func:ident, $args:expr, $arity:tt, $fallible:expr, $eval:expr) => {
+    ($func:ident, $args:expr, $arity:tt, $eval:expr) => {
         ScalarFuncEntry {
             func: ScalarFunc::$func,
             arguments: $args,
-            sig: fn_sig!(ScalarFunc::$func.name(), $arity, $fallible),
+            sig: fn_sig!(ScalarFunc::$func.name(), $arity, !ScalarFunc::$func.is_total()),
             sql_callable: is_sql_callable(ScalarFunc::$func),
             aliases: scalar_aliases(ScalarFunc::$func),
             dict_policy: scalar_dict_policy(ScalarFunc::$func),
@@ -108,11 +108,11 @@ macro_rules! scalar_entry {
             eval_range: |_, _| None,
         }
     };
-    ($func:ident, $args:expr, $arity:tt, $fallible:expr, $eval:expr, range) => {
+    ($func:ident, $args:expr, $arity:tt, $eval:expr, range) => {
         ScalarFuncEntry {
             func: ScalarFunc::$func,
             arguments: $args,
-            sig: fn_sig!(ScalarFunc::$func.name(), $arity, $fallible),
+            sig: fn_sig!(ScalarFunc::$func.name(), $arity, !ScalarFunc::$func.is_total()),
             sql_callable: is_sql_callable(ScalarFunc::$func),
             aliases: scalar_aliases(ScalarFunc::$func),
             dict_policy: scalar_dict_policy(ScalarFunc::$func),
@@ -122,18 +122,18 @@ macro_rules! scalar_entry {
             },
         }
     };
-    (string $func:ident, $args:expr, $arity:tt, $fallible:expr $(, $range:ident)?) => {
-        scalar_entry!($func, $args, $arity, $fallible, |args, active, out, len| {
+    (string $func:ident, $args:expr, $arity:tt $(, $range:ident)?) => {
+        scalar_entry!($func, $args, $arity, |args, active, out, len| {
             string::eval_generic_string_func(ScalarFunc::$func, args, active, out, len)
         } $(, $range)?)
     };
     (regex $func:ident, $args:expr, $arity:tt $(, $range:ident)?) => {
-        scalar_entry!($func, $args, $arity, true, |args, active, out, len| {
+        scalar_entry!($func, $args, $arity, |args, active, out, len| {
             string::eval_regex(ScalarFunc::$func, args, active, out, len)
         } $(, $range)?)
     };
-    (numeric $func:ident, $args:expr, $arity:tt, $fallible:expr) => {
-        scalar_entry!($func, $args, $arity, $fallible, |args, active, out, len| {
+    (numeric $func:ident, $args:expr, $arity:tt) => {
+        scalar_entry!($func, $args, $arity, |args, active, out, len| {
             math::eval_numeric_func(ScalarFunc::$func, args, active, out, len)
         })
     };
@@ -399,37 +399,29 @@ impl FuncRegistry {
                 Upper,
                 ScalarArguments::Coerce(&[ArgumentType::NullableText]),
                 (1, Some(1)),
-                true,
                 |args, active, _, _| string::eval_upper_lower(args[0], true, active)
             ),
             scalar_entry!(
                 Lower,
                 ScalarArguments::Coerce(&[ArgumentType::NullableText]),
                 (1, Some(1)),
-                true,
                 |args, active, _, _| string::eval_upper_lower(args[0], false, active)
             ),
             scalar_entry!(
                 Length,
                 ScalarArguments::Coerce(&[ArgumentType::TextUnlessBinary]),
                 (1, Some(1)),
-                true,
                 |args, active, _, _| string::eval_length(args[0], active)
             ),
             scalar_entry!(
                 OctetLength,
                 TEXT_OR_BYTES,
                 (1, Some(1)),
-                true,
                 |args, active, _, _| string::eval_octet_length(args[0], active)
             ),
-            scalar_entry!(
-                Ascii,
-                TEXT_ONLY,
-                (1, Some(1)),
-                false,
-                |args, active, _, _| { string::eval_ascii(args[0], active) }
-            ),
+            scalar_entry!(Ascii, TEXT_ONLY, (1, Some(1)), |args, active, _, _| {
+                string::eval_ascii(args[0], active)
+            }),
             scalar_entry!(
                 Chr,
                 ScalarArguments::Overloads {
@@ -437,28 +429,18 @@ impl FuncRegistry {
                     null_defaults: &[DataType::Int64],
                 },
                 (1, Some(1)),
-                true,
                 |args, active, _, _| string::eval_chr(args[0], active)
             ),
-            scalar_entry!(
-                Hex,
-                HEX_OVERLOADS,
-                (1, Some(1)),
-                true,
-                |args, active, _, _| string::eval_hex(args[0], active)
-            ),
-            scalar_entry!(
-                Unhex,
-                TEXT_ONLY,
-                (1, Some(1)),
-                true,
-                |args, active, _, _| { string::eval_unhex(args[0], active) }
-            ),
+            scalar_entry!(Hex, HEX_OVERLOADS, (1, Some(1)), |args, active, _, _| {
+                string::eval_hex(args[0], active)
+            }),
+            scalar_entry!(Unhex, TEXT_ONLY, (1, Some(1)), |args, active, _, _| {
+                string::eval_unhex(args[0], active)
+            }),
             scalar_entry!(
                 Abs,
                 ScalarArguments::Numeric,
                 (1, Some(1)),
-                true,
                 |args, active, _, _| kernels::eval_abs_active(args[0], active),
                 range
             ),
@@ -466,14 +448,12 @@ impl FuncRegistry {
                 Coalesce,
                 ScalarArguments::Common,
                 (1, None),
-                false,
                 special::eval_coalesce
             ),
             scalar_entry!(
                 ExtractYear,
                 ScalarArguments::Coerce(&[ArgumentType::NullableDate]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| {
                     temporal::eval_extract_part(ScalarFunc::ExtractYear, args[0], active)
                 },
@@ -483,7 +463,6 @@ impl FuncRegistry {
                 ExtractMonth,
                 ScalarArguments::Coerce(&[ArgumentType::NullableDate]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| {
                     temporal::eval_extract_part(ScalarFunc::ExtractMonth, args[0], active)
                 },
@@ -493,7 +472,6 @@ impl FuncRegistry {
                 ExtractDay,
                 ScalarArguments::Coerce(&[ArgumentType::NullableDate]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| {
                     temporal::eval_extract_part(ScalarFunc::ExtractDay, args[0], active)
                 },
@@ -507,7 +485,6 @@ impl FuncRegistry {
                     ArgumentType::Temporal,
                 ]),
                 (4, Some(4)),
-                true,
                 |args, active, out, len| temporal::eval_bucket(args, active, out, len, false)
             ),
             scalar_entry!(
@@ -518,7 +495,6 @@ impl FuncRegistry {
                     ArgumentType::Temporal,
                 ]),
                 (3, Some(4)),
-                true,
                 |args, active, out, len| temporal::eval_bucket(args, active, out, len, true)
             ),
             scalar_entry!(
@@ -529,7 +505,6 @@ impl FuncRegistry {
                     ArgumentType::Temporal,
                 ]),
                 (3, Some(3)),
-                true,
                 temporal::eval_date_add
             ),
             scalar_entry!(
@@ -540,98 +515,84 @@ impl FuncRegistry {
                     ArgumentType::Text,
                 ]),
                 (2, Some(3)),
-                true,
                 temporal::eval_date_trunc
             ),
             scalar_entry!(
                 DateDiff,
                 ScalarArguments::Coerce(&[ArgumentType::Text, ArgumentType::Temporal]),
                 (3, Some(3)),
-                true,
                 temporal::eval_date_diff
             ),
             scalar_entry!(
                 DatePart,
                 ScalarArguments::Coerce(&[ArgumentType::Text, ArgumentType::Temporal]),
                 (2, Some(2)),
-                true,
                 temporal::eval_date_part
             ),
             scalar_entry!(
                 ExtractEpoch,
                 ScalarArguments::Coerce(&[ArgumentType::Temporal]),
                 (1, Some(1)),
-                false,
                 temporal::eval_epoch
             ),
             scalar_entry!(
                 Strftime,
                 ScalarArguments::Coerce(&[ArgumentType::Temporal, ArgumentType::Text]),
                 (2, Some(2)),
-                true,
                 temporal::eval_strftime
             ),
             scalar_entry!(
                 Strptime,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (2, Some(2)),
-                true,
                 temporal::eval_strptime
             ),
             scalar_entry!(
                 TryStrptime,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (2, Some(2)),
-                false,
                 temporal::eval_try_strptime
             ),
             scalar_entry!(
                 DateParse,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (2, Some(2)),
-                true,
                 temporal::eval_date_parse
             ),
             scalar_entry!(
                 FromUnixtime,
                 ScalarArguments::Numeric,
                 (1, Some(1)),
-                true,
                 temporal::eval_from_unixtime
             ),
             scalar_entry!(
                 ConvertTimezone,
                 ScalarArguments::ConvertTimezone,
                 (2, Some(3)),
-                true,
                 temporal::eval_convert_timezone
             ),
             scalar_entry!(
                 ToDate,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (1, Some(2)),
-                true,
                 temporal::eval_to_date
             ),
             scalar_entry!(
                 ToTimestamp,
                 ScalarArguments::ToTimestamp,
                 (1, Some(2)),
-                true,
                 temporal::eval_to_timestamp
             ),
             scalar_entry!(
                 EpochMs,
                 ScalarArguments::Coerce(&[ArgumentType::Temporal]),
                 (1, Some(1)),
-                false,
                 temporal::eval_epoch_ms
             ),
             scalar_entry!(
                 MakeDate,
                 ScalarArguments::Coerce(&[ArgumentType::BigInt]),
                 (3, Some(3)),
-                true,
                 temporal::eval_make_date
             ),
             scalar_entry!(
@@ -645,99 +606,75 @@ impl FuncRegistry {
                     ArgumentType::Double,
                 ]),
                 (6, Some(6)),
-                true,
                 temporal::eval_make_timestamp
             ),
             scalar_entry!(
                 LastDay,
                 ScalarArguments::Coerce(&[ArgumentType::Temporal, ArgumentType::Text]),
                 (1, Some(2)),
-                true,
                 temporal::eval_last_day
             ),
             scalar_entry!(
                 Xxhash64,
                 ScalarArguments::Any,
                 (1, None),
-                false,
                 crypto::eval_xxhash64
             ),
-            scalar_entry!(Md5, TEXT_OR_BYTES, (1, Some(1)), false, crypto::eval_md5),
-            scalar_entry!(
-                Sha256,
-                TEXT_OR_BYTES,
-                (1, Some(1)),
-                false,
-                crypto::eval_sha256
-            ),
+            scalar_entry!(Md5, TEXT_OR_BYTES, (1, Some(1)), crypto::eval_md5),
+            scalar_entry!(Sha256, TEXT_OR_BYTES, (1, Some(1)), crypto::eval_sha256),
             scalar_entry!(
                 Base64Encode,
                 TEXT_OR_BYTES,
                 (1, Some(1)),
-                true,
                 crypto::eval_base64_encode
             ),
             scalar_entry!(
                 Base64Decode,
                 TEXT_ONLY,
                 (1, Some(1)),
-                true,
                 |args, active, _, len| crypto::eval_base64_decode(args, active, len, false)
             ),
             scalar_entry!(
                 TryBase64Decode,
                 TEXT_ONLY,
                 (1, Some(1)),
-                false,
                 |args, active, _, len| crypto::eval_base64_decode(args, active, len, true)
             ),
-            scalar_entry!(
-                Uuid,
-                ScalarArguments::Any,
-                (0, Some(0)),
-                false,
-                crypto::eval_uuid
-            ),
+            scalar_entry!(Uuid, ScalarArguments::Any, (0, Some(0)), crypto::eval_uuid),
             scalar_entry!(
                 UuidV7,
                 ScalarArguments::Any,
                 (0, Some(0)),
-                false,
                 crypto::eval_uuid_v7
             ),
             scalar_entry!(
                 JsonExtractScalar,
                 ScalarArguments::JsonScalar,
                 (2, Some(2)),
-                true,
                 variant::eval_json_extract_scalar
             ),
             scalar_entry!(
                 StringSplit,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (2, Some(2)),
-                true,
                 variant::eval_string_split
             ),
             scalar_entry!(
                 GenerateSeries,
                 ScalarArguments::Series,
                 (2, Some(3)),
-                true,
                 |args, active, _, len| variant::eval_series(args, active, len, true)
             ),
             scalar_entry!(
                 Range,
                 ScalarArguments::Series,
                 (2, Some(3)),
-                true,
                 |args, active, _, len| variant::eval_series(args, active, len, false)
             ),
             scalar_entry!(
                 TypeOf,
                 ScalarArguments::Any,
                 (1, Some(1)),
-                false,
                 |args, _, _, len| {
                     Ok(Vector::new_constant(
                         ScalarValue::Utf8(args[0].data_type().to_string()),
@@ -748,26 +685,22 @@ impl FuncRegistry {
             scalar_entry!(
                 string Trim,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (1, Some(2)),
-                false
+                (1, Some(2))
             ),
             scalar_entry!(
                 string Ltrim,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (1, Some(2)),
-                false
+                (1, Some(2))
             ),
             scalar_entry!(
                 string Rtrim,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (1, Some(2)),
-                false
+                (1, Some(2))
             ),
             scalar_entry!(
                 string Replace,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (3, Some(3)),
-                true
+                (3, Some(3))
             ),
             scalar_entry!(
                 string SplitPart,
@@ -776,33 +709,28 @@ impl FuncRegistry {
                     ArgumentType::Text,
                     ArgumentType::BigInt,
                 ]),
-                (3, Some(3)),
-                false
+                (3, Some(3))
             ),
             scalar_entry!(
                 string StartsWith,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (2, Some(2)),
-                false,
                 range
             ),
             scalar_entry!(
                 string EndsWith,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 string Contains,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 string Strpos,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 string Lpad,
@@ -811,8 +739,7 @@ impl FuncRegistry {
                     ArgumentType::BigInt,
                     ArgumentType::Text,
                 ]),
-                (2, Some(3)),
-                true
+                (2, Some(3))
             ),
             scalar_entry!(
                 string Rpad,
@@ -821,8 +748,7 @@ impl FuncRegistry {
                     ArgumentType::BigInt,
                     ArgumentType::Text,
                 ]),
-                (2, Some(3)),
-                true
+                (2, Some(3))
             ),
             scalar_entry!(
                 string Left,
@@ -830,8 +756,7 @@ impl FuncRegistry {
                     ArgumentType::NullableText,
                     ArgumentType::NullableBigInt,
                 ]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 string Right,
@@ -839,26 +764,22 @@ impl FuncRegistry {
                     ArgumentType::NullableText,
                     ArgumentType::NullableBigInt,
                 ]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 string Reverse,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 string Repeat,
                 ScalarArguments::Coerce(&[ArgumentType::Text, ArgumentType::BigInt]),
-                (2, Some(2)),
-                true
+                (2, Some(2))
             ),
             scalar_entry!(
                 string ConcatWs,
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
-                (1, None),
-                true
+                (1, None)
             ),
             scalar_entry!(
                 regex RegexpMatches,
@@ -881,133 +802,113 @@ impl FuncRegistry {
                 ScalarArguments::Coerce(&[ArgumentType::Text]),
                 (3, Some(4))
             ),
-            scalar_entry!(numeric Floor, ScalarArguments::Numeric, (1, Some(1)), true),
-            scalar_entry!(numeric Ceil, ScalarArguments::Numeric, (1, Some(1)), true),
-            scalar_entry!(numeric Trunc, ScalarArguments::Numeric, (1, Some(1)), true),
+            scalar_entry!(numeric Floor, ScalarArguments::Numeric, (1, Some(1))),
+            scalar_entry!(numeric Ceil, ScalarArguments::Numeric, (1, Some(1))),
+            scalar_entry!(numeric Trunc, ScalarArguments::Numeric, (1, Some(1))),
             scalar_entry!(
                 numeric Power,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (2, Some(2)),
-                true
+                (2, Some(2))
             ),
             scalar_entry!(
                 numeric Sqrt,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Exp,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Ln,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Log10,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Log2,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Log,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (2, Some(2)),
-                true
+                (2, Some(2))
             ),
             scalar_entry!(
                 numeric Div0,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 numeric ZeroIfNull,
                 ScalarArguments::Numeric,
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric NullIfZero,
                 ScalarArguments::Numeric,
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
-            scalar_entry!(numeric Random, ScalarArguments::Any, (0, Some(0)), false),
+            scalar_entry!(numeric Random, ScalarArguments::Any, (0, Some(0))),
             scalar_entry!(
                 numeric Cbrt,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
-            scalar_entry!(numeric Pi, ScalarArguments::Any, (0, Some(0)), false),
+            scalar_entry!(numeric Pi, ScalarArguments::Any, (0, Some(0))),
             scalar_entry!(
                 numeric Sin,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Cos,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Tan,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Asin,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Acos,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                true
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Atan,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Atan2,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (2, Some(2)),
-                false
+                (2, Some(2))
             ),
             scalar_entry!(
                 numeric Degrees,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
             scalar_entry!(
                 numeric Radians,
                 ScalarArguments::Coerce(&[ArgumentType::Double]),
-                (1, Some(1)),
-                false
+                (1, Some(1))
             ),
-            scalar_entry!(numeric IsNan, ScalarArguments::Numeric, (1, Some(1)), false),
-            scalar_entry!(numeric IsInf, ScalarArguments::Numeric, (1, Some(1)), false),
+            scalar_entry!(numeric IsNan, ScalarArguments::Numeric, (1, Some(1))),
+            scalar_entry!(numeric IsInf, ScalarArguments::Numeric, (1, Some(1))),
             scalar_entry!(
                 numeric WidthBucket,
                 ScalarArguments::Coerce(&[
@@ -1016,17 +917,15 @@ impl FuncRegistry {
                     ArgumentType::Double,
                     ArgumentType::BigInt,
                 ]),
-                (4, Some(4)),
-                true
+                (4, Some(4))
             ),
-            scalar_entry!(numeric Sign, ScalarArguments::Numeric, (1, Some(1)), false),
-            scalar_entry!(numeric Greatest, ScalarArguments::Common, (1, None), false),
-            scalar_entry!(numeric Least, ScalarArguments::Common, (1, None), false),
+            scalar_entry!(numeric Sign, ScalarArguments::Numeric, (1, Some(1))),
+            scalar_entry!(numeric Greatest, ScalarArguments::Common, (1, None)),
+            scalar_entry!(numeric Least, ScalarArguments::Common, (1, None)),
             scalar_entry!(
                 Unnest,
                 ScalarArguments::Array,
                 (1, Some(1)),
-                true,
                 |_, _, _, _| {
                     exn::bail!(FunctionError::invalid_sql(
                         "UNNEST must expand rows in a projection or FROM clause"
@@ -1037,7 +936,6 @@ impl FuncRegistry {
                 Round,
                 ScalarArguments::Round,
                 (1, Some(2)),
-                true,
                 math::eval_round
             ),
             scalar_entry!(
@@ -1046,182 +944,156 @@ impl FuncRegistry {
                     ArgumentType::NullableText,
                     ArgumentType::NullableBigInt,
                 ]),
-                (2, Some(3)),
-                false
+                (2, Some(3))
             ),
-            scalar_entry!(string Concat, ScalarArguments::Any, (0, None), true),
+            scalar_entry!(string Concat, ScalarArguments::Any, (0, None)),
             scalar_entry!(
                 string ConcatStrict,
                 ScalarArguments::StringConcat,
-                (2, None),
-                true
+                (2, None)
             ),
             scalar_entry!(
                 string Like,
                 ScalarArguments::Coerce(&[ArgumentType::NullableText]),
                 (2, Some(3)),
-                true,
                 range
             ),
             scalar_entry!(
                 NullIf,
                 ScalarArguments::NullIf,
                 (2, Some(2)),
-                true,
                 special::eval_nullif
             ),
             scalar_entry!(
                 ParseJson,
                 ScalarArguments::ParseJson,
                 (1, Some(1)),
-                true,
                 |args, active, _, _| variant::eval_parse_json(args[0], active, true)
             ),
             scalar_entry!(
                 TryParseJson,
                 ScalarArguments::ParseJson,
                 (1, Some(1)),
-                false,
                 |args, active, _, _| variant::eval_parse_json(args[0], active, false)
             ),
             scalar_entry!(
                 ToJson,
                 ScalarArguments::Any,
                 (1, Some(1)),
-                true,
                 |args, active, _, _| variant::eval_to_json(args[0], active)
             ),
             scalar_entry!(
                 ArrayElement,
                 ScalarArguments::Subscript,
                 (2, Some(2)),
-                true,
                 variant::eval_subscript
             ),
             scalar_entry!(
                 ArraySlice,
                 ScalarArguments::Subscript,
                 (3, Some(3)),
-                true,
                 variant::eval_subscript
             ),
             scalar_entry!(
                 VariantGet,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, false, false, len)
             ),
             scalar_entry!(
                 VariantGetStr,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, true, false, len)
             ),
             scalar_entry!(
                 VariantGetField,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, false, true, len)
             ),
             scalar_entry!(
                 VariantGetFieldStr,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, true, true, len)
             ),
             scalar_entry!(
                 JsonExtract,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, false, false, len)
             ),
             scalar_entry!(
                 JsonExtractString,
                 JSON_KEYS,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_variant_get(args, active, true, false, len)
             ),
             scalar_entry!(
                 VariantTypeof,
                 ScalarArguments::Coerce(&[ArgumentType::NullableVariant]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| variant::eval_variant_typeof(args[0], active)
             ),
             scalar_entry!(
                 ArrayLength,
                 ScalarArguments::Coerce(&[ArgumentType::NullableVariant]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| variant::eval_array_length(args[0], active)
             ),
             scalar_entry!(
                 SamplePriority,
                 ScalarArguments::Priority,
                 (3, Some(3)),
-                true,
                 eval_sample_priority
             ),
             scalar_entry!(
                 MakeMap,
                 ScalarArguments::Map,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::eval_map(args[0], args[1], active, len)
             ),
             scalar_entry!(
                 MakeArray,
                 ScalarArguments::Any,
                 (0, None),
-                true,
                 |args, active, _, len| variant::eval_make_array(args, active, len)
             ),
             scalar_entry!(
                 ObjectKeys,
                 ScalarArguments::Coerce(&[ArgumentType::NullableVariant]),
                 (1, Some(1)),
-                true,
                 |args, active, _, _| variant::eval_object_keys(args[0], active)
             ),
             scalar_entry!(
                 IsNullValue,
                 ScalarArguments::Coerce(&[ArgumentType::NullableVariant]),
                 (1, Some(1)),
-                false,
                 |args, active, _, _| variant::eval_is_null_value(args[0], active)
             ),
             scalar_entry!(
                 JsonObject,
                 ScalarArguments::JsonObject,
                 (0, None),
-                true,
                 |args, active, _, len| variant::object::eval_json_object(args, active, len)
             ),
             scalar_entry!(
                 JsonSet,
                 ScalarArguments::JsonSet,
                 (3, None),
-                true,
                 |args, active, _, len| variant::object::eval_json_set(args, active, len)
             ),
             scalar_entry!(
                 JsonRemove,
                 ScalarArguments::JsonRemove,
                 (2, None),
-                true,
                 |args, active, _, len| variant::object::eval_json_remove(args, active, len)
             ),
             scalar_entry!(
                 StripNullValues,
                 ScalarArguments::StrictVariant,
                 (1, Some(1)),
-                true,
                 |args, active, _, len| variant::object::eval_strip_null_values(
                     args[0], active, len
                 )
@@ -1233,70 +1105,60 @@ impl FuncRegistry {
                     null_defaults: &[DataType::Utf8],
                 },
                 (1, Some(1)),
-                false,
                 |args, active, _, len| variant::object::eval_json_valid(args[0], active, len)
             ),
             scalar_entry!(
                 ArrayContains,
                 ScalarArguments::ArrayLookup,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::array::eval_array_contains(args, active, len)
             ),
             scalar_entry!(
                 ArrayPosition,
                 ScalarArguments::ArrayLookup,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::array::eval_array_position(args, active, len)
             ),
             scalar_entry!(
                 QuantifiedArray,
                 ScalarArguments::QuantifiedArray,
                 (4, Some(4)),
-                true,
                 |args, active, _, len| variant::array::eval_quantified_array(args, active, len)
             ),
             scalar_entry!(
                 ArrayConcat,
                 ScalarArguments::StrictVariant,
                 (2, None),
-                true,
                 |args, active, _, len| variant::array::eval_array_concat(args, active, len)
             ),
             scalar_entry!(
                 ArrayCompact,
                 ScalarArguments::StrictVariant,
                 (1, Some(1)),
-                true,
                 |args, active, _, len| variant::array::eval_array_compact(args[0], active, len)
             ),
             scalar_entry!(
                 ArrayDistinct,
                 ScalarArguments::StrictVariant,
                 (1, Some(1)),
-                true,
                 |args, active, _, len| variant::array::eval_array_distinct(args[0], active, len)
             ),
             scalar_entry!(
                 ArraySort,
                 ScalarArguments::ArraySort,
                 (1, Some(2)),
-                true,
                 |args, active, _, len| variant::array::eval_array_sort(args, active, len)
             ),
             scalar_entry!(
                 ArrayToString,
                 ScalarArguments::ArrayToString,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::array::eval_array_to_string(args, active, len)
             ),
             scalar_entry!(
                 ArraysOverlap,
                 ScalarArguments::StrictVariant,
                 (2, Some(2)),
-                true,
                 |args, active, _, len| variant::array::eval_arrays_overlap(args, active, len)
             ),
         ];

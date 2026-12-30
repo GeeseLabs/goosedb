@@ -159,6 +159,10 @@ pub struct JobRequest {
     #[doc(hidden)]
     #[serde(skip)]
     pub session_namespace_out: Option<Arc<parking_lot::Mutex<SessionNamespace>>>,
+    /// Stateful session user inherited from stateful transports (e.g. PGWire startup `user`).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub session_user: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

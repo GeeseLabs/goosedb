@@ -53,6 +53,7 @@ pub fn decompose_pipeline<'plan>(
     decompose_for_sink(plan, ctx, runtime_filters, None, false)
 }
 
+#[stacksafe::stacksafe]
 pub(super) fn decompose_for_sink<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -173,7 +174,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 if !empty_left_means_empty_output(*join_type)
                     && rev_nodes
                         .iter()
-                        .any(|n| left_input_guarding_fallible_right(n).is_some())
+                        .any(|n| left_input_guarding_fallible_right(n, ctx.cte_results).is_some())
                 {
                     break;
                 }
@@ -215,16 +216,120 @@ pub(super) fn decompose_for_sink<'plan>(
     //      pipeline with Runtime Filters intact (ZERO full-probe materialization!).
     //   4. Volatile/one-shot `left_k` -> evaluate it once and reuse its stream as the source.
     let mut pre_materialized_source: Option<PipelineSource<'plan>> = None;
+    let mut deferred_boundaries: Vec<usize> = Vec::new();
+    let shift_boundaries = |boundaries: &mut Vec<usize>, drained: usize| {
+        boundaries.retain_mut(|b| {
+            if *b < drained {
+                false
+            } else {
+                *b -= drained;
+                true
+            }
+        });
+    };
+    let mut probe_cte_profiles: std::collections::HashMap<
+        u64,
+        crate::metrics::ExecutionProfileNode,
+    > = std::collections::HashMap::new();
+    let mut restored_cte_profiles: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
     if preserved_build.is_none() {
+        // Check enclosing upper `JoinEmptySide::Right` error-guard joins (e.g. `RIGHT JOIN
+        // empty_scan` above a fallible left subtree) BEFORE running lower `Limit(1, left_k)`
+        // probes so an empty upper build short-circuits before any lower fallible probe can run.
+        let mut upper_empty_right: Option<(usize, crate::metrics::ExecutionProfileNode)> = None;
+        for (hi, (node, fused)) in rev_nodes.iter().zip(&rev_set_ops).enumerate().rev() {
+            if fused.is_some() {
+                continue;
+            }
+            let PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                ..
+            } = node
+            else {
+                continue;
+            };
+            if !join_empty_side_needs_error_guard_with_ctes(
+                *join_type,
+                JoinEmptySide::Right,
+                left,
+                ctx.cte_results,
+            ) || plan_may_error_with_ctes(right, ctx.cte_results)
+            {
+                continue;
+            }
+            if plan_is_statically_empty(right) {
+                let profile = crate::metrics::ExecutionProfileNode {
+                    kind: crate::ProfileOperatorKind::Other,
+                    rf_meta: Default::default(),
+                    operator: "EmptyBuildShortCircuit".into(),
+                    metrics: Default::default(),
+                    children: vec![],
+                };
+                upper_empty_right = Some((hi, profile));
+                break;
+            }
+            if runtime_filters.is_empty() && scan_is_statically_non_empty(right, ctx.catalog) {
+                continue;
+            }
+            if !plan_is_volatile_or_oneshot(right) {
+                let probe_one = PhysicalPlan::Limit {
+                    input: Box::new(right.as_ref().clone()),
+                    skip: 0,
+                    fetch: Some(1),
+                };
+                let (mut one_stream, rp) =
+                    crate::engine::execute_node_stream(&probe_one, ctx, &mut None)?;
+                if !one_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                    upper_empty_right = Some((hi, rp));
+                    break;
+                }
+                collect_probe_cte_profiles(&rp, &mut probe_cte_profiles);
+            } else {
+                // Volatile/one-shot upper build cannot be pre-probed without consuming it; defer
+                // strictly lower `left_k` probes (`0..hi`) until `rev_nodes[hi]` runs in
+                // `built_joins`.
+                deferred_boundaries.push(hi);
+            }
+        }
+        deferred_boundaries.reverse();
+        if let Some((hi, empty_profile)) = upper_empty_right {
+            let empty_end = empty_run_end(&rev_nodes, &rev_set_ops, hi + 1);
+            let empty_schema = rev_nodes[empty_end - 1].schema();
+            let mut empty_source = PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                empty_schema,
+                empty_profile,
+            );
+            if empty_end == rev_nodes.len() {
+                restore_probe_cte_profiles_in_source(
+                    &mut empty_source,
+                    &mut probe_cte_profiles,
+                    &mut restored_cte_profiles,
+                );
+                return Ok((empty_source, vec![]));
+            }
+            rev_nodes.drain(..empty_end);
+            rev_set_ops.drain(..empty_end);
+            shift_boundaries(&mut deferred_boundaries, empty_end);
+            pre_materialized_source = Some(empty_source);
+        }
+
         let mut empty_probe: Option<(usize, crate::metrics::ExecutionProfileNode)> = None;
         let mut materialized_prefix: Option<(usize, PipelineSource<'plan>)> = None;
+        let max_deferred = deferred_boundaries.last().copied().unwrap_or(0);
         for (join_idx, (node, fused)) in rev_nodes.iter().zip(&rev_set_ops).enumerate() {
             if fused.is_some() {
                 continue;
             }
-            let Some(left_k) = left_input_guarding_fallible_right(node) else {
+            let Some(left_k) = left_input_guarding_fallible_right(node, ctx.cte_results) else {
                 continue;
             };
+            if join_idx < max_deferred && plan_may_error_with_ctes(left_k, ctx.cte_results) {
+                continue;
+            }
             if plan_is_statically_empty(left_k) {
                 let profile = crate::metrics::ExecutionProfileNode {
                     kind: crate::ProfileOperatorKind::Other,
@@ -251,6 +356,7 @@ pub(super) fn decompose_for_sink<'plan>(
                     empty_probe = Some((join_idx, lp));
                     break;
                 }
+                collect_probe_cte_profiles(&lp, &mut probe_cte_profiles);
                 // Non-empty: drop the 1-row probe so the full pipeline runs normally with
                 // Runtime Filter pushdown and multi-driver streaming intact.
                 continue;
@@ -273,33 +379,64 @@ pub(super) fn decompose_for_sink<'plan>(
         if let Some((join_idx, empty_profile)) = empty_probe {
             let empty_end = empty_run_end(&rev_nodes, &rev_set_ops, join_idx);
             let empty_schema = rev_nodes[empty_end - 1].schema();
-            let empty_source = PipelineSource::replay(
+            let mut empty_source = PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),
                 empty_schema,
                 empty_profile,
             );
             if empty_end == rev_nodes.len() {
+                restore_probe_cte_profiles_in_source(
+                    &mut empty_source,
+                    &mut probe_cte_profiles,
+                    &mut restored_cte_profiles,
+                );
                 return Ok((empty_source, vec![]));
             }
             rev_nodes.drain(..empty_end);
             rev_set_ops.drain(..empty_end);
+            shift_boundaries(&mut deferred_boundaries, empty_end);
             pre_materialized_source = Some(empty_source);
         } else if let Some((drain_upto, source)) = materialized_prefix {
             if drain_upto > 0 {
                 rev_nodes.drain(..drain_upto);
                 rev_set_ops.drain(..drain_upto);
+                shift_boundaries(&mut deferred_boundaries, drain_upto);
             }
-            pre_materialized_source = Some(source);
+            // Continue evaluating any higher fallible join guards over the replayed volatile
+            // prefix (stopping before the lowest deferred volatile build boundary) so a lower
+            // semi-join returning 0 rows still short-circuits higher fallible joins without
+            // re-executing the volatile leaf.
+            let before_len = rev_nodes.len();
+            let prefix_limit = deferred_boundaries.first().copied().unwrap_or(before_len);
+            let mut prefix_source = Some(source);
+            if let Some(early) = advance_materialized_prefix_guards(
+                plan,
+                &mut prefix_source,
+                &mut rev_nodes,
+                &mut rev_set_ops,
+                None,
+                None,
+                prefix_limit,
+                !deferred_boundaries.is_empty(),
+                &mut probe_cte_profiles,
+                &mut restored_cte_profiles,
+                ctx,
+            )? {
+                return Ok((early, vec![]));
+            }
+            shift_boundaries(&mut deferred_boundaries, before_len - rev_nodes.len());
+            pre_materialized_source = prefix_source;
         }
     }
 
     let has_join = rev_nodes
         .iter()
         .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
-    let grouped = (pre_materialized_source.is_none() && (has_join || !runtime_filters.is_empty()))
-        .then(|| filter_lineage::grouped_columns(plan, ctx.catalog))
-        .flatten();
-    let (scan_proj_schema, scan_table_source) = if pre_materialized_source.is_some() {
+    let mut grouped = (pre_materialized_source.is_none()
+        && (has_join || !runtime_filters.is_empty()))
+    .then(|| filter_lineage::grouped_columns(plan, ctx.catalog))
+    .flatten();
+    let (mut scan_proj_schema, mut scan_table_source) = if pre_materialized_source.is_some() {
         (None, None)
     } else {
         match plan {
@@ -312,17 +449,284 @@ pub(super) fn decompose_for_sink<'plan>(
             _ => (None, None),
         }
     };
-    let join_specs = if has_join {
+    let mut join_specs = if has_join {
         filter_lineage::keys(plan, &rev_nodes, grouped.as_ref())
     } else {
         Vec::new()
     };
 
     let mut built_joins: Vec<Option<BuiltJoin>> = (0..rev_nodes.len()).map(|_| None).collect();
+    let keep_keys_for_preceding = |nodes: &[&PhysicalPlan], rev_idx: usize| {
+        rev_idx > 0
+            && filter_lineage::preceding_build_key(nodes[rev_idx - 1], nodes[rev_idx], ctx.catalog)
+                .is_some()
+    };
+    // When an upper join on the left spine guards a fallible lower subtree (which itself
+    // contains another join in this spine), build that upper join first so an empty right
+    // side short-circuits before any fallible lower join build can raise an error.
+    if preserved_build.is_none() {
+        let has_deferred = !deferred_boundaries.is_empty();
+        let max_deferred = deferred_boundaries.last().copied().unwrap_or(0);
+        let mut upper_empty_build: Option<(usize, usize)> = None;
+        for spec in join_specs.iter().rev() {
+            let is_deferred_boundary = deferred_boundaries.binary_search(&spec.rev_idx).is_ok();
+            if !is_deferred_boundary && spec.rev_idx < max_deferred {
+                continue;
+            }
+            let PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                ..
+            } = rev_nodes[spec.rev_idx]
+            else {
+                continue;
+            };
+            if !join_empty_side_needs_error_guard_with_ctes(
+                *join_type,
+                JoinEmptySide::Right,
+                left,
+                ctx.cte_results,
+            ) || ((pre_materialized_source.is_some() || has_deferred)
+                && plan_may_error_with_ctes(right, ctx.cte_results))
+                || (!has_deferred && !join_specs.iter().any(|other| other.rev_idx < spec.rev_idx))
+            {
+                continue;
+            }
+            let filters = sibling_filters(
+                &rev_nodes,
+                &built_joins,
+                spec,
+                scan_proj_schema.as_ref(),
+                &runtime_filters,
+                ctx,
+            );
+            // When lower `left_k` probes are deferred (`has_deferred`), forbid
+            // `BuiltJoin::ElidedExactRf` on upper pre-built joins so a subsequent volatile
+            // `deferred_materialized` replay cannot bypass scan-enforced filters.
+            let prebuild_table_source = (!has_deferred).then_some(scan_table_source).flatten();
+            let built = build_one_join(
+                rev_nodes[spec.rev_idx],
+                spec,
+                scan_proj_schema.as_ref(),
+                prebuild_table_source,
+                filters,
+                !keep_keys_for_preceding(&rev_nodes, spec.rev_idx),
+                ctx,
+            )?;
+            let is_empty = empty_build_short_circuits_left(
+                rev_nodes[spec.rev_idx],
+                Some(&built),
+                ctx.cte_results,
+            );
+            built_joins[spec.rev_idx] = Some(built);
+            if is_empty {
+                let empty_end = empty_run_end(&rev_nodes, &rev_set_ops, spec.rev_idx + 1);
+                upper_empty_build = Some((spec.rev_idx, empty_end));
+                break;
+            }
+        }
+        if let Some((empty_idx, empty_end)) = upper_empty_build {
+            let empty_profile = match built_joins[empty_idx].take() {
+                Some(
+                    BuiltJoin::Full { right_profile, .. }
+                    | BuiltJoin::ElidedExactRf { right_profile, .. },
+                ) => right_profile,
+                _ => crate::metrics::ExecutionProfileNode {
+                    kind: crate::ProfileOperatorKind::Other,
+                    rf_meta: Default::default(),
+                    operator: "EmptyBuildShortCircuit".into(),
+                    metrics: Default::default(),
+                    children: vec![],
+                },
+            };
+            let empty_schema = rev_nodes[empty_end - 1].schema();
+            let mut empty_source = PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                empty_schema,
+                empty_profile,
+            );
+            if empty_end == rev_nodes.len() {
+                restore_probe_cte_profiles_in_source(
+                    &mut empty_source,
+                    &mut probe_cte_profiles,
+                    &mut restored_cte_profiles,
+                );
+                return Ok((empty_source, vec![]));
+            }
+            rev_nodes.drain(..empty_end);
+            rev_set_ops.drain(..empty_end);
+            built_joins.drain(..empty_end);
+            join_specs.retain(|spec| spec.rev_idx >= empty_end);
+            for spec in &mut join_specs {
+                spec.rev_idx -= empty_end;
+            }
+            shift_boundaries(&mut deferred_boundaries, empty_end);
+            grouped = None;
+            scan_proj_schema = None;
+            scan_table_source = None;
+            pre_materialized_source = Some(empty_source);
+        }
+        // If upper volatile/one-shot builds deferred lower fallible `left_k` probes (or paused
+        // materialized prefix advancement) and turned out non-empty, resume prefix guard
+        // evaluation across the full remaining spine before building lower/higher fallible joins.
+        let max_deferred = deferred_boundaries.last().copied().unwrap_or(0);
+        if has_deferred {
+            let has_lower_prebuilt = built_joins
+                .iter()
+                .take(max_deferred.min(built_joins.len()))
+                .any(Option::is_some);
+            if pre_materialized_source.is_some() || has_lower_prebuilt {
+                let full_limit = rev_nodes.len();
+                if let Some(early) = advance_materialized_prefix_guards(
+                    plan,
+                    &mut pre_materialized_source,
+                    &mut rev_nodes,
+                    &mut rev_set_ops,
+                    Some(&mut built_joins),
+                    Some(&mut join_specs),
+                    full_limit,
+                    false,
+                    &mut probe_cte_profiles,
+                    &mut restored_cte_profiles,
+                    ctx,
+                )? {
+                    return Ok((early, vec![]));
+                }
+                if pre_materialized_source.is_some() {
+                    grouped = None;
+                    scan_proj_schema = None;
+                    scan_table_source = None;
+                }
+            } else {
+                let mut deferred_empty: Option<(usize, crate::metrics::ExecutionProfileNode)> =
+                    None;
+                let mut deferred_materialized: Option<(usize, PipelineSource<'plan>)> = None;
+                for (join_idx, (node, fused)) in rev_nodes.iter().zip(&rev_set_ops).enumerate() {
+                    if join_idx >= max_deferred || fused.is_some() {
+                        continue;
+                    }
+                    let Some(left_k) = left_input_guarding_fallible_right(node, ctx.cte_results)
+                    else {
+                        continue;
+                    };
+                    if !plan_may_error_with_ctes(left_k, ctx.cte_results) {
+                        continue;
+                    }
+                    if plan_is_statically_empty(left_k) {
+                        let profile = crate::metrics::ExecutionProfileNode {
+                            kind: crate::ProfileOperatorKind::Other,
+                            rf_meta: Default::default(),
+                            operator: "EmptyProbeShortCircuit".into(),
+                            metrics: Default::default(),
+                            children: vec![],
+                        };
+                        deferred_empty = Some((join_idx, profile));
+                        break;
+                    }
+                    if runtime_filters.is_empty()
+                        && scan_is_statically_non_empty(left_k, ctx.catalog)
+                    {
+                        continue;
+                    }
+                    if !plan_is_volatile_or_oneshot(left_k) {
+                        let probe_one = PhysicalPlan::Limit {
+                            input: Box::new(left_k.clone()),
+                            skip: 0,
+                            fetch: Some(1),
+                        };
+                        let (mut one_stream, lp) =
+                            crate::engine::execute_node_stream(&probe_one, ctx, &mut None)?;
+                        if !one_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                            deferred_empty = Some((join_idx, lp));
+                            break;
+                        }
+                        collect_probe_cte_profiles(&lp, &mut probe_cte_profiles);
+                        continue;
+                    }
+                    let (mut probe_stream, lp) =
+                        crate::engine::execute_node_stream(left_k, ctx, &mut None)?;
+                    if !probe_stream.has_any_rows(&|| ctx.check_cancelled())? {
+                        deferred_empty = Some((join_idx, lp));
+                        break;
+                    }
+                    deferred_materialized = Some((
+                        join_idx,
+                        PipelineSource::replay(probe_stream, left_k.schema(), lp),
+                    ));
+                    // Do not re-execute a volatile/one-shot prefix for later joins in the same
+                    // spine.
+                    break;
+                }
+                if let Some((join_idx, empty_profile)) = deferred_empty {
+                    let empty_end = empty_run_end(&rev_nodes, &rev_set_ops, join_idx);
+                    let empty_schema = rev_nodes[empty_end - 1].schema();
+                    let mut empty_source = PipelineSource::replay(
+                        crate::spill_buffer::BatchStream::default(),
+                        empty_schema,
+                        empty_profile,
+                    );
+                    if empty_end == rev_nodes.len() {
+                        restore_probe_cte_profiles_in_source(
+                            &mut empty_source,
+                            &mut probe_cte_profiles,
+                            &mut restored_cte_profiles,
+                        );
+                        return Ok((empty_source, vec![]));
+                    }
+                    rev_nodes.drain(..empty_end);
+                    rev_set_ops.drain(..empty_end);
+                    built_joins.drain(..empty_end);
+                    join_specs.retain(|spec| spec.rev_idx >= empty_end);
+                    for spec in &mut join_specs {
+                        spec.rev_idx -= empty_end;
+                    }
+                    grouped = None;
+                    scan_proj_schema = None;
+                    scan_table_source = None;
+                    pre_materialized_source = Some(empty_source);
+                } else if let Some((drain_upto, source)) = deferred_materialized {
+                    if drain_upto > 0 {
+                        rev_nodes.drain(..drain_upto);
+                        rev_set_ops.drain(..drain_upto);
+                        built_joins.drain(..drain_upto);
+                        join_specs.retain(|spec| spec.rev_idx >= drain_upto);
+                        for spec in &mut join_specs {
+                            spec.rev_idx -= drain_upto;
+                        }
+                    }
+                    let full_limit = rev_nodes.len();
+                    let mut prefix_source = Some(source);
+                    if let Some(early) = advance_materialized_prefix_guards(
+                        plan,
+                        &mut prefix_source,
+                        &mut rev_nodes,
+                        &mut rev_set_ops,
+                        Some(&mut built_joins),
+                        Some(&mut join_specs),
+                        full_limit,
+                        false,
+                        &mut probe_cte_profiles,
+                        &mut restored_cte_profiles,
+                        ctx,
+                    )? {
+                        return Ok((early, vec![]));
+                    }
+                    grouped = None;
+                    scan_proj_schema = None;
+                    scan_table_source = None;
+                    pre_materialized_source = prefix_source;
+                }
+            }
+        }
+    }
     let build_morsel_size = ctx.config.morsel_size as u64;
     let mut small_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
     let mut large_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
     for spec in &join_specs {
+        if built_joins[spec.rev_idx].is_some() {
+            continue;
+        }
         let PhysicalPlan::HashJoin { right, .. } = rev_nodes[spec.rev_idx] else {
             unreachable!()
         };
@@ -334,15 +738,6 @@ pub(super) fn decompose_for_sink<'plan>(
             large_joins.push(spec);
         }
     }
-    let keep_keys_for_preceding = |rev_idx: usize| {
-        rev_idx > 0
-            && filter_lineage::preceding_build_key(
-                rev_nodes[rev_idx - 1],
-                rev_nodes[rev_idx],
-                ctx.catalog,
-            )
-            .is_some()
-    };
     if !small_joins.is_empty() {
         let built = run_driver_tasks(
             small_joins.len(),
@@ -351,7 +746,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 let spec = small_joins[j];
                 let filters = sibling_filters(
                     &rev_nodes,
-                    &[],
+                    &built_joins,
                     spec,
                     scan_proj_schema.as_ref(),
                     &runtime_filters,
@@ -363,7 +758,7 @@ pub(super) fn decompose_for_sink<'plan>(
                     scan_proj_schema.as_ref(),
                     scan_table_source,
                     filters,
-                    !keep_keys_for_preceding(spec.rev_idx),
+                    !keep_keys_for_preceding(&rev_nodes, spec.rev_idx),
                     ctx,
                 )
             },
@@ -371,6 +766,13 @@ pub(super) fn decompose_for_sink<'plan>(
         for (spec, join) in small_joins.iter().zip(built) {
             built_joins[spec.rev_idx] = Some(join);
         }
+    }
+    if preserved_build.is_none()
+        && let Some(empty_hi) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
+            empty_build_short_circuits_left(node, built_joins[rev_idx].as_ref(), ctx.cte_results)
+        })
+    {
+        large_joins.retain(|spec| spec.rev_idx > empty_hi);
     }
 
     // Large multi-morsel builds saturate the persistent global pool internally without nesting.
@@ -392,7 +794,7 @@ pub(super) fn decompose_for_sink<'plan>(
             scan_proj_schema.as_ref(),
             scan_table_source,
             filters,
-            !keep_keys_for_preceding(spec.rev_idx),
+            !keep_keys_for_preceding(&rev_nodes, spec.rev_idx),
             ctx,
         )
     };
@@ -465,7 +867,7 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
 
-    assemble_pipeline(
+    let (mut source, mut steps) = assemble_pipeline(
         PipelineSpine {
             leaf: plan,
             sorted_join,
@@ -481,7 +883,283 @@ pub(super) fn decompose_for_sink<'plan>(
         rank,
         table_sink,
         ctx,
-    )
+    )?;
+    if !probe_cte_profiles.is_empty() {
+        restore_probe_cte_profiles_in_source(
+            &mut source,
+            &mut probe_cte_profiles,
+            &mut restored_cte_profiles,
+        );
+        for step in &mut steps {
+            restore_probe_cte_profiles_in_step(
+                step,
+                &mut probe_cte_profiles,
+                &mut restored_cte_profiles,
+            );
+        }
+    }
+    Ok((source, steps))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Prefix guard advancement updates decomposed spine vectors and optional deferred build indices in lockstep."
+)]
+fn advance_materialized_prefix_guards<'plan>(
+    leaf: &'plan PhysicalPlan,
+    source: &mut Option<PipelineSource<'plan>>,
+    rev_nodes: &mut Vec<&'plan PhysicalPlan>,
+    rev_set_ops: &mut Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+    mut built_joins: Option<&mut Vec<Option<BuiltJoin>>>,
+    mut join_specs: Option<&mut Vec<filter_lineage::JoinFilterSpec>>,
+    mut limit: usize,
+    defer_fallible_prefix: bool,
+    probe_cte_profiles: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+    restored_cte_profiles: &mut std::collections::HashSet<u64>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<Option<PipelineSource<'plan>>, ExecError> {
+    loop {
+        let bound = limit.min(rev_nodes.len());
+        let start_idx = usize::from(source.is_some());
+        let next_j = (start_idx..bound).find(|&j| {
+            if rev_set_ops[j].is_some() {
+                return false;
+            }
+            let Some(left_k) = left_input_guarding_fallible_right(rev_nodes[j], ctx.cte_results)
+            else {
+                return false;
+            };
+            !(defer_fallible_prefix && plan_may_error_with_ctes(left_k, ctx.cte_results))
+        });
+        let Some(next_j) = next_j else {
+            return Ok(None);
+        };
+        let prefix_nodes: Vec<&'plan PhysicalPlan> = rev_nodes.drain(..next_j).collect();
+        let prefix_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> =
+            rev_set_ops.drain(..next_j).collect();
+        let mut prefix_joins: Vec<Option<BuiltJoin>> = match built_joins.as_deref_mut() {
+            Some(joins) => joins.drain(..next_j).collect(),
+            None => (0..next_j).map(|_| None).collect(),
+        };
+        if let Some(specs) = join_specs.as_deref_mut() {
+            specs.retain(|spec| spec.rev_idx >= next_j);
+            for spec in specs.iter_mut() {
+                spec.rev_idx -= next_j;
+            }
+        }
+        limit = limit.saturating_sub(next_j);
+        for k in 0..next_j {
+            if prefix_set_ops[k].is_none()
+                && prefix_joins[k].is_none()
+                && matches!(prefix_nodes[k], PhysicalPlan::HashJoin { .. })
+            {
+                let spec = filter_lineage::JoinFilterSpec {
+                    grouped: false,
+                    rev_idx: k,
+                    keys: Vec::new(),
+                    build_only: Vec::new(),
+                    residual_bounds: Vec::new(),
+                };
+                prefix_joins[k] = Some(build_one_join(
+                    prefix_nodes[k],
+                    &spec,
+                    None,
+                    None,
+                    Vec::new(),
+                    true,
+                    ctx,
+                )?);
+            }
+        }
+        let prefix_schema = if next_j == 0 {
+            leaf.schema()
+        } else {
+            prefix_nodes[next_j - 1].schema()
+        };
+        let cur_source = source.take();
+        let (prefix_source, prefix_steps) = assemble_pipeline(
+            PipelineSpine {
+                leaf,
+                sorted_join: None,
+                preserved_build: None,
+                materialized: cur_source,
+                grouped: None,
+                nodes: prefix_nodes,
+                set_ops: prefix_set_ops,
+                joins: prefix_joins,
+                preceding_rf_used: vec![false; next_j],
+            },
+            Vec::new(),
+            None,
+            false,
+            ctx,
+        )?;
+        let run = super::stage::run_decomposed_pipeline_in_stage(
+            prefix_source,
+            prefix_steps,
+            false,
+            super::PipelineSinkKind::SpillBoundary,
+            ctx,
+        )?;
+        let crate::engine::steps::GlobalSinkResult::Batches(mut batches) = run.sink_result else {
+            unreachable!()
+        };
+        if !batches.has_any_rows(&|| ctx.check_cancelled())? {
+            let empty_end = empty_run_end(rev_nodes, rev_set_ops, 0);
+            let empty_schema = rev_nodes[empty_end - 1].schema();
+            let mut empty_source = PipelineSource::replay(
+                crate::spill_buffer::BatchStream::default(),
+                empty_schema,
+                run.profile,
+            );
+            if empty_end == rev_nodes.len() {
+                restore_probe_cte_profiles_in_source(
+                    &mut empty_source,
+                    probe_cte_profiles,
+                    restored_cte_profiles,
+                );
+                return Ok(Some(empty_source));
+            }
+            rev_nodes.drain(..empty_end);
+            rev_set_ops.drain(..empty_end);
+            if let Some(joins) = built_joins.as_deref_mut() {
+                joins.drain(..empty_end);
+            }
+            if let Some(specs) = join_specs.as_deref_mut() {
+                specs.retain(|spec| spec.rev_idx >= empty_end);
+                for spec in specs.iter_mut() {
+                    spec.rev_idx -= empty_end;
+                }
+            }
+            limit = limit.saturating_sub(empty_end);
+            *source = Some(empty_source);
+            continue;
+        }
+        *source = Some(PipelineSource::replay(batches, prefix_schema, run.profile));
+    }
+}
+
+fn collect_probe_cte_profiles(
+    node: &crate::metrics::ExecutionProfileNode,
+    out: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+) {
+    if let crate::ProfileOperatorKind::MaterializeCte { id: Some(id) } = node.kind {
+        out.entry(id).or_insert_with(|| node.clone());
+    }
+    for child in &node.children {
+        collect_probe_cte_profiles(child, out);
+    }
+}
+
+fn dedup_restored_cte_profiles(
+    node: &mut crate::metrics::ExecutionProfileNode,
+    captured: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+    restored: &mut std::collections::HashSet<u64>,
+) {
+    if let crate::ProfileOperatorKind::MaterializeCte { id: Some(id) } = node.kind {
+        captured.remove(&id);
+        if !restored.insert(id) {
+            *node = crate::metrics::ExecutionProfileNode {
+                kind: crate::ProfileOperatorKind::CteScan { id: Some(id) },
+                rf_meta: Default::default(),
+                operator: format!("CteScan({id})"),
+                metrics: Default::default(),
+                children: Vec::new(),
+            };
+            return;
+        }
+    }
+    for child in &mut node.children {
+        dedup_restored_cte_profiles(child, captured, restored);
+    }
+}
+
+fn restore_probe_cte_profiles_in_node(
+    node: &mut crate::metrics::ExecutionProfileNode,
+    captured: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+    restored: &mut std::collections::HashSet<u64>,
+) {
+    if captured.is_empty() {
+        return;
+    }
+    if let crate::ProfileOperatorKind::CteScan { id: Some(id) } = node.kind
+        && let Some(mut mat) = captured.remove(&id)
+    {
+        if restored.insert(id) {
+            for child in &mut mat.children {
+                dedup_restored_cte_profiles(child, captured, restored);
+            }
+            *node = mat;
+        }
+        return;
+    }
+    for child in &mut node.children {
+        restore_probe_cte_profiles_in_node(child, captured, restored);
+    }
+}
+
+fn restore_probe_cte_profiles_in_source(
+    source: &mut PipelineSource<'_>,
+    captured: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+    restored: &mut std::collections::HashSet<u64>,
+) {
+    if captured.is_empty() {
+        return;
+    }
+    match source {
+        PipelineSource::Materialized {
+            profile_kind,
+            rf_meta,
+            name,
+            preserved_metrics,
+            children_profiles,
+            ..
+        } => {
+            if let crate::ProfileOperatorKind::CteScan { id: Some(id) } = *profile_kind
+                && let Some(mut mat) = captured.remove(&id)
+            {
+                if restored.insert(id) {
+                    for child in &mut mat.children {
+                        dedup_restored_cte_profiles(child, captured, restored);
+                    }
+                    *profile_kind = mat.kind;
+                    *rf_meta = mat.rf_meta;
+                    *name = mat.operator;
+                    *preserved_metrics = Some(Box::new(mat.metrics));
+                    *children_profiles = mat.children;
+                }
+                return;
+            }
+            for child in children_profiles {
+                restore_probe_cte_profiles_in_node(child, captured, restored);
+            }
+        }
+        PipelineSource::Grace { profile, .. } => {
+            restore_probe_cte_profiles_in_node(profile, captured, restored);
+        }
+        PipelineSource::Table { .. }
+        | PipelineSource::ExchangeStream { .. }
+        | PipelineSource::Union(..) => {}
+    }
+}
+
+fn restore_probe_cte_profiles_in_step(
+    step: &mut StreamStep,
+    captured: &mut std::collections::HashMap<u64, crate::metrics::ExecutionProfileNode>,
+    restored: &mut std::collections::HashSet<u64>,
+) {
+    if captured.is_empty() {
+        return;
+    }
+    match step {
+        StreamStep::HashJoinProbe { right_profile, .. } => {
+            restore_probe_cte_profiles_in_node(right_profile, captured, restored);
+        }
+        StreamStep::ElidedJoinProject { right_profile, .. } => {
+            restore_probe_cte_profiles_in_node(right_profile, captured, restored);
+        }
+        _ => {}
+    }
 }
 
 /// A decomposed probe spine, leaf first, with every join build completed.
@@ -506,6 +1184,7 @@ struct PipelineSpine<'plan> {
 /// A build may have drained a one-shot input such as an exchange, which has no rows left
 /// for a second read. Completed builds are therefore probed as they are. Only a build above
 /// a spilled join, and only one whose input can be read again, is dropped and rebuilt.
+#[stacksafe::stacksafe]
 fn assemble_pipeline<'plan>(
     mut spine: PipelineSpine<'plan>,
     mut runtime_filters: Vec<RuntimeFilter>,
@@ -624,33 +1303,7 @@ fn assemble_pipeline<'plan>(
     // intact.
     if preserved_build.is_none()
         && let Some(empty_build_idx) = rev_nodes.iter().enumerate().rposition(|(rev_idx, node)| {
-            let PhysicalPlan::HashJoin {
-                left,
-                join_type,
-                on,
-                filter,
-                ..
-            } = node
-            else {
-                return false;
-            };
-            let keyless_infallible_skip = on.is_empty()
-                && filter.is_none()
-                && empty_right_means_empty_output(*join_type)
-                && !plan_may_error(left)
-                && !plan_is_volatile_or_oneshot(left);
-            if !keyless_infallible_skip
-                && !join_empty_side_needs_error_guard(*join_type, JoinEmptySide::Right, left)
-            {
-                return false;
-            }
-            match built_joins[rev_idx].as_ref() {
-                Some(BuiltJoin::Full { table, .. }) => table.is_build_empty(),
-                Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
-                    matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty)
-                }
-                _ => false,
-            }
+            empty_build_short_circuits_left(node, built_joins[rev_idx].as_ref(), ctx.cte_results)
         })
     {
         let empty_profile = match built_joins[empty_build_idx].take() {
@@ -744,8 +1397,13 @@ fn assemble_pipeline<'plan>(
         clear_ordered_limit_after_unordered_join(&mut steps);
         return Ok((source, steps));
     }
-    // A table sink consumes the sort exactly once, including through projections.
-    if table_sink && matches!(plan, PhysicalPlan::Sort { .. }) && runtime_filters.is_empty() {
+    // A table sink consumes the sort exactly once, including through projections, provided no
+    // earlier guard already materialized a filtered prefix over the spine.
+    if table_sink
+        && pre_materialized_source.is_none()
+        && matches!(plan, PhysicalPlan::Sort { .. })
+        && runtime_filters.is_empty()
+    {
         let root = crate::engine::RootBatches::open(plan, ctx, &mut None)?;
         let profile = root.profile;
         let source = if let Some(metrics) = root.sort_metrics {
@@ -794,7 +1452,7 @@ fn assemble_pipeline<'plan>(
 /// Side of a join whose emptiness is tested to decide whether the opposite (potentially
 /// fallible) side can be skipped without evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::engine) enum JoinEmptySide {
+pub(crate) enum JoinEmptySide {
     Left,
     Right,
 }
@@ -849,7 +1507,10 @@ fn empty_run_end(
 }
 
 /// Left input whose emptiness must be checked before the node's fallible right input may run.
-fn left_input_guarding_fallible_right(node: &PhysicalPlan) -> Option<&PhysicalPlan> {
+fn left_input_guarding_fallible_right<'a>(
+    node: &'a PhysicalPlan,
+    ctes: Option<&crate::engine::CteResults>,
+) -> Option<&'a PhysicalPlan> {
     let (left, right, join_type) = match node {
         PhysicalPlan::HashJoin {
             left,
@@ -863,31 +1524,230 @@ fn left_input_guarding_fallible_right(node: &PhysicalPlan) -> Option<&PhysicalPl
         }
         _ => return None,
     };
-    join_empty_side_needs_error_guard(join_type, JoinEmptySide::Left, right).then_some(left)
+    join_empty_side_needs_error_guard_with_ctes(join_type, JoinEmptySide::Left, right, ctes)
+        .then_some(left)
+}
+
+/// Returns `true` when `built` is empty for `node` and that empty right side must short-circuit
+/// `left` (either because `left` is fallible without a 3VL permission CTE, or because `node` is a
+/// keyless join over a pure infallible `left`).
+fn empty_build_short_circuits_left(
+    node: &PhysicalPlan,
+    built: Option<&BuiltJoin>,
+    ctes: Option<&crate::engine::CteResults>,
+) -> bool {
+    let PhysicalPlan::HashJoin {
+        left,
+        join_type,
+        on,
+        filter,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let keyless_infallible_skip = on.is_empty()
+        && filter.is_none()
+        && empty_right_means_empty_output(*join_type)
+        && !plan_may_error_with_ctes(left, ctes)
+        && !plan_is_volatile_or_oneshot(left);
+    if !keyless_infallible_skip
+        && !join_empty_side_needs_error_guard_with_ctes(
+            *join_type,
+            JoinEmptySide::Right,
+            left,
+            ctes,
+        )
+    {
+        return false;
+    }
+    match built {
+        Some(BuiltJoin::Full { table, .. }) => table.is_build_empty(),
+        Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
+            matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty)
+        }
+        _ => false,
+    }
 }
 
 /// Centralized SSOT predicate: returns `true` when an empty `empty_side` guarantees 0 output
-/// rows, `skipped_plan` may raise an execution error, AND the optimizer has not already
-/// attached a 3VL permission `CteRef` guard inside `skipped_plan` (in which case that CTE
-/// decides `EMPTY/FALSE` vs `UNKNOWN` semantics). Infallible opposite sides keep normal
-/// execution to preserve profile trees.
+/// rows, `skipped_plan` may raise an execution error, AND `skipped_plan` does not carry an
+/// optimizer-attached 3VL permission `CteRef` guard (which decides `EMPTY/FALSE` vs `UNKNOWN`
+/// semantics). A `JoinReductions`-hoisted `Single(one_row, sub)` has no permission guard on its
+/// left input and must still short-circuit even if `sub` references a user or outer CTE.
+/// Infallible opposite sides keep normal execution to preserve profile trees.
 #[inline]
-pub(in crate::engine) fn join_empty_side_needs_error_guard(
+pub(crate) fn join_empty_side_needs_error_guard(
     join_type: JoinType,
     empty_side: JoinEmptySide,
     skipped_plan: &PhysicalPlan,
 ) -> bool {
+    join_empty_side_needs_error_guard_with_ctes(join_type, empty_side, skipped_plan, None)
+}
+
+pub(crate) enum ResolvedCteGuard {
+    Plan(std::sync::Arc<PhysicalPlan>),
+    Known(bool),
+}
+
+#[inline]
+pub(crate) fn join_empty_side_needs_error_guard_for_fallible_with<F, M>(
+    join_type: JoinType,
+    empty_side: JoinEmptySide,
+    skipped_plan: &PhysicalPlan,
+    may_error: bool,
+    resolve_cte: &F,
+    plan_may_error_fn: &M,
+) -> bool
+where
+    F: Fn(u64) -> Option<ResolvedCteGuard>,
+    M: Fn(&PhysicalPlan) -> bool,
+{
     let guarantees_empty = match empty_side {
         JoinEmptySide::Left => empty_left_means_empty_output(join_type),
         JoinEmptySide::Right => empty_right_means_empty_output(join_type),
     };
-    guarantees_empty && plan_may_error(skipped_plan) && !plan_contains_cte_ref(skipped_plan)
+    let allow_infallible_sibling = matches!(join_type, JoinType::Inner | JoinType::Cross);
+    guarantees_empty
+        && may_error
+        && (is_hoisted_one_row_single(skipped_plan)
+            || !plan_has_external_permission_cte_guard_with(
+                skipped_plan,
+                allow_infallible_sibling,
+                resolve_cte,
+                plan_may_error_fn,
+            ))
+}
+
+#[inline]
+fn join_empty_side_needs_error_guard_with_ctes(
+    join_type: JoinType,
+    empty_side: JoinEmptySide,
+    skipped_plan: &PhysicalPlan,
+    ctes: Option<&crate::engine::CteResults>,
+) -> bool {
+    let resolve_cte = |id: u64| {
+        let def = ctes.and_then(|c| c.defs.lock().get(&id).cloned());
+        def.map(ResolvedCteGuard::Plan)
+    };
+    let may_error_fn = |p: &PhysicalPlan| plan_may_error_with_ctes(p, ctes);
+    join_empty_side_needs_error_guard_for_fallible_with(
+        join_type,
+        empty_side,
+        skipped_plan,
+        may_error_fn(skipped_plan),
+        &resolve_cte,
+        &may_error_fn,
+    )
+}
+
+fn plan_may_error_with_ctes(plan: &PhysicalPlan, ctes: Option<&crate::engine::CteResults>) -> bool {
+    fn check(
+        plan: &PhysicalPlan,
+        ctes: Option<&crate::engine::CteResults>,
+        visited: &mut std::collections::HashSet<u64>,
+    ) -> bool {
+        if plan_may_error(plan) {
+            return true;
+        }
+        let Some(ctes) = ctes else {
+            return false;
+        };
+        let mut found = false;
+        plan.visit(&mut |node| {
+            if found {
+                return;
+            }
+            if let PhysicalPlan::CteRef { id, .. } = node
+                && visited.insert(*id)
+            {
+                let def = ctes.defs.lock().get(id).cloned();
+                if let Some(def) = def
+                    && check(&def, Some(ctes), visited)
+                {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+    check(plan, ctes, &mut std::collections::HashSet::new())
+}
+
+/// Returns `true` when `plan` (peeling transparent `Project`/`Limit`/`Exchange` wrappers) is a
+/// `JoinReductions`-hoisted scalar join `Single(one_row, sub)`. Unlike a 3VL permission-guarded
+/// `Single(CteRef(perm), ...)`, its left input is a literal one-row source with no independent
+/// permission semantics, so an empty opposite join side must always short-circuit it.
+pub(crate) fn is_hoisted_one_row_single(mut plan: &PhysicalPlan) -> bool {
+    fn peel_transparent(mut node: &PhysicalPlan) -> &PhysicalPlan {
+        loop {
+            match node {
+                PhysicalPlan::Project { input, .. }
+                | PhysicalPlan::Limit { input, .. }
+                | PhysicalPlan::Exchange { input, .. } => node = input,
+                _ => return node,
+            }
+        }
+    }
+    plan = peel_transparent(plan);
+    let PhysicalPlan::HashJoin {
+        join_type: JoinType::Single,
+        left,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    matches!(
+        peel_transparent(left),
+        PhysicalPlan::EmptyRelation {
+            produce_one_row: true,
+            ..
+        }
+    ) || matches!(
+        peel_transparent(left),
+        PhysicalPlan::Values { rows, .. } if rows.len() == 1
+    )
+}
+
+/// Returns `true` when `plan` contains an optimizer-attached 3VL permission guard referencing a
+/// `CteRef` defined outside `plan` (either on the left input of a `JoinType::Single`, on the
+/// right/left input of a keyless `LeftSemi`/`RightSemi`, or as a direct `__subquery_*` Boolean
+/// guard on a keyless `Cross`/`Inner` join).
+///
+/// Ordinary user `WITH ... AS MATERIALIZED` CTEs and local `WithCtes` blocks nested inside
+/// `plan` return `false`, so an empty outer join side still short-circuits them cleanly.
+pub(crate) fn plan_has_external_permission_cte_guard_with<F, M>(
+    plan: &PhysicalPlan,
+    allow_infallible_sibling: bool,
+    resolve_cte: &F,
+    plan_may_error_fn: &M,
+) -> bool
+where
+    F: Fn(u64) -> Option<ResolvedCteGuard>,
+    M: Fn(&PhysicalPlan) -> bool,
+{
+    let mut local_ctes = std::collections::HashSet::new();
+    let mut visited_ctes = std::collections::HashSet::new();
+    plan_has_external_permission_cte_guard_inner(
+        plan,
+        allow_infallible_sibling,
+        &mut local_ctes,
+        &mut visited_ctes,
+        resolve_cte,
+        plan_may_error_fn,
+    )
 }
 
 #[stacksafe::stacksafe]
-fn plan_contains_cte_ref(plan: &PhysicalPlan) -> bool {
+fn plan_has_external_permission_cte_ref(
+    plan: &PhysicalPlan,
+    local_ctes: &mut std::collections::HashSet<u64>,
+) -> bool {
     match plan {
-        PhysicalPlan::CteRef { .. } => true,
+        PhysicalPlan::CteRef { id, .. } => {
+            !local_ctes.contains(id) && goose_ir::is_permission_cte_id(*id)
+        }
         PhysicalPlan::Scan { .. }
         | PhysicalPlan::Values { .. }
         | PhysicalPlan::EmptyRelation { .. }
@@ -904,16 +1764,303 @@ fn plan_contains_cte_ref(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Window { input, .. }
         | PhysicalPlan::Exchange { input, .. }
         | PhysicalPlan::OrderedProducer { input }
-        | PhysicalPlan::Sink { input, .. } => plan_contains_cte_ref(input),
-        PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
-            plan_contains_cte_ref(left) || plan_contains_cte_ref(right)
+        | PhysicalPlan::Sink { input, .. } => {
+            plan_has_external_permission_cte_ref(input, local_ctes)
         }
-        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(plan_contains_cte_ref),
+        PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
+            plan_has_external_permission_cte_ref(left, local_ctes)
+                || plan_has_external_permission_cte_ref(right, local_ctes)
+        }
+        PhysicalPlan::Union { inputs, .. } => inputs
+            .iter()
+            .any(|input| plan_has_external_permission_cte_ref(input, local_ctes)),
         PhysicalPlan::WithCtes { ctes, body } => {
-            ctes.iter().any(|c| plan_contains_cte_ref(&c.plan)) || plan_contains_cte_ref(body)
+            let mut added = Vec::with_capacity(ctes.len());
+            let mut found = false;
+            for cte in ctes {
+                if plan_has_external_permission_cte_ref(&cte.plan, local_ctes) {
+                    found = true;
+                    break;
+                }
+                if local_ctes.insert(cte.id) {
+                    added.push(cte.id);
+                }
+            }
+            if !found {
+                found = plan_has_external_permission_cte_ref(body, local_ctes);
+            }
+            for id in added {
+                local_ctes.remove(&id);
+            }
+            found
         }
         PhysicalPlan::RecursiveUnion { base, step, .. } => {
-            plan_contains_cte_ref(base) || plan_contains_cte_ref(step)
+            plan_has_external_permission_cte_ref(base, local_ctes)
+                || plan_has_external_permission_cte_ref(step, local_ctes)
+        }
+    }
+}
+
+#[stacksafe::stacksafe]
+fn plan_has_external_permission_cte_guard_inner<F, M>(
+    plan: &PhysicalPlan,
+    allow_infallible_sibling: bool,
+    local_ctes: &mut std::collections::HashSet<u64>,
+    visited_ctes: &mut std::collections::HashSet<u64>,
+    resolve_cte: &F,
+    plan_may_error_fn: &M,
+) -> bool
+where
+    F: Fn(u64) -> Option<ResolvedCteGuard>,
+    M: Fn(&PhysicalPlan) -> bool,
+{
+    match plan {
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            filter,
+            ..
+        } => {
+            // Form 1: top-level keyless `Single(P, sub)` permission-guarded scalar subquery
+            // emitted by `guard_tree`, carrying explicit `PERMISSION_CTE_ID_BIT` provenance.
+            if *join_type == JoinType::Single
+                && on.is_empty()
+                && filter.is_none()
+                && !plan_may_error(left)
+                && plan_has_external_permission_cte_ref(left, local_ctes)
+            {
+                return true;
+            }
+            // Form 2: top-level keyless `LeftSemi(sub, P)` (or planner-flipped `RightSemi(P, sub)`)
+            // permission-guarded leaf/subquery emitted by `guard_tree`.
+            if on.is_empty()
+                && filter.is_none()
+                && ((*join_type == JoinType::LeftSemi
+                    && !plan_may_error(right)
+                    && plan_has_external_permission_cte_ref(right, local_ctes))
+                    || (*join_type == JoinType::RightSemi
+                        && !plan_may_error(left)
+                        && plan_has_external_permission_cte_ref(left, local_ctes)))
+            {
+                return true;
+            }
+            // Form 2b: `guard_evaluation_with_permission` wraps fallible filters inside `EXISTS` /
+            // `NOT EXISTS` / `IN` with keyless `Cross(input, CteRef(P))` (which `FilterIntoJoin`
+            // may fold into keyless `Inner { on: [], filter: Some(...) }`), where `P` carries
+            // explicit `PERMISSION_CTE_ID_BIT` provenance.
+            let is_direct_external_perm_cte = |mut node: &PhysicalPlan| {
+                if plan_may_error(node) {
+                    return false;
+                }
+                loop {
+                    match node {
+                        PhysicalPlan::Project { input, .. }
+                        | PhysicalPlan::Limit { input, .. }
+                        | PhysicalPlan::Exchange { input, .. }
+                        | PhysicalPlan::OrderedProducer { input } => node = input,
+                        PhysicalPlan::CteRef { id, .. } => {
+                            return !local_ctes.contains(id) && goose_ir::is_permission_cte_id(*id);
+                        }
+                        _ => return false,
+                    }
+                }
+            };
+            if matches!(join_type, JoinType::Cross | JoinType::Inner)
+                && on.is_empty()
+                && (is_direct_external_perm_cte(left) || is_direct_external_perm_cte(right))
+            {
+                return true;
+            }
+            // Form 3:
+            // - Only when the enclosing join is `Inner | Cross` (`allow_infallible_sibling`) and
+            //   this join is an infallible `Inner | Cross | Semi | Anti` join (e.g. `join_reorder`
+            //   placed an infallible base table beside a permission-guarded `Single(P, sub)` or
+            //   pushed a permission-guarded `IN`/`EXISTS` `LeftSemi`/`LeftAnti` onto an infallible
+            //   table within the same outer `WHERE` conjunction) may an infallible sibling skip the
+            //   permission check.
+            // - For every other join (including `LeftMark`/`Single` or a join with fallible
+            //   predicates, or when nested under an outer semi/anti join), BOTH sides must be
+            //   permission-guarded so nested 2-table `IN` / `EXISTS` subqueries remain
+            //   short-circuited by an empty outer input.
+            let ls = left.schema();
+            let rs = right.schema();
+            let combined = ls.merge(&rs);
+            let join_itself_may_error = *join_type == JoinType::Single
+                || on.iter().any(|(l, r)| {
+                    !goose_function::expr_is_infallible(l, Some(&ls))
+                        || !goose_function::expr_is_infallible(r, Some(&rs))
+                })
+                || filter
+                    .as_ref()
+                    .is_some_and(|expr| !goose_function::expr_is_infallible(expr, Some(&combined)));
+            let can_exempt_infallible = allow_infallible_sibling
+                && matches!(
+                    join_type,
+                    JoinType::Inner
+                        | JoinType::Cross
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightSemi
+                )
+                && !join_itself_may_error;
+            if !can_exempt_infallible {
+                plan_has_external_permission_cte_guard_inner(
+                    left,
+                    false,
+                    local_ctes,
+                    visited_ctes,
+                    resolve_cte,
+                    plan_may_error_fn,
+                ) && plan_has_external_permission_cte_guard_inner(
+                    right,
+                    false,
+                    local_ctes,
+                    visited_ctes,
+                    resolve_cte,
+                    plan_may_error_fn,
+                )
+            } else {
+                let left_fallible = plan_may_error_fn(left);
+                let right_fallible = plan_may_error_fn(right);
+                (left_fallible || right_fallible)
+                    && (!left_fallible
+                        || plan_has_external_permission_cte_guard_inner(
+                            left,
+                            true,
+                            local_ctes,
+                            visited_ctes,
+                            resolve_cte,
+                            plan_may_error_fn,
+                        ))
+                    && (!right_fallible
+                        || plan_has_external_permission_cte_guard_inner(
+                            right,
+                            true,
+                            local_ctes,
+                            visited_ctes,
+                            resolve_cte,
+                            plan_may_error_fn,
+                        ))
+            }
+        }
+        PhysicalPlan::AsofJoin { left, right, .. } => {
+            plan_has_external_permission_cte_guard_inner(
+                left,
+                false,
+                local_ctes,
+                visited_ctes,
+                resolve_cte,
+                plan_may_error_fn,
+            ) && plan_has_external_permission_cte_guard_inner(
+                right,
+                false,
+                local_ctes,
+                visited_ctes,
+                resolve_cte,
+                plan_may_error_fn,
+            )
+        }
+        PhysicalPlan::CteRef { id, .. } => {
+            if local_ctes.contains(id) || !visited_ctes.insert(*id) {
+                return false;
+            }
+            let result = match resolve_cte(*id) {
+                Some(ResolvedCteGuard::Known(val)) => val,
+                Some(ResolvedCteGuard::Plan(def)) => plan_has_external_permission_cte_guard_inner(
+                    &def,
+                    false,
+                    local_ctes,
+                    visited_ctes,
+                    resolve_cte,
+                    plan_may_error_fn,
+                ),
+                None => false,
+            };
+            visited_ctes.remove(id);
+            result
+        }
+        PhysicalPlan::Scan { .. }
+        | PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. }
+        | PhysicalPlan::ExchangeSource { .. } => false,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Exchange { input, .. }
+        | PhysicalPlan::OrderedProducer { input }
+        | PhysicalPlan::Sink { input, .. } => plan_has_external_permission_cte_guard_inner(
+            input,
+            allow_infallible_sibling,
+            local_ctes,
+            visited_ctes,
+            resolve_cte,
+            plan_may_error_fn,
+        ),
+        PhysicalPlan::HashAgg { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::TopN { input, .. }
+        | PhysicalPlan::Expand { input, .. }
+        | PhysicalPlan::Unnest { input, .. }
+        | PhysicalPlan::Window { input, .. } => plan_has_external_permission_cte_guard_inner(
+            input,
+            false,
+            local_ctes,
+            visited_ctes,
+            resolve_cte,
+            plan_may_error_fn,
+        ),
+        PhysicalPlan::Union { inputs, .. } => {
+            !inputs.is_empty()
+                && inputs.iter().all(|input| {
+                    plan_has_external_permission_cte_guard_inner(
+                        input,
+                        false,
+                        local_ctes,
+                        visited_ctes,
+                        resolve_cte,
+                        plan_may_error_fn,
+                    )
+                })
+        }
+        PhysicalPlan::WithCtes { ctes, body } => {
+            let mut added = Vec::with_capacity(ctes.len());
+            for cte in ctes {
+                if local_ctes.insert(cte.id) {
+                    added.push(cte.id);
+                }
+            }
+            let found = plan_has_external_permission_cte_guard_inner(
+                body,
+                allow_infallible_sibling,
+                local_ctes,
+                visited_ctes,
+                resolve_cte,
+                plan_may_error_fn,
+            );
+            for id in added {
+                local_ctes.remove(&id);
+            }
+            found
+        }
+        PhysicalPlan::RecursiveUnion { base, step, .. } => {
+            plan_has_external_permission_cte_guard_inner(
+                base,
+                false,
+                local_ctes,
+                visited_ctes,
+                resolve_cte,
+                plan_may_error_fn,
+            ) && plan_has_external_permission_cte_guard_inner(
+                step,
+                false,
+                local_ctes,
+                visited_ctes,
+                resolve_cte,
+                plan_may_error_fn,
+            )
         }
     }
 }
@@ -926,7 +2073,12 @@ pub(in crate::engine) fn should_short_circuit_empty_join_side(
     checked_stream: &mut crate::spill_buffer::BatchStream,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
-    if !join_empty_side_needs_error_guard(join_type, empty_side, skipped_plan) {
+    if !join_empty_side_needs_error_guard_with_ctes(
+        join_type,
+        empty_side,
+        skipped_plan,
+        ctx.cte_results,
+    ) {
         return Ok(false);
     }
     Ok(!checked_stream.has_any_rows(&|| ctx.check_cancelled())?)

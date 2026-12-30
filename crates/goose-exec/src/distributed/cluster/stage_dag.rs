@@ -321,6 +321,8 @@ pub struct StageDag {
     pub scan_edges: HashMap<usize, Vec<(usize, u32, usize, FilterKind)>>,
     pub composite_scan_edges: HashMap<usize, Vec<CompositeScanEdgeEntry>>,
     pub active_gate: Option<usize>,
+    pub needs_topo_sort: bool,
+    pub pending_shared_exchanges: Vec<u64>,
 }
 
 pub enum Definition {
@@ -328,7 +330,14 @@ pub enum Definition {
     Resolving,
 
     Local,
-    Shared(usize, PhysicalPlan),
+    Shared {
+        stage: usize,
+        source: PhysicalPlan,
+        fallible_plan: Option<Box<PhysicalPlan>>,
+        may_error: bool,
+        has_permission_guard: bool,
+        is_broadcast: bool,
+    },
 }
 
 /// Checks whether replicating a completed hash exchange to all workers is

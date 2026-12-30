@@ -504,12 +504,7 @@ impl Expr {
     /// Whether this bound expression can safely be evaluated on additional rows.
     /// Only expressions known to succeed for every value of their input types qualify.
     pub fn is_infallible(&self) -> bool {
-        self.is_infallible_with(
-            None,
-            true,
-            &|f| matches!(f, ScalarFunc::ExtractEpoch | ScalarFunc::TryStrptime),
-            None,
-        )
+        self.is_infallible_with(None, true, &ScalarFunc::is_total, None)
     }
 
     /// Proves totality of a bound expression. The input schema supplies column types when

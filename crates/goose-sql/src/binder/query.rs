@@ -849,7 +849,7 @@ fn eval_usize_expr(binder: &SqlBinder<'_>, expr: &SqlExpr) -> exn::Result<usize,
     .map_err(|err| SqlError::at_span(err, expr.span))
 }
 
-fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
+pub(super) fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
     loop {
         match &expr.kind {
             ExprKind::Value(_) => return true,

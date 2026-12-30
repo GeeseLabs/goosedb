@@ -508,6 +508,15 @@ pub(super) fn build_snapshot_artifacts(
     Ok((state.metadata, result))
 }
 
+// Iceberg bounds distinguish signed zeros. NaNs are tracked separately.
+fn partition_cmp(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
+    match (a, b) {
+        (ScalarValue::Float32(x), ScalarValue::Float32(y)) => x.total_cmp(y),
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.total_cmp(y),
+        _ => a.cmp(b),
+    }
+}
+
 pub fn compute_partition_summaries(
     schema: &IcebergSchema,
     part_spec: Option<&PartitionSpec>,
@@ -540,10 +549,16 @@ pub fn compute_partition_summaries(
                 contains_nan = true;
                 continue;
             }
-            if min_v.as_ref().is_none_or(|min| value < *min) {
+            if min_v
+                .as_ref()
+                .is_none_or(|min| partition_cmp(&value, min).is_lt())
+            {
                 min_v = Some(value.clone());
             }
-            if max_v.as_ref().is_none_or(|max| value > *max) {
+            if max_v
+                .as_ref()
+                .is_none_or(|max| partition_cmp(&value, max).is_gt())
+            {
                 max_v = Some(value);
             }
         }

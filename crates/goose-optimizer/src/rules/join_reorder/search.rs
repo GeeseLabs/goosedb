@@ -220,8 +220,13 @@ fn region_candidate(
             if [(left_leaf, &left_expr), (right_leaf, &right_expr)]
                 .into_iter()
                 .any(|(owner, e)| {
-                    !e.is_infallible()
-                        && !expr_supports_numeric_bound(e, &leaf_refs[owner].schema_ref(), false)
+                    !e.is_deterministic_scalar()
+                        || (!e.is_infallible()
+                            && !expr_supports_numeric_bound(
+                                e,
+                                &leaf_refs[owner].schema_ref(),
+                                false,
+                            ))
                 })
             {
                 return reject("fallible join expression");
@@ -249,6 +254,9 @@ fn region_candidate(
             )
         });
         let supported_filter = |expr: &Expr| {
+            if !expr.is_deterministic_scalar() {
+                return false;
+            }
             if expr.is_infallible() {
                 return true;
             }
@@ -321,12 +329,13 @@ fn region_candidate(
         let bounds = crate::algebra::BoundLookup::new(stats, cte_plans);
         let safe = |expr: &Expr, owner: usize| {
             let leaf = leaf_refs[owner];
-            expr.is_infallible()
-                || matches!(
-                    expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| bounds
-                        .column(leaf, slot)),
-                    Some(NumericBound::Integer(..))
-                )
+            expr.is_deterministic_scalar()
+                && (expr.is_infallible()
+                    || matches!(
+                        expr_numeric_bound(expr, &leaf.schema_ref(), false, &|slot| bounds
+                            .column(leaf, slot)),
+                        Some(NumericBound::Integer(..))
+                    ))
         };
         for (indices, edges) in &groups {
             if edges.iter().any(|edge| {
@@ -337,6 +346,9 @@ fn region_candidate(
             }
         }
         let safe_filter = |expr: &Expr| {
+            if !expr.is_deterministic_scalar() {
+                return false;
+            }
             if expr.is_infallible() {
                 return true;
             }

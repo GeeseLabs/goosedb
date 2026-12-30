@@ -616,19 +616,36 @@ impl SqlBinder<'_> {
                 args,
             });
         }
-        if fname == "CURRENT_DATABASE" {
+        if matches!(fname, "CURRENT_DATABASE" | "CURRENT_CATALOG") {
             ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            self.session_dependent.set(true);
             return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
                 self.provider.current_database(),
             )));
         }
+        if matches!(fname, "CURRENT_USER" | "SESSION_USER" | "USER") {
+            ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            self.session_dependent.set(true);
+            return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                self.current_user.clone(),
+            )));
+        }
+        if fname == "VERSION" {
+            ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            self.session_dependent.set(true);
+            return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
+                self.provider.server_version(),
+            )));
+        }
         if fname == "CURRENT_SCHEMA" {
             ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
+            self.session_dependent.set(true);
             return Ok(UntypedExpr::Literal(ScalarValue::Utf8(
                 self.provider.current_schema(),
             )));
         }
         if fname == "CURRENT_SCHEMAS" {
+            self.session_dependent.set(true);
             let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
             for (arg, source) in bound_args.iter_mut().zip(args_list) {
                 if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = source {
@@ -847,6 +864,7 @@ impl SqlBinder<'_> {
             None => None,
         };
 
+        self.session_dependent.set(true);
         let active_schema = self.provider.current_schema();
         let session_settings = self.provider.current_settings();
         let read_only = self.provider.is_session_read_only();
@@ -1016,10 +1034,15 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "NOW",
         "CURRENT_TIMESTAMP",
         "CURRENT_DATE",
+        "CURRENT_CATALOG",
         "CURRENT_DATABASE",
         "CURRENT_SCHEMA",
         "CURRENT_SCHEMAS",
         "CURRENT_SETTING",
+        "CURRENT_USER",
+        "SESSION_USER",
+        "USER",
+        "VERSION",
     ];
     let registered = FuncRegistry::get()
         .sql_function_names()

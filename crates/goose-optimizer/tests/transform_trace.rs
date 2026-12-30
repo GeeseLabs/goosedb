@@ -2859,3 +2859,179 @@ fn reorder_windows_merges_deterministic_stages_and_guards_volatile_order() {
         insta::assert_snapshot!(name, result.render_trace(&options));
     }
 }
+
+fn left_join_limit_plan(
+    b_col_name: &str,
+    b_col_type: DataType,
+    right_expr: Expr,
+    right_out_name: &str,
+    right_out_type: DataType,
+    right_out_nullable: bool,
+) -> LogicalPlan {
+    let a = bound_scan("a", &[(1, "k", DataType::Int32, true)]);
+    let b = bound_scan(
+        "b",
+        &[
+            (2, "k", DataType::Int32, true),
+            (3, b_col_name, b_col_type, true),
+        ],
+    );
+    let b_k = col_with_id(ColumnId(2), None, "k", DataType::Int32);
+    let out_field =
+        Field::new(right_out_name, right_out_type.clone(), right_out_nullable).with_id(ColumnId(4));
+    let right_proj = LogicalPlan::Project {
+        input: Box::new(b),
+        exprs: vec![b_k.clone(), right_expr],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int32, true).with_id(ColumnId(2)),
+            out_field.clone(),
+        ]),
+    };
+    let a_k = col_with_id(ColumnId(1), None, "k", DataType::Int32);
+    let right_join_fields = right_proj
+        .schema()
+        .fields
+        .iter()
+        .map(|f| f.clone().with_nullable(true))
+        .collect();
+    let join_schema = a.schema().merge(&Schema::new(right_join_fields));
+    let join = LogicalPlan::Join {
+        left: Box::new(a),
+        right: Box::new(right_proj),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        condition: Some(a_k.clone().eq(b_k)),
+        schema: join_schema,
+    };
+    let proj_out = Field::new(right_out_name, right_out_type, true).with_id(ColumnId(4));
+    let proj = LogicalPlan::Project {
+        input: Box::new(join),
+        exprs: vec![a_k, col_ref(&proj_out)],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int32, true).with_id(ColumnId(1)),
+            proj_out,
+        ]),
+    };
+    LogicalPlan::Limit {
+        input: Box::new(proj),
+        skip: 0,
+        fetch: Some(5),
+    }
+}
+
+#[test]
+fn positive_and_negative_left_join_limit_pushdown_totality_snapshots() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("LimitPushdown");
+
+    // Positive: `TYPEOF(i)` is total under `ScalarFunc::is_total`, so `Limit(5)` pushes onto
+    // the preserved left scan of the `LEFT JOIN`.
+    let typeof_expr = goose_ir::scalar_fn(
+        ScalarFunc::TypeOf,
+        vec![col_with_id(ColumnId(3), None, "i", DataType::Int32)],
+    );
+    let positive = Optimizer::new()
+        .optimize_with_trace_options(
+            left_join_limit_plan(
+                "i",
+                DataType::Int32,
+                typeof_expr,
+                "t",
+                DataType::Utf8,
+                false,
+            ),
+            None,
+            &options,
+        )
+        .unwrap();
+    assert!(!positive.has_verify_errors());
+    assert!(
+        positive
+            .plan
+            .display_tree()
+            .contains("TableScan: a projection=[*], limit=5"),
+        "total TYPEOF(i) on LEFT JOIN right side must allow LimitPushdown:\n{}",
+        positive.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_left_join_typeof_limit_pushdown",
+        positive.render_trace(&options)
+    );
+
+    // Negative: fallible `CAST(s AS INT)` on the `LEFT JOIN` right side must keep `Limit(5)`
+    // above the join so rows beyond the left prefix cannot mask runtime cast errors.
+    let cast_expr = Expr::Cast {
+        expr: Box::new(col_with_id(ColumnId(3), None, "s", DataType::Utf8)),
+        data_type: DataType::Int32,
+    };
+    let negative = Optimizer::new()
+        .optimize_with_trace_options(
+            left_join_limit_plan("s", DataType::Utf8, cast_expr, "n", DataType::Int32, true),
+            None,
+            &options,
+        )
+        .unwrap();
+    assert!(!negative.has_verify_errors());
+    assert!(
+        !negative.plan.display_tree().contains("limit=5"),
+        "fallible CAST(s AS INT) on LEFT JOIN right side must block LimitPushdown:\n{}",
+        negative.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "negative_left_join_fallible_cast_limit_pushdown",
+        negative.render_trace(&options)
+    );
+}
+
+#[test]
+fn volatile_join_residual_is_not_relocated_by_join_reorder() {
+    let a = bound_scan("a", &[(1, "ak", DataType::Int32, false)]);
+    let b = bound_scan("b", &[(2, "bk", DataType::Int32, false)]);
+    let c = bound_scan("c", &[(3, "ck", DataType::Int32, false)]);
+    let ak = col_with_id(ColumnId(1), None, "ak", DataType::Int32);
+    let bk = col_with_id(ColumnId(2), None, "bk", DataType::Int32);
+    let ck = col_with_id(ColumnId(3), None, "ck", DataType::Int32);
+    let ab_schema = a.schema().merge(&b.schema());
+    let ab = LogicalPlan::Join {
+        left: Box::new(a),
+        right: Box::new(b),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(ak.eq(bk.clone())),
+        schema: ab_schema,
+    };
+    let abc_schema = ab.schema().merge(&c.schema());
+    let rand_lt = goose_ir::scalar_fn(ScalarFunc::Random, vec![]).lt(lit(0.5_f64));
+    let abc = LogicalPlan::Join {
+        left: Box::new(ab),
+        right: Box::new(c),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(bk.eq(ck).and(rand_lt)),
+        schema: abc_schema,
+    };
+    let result = Optimizer::new()
+        .optimize_with_trace_options(abc, None, &TraceOptions::default().with_verify(true))
+        .unwrap();
+    assert!(!result.has_verify_errors());
+    // The volatile residual must remain attached to the outer join above `a JOIN b`, never
+    // relocated onto the inner `a JOIN b` join.
+    let LogicalPlan::Join {
+        left, condition, ..
+    } = &result.plan
+    else {
+        panic!("expected top-level Join:\n{}", result.plan.display_tree());
+    };
+    assert!(
+        condition
+            .as_ref()
+            .is_some_and(|c| c.to_string().contains("RANDOM()")),
+        "RANDOM() residual must stay on outer join:\n{}",
+        result.plan.display_tree()
+    );
+    assert!(
+        !left.display_tree().contains("RANDOM()"),
+        "RANDOM() must not be relocated into inner a JOIN b:\n{}",
+        result.plan.display_tree()
+    );
+}

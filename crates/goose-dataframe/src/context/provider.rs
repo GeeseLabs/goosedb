@@ -282,6 +282,18 @@ impl SessionContext {
         self.runtime.database().unwrap_or("memory").to_owned()
     }
 
+    pub fn set_current_user(&mut self, user: Option<String>) {
+        Arc::make_mut(&mut self.runtime).set_current_user(user);
+    }
+
+    pub fn explicit_current_user(&self) -> Option<&str> {
+        self.runtime.current_user()
+    }
+
+    pub fn current_user_name(&self) -> String {
+        self.runtime.current_user().unwrap_or("goose").to_owned()
+    }
+
     pub(super) fn current_schema_name(&self) -> String {
         match (self.runtime.database(), self.runtime.namespace()) {
             (_, Some(ns)) if !ns.is_empty() => ns.to_owned(),
@@ -529,7 +541,8 @@ impl SchemaProvider for SessionContext {
     ) -> exn::Result<(), goose_sql::SqlError> {
         self.expand_workspace_views(plan, binder)
             .map_err(df_to_sql)?;
-        self.expand_dynamic_views(plan).map_err(df_to_sql)
+        self.expand_dynamic_views(plan, Some(binder))
+            .map_err(df_to_sql)
     }
 
     fn discover_pivot_values(
@@ -742,6 +755,10 @@ impl SchemaProvider for SessionContext {
 
     fn current_schema(&self) -> String {
         self.current_schema_name()
+    }
+
+    fn current_user(&self) -> String {
+        self.current_user_name()
     }
 
     fn current_settings(&self) -> Vec<(String, String)> {

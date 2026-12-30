@@ -487,17 +487,16 @@ impl SqlBinder<'_> {
         expr: &SqlExpr,
         (out_scope, from_scope): (&BindScope, &BindScope),
     ) -> exn::Result<Option<Expr>, SqlError> {
-        if !self.outer_scopes.is_empty() {
-            // The FROM columns shadow every enclosing query.
-            self.outer_scopes.push(from_scope.clone());
-            let shadowed = self.bind_expr(expr, out_scope);
-            self.outer_scopes.pop();
-            match shadowed {
-                Ok(bound) if reads_enclosing_scope(&bound, 1) => return Ok(None),
-                Ok(_) => {}
-                Err(error) if error.column_not_found => return Ok(None),
-                Err(error) => return Err(error),
-            }
+        // The FROM columns shadow every enclosing query and schema-qualified session keywords.
+        self.outer_scopes.push(from_scope.clone());
+        let shadowed = self.bind_expr(expr, out_scope);
+        self.outer_scopes.pop();
+        match shadowed {
+            Ok(bound) if reads_enclosing_scope(&bound, 1) => return Ok(None),
+            Ok(bound) if self.outer_scopes.is_empty() => return Ok(Some(bound)),
+            Ok(_) => {}
+            Err(error) if error.column_not_found => return Ok(None),
+            Err(error) => return Err(error),
         }
         match self.bind_expr(expr, out_scope) {
             Ok(bound) => Ok(Some(bound)),

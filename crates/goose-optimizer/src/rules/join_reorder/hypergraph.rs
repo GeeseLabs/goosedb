@@ -152,10 +152,10 @@ fn collect_tree<'a>(
         }
     };
 
-    // Only flatten operators with infallible conditions so reordering never introduces or hides
-    // errors.
+    // Only flatten operators with deterministic, infallible conditions so reordering never
+    // introduces/hides errors or changes volatile sampling cardinality.
     if let Some(cond) = condition
-        && !cond.is_infallible()
+        && (!cond.is_infallible() || !cond.is_deterministic_scalar())
     {
         let idx = tree.leaves.len();
         if idx >= MAX_HYPERGRAPH_LEAVES {
