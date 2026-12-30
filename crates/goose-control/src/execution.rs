@@ -246,7 +246,6 @@ impl ControlPlane {
                 prepared,
                 SqlExecContext {
                     query_id: job_id,
-                    sql,
                     max_rows,
                     started_ns,
                     chosen_route: chosen,
@@ -261,7 +260,7 @@ impl ControlPlane {
                 },
             )?;
             if let Some(update) = post_commit {
-                self.register_committed_sink(*update)?;
+                self.register_committed_sink(*update);
             }
             if (track_job || json_plan)
                 && let Some(plan) = &response.explain_text
@@ -642,7 +641,7 @@ impl ControlPlane {
 
     pub(crate) fn extract_result_cache_probe(
         &self,
-        sql: &str,
+        evaluated_statement_clock: bool,
         plan: &LogicalPlan,
         out_schema: &Schema,
         state: &catalog::CatalogState,
@@ -651,7 +650,7 @@ impl ControlPlane {
         let tenant = self.tenant();
         crate::result_cache::extract_cache_probe(&crate::result_cache::CacheProbeContext {
             epoch: self.result_cache.epoch(),
-            sql,
+            evaluated_statement_clock,
             plan,
             out_schema,
             tenant_id: tenant.id(),
@@ -782,6 +781,7 @@ impl ControlPlane {
                     None,
                     PlanCapture::None,
                     &state.session,
+                    false,
                 )?
             };
             let mut route = RoutingMode::LocalScaleUp;
@@ -789,7 +789,6 @@ impl ControlPlane {
                 prepared,
                 SqlExecContext {
                     query_id: ctx.query_id,
-                    sql: "",
                     max_rows: None,
                     started_ns: ctx.started_ns,
                     chosen_route: &mut route,
@@ -810,7 +809,7 @@ impl ControlPlane {
             sources.extend(result.referenced_tables.unwrap_or_default());
             committed |= result.committed;
             if let Some(update) = post_commit {
-                self.register_committed_sink(*update)?;
+                self.register_committed_sink(*update);
             }
             let summary = result.sink_summary.ok_or_else(|| {
                 ControlError::internal("Sample load committed without statistics")

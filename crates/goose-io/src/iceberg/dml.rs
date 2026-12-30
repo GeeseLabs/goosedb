@@ -140,6 +140,10 @@ pub struct IcebergDmlRequest {
     pub deleted_positions: BTreeMap<String, Vec<u64>>,
     /// Optional newly staged data files (from `UPDATE` or `MERGE`) committed in the same snapshot.
     pub added_files: Vec<IcebergStagedFile>,
+    /// Optional logical affected-row count to persist in snapshot summary for idempotent replays
+    /// (for example `MERGE` statements whose deleted + updated + inserted count differs from
+    /// physical `deleted_rows` / `inserted_rows`).
+    pub affected_rows: Option<u64>,
     pub policy: IcebergDmlPolicy,
     pub conflict_policy: DmlConflictPolicy,
     pub write_origin: WriteOriginWire,
@@ -153,6 +157,7 @@ impl IcebergDmlRequest {
             base_spec_id: None,
             deleted_positions: BTreeMap::new(),
             added_files: Vec::new(),
+            affected_rows: None,
             policy: IcebergDmlPolicy::default(),
             conflict_policy: DmlConflictPolicy::Serializable,
             write_origin: WriteOriginWire::Adhoc,
@@ -171,6 +176,7 @@ struct Execution<'a> {
 /// A locator consumer owns each bitmap through all publication attempts.
 #[derive(Default)]
 pub struct DmlPositions {
+    idempotency_key: Option<String>,
     raw: HashMap<String, (RoaringTreemap, u64)>,
     keyed: HashMap<FileRefKey, RoaringTreemap>,
     bytes: usize,
@@ -188,6 +194,10 @@ impl IcebergDmlRequest {
 }
 
 impl DmlPositions {
+    pub fn set_idempotency_key(&mut self, key: Option<String>) {
+        self.idempotency_key = key;
+    }
+
     /// Populate the locator reader and keep the original commit fields (which
     /// the reader discards) from the same manifest decode. Only the unchanged
     /// metadata version can reuse them at publication.
@@ -328,9 +338,44 @@ pub struct IcebergDmlReport {
     pub new_snapshot_id: Option<i64>,
     pub deleted_rows: u64,
     pub inserted_rows: u64,
+    pub affected_rows: Option<u64>,
     pub dv_files_written: usize,
     pub cow_files_rewritten: usize,
     pub files_removed: usize,
+}
+
+impl IcebergDmlReport {
+    /// Scans recent snapshots for an existing commit carrying `idempotency_key` and returns
+    /// `(deleted_rows, inserted_rows, affected_rows)` for idempotent DML replay.
+    pub fn idempotent_counts(
+        snapshots: &[IcebergSnapshot],
+        idempotency_key: &str,
+    ) -> Option<(u64, u64, Option<u64>)> {
+        let start = snapshots
+            .len()
+            .saturating_sub(crate::iceberg::writer::prepare::MAX_IDEMPOTENCY_HISTORY_SCAN);
+        let snapshot = snapshots[start..].iter().find(|snap| {
+            snap.summary
+                .get(goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY)
+                .is_some_and(|existing| existing == idempotency_key)
+        })?;
+        let deleted_rows = snapshot
+            .summary
+            .get("goose.deleted_rows")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default();
+        let inserted_rows = snapshot
+            .summary
+            .get("goose.inserted_rows")
+            .or_else(|| snapshot.summary.get("added-records"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default();
+        let affected_rows = snapshot
+            .summary
+            .get("goose.affected_rows")
+            .and_then(|n| n.parse().ok());
+        Some((deleted_rows, inserted_rows, affected_rows))
+    }
 }
 
 /// Atomically commits row-level deletes and optional staged data files to a local or remote
@@ -485,6 +530,33 @@ fn commit_once(
     checkpoint()?;
     let mut loaded_table =
         backend.load_for_write("No Iceberg table found", &request.write_origin)?;
+    if let Some(key) = &positions.idempotency_key
+        && let Some(snapshot) =
+            crate::iceberg::writer::prepare::find_idempotent_snapshot(&loaded_table.metadata, key)
+    {
+        return Ok(Attempt::Done(IcebergDmlReport {
+            committed: true,
+            base_snapshot_id: request.base_snapshot_id,
+            new_snapshot_id: Some(snapshot.snapshot_id),
+            deleted_rows: snapshot
+                .summary
+                .get("goose.deleted_rows")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_default(),
+            inserted_rows: snapshot
+                .summary
+                .get("goose.inserted_rows")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_default(),
+            affected_rows: snapshot
+                .summary
+                .get("goose.affected_rows")
+                .and_then(|n| n.parse().ok()),
+            dv_files_written: 0,
+            cow_files_rewritten: 0,
+            files_removed: 0,
+        }));
+    }
     if let Some(expected_schema_id) = request.base_schema_id
         && loaded_table.metadata.current_schema_id != expected_schema_id
     {
@@ -780,6 +852,7 @@ fn commit_once(
             new_snapshot_id: None,
             deleted_rows: 0,
             inserted_rows: 0,
+            affected_rows: Some(0),
             dv_files_written: 0,
             cow_files_rewritten: 0,
             files_removed: 0,
@@ -949,6 +1022,20 @@ fn commit_once(
             total_eq_deletes.to_string(),
         ),
     ]);
+    if let Some(key) = &positions.idempotency_key {
+        let affected_rows = request.affected_rows.unwrap_or(if inserted_rows > 0 {
+            inserted_rows
+        } else {
+            deleted_rows
+        });
+        summary.insert(
+            goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY.into(),
+            key.clone(),
+        );
+        summary.insert("goose.deleted_rows".into(), deleted_rows.to_string());
+        summary.insert("goose.inserted_rows".into(), inserted_rows.to_string());
+        summary.insert("goose.affected_rows".into(), affected_rows.to_string());
+    }
     crate::iceberg::health::compute_physical_health_tracked(
         metadata,
         &all_data,
@@ -983,6 +1070,7 @@ fn commit_once(
             new_snapshot_id: Some(ids.next_snap),
             deleted_rows,
             inserted_rows,
+            affected_rows: request.affected_rows,
             dv_files_written,
             cow_files_rewritten,
             files_removed,

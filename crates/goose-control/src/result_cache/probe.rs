@@ -14,8 +14,6 @@
 
 //! Determinism checks and catalog source probes for result-cache key computation.
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -28,7 +26,6 @@ use goose_io::ParquetTableSource;
 use goose_io::TableSource;
 use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::workspace::ViewSpec;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 
@@ -66,103 +63,6 @@ pub(super) enum SourceFingerprint {
         rows: Option<u64>,
         bytes: Option<u64>,
     },
-}
-
-/// Scans raw SQL text (skipping comments and quoted literals/identifiers) for
-/// volatile functions or clauses that may be folded during SQL binding (such as
-/// `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`) or evaluated non-deterministically.
-pub fn sql_contains_nondeterministic_token(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        // Line comment `-- ...`
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment `/* ... */`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-        // Both strings and quoted identifiers escape the delimiter by doubling it.
-        if matches!(b, b'\'' | b'"') {
-            i += 1;
-            while i < len {
-                let current = bytes[i];
-                i += 1;
-                if current == b {
-                    if bytes.get(i) != Some(&b) {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &sql[start..i];
-            if is_nondeterministic_sql_keyword(ident) {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn is_nondeterministic_sql_keyword(ident: &str) -> bool {
-    [
-        "NOW",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_DATE",
-        "CURRENT_TIME",
-        "LOCALTIMESTAMP",
-        "LOCALTIME",
-        "RANDOM",
-        "UUID",
-        "UUID_V7",
-        "CURRENT_USER",
-        "SESSION_USER",
-        "TABLESAMPLE",
-        "SAMPLE_PRIORITY",
-    ]
-    .iter()
-    .any(|kw| ident.eq_ignore_ascii_case(kw))
-}
-
-/// Whether `sql`, or any workspace view it reaches through other views, names a volatile
-/// function. Binding folds such calls into literals, so the plan alone cannot show them.
-fn reaches_volatile_sql(sql: &str, views: &BTreeMap<String, ViewSpec>) -> bool {
-    let mut pending = vec![sql];
-    let mut seen = BTreeSet::new();
-    while let Some(text) = pending.pop() {
-        if sql_contains_nondeterministic_token(text) {
-            return true;
-        }
-        let text = text.to_ascii_lowercase();
-        for (name, view) in views {
-            if text.contains(&name.to_ascii_lowercase()) && seen.insert(name) {
-                pending.push(&view.sql);
-            }
-        }
-    }
-    false
 }
 
 /// Returns `true` when every expression in `plan` (including nested subqueries, window
@@ -539,7 +439,7 @@ pub(super) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerpri
 
 pub(crate) struct CacheProbeContext<'a> {
     pub epoch: u64,
-    pub sql: &'a str,
+    pub evaluated_statement_clock: bool,
     pub plan: &'a LogicalPlan,
     pub out_schema: &'a Schema,
     pub tenant_id: &'a str,
@@ -611,7 +511,7 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
     if ctx.has_custom_authorizer {
         return None;
     }
-    if reaches_volatile_sql(ctx.sql, &ctx.state.session.workspace().views) {
+    if ctx.evaluated_statement_clock {
         return None;
     }
     if !plan_is_deterministic(ctx.plan) {

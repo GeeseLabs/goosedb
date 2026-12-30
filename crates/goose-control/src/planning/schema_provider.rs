@@ -134,6 +134,16 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.catalog_table_exists(name)
     }
 
+    fn binding_schema(
+        &self,
+        name: &str,
+        scan: bool,
+        binder: &goose_sql::SqlBinder<'_>,
+    ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
+        self.check_source(name)?;
+        self.session.binding_schema(name, scan, binder)
+    }
+
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
         self.check_source(name)?;
         self.session.table_schema_checked(name)

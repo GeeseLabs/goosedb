@@ -542,3 +542,78 @@ fn streaming_update_rolls_back_late_errors_and_fits_a_bounded_pool() {
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{err}");
     assert_eq!(inventory(&path), before);
 }
+
+#[test]
+fn replaying_an_update_does_not_increment_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE t (n BIGINT) USING ICEBERG LOCATION '{}'",
+        dir.path().join("t").display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO t VALUES (1)").unwrap();
+    ctx.set_commit_idempotency_key(Some("increment".into()));
+    for _ in 0..2 {
+        assert_eq!(
+            status_msg(&mut ctx, "UPDATE t SET n = n + 1"),
+            "Updated 1 rows"
+        );
+    }
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT n FROM t"),
+        vec![vec![ScalarValue::Int64(2)]]
+    );
+
+    // Replaying DELETE after the table becomes empty still reports the committed row count.
+    ctx.set_commit_idempotency_key(Some("delete-all".into()));
+    for _ in 0..2 {
+        assert_eq!(status_msg(&mut ctx, "DELETE FROM t"), "Deleted 1 rows");
+    }
+    assert!(collect_rows(&mut ctx, "SELECT n FROM t").is_empty());
+
+    // Replaying an empty-table MERGE INSERT succeeds without RequireEmpty conflicts or duplicates.
+    let empty_dir = tempfile::tempdir().unwrap();
+    ctx.set_commit_idempotency_key(None);
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE m (id BIGINT, v BIGINT) USING ICEBERG LOCATION '{}'",
+        empty_dir.path().join("m").display()
+    ))
+    .unwrap();
+    ctx.set_commit_idempotency_key(Some("merge-empty".into()));
+    for _ in 0..2 {
+        assert_eq!(
+            status_msg(
+                &mut ctx,
+                "MERGE INTO m t USING (SELECT 1 AS id, 10 AS v) s ON t.id = s.id \
+                 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)"
+            ),
+            "Merged 1 rows"
+        );
+    }
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, v FROM m ORDER BY id"),
+        vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]]
+    );
+
+    // Replaying MERGE UPDATE + INSERT does not double-increment and preserves total affected rows.
+    ctx.set_commit_idempotency_key(Some("merge-upsert".into()));
+    for _ in 0..2 {
+        assert_eq!(
+            status_msg(
+                &mut ctx,
+                "MERGE INTO m t USING (SELECT 1 AS id, 5 AS d UNION ALL SELECT 2, 20) s ON t.id = s.id \
+                 WHEN MATCHED THEN UPDATE SET v = t.v + s.d \
+                 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.d)"
+            ),
+            "Merged 2 rows"
+        );
+    }
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, v FROM m ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(15)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+}

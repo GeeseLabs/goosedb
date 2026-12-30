@@ -302,6 +302,30 @@ sql = "SELECT t FROM clock"
         assert_eq!(entries(), 0, "{sql}");
     }
 
+    let lake = crate::common::workspace(&format!(
+        "[catalogs.lake]\ntype='iceberg'\nuri='{}'\nread_only=false",
+        dir.path().display()
+    ));
+    control.reload_workspace(None, Some(&lake)).unwrap();
+    let mut session = control.session_overlay();
+    session.mode = "sql".into();
+    for sql in [
+        "CREATE VIEW lake.stamp AS SELECT CURRENT_DATE AS d",
+        "CREATE TEMP VIEW nested_stamp AS SELECT d FROM lake.stamp",
+    ] {
+        session.execute_sql(sql, None).unwrap();
+    }
+    for (sql, cacheable) in [
+        ("SELECT d FROM lake.stamp", false),
+        ("SELECT d FROM nested_stamp", false),
+        (r"SELECT E'a\'' AS s, CURRENT_DATE AS d", false),
+        ("SELECT $$ NOW() CURRENT_DATE $$ AS s", true),
+    ] {
+        session.execute_sql(sql, Some(10)).unwrap();
+        let again = session.execute_sql(sql, Some(10)).unwrap();
+        assert_eq!(again.result_cache_hit, cacheable, "{sql}");
+    }
+
     let disabled = ControlPlane::new(ControlPlaneConfig {
         result_cache: ResultCacheConfig::for_server(Some(0), None),
         ..Default::default()

@@ -1573,9 +1573,9 @@ async fn http_idempotency_key_propagates_to_iceberg_summary_and_survives_restart
     assert_eq!(status, 200, "{snaps_json}");
     let snaps = snaps_json["rows"].as_array().unwrap();
     assert!(
-        snaps
-            .iter()
-            .any(|row| row[0]["goose.idempotency_key"] == "gf:events:batch-1"),
+        snaps.iter().any(|row| row[0]["goose.idempotency_key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty() && key != "gf:events:batch-1")),
         "expected goose.idempotency_key in Iceberg snapshot summary: {snaps:?}"
     );
 

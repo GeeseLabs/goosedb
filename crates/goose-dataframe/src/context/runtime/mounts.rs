@@ -551,6 +551,8 @@ impl SessionContext {
         let include_tables = kind != MetadataScanKind::ViewsOnly;
         let include_schemas = kind == MetadataScanKind::WithSchemas;
         let mut metadata = crate::internal::CatalogMetadata::default();
+        let binder = goose_sql::SqlBinder::new(self);
+        let mut walk = super::sql_views::ViewWalk::default();
         let mut registered = if include_tables {
             let mut registered = self.registered_catalog();
             registered.retain(|name, source| {
@@ -689,13 +691,14 @@ impl SessionContext {
                     continue;
                 }
                 let full = parts.join(".");
-                let schema =
-                    match self.resolve_catalog_view_plan(mount, Some(&ns), &view_name, &full) {
-                        Ok(Some(plan)) => plan.schema(),
-                        Ok(None) => continue,
-                        Err(err) if err.code == ErrorCode::AccessDenied => continue,
-                        Err(_) => goose_ir::Schema::empty(),
-                    };
+                let schema = match self
+                    .catalog_view_schema(mount, &ns, &view_name, &full, &binder, &mut walk)
+                {
+                    Ok(Some(schema)) => schema,
+                    Ok(None) => continue,
+                    Err(err) if err.code == ErrorCode::AccessDenied => continue,
+                    Err(_) => goose_ir::Schema::empty(),
+                };
                 metadata.views.insert(parts.clone());
                 metadata.tables.insert(parts, schema);
             }

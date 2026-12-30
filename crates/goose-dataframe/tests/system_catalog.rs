@@ -2207,12 +2207,24 @@ read_only = false
         &mut deep_ctx,
         "SELECT table_name, column_name FROM system.columns WHERE catalog_name = 'deep'",
     );
-    assert!(
-        !deep_cols.iter().any(|r| r[0] == utf8("v_0")),
-        "v_0 (> 64 nesting hops) must degrade cleanly with 0 columns"
-    );
-    assert!(
-        deep_cols.contains(&vec![utf8("v_66"), utf8("n")]),
-        "shallow view in the same catalog must still resolve"
-    );
+    for idx in 0..=66 {
+        let name = format!("v_{idx}");
+        assert_eq!(
+            deep_cols.contains(&vec![utf8(&name), utf8("n")]),
+            idx >= 3,
+            "{name}"
+        );
+    }
+    // Direct and transitive references share a single definition in dependency order.
+    let goose_sql::SqlStatement::Query(goose_ir::LogicalPlan::WithCtes { ref ctes, .. }) =
+        goose_sql::sql_to_plan(
+            "SELECT a.n FROM deep.s.v_3 a JOIN deep.s.v_4 b ON a.n=b.n",
+            &deep_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected expanded views")
+    };
+    assert_eq!(ctes.len(), 64);
+    assert!(goose_sql::sql_to_plan("SELECT * FROM deep.s.v_2", &deep_ctx).is_err());
 }

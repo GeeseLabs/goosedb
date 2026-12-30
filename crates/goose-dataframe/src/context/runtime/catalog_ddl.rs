@@ -537,12 +537,12 @@ impl SessionContext {
         if options.iceberg_catalog.is_none()
             && let Some(registered) = self.resolve_registered_key(name).map(str::to_owned)
         {
-            self.refresh_iceberg_table(
+            Self::after_commit(self.refresh_iceberg_table(
                 &registered,
                 &location,
                 credentials,
                 options.explicit_location,
-            )?;
+            ));
         }
         Ok(format!("Altered table '{name}'"))
     }

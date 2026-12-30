@@ -166,8 +166,8 @@ GooseDB scopes each key to `(tenant_id, owner_subject, idempotency_key)` and has
 
 - **In-flight & succeeded replay:** Retrying the same key and payload attaches to the running job or returns the `SUCCEEDED` `JobRecord` without re-executing the write.
 - **Payload mismatch safety:** Reusing an active or succeeded key with altered SQL or parameters fails fast with HTTP `409` (`reason: "idempotency_mismatch"`).
-- **Clean retry after failure:** Jobs ending in `FAILED` or `CANCELLED` release their key binding so a fixed retry executes normally.
-- **Storage-level persistence:** On Iceberg and `cas` commits, GooseDB writes `goose.idempotency_key` into the committed snapshot summary. Even if an elastic coordinator restarts between commit and client acknowledgement, the next coordinator inspects table metadata and prevents duplicate appends.
+- **Failed or cancelled jobs** release the key only if no statement committed and the outcome is known. If a later statement fails, check the job's `committed` flag before retrying. The same key and payload return the recorded failure.
+- **Snapshot replay** uses an opaque value in `goose.idempotency_key` derived from the tenant, principal, job key and statement position. Keep the same script and identity across retries. Check outstanding writes before upgrading from a version that stored raw job keys.
 
 Audit committed idempotency keys and custom commit lineage tags directly in SQL:
 

@@ -56,9 +56,8 @@ use crate::DataFrameError;
 #[derive(Clone, Default)]
 pub struct RuntimeContext {
     temp_views: BTreeMap<String, sql_views::TempView>,
-    expanding: BTreeSet<String>,
-    // Only child binders populate this. Discard with the view's binding scope.
-    bound_dependencies: Arc<parking_lot::Mutex<BTreeMap<String, Option<goose_ir::LogicalPlan>>>>,
+    // In a view definition, only already resolved dependencies can supply view schemas.
+    bound_dependencies: Option<BTreeMap<String, (u64, Schema)>>,
     mounts: MountRegistry,
     secrets: SecretRegistry,
     database: Option<String>,

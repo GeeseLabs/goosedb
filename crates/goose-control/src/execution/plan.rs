@@ -68,7 +68,6 @@ pub(super) enum ExecutionDispatch<'a> {
 
 pub(super) struct SqlExecContext<'a> {
     pub(super) query_id: &'a str,
-    pub(super) sql: &'a str,
     pub(super) max_rows: Option<usize>,
     pub(super) started_ns: u64,
     pub(super) chosen_route: &'a mut RoutingMode,
@@ -229,7 +228,7 @@ impl ControlPlane {
                         let pre_catalog =
                             self.catalog_for_plan(&state.session, &prepared.optimized.plan, false)?;
                         let probe = self.extract_result_cache_probe(
-                            ctx.sql,
+                            prepared.evaluated_statement_clock,
                             &prepared.optimized.plan,
                             &pre_schema,
                             state,
@@ -745,11 +744,6 @@ impl ControlPlane {
             (batches, profile, emitted, captured)
         };
         let post_exec_t0_ns = monotonic_now_ns();
-        if let Some(commit) = &staged_commit
-            && let Some(error) = commit.refresh_error.lock().take()
-        {
-            return Err(error);
-        }
         if let Some(spec) = temp_sink {
             let (_, info) = self
                 .catalog

@@ -121,6 +121,27 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
         "catalog"
     );
 
+    // The driver writes to the real target but reopens a missing path.
+    let published = dir.path().join("published");
+    let response = control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE delayed USING bcol LOCATION '{}' WITH (redirect '{}') AS SELECT * FROM read_bcol('{input}')",
+                published.display(),
+                dir.path().join("missing.bcol").display()
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(response.committed_for_test());
+    assert_eq!(response.sink_summary.unwrap().rows_written, 1024);
+    assert!(control.catalog.get_table("delayed").is_none());
+    let read = format!("SELECT COUNT(*) FROM read_bcol('{}')", published.display());
+    assert_eq!(
+        control.execute_sql(&read, Some(1)).unwrap().rows,
+        vec![vec![json!(1024)]]
+    );
+
     let empty = dir.path().join("empty.bcol");
     control
         .execute_sql(
