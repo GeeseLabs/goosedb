@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use api::RelationSource;
 use api::cli::Cli;
 use api::cli::Command;
 use api::cli::CopyFormat;
@@ -250,6 +251,39 @@ fn completions_generate_all_shells_with_subcommands_enums_and_data_files() {
 }
 
 #[test]
+fn internal_select_preserves_identifier_boundaries_and_clause_order() {
+    let table = RelationSource::table(r#"sales."a.b"."x""y""#).unwrap();
+    let query = table
+        .all()
+        .limit(0)
+        .order_by("1")
+        .having("COUNT(*) > 1")
+        .group_by(&["a.b".into(), "x\"y".into()])
+        .filter("TRUE");
+    assert_eq!(
+        query.to_sql(),
+        r#"SELECT * FROM "sales"."a.b"."x""y" WHERE TRUE GROUP BY "a.b", "x""y" HAVING COUNT(*) > 1 ORDER BY 1 LIMIT 0"#
+    );
+    for invalid in ["", "a..b", "a.\"b", "a.\"\""] {
+        assert!(RelationSource::table(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn internal_view_quotes_paths_and_aliases_once() {
+    let file = RelationSource::reader("a'b.csv", "read_csv", Some(b'\''), true);
+    let nested = file.all().subquery("a.b");
+    assert_eq!(
+        nested.all().temp_view("a\"b").to_string(),
+        r#"CREATE TEMP VIEW "a""b" AS SELECT * FROM (SELECT * FROM read_csv('a''b.csv', delimiter = '''', header = false)) AS "a.b""#
+    );
+    assert_eq!(
+        RelationSource::file("o'hare", None).all().to_sql(),
+        "SELECT * FROM 'o''hare'"
+    );
+}
+
+#[test]
 fn copy_sql_compilation_and_pre_subcommand_rotation() {
     let Command::Copy(args) = parse_cli_from([
         "goose",
@@ -273,7 +307,7 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
     assert_eq!(args.profile.as_deref(), Some("prod"));
     let plan = compile_copy_sql(
         &args,
-        "read_csv('in.csv', header = false)",
+        &RelationSource::reader("in.csv", "read_csv", None, true),
         Some("out.tsv"),
         CopyFormat::Tsv,
     )
@@ -306,7 +340,7 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
     assert!(
         compile_copy_sql(
             &bad_comp,
-            "read_csv('in.csv')",
+            &RelationSource::file("in.csv", Some("read_csv")),
             Some("out.csv"),
             CopyFormat::Csv
         )
@@ -325,7 +359,7 @@ fn copy_sql_compilation_and_pre_subcommand_rotation() {
         assert!(
             compile_copy_sql(
                 &bad_delim,
-                "read_csv('in.csv')",
+                &RelationSource::file("in.csv", Some("read_csv")),
                 Some("out.csv"),
                 CopyFormat::Csv
             )
@@ -448,13 +482,9 @@ fn diff_schema_and_sql_generation() {
         ]
     );
 
-    let keyed = build_keyed_diff_sql(
-        "read_csv('a.csv')",
-        "read_csv('b.csv')",
-        &["id".to_owned()],
-        &schema.shared,
-        20,
-    );
+    let a = RelationSource::file("a.csv", Some("read_csv"));
+    let b = RelationSource::file("b.csv", Some("read_csv"));
+    let keyed = build_keyed_diff_sql(&a, &b, &["id".to_owned()], &schema.shared, 20);
     assert!(keyed.contains("FULL OUTER JOIN"));
     assert!(keyed.contains("IS NOT DISTINCT FROM"));
     assert!(keyed.contains("IS DISTINCT FROM"));
@@ -465,17 +495,10 @@ fn diff_schema_and_sql_generation() {
         left_type: "BIGINT".into(),
         right_type: "BIGINT".into(),
     }];
-    let key_only = build_keyed_diff_sql(
-        "read_csv('a.csv')",
-        "read_csv('b.csv')",
-        &["id".to_owned()],
-        &all_key_shared,
-        10,
-    );
+    let key_only = build_keyed_diff_sql(&a, &b, &["id".to_owned()], &all_key_shared, 10);
     assert!(!key_only.contains("IS DISTINCT FROM"));
 
-    let (rem, add) =
-        build_multiset_diff_sql("read_csv('a.csv')", "read_csv('b.csv')", &schema.shared, 15);
+    let (rem, add) = build_multiset_diff_sql(&a, &b, &schema.shared, 15);
     assert!(rem.contains("EXCEPT ALL") && rem.contains("LIMIT 15"));
     assert!(add.contains("EXCEPT ALL") && add.contains("LIMIT 15"));
 }

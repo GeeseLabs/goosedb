@@ -20,12 +20,12 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_io::SinkWriteMode;
-use goose_io::workspace::ViewSpec;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::GlobalContext;
 use serde_json::Value;
 
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 use crate::output::QueryOutput;
 
 pub(crate) fn check_text(value: &str) -> io::Result<()> {
@@ -234,14 +234,8 @@ pub(crate) fn add_inputs(
             .ok_or_else(|| CliError::invalid_arg("Expected a regular local input file"))?;
         let reader = crate::dataset::reader(name)
             .ok_or_else(|| CliError::invalid_arg("Unsupported input format"))?;
-        let source = crate::repl::ident::file_relation(name, Some(reader));
-        spec.views.insert(
-            alias,
-            ViewSpec {
-                sql: format!("SELECT * FROM {source}"),
-                description: None,
-            },
-        );
+        let source = RelationSource::file(name, Some(reader));
+        source.all().temp_view(&alias).bind(spec);
     }
     Ok(())
 }

@@ -36,6 +36,7 @@ use crate::cli::OutputFormat;
 use crate::dataset;
 use crate::dataset::Dataset;
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
 use crate::output::truncate_agent_value;
@@ -465,14 +466,11 @@ struct SummarizeFallback {
 
 async fn query_summarize_fallback(
     runner: &mut QueryRunner,
-    source: &str,
+    source: &RelationSource,
     max_scan_rows: usize,
 ) -> HashMap<String, SummarizeFallback> {
-    let sql = if max_scan_rows == 0 {
-        format!("SUMMARIZE SELECT * FROM {source}")
-    } else {
-        format!("SUMMARIZE SELECT * FROM {source} LIMIT {max_scan_rows}")
-    };
+    let limit = (max_scan_rows != 0).then_some(max_scan_rows);
+    let sql = format!("SUMMARIZE {}", source.all().limit(limit).to_sql());
     let mut out = HashMap::new();
     let Ok((_, batches)) = runner.query_batches(&sql).await else {
         return out;
@@ -517,19 +515,13 @@ async fn query_summarize_fallback(
 async fn scan(
     runner: &mut QueryRunner,
     name: String,
-    source: &str,
+    source: &RelationSource,
     remaining: &mut usize,
     max_scan_rows: usize,
     agent_bounds: bool,
 ) -> exn::Result<Relation, CliError> {
-    let query = if max_scan_rows == 0 {
-        format!("SELECT * FROM {source}")
-    } else {
-        format!(
-            "SELECT * FROM {source} LIMIT {}",
-            max_scan_rows.saturating_add(1)
-        )
-    };
+    let limit = (max_scan_rows != 0).then_some(max_scan_rows.saturating_add(1));
+    let query = source.all().limit(limit).to_sql();
     let (stream_schema, batches) = runner.query_batches(&query).await?;
     let schema_fields = stream_schema.fields.clone();
     let fields = schema_to_field_dtos(&stream_schema);
@@ -693,11 +685,11 @@ async fn scan(
     })
 }
 
-fn format_show_sql(source: &str, sample: u32, max_scan_rows: usize) -> String {
+fn format_show_sql(source: &RelationSource, sample: u32, max_scan_rows: usize) -> String {
     let summarize = if max_scan_rows == 0 {
         format!("SUMMARIZE {source};")
     } else {
-        format!("SUMMARIZE SELECT * FROM {source} LIMIT {max_scan_rows};")
+        format!("SUMMARIZE {};", source.all().limit(max_scan_rows).to_sql())
     };
     if sample == 0 {
         summarize
@@ -706,11 +698,11 @@ fn format_show_sql(source: &str, sample: u32, max_scan_rows: usize) -> String {
     }
 }
 
-fn stdin_show_sql_source(input_format: Option<InputFormatArg>) -> String {
+fn stdin_show_sql_source(input_format: Option<InputFormatArg>) -> RelationSource {
     let reader = input_format
         .and_then(stdin_sniff::StdinDataFormat::from_input_format)
         .map(stdin_sniff::StdinDataFormat::reader_fn);
-    crate::repl::ident::file_relation("-", reader)
+    RelationSource::file("-", reader)
 }
 
 fn write_report(report: &Report, format: OutputFormat) -> exn::Result<(), CliError> {
@@ -797,7 +789,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                 (
                     "stdin".to_owned(),
                     "-".to_owned(),
-                    "__goose_inspect".to_owned(),
+                    RelationSource::table("__goose_inspect")?,
                 )
             } else if local_exists {
                 if target.is_dir() {
@@ -821,7 +813,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                 (
                     args.target.clone(),
                     args.target.clone(),
-                    "__goose_inspect".to_owned(),
+                    RelationSource::table("__goose_inspect")?,
                 )
             } else if is_remote {
                 let source = dataset::uri_sql(&args.target);
@@ -834,7 +826,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
                         args.target
                     )));
                 }
-                let source = crate::repl::quote_table(&args.target)?;
+                let source = RelationSource::table(&args.target)?;
                 (args.target.clone(), args.target.clone(), source)
             };
 
@@ -960,7 +952,7 @@ pub(crate) async fn run(mut args: Inspect) -> exn::Result<(), CliError> {
         let source = if is_remote {
             dataset::uri_sql(&args.target)
         } else {
-            crate::repl::quote_table(&args.target)?
+            RelationSource::table(&args.target)?
         };
         if args.show_sql {
             return crate::output::stdout_line(format_args!(

@@ -56,6 +56,7 @@ use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
 use crate::error::CliError;
+use crate::internal_sql::RelationSource;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
 use crate::stdin_sniff;
@@ -547,13 +548,12 @@ pub(crate) async fn run_sql_with_upload(
             .absolute_path(std::path::Path::new(&input))
             .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let reader = if fmt == "tsv" { "read_tsv" } else { "read_csv" };
-        let source = repl::ident::file_relation(&path.to_string_lossy(), Some(reader));
-        let replacement = format!("FROM {source}");
+        let source = RelationSource::file(&path.to_string_lossy(), Some(reader));
+        let upload = RelationSource::table("__goose_upload")?.all().to_sql();
+        let select = source.all().to_sql();
         script = Some(match script.take() {
-            Some(existing) if existing.contains("FROM __goose_upload") => {
-                existing.replacen("FROM __goose_upload", &replacement, 1)
-            }
-            _ => format!("INSERT INTO {quoted_target} BY NAME SELECT * {replacement}"),
+            Some(existing) if existing.contains(&upload) => existing.replacen(&upload, &select, 1),
+            _ => format!("INSERT INTO {quoted_target} BY NAME {select}"),
         });
     }
     crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;

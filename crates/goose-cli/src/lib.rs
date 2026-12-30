@@ -27,6 +27,7 @@ mod error;
 mod execution_log;
 mod flock;
 mod inspect;
+mod internal_sql;
 mod job;
 mod job_ref;
 mod local_scan;

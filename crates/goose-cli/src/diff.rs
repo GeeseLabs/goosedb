@@ -34,6 +34,8 @@ use crate::dataset;
 use crate::dataset::Dataset;
 use crate::error::CliError;
 use crate::inspect::QueryRunner;
+use crate::internal_sql::Item;
+use crate::internal_sql::RelationSource;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
 use crate::output::truncate_agent_value;
@@ -218,7 +220,7 @@ pub struct DiffReport {
 struct ResolvedSource {
     display: String,
     describe_expr: String,
-    from_expr: String,
+    from_expr: RelationSource,
 }
 
 fn is_orderable_type(data_type: &str) -> bool {
@@ -260,10 +262,10 @@ fn resolve_named_source(raw: &str) -> exn::Result<ResolvedSource, CliError> {
             from_expr: dataset::uri_sql(raw),
         });
     }
-    let quoted = crate::repl::quote_table(raw)?;
+    let quoted = RelationSource::table(raw)?;
     Ok(ResolvedSource {
         display: raw.to_owned(),
-        describe_expr: quoted.clone(),
+        describe_expr: quoted.to_string(),
         from_expr: quoted,
     })
 }
@@ -396,8 +398,8 @@ pub fn compute_schema_diff(left: &[ColumnDef], right: &[ColumnDef]) -> SchemaDif
 
 /// Builds the keyed `FULL OUTER JOIN` + `IS DISTINCT FROM` SQL query.
 pub fn build_keyed_diff_sql(
-    left_from: &str,
-    right_from: &str,
+    left_from: &RelationSource,
+    right_from: &RelationSource,
     keys: &[String],
     shared: &[SharedColumn],
     limit: usize,
@@ -408,9 +410,9 @@ pub fn build_keyed_diff_sql(
         .filter(|c| !key_set.contains(&c.name.as_str()))
         .collect();
 
-    let mut select_items = vec![
-        "CASE WHEN __left.__present IS NULL THEN 'ADDED' WHEN __right.__present IS NULL THEN 'REMOVED' ELSE 'MODIFIED' END AS \"__diff\"".to_owned(),
-    ];
+    let mut select_items = vec![Item::Expr(
+        "CASE WHEN __left.__present IS NULL THEN 'ADDED' WHEN __right.__present IS NULL THEN 'REMOVED' ELSE 'MODIFIED' END".into(),
+    ).alias("__diff")];
     let mut join_conds = Vec::with_capacity(keys.len());
     let mut order_items = Vec::with_capacity(keys.len());
     for key in keys {
@@ -427,16 +429,15 @@ pub fn build_keyed_diff_sql(
         } else {
             (format!("__left.{qk}"), format!("__right.{qk}"))
         };
-        select_items.push(format!("COALESCE({lk}, {rk}) AS {qk}"));
+        let key_expr = format!("COALESCE({lk}, {rk})");
+        select_items.push(Item::Expr(key_expr.clone()).alias(key));
         join_conds.push(format!("{lk} IS NOT DISTINCT FROM {rk}"));
-        order_items.push(format!("COALESCE({lk}, {rk})"));
+        order_items.push(key_expr);
     }
 
     let mut diff_preds = Vec::new();
     for col in &non_keys {
         let qc = quote_ident(&col.name);
-        let left_alias = quote_ident(&format!("left.{}", col.name));
-        let right_alias = quote_ident(&format!("right.{}", col.name));
         let (lc, rc) = if col.left_type.eq_ignore_ascii_case(&col.right_type) {
             (format!("__left.{qc}"), format!("__right.{qc}"))
         } else {
@@ -445,9 +446,9 @@ pub fn build_keyed_diff_sql(
                 format!("CAST(__right.{qc} AS VARCHAR)"),
             )
         };
-        select_items.push(format!("{lc} AS {left_alias}"));
-        select_items.push(format!("{rc} AS {right_alias}"));
         diff_preds.push(format!("{lc} IS DISTINCT FROM {rc}"));
+        select_items.push(Item::Expr(lc).alias(&format!("left.{}", col.name)));
+        select_items.push(Item::Expr(rc).alias(&format!("right.{}", col.name)));
     }
 
     let mut where_clause = "__left.__present IS NULL OR __right.__present IS NULL".to_owned();
@@ -457,62 +458,69 @@ pub fn build_keyed_diff_sql(
         where_clause.push(')');
     }
 
-    format!(
-        "WITH __left AS (SELECT 1 AS __present, * FROM {left_from}), __right AS (SELECT 1 AS __present, * FROM {right_from}) SELECT {} FROM __left FULL OUTER JOIN __right ON {} WHERE {} ORDER BY {} LIMIT {}",
-        select_items.join(", "),
-        join_conds.join(" AND "),
-        where_clause,
-        order_items.join(", "),
-        limit,
-    )
+    let side = |source: &RelationSource, alias| {
+        source
+            .select([Item::One.alias("__present"), Item::Star])
+            .subquery(alias)
+    };
+    side(left_from, "__left")
+        .full_join(&side(right_from, "__right"), &join_conds.join(" AND "))
+        .select(select_items)
+        .filter(where_clause)
+        .order_by(order_items.join(", "))
+        .limit(limit)
+        .to_sql()
 }
 
 /// Builds the pair of multiset `EXCEPT ALL` queries `(removed_sql, added_sql)` for unkeyed diff.
 pub fn build_multiset_diff_sql(
-    left_from: &str,
-    right_from: &str,
+    left_from: &RelationSource,
+    right_from: &RelationSource,
     shared: &[SharedColumn],
     limit: usize,
 ) -> (String, String) {
-    let proj = if shared.is_empty() {
-        "*".to_owned()
-    } else {
-        shared
+    let project = |source: &RelationSource| {
+        if shared.is_empty() {
+            return source.all().to_sql();
+        }
+        let items = shared
             .iter()
             .map(|c| {
-                let qc = quote_ident(&c.name);
                 if c.left_type.eq_ignore_ascii_case(&c.right_type) {
-                    qc
+                    Item::Column(c.name.clone())
                 } else {
-                    format!("CAST({qc} AS VARCHAR) AS {qc}")
+                    Item::Expr(format!("CAST({} AS VARCHAR)", quote_ident(&c.name))).alias(&c.name)
                 }
             })
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect::<Vec<_>>();
+        source.select(items).to_sql()
     };
-    let removed = format!(
-        "SELECT {proj} FROM {left_from} EXCEPT ALL SELECT {proj} FROM {right_from} LIMIT {limit}"
-    );
-    let added = format!(
-        "SELECT {proj} FROM {right_from} EXCEPT ALL SELECT {proj} FROM {left_from} LIMIT {limit}"
-    );
-    (removed, added)
+    let left = project(left_from);
+    let right = project(right_from);
+    (
+        format!("{left} EXCEPT ALL {right} LIMIT {limit}"),
+        format!("{right} EXCEPT ALL {left} LIMIT {limit}"),
+    )
 }
 
-fn build_summary_sql(from_expr: &str, shared: &[SharedColumn]) -> String {
-    let mut items = vec!["COUNT(*) AS __row_count".to_owned()];
+fn build_summary_sql(from_expr: &RelationSource, shared: &[SharedColumn]) -> String {
+    let mut items = vec![Item::Expr("COUNT(*)".into()).alias("__row_count")];
     for (idx, col) in shared.iter().enumerate() {
         let qc = quote_ident(&col.name);
-        items.push(format!("COUNT(*) - COUNT({qc}) AS __nulls_{idx}"));
-        if is_orderable_type(&col.left_type) && is_orderable_type(&col.right_type) {
-            items.push(format!("CAST(MIN({qc}) AS VARCHAR) AS __min_{idx}"));
-            items.push(format!("CAST(MAX({qc}) AS VARCHAR) AS __max_{idx}"));
-        } else {
-            items.push(format!("CAST(NULL AS VARCHAR) AS __min_{idx}"));
-            items.push(format!("CAST(NULL AS VARCHAR) AS __max_{idx}"));
+        items.push(Item::Expr(format!("COUNT(*) - COUNT({qc})")).alias(&format!("__nulls_{idx}")));
+        let orderable = is_orderable_type(&col.left_type) && is_orderable_type(&col.right_type);
+        for (func, alias) in [("MIN", "min"), ("MAX", "max")] {
+            let value = if orderable {
+                format!("{func}({qc})")
+            } else {
+                "NULL".into()
+            };
+            items.push(
+                Item::Expr(format!("CAST({value} AS VARCHAR)")).alias(&format!("__{alias}_{idx}")),
+            );
         }
     }
-    format!("SELECT {} FROM {from_expr}", items.join(", "))
+    from_expr.select(items).to_sql()
 }
 
 /// Resolves a source for a coordinator. Local data goes into `inputs`; `packed` keeps the file
@@ -542,7 +550,7 @@ fn resolve_remote_source(
         return Ok(ResolvedSource {
             display: raw.to_owned(),
             describe_expr: upload_alias.to_owned(),
-            from_expr: upload_alias.to_owned(),
+            from_expr: RelationSource::table(upload_alias)?,
         });
     }
     if !is_uri(raw) && dataset::is_explicit_local_path(raw) {
@@ -558,7 +566,7 @@ async fn describe_columns(
     src: &ResolvedSource,
 ) -> exn::Result<Vec<ColumnDef>, CliError> {
     let (schema, _) = runner
-        .query_batches(&format!("SELECT * FROM {} LIMIT 0", src.from_expr))
+        .query_batches(&src.from_expr.all().limit(0).to_sql())
         .await?;
     Ok(schema
         .fields
@@ -579,7 +587,7 @@ struct SideSummary {
 
 async fn run_summary(
     runner: &mut QueryRunner,
-    from_expr: &str,
+    from_expr: &RelationSource,
     shared: &[SharedColumn],
 ) -> exn::Result<SideSummary, CliError> {
     let sql = build_summary_sql(from_expr, shared);
@@ -805,16 +813,15 @@ async fn ensure_unique_keys(
     runner: &mut QueryRunner,
     side: &str,
     display: &str,
-    from_expr: &str,
+    from_expr: &RelationSource,
     keys: &[String],
 ) -> exn::Result<(), CliError> {
-    let quoted_keys = keys
-        .iter()
-        .map(|k| quote_ident(k))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql =
-        format!("SELECT 1 FROM {from_expr} GROUP BY {quoted_keys} HAVING COUNT(*) > 1 LIMIT 1");
+    let sql = from_expr
+        .select([Item::One])
+        .group_by(keys)
+        .having("COUNT(*) > 1")
+        .limit(1)
+        .to_sql();
     let (_, batches) = runner.query_batches(&sql).await?;
     if batches.iter().any(|b| b.num_rows > 0) {
         let key_list = keys.join(", ");
