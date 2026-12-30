@@ -80,13 +80,11 @@ impl CatalogState {
             SqlStatement::RenameTable { new_name, .. } => {
                 let renamed = session.renamed_table(name, new_name);
                 self.session.unregister_table(name);
-                self.registrations.remove(name);
                 renamed
             }
             _ => unreachable!("matched above"),
         };
         let source = goose_io::MemoryTableSource::new(next_name.clone(), schema, Vec::new());
-        self.registrations.remove(&next_name);
         self.session
             .register_table_with_sink_target(next_name, Arc::new(source), target);
         Ok(())
@@ -303,9 +301,7 @@ impl ControlPlane {
         let state = self.catalog.read_state();
         let mut preview = CatalogState {
             session: state.session.fork_for_inspection(),
-            registrations: state.registrations.clone(),
             adhoc_epoch: state.adhoc_epoch,
-            memory_epoch: state.memory_epoch,
         };
         drop(state);
         drop(gate);
@@ -469,7 +465,6 @@ impl ControlPlane {
                 }
                 SqlStatement::DropTable { name, .. } => {
                     preview.session.unregister_table(&name);
-                    preview.registrations.remove(&name);
                     None
                 }
                 _ => None,
@@ -480,7 +475,6 @@ impl ControlPlane {
                     schema,
                     Vec::new(),
                 ));
-                preview.registrations.remove(&name);
                 preview
                     .session
                     .register_table_with_sink_target(name, source, Some(target));

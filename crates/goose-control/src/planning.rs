@@ -72,14 +72,16 @@ impl PreparedStatement {
 pub struct AdmissionPlan {
     pub prepared: PreparedStatement,
     pub(crate) sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
-    pub(crate) memory_epoch: u64,
+    pub(crate) catalog_revision: u64,
     pub(crate) adhoc_epoch: u64,
     pub(crate) cache_probe: Option<crate::result_cache::CacheProbe>,
 }
 
 impl AdmissionPlan {
     pub(crate) fn valid_for(&self, state: &CatalogState) -> bool {
-        if self.memory_epoch != state.memory_epoch || self.adhoc_epoch != state.adhoc_epoch {
+        if self.catalog_revision != state.session.catalog_revision
+            || self.adhoc_epoch != state.adhoc_epoch
+        {
             return false;
         }
         let effective = state.session.effective_catalog();
@@ -117,11 +119,9 @@ impl ControlPlane {
         let state = self.catalog.read_state();
         CatalogState {
             session: state.session.fork_for_discovery(cancel),
-            registrations: state.registrations.clone(),
             adhoc_epoch: self
                 .adhoc_write_epoch
                 .load(std::sync::atomic::Ordering::Acquire),
-            memory_epoch: state.memory_epoch,
         }
     }
 
@@ -419,7 +419,7 @@ impl ControlPlane {
             AdmissionPlan {
                 prepared,
                 sources,
-                memory_epoch: state.memory_epoch,
+                catalog_revision: state.session.catalog_revision,
                 adhoc_epoch: state.adhoc_epoch,
                 cache_probe,
             },

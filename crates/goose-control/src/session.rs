@@ -302,7 +302,8 @@ impl ControlPlane {
                 let policy = overlay.table_policy();
                 let principal = self.principal.clone();
                 let locations: std::collections::BTreeMap<_, _> = state
-                    .registrations
+                    .session
+                    .table_stamps()
                     .iter()
                     .map(|(name, stamp)| (name.clone(), stamp.location.clone()))
                     .collect();

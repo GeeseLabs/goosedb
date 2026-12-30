@@ -55,6 +55,45 @@ impl SessionContext {
         statement: SqlStatement,
         virtual_table_schema: impl FnOnce(&str) -> Option<Schema>,
     ) -> exn::Result<SqlOutput, DataFrameError> {
+        let changed_stamp = match &statement {
+            SqlStatement::DropTable { name, .. }
+            | SqlStatement::CreateTable { name, .. }
+            | SqlStatement::CloneTable { name, .. }
+            | SqlStatement::AlterTable { name, .. }
+            | SqlStatement::RenameTable { name, .. } => Some(name.clone()),
+            SqlStatement::DropSchema { name, .. } => Some(name.join(".")),
+            _ => None,
+        };
+        let mutates_catalog = matches!(
+            &statement,
+            SqlStatement::CreateTable { .. }
+                | SqlStatement::CloneTable { .. }
+                | SqlStatement::DropTable { .. }
+                | SqlStatement::CreateSchema { .. }
+                | SqlStatement::DropSchema { .. }
+                | SqlStatement::AlterTable { .. }
+                | SqlStatement::RenameTable { .. }
+                | SqlStatement::CreateView { .. }
+                | SqlStatement::DropView { .. }
+        );
+        let output = self.execute_direct_ddl_inner(statement, virtual_table_schema)?;
+        if let Some(name) = changed_stamp {
+            if let Some(canonical) = self.resolve_registered_key(&name).map(str::to_owned) {
+                self.table_stamps.remove(&canonical);
+            }
+            self.table_stamps.remove(&name);
+        }
+        if mutates_catalog {
+            self.catalog_changed();
+        }
+        Ok(output)
+    }
+
+    fn execute_direct_ddl_inner(
+        &mut self,
+        statement: SqlStatement,
+        virtual_table_schema: impl FnOnce(&str) -> Option<Schema>,
+    ) -> exn::Result<SqlOutput, DataFrameError> {
         let _context = self.enter_context();
         self.validate_statement_location(&statement)?;
         if self.is_read_only()

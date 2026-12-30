@@ -185,7 +185,7 @@ impl ControlPlane {
         // Resolve the cache key completely outside the CatalogState read lock so
         // filesystem/object-store stamp probes never block concurrent catalog writers.
         struct CacheCatalogStamp {
-            memory_epoch: u64,
+            catalog_revision: u64,
             adhoc_epoch: u64,
             sources: HashMap<String, Arc<dyn goose_io::TableSource>>,
         }
@@ -235,7 +235,7 @@ impl ControlPlane {
                             &pre_catalog,
                         );
                         let validation = CacheCatalogStamp {
-                            memory_epoch: state.memory_epoch,
+                            catalog_revision: state.session.catalog_revision,
                             adhoc_epoch: state.adhoc_epoch,
                             sources: pre_catalog,
                         };
@@ -279,7 +279,7 @@ impl ControlPlane {
             let resolved_cache_key = match (pre_resolved_cache_key, cache_validation) {
                 (Some(key), Some(stamp)) => {
                     let effective = guard.effective_catalog();
-                    let still_valid = state.memory_epoch == stamp.memory_epoch
+                    let still_valid = state.session.catalog_revision == stamp.catalog_revision
                         && state.adhoc_epoch == stamp.adhoc_epoch
                         && stamp.sources.iter().all(|(name, src)| {
                             effective.get(name).is_some_and(|cur| Arc::ptr_eq(cur, src))

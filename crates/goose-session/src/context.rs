@@ -28,6 +28,7 @@ mod scan_uri;
 mod system_schema;
 mod temporary;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -61,7 +62,10 @@ pub use optimize::MaintenanceCounts;
 pub use optimize::OptimizeLocation;
 pub use optimize::OptimizeOptions;
 pub use optimize::optimize_output;
+pub use registration::FileStamp;
+pub use registration::RegisteredTableStamp;
 pub use registration::StorageRevisions;
+pub use registration::TableRegistrationKind;
 pub use runtime::CatalogMetadata;
 pub use runtime::MountedRelation;
 pub use runtime::MountedTable;
@@ -265,6 +269,7 @@ pub struct SessionSnapshot {
     // SQL readers follow commits. Independent API snapshots have no entry.
     sink_origins: HashMap<String, registration::SinkOrigin>,
     table_storage: HashMap<String, TableStorageOwnership>,
+    table_stamps: BTreeMap<String, RegisteredTableStamp>,
     stdin_buffer: Option<Arc<goose_io::StdinBuffer>>,
     read_only: bool,
     sandbox: SessionSandbox,
@@ -402,6 +407,7 @@ impl SessionContext {
             sink_targets: HashMap::new(),
             sink_origins: HashMap::new(),
             table_storage: HashMap::new(),
+            table_stamps: BTreeMap::new(),
             stdin_buffer: None,
             read_only: false,
             sandbox: SessionSandbox::default(),
@@ -737,6 +743,33 @@ impl SessionContext {
             }
             self.sink_origins.insert(name.into(), origin);
         }
+        if let Some(stamp) = self.table_stamps.get_mut(name) {
+            stamp.explicit_location = explicit_location;
+        }
+    }
+
+    /// Returns all rich registration stamps currently attached to registered tables in this
+    /// session.
+    pub fn table_stamps(&self) -> &BTreeMap<String, RegisteredTableStamp> {
+        &self.table_stamps
+    }
+
+    /// Returns the rich registration stamp for a registered table, if present.
+    pub fn table_stamp(&self, name: &str) -> Option<&RegisteredTableStamp> {
+        self.table_stamps.get(name)
+    }
+
+    /// Attaches or replaces the rich registration stamp for a registered table and advances
+    /// `catalog_revision`.
+    pub fn set_table_stamp(&mut self, name: impl Into<String>, stamp: RegisteredTableStamp) {
+        self.table_stamps.insert(name.into(), stamp);
+        self.catalog_changed();
+    }
+
+    /// Advances `catalog_revision` for external catalog/storage updates that affect query caching
+    /// or admission validity.
+    pub fn bump_catalog_revision(&mut self) {
+        self.catalog_changed();
     }
 
     pub fn with_spill_dir(mut self, spill_dir: impl Into<PathBuf>) -> Self {

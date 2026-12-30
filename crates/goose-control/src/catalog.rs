@@ -33,19 +33,9 @@ pub use self::types::*;
 pub use self::view::CatalogView;
 use crate::ControlError;
 
-#[derive(Clone)]
-pub(crate) struct RegistrationStamp {
-    pub(crate) location: String,
-    explicit_location: bool,
-    pub(crate) revision: String,
-    pub(crate) registration: Registration,
-}
-
 pub(crate) struct CatalogState {
     pub(crate) session: SessionContext,
-    pub(crate) registrations: BTreeMap<String, RegistrationStamp>,
     pub(crate) adhoc_epoch: u64,
-    pub(crate) memory_epoch: u64,
 }
 
 impl CatalogState {
@@ -55,7 +45,7 @@ impl CatalogState {
             // Storage metadata does not encode SQL LOCATION. A refresh of
             // the same path retains its binding even if it has a mount alias.
             record.sink_options.explicit_location |=
-                self.registrations.get(&record.name).is_some_and(|stamp| {
+                self.session.table_stamp(&record.name).is_some_and(|stamp| {
                     stamp.explicit_location
                         && goose_io::same_storage_location(&stamp.location, &record.location)
                 });
@@ -64,19 +54,20 @@ impl CatalogState {
                 &src.session,
                 record.sink_options.explicit_location,
             );
-            self.remember_registration(&record);
+            if self.session.table_stamp(&record.name).is_none() {
+                self.remember_registration(&record);
+            }
         }
     }
 
     fn remember_registration(&mut self, record: &TableRecord) {
-        self.memory_epoch = self.memory_epoch.wrapping_add(1);
-        self.registrations.insert(
+        self.session.set_table_stamp(
             record.name.clone(),
-            RegistrationStamp {
+            goose_session::context::RegisteredTableStamp {
                 location: record.location.clone(),
                 explicit_location: record.sink_options.explicit_location,
                 revision: record.revision.clone(),
-                registration: record.registration.clone(),
+                kind: record.registration.clone(),
             },
         );
     }
@@ -93,7 +84,7 @@ impl CatalogState {
             ));
         }
         let (name, source) = self.session.catalog().get_key_value(name)?;
-        let stamp = self.registrations.get(name);
+        let stamp = self.session.table_stamp(name);
         let target = self.session.sink_target(name);
         let location = if let Some(stamp) = stamp {
             stamp.location.clone()
@@ -118,8 +109,8 @@ impl CatalogState {
         }
         if let Some(stamp) = stamp {
             record.revision.clone_from(&stamp.revision);
-            record.registration.clone_from(&stamp.registration);
-            if matches!(stamp.registration, Registration::Custom { .. }) {
+            record.registration.clone_from(&stamp.kind);
+            if matches!(stamp.kind, Registration::Custom { .. }) {
                 record.kind = TableKind::Custom;
             }
         }
@@ -227,9 +218,7 @@ impl ControlCatalog {
         Self {
             state: Arc::new(RwLock::new(CatalogState {
                 session,
-                registrations: BTreeMap::new(),
                 adhoc_epoch: 0,
-                memory_epoch: 0,
             })),
         }
     }
@@ -239,9 +228,7 @@ impl ControlCatalog {
         Self {
             state: Arc::new(RwLock::new(CatalogState {
                 session: state.session.fork().with_global_context(global),
-                registrations: state.registrations.clone(),
                 adhoc_epoch: state.adhoc_epoch,
-                memory_epoch: state.memory_epoch,
             })),
         }
     }
@@ -286,9 +273,7 @@ impl ControlCatalog {
         session.set_location_policy(policy);
         let mut overlay = CatalogState {
             session,
-            registrations: state.registrations.clone(),
             adhoc_epoch: state.adhoc_epoch,
-            memory_epoch: state.memory_epoch,
         };
         if let Some(bootstrap) = bootstrap {
             let runtime = bootstrap.runtime_context();
@@ -375,12 +360,11 @@ impl ControlCatalog {
         let mut state = self.state.write();
         for name in changes.removed {
             state.session.unregister_table(&name);
-            state.registrations.remove(&name);
         }
         state.session.clear_adhoc_sources();
         state.import_sources(staged, changes.records);
         state.adhoc_epoch = epoch;
-        state.memory_epoch = state.memory_epoch.wrapping_add(1);
+        state.session.bump_catalog_revision();
     }
 
     pub fn set_default_storage_credentials(&self, credentials: StorageCredentials) {
@@ -441,10 +425,10 @@ impl ControlCatalog {
 
 #[cfg(feature = "test-utils")]
 impl ControlCatalog {
-    /// Runs `f` against the catalog's mutable root session while advancing `memory_epoch`.
+    /// Runs `f` against the catalog's mutable root session while advancing `catalog_revision`.
     pub fn with_session_mut_for_test<R>(&self, f: impl FnOnce(&mut SessionContext) -> R) -> R {
         let mut state = self.write_state();
-        state.memory_epoch = state.memory_epoch.wrapping_add(1);
+        state.session.bump_catalog_revision();
         f(&mut state.session)
     }
 }

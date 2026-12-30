@@ -135,7 +135,8 @@ impl JobManager {
                     || state.session.catalog_table_exists(alias).unwrap_or(false)
                     || state.session.table_schema(alias).is_some()
                     || state
-                        .registrations
+                        .session
+                        .table_stamps()
                         .keys()
                         .any(|k| matches_name(k, None, alias))
                     || effective.keys().any(|k| matches_name(k, None, alias));
@@ -247,10 +248,8 @@ impl JobManager {
 
         let mut state = control.catalog.write_state();
         for (alias, source) in bound_sources {
-            state.registrations.remove(&alias);
             state.session.register_table(alias, source);
         }
-        state.memory_epoch = state.memory_epoch.wrapping_add(1);
         Ok(pins)
     }
 }

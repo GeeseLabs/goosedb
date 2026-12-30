@@ -189,7 +189,7 @@ fn extract_source_probe(
         .get(table_name)
         .is_some_and(|registered| Arc::ptr_eq(registered, source));
     let reg_stamp = matches_catalog
-        .then(|| state.registrations.get(table_name))
+        .then(|| state.session.table_stamp(table_name))
         .flatten();
     let credentials = || source_credentials(state, table_name, source.as_ref());
     let registered_location = || {
@@ -208,7 +208,7 @@ fn extract_source_probe(
             current_snapshot_id,
             format_version,
         } => {
-            let (pinned, metadata) = match reg_stamp.map(|s| &s.registration) {
+            let (pinned, metadata) = match reg_stamp.map(|s| &s.kind) {
                 Some(Registration::Iceberg {
                     pinned, metadata, ..
                 }) => (*pinned, metadata.clone()),
@@ -240,7 +240,7 @@ fn extract_source_probe(
             if let Some(Registration::Parquet {
                 files: Some(stamps),
                 ..
-            }) = reg_stamp.map(|s| &s.registration)
+            }) = reg_stamp.map(|s| &s.kind)
                 && !stamps.is_empty()
             {
                 return Some(SourceProbe::Files {
@@ -296,7 +296,7 @@ fn extract_source_probe(
             Some(SourceProbe::Memory {
                 name: table_name.to_owned(),
                 revision: stamp.revision.clone(),
-                catalog_revision: state.memory_epoch,
+                catalog_revision: state.session.catalog_revision,
                 rows: source
                     .estimated_row_count()
                     .map(goose_ir::stats::Estimate::costing_value),
