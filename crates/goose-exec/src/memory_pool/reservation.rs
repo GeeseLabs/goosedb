@@ -17,15 +17,15 @@ use std::sync::atomic::Ordering;
 
 use goose_vector::RowVector;
 
-use super::MemoryPool;
-use super::slabs::AcquiredSlabs;
-use super::slabs::SLAB_SHARDS;
-use super::slabs::ShardWriteGuards;
-use super::slabs::SharedSlabs;
-use super::slabs::SlabKey;
-use super::slabs::group_by_shard;
-use super::slabs::slab_shard_idx;
 use crate::error::ExecError;
+use crate::memory_pool::MemoryPool;
+use crate::memory_pool::slabs::AcquiredSlabs;
+use crate::memory_pool::slabs::SLAB_SHARDS;
+use crate::memory_pool::slabs::ShardWriteGuards;
+use crate::memory_pool::slabs::SharedSlabs;
+use crate::memory_pool::slabs::SlabKey;
+use crate::memory_pool::slabs::group_by_shard;
+use crate::memory_pool::slabs::slab_shard_idx;
 
 /// Minimum consecutive small `try_grow` calls before engaging wholesale quantum prefetch, so
 /// one-shot allocations and tiny builds remain byte-exact without peak inflation.

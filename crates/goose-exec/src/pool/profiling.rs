@@ -22,8 +22,8 @@ use std::time::Duration;
 use goose_ir::timeline::DriverInterval;
 use goose_ir::timeline::{self};
 
-use super::DriverBlock;
-use super::ScopeTask;
+use crate::pool::DriverBlock;
+use crate::pool::ScopeTask;
 
 /// Per-tenant driver counters captured in a worker slot snapshot.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -43,10 +43,10 @@ pub struct Pending {
 
 /// Accessed under the scheduler's existing queue lock. Only captured pipelines insert entries.
 #[derive(Default)]
-pub(super) struct DriverQueues(BTreeMap<(usize, usize), Pending>);
+pub(crate) struct DriverQueues(BTreeMap<(usize, usize), Pending>);
 
 impl DriverQueues {
-    pub(super) fn ready(&mut self, pipeline: usize, driver: usize) {
+    pub(crate) fn ready(&mut self, pipeline: usize, driver: usize) {
         if !timeline::is_active() || pipeline == 0 {
             return;
         }
@@ -61,7 +61,7 @@ impl DriverQueues {
         });
     }
 
-    pub(super) fn park(
+    pub(crate) fn park(
         &mut self,
         task: &ScopeTask,
         driver: usize,
@@ -91,7 +91,7 @@ impl DriverQueues {
         }
     }
 
-    pub(super) fn dispatch(&mut self, pipeline: usize, driver: usize) {
+    pub(crate) fn dispatch(&mut self, pipeline: usize, driver: usize) {
         if !timeline::is_active() || pipeline == 0 {
             return;
         }

@@ -16,8 +16,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use super::MemoryPool;
 use crate::error::ExecError;
+use crate::memory_pool::MemoryPool;
 
 /// Sampling stride for the process RSS safety valve (one lightweight check per 4 MiB of
 /// cumulative root reservations, keeping the hot path to a single relaxed atomic add).
@@ -62,7 +62,7 @@ fn rss_release_epoch_bytes(limit_bytes: usize) -> usize {
 
 #[derive(Debug)]
 #[repr(align(64))]
-pub(super) struct RssSampleState {
+pub(crate) struct RssSampleState {
     last_rss_sample_ns: AtomicU64,
     last_rss_bytes: AtomicUsize,
     last_rss_release_epoch: AtomicU64,
@@ -71,7 +71,7 @@ pub(super) struct RssSampleState {
 }
 
 impl RssSampleState {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last_rss_sample_ns: AtomicU64::new(UNSET_NS),
             last_rss_bytes: AtomicUsize::new(0),
@@ -89,7 +89,7 @@ impl RssSampleState {
 }
 
 impl MemoryPool {
-    pub(super) fn record_release_for_rss(&self, bytes: usize) {
+    pub(crate) fn record_release_for_rss(&self, bytes: usize) {
         if !self.rss_pressure_active.0.load(Ordering::Relaxed) {
             return;
         }
@@ -113,7 +113,7 @@ impl MemoryPool {
     /// `rss + bytes` breaches the host/cgroup redline (default `86%`), invokes a cooldown-gated
     /// allocator dirty-page purge (`arena.<all>.purge`, `500 ms` cooldown) and re-checks before
     /// rejecting with `MemoryLimitExceeded` so operators spill instead of tripping OS OOM-kill.
-    pub(super) fn check_rss_safety_valve(
+    pub(crate) fn check_rss_safety_valve(
         &self,
         bytes: usize,
         operator: &str,
