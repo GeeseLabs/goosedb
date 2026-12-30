@@ -53,7 +53,7 @@ pub use plan_bounds::filter_bounds_test_counters;
 pub use plan_bounds::reset_bounds_test_counters;
 pub use slot::OrderKey;
 pub use slot::SchemaSlotIndex;
-#[cfg(any(feature = "test-utils", debug_assertions))]
+#[cfg(feature = "test-utils")]
 pub use slot::TEST_SLOT_FIELDS;
 pub use slot::column_slot;
 pub use slot::cte_replay_slots;
@@ -890,7 +890,7 @@ impl LogicalProperties {
 
     /// Compute the attribute closure of `seed` using an explicit output column count when
     /// `self.schema` has not yet been attached during node construction.
-    pub(super) fn fd_closure_with_width(
+    pub(crate) fn fd_closure_with_width(
         &self,
         seed: &[usize],
         schema_len: usize,
@@ -1856,17 +1856,16 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
     }
 }
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
-    use super::BinaryOp;
-    use super::DataType;
-    use super::Expr;
-    use super::LogicalProperties;
-    use super::NumericBound;
-    use super::Schema;
-    use super::SchemaSlotIndex;
-    use super::bounds;
+    use crate::properties::BinaryOp;
+    use crate::properties::DataType;
+    use crate::properties::Expr;
+    use crate::properties::LogicalProperties;
+    use crate::properties::NumericBound;
+    use crate::properties::Schema;
+    use crate::properties::SchemaSlotIndex;
+    use crate::properties::bounds;
 
     std::thread_local! {
         pub static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

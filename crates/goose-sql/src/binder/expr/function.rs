@@ -28,10 +28,10 @@ use goose_ir::UntypedWindowExpr;
 use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
 
-use super::SelectAliases;
-use super::ensure_arity_untyped;
-use super::object_name_str;
 use crate::binder::SqlBinder;
+use crate::binder::expr::SelectAliases;
+use crate::binder::expr::ensure_arity_untyped;
+use crate::binder::expr::object_name_str;
 use crate::binder::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -62,7 +62,7 @@ struct BindContext<'a> {
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn lower_function(
+    pub(crate) fn lower_function(
         &self,
         func: &Function,
         scope: &BindScope,
@@ -258,7 +258,7 @@ impl SqlBinder<'_> {
                     goose_function::type_check(arg, &schema).map_err(SqlError::from_function)?,
                 );
             }
-            let display = super::SelectSpecials::grouping_display_name(&typed);
+            let display = crate::binder::expr::SelectSpecials::grouping_display_name(&typed);
             let id = goose_ir::next_column_id();
             self.specials.borrow_mut().groupings.insert(id, typed);
             return Ok(UntypedExpr::Column {
@@ -473,7 +473,7 @@ impl SqlBinder<'_> {
         let typed =
             goose_function::type_check_window(w, &schema).map_err(SqlError::from_function)?;
         let wid = goose_ir::next_column_id();
-        let display = super::display::format_window_function(func);
+        let display = crate::binder::expr::display::format_window_function(func);
         self.specials
             .borrow_mut()
             .windows
@@ -708,7 +708,9 @@ impl SqlBinder<'_> {
                 .ok_or_else(|| SqlError::invalid_sql("DATE_BIN requires an interval width"))?
                 .into_parts()?;
             let mut args = vec![
-                UntypedExpr::Literal(ScalarValue::Utf8(super::unit_name(unit).to_owned())),
+                UntypedExpr::Literal(ScalarValue::Utf8(
+                    crate::binder::expr::unit_name(unit).to_owned(),
+                )),
                 count,
             ];
             args.extend(self.lower_fn_args(tail, scope, aliases)?);
@@ -1095,7 +1097,7 @@ fn bind_window_frame(
     let bind_range_bound =
         |b: &ast::WindowFrameBound| -> exn::Result<FrameBound<RangeOffset>, SqlError> {
             let parse_offset = |e: &SqlExpr| -> exn::Result<RangeOffset, SqlError> {
-                if let Ok(super::interval::Operand::Width(width)) =
+                if let Ok(crate::binder::expr::interval::Operand::Width(width)) =
                     binder.additive_operand(e, &BindScope::default(), &SelectAliases::default())
                 {
                     width.eval_range_offset()
@@ -1203,7 +1205,7 @@ fn extend_window(
     Ok(result)
 }
 
-pub(in crate::binder) fn resolve_named_windows(
+pub(crate) fn resolve_named_windows(
     defs: &[ast::NamedWindowDefinition],
 ) -> exn::Result<NamedWindows, SqlError> {
     let mut definitions = std::collections::HashMap::new();

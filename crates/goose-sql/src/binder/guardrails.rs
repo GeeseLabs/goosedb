@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::sample::BoundSampleCall;
-use super::sample::parse_sample_call;
+use crate::binder::sample::BoundSampleCall;
+use crate::binder::sample::parse_sample_call;
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
 
@@ -39,7 +39,7 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
             true
         }
         Statement::Catalog(c) => {
-            if !super::catalog::bind_catalog_command(*c)
+            if !crate::binder::catalog::bind_catalog_command(*c)
                 .map_err(diagnostic)?
                 .allowed_read_only()
             {

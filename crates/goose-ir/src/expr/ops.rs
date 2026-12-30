@@ -919,7 +919,7 @@ fn temporal_unit_output(unit: Option<&Expr>, input: DataType) -> DataType {
     }
 }
 
-pub(super) fn round_decimal_scale(args: &[Expr], s: i8) -> i8 {
+pub(crate) fn round_decimal_scale(args: &[Expr], s: i8) -> i8 {
     match args.get(1) {
         None => 0,
         Some(Expr::Literal(ScalarValue::Int64(n))) => (*n).clamp(0, i64::from(s)) as i8,
@@ -932,7 +932,7 @@ pub(super) fn round_decimal_scale(args: &[Expr], s: i8) -> i8 {
     }
 }
 
-pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
+pub(crate) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
     match func {
         ScalarFunc::Upper
         | ScalarFunc::Chr

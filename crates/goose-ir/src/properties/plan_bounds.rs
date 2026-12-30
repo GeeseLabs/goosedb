@@ -18,13 +18,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use super::NumericBound;
-use super::SchemaSlotIndex;
-use super::checked_integer_bound;
-use super::column_slot;
-use super::cte_replay_slots;
-use super::equal_slots;
-use super::expr_numeric_bound;
 use crate::AggFunc;
 use crate::BinaryOp;
 use crate::Expr;
@@ -35,6 +28,13 @@ use crate::StatisticsProvider;
 use crate::WindowExpr;
 use crate::WindowFunc;
 use crate::domain::ProvenDomain;
+use crate::properties::NumericBound;
+use crate::properties::SchemaSlotIndex;
+use crate::properties::checked_integer_bound;
+use crate::properties::column_slot;
+use crate::properties::cte_replay_slots;
+use crate::properties::equal_slots;
+use crate::properties::expr_numeric_bound;
 use crate::split_conjunction_ref;
 use crate::stats::cardinality::estimate_with_evidence;
 

@@ -19,8 +19,8 @@ use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::UntypedExpr;
 
-use super::SelectAliases;
 use crate::binder::SqlBinder;
+use crate::binder::expr::SelectAliases;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
 use crate::binder::scope::ResolveError;
@@ -95,7 +95,7 @@ impl SqlBinder<'_> {
         Ok(None)
     }
 
-    pub(super) fn try_resolve_name_untyped(
+    pub(crate) fn try_resolve_name_untyped(
         &self,
         scope: &BindScope,
         qualifier: Option<&[IdentRef<'_>]>,
@@ -110,7 +110,7 @@ impl SqlBinder<'_> {
             }))
     }
 
-    pub(super) fn resolve_name_untyped(
+    pub(crate) fn resolve_name_untyped(
         &self,
         scope: &BindScope,
         qualifier: Option<&[IdentRef<'_>]>,
@@ -123,7 +123,7 @@ impl SqlBinder<'_> {
             })
     }
 
-    pub(super) fn lower_compound_identifier(
+    pub(crate) fn lower_compound_identifier(
         &self,
         parts: &[ast::Ident],
         scope: &BindScope,
@@ -158,7 +158,7 @@ impl SqlBinder<'_> {
         self.resolve_name_untyped(scope, Some(qualifier), *name, aliases)
     }
 
-    pub(super) fn statement_time_micros(&self) -> exn::Result<i64, SqlError> {
+    pub(crate) fn statement_time_micros(&self) -> exn::Result<i64, SqlError> {
         if let Some(value) = self.statement_time.get() {
             return Ok(value);
         }
@@ -175,7 +175,7 @@ impl SqlBinder<'_> {
         Ok(value)
     }
 
-    pub(super) fn bind_expression_query(
+    pub(crate) fn bind_expression_query(
         &self,
         query: &Query,
         scope: &BindScope,

@@ -20,11 +20,6 @@
 
 use std::borrow::Cow;
 
-use super::Estimate;
-use super::cardinality::DEFAULT_BASE_ROWS;
-use super::estimate_predicate_selectivity;
-use super::literal_domain;
-use super::scan_cardinality;
 use crate::BinaryOp;
 use crate::ColumnId;
 use crate::Expr;
@@ -34,6 +29,11 @@ use crate::LogicalPlan;
 use crate::Schema;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
+use crate::stats::Estimate;
+use crate::stats::cardinality::DEFAULT_BASE_ROWS;
+use crate::stats::estimate_predicate_selectivity;
+use crate::stats::literal_domain;
+use crate::stats::scan_cardinality;
 
 /// The parts of an operator that decide how many rows and distinct keys leave it.
 pub enum InputNode<'a, P> {

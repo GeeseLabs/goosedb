@@ -351,7 +351,7 @@ impl Default for Expr {
 
 // LIKE has no implicit escape. With a single explicit escape character, only
 // an unpaired escape at the very end of the pattern can make matching fail.
-pub(super) fn like_pattern_is_total(args: &[Expr]) -> bool {
+pub(crate) fn like_pattern_is_total(args: &[Expr]) -> bool {
     match args {
         [_, _] => true,
         [_, pattern, Expr::Literal(ScalarValue::Utf8(escape))] => {

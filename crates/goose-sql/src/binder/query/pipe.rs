@@ -30,12 +30,6 @@ use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::next_column_id;
 
-use super::OutputSite;
-use super::OutputSites;
-use super::build_aggregate_plan;
-use super::order::OrderPlan;
-use super::reject_unnest;
-use super::validate_expr_specials;
 use crate::binder::SqlBinder;
 use crate::binder::declared_name;
 use crate::binder::expr::NamedExpr;
@@ -43,6 +37,12 @@ use crate::binder::expr::SelectAliases;
 use crate::binder::expr::SelectSpecials;
 use crate::binder::expr::object_name_str;
 use crate::binder::grouping::Grouping;
+use crate::binder::query::OutputSite;
+use crate::binder::query::OutputSites;
+use crate::binder::query::build_aggregate_plan;
+use crate::binder::query::order::OrderPlan;
+use crate::binder::query::reject_unnest;
+use crate::binder::query::validate_expr_specials;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::binder::scope::assign_project_ids;
@@ -60,7 +60,7 @@ use crate::syntax::ast::SetExpr;
 impl SqlBinder<'_> {
     #[inline(never)]
     #[stacksafe::stacksafe]
-    pub(super) fn bind_scope_pipeline(
+    pub(crate) fn bind_scope_pipeline(
         &mut self,
         source: &SetExpr,
         clauses: &[ScopeClause],

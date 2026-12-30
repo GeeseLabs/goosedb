@@ -16,9 +16,9 @@
 
 use std::fmt::Write;
 
-use super::ExplainFormat;
-use super::ExplainNode;
-use super::TreePrefix;
+use crate::display::ExplainFormat;
+use crate::display::ExplainNode;
+use crate::display::TreePrefix;
 
 fn count(digits: &str) -> String {
     let mut result = String::with_capacity(digits.len() + digits.len() / 3);
@@ -53,7 +53,7 @@ fn bytes(n: u64) -> String {
     }
 }
 
-pub(super) fn render(root: &ExplainNode) -> String {
+pub(crate) fn render(root: &ExplainNode) -> String {
     let mut out = String::new();
     let mut children = root.children.as_slice();
     if let [plan, rest @ ..] = children

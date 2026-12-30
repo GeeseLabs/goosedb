@@ -29,9 +29,9 @@ use crate::stats::RowEstimate;
 use crate::stats::estimate_predicate_selectivity;
 pub const DEFAULT_BASE_ROWS: f64 = 10_000.0;
 
-pub use super::join_risk::JoinEstimate;
-pub use super::join_risk::price_join_uncertainty;
-pub use super::join_risk::uncertain_join;
+pub use crate::stats::join_risk::JoinEstimate;
+pub use crate::stats::join_risk::price_join_uncertainty;
+pub use crate::stats::join_risk::uncertain_join;
 
 /// Marginal key domain through direct projections, or parent-column NDV estimate
 /// for single-input-column deterministic expressions (e.g. `DATE_TRUNC('month', d)`).
@@ -42,7 +42,7 @@ pub fn key_ndv_expr_with_ctes(
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<u64> {
     group_key_domain_with_stats(p, expr, ctes, stats, |t, c| stats.distinct_estimate(t, c))
-        .map(super::Estimate::costing_value)
+        .map(crate::stats::Estimate::costing_value)
 }
 
 /// Propagate NDV evidence through direct column lineage. A literal predicate
@@ -53,8 +53,8 @@ pub fn key_domain(
     p: &LogicalPlan,
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
-    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
-) -> Option<super::Estimate<u64>> {
+    base: impl Fn(&str, &str) -> Option<crate::stats::Estimate<u64>>,
+) -> Option<crate::stats::Estimate<u64>> {
     let origin = expression_origin(p, expr, ctes)?;
     domain_from_origin(&origin, None, &base)
 }
@@ -64,8 +64,8 @@ fn key_domain_with_stats(
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
     stats: &dyn StatisticsProvider,
-    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
-) -> Option<super::Estimate<u64>> {
+    base: impl Fn(&str, &str) -> Option<crate::stats::Estimate<u64>>,
+) -> Option<crate::stats::Estimate<u64>> {
     let origin = expression_origin(p, expr, ctes)?;
     domain_from_origin(&origin, Some(stats), &base)
 }
@@ -76,8 +76,8 @@ fn group_key_domain_with_stats(
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
     stats: &dyn StatisticsProvider,
-    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
-) -> Option<super::Estimate<u64>> {
+    base: impl Fn(&str, &str) -> Option<crate::stats::Estimate<u64>>,
+) -> Option<crate::stats::Estimate<u64>> {
     group_key_domain_with_stats_ref(p, expr, ctes, stats, &base)
 }
 
@@ -87,8 +87,8 @@ fn group_key_domain_with_stats_ref(
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
     stats: &dyn StatisticsProvider,
-    base: &impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
-) -> Option<super::Estimate<u64>> {
+    base: &impl Fn(&str, &str) -> Option<crate::stats::Estimate<u64>>,
+) -> Option<crate::stats::Estimate<u64>> {
     match group_expression_origin(p, expr, ctes) {
         GroupKeyOrigin::Constant => Some(Estimate::Upper {
             limit: 1,
@@ -195,8 +195,8 @@ fn case_key_domain_with_stats(
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
     stats: &dyn StatisticsProvider,
-    base: &impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
-) -> Option<super::Estimate<u64>> {
+    base: &impl Fn(&str, &str) -> Option<crate::stats::Estimate<u64>>,
+) -> Option<crate::stats::Estimate<u64>> {
     let (target_plan, target_expr, target_ctes) = resolve_projected_expr(p, expr, ctes)?;
     let Expr::Case {
         when_then,
@@ -272,7 +272,7 @@ fn decay_ndv_estimate(
     selected_rows: Option<f64>,
     col_selectivity: f64,
 ) -> Estimate<u64> {
-    let decayed = super::cardenas_distinct_count(
+    let decayed = crate::stats::cardenas_distinct_count(
         source.costing_value(),
         total_rows,
         selected_rows,
@@ -608,8 +608,9 @@ impl ColumnOrigin<'_> {
                 }
             }
             if let Some((field, dom)) = combined {
-                let dist =
-                    super::range_selectivity::ColumnDistribution::new(col_stats, rows, &field);
+                let dist = crate::stats::range_selectivity::ColumnDistribution::new(
+                    col_stats, rows, &field,
+                );
                 let mut dist_rates = Vec::new();
                 if dist.supports(&dom) {
                     let (rate, _) = dist.selectivity(&dom, |v| {
@@ -625,8 +626,8 @@ impl ColumnOrigin<'_> {
                     }
                 }
                 dist_rates.extend(fallback_rates);
-                let sel =
-                    super::combine_conjunctive_selectivities(&mut dist_rates).clamp(1e-6, 1.0);
+                let sel = crate::stats::combine_conjunctive_selectivities(&mut dist_rates)
+                    .clamp(1e-6, 1.0);
                 return (sel, total_rows);
             }
         }
@@ -636,17 +637,17 @@ impl ColumnOrigin<'_> {
             .map(|(pred, _)| estimate_predicate_selectivity(pred))
             .collect();
         (
-            super::combine_conjunctive_selectivities(&mut sels).clamp(1e-6, 1.0),
+            crate::stats::combine_conjunctive_selectivities(&mut sels).clamp(1e-6, 1.0),
             total_rows,
         )
     }
 
     fn decayed_column_stats(
         &self,
-        mut column: super::ColumnStatistics,
+        mut column: crate::stats::ColumnStatistics,
         rows: f64,
         stats: &dyn StatisticsProvider,
-    ) -> (super::ColumnStatistics, f64) {
+    ) -> (crate::stats::ColumnStatistics, f64) {
         let (sel, total_rows) = self.filter_selectivity_and_rows(Some(stats));
         let surviving = (rows * sel).max(1.0);
         if let Some(ndv) = column.distinct_count {
@@ -724,7 +725,7 @@ fn resolve_column_origin<'a>(
             let domain = spec
                 .filters
                 .iter()
-                .filter_map(|f| super::literal_domain(f, col_name))
+                .filter_map(|f| crate::stats::literal_domain(f, col_name))
                 .min();
             Some(ColumnOrigin {
                 tuple_scan: Some(spec),
@@ -790,7 +791,7 @@ fn resolve_column_origin<'a>(
                 origin.domain = origin
                     .domain
                     .into_iter()
-                    .chain(super::literal_domain(predicate, name))
+                    .chain(crate::stats::literal_domain(predicate, name))
                     .min();
             }
             Some(origin)
@@ -939,8 +940,9 @@ fn estimate_scan(
     filters: &[Expr],
     stats: Option<&dyn StatisticsProvider>,
 ) -> RowEstimate {
-    let mut estimate = super::scan_cardinality(spec, filters, stats, None, Some(DEFAULT_BASE_ROWS))
-        .expect("optimizer provides a default scan cardinality");
+    let mut estimate =
+        crate::stats::scan_cardinality(spec, filters, stats, None, Some(DEFAULT_BASE_ROWS))
+            .expect("optimizer provides a default scan cardinality");
     for value in [&mut estimate.base, &mut estimate.output] {
         if value.costing_value() < 1. {
             *value = Estimate::Point {
@@ -981,7 +983,7 @@ fn resolved_filter_evidence(
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<(f64, Provenance)> {
     let used_default = std::cell::Cell::new(false);
-    let (sel, source) = super::range_selectivity::conjunction_fraction(
+    let (sel, source) = crate::stats::range_selectivity::conjunction_fraction(
         filters.iter().flat_map(split_conjunction_ref),
         &cur.schema(),
         &|field| {
@@ -1041,7 +1043,7 @@ pub fn grouped_rows(keys: &[Expr], rows: f64, ndv: impl FnMut(&Expr) -> Option<u
     if keys.is_empty() {
         return 1.0;
     }
-    super::estimate_group_count(rows, &keys.iter().map(ndv).collect::<Vec<_>>())
+    crate::stats::estimate_group_count(rows, &keys.iter().map(ndv).collect::<Vec<_>>())
 }
 
 /// Exact cardinality of literal inputs.
@@ -1163,7 +1165,7 @@ pub fn join_rows_with_split(
                 } else {
                     (keys, 1.)
                 };
-                let mut rows = super::estimate_join_cardinality_with_ndvs(
+                let mut rows = crate::stats::estimate_join_cardinality_with_ndvs(
                     left_rows,
                     right_rows,
                     *join_type,
@@ -1481,7 +1483,7 @@ fn estimate_node<'a>(
                         .filter(|c| !spec.filters.contains(c))
                         .map(estimate_predicate_selectivity)
                         .collect();
-                    super::combine_conjunctive_selectivities(&mut sels)
+                    crate::stats::combine_conjunctive_selectivities(&mut sels)
                 }
                 _ => estimate_predicate_selectivity(predicate),
             }

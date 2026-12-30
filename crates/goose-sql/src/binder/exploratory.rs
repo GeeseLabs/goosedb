@@ -36,14 +36,14 @@ use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::next_column_id;
 
-use super::SqlBinder;
-use super::SqlStatement;
-use super::declared_name;
-use super::query::allocate_cte_id;
-use super::query::type_input;
-use super::scope::BindScope;
 use crate::ExplainOptions;
 use crate::SqlError;
+use crate::binder::SqlBinder;
+use crate::binder::SqlStatement;
+use crate::binder::declared_name;
+use crate::binder::query::allocate_cte_id;
+use crate::binder::query::type_input;
+use crate::binder::scope::BindScope;
 use crate::syntax::ast;
 use crate::syntax::ast::Exploratory;
 use crate::syntax::ast::Expr as SqlExpr;
@@ -53,11 +53,11 @@ use crate::syntax::ast::ExprWithAlias;
 const PIVOT_MAX_VALUES: usize = 1024;
 #[derive(Debug, Clone)]
 pub struct DynamicPivot {
-    pub(super) input: LogicalPlan,
+    pub(crate) input: LogicalPlan,
     on: Expr,
     aggregate: Expr,
     groups: Vec<Expr>,
-    pub(super) explain: Option<ExplainOptions>,
+    pub(crate) explain: Option<ExplainOptions>,
 }
 
 impl DynamicPivot {
@@ -194,7 +194,7 @@ fn aggregate_plan(
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_exploratory(
+    pub(crate) fn bind_exploratory(
         &mut self,
         stmt: Exploratory,
         tail: Option<ast::QueryModifiers>,
@@ -339,7 +339,7 @@ impl SqlBinder<'_> {
             .collect()
     }
 
-    pub(super) fn bind_native_pivot(
+    pub(crate) fn bind_native_pivot(
         &self,
         input: LogicalPlan,
         scope: &BindScope,
@@ -383,7 +383,7 @@ impl SqlBinder<'_> {
         pivot.plan(values)
     }
 
-    pub(super) fn bind_native_unpivot(
+    pub(crate) fn bind_native_unpivot(
         &self,
         input: LogicalPlan,
         scope: &BindScope,
@@ -546,7 +546,7 @@ impl SqlBinder<'_> {
 
 fn validate_exploratory_key(
     expr: &Expr,
-    specials: &super::expr::SelectSpecials,
+    specials: &crate::binder::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
     if specials.contains_window(expr)
         || specials.contains_aggregate(expr)
@@ -576,7 +576,7 @@ fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str)
     )
 }
 
-pub(super) fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
+pub(crate) fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
     let columns = input.schema();
     let defs = [
         ("column_name", DataType::Utf8, false),

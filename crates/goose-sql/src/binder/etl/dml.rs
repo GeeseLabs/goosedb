@@ -28,14 +28,14 @@ use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use goose_ir::cast;
 
-use super::align_expr_to_field;
-use super::options::EtlOptionBuilder;
-use super::options::normalize_partition_cols;
 use crate::binder::InsertCsvHint;
 use crate::binder::SinkTableTarget;
 use crate::binder::SqlBinder;
 use crate::binder::SqlStatement;
 use crate::binder::declared_name;
+use crate::binder::etl::align_expr_to_field;
+use crate::binder::etl::options::EtlOptionBuilder;
+use crate::binder::etl::options::normalize_partition_cols;
 use crate::binder::expr::object_name_str;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
@@ -66,7 +66,7 @@ struct DmlTargetScan {
     scope: BindScope,
 }
 
-pub(super) enum InsertColumns<'a> {
+pub(crate) enum InsertColumns<'a> {
     List(&'a [ObjectName]),
     ByName(&'static str),
 }
@@ -171,7 +171,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_delete(
+    pub(crate) fn bind_delete(
         &mut self,
         name: &ObjectName,
         alias: Option<&ast::Ident>,
@@ -224,7 +224,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_update(
+    pub(crate) fn bind_update(
         &mut self,
         name: &ObjectName,
         alias: Option<&ast::Ident>,
@@ -473,7 +473,7 @@ impl SqlBinder<'_> {
         Ok(())
     }
 
-    pub(in crate::binder) fn bind_merge(
+    pub(crate) fn bind_merge(
         &mut self,
         name: &ObjectName,
         alias: Option<&ast::Ident>,
@@ -925,7 +925,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bind_insert(
+    pub(crate) fn bind_insert(
         &mut self,
         name: &ObjectName,
         columns: &[ObjectName],
@@ -1031,7 +1031,7 @@ impl SqlBinder<'_> {
         )
     }
 
-    pub(super) fn resolve_insert_target(
+    pub(crate) fn resolve_insert_target(
         &self,
         name: &str,
     ) -> exn::Result<SinkTableTarget, SqlError> {
@@ -1052,7 +1052,7 @@ impl SqlBinder<'_> {
         ));
     }
 
-    pub(super) fn plan_insert_into(
+    pub(crate) fn plan_insert_into(
         &self,
         table_name: String,
         target: SinkTableTarget,

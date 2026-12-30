@@ -25,7 +25,7 @@ use goose_ir::next_column_id;
 pub use table_fn::TABLE_FUNCTIONS;
 pub use table_fn::TableFunctionSignature;
 
-use super::declared_name;
+use crate::binder::declared_name;
 use crate::error::SqlError;
 use crate::syntax::ast;
 
@@ -287,11 +287,12 @@ impl ResolvedTableSource {
     }
 }
 
-pub(super) fn custom_format_spec(
+pub(crate) fn custom_format_spec(
     driver: &str,
     location: &str,
-    options: BTreeMap<String, String>,
+    options: impl IntoIterator<Item = (String, String)>,
 ) -> exn::Result<TableFunctionSpec, SqlError> {
+    let options: BTreeMap<_, _> = options.into_iter().collect();
     if options.contains_key("uri") || options.contains_key("") {
         exn::bail!(SqlError::invalid_sql("Invalid custom scan option name"));
     }
@@ -302,7 +303,7 @@ pub(super) fn custom_format_spec(
     })
 }
 
-pub(super) fn supports_bool_file_option(format: ScanFileFormat, key: &str) -> bool {
+pub(crate) fn supports_bool_file_option(format: ScanFileFormat, key: &str) -> bool {
     match key {
         "ignore_errors" => matches!(
             format,
@@ -321,7 +322,7 @@ pub(super) fn supports_bool_file_option(format: ScanFileFormat, key: &str) -> bo
     }
 }
 
-pub(super) fn validate_single_byte_option(key: &str, raw: &str) -> exn::Result<String, SqlError> {
+pub(crate) fn validate_single_byte_option(key: &str, raw: &str) -> exn::Result<String, SqlError> {
     let value = if raw == r"\\" {
         "\\"
     } else if key == "delimiter" && raw == r"\t" {
@@ -337,7 +338,7 @@ pub(super) fn validate_single_byte_option(key: &str, raw: &str) -> exn::Result<S
     Ok(value.to_owned())
 }
 
-pub(super) fn validate_sample_size(count: i64) -> exn::Result<String, SqlError> {
+pub(crate) fn validate_sample_size(count: i64) -> exn::Result<String, SqlError> {
     if count <= 0 {
         exn::bail!(SqlError::invalid_sql(
             "sample_size requires a positive integer"
@@ -347,7 +348,7 @@ pub(super) fn validate_sample_size(count: i64) -> exn::Result<String, SqlError> 
 }
 
 /// A column alias list may rename a prefix of the relation's columns, each to a distinct name.
-pub(super) fn validate_column_aliases(
+pub(crate) fn validate_column_aliases(
     names: &[ast::Ident],
     available: usize,
 ) -> exn::Result<(), SqlError> {
@@ -373,7 +374,7 @@ pub(super) fn validate_column_aliases(
     Ok(())
 }
 
-pub(super) fn rename_table_columns(
+pub(crate) fn rename_table_columns(
     plan: LogicalPlan,
     names: &[ast::Ident],
 ) -> exn::Result<LogicalPlan, SqlError> {

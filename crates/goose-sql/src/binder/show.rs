@@ -20,10 +20,10 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
-use super::SqlBinder;
-use super::SqlStatement;
-use super::declared_name;
 use crate::SqlError;
+use crate::binder::SqlBinder;
+use crate::binder::SqlStatement;
+use crate::binder::declared_name;
 use crate::syntax::ast::Ident;
 use crate::syntax::ast::ShowStatement;
 use crate::syntax::ast::Statement;
@@ -40,7 +40,7 @@ pub fn system_table_schema(name: &str) -> Option<Schema> {
     }
     let view = name.strip_prefix("system.")?;
     if view == "settings" {
-        return Some(super::settings::settings_schema());
+        return Some(crate::binder::settings::settings_schema());
     }
     let cols: &[(&str, DataType)] = match view {
         "catalogs" => &[
@@ -329,7 +329,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn bind_show(&mut self, show: ShowStatement) -> exn::Result<SqlStatement, SqlError> {
+    pub(crate) fn bind_show(&mut self, show: ShowStatement) -> exn::Result<SqlStatement, SqlError> {
         let sql = self.show_sql(show)?;
         let Statement::Query(query) = crate::syntax::parse(&sql)? else {
             unreachable!("SHOW lowers to a query");

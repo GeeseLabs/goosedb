@@ -22,12 +22,12 @@ use goose_ir::ColumnName;
 use goose_ir::ColumnType;
 use goose_ir::TableChange;
 
-use super::PropertyNullHandling;
-use super::SqlBinder;
-use super::SqlStatement;
-use super::declared_name;
-use super::etl::bind_column_type;
-use super::parse_scalar_properties;
+use crate::binder::PropertyNullHandling;
+use crate::binder::SqlBinder;
+use crate::binder::SqlStatement;
+use crate::binder::declared_name;
+use crate::binder::etl::bind_column_type;
+use crate::binder::parse_scalar_properties;
 use crate::error::SqlError;
 use crate::syntax::ast::AlterAction;
 use crate::syntax::ast::ColumnAction;
@@ -38,7 +38,7 @@ use crate::syntax::ast::SqlOption;
 use crate::syntax::from_parser_partition_transform;
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_alter_table(
+    pub(crate) fn bind_alter_table(
         &self,
         alter: ParsedAlterTable,
     ) -> exn::Result<SqlStatement, SqlError> {
@@ -96,9 +96,7 @@ impl SqlBinder<'_> {
                     ),
                 },
             },
-            AlterAction::SetProperties(options) => {
-                TableChange::SetProperties(properties(options)?)
-            }
+            AlterAction::SetProperties(options) => set_properties_change(options)?,
             AlterAction::UnsetProperties { keys, if_exists } => TableChange::UnsetProperties {
                 keys: property_keys(keys)?,
                 if_exists,
@@ -120,7 +118,7 @@ impl SqlBinder<'_> {
 }
 
 /// Unquoted parts of a declared name fold to lowercase.
-pub(super) fn declared_parts(name: &ObjectName) -> exn::Result<Vec<String>, SqlError> {
+pub(crate) fn declared_parts(name: &ObjectName) -> exn::Result<Vec<String>, SqlError> {
     let parts: Vec<_> = name.0.iter().map(declared_name).collect();
     if let Some(index) = parts.iter().position(String::is_empty) {
         exn::bail!(
@@ -148,8 +146,8 @@ fn column_type(ty: &crate::syntax::ast::DataType) -> exn::Result<ColumnType, Sql
     })
 }
 
-fn properties(options: Vec<SqlOption>) -> exn::Result<BTreeMap<String, String>, SqlError> {
-    let entries: BTreeMap<String, String> = parse_scalar_properties(
+fn set_properties_change(options: Vec<SqlOption>) -> exn::Result<TableChange, SqlError> {
+    let entries: BTreeMap<_, _> = parse_scalar_properties(
         options,
         "table",
         PropertyNullHandling::Reject("Use UNSET PROPERTIES to remove a table property"),
@@ -162,7 +160,7 @@ fn properties(options: Vec<SqlOption>) -> exn::Result<BTreeMap<String, String>, 
             "SET PROPERTIES requires at least one property"
         ));
     }
-    Ok(entries)
+    Ok(TableChange::SetProperties(entries))
 }
 
 fn property_keys(

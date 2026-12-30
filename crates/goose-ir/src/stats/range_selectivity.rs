@@ -16,9 +16,6 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
-use super::ColumnStatistics;
-use super::Estimate;
-use super::Provenance;
 use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
@@ -30,6 +27,9 @@ use crate::domain::ObservedDomain;
 use crate::domain::ProvenDomain;
 use crate::properties::MAX_DOMAIN_RANGES;
 use crate::properties::widen_domain;
+use crate::stats::ColumnStatistics;
+use crate::stats::Estimate;
+use crate::stats::Provenance;
 
 /// Estimates conjunctions using column statistics and a fallback for terms without usable
 /// statistics. Returns `None` when the caller can use its existing estimate for all terms.
@@ -70,7 +70,7 @@ pub fn disjoint_branch_fraction(
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
 ) -> Option<(f64, Provenance)> {
-    let arms = super::bounds::disjunction_arms(term);
+    let arms = crate::stats::bounds::disjunction_arms(term);
     if arms.len() < 2 {
         return None;
     }
@@ -116,7 +116,7 @@ pub fn disjoint_branch_fraction(
     Some((sum.min(1.0), source?))
 }
 
-pub(super) fn conjunction_fraction<'a>(
+pub(crate) fn conjunction_fraction<'a>(
     terms: impl IntoIterator<Item = &'a Expr>,
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
@@ -134,7 +134,7 @@ pub(super) fn conjunction_fraction<'a>(
             ProvenDomain::from_predicate(term, schema).and_then(|(index, condition)| {
                 let field = schema.field(index);
                 let condition = widen_domain(condition, MAX_DOMAIN_RANGES);
-                let literal = super::literal_domain(term, &field.name).is_some();
+                let literal = crate::stats::literal_domain(term, &field.name).is_some();
                 if let Some((dist, previous)) = columns.get_mut(&index) {
                     if !dist.supports(&condition) {
                         return None;
@@ -191,7 +191,7 @@ pub(super) fn conjunction_fraction<'a>(
         source = Some(origin.combine(source));
     }
     Some((
-        super::combine_conjunctive_selectivities(&mut factors),
+        crate::stats::combine_conjunctive_selectivities(&mut factors),
         source?,
     ))
 }
@@ -290,7 +290,7 @@ impl ColumnDistribution {
         }
     }
 
-    pub(super) fn supports(&self, d: &ProvenDomain) -> bool {
+    pub(crate) fn supports(&self, d: &ProvenDomain) -> bool {
         self.bounds.is_some()
             || self.observed.ranges().is_empty()
             || d.ranges().is_empty()
@@ -334,7 +334,7 @@ impl ColumnDistribution {
         (ratio(end) - ratio(start)).max(f64::MIN_POSITIVE)
     }
 
-    pub(super) fn selectivity(
+    pub(crate) fn selectivity(
         &self,
         condition: &ProvenDomain,
         frequency: impl Fn(&ScalarValue) -> Option<f64>,

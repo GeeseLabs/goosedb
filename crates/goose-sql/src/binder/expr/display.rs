@@ -45,7 +45,7 @@ use crate::syntax::ast::WindowType;
 
 /// Formats a raw SQL expression for use as an unaliased output column name.
 /// Returns `None` when the caller should fall back to the bound IR `output_name()`.
-pub(in crate::binder) fn format_unnamed_expr(expr: &SqlExpr) -> Option<String> {
+pub(crate) fn format_unnamed_expr(expr: &SqlExpr) -> Option<String> {
     if matches!(expr.kind, ExprKind::Value(_)) {
         return None;
     }
@@ -54,7 +54,7 @@ pub(in crate::binder) fn format_unnamed_expr(expr: &SqlExpr) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn format_window_function(func: &Function) -> String {
+pub(crate) fn format_window_function(func: &Function) -> String {
     let mut out = String::new();
     if write_function(&mut out, func).is_some() {
         out

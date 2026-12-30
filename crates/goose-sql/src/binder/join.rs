@@ -29,12 +29,12 @@ use goose_ir::col_with_id;
 use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
 
-use super::SqlBinder;
-use super::query::reject_unnest;
-use super::query::require_boolean;
-use super::scope::BindScope;
-use super::scope::ScopeCol;
-use super::scope::ident_parts;
+use crate::binder::SqlBinder;
+use crate::binder::query::reject_unnest;
+use crate::binder::query::require_boolean;
+use crate::binder::scope::BindScope;
+use crate::binder::scope::ScopeCol;
+use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
@@ -45,7 +45,7 @@ use crate::syntax::ast::JoinOperator;
 use crate::syntax::ast::TableFactor;
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_table_with_joins(
+    pub(crate) fn bind_table_with_joins(
         &mut self,
         twj: &ast::TableWithJoins,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
@@ -53,7 +53,7 @@ impl SqlBinder<'_> {
         self.bind_joins(plan, scope, &twj.joins)
     }
 
-    pub(super) fn bind_joins(
+    pub(crate) fn bind_joins(
         &mut self,
         mut left_plan: LogicalPlan,
         mut left_scope: BindScope,
@@ -262,7 +262,7 @@ impl SqlBinder<'_> {
         ))
     }
 
-    pub(super) fn apply_join(
+    pub(crate) fn apply_join(
         &mut self,
         left_plan: LogicalPlan,
         left_scope: BindScope,
@@ -506,8 +506,8 @@ impl SqlBinder<'_> {
 
     fn join_plans(
         &mut self,
-        (left_plan, left_scope): super::BoundSelect,
-        (right_plan, right_scope): super::BoundSelect,
+        (left_plan, left_scope): crate::binder::BoundSelect,
+        (right_plan, right_scope): crate::binder::BoundSelect,
         join_type: JoinType,
         condition: Option<Expr>,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
@@ -533,15 +533,15 @@ impl SqlBinder<'_> {
     }
 }
 
-pub(super) fn is_unnest(factor: &TableFactor) -> bool {
+pub(crate) fn is_unnest(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::Unnest { .. })
 }
 
-pub(super) fn is_flatten(factor: &TableFactor) -> bool {
+pub(crate) fn is_flatten(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::Flatten { .. })
 }
 
-pub(super) fn is_lateral(factor: &TableFactor) -> bool {
+pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
     match factor {
         TableFactor::Derived { lateral, .. } | TableFactor::Flatten { lateral, .. } => *lateral,
         TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => is_lateral(table),

@@ -12,19 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shallow operator snapshots and compact intern-table storage for [`super::PlanMemo`].
+//! Shallow operator snapshots and compact intern-table storage for [`crate::memo::PlanMemo`].
 
 use std::sync::Arc;
 
-use super::PlanFeatures;
-use super::PlanId;
-use super::physical::physical_expr_eq;
-use super::physical::physical_field_eq;
-use super::physical::physical_join_kind_eq;
-use super::physical::physical_rows_eq;
-use super::physical::physical_schema_eq;
-use super::physical::physical_sort_expr_eq;
-use super::physical::physical_window_expr_eq;
 use crate::Expr;
 use crate::Field;
 use crate::GroupingSet;
@@ -36,8 +27,17 @@ use crate::SortExpr;
 use crate::TableScanSpec;
 use crate::UnnestMode;
 use crate::WindowExpr;
+use crate::memo::PlanFeatures;
+use crate::memo::PlanId;
+use crate::memo::physical::physical_expr_eq;
+use crate::memo::physical::physical_field_eq;
+use crate::memo::physical::physical_join_kind_eq;
+use crate::memo::physical::physical_rows_eq;
+use crate::memo::physical::physical_schema_eq;
+use crate::memo::physical::physical_sort_expr_eq;
+use crate::memo::physical::physical_window_expr_eq;
 
-pub(super) struct TableScanSnapshot {
+pub(crate) struct TableScanSnapshot {
     table_name: String,
     schema: Arc<Schema>,
     projection: Option<Vec<usize>>,
@@ -64,7 +64,7 @@ impl TableScanSnapshot {
 
 /// Shallow operator snapshot storing ONLY the node's own metadata (never child subtrees).
 /// Allocated strictly on intern miss so cache hits perform zero heap allocations.
-pub(super) enum PlanOpSnapshot {
+pub(crate) enum PlanOpSnapshot {
     TableScan(TableScanSnapshot),
     Values {
         rows: Vec<Vec<ScalarValue>>,
@@ -112,7 +112,7 @@ pub(super) enum PlanOpSnapshot {
 }
 
 impl PlanOpSnapshot {
-    pub(super) fn from_plan(plan: &LogicalPlan, base_schema: Option<Arc<Schema>>) -> Self {
+    pub(crate) fn from_plan(plan: &LogicalPlan, base_schema: Option<Arc<Schema>>) -> Self {
         match plan {
             LogicalPlan::TableScan(spec) => Self::TableScan(TableScanSnapshot {
                 table_name: spec.table_name.clone(),
@@ -182,7 +182,7 @@ impl PlanOpSnapshot {
         }
     }
 
-    pub(super) fn matches_physical(&self, entry_schema: &Schema, plan: &LogicalPlan) -> bool {
+    pub(crate) fn matches_physical(&self, entry_schema: &Schema, plan: &LogicalPlan) -> bool {
         match (self, plan) {
             (Self::TableScan(a), LogicalPlan::TableScan(b)) => a.matches_spec(b),
             (
@@ -330,7 +330,7 @@ impl PlanOpSnapshot {
 }
 
 #[derive(Clone)]
-pub(super) enum SmallChildren {
+pub(crate) enum SmallChildren {
     Zero,
     One(PlanId),
     Two([PlanId; 2]),
@@ -338,7 +338,7 @@ pub(super) enum SmallChildren {
 }
 
 impl SmallChildren {
-    pub(super) fn from_slice(ids: &[PlanId]) -> Self {
+    pub(crate) fn from_slice(ids: &[PlanId]) -> Self {
         match ids {
             [] => Self::Zero,
             [a] => Self::One(*a),
@@ -348,7 +348,7 @@ impl SmallChildren {
     }
 
     #[inline]
-    pub(super) fn as_slice(&self) -> &[PlanId] {
+    pub(crate) fn as_slice(&self) -> &[PlanId] {
         match self {
             Self::Zero => &[],
             Self::One(a) => std::slice::from_ref(a),
@@ -358,21 +358,21 @@ impl SmallChildren {
     }
 }
 
-pub(super) enum BucketEntry {
+pub(crate) enum BucketEntry {
     Single(PlanId),
     Many(Vec<PlanId>),
 }
 
 impl BucketEntry {
     #[inline]
-    pub(super) fn as_slice(&self) -> &[PlanId] {
+    pub(crate) fn as_slice(&self) -> &[PlanId] {
         match self {
             Self::Single(id) => std::slice::from_ref(id),
             Self::Many(v) => v.as_slice(),
         }
     }
 
-    pub(super) fn push(&mut self, id: PlanId) {
+    pub(crate) fn push(&mut self, id: PlanId) {
         match self {
             Self::Single(first) => {
                 let first = *first;
@@ -383,9 +383,9 @@ impl BucketEntry {
     }
 }
 
-pub(super) struct InternEntry {
-    pub(super) op: PlanOpSnapshot,
-    pub(super) children: SmallChildren,
-    pub(super) schema: Arc<Schema>,
-    pub(super) features: PlanFeatures,
+pub(crate) struct InternEntry {
+    pub(crate) op: PlanOpSnapshot,
+    pub(crate) children: SmallChildren,
+    pub(crate) schema: Arc<Schema>,
+    pub(crate) features: PlanFeatures,
 }

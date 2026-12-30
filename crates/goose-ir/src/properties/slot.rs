@@ -78,9 +78,8 @@ impl OrderKey {
     }
 }
 
-#[cfg(any(feature = "test-utils", debug_assertions))]
+#[cfg(feature = "test-utils")]
 std::thread_local! {
-    #[doc(hidden)]
     pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -96,7 +95,7 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     else {
         return None;
     };
-    #[cfg(any(feature = "test-utils", debug_assertions))]
+    #[cfg(feature = "test-utils")]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
     if id.is_bound()
         && let Some(slot) = schema.match_id(*id)
@@ -115,9 +114,9 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (!ambiguous).then_some(i)
 }
 
-pub(super) struct NameIndex<'a> {
-    pub(super) by_name: FastMap<&'a str, ColumnMatch>,
-    pub(super) by_qualified: FastMap<(&'a str, &'a str), ColumnMatch>,
+pub(crate) struct NameIndex<'a> {
+    pub(crate) by_name: FastMap<&'a str, ColumnMatch>,
+    pub(crate) by_qualified: FastMap<(&'a str, &'a str), ColumnMatch>,
 }
 
 /// Index the first match used by evaluation and whether it is unique enough
@@ -130,7 +129,7 @@ pub struct SchemaSlotIndex<'a> {
 
 impl<'a> SchemaSlotIndex<'a> {
     pub fn new(schema: &'a Schema) -> Self {
-        #[cfg(any(feature = "test-utils", debug_assertions))]
+        #[cfg(feature = "test-utils")]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
         Self {
             schema,
@@ -139,7 +138,7 @@ impl<'a> SchemaSlotIndex<'a> {
         }
     }
 
-    pub(super) fn name_index(&self) -> &NameIndex<'a> {
+    pub(crate) fn name_index(&self) -> &NameIndex<'a> {
         self.names.get_or_init(|| {
             let mut by_name =
                 FastMap::with_capacity_and_hasher(self.schema.len(), Default::default());
@@ -175,7 +174,7 @@ impl<'a> SchemaSlotIndex<'a> {
     }
 
     fn lookup(&self, id: ColumnId, qualifier: Option<&str>, name: &str) -> Option<ColumnMatch> {
-        #[cfg(any(feature = "test-utils", debug_assertions))]
+        #[cfg(feature = "test-utils")]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         if id.is_bound() {
             if let Some(slot) = self.by_id.get(id) {
@@ -303,7 +302,7 @@ fn checked_col_ref(
 
 // Amortize the index over repeated references in a wide projection. Small
 // projections can use a bounded number of direct schema scans.
-pub(super) fn projection_resolver<'a>(
+pub(crate) fn projection_resolver<'a>(
     input: &'a Schema,
     width: usize,
 ) -> impl Fn(&Expr) -> Option<usize> + 'a {
@@ -428,7 +427,7 @@ pub fn expression_constant<'a>(
     resolved_constant(expr, schema, constants, |e| column_slot(e, schema))
 }
 
-pub(super) fn resolved_constant<'a>(
+pub(crate) fn resolved_constant<'a>(
     expr: &'a Expr,
     schema: &Schema,
     constants: &'a HashMap<usize, ScalarValue>,

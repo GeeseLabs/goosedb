@@ -14,8 +14,6 @@
 
 //! Proven domain widening/derivation and integer/decimal arithmetic interval bounds.
 
-use super::LogicalProperties;
-use super::column_slot;
 use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
@@ -29,16 +27,18 @@ use crate::domain::NumericBound;
 use crate::domain::ProvenDomain;
 use crate::domain::ValueDomain;
 use crate::domain::ValueRange;
+use crate::properties::LogicalProperties;
+use crate::properties::column_slot;
 
 /// Maximum fragmentation carried between successive property updates.
 pub const MAX_DOMAIN_RANGES: usize = 64;
 const MAX_BATCH_UNION_RANGES: usize = MAX_DOMAIN_RANGES * 16;
 
-pub(super) fn non_null_domain(dt: &DataType) -> ProvenDomain {
+pub(crate) fn non_null_domain(dt: &DataType) -> ProvenDomain {
     ProvenDomain::null_only(dt.clone()).complement()
 }
 
-pub(super) fn nullable_domain(d: &ProvenDomain) -> ProvenDomain {
+pub(crate) fn nullable_domain(d: &ProvenDomain) -> ProvenDomain {
     d.union(&ProvenDomain::null_only(d.data_type().clone()))
 }
 
@@ -79,7 +79,7 @@ pub fn widen_domain(d: ProvenDomain, max_ranges: usize) -> ProvenDomain {
     .unwrap_or_else(|_| ProvenDomain::all(d.data_type().clone()))
 }
 
-pub(super) fn union_domains(
+pub(crate) fn union_domains(
     dt: &DataType,
     domains: impl IntoIterator<Item = ProvenDomain>,
 ) -> ProvenDomain {
@@ -125,7 +125,7 @@ pub(super) fn union_domains(
         .unwrap_or_else(|_| ProvenDomain::all(dt.clone()))
 }
 
-pub(super) fn scalar_domain<'a>(
+pub(crate) fn scalar_domain<'a>(
     dt: &DataType,
     values: impl Iterator<Item = &'a ScalarValue>,
 ) -> Option<ProvenDomain> {
@@ -183,7 +183,7 @@ fn map_integer(d: &ProvenDomain, dt: &DataType, delta: i128) -> Option<ProvenDom
 }
 
 #[stacksafe::stacksafe]
-pub(super) fn derive_expr_domain(
+pub(crate) fn derive_expr_domain(
     expr: &Expr,
     schema: &Schema,
     props: &LogicalProperties,
@@ -298,7 +298,7 @@ pub(super) fn derive_expr_domain(
     }
 }
 
-pub(super) fn count_domain(lo: i64, max_rows: Option<usize>) -> ProvenDomain {
+pub(crate) fn count_domain(lo: i64, max_rows: Option<usize>) -> ProvenDomain {
     let Some(hi) = max_rows.and_then(|n| i64::try_from(n).ok()) else {
         // Without a proven <= i64::MAX row bound, COUNT/rank accumulation via
         // `u64 as i64` is still strictly non-null but its sign is unproven.
@@ -323,7 +323,7 @@ pub fn checked_integer_bound(lo: i128, hi: i128, ty: &DataType) -> Option<Numeri
     .then_some(NumericBound::Integer(lo, hi))
 }
 
-pub(super) fn integer_arithmetic_bound(
+pub(crate) fn integer_arithmetic_bound(
     (a_lo, a_hi): (i128, i128),
     op: BinaryOp,
     (b_lo, b_hi): (i128, i128),

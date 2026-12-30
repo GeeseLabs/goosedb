@@ -21,11 +21,11 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use super::UniqueKeySet;
-use super::is_substitutable_eq_type;
 use crate::Expr;
 use crate::ScalarValue;
 use crate::Schema;
+use crate::properties::UniqueKeySet;
+use crate::properties::is_substitutable_eq_type;
 
 /// Cap explicit functional dependencies carried per plan node to prevent quadratic blowup
 /// on wide projections and joins.
@@ -164,7 +164,7 @@ impl FunctionalDepSet {
     /// `IS NOT DISTINCT FROM` if and only if `X` is non-empty and contains at least one
     /// column guaranteed `NON-NULL` on the input side (so no matched row can share `X` with
     /// an all-NULL padded row).
-    pub(super) fn append_shifted(
+    pub(crate) fn append_shifted(
         &mut self,
         other: &Self,
         offset: usize,
@@ -189,7 +189,7 @@ impl FunctionalDepSet {
 
     /// Compute the attribute closure of `seed` using `constants`, `equivalences`,
     /// `self` (`functional_deps`), and optionally `unique_keys` / `max_rows <= 1`.
-    pub(super) fn closure(
+    pub(crate) fn closure(
         &self,
         seed: &[usize],
         constants: &HashMap<usize, ScalarValue>,
@@ -240,7 +240,7 @@ fn is_sorted_subset(sub: &[usize], sup: &[usize]) -> bool {
 /// Returns `None` if the expression is non-deterministic, references an unresolvable/ambiguous
 /// column, or depends on a float/variant input column where SQL-equal values (`-0.0` vs `+0.0`)
 /// can produce distinct outputs.
-pub(super) fn deterministic_expr_input_slots(
+pub(crate) fn deterministic_expr_input_slots(
     expr: &Expr,
     input: &Schema,
     resolve: &impl Fn(&Expr) -> Option<usize>,

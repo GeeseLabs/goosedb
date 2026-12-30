@@ -27,11 +27,11 @@ use goose_ir::col_with_id;
 use goose_ir::lit;
 use goose_ir::next_column_id;
 
-use super::SqlBinder;
-use super::expr::NamedExpr;
-use super::expr::SelectAliases;
-use super::expr::object_name_str;
-use super::scope::BindScope;
+use crate::binder::SqlBinder;
+use crate::binder::expr::NamedExpr;
+use crate::binder::expr::SelectAliases;
+use crate::binder::expr::object_name_str;
+use crate::binder::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
@@ -51,7 +51,7 @@ struct ExtendedGrouping {
     id_name: String,
 }
 
-pub(super) struct Grouping {
+pub(crate) struct Grouping {
     pub exprs: Vec<Expr>,
     expr_indices: HashMap<Expr, usize>,
     // None denotes an ordinary GROUP BY without grouping-set expansion.
@@ -59,7 +59,7 @@ pub(super) struct Grouping {
 }
 
 impl Grouping {
-    pub(super) fn simple(exprs: Vec<Expr>) -> Self {
+    pub(crate) fn simple(exprs: Vec<Expr>) -> Self {
         let mut expr_indices = HashMap::with_capacity(exprs.len());
         for (idx, expr) in exprs.iter().enumerate() {
             expr_indices.entry(expr.clone()).or_insert(idx);
@@ -71,7 +71,7 @@ impl Grouping {
         }
     }
 
-    pub(super) fn is_extended(&self) -> bool {
+    pub(crate) fn is_extended(&self) -> bool {
         self.extended.is_some()
     }
 }
@@ -303,7 +303,7 @@ impl SetBuilder<'_, '_> {
 }
 
 impl Grouping {
-    pub(super) fn bind(
+    pub(crate) fn bind(
         binder: &mut SqlBinder,
         group_by: &GroupByExpr,
         scope: &BindScope,
@@ -375,7 +375,7 @@ impl Grouping {
         })
     }
 
-    pub(super) fn plan_sets(&self, schema: &Schema) -> exn::Result<GroupingPlan, SqlError> {
+    pub(crate) fn plan_sets(&self, schema: &Schema) -> exn::Result<GroupingPlan, SqlError> {
         let Some(ext) = &self.extended else {
             return Ok((Vec::new(), Vec::new(), None));
         };
@@ -461,11 +461,11 @@ impl Grouping {
         })
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &self,
         expr: Expr,
         group_ids: &[ColumnId],
-        specials: &mut super::expr::SelectSpecials,
+        specials: &mut crate::binder::expr::SelectSpecials,
         resolved_windows: &mut std::collections::HashSet<ColumnId>,
     ) -> exn::Result<Expr, SqlError> {
         if let Expr::Column { id, .. } = &expr {

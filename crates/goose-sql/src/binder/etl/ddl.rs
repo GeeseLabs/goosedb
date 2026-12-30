@@ -23,15 +23,15 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_parser::CreateConflict;
 
-use super::align_expr_to_field;
-use super::bind_column_type;
-use super::options::EtlOptionBuilder;
-use super::options::partition_source;
-use super::options::resolve_partition_col;
-use super::temporal_type;
 use crate::binder::SqlBinder;
 use crate::binder::SqlStatement;
 use crate::binder::declared_name;
+use crate::binder::etl::align_expr_to_field;
+use crate::binder::etl::bind_column_type;
+use crate::binder::etl::options::EtlOptionBuilder;
+use crate::binder::etl::options::partition_source;
+use crate::binder::etl::options::resolve_partition_col;
+use crate::binder::etl::temporal_type;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::fold_unquoted_parts;
 use crate::error::SqlError;
@@ -42,7 +42,7 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::ParsedCreate;
 
 impl SqlBinder<'_> {
-    pub(in crate::binder) fn bind_drop_table(
+    pub(crate) fn bind_drop_table(
         &self,
         if_exists: bool,
         names: &[ObjectName],
@@ -252,7 +252,7 @@ impl SqlBinder<'_> {
         Ok(path)
     }
 
-    pub(in crate::binder) fn bind_create_table(
+    pub(crate) fn bind_create_table(
         &mut self,
         create: ParsedCreate,
         explaining: bool,

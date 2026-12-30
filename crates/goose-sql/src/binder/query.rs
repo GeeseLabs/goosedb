@@ -19,7 +19,7 @@ mod recursive_cte;
 mod set_operation;
 mod transform;
 
-pub(super) use cte::CteScope;
+pub(crate) use cte::CteScope;
 use goose_function::common_type::TypeInput;
 use goose_function::common_type::coerce_literal;
 use goose_function::common_type::common_type;
@@ -30,22 +30,22 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::next_column_id;
-pub(super) use transform::allocate_cte_id;
+pub(crate) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
-pub(super) use transform::reject_unnest;
-pub(super) use transform::require_boolean;
+pub(crate) use transform::reject_unnest;
+pub(crate) use transform::require_boolean;
 
-use super::BoundSelect;
-use super::SqlBinder;
-use super::declared_name;
-use super::expr::NamedExpr;
-use super::expr::SelectAliases;
-use super::grouping::Grouping;
-use super::join::is_lateral;
-use super::scope::BindScope;
-use super::scope::assign_project_ids;
-use super::scope::build_output_scope;
-use super::scope::ident_parts;
+use crate::binder::BoundSelect;
+use crate::binder::SqlBinder;
+use crate::binder::declared_name;
+use crate::binder::expr::NamedExpr;
+use crate::binder::expr::SelectAliases;
+use crate::binder::grouping::Grouping;
+use crate::binder::join::is_lateral;
+use crate::binder::scope::BindScope;
+use crate::binder::scope::assign_project_ids;
+use crate::binder::scope::build_output_scope;
+use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
@@ -60,7 +60,7 @@ use crate::syntax::ast::Value;
 
 // Output positions refer to the written projection before wildcard expansion and ORDER BY.
 #[derive(Clone, Default)]
-struct OutputSite {
+pub(crate) struct OutputSite {
     span: Option<goose_ir::SourceSpan>,
     literal: Option<goose_ir::ScalarValue>,
 }
@@ -90,7 +90,7 @@ impl OutputSite {
     }
 }
 
-type OutputSites<'a> = Option<&'a mut Vec<OutputSite>>;
+pub(crate) type OutputSites<'a> = Option<&'a mut Vec<OutputSite>>;
 
 impl SqlBinder<'_> {
     pub fn bind_query(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
@@ -121,7 +121,7 @@ impl SqlBinder<'_> {
         self.bind_with(query, with, sites)
     }
 
-    pub(super) fn validate_query_modifiers(
+    pub(crate) fn validate_query_modifiers(
         modifiers: &ast::QueryModifiers,
     ) -> exn::Result<(), SqlError> {
         if let Some(fetch) = &modifiers.fetch {
@@ -173,7 +173,7 @@ impl SqlBinder<'_> {
         )
     }
 
-    pub(super) fn apply_limit(
+    pub(crate) fn apply_limit(
         &self,
         mut plan: LogicalPlan,
         limit: Option<&LimitClause>,
@@ -341,11 +341,11 @@ impl SqlBinder<'_> {
     ) -> exn::Result<BoundSelect, SqlError> {
         let distinct = validate_select_shape(select)?;
         let source = self.bind_select_from(&select.from)?;
-        let windows = super::expr::function::resolve_named_windows(&select.named_window)?;
+        let windows = crate::binder::expr::function::resolve_named_windows(&select.named_window)?;
         let previous = std::mem::replace(&mut self.named_windows, windows);
         let previous_specials = self
             .specials
-            .replace(super::expr::SelectSpecials::default());
+            .replace(crate::binder::expr::SelectSpecials::default());
         let previous_pipeline = std::mem::replace(&mut self.in_scope_pipeline, false);
         let bound = self.bind_select_clauses_with_order(select, order_by, distinct, source, sites);
         self.in_scope_pipeline = previous_pipeline;
@@ -521,13 +521,13 @@ impl SqlBinder<'_> {
         };
         let (mut acc_plan, mut acc_scope) = self.bind_table_with_joins(first)?;
         for next_twj in iter {
-            if super::join::is_unnest(&next_twj.relation) {
+            if crate::binder::join::is_unnest(&next_twj.relation) {
                 (acc_plan, acc_scope) =
                     self.bind_table_unnest(acc_plan, acc_scope, &next_twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
                 continue;
             }
-            if super::join::is_flatten(&next_twj.relation) {
+            if crate::binder::join::is_flatten(&next_twj.relation) {
                 (acc_plan, acc_scope) =
                     self.bind_table_flatten(acc_plan, acc_scope, &next_twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
@@ -591,7 +591,7 @@ impl SqlBinder<'_> {
                     });
                     let output = match name {
                         Some(n) => NamedExpr::with_name(expr, n),
-                        None => match super::expr::display::format_unnamed_expr(e) {
+                        None => match crate::binder::expr::display::format_unnamed_expr(e) {
                             Some(n) => NamedExpr::with_name(expr, n),
                             None => NamedExpr::unnamed(expr),
                         },
@@ -643,7 +643,7 @@ impl SqlBinder<'_> {
         Ok((proj_exprs, aliases))
     }
 
-    pub(super) fn bind_where_filter(
+    pub(crate) fn bind_where_filter(
         &self,
         plan: LogicalPlan,
         selection: &SqlExpr,
@@ -717,7 +717,7 @@ fn validate_select_clauses(
     proj_exprs: &[NamedExpr],
     bound_having: &mut Option<Expr>,
     bound_qualify: &mut Option<Expr>,
-    specials: &super::expr::SelectSpecials,
+    specials: &crate::binder::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
     let having_span = select.having.as_ref().and_then(|e| e.span);
     let qualify_span = select.qualify.as_ref().and_then(|e| e.span);
@@ -756,7 +756,7 @@ fn validate_select_clauses(
 fn validate_expr_specials<'a>(
     items: impl IntoIterator<Item = (&'a Expr, Option<goose_parser::SourceSpan>)>,
     grouping: &Grouping,
-    specials: &super::expr::SelectSpecials,
+    specials: &crate::binder::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
     for (expr, span) in items {
         // FILTER and ORDER BY evaluate per input row, like the arguments.
@@ -843,7 +843,7 @@ fn eval_usize_expr(binder: &SqlBinder<'_>, expr: &SqlExpr) -> exn::Result<usize,
     .map_err(|err| SqlError::at_span(err, expr.span))
 }
 
-pub(super) fn type_input<'a>(source: &SqlExpr, bound: &'a Expr) -> TypeInput<'a> {
+pub(crate) fn type_input<'a>(source: &SqlExpr, bound: &'a Expr) -> TypeInput<'a> {
     TypeInput::expression(
         bound,
         source.span.map(crate::syntax::from_parser_span),
@@ -851,7 +851,7 @@ pub(super) fn type_input<'a>(source: &SqlExpr, bound: &'a Expr) -> TypeInput<'a>
     )
 }
 
-pub(super) fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
+pub(crate) fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
     loop {
         match &expr.kind {
             ExprKind::Value(_) => return true,

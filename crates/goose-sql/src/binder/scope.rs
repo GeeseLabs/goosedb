@@ -24,18 +24,18 @@ use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::next_column_id;
 
-use super::expr::NamedExpr;
+use crate::binder::expr::NamedExpr;
 use crate::error::SqlError;
 use crate::syntax::ast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IdentRef<'a> {
-    pub(super) value: &'a str,
-    pub(super) quoted: bool,
+pub(crate) struct IdentRef<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) quoted: bool,
 }
 
 impl<'a> IdentRef<'a> {
-    pub(super) fn matches(self, stored: &str) -> bool {
+    pub(crate) fn matches(self, stored: &str) -> bool {
         if self.quoted {
             self.value == stored
         } else {
@@ -53,19 +53,19 @@ impl<'a> From<&'a ast::Ident> for IdentRef<'a> {
     }
 }
 
-pub(super) fn ident_parts(name: &ast::ObjectName) -> Vec<IdentRef<'_>> {
+pub(crate) fn ident_parts(name: &ast::ObjectName) -> Vec<IdentRef<'_>> {
     name.0.iter().map(IdentRef::from).collect()
 }
 
 /// SQL relation lookup tries the original spelling first, then folds only unquoted parts.
-pub(super) fn relation_candidates<'a>(
+pub(crate) fn relation_candidates<'a>(
     exact: &'a str,
     folded: &'a str,
 ) -> impl Iterator<Item = &'a str> {
     std::iter::once(exact).chain((exact != folded).then_some(folded))
 }
 
-pub(super) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {
+pub(crate) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {
     ident_parts(name)
         .into_iter()
         .map(|part| {
@@ -80,20 +80,20 @@ pub(super) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ScopeCol {
-    pub(super) id: ColumnId,
-    pub(super) qualified_only: bool,
-    pub(super) hidden: bool,
-    pub(super) qualifier_parts: Vec<String>,
-    pub(super) qualifier_suffixes: bool,
-    pub(super) orig_name: String,
-    pub(super) ir_name: String,
-    pub(super) data_type: DataType,
-    pub(super) nullable: bool,
+pub(crate) struct ScopeCol {
+    pub(crate) id: ColumnId,
+    pub(crate) qualified_only: bool,
+    pub(crate) hidden: bool,
+    pub(crate) qualifier_parts: Vec<String>,
+    pub(crate) qualifier_suffixes: bool,
+    pub(crate) orig_name: String,
+    pub(crate) ir_name: String,
+    pub(crate) data_type: DataType,
+    pub(crate) nullable: bool,
 }
 
 impl ScopeCol {
-    pub(super) fn matches_qualifier(&self, qualifier: &[IdentRef<'_>]) -> bool {
+    pub(crate) fn matches_qualifier(&self, qualifier: &[IdentRef<'_>]) -> bool {
         let stored = &self.qualifier_parts;
         qualifier.len() <= stored.len()
             && (qualifier.len() == stored.len() || self.qualifier_suffixes)
@@ -104,19 +104,19 @@ impl ScopeCol {
                 .all(|(supplied, stored)| supplied.matches(stored))
     }
 
-    pub(super) fn qualifier(&self) -> Option<String> {
+    pub(crate) fn qualifier(&self) -> Option<String> {
         (!self.qualifier_parts.is_empty()).then(|| self.qualifier_parts.join("."))
     }
 }
 
 #[derive(Debug)]
-pub(super) enum ResolveError {
+pub(crate) enum ResolveError {
     NotFound(String),
     Ambiguous(String),
 }
 
 impl ResolveError {
-    pub(super) fn into_sql_error(self) -> SqlError {
+    pub(crate) fn into_sql_error(self) -> SqlError {
         match self {
             Self::NotFound(m) => SqlError::column_not_found(m),
             Self::Ambiguous(m) => SqlError::ambiguous_column(m),
@@ -167,8 +167,8 @@ enum ScopeIndexCache {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct BindScope {
-    pub(super) cols: Vec<ScopeCol>,
+pub(crate) struct BindScope {
+    pub(crate) cols: Vec<ScopeCol>,
     index: RefCell<ScopeIndexCache>,
 }
 
@@ -182,13 +182,13 @@ impl Clone for BindScope {
 }
 
 impl BindScope {
-    pub(super) fn new(cols: Vec<ScopeCol>) -> Self {
+    pub(crate) fn new(cols: Vec<ScopeCol>) -> Self {
         Self {
             cols,
             index: RefCell::new(ScopeIndexCache::Empty),
         }
     }
-    pub(super) fn qualify_relation(&mut self, parts: &[IdentRef<'_>], folded: bool) {
+    pub(crate) fn qualify_relation(&mut self, parts: &[IdentRef<'_>], folded: bool) {
         if parts.len() < 2 {
             return;
         }
@@ -208,11 +208,11 @@ impl BindScope {
         }
     }
 
-    pub(super) fn from_schema(qualifier: Option<String>, schema: &Schema) -> Self {
+    pub(crate) fn from_schema(qualifier: Option<String>, schema: &Schema) -> Self {
         Self::from_scan_schema(qualifier, schema, schema.len())
     }
 
-    pub(super) fn from_scan_schema(
+    pub(crate) fn from_scan_schema(
         qualifier: Option<String>,
         schema: &Schema,
         visible_len: usize,
@@ -237,7 +237,7 @@ impl BindScope {
         Self::new(cols)
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &self,
         qualifier: Option<&[IdentRef<'_>]>,
         name: IdentRef<'_>,
@@ -362,7 +362,7 @@ impl BindScope {
         Ok(matches[0].clone())
     }
 
-    pub(super) fn schema(&self) -> Schema {
+    pub(crate) fn schema(&self) -> Schema {
         Schema::new(
             self.cols
                 .iter()
@@ -376,7 +376,7 @@ impl BindScope {
 
 /// Stamps unique [`ColumnId`]s onto a projection's output fields, preserving input IDs on
 /// non-duplicated unaliased bare column pass-throughs so identity projections remain recognizable.
-pub(super) fn assign_project_ids(projs: &[NamedExpr], fields: &mut [Field]) {
+pub(crate) fn assign_project_ids(projs: &[NamedExpr], fields: &mut [Field]) {
     let mut seen = HashSet::new();
     for (proj, field) in projs.iter().zip(fields.iter_mut()) {
         if !proj.aliased
@@ -393,7 +393,7 @@ pub(super) fn assign_project_ids(projs: &[NamedExpr], fields: &mut [Field]) {
     }
 }
 
-pub(super) fn build_output_scope(
+pub(crate) fn build_output_scope(
     out_schema: &Schema,
     out_projs: &[NamedExpr],
     from_scope: &BindScope,

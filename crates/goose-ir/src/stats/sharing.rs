@@ -16,13 +16,13 @@
 
 use std::collections::HashSet;
 
-use super::cardinality::estimate_cardinality;
-use super::estimate_predicate_selectivity;
-use super::reduction::filter_input;
 use crate::Expr;
 use crate::LogicalPlan;
 use crate::Schema;
 use crate::StatisticsProvider;
+use crate::stats::cardinality::estimate_cardinality;
+use crate::stats::estimate_predicate_selectivity;
+use crate::stats::reduction::filter_input;
 
 /// Scanned bytes up to which repeating a scan is always fine. Buffering less than this saves
 /// little and hides the table's statistics and runtime filters from its consumers.

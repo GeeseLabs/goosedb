@@ -20,17 +20,17 @@ use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
 use goose_ir::types::TemporalUnit;
 
-use super::BindScope;
-use super::SelectAliases;
-use super::SqlBinder;
-use super::SqlError;
+use crate::binder::expr::BindScope;
+use crate::binder::expr::SelectAliases;
+use crate::binder::expr::SqlBinder;
+use crate::binder::expr::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::BinaryOperator;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::UnaryOperator;
 
-pub(in crate::binder) struct Width {
+pub(crate) struct Width {
     calendar: Option<Component>,
     fixed: Option<Component>,
 }
@@ -40,7 +40,7 @@ struct Component {
     count: UntypedExpr,
 }
 
-pub(in crate::binder) fn unit_name(unit: TemporalUnit) -> &'static str {
+pub(crate) fn unit_name(unit: TemporalUnit) -> &'static str {
     match unit {
         TemporalUnit::Microsecond => "microsecond",
         TemporalUnit::Millisecond => "millisecond",
@@ -116,7 +116,7 @@ impl Component {
         }
     }
 
-    pub(super) fn date_add(self, value: UntypedExpr, subtract: bool) -> UntypedExpr {
+    pub(crate) fn date_add(self, value: UntypedExpr, subtract: bool) -> UntypedExpr {
         let count = if subtract {
             negate(self.count)
         } else {
@@ -148,9 +148,7 @@ impl Width {
         }
     }
 
-    pub(in crate::binder) fn into_parts(
-        self,
-    ) -> exn::Result<(TemporalUnit, UntypedExpr), SqlError> {
+    pub(crate) fn into_parts(self) -> exn::Result<(TemporalUnit, UntypedExpr), SqlError> {
         let component = match (self.calendar, self.fixed) {
             (Some(c), None) | (None, Some(c)) => c,
             _ => exn::bail!(SqlError::invalid_sql(
@@ -185,7 +183,7 @@ impl Width {
         }
     }
 
-    pub(super) fn date_add(self, value: UntypedExpr, subtract: bool) -> UntypedExpr {
+    pub(crate) fn date_add(self, value: UntypedExpr, subtract: bool) -> UntypedExpr {
         [self.calendar, self.fixed]
             .into_iter()
             .flatten()
@@ -194,9 +192,7 @@ impl Width {
             })
     }
 
-    pub(in crate::binder) fn eval_range_offset(
-        self,
-    ) -> exn::Result<goose_ir::RangeOffset, SqlError> {
+    pub(crate) fn eval_range_offset(self) -> exn::Result<goose_ir::RangeOffset, SqlError> {
         let empty = goose_ir::Schema::new(Vec::new());
         let eval_part = |component: Option<Component>| -> exn::Result<i64, SqlError> {
             let Some(component) = component else {
@@ -279,7 +275,7 @@ fn part(quantity: &str, unit: &str) -> exn::Result<Component, SqlError> {
 }
 
 impl SqlBinder<'_> {
-    pub(in crate::binder) fn lower_interval(
+    pub(crate) fn lower_interval(
         &self,
         iv: &ast::Interval,
         scope: &BindScope,
@@ -351,7 +347,7 @@ impl SqlBinder<'_> {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn additive_operand(
+    pub(crate) fn additive_operand(
         &self,
         expr: &SqlExpr,
         scope: &BindScope,
@@ -369,7 +365,9 @@ impl SqlBinder<'_> {
                 expr,
             } => Ok(match self.additive_operand(expr, scope, aliases)? {
                 Operand::Width(w) => Operand::Width(w.negated()),
-                Operand::Value(v) => Operand::Value(super::fold_unary_minus(expr, v)?),
+                Operand::Value(v) => {
+                    Operand::Value(crate::binder::expr::fold_unary_minus(expr, v)?)
+                }
             }),
             ExprKind::BinaryOp {
                 left,
@@ -380,7 +378,7 @@ impl SqlBinder<'_> {
         }
     }
 
-    pub(super) fn lower_additive(
+    pub(crate) fn lower_additive(
         &self,
         left: &SqlExpr,
         op: &BinaryOperator,
@@ -414,13 +412,13 @@ impl SqlBinder<'_> {
     }
 }
 
-pub(super) enum Operand {
+pub(crate) enum Operand {
     Width(Width),
     Value(UntypedExpr),
 }
 
 impl Operand {
-    pub(super) fn into_expr(self) -> exn::Result<UntypedExpr, SqlError> {
+    pub(crate) fn into_expr(self) -> exn::Result<UntypedExpr, SqlError> {
         match self {
             Self::Value(v) => Ok(v),
             Self::Width(_) => exn::bail!(SqlError::invalid_sql(
@@ -429,7 +427,7 @@ impl Operand {
         }
     }
 
-    pub(super) fn into_width(self) -> Option<Width> {
+    pub(crate) fn into_width(self) -> Option<Width> {
         match self {
             Self::Width(w) => Some(w),
             _ => None,

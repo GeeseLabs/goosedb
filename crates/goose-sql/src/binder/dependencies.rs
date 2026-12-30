@@ -17,10 +17,10 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::declared_name;
-use super::scope::IdentRef;
-use super::scope::relation_candidates;
 use crate::SqlError;
+use crate::binder::declared_name;
+use crate::binder::scope::IdentRef;
+use crate::binder::scope::relation_candidates;
 use crate::syntax::ast::CatalogCommand;
 use crate::syntax::ast::ContextTarget;
 use crate::syntax::ast::CopySource;
@@ -200,7 +200,7 @@ impl StatementSources {
     }
 }
 
-pub(super) fn validate_view_query(
+pub(crate) fn validate_view_query(
     query: &Query,
     temporary: bool,
     allow_local_sources: bool,

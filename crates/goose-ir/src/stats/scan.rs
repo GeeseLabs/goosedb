@@ -15,14 +15,14 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use super::Estimate;
-use super::Provenance;
-use super::estimate_predicate_selectivity;
-use super::scan_bounds;
 use crate::BinaryOp;
 use crate::Expr;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
+use crate::stats::Estimate;
+use crate::stats::Provenance;
+use crate::stats::estimate_predicate_selectivity;
+use crate::stats::scan_bounds;
 /// An equality or IN-list provides a domain bound even without footer distinct-value counts.
 pub fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
     let bare = |e: &Expr| matches!(e, Expr::Column {name: n,..} if n == name);
@@ -114,7 +114,7 @@ fn filter_domains(
         (name, rate)
     };
     if let Some((spec, base)) = scan
-        && let Some(sel) = super::range_selectivity::conjunction_fraction(
+        && let Some(sel) = crate::stats::range_selectivity::conjunction_fraction(
             terms.iter().copied(),
             &spec.schema,
             &|field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
@@ -142,7 +142,7 @@ fn filter_domains(
     }
     other.extend(rates.into_values());
     (
-        super::combine_conjunctive_selectivities(&mut other).clamp(1e-5, 1.0),
+        crate::stats::combine_conjunctive_selectivities(&mut other).clamp(1e-5, 1.0),
         source.unwrap_or(Provenance::PredicateDefault),
     )
 }
@@ -169,13 +169,13 @@ impl RowEstimate {
         self.base.source().uses_default() || self.output.source().uses_default()
     }
 
-    pub fn cardinality(self) -> super::CardinalityEstimate {
-        super::CardinalityEstimate {
+    pub fn cardinality(self) -> crate::stats::CardinalityEstimate {
+        crate::stats::CardinalityEstimate {
             base_rows: self.base.costing_value(),
             est_rows: self.output.costing_value(),
         }
     }
-    pub(super) fn modeled(rows: super::CardinalityEstimate, source: Provenance) -> Self {
+    pub(crate) fn modeled(rows: crate::stats::CardinalityEstimate, source: Provenance) -> Self {
         Self {
             base: Estimate::Point {
                 value: rows.base_rows,

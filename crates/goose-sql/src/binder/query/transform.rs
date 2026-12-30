@@ -43,7 +43,7 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 
 impl SqlBinder<'_> {
-    pub(super) fn expand_wildcard(
+    pub(crate) fn expand_wildcard(
         &self,
         scope: &BindScope,
         qualifier: Option<&[IdentRef<'_>]>,
@@ -215,7 +215,7 @@ impl SqlBinder<'_> {
             .collect()
     }
 
-    pub(super) fn lift_unnests(
+    pub(crate) fn lift_unnests(
         &mut self,
         plan: LogicalPlan,
         scope: &mut BindScope,
@@ -324,7 +324,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn lift_windows(
+    pub(crate) fn lift_windows(
         &mut self,
         mut plan: LogicalPlan,
         exprs: Vec<NamedExpr>,
@@ -442,7 +442,7 @@ impl SqlBinder<'_> {
     }
 }
 
-pub(super) fn build_aggregate_plan(
+pub(crate) fn build_aggregate_plan(
     mut plan: LogicalPlan,
     grouping: Grouping,
     proj_exprs: Vec<NamedExpr>,
@@ -579,11 +579,11 @@ fn collect_excluded_wildcard_cols(opts: &ast::WildcardAdditionalOptions) -> Vec<
     excluded
 }
 
-pub(in crate::binder) fn allocate_cte_id() -> u64 {
+pub(crate) fn allocate_cte_id() -> u64 {
     goose_ir::next_cte_id()
 }
 
-pub(in crate::binder) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result<(), SqlError> {
+pub(crate) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result<(), SqlError> {
     if expr.contains_unnest() {
         exn::bail!(SqlError::invalid_sql(format!(
             "UNNEST is not allowed in {clause}"
@@ -592,7 +592,7 @@ pub(in crate::binder) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result
     Ok(())
 }
 
-pub(in crate::binder) trait BooleanPredicate {
+pub(crate) trait BooleanPredicate {
     fn predicate_type(&self) -> DataType;
     fn coerce_null_to_boolean(&mut self);
 }
@@ -616,7 +616,7 @@ impl BooleanPredicate for &mut Expr {
 }
 
 /// A filtering clause keeps a row only where its condition is TRUE.
-pub(in crate::binder) fn require_boolean(
+pub(crate) fn require_boolean(
     mut expr: impl BooleanPredicate,
     clause: &str,
 ) -> exn::Result<(), SqlError> {

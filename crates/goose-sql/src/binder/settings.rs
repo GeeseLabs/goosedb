@@ -23,10 +23,10 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::Schema;
 
-use super::catalog::ContextStatement;
-use super::catalog::SandboxSetting;
-use super::catalog::SandboxUpdate;
 use crate::SqlError;
+use crate::binder::catalog::ContextStatement;
+use crate::binder::catalog::SandboxSetting;
+use crate::binder::catalog::SandboxUpdate;
 
 /// The engine behavior that a session setting controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

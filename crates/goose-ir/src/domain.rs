@@ -938,11 +938,10 @@ impl ObservedDomain {
     }
 }
 
-#[doc(hidden)]
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
-    use super::DomainCut;
-    use super::ValueRange;
+    use crate::domain::DomainCut;
+    use crate::domain::ValueRange;
 
     pub fn unchecked_range(start: DomainCut, end: DomainCut) -> ValueRange {
         ValueRange { start, end }

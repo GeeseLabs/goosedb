@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod display;
-pub(super) mod function;
+pub(crate) mod display;
+pub(crate) mod function;
 mod interval;
 mod resolve;
 
@@ -32,11 +32,11 @@ use goose_ir::UntypedExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::parse_date32;
-pub(in crate::binder) use interval::unit_name;
+pub(crate) use interval::unit_name;
 use stacksafe::stacksafe;
 
-use super::SqlBinder;
-use super::scope::BindScope;
+use crate::binder::SqlBinder;
+use crate::binder::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::BinaryOperator;
@@ -51,29 +51,29 @@ use crate::syntax::ast::Value;
 /// SELECT-list aliases visible to later clauses, recording whether local aliases shadow outer
 /// correlated columns (`HAVING`/`QUALIFY`) or act only as a fallback after outer scopes (`WHERE`).
 #[derive(Clone, Default)]
-pub(super) struct SelectAliases {
+pub(crate) struct SelectAliases {
     entries: Vec<(String, Expr)>,
     shadow_outer: bool,
 }
 
 impl SelectAliases {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn push(&mut self, entry: (String, Expr)) {
+    pub(crate) fn push(&mut self, entry: (String, Expr)) {
         self.entries.push(entry);
     }
 
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, (String, Expr)> {
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (String, Expr)> {
         self.entries.iter()
     }
 
-    pub(super) fn shadow_outer(&self) -> bool {
+    pub(crate) fn shadow_outer(&self) -> bool {
         self.shadow_outer
     }
 
-    pub(super) fn set_shadow_outer(&mut self, shadow_outer: bool) {
+    pub(crate) fn set_shadow_outer(&mut self, shadow_outer: bool) {
         self.shadow_outer = shadow_outer;
     }
 }
@@ -93,13 +93,13 @@ impl<'a> IntoIterator for &'a mut SelectAliases {
 /// `bind_select_clauses_with_order` finishes, keeping `goose_ir::Expr` free of
 /// binder-only variants.
 #[derive(Default)]
-pub(in crate::binder) struct SelectSpecials {
-    pub(in crate::binder) groupings: HashMap<ColumnId, Vec<Expr>>,
-    pub(in crate::binder) windows: HashMap<ColumnId, (String, WindowExpr)>,
+pub(crate) struct SelectSpecials {
+    pub(crate) groupings: HashMap<ColumnId, Vec<Expr>>,
+    pub(crate) windows: HashMap<ColumnId, (String, WindowExpr)>,
 }
 
 impl SelectSpecials {
-    pub(in crate::binder) fn grouping_display_name(args: &[Expr]) -> String {
+    pub(crate) fn grouping_display_name(args: &[Expr]) -> String {
         format!(
             "GROUPING({})",
             args.iter()
@@ -109,7 +109,7 @@ impl SelectSpecials {
         )
     }
 
-    pub(in crate::binder) fn append_fields(&self, schema: &mut Schema) {
+    pub(crate) fn append_fields(&self, schema: &mut Schema) {
         for (&id, args) in &self.groupings {
             schema.fields.push(
                 Field::new(Self::grouping_display_name(args), DataType::Int64, false).with_id(id),
@@ -123,7 +123,7 @@ impl SelectSpecials {
         }
     }
 
-    pub(in crate::binder) fn untyped_contains_window(&self, expr: &UntypedExpr) -> bool {
+    pub(crate) fn untyped_contains_window(&self, expr: &UntypedExpr) -> bool {
         if self.windows.is_empty() {
             return false;
         }
@@ -132,7 +132,7 @@ impl SelectSpecials {
         )
     }
 
-    pub(in crate::binder) fn untyped_contains_special(&self, expr: &UntypedExpr) -> bool {
+    pub(crate) fn untyped_contains_special(&self, expr: &UntypedExpr) -> bool {
         if self.groupings.is_empty() && self.windows.is_empty() {
             return false;
         }
@@ -145,7 +145,7 @@ impl SelectSpecials {
         })
     }
 
-    pub(in crate::binder) fn contains_window(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_window(&self, expr: &Expr) -> bool {
         if self.windows.is_empty() {
             return false;
         }
@@ -154,7 +154,7 @@ impl SelectSpecials {
         )
     }
 
-    pub(in crate::binder) fn contains_grouping(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_grouping(&self, expr: &Expr) -> bool {
         if self.groupings.is_empty() {
             return false;
         }
@@ -168,7 +168,7 @@ impl SelectSpecials {
         })
     }
 
-    pub(in crate::binder) fn contains_aggregate(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_aggregate(&self, expr: &Expr) -> bool {
         expr.any_expr(&mut |e| match e {
             Expr::Aggregate { .. } => true,
             Expr::Column { id, .. } => self
@@ -179,7 +179,7 @@ impl SelectSpecials {
         })
     }
 
-    pub(in crate::binder) fn try_map_window_exprs<E>(
+    pub(crate) fn try_map_window_exprs<E>(
         &mut self,
         id: ColumnId,
         mut map_expr: impl FnMut(&mut Self, Expr) -> Result<Expr, E>,
@@ -206,7 +206,7 @@ impl SelectSpecials {
         res
     }
 
-    pub(in crate::binder) fn contains_unnest(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_unnest(&self, expr: &Expr) -> bool {
         expr.any_expr(&mut |e| match e {
             Expr::ScalarFunction {
                 func: ScalarFunc::Unnest,
@@ -227,7 +227,7 @@ impl SelectSpecials {
 }
 
 impl SqlBinder<'_> {
-    pub(in crate::binder) fn schema_with_specials(&self, base: &Schema) -> Schema {
+    pub(crate) fn schema_with_specials(&self, base: &Schema) -> Schema {
         let specials = self.specials.borrow();
         if specials.groupings.is_empty() && specials.windows.is_empty() {
             return base.clone();
@@ -237,22 +237,22 @@ impl SqlBinder<'_> {
         schema
     }
 
-    pub(in crate::binder) fn contains_window(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_window(&self, expr: &Expr) -> bool {
         self.specials.borrow().contains_window(expr)
     }
 
-    pub(in crate::binder) fn contains_grouping(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_grouping(&self, expr: &Expr) -> bool {
         self.specials.borrow().contains_grouping(expr)
     }
 
-    pub(in crate::binder) fn contains_aggregate(&self, expr: &Expr) -> bool {
+    pub(crate) fn contains_aggregate(&self, expr: &Expr) -> bool {
         self.specials.borrow().contains_aggregate(expr)
     }
 
     /// Two-phase SQL expression binding: lowers SQL AST into [`UntypedExpr`], then runs
     /// `goose_function::type_check` to resolve types, insert explicit casts, and stamp O(1)
     /// `Expr::get_type()`.
-    pub(super) fn bind_expr(
+    pub(crate) fn bind_expr(
         &self,
         expr: &SqlExpr,
         scope: &BindScope,
@@ -260,7 +260,7 @@ impl SqlBinder<'_> {
         self.bind_expr_with_aliases(expr, scope, &SelectAliases::new())
     }
 
-    pub(super) fn bind_expr_with_aliases(
+    pub(crate) fn bind_expr_with_aliases(
         &self,
         expr: &SqlExpr,
         scope: &BindScope,
@@ -1380,20 +1380,20 @@ fn bind_typed_string(ts: &ast::TypedString) -> exn::Result<UntypedExpr, SqlError
 
 /// Binder-local pair of a typed expression and its target output column name.
 #[derive(Clone, Debug)]
-pub(in crate::binder) struct NamedExpr {
-    pub(in crate::binder) expr: Expr,
-    pub(in crate::binder) name: String,
-    pub(in crate::binder) aliased: bool,
-    pub(in crate::binder) span: Option<goose_parser::SourceSpan>,
+pub(crate) struct NamedExpr {
+    pub(crate) expr: Expr,
+    pub(crate) name: String,
+    pub(crate) aliased: bool,
+    pub(crate) span: Option<goose_parser::SourceSpan>,
 }
 
 impl NamedExpr {
-    pub(in crate::binder) fn at(mut self, span: Option<goose_parser::SourceSpan>) -> Self {
+    pub(crate) fn at(mut self, span: Option<goose_parser::SourceSpan>) -> Self {
         self.span = span;
         self
     }
 
-    pub(in crate::binder) fn aliased(expr: Expr, name: impl Into<String>) -> Self {
+    pub(crate) fn aliased(expr: Expr, name: impl Into<String>) -> Self {
         Self {
             expr,
             name: name.into(),
@@ -1402,7 +1402,7 @@ impl NamedExpr {
         }
     }
 
-    pub(in crate::binder) fn with_name(expr: Expr, name: impl Into<String>) -> Self {
+    pub(crate) fn with_name(expr: Expr, name: impl Into<String>) -> Self {
         let name = name.into();
         let aliased = expr.output_name() != name;
         Self {
@@ -1413,7 +1413,7 @@ impl NamedExpr {
         }
     }
 
-    pub(in crate::binder) fn unnamed(expr: Expr) -> Self {
+    pub(crate) fn unnamed(expr: Expr) -> Self {
         let name = expr.output_name();
         Self {
             expr,
@@ -1424,7 +1424,7 @@ impl NamedExpr {
     }
 }
 
-pub(super) fn ensure_arity_untyped(
+pub(crate) fn ensure_arity_untyped(
     name: &str,
     args: &[UntypedExpr],
     expected: usize,
@@ -1438,7 +1438,7 @@ pub(super) fn ensure_arity_untyped(
     Ok(())
 }
 
-pub(super) fn object_name_str(name: &ObjectName) -> String {
+pub(crate) fn object_name_str(name: &ObjectName) -> String {
     name.0
         .iter()
         .map(|id| id.value.as_str())
@@ -1498,7 +1498,7 @@ fn bind_timestamp_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
     }
 }
 
-pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
+pub(crate) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
     let name = dt.name.as_str();
     let signed = match name {
         "TINYINT" | "INT1" => Some((DataType::Int8, DataType::UInt8)),

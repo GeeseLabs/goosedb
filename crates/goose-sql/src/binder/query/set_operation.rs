@@ -35,9 +35,9 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::next_column_id;
 
-use super::OutputSite;
-use super::OutputSites;
-use super::SqlBinder;
+use crate::binder::query::OutputSite;
+use crate::binder::query::OutputSites;
+use crate::binder::query::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast::QueryModifiers;
 use crate::syntax::ast::SetExpr;
@@ -105,7 +105,7 @@ fn index_columns_by_name(
 }
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_set_operation(
+    pub(crate) fn bind_set_operation(
         &mut self,
         tree: &SetExpr,
         output_sites: OutputSites<'_>,
@@ -338,7 +338,7 @@ impl SqlBinder<'_> {
         Ok(combine_set_operation(left_aligned, right_aligned, *op, all))
     }
 
-    pub(super) fn bind_pipe_set_operation(
+    pub(crate) fn bind_pipe_set_operation(
         &mut self,
         left_plan: LogicalPlan,
         mut left_sites: Vec<OutputSite>,
@@ -559,7 +559,7 @@ fn align_by_name(
 }
 
 /// Output types of a positional set operation over `branches` of `width` columns.
-pub(super) fn common_types<'a>(
+pub(crate) fn common_types<'a>(
     width: usize,
     branches: impl Iterator<Item = (&'a Schema, &'a [OutputSite])> + Clone,
 ) -> exn::Result<Vec<DataType>, SqlError> {
@@ -574,7 +574,7 @@ pub(super) fn common_types<'a>(
         .collect()
 }
 
-pub(super) fn align(
+pub(crate) fn align(
     plan: LogicalPlan,
     schema: Schema,
     types: &[DataType],

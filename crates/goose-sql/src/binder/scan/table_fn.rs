@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use goose_ir::DataType;
@@ -20,18 +19,18 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 
-use super::IcebergMetadataTable;
-use super::ScanFileFormat;
-use super::TableFunctionSpec;
-use super::TimeTravel;
-use super::custom_format_spec;
-use super::supports_bool_file_option;
-use super::validate_sample_size;
-use super::validate_single_byte_option;
 use crate::binder::InsertCsvHint;
 use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::bind_data_type;
+use crate::binder::scan::IcebergMetadataTable;
+use crate::binder::scan::ScanFileFormat;
+use crate::binder::scan::TableFunctionSpec;
+use crate::binder::scan::TimeTravel;
+use crate::binder::scan::custom_format_spec;
+use crate::binder::scan::supports_bool_file_option;
+use crate::binder::scan::validate_sample_size;
+use crate::binder::scan::validate_single_byte_option;
 use crate::binder::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -124,7 +123,7 @@ pub const TABLE_FUNCTIONS: &[TableFunctionSignature] = &[
 ];
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_range_table_function(
+    pub(crate) fn bind_range_table_function(
         &self,
         kind: &str,
         args: &[ast::FunctionArg],
@@ -353,7 +352,7 @@ enum TableFnTarget<'a> {
     Custom(&'a str),
 }
 
-pub(super) fn bind_file_table_function(
+pub(crate) fn bind_file_table_function(
     binder: &SqlBinder<'_>,
     func_name: &str,
     args: &[ast::FunctionArg],
@@ -409,7 +408,7 @@ pub(super) fn bind_file_table_function(
     let mut to_snapshot_id: Option<i64> = None;
     let mut positional_idx = 0usize;
     let mut options = Vec::new();
-    let mut custom_options = BTreeMap::new();
+    let mut custom_options = Vec::new();
     let mut seen = HashSet::new();
     for arg in args {
         let (name, expr) = match arg {
@@ -486,10 +485,10 @@ pub(super) fn bind_file_table_function(
         }
         match &target {
             TableFnTarget::Custom(_) => {
-                custom_options.insert(
+                custom_options.push((
                     key.to_owned(),
                     text_option_string(binder, expr, key)?.to_owned(),
-                );
+                ));
             }
             TableFnTarget::IcebergMetadata(_) => exn::bail!(SqlError::invalid_sql(format!(
                 "{func_name}() does not support named argument '{key}'"
@@ -655,7 +654,7 @@ pub(super) fn bind_file_table_function(
     }
 }
 
-pub(super) fn apply_insert_csv_hint(spec: &mut TableFunctionSpec, hint: &InsertCsvHint) {
+pub(crate) fn apply_insert_csv_hint(spec: &mut TableFunctionSpec, hint: &InsertCsvHint) {
     let TableFunctionSpec::File {
         format, options, ..
     } = spec
