@@ -19,6 +19,7 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use goose_ir::TableScanSpec;
+use goose_ir::properties::column_slot;
 
 use super::TcpExecEnv;
 use super::join_filter;
@@ -310,16 +311,13 @@ fn is_unique_on_keys(
         } => {
             let mut mapped = Vec::with_capacity(keys.len());
             for key in keys {
-                let Some(name) = crate::planner::cardinality::bare(key) else {
-                    return false;
-                };
-                let Some(idx) = schema.index_of(name) else {
+                let Some(idx) = column_slot(key, schema) else {
                     return false;
                 };
                 let Some(expr) = exprs.get(idx) else {
                     return false;
                 };
-                if crate::planner::cardinality::bare(expr).is_none() {
+                if !matches!(expr, Expr::Column { .. }) {
                     return false;
                 }
                 mapped.push(expr.clone());
@@ -341,25 +339,14 @@ fn is_unique_on_keys(
             if group_exprs.is_empty() {
                 return true;
             }
-            let key_names: Vec<&str> = keys
-                .iter()
-                .filter_map(crate::planner::cardinality::bare)
-                .collect();
-            if key_names.len() != keys.len() {
-                return false;
-            }
-            (0..group_exprs.len()).all(|idx| {
-                schema
-                    .fields
-                    .get(idx)
-                    .is_some_and(|f| key_names.contains(&f.name.as_str()))
-            })
+            let slots: Option<HashSet<_>> = keys.iter().map(|k| column_slot(k, schema)).collect();
+            slots.is_some_and(|slots| (0..group_exprs.len()).all(|i| slots.contains(&i)))
         }
         P::Scan { spec } => {
             if keys.len() != 1 || null_equals_null.first().copied().unwrap_or(false) {
                 return false;
             }
-            let Some(col_name) = crate::planner::cardinality::bare(&keys[0]) else {
+            let Some(slot) = column_slot(&keys[0], &spec.schema) else {
                 return false;
             };
             let Some(table) = catalog.get(&spec.table_name) else {
@@ -374,7 +361,7 @@ fn is_unique_on_keys(
             if rows == 0 {
                 return false;
             }
-            match table.distinct_estimate(col_name) {
+            match table.distinct_estimate(&spec.schema.field(slot).name) {
                 Some(goose_ir::stats::Estimate::Exact { value: ndv, .. }) => ndv >= rows,
                 Some(
                     goose_ir::stats::Estimate::Point { value: ndv, .. }
@@ -409,12 +396,8 @@ fn is_unique_on_keys(
         } => {
             let ls = left.schema();
             let rs = right.schema();
-            let all_in_left = keys.iter().all(|k| {
-                crate::planner::cardinality::bare(k).is_some_and(|n| ls.index_of(n).is_some())
-            });
-            let all_in_right = keys.iter().all(|k| {
-                crate::planner::cardinality::bare(k).is_some_and(|n| rs.index_of(n).is_some())
-            });
+            let all_in_left = keys.iter().all(|k| column_slot(k, &ls).is_some());
+            let all_in_right = keys.iter().all(|k| column_slot(k, &rs).is_some());
             match join_type {
                 JoinType::LeftSemi | JoinType::LeftAnti if all_in_left => {
                     is_unique_on_keys(left, keys, null_equals_null, catalog)

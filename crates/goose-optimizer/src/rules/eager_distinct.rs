@@ -52,7 +52,7 @@ use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
 use goose_ir::split_join_condition;
-use goose_ir::stats::reduction::bare;
+use goose_ir::stats::reduction::ReductionInput;
 use goose_ir::stats::reduction::base_rows;
 use goose_ir::stats::reduction::composite_key_ndv;
 use goose_ir::stats::reduction::distinct_is_cheaper;
@@ -367,7 +367,7 @@ fn push_distinct_below_join(
     let mut keys = Vec::new();
     for (l, r) in &join_keys {
         let e = if swapped { r } else { l };
-        if bare(e).is_none() {
+        if fact.bare_column(e).is_none() {
             return Ok(None);
         }
         if !keys.contains(e) {
@@ -416,13 +416,13 @@ fn push_distinct_below_join(
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
-            k.referenced_columns(&mut columns);
+            k.referenced_ids_in(&fs, &mut columns);
             let ndv = join_keys
                 .iter()
                 .find(|(l, r)| (if swapped { r } else { l }) == k)
-                .and_then(|(l, r)| bare(if swapped { l } else { r }))
-                .and_then(|n| key_ndv(dim, n, stats).or_else(|| base_rows(dim, stats, true)));
-            let expression_domain = columns.iter().try_fold(1u64, |n, c| {
+                .and_then(|(l, r)| dim.bare_column(if swapped { l } else { r }))
+                .and_then(|id| key_ndv(dim, id, stats).or_else(|| base_rows(dim, stats, true)));
+            let expression_domain = columns.into_iter().try_fold(1u64, |n, c| {
                 let col_ndv = if composite_distinct {
                     composite_key_ndv(fact, c, stats)?
                 } else {
@@ -472,9 +472,9 @@ fn push_distinct_below_join(
         .unique_on_exprs(&dim_join_keys, &ds)
         || (dim_join_keys.len() == 1
             && is_single_table_dimension(dim)
-            && bare(&dim_join_keys[0]).is_some_and(|col_name| {
+            && dim.bare_column(&dim_join_keys[0]).is_some_and(|id| {
                 base_rows(dim, stats, false)
-                    .zip(key_ndv(dim, col_name, stats))
+                    .zip(key_ndv(dim, id, stats))
                     .is_some_and(|(rows, ndv)| {
                         rows > 0 && (rows as f64) <= (ndv.max(1) as f64) * 1.25
                     })

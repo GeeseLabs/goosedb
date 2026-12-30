@@ -379,14 +379,17 @@ fn membership(
                 return None;
             }
             let name = filter_lineage::membership_target_column(right, dst, catalog)?;
-            let left_domain = filter_lineage::column_index(probe, &left_schema)
-                .and_then(|i| filter_lineage::origin(left, i))
-                .and_then(|(p, name)| crate::planner::cardinality::key_ndv(p, &name, catalog));
-            if let (Some(l), Some(r)) = (
-                left_domain,
-                filter_lineage::origin(right, dst)
-                    .and_then(|(p, n)| crate::planner::cardinality::key_ndv(p, &n, catalog)),
-            ) {
+            let domain = |plan, slot| {
+                let (source, field) = filter_lineage::filter_origin(
+                    plan,
+                    slot,
+                    filter_lineage::LineageUse::Estimate,
+                )?;
+                cardinality::key_ndv(source, field.column_id(), catalog)
+            };
+            let left_domain =
+                filter_lineage::column_index(probe, &left_schema).and_then(|i| domain(left, i));
+            if let (Some(l), Some(r)) = (left_domain, domain(right, dst)) {
                 // If the preserved keys cover nearly all of the build-side
                 // domain, reversing pays to materialize them but saves few probes.
                 let coverage = (preserved.min(l as f64) / (r.max(1) as f64)).min(1.0);

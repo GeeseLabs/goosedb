@@ -183,3 +183,210 @@ fn invalid_date_casts_keep_the_failing_expression_and_both_scans() {
         assert!(optimized.contains("invalid-date"), "{optimized}");
     }
 }
+
+fn aggregate_row(input: LogicalPlan, groups: Vec<Expr>, aggs: Vec<Expr>) -> LogicalPlan {
+    let schema = Schema::new(
+        groups
+            .iter()
+            .chain(&aggs)
+            .map(|expr| {
+                expr.to_field(&input.schema())
+                    .unwrap()
+                    .with_id(next_column_id())
+            })
+            .collect(),
+    );
+    LogicalPlan::Aggregate {
+        input: Box::new(input),
+        group_exprs: groups,
+        grouping_sets: vec![],
+        aggr_exprs: aggs,
+        default_groups: vec![],
+        schema,
+    }
+}
+
+fn scalar_over(outer: LogicalPlan, row: LogicalPlan, post: Expr) -> LogicalPlan {
+    use goose_optimizer::test_utils::project_named;
+    use goose_optimizer::verify::Phase;
+    use goose_optimizer::verify::verify_plan;
+
+    let scalar = project_named(row, vec![(post, "result")]);
+    let plan = project_named(
+        outer,
+        vec![(Expr::ScalarSubquery(Box::new(scalar)), "value")],
+    );
+    let out = SubqueryDecorrelation.optimize(plan).unwrap().0;
+    verify_plan(&out, Phase::Optimized).unwrap();
+    out
+}
+
+#[test]
+fn global_window_rebinds_each_output_and_preserves_empty_input_errors() {
+    use goose_ir::WindowFunc;
+    use goose_ir::count_star;
+    use goose_ir::max;
+    use goose_ir::min;
+    use goose_optimizer::test_utils::scan;
+
+    let source = || scan("sales", &["k", "x"]);
+    let inner = source();
+    let x = col_ref(inner.schema().field(1));
+    let row = aggregate_row(inner, vec![], vec![min(x.clone()), max(x), count_star()]);
+    let [lo, hi, n] = [0, 1, 2].map(|i| col_ref(row.schema().field(i)));
+    let outer = source();
+    let key = col_ref(outer.schema().field(0));
+    let x = col_ref(outer.schema().field(1));
+    let grouped = aggregate_row(outer, vec![key], vec![count_star(), max(x.clone()), min(x)]);
+    for outer in [source(), grouped] {
+        let grouped = matches!(outer, LogicalPlan::Aggregate { .. });
+        let post = (hi.clone() - lo.clone()) + n.clone();
+        let out = scalar_over(outer.clone(), row.clone(), post);
+        let LogicalPlan::Project { input, exprs, .. } = &out else {
+            panic!()
+        };
+        let LogicalPlan::Window {
+            window_exprs,
+            schema,
+            input,
+            ..
+        } = input.as_ref()
+        else {
+            panic!("{}", out.display_tree());
+        };
+        let count = if grouped {
+            WindowFunc::Sum
+        } else {
+            WindowFunc::Count
+        };
+        assert_eq!(
+            window_exprs.iter().map(|w| w.func).collect::<Vec<_>>(),
+            [WindowFunc::Min, WindowFunc::Max, count]
+        );
+        assert!(window_exprs.iter().all(|w| w.partition_by.is_empty()));
+        let [a, b, c] = [0, 1, 2].map(|i| col_ref(schema.field(input.schema().len() + i)));
+        assert_ne!(a, b);
+        let count = if grouped {
+            assert_eq!(window_exprs[2].args, [col_ref(input.schema().field(1))]);
+            goose_ir::scalar_fn(goose_ir::ScalarFunc::Coalesce, vec![c, lit(0i64)])
+        } else {
+            c
+        };
+        assert_eq!(exprs, &[(b - a) + count]);
+        assert_eq!(sales_scans(&out), 1);
+
+        let fail = scalar_over(outer, row.clone(), lit(1i64) % n.clone());
+        assert_eq!(sales_scans(&fail), 2, "{}", fail.display_tree());
+    }
+}
+
+#[test]
+fn correlated_windows_isolate_filters_and_keep_null_key_rows() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::WindowFunc;
+    use goose_ir::count_star;
+    use goose_ir::is_not_null;
+    use goose_ir::scalar_fn;
+    use goose_ir::sum;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::scan;
+
+    let outer = scan("sales", &["k", "x"]);
+    let inner = scan("sales", &["k", "x"]);
+    let key = outer.schema().field(0).clone();
+    let x = col_ref(inner.schema().field(1));
+    let correlation = col_ref(inner.schema().field(0)).eq(Expr::OuterColumn {
+        id: key.id,
+        qualifier: None,
+        name: key.name.clone(),
+        data_type: DataType::Int64,
+        nullable: true,
+        depth: 1,
+    });
+    let mut amount = sum(x.clone());
+    if let Expr::Aggregate { filter, .. } = &mut amount {
+        *filter = Some(Box::new(x.gt(lit(0i64))));
+    }
+    let row = aggregate_row(
+        filter(inner, correlation),
+        vec![],
+        vec![amount, count_star()],
+    );
+    let n = col_ref(row.schema().field(1));
+    let post = col_ref(row.schema().field(0)) / scalar_fn(ScalarFunc::NullIf, vec![n, lit(0i64)]);
+    let out = scalar_over(outer.clone(), row.clone(), post.clone());
+    let LogicalPlan::Project { input, .. } = &out else {
+        panic!()
+    };
+    let LogicalPlan::Window {
+        window_exprs,
+        schema,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("{}", out.display_tree());
+    };
+    let [amount, count] = window_exprs.as_slice() else {
+        panic!()
+    };
+    assert_eq!(
+        (amount.func, count.func),
+        (WindowFunc::Sum, WindowFunc::Count)
+    );
+    assert_eq!(amount.partition_by, [col_ref(&key)]);
+    assert_eq!(amount.partition_by, count.partition_by);
+    let valid = is_not_null(col_ref(&key));
+    assert_eq!(count.filter.as_deref(), Some(&valid));
+    assert_eq!(
+        amount.filter.as_deref(),
+        Some(&valid.and(col_ref(outer.schema().field(1)).gt(lit(0i64))))
+    );
+    assert!(schema.field(2).nullable && !schema.field(3).nullable);
+    assert_eq!(sales_scans(&out), 1);
+
+    let mut unsupported = row;
+    if let LogicalPlan::Aggregate { aggr_exprs, .. } = &mut unsupported
+        && let Expr::Aggregate { distinct, .. } = &mut aggr_exprs[0]
+    {
+        *distinct = true;
+    }
+    let fallback = scalar_over(outer, unsupported, post);
+    assert_eq!(sales_scans(&fallback), 2, "{}", fallback.display_tree());
+}
+
+#[test]
+fn decimal_average_and_sample_deviation_share_one_stage() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::WindowFunc;
+    use goose_ir::avg;
+    use goose_ir::scalar_fn;
+
+    let source = || {
+        let x = bound_field("x", DataType::Decimal(9, 2));
+        bound_scan("sales", &[&x], vec![])
+    };
+    let inner = source();
+    let x = col_ref(inner.schema().field(0));
+    let mut deviation = avg(x.clone());
+    if let Expr::Aggregate { func, .. } = &mut deviation {
+        *func = AggFunc::StddevSampCentered;
+    }
+    let row = aggregate_row(inner, vec![], vec![avg(x), deviation]);
+    let post = col_ref(row.schema().field(0)) + lit(2.0) * col_ref(row.schema().field(1));
+    let out = scalar_over(source(), row.clone(), post.clone());
+    assert_eq!(sales_scans(&out), 1);
+    assert_eq!(
+        count_nodes(&out, |node| {
+            let LogicalPlan::Window { window_exprs, .. } = node else {
+                return false;
+            };
+            window_exprs
+                .iter()
+                .map(|w| w.func)
+                .eq([WindowFunc::Avg, WindowFunc::StddevSamp])
+        }),
+        1
+    );
+    let volatile = post + scalar_fn(ScalarFunc::Random, vec![]);
+    assert_eq!(sales_scans(&scalar_over(source(), row, volatile)), 2);
+}

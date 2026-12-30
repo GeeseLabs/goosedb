@@ -131,18 +131,6 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     changed
 }
 
-fn is_expensive_disjunct(expr: &Expr) -> bool {
-    expr.any_expr(&mut |node| {
-        matches!(
-            node,
-            Expr::InList { .. }
-                | Expr::ScalarFunction { .. }
-                | Expr::Case { .. }
-                | Expr::Between { .. }
-        )
-    })
-}
-
 type PassthroughProjectMut<'a> = (&'a mut Vec<Expr>, &'a mut Schema);
 
 fn unwrap_passthrough_project(
@@ -277,10 +265,18 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
                          pushed: &mut Vec<(Field, Expr)>,
                          has_other: bool|
          -> (Option<Expr>, Vec<Expr>) {
-            let worth = has_other
-                && !arms.is_empty()
-                && (arms.len() >= 2 || arms.iter().any(is_expensive_disjunct));
-            if !worth {
+            // A lone Boolean column (including a previously pushed flag) or
+            // direct comparison of leaves doesn't justify another join column.
+            let cheap = match arms.as_slice() {
+                [] | [Expr::Column { .. }] => true,
+                [
+                    Expr::BinaryExpr {
+                        op, left, right, ..
+                    },
+                ] if op.is_comparison() => !left.any_child(|_| true) && !right.any_child(|_| true),
+                _ => false,
+            };
+            if !has_other || cheap {
                 return (None, arms);
             }
             let pred = arms
@@ -403,19 +399,8 @@ fn collect_right_only_slots(
             out.insert(slot);
             false
         }
-        Expr::Literal(_)
-        | Expr::UnaryExpr { .. }
-        | Expr::IsNull(_)
-        | Expr::IsNotNull(_)
-        | Expr::Cast { .. }
-        | Expr::TryCast { .. }
-        | Expr::Try(_)
-        | Expr::BinaryExpr { .. }
-        | Expr::Between { .. }
-        | Expr::InList { .. }
-        | Expr::Case { .. }
-        | Expr::ScalarFunction { .. } => false,
-        _ => true,
+        // Scope, determinism and fallibility are checked by can_speculate.
+        _ => false,
     })
 }
 

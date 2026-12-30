@@ -20,17 +20,23 @@ use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
+use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::scalar_fn;
 use goose_ir::split_conjunction;
 
+use super::super::constant_folding::fold_expr;
 use super::Rewrite;
 use crate::support::bindings::canonical;
 use crate::support::bindings::map_columns;
@@ -52,6 +58,14 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
         schema,
     } = plan
     {
+        // Inlining a lower projection may skip a value under CASE or TRY.
+        let direct = exprs.len() == 1 && slot(&value, schema) == Some(0);
+        if !exprs
+            .iter()
+            .all(|e| e.is_deterministic_scalar() && (direct || total(e, &input.schema_ref())))
+        {
+            return None;
+        }
         value = map_columns(&value, |c| Some(exprs.get(slot(c, schema)?)?.clone()))?;
         plan = input;
     }
@@ -61,21 +75,24 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
 }
 
 impl Rewrite {
-    fn append_window(&mut self, input: &mut LogicalPlan, window: WindowExpr) -> Option<Expr> {
-        let name = self.fresh();
-        let mut schema = WindowExpr::stage_schema(
-            std::slice::from_ref(&window),
-            &[&name],
-            None,
-            &input.schema(),
-        )
-        .ok()?;
-        let field = schema.fields.last_mut()?;
-        field.id = next_column_id();
-        let value = col_ref(field);
+    fn append_windows(
+        &mut self,
+        input: &mut LogicalPlan,
+        windows: Vec<WindowExpr>,
+        project: impl FnOnce(&[Field]) -> Option<Expr>,
+    ) -> Option<Expr> {
+        let names: Vec<_> = windows.iter().map(|_| self.fresh()).collect();
+        let source = input.schema_ref();
+        let mut schema = WindowExpr::stage_schema(&windows, &names, None, &source).ok()?;
+        let outputs = &mut schema.fields[source.len()..];
+        for field in &mut *outputs {
+            field.id = next_column_id();
+        }
+        // Resolve the entire projection before committing any change to the input.
+        let value = project(outputs)?;
         *input = LogicalPlan::Window {
             input: Box::new(input.take()),
-            window_exprs: vec![window],
+            window_exprs: windows,
             partition_limit: None,
             schema,
         };
@@ -88,12 +105,6 @@ impl Rewrite {
         subquery: &LogicalPlan,
     ) -> Option<Expr> {
         let (aggregate, post) = scalar_aggregate(subquery)?;
-        let post = super::super::constant_folding::fold_expr(post, &aggregate.schema())
-            .ok()?
-            .data;
-        if super::has_parent_reference(aggregate) {
-            return self.correlated_window(outer, aggregate, &post);
-        }
         let LogicalPlan::Aggregate {
             input: scalar_input,
             aggr_exprs,
@@ -103,25 +114,51 @@ impl Rewrite {
         else {
             return None;
         };
-        let [agg] = aggr_exprs.as_slice() else {
-            return None;
-        };
-        let Expr::Aggregate {
-            func,
-            args,
-            distinct: false,
-            ignore_nulls: false,
-            limit: None,
-            filter: None,
-            order_by,
-            data_type,
-        } = agg
-        else {
-            return None;
-        };
-        if !order_by.is_empty() || data_type.is_float() {
+        let post = fold_expr(post, scalar_schema).ok()?.data;
+        if aggr_exprs.is_empty() || aggr_exprs.len() != scalar_schema.len() {
             return None;
         }
+        let is_count = |i: usize| {
+            matches!(
+                aggr_exprs[i],
+                Expr::Aggregate {
+                    func: AggFunc::Count,
+                    ..
+                }
+            )
+        };
+        let correlated = super::has_parent_reference(aggregate);
+        if !correlated && !total(&post, scalar_schema) {
+            // The scalar still evaluates one row when the shared input is empty.
+            // A window produces no rows then, so prove we cannot hide an error.
+            let empty = map_columns(&post, |c| {
+                let i = slot(c, scalar_schema)?;
+                if is_count(i) {
+                    Some(lit(0i64))
+                } else {
+                    Some(lit(ScalarValue::Null(
+                        scalar_schema.field(i).data_type.clone(),
+                    )))
+                }
+            })?;
+            let folded = fold_expr(empty, &Schema::empty()).ok()?;
+            if !total(&folded.data, &Schema::empty()) {
+                return None;
+            }
+        }
+        let project = |outputs: &[Field]| {
+            map_columns(&post, |c| {
+                let i = slot(c, scalar_schema)?;
+                let field = outputs.get(i)?;
+                let value = col_ref(field);
+                // SUM of partial counts is nullable in the window schema.
+                if field.nullable && is_count(i) {
+                    Some(scalar_fn(ScalarFunc::Coalesce, vec![value, lit(0i64)]))
+                } else {
+                    Some(value)
+                }
+            })
+        };
         let LogicalPlan::Aggregate {
             input: group_input,
             group_exprs,
@@ -131,9 +168,10 @@ impl Rewrite {
             schema,
         } = outer
         else {
-            return None;
+            return self.row_windows(outer, scalar_input, aggr_exprs, correlated, project);
         };
-        if group_exprs.is_empty()
+        if correlated
+            || group_exprs.is_empty()
             || !grouping_sets.is_empty()
             || !default_groups.is_empty()
             || !repeatable_input(group_input)
@@ -146,53 +184,67 @@ impl Rewrite {
         // partial value. Regroup exact sums/extrema without changing their SQL type.
         let group_source = group_input.schema();
         let scalar_source = scalar_input.schema();
-        let translated = map_columns(agg, |c| {
-            resolved_col_ref(&group_source, slot(c, &scalar_source)?)
-        })?;
-        let idx = grouped
-            .iter()
-            .position(|a| same_in_schema(a, &translated, &group_source))?;
-        let func = match func {
-            AggFunc::Sum
-                if data_type.is_integer()
-                    || matches!(data_type, goose_ir::DataType::Decimal(..)) =>
-            {
-                WindowFunc::Sum
-            }
-            AggFunc::Min => WindowFunc::Min,
-            AggFunc::Max => WindowFunc::Max,
-            _ => return None,
-        };
-        if args.len() != 1 {
-            return None;
+        let mut windows = Vec::with_capacity(aggr_exprs.len());
+        for agg in aggr_exprs {
+            let translated = map_columns(agg, |c| {
+                resolved_col_ref(&group_source, slot(c, &scalar_source)?)
+            })?;
+            let idx = grouped
+                .iter()
+                .position(|a| same_in_schema(a, &translated, &group_source))?;
+            let mut window = aggregate_window(&translated)?;
+            window.func = match window.func {
+                WindowFunc::Count => WindowFunc::Sum,
+                WindowFunc::Sum | WindowFunc::Min | WindowFunc::Max => window.func,
+                _ => return None,
+            };
+            window.args = vec![col_ref(schema.fields.get(group_exprs.len() + idx)?)];
+            // The matching partial already applied its FILTER.
+            window.filter = None;
+            windows.push(window);
         }
-        let arg = col_ref(schema.fields.get(group_exprs.len() + idx)?);
-        // A global aggregate still runs its scalar projection on empty input. Only
-        // fuse strict projections that propagate its NULL without raising an error.
-        if !strict_scalar(&post, scalar_schema) {
-            return None;
-        }
-        let window = row_window(func, vec![arg], vec![], data_type.clone());
-        let value = self.append_window(outer, window)?;
-        map_columns(&post, |_| Some(value.clone()))
+        self.append_windows(outer, windows, project)
     }
 }
 
-fn strict_scalar(expr: &Expr, schema: &goose_ir::Schema) -> bool {
-    match expr {
-        e @ Expr::Column { .. } => slot(e, schema) == Some(0),
-        Expr::Cast { expr, .. } => strict_scalar(expr, schema),
-        Expr::BinaryExpr {
-            left,
-            right,
-            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
-            ..
-        } => {
-            (matches!(right.as_ref(), Expr::Literal(_)) && strict_scalar(left, schema))
-                || (matches!(left.as_ref(), Expr::Literal(_)) && strict_scalar(right, schema))
-        }
-        _ => false,
+fn aggregate_window(agg: &Expr) -> Option<WindowExpr> {
+    let Expr::Aggregate {
+        func,
+        args,
+        distinct: false,
+        ignore_nulls: false,
+        limit: None,
+        order_by,
+        filter,
+        data_type,
+    } = agg
+    else {
+        return None;
+    };
+    if !order_by.is_empty()
+        || args
+            .iter()
+            .any(|a| a.get_type().is_float() || a.get_type() == DataType::Variant)
+    {
+        return None;
     }
+    let func = match func {
+        AggFunc::Count => WindowFunc::Count,
+        AggFunc::Sum if data_type.is_integer() || matches!(data_type, DataType::Decimal(..)) => {
+            WindowFunc::Sum
+        }
+        AggFunc::Min => WindowFunc::Min,
+        AggFunc::Max => WindowFunc::Max,
+        // Integer AVG uses different accumulators in grouped and window execution.
+        AggFunc::Avg if matches!(args.first()?.get_type(), DataType::Decimal(..)) => {
+            WindowFunc::Avg
+        }
+        AggFunc::StddevSampCentered => WindowFunc::StddevSamp,
+        _ => return None,
+    };
+    let mut window = row_window(func, args.clone(), vec![], data_type.clone());
+    window.filter = filter.clone();
+    Some(window)
 }
 
 // A bag of inner joins and predicates. Alias nodes are relation boundaries: their
@@ -265,48 +317,14 @@ fn row_window(
 }
 
 impl Rewrite {
-    fn correlated_window(
+    fn row_windows(
         &mut self,
         outer: &mut LogicalPlan,
-        aggregate: &LogicalPlan,
-        post: &Expr,
+        input: &LogicalPlan,
+        aggr_exprs: &[Expr],
+        correlated: bool,
+        project: impl FnOnce(&[Field]) -> Option<Expr>,
     ) -> Option<Expr> {
-        let LogicalPlan::Aggregate {
-            input,
-            aggr_exprs,
-            schema,
-            ..
-        } = aggregate
-        else {
-            return None;
-        };
-        let [agg] = aggr_exprs.as_slice() else {
-            return None;
-        };
-        let Expr::Aggregate {
-            func,
-            args,
-            distinct: false,
-            ignore_nulls: false,
-            limit: None,
-            order_by,
-            filter,
-            data_type,
-        } = agg
-        else {
-            return None;
-        };
-        let func = match func {
-            AggFunc::Count => WindowFunc::Count,
-            AggFunc::Sum => WindowFunc::Sum,
-            AggFunc::Avg => WindowFunc::Avg,
-            AggFunc::Min => WindowFunc::Min,
-            AggFunc::Max => WindowFunc::Max,
-            _ => return None,
-        };
-        if !order_by.is_empty() || !strict_scalar(post, schema) {
-            return None;
-        }
         let mut inner = JoinBag::default();
         inner.collect(input)?;
         let mut outer_bag = JoinBag::default();
@@ -348,18 +366,15 @@ impl Rewrite {
         let os = outer.schema();
         let normalize = |expr: &Expr| map_columns(expr, |c| Some(col_ref(bound_column(c, &os)?)));
         // This rule runs before ConstantFolding. A literal cast is fallible until it folds; one
-        // that cannot be evaluated stays in place, fails `total` and keeps its error.
-        let fold = |expr: Expr| {
-            super::super::constant_folding::fold_expr(expr, &os)
-                .ok()
-                .map(|folded| folded.data)
-        };
+        // that cannot be evaluated stays in place and keeps its error.
+        let fold = |expr: Expr| fold_expr(expr, &os).ok().map(|folded| folded.data);
+        let safe = |e: &Expr| goose_function::expr_properties(e, Some(&os)).can_speculate();
         let outer_predicates = outer_bag
             .predicates
             .iter()
             .map(|p| fold(normalize(p)?))
             .collect::<Option<Vec<_>>>()?;
-        if !outer_predicates.iter().all(|e| total(e, &os)) {
+        if !outer_predicates.iter().all(safe) {
             return None;
         }
         let mut partition = vec![];
@@ -386,7 +401,7 @@ impl Rewrite {
                 partition.push(key);
             } else {
                 let p = fold(remap(p)?)?;
-                if !total(&p, &os) {
+                if !safe(&p) {
                     return None;
                 }
                 if outer_predicates
@@ -399,26 +414,25 @@ impl Rewrite {
                 }
             }
         }
-        if partition.is_empty() {
+        if correlated && partition.is_empty() {
             return None;
         }
-        let args = args.iter().map(remap).collect::<Option<Vec<_>>>()?;
-        // Integer AVG in HashAgg accumulates floating values incrementally, while
-        // Window uses a widened integer sum. Only decimal AVG shares an exact fold.
-        if func == WindowFunc::Avg && !matches!(args.first()?.get_type(), DataType::Decimal(..)) {
-            return None;
-        }
-        if !args.iter().all(|arg| {
-            total(arg, &os) && !arg.get_type().is_float() && arg.get_type() != DataType::Variant
-        }) {
-            return None;
-        }
-        if let Some(f) = filter {
-            let f = fold(remap(f)?)?;
-            if !total(&f, &os) {
+        let mut windows = Vec::with_capacity(aggr_exprs.len());
+        for agg in aggr_exprs {
+            let mut window = aggregate_window(&remap(agg)?)?;
+            if !window.args.iter().all(safe) {
                 return None;
             }
-            filters.push(f);
+            let mut terms = filters.clone();
+            if let Some(f) = window.filter.take() {
+                let f = fold(*f)?;
+                if !safe(&f) {
+                    return None;
+                }
+                terms.push(f);
+            }
+            window.filter = combine_conjunction(terms).map(Box::new);
+            windows.push(window);
         }
         // Every extra outer predicate must keep or discard the *whole* common
         // partition for each combination of additional dimension rows.
@@ -431,6 +445,9 @@ impl Rewrite {
             .collect::<Vec<_>>();
         for p in &outer_predicates {
             if !shared.iter().any(|other| same_in_schema(other, p, &os)) {
+                if !correlated {
+                    return None;
+                }
                 map_columns(p, |c| {
                     (partition.iter().any(|key| same_in_schema(key, c, &os))
                         || extra.iter().any(|s| bound_column(c, s).is_some()))
@@ -438,8 +455,19 @@ impl Rewrite {
                 })?;
             }
         }
+        // Global windows require the same input bag, even when it is empty.
+        if !correlated {
+            if !extra.is_empty() || !filters.is_empty() {
+                return None;
+            }
+            return self.append_windows(outer, windows, project);
+        }
         let mut candidate = outer.clone();
-        if !extra.is_empty() && !matches!(func, WindowFunc::Min | WindowFunc::Max) {
+        if !extra.is_empty()
+            && windows
+                .iter()
+                .any(|w| !matches!(w.func, WindowFunc::Min | WindowFunc::Max))
+        {
             // Repeated dimension rows multiply SUM and COUNT and can change the
             // rounding of AVG. An ordinal distinguishes their original identities.
             let [dim] = extra.as_slice() else {
@@ -452,10 +480,10 @@ impl Rewrite {
                 .collect();
             partition.push(self.tag_dimension(&mut candidate, dim, own)?);
         }
-        let mut window = row_window(func, args, partition, data_type.clone());
-        window.filter = combine_conjunction(filters).map(Box::new);
-        let value = self.append_window(&mut candidate, window)?;
-        let post = map_columns(post, |_| Some(value.clone()))?;
+        for window in &mut windows {
+            window.partition_by.clone_from(&partition);
+        }
+        let post = self.append_windows(&mut candidate, windows, project)?;
         *outer = candidate;
         Some(post)
     }
@@ -486,10 +514,8 @@ impl Rewrite {
             }
             _ if plan.schema() == *dim => {
                 *plan = crate::support::bindings::wrap_filter(plan.take(), predicates);
-                self.append_window(
-                    plan,
-                    row_window(WindowFunc::RowNumber, vec![], vec![], DataType::Int64),
-                )
+                let ordinal = row_window(WindowFunc::RowNumber, vec![], vec![], DataType::Int64);
+                self.append_windows(plan, vec![ordinal], |fields| Some(col_ref(fields.first()?)))
             }
             _ => None,
         }

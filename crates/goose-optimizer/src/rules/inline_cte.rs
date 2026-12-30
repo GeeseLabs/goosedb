@@ -108,11 +108,16 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-/// Repeated consumers of a scan can each push their own predicates and projections,
-/// unless the scan carries a computed scalar-function filter that `CommonSubplans`
-/// intentionally buffers as a shared CTE.
-fn has_computed_filter_expr(expr: &Expr) -> bool {
-    expr.any_expr(&mut |node| matches!(node, Expr::ScalarFunction { .. }))
+/// Both extraction and repeated inlining must agree on which filters pay
+/// for buffering. Simple tests of scan columns can repeat at each consumer.
+pub(super) fn has_computed_filter_expr(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| match node {
+        Expr::Column { .. } | Expr::Literal(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
+        Expr::BinaryExpr { op, .. } => {
+            !(op.is_logical() || op.is_comparison() || op.is_distinct_comparison())
+        }
+        _ => true,
+    })
 }
 
 fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {

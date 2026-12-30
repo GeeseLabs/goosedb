@@ -635,7 +635,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         );
     }
     let scan_plan = |name: &str| PhysicalPlan::Scan {
-        spec: TableScanSpec::new(name, fields(&[name])),
+        spec: TableScanSpec::new(name, fields(&[name]).with_global_ids()),
     };
     let selected = PhysicalPlan::Filter {
         input: Box::new(scan_plan("dk")),
@@ -1851,42 +1851,33 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
 
 #[test]
 fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
-    let schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-    ]);
+    let schema = fields(&["k", "v"]).with_global_ids();
     let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
     catalog.insert("t".into(), Arc::new(Stats(schema.clone())));
     let scan = PhysicalPlan::Scan {
-        spec: TableScanSpec::new("t", schema.clone()),
+        spec: TableScanSpec::new("t", schema),
     };
-    let agg_schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("cnt", DataType::Int64, false),
-    ]);
+    let partial_schema = fields(&["key", "key"]).with_global_ids();
     let partial = PhysicalPlan::HashAgg {
         input: Box::new(scan),
-        group_exprs: vec![col("k")],
-        aggr_exprs: vec![goose_ir::count(col("v"))],
+        group_exprs: vec![col("v"), col("k")],
+        aggr_exprs: vec![],
         mode: HashAggMode::Partial,
-        schema: agg_schema.clone(),
+        schema: partial_schema.clone(),
         default_key_positions: vec![],
         default_groups: vec![],
     };
     let final_agg = PhysicalPlan::HashAgg {
         input: Box::new(partial),
-        group_exprs: vec![col("k")],
-        aggr_exprs: vec![goose_ir::count(col("v"))],
+        group_exprs: vec![col_ref(partial_schema.field(1))],
+        aggr_exprs: vec![],
         mode: HashAggMode::Final,
-        schema: agg_schema,
+        schema: partial_schema.project(&[1]).unwrap(),
         default_key_positions: vec![],
         default_groups: vec![],
     };
     let est = cardinality::estimated_filter_rows(&final_agg, &catalog).unwrap();
-    assert!(
-        est <= 150.0,
-        "expected grouped Final HashAgg estimate near NDV=100, got {est}"
-    );
+    assert_eq!(est, 100.0);
 }
 
 #[test]

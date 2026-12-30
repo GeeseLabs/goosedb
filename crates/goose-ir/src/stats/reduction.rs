@@ -25,6 +25,8 @@ use super::cardinality::DEFAULT_BASE_ROWS;
 use super::estimate_predicate_selectivity;
 use super::literal_domain;
 use super::scan_cardinality;
+use crate::BinaryOp;
+use crate::ColumnId;
 use crate::Expr;
 use crate::JoinKind;
 use crate::JoinType;
@@ -62,6 +64,23 @@ pub enum InputNode<'a, P> {
 pub trait ReductionInput: Sized {
     fn node(&self) -> InputNode<'_, Self>;
     fn output_schema(&self) -> Cow<'_, Schema>;
+
+    /// Bound references keep their identity even when a projection changes their display name.
+    /// Only hand-built, unbound references need an unambiguous schema lookup.
+    fn bare_column(&self, expr: &Expr) -> Option<ColumnId> {
+        let Expr::Column { id, .. } = expr else {
+            return None;
+        };
+        if id.is_bound() {
+            return Some(*id);
+        }
+        let schema = self.output_schema();
+        let id = schema
+            .field(crate::properties::column_slot(expr, &schema)?)
+            .column_id();
+        id.is_bound().then_some(id)
+    }
+
     /// Equality keys of a join as `(left, right)` pairs, and whether another predicate remains.
     fn equi_keys(&self) -> (Cow<'_, [(Expr, Expr)]>, bool);
 }
@@ -142,14 +161,6 @@ impl ReductionInput for LogicalPlan {
     }
 }
 
-/// Name of a direct column reference.
-pub fn bare(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Column { name, .. } => Some(name),
-        _ => None,
-    }
-}
-
 /// Unfiltered rows of the scans below `plan`. With `spine_only`, the walk stops at any
 /// operator that a reduction of the input could not be pushed through.
 pub fn base_rows<P: ReductionInput>(
@@ -207,7 +218,7 @@ pub fn unfiltered_dimension<P: ReductionInput>(plan: &P) -> bool {
                 && !on.is_empty()
                 && on
                     .iter()
-                    .all(|(l, r)| bare(l).is_some() && bare(r).is_some())
+                    .all(|(l, r)| left.bare_column(l).is_some() && right.bare_column(r).is_some())
                 && unfiltered_dimension(left)
                 && unfiltered_dimension(right)
         }
@@ -266,8 +277,8 @@ pub fn selectivity<P: ReductionInput>(plan: &P, stats: &dyn StatisticsProvider) 
                 .filter_map(|(l, r)| {
                     let (p, b) = if flipped { (r, l) } else { (l, r) };
                     Some(
-                        key_ndv(build, bare(b)?, stats)? as f64
-                            / key_ndv(probe, bare(p)?, stats)?.max(1) as f64,
+                        key_ndv(build, build.bare_column(b)?, stats)? as f64
+                            / key_ndv(probe, probe.bare_column(p)?, stats)?.max(1) as f64,
                     )
                 })
                 .reduce(f64::min)
@@ -324,55 +335,92 @@ enum Domain {
 /// Distinct values of a direct output column before row filters apply.
 pub fn key_ndv<P: ReductionInput>(
     plan: &P,
-    name: &str,
+    id: ColumnId,
     stats: &dyn StatisticsProvider,
 ) -> Option<u64> {
-    column_domain(plan, name, stats, Domain::Source)
+    column_domain(plan, id, stats, Domain::Source)
 }
 
 /// Distinct values of one column of a composite key. A joined dimension contributes no more
 /// values than its surviving rows.
 pub fn composite_key_ndv<P: ReductionInput>(
     plan: &P,
-    name: &str,
+    id: ColumnId,
     stats: &dyn StatisticsProvider,
 ) -> Option<u64> {
-    column_domain(plan, name, stats, Domain::Composite)
+    column_domain(plan, id, stats, Domain::Composite)
+}
+
+/// Check identity on each predicate before using the scan estimator to count its literals.
+/// A filter above a join can constrain different columns with the same display name.
+fn literal_cap<P: ReductionInput>(plan: &P, predicate: &Expr, id: ColumnId) -> Option<u64> {
+    let column = match predicate {
+        Expr::BinaryExpr {
+            op, left, right, ..
+        } if op.is_logical() => {
+            let l = literal_cap(plan, left, id);
+            let r = literal_cap(plan, right, id);
+            return if *op == BinaryOp::And {
+                l.into_iter().chain(r).min()
+            } else {
+                Some(l?.saturating_add(r?))
+            };
+        }
+        Expr::BinaryExpr { left, right, .. } if matches!(**left, Expr::Literal(_)) => right,
+        Expr::BinaryExpr { left, .. } => left,
+        Expr::InList { expr, .. } => expr,
+        _ => return None,
+    };
+    match column.as_ref() {
+        Expr::Column { name, .. } if plan.bare_column(column) == Some(id) => {
+            literal_domain(predicate, name)
+        }
+        _ => None,
+    }
 }
 
 fn column_domain<P: ReductionInput>(
     plan: &P,
-    name: &str,
+    id: ColumnId,
     stats: &dyn StatisticsProvider,
     domain: Domain,
 ) -> Option<u64> {
+    if !id.is_bound() {
+        return None;
+    }
     let surviving = || {
         let rows = base_rows(plan, stats, false)? as f64 * selectivity(plan, stats);
         (rows > 0.0).then(|| rows.ceil() as u64)
     };
     let surviving = (domain == Domain::Surviving).then(surviving).flatten();
     match plan.node() {
-        InputNode::Scan(spec) => stats
-            .distinct_estimate(&spec.table_name, name)
-            .map(Estimate::costing_value)
+        InputNode::Scan(spec) => {
+            let slot = spec.schema.index_of_id(id)?;
+            if spec.projection.as_ref().is_some_and(|p| !p.contains(&slot)) {
+                return None;
+            }
+            stats
+                .distinct_estimate(&spec.table_name, &spec.schema.field(slot).name)
+                .map(Estimate::costing_value)
+                .into_iter()
+                .chain(spec.filters.iter().filter_map(|e| literal_cap(plan, e, id)))
+                .chain(surviving)
+                .min()
+        }
+        InputNode::Filter(input, predicate) => column_domain(input, id, stats, domain)
             .into_iter()
-            .chain(spec.filters.iter().filter_map(|e| literal_domain(e, name)))
-            .chain(surviving)
-            .min(),
-        InputNode::Filter(input, predicate) => column_domain(input, name, stats, domain)
-            .into_iter()
-            .chain(literal_domain(predicate, name))
+            .chain(literal_cap(input, predicate, id))
             .chain(surviving)
             .min(),
         InputNode::Project(input, exprs, schema) | InputNode::Aggregate(input, exprs, schema) => {
-            let source = bare(exprs.get(schema.index_of(name)?)?)?;
+            let source = input.bare_column(exprs.get(schema.index_of_id(id)?)?)?;
             column_domain(input, source, stats, domain)
         }
-        InputNode::Exchange(input) => column_domain(input, name, stats, domain),
+        InputNode::Exchange(input) => column_domain(input, id, stats, domain),
         InputNode::Join(left, right, _) => {
             let (source, other) = match (
-                left.output_schema().index_of(name),
-                right.output_schema().index_of(name),
+                left.output_schema().index_of_id(id),
+                right.output_schema().index_of_id(id),
             ) {
                 (Some(_), None) => (left, right),
                 (None, Some(_)) => (right, left),
@@ -388,14 +436,14 @@ fn column_domain<P: ReductionInput>(
             } else {
                 domain
             };
-            column_domain(source, name, stats, domain).or_else(|| base_rows(source, stats, true))
+            column_domain(source, id, stats, domain).or_else(|| base_rows(source, stats, true))
         }
         InputNode::Union(inputs, schema) if !inputs.is_empty() => {
-            let slot = schema.index_of(name)?;
+            let slot = schema.index_of_id(id)?;
             inputs.iter().try_fold(0u64, |total, input| {
                 let schema = input.output_schema();
                 let field = schema.fields.get(slot)?;
-                Some(total.saturating_add(column_domain(input, &field.name, stats, domain)?))
+                Some(total.saturating_add(column_domain(input, field.column_id(), stats, domain)?))
             })
         }
         _ => None,

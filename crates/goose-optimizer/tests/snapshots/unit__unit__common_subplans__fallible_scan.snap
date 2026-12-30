@@ -1,0 +1,25 @@
+---
+source: crates/goose-optimizer/tests/unit/common_subplans.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+UnionAll
+├─ Filter: ((x % y) > 0)
+│  │ facts: fallible
+│  └─ TableScan: t projection=[*]
+└─ Filter: ((y > 2) AND ((x % y) > 0))
+   │ facts: fallible, not_null=[y], bounds={y: [3, 9223372036854775807]}
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] CommonSubplans (unchanged) -- why-not: no repeated eligible common subplans detected
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+UnionAll
+├─ Filter: ((x % y) > 0)
+│  │ facts: fallible
+│  └─ TableScan: t projection=[*]
+└─ Filter: ((y > 2) AND ((x % y) > 0))
+   │ facts: fallible, not_null=[y], bounds={y: [3, 9223372036854775807]}
+   └─ TableScan: t projection=[*]

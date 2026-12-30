@@ -12,9 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
+use goose_ir::TableStatistics;
+use goose_ir::col;
+use goose_ir::col_ref;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_ir::stats::reduction::JoinReduction;
+use goose_ir::stats::reduction::ReductionInput;
 use goose_ir::stats::reduction::ReductionWeights;
+use goose_ir::stats::reduction::composite_key_ndv;
 use goose_ir::stats::reduction::distinct_is_cheaper;
+use goose_ir::stats::reduction::key_ndv;
 use goose_ir::stats::reduction::surviving_groups;
 
 fn grouped_fact(rows: f64, groups: f64) -> JoinReduction {
@@ -123,4 +142,77 @@ fn distinct_and_filtered_group_estimates() {
         half.to_bits().abs_diff(37.5_f64.to_bits()) <= 2,
         "expected 37.5 within 2 ULPs, got {half}"
     );
+}
+
+struct Domains;
+
+impl StatisticsProvider for Domains {
+    fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+        Some(TableStatistics {
+            num_rows: Some(Estimate::Exact {
+                value: 10 * self.column_distinct_count(table, "id")?,
+                source: Provenance::Catalog,
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn column_distinct_count(&self, table: &str, column: &str) -> Option<u64> {
+        match (table, column) {
+            ("big_fact", "id") => Some(100_000),
+            ("small_dim", "id") => Some(100),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn same_named_join_keys_keep_their_domains_through_filters_and_aliases() {
+    let scan = |table| {
+        let field = Field::non_null("id", DataType::Int64).with_id(next_column_id());
+        LogicalPlan::TableScan(TableScanSpec::new(table, Schema::new(vec![field])))
+    };
+    let fact = scan("big_fact");
+    let dim = scan("small_dim");
+    let schema = fact.schema().merge(&dim.schema());
+    let (f, d) = (schema.field(0), schema.field(1));
+    let join = LogicalPlan::Join {
+        left: Box::new(fact),
+        right: Box::new(dim),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: Some(col_ref(f).eq(col_ref(d))),
+        schema: schema.clone(),
+    };
+    for (field, ndv) in [(f, 100_000), (d, 100)] {
+        assert_eq!(key_ndv(&join, field.id, &Domains), Some(ndv));
+        assert_eq!(composite_key_ndv(&join, field.id, &Domains), Some(ndv));
+    }
+    assert_eq!(join.bare_column(&col("id")), None);
+    assert_eq!(key_ndv(&join, ColumnId::UNBOUND, &Domains), None);
+    assert_eq!(key_ndv(&join, next_column_id(), &Domains), None);
+
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(join),
+        predicate: col_ref(d).eq(lit(1_i64)).or(lit(2_i64).eq(col_ref(d))),
+    };
+    let aliases = Schema::new(vec![Field::non_null("alias", DataType::Int64); 2]).with_global_ids();
+    let project = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![col_ref(d), col_ref(f)],
+        schema: aliases.clone(),
+    };
+    assert_eq!(key_ndv(&project, aliases.field(0).id, &Domains), Some(2));
+    assert_eq!(
+        key_ndv(&project, aliases.field(1).id, &Domains),
+        Some(100_000)
+    );
+    assert_eq!(key_ndv(&project, f.id, &Domains), None);
+
+    let union = LogicalPlan::Union {
+        inputs: vec![project.clone(), project],
+        schema: aliases.with_global_ids(),
+    };
+    let output = union.schema();
+    assert_eq!(key_ndv(&union, output.field(0).id, &Domains), Some(4));
+    assert_eq!(key_ndv(&union, output.field(1).id, &Domains), Some(200_000));
 }

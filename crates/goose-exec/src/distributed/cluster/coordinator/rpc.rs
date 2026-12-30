@@ -281,11 +281,10 @@ pub(super) fn key_words(
     rows: Option<f64>,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> u32 {
-    let ndv = plan
-        .schema()
-        .fields
-        .get(slot as usize)
-        .and_then(|field| crate::planner::cardinality::key_ndv(plan, &field.name, catalog));
+    let ndv =
+        plan.schema().fields.get(slot as usize).and_then(|field| {
+            crate::planner::cardinality::key_ndv(plan, field.column_id(), catalog)
+        });
     let keys = rows.map(|rows| ndv.map_or(rows, |ndv| rows.min(ndv as f64)));
     KeyRange::capacity(keys) as u32
 }
