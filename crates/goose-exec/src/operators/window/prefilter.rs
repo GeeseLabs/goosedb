@@ -611,7 +611,7 @@ fn constant_payload_bytes(vec: &Vector) -> usize {
     }
 }
 
-pub(crate) fn peeled_constant_payload_bytes(vec: &Vector) -> usize {
+fn peeled_constant_payload_bytes(vec: &Vector) -> usize {
     constant_payload_bytes(vec)
 }
 

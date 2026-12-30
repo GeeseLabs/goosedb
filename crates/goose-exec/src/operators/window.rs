@@ -46,7 +46,6 @@ pub use prefilter::RankPrefixState;
 use prefilter::competing_partition_keys;
 pub use prefilter::concat_workspace_bytes;
 pub use prefilter::flatten_workspace_bytes;
-pub(crate) use prefilter::peeled_constant_payload_bytes;
 pub use prefilter::prefilter_with_keys;
 pub(crate) use prefilter::slice_referenced_columns;
 pub(crate) use prefilter::slice_selectivity;

@@ -4948,3 +4948,138 @@ fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
         }
     });
 }
+
+#[test]
+fn variant_hash_in_set_probes_borrowed_refs_with_semantic_equality() {
+    let j = |s: &str| goose_ir::variant::parse_json(s).unwrap();
+    let set_keys = [
+        ScalarValue::Variant(VariantValue::int(2)),
+        ScalarValue::Variant(VariantValue::float(2.0)),
+        ScalarValue::Variant(VariantValue::string("alpha").unwrap()),
+        ScalarValue::Variant(j(r#"{"k":[1,2],"m":"v"}"#)),
+        ScalarValue::Variant(VariantValue::boolean(true)),
+        ScalarValue::Variant(VariantValue::json_null()),
+        ScalarValue::Variant(j("12.5")),
+    ];
+    let probe_rows = [
+        ScalarValue::Variant(VariantValue::float(2.0)),
+        ScalarValue::Variant(j("2.00")),
+        ScalarValue::Variant(j(r#"{"m":"v","k":[1.0,2]}"#)),
+        ScalarValue::Variant(VariantValue::json_null()),
+        ScalarValue::Variant(VariantValue::int(999)),
+        ScalarValue::Variant(j(r#"{"k":[1,3],"m":"v"}"#)),
+        ScalarValue::Null(DataType::Variant),
+    ];
+
+    for col_vec in encodings(&probe_rows) {
+        let batch = input(vec![("v", col_vec)]);
+        for negated in [false, true] {
+            for with_null in [false, true] {
+                let mut items: Vec<_> = set_keys.iter().cloned().map(lit).collect();
+                if with_null {
+                    items.push(lit(ScalarValue::Null(DataType::Variant)));
+                }
+                let expr = membership(col("v"), items, negated);
+                let prog = differential(std::slice::from_ref(&expr), &batch);
+                let Op::LiteralIn(set) = root(&prog, 0) else {
+                    panic!("expected compiled Variant LiteralIn");
+                };
+                assert_eq!(set.cost(), 6);
+                let filter_prog = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+                let proj = prog.eval_one(&batch, None).unwrap();
+                let sel = filter_prog.eval_filter(&batch).unwrap();
+                for r in 0..probe_rows.len() {
+                    let expected_sel = proj.get_scalar(r) == ScalarValue::Boolean(true);
+                    assert_eq!(sel.is_selected(r), expected_sel);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_case_scatter_dedups_variant_arena_and_retires_branches() {
+    let n = 4_096;
+    let payload_a = VariantValue::string(&"a".repeat(512)).unwrap();
+    let payload_b = VariantValue::string(&"b".repeat(512)).unwrap();
+    let payload_c = VariantValue::string(&"c".repeat(512)).unwrap();
+
+    let dict_entries = Vector::from_scalars(
+        &DataType::Variant,
+        &[
+            ScalarValue::Variant(payload_a.clone()),
+            ScalarValue::Variant(payload_b.clone()),
+        ],
+    )
+    .unwrap();
+    let dict_col = Vector::Dictionary(DictionaryVector {
+        indices: AlignedBuffer::from_fn(n, |i| ((i / 4) % 2) as u32),
+        values: Arc::new(dict_entries.to_flat()),
+        nulls: None,
+    });
+    let flat_col = Vector::from_scalars(
+        &DataType::Variant,
+        &(0..n)
+            .map(|i| ScalarValue::Variant(VariantValue::int(i as i64)))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let tag_col = int64s(n, |i| (i % 4) as i64);
+    let batch = input(vec![("tag", tag_col), ("dv", dict_col), ("fv", flat_col)]);
+
+    // 1. Dictionary + Constant Variant CASE deduplicates repeated arena slices.
+    let dedup_expr = Expr::Case {
+        operand: Some(Box::new(col("tag"))),
+        when_then: vec![
+            (lit(0_i64), col("dv")),
+            (lit(1_i64), lit(ScalarValue::Variant(payload_c.clone()))),
+        ],
+        else_expr: None,
+        data_type: DataType::Variant,
+    };
+    let dedup_prog = differential(&[dedup_expr], &batch);
+    bounded(512 << 10, || {
+        let out = dedup_prog.eval_one(&batch, None).unwrap();
+        let Vector::Flat(FlatVector::Variant { arena, .. }) = &out else {
+            panic!("expected FlatVector::Variant from multi-branch CASE");
+        };
+        assert!(
+            arena.len() < 4_096,
+            "expected deduplicated Variant arena < 4 KiB, got {} bytes",
+            arena.len()
+        );
+        assert_eq!(out.get_scalar(0), ScalarValue::Variant(payload_a.clone()));
+        assert_eq!(out.get_scalar(1), ScalarValue::Variant(payload_c.clone()));
+        assert!(out.is_null(2));
+        assert!(out.is_null(3));
+        assert_eq!(out.get_scalar(4), ScalarValue::Variant(payload_b.clone()));
+    });
+
+    // 2. Mixed Dictionary + Constant + Flat + NULL Variant CASE scatters directly.
+    let mixed_expr = Expr::Case {
+        operand: Some(Box::new(col("tag"))),
+        when_then: vec![
+            (lit(0_i64), col("dv")),
+            (lit(1_i64), lit(ScalarValue::Variant(payload_c.clone()))),
+            (lit(2_i64), col("fv")),
+        ],
+        else_expr: None,
+        data_type: DataType::Variant,
+    };
+    let mixed_prog = differential(&[mixed_expr], &batch);
+    bounded(512 << 10, || {
+        let out = mixed_prog.eval_one(&batch, None).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Variant(payload_a));
+        assert_eq!(out.get_scalar(1), ScalarValue::Variant(payload_c));
+        assert_eq!(
+            out.get_scalar(2),
+            ScalarValue::Variant(VariantValue::int(2))
+        );
+        assert!(out.is_null(3));
+        assert_eq!(out.get_scalar(4), ScalarValue::Variant(payload_b));
+        assert_eq!(
+            out.get_scalar(6),
+            ScalarValue::Variant(VariantValue::int(6))
+        );
+    });
+}
