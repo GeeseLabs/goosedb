@@ -29,6 +29,8 @@ use goose_ir::Field;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::AlignedBuffer;
+use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -544,14 +546,11 @@ struct ColumnSize {
 }
 
 /// Checks whether a physical column vector type is compatible with a Goose table field.
-///
-/// Mirrors physical-vs-logical decimal narrowing (`Int64` backing `Decimal(p <= 18, _)`)
-/// and untyped `DataType::Null` constant columns for nullable fields, which `RowVector::concat`
-/// widens to the target table schema on stripe flush.
 fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
     *actual == dst.data_type
         || (*actual == DataType::Null && dst.nullable)
-        || dst.data_type.allows_narrow_i64_physical(actual)
+        || (dst.data_type.is_narrow_decimal()
+            && matches!(actual, DataType::Int32 | DataType::Int64))
 }
 
 pub(crate) struct StripeWriter {
@@ -598,7 +597,33 @@ impl StripeWriter {
                 "Batch schema does not match Goose table"
             ));
         }
-        let batch = batch.compact();
+        let mut batch = batch.compact();
+        // Normalize columns before slicing: concat can return a single input unchanged.
+        for (column, field) in batch.columns.iter_mut().zip(&self.schema.fields) {
+            if column.data_type() == DataType::Null && field.data_type != DataType::Null {
+                *column = Vector::new_null(field.data_type.clone(), column.len());
+                continue;
+            }
+            let Some((precision, scale)) = field.data_type.narrow_decimal_spec() else {
+                continue;
+            };
+            if let Some(wide) = column.widen_narrow_decimal(&field.data_type) {
+                *column = wide;
+            } else if column.data_type() == DataType::Int32 {
+                let FlatVector::Int32 { values, nulls } =
+                    column.try_to_flat().map_err(IoError::from_vector)?
+                else {
+                    unreachable!("Int32 column has Int32 storage")
+                };
+                *column = Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_fn(values.len(), |i| values[i].into()),
+                    precision,
+                    scale,
+                    nulls,
+                });
+            }
+        }
+        batch.schema = Arc::clone(&self.schema);
         let mut start = 0;
         let mut row = 0;
         let mut next_widths = vec![ColumnSize::default(); self.widths.len()];

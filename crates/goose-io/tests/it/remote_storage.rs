@@ -1262,8 +1262,13 @@ async fn goose_stage_workers_read_each_footer_once() {
                 .len(),
             2_000
         );
+        let bytes = state.bytes_served.load(Ordering::Relaxed);
         open();
-        assert_eq!(requests(), opened);
+        assert_eq!(requests(), (opened.0 + 1, opened.1));
+        assert_eq!(
+            state.bytes_served.load(Ordering::Relaxed) - bytes,
+            goose_format::file::FILE_TRAILER_BYTES as u64
+        );
 
         let filter = [goose_ir::col("id").eq(goose_ir::lit(1_234_i64))];
         let (morsels, _) = worker

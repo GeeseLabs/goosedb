@@ -555,6 +555,33 @@ fn remote_custom_commit_and_opendal_store_enforce_write_and_staging_confinement(
 
 #[cfg(unix)]
 #[test]
+fn local_parquet_bounds_follow_same_length_in_place_writes() {
+    let dir = TestDir::new("parquet-rewrite");
+    let path = dir.join("data.parquet");
+    let (schema, batches) = dataset(3, 1);
+    let images = [1, 2].map(|i| {
+        goose_io::write_parquet_file(&path, &schema, &batches[i..=i], 32).unwrap();
+        std::fs::read(&path).unwrap()
+    });
+    assert_eq!(images[0].len(), images[1].len());
+    let registry = FormatRegistry::default();
+    // Reuse one inode and prebuilt images so consecutive opens can share a timestamp tick.
+    for i in (0..2).cycle().take(16) {
+        std::fs::write(&path, &images[i]).unwrap();
+        let table = open_any_location_with_registry(
+            "t",
+            path.to_str().unwrap(),
+            StorageCredentials::default(),
+            &registry,
+        )
+        .unwrap();
+        let id = i as i128 + 1;
+        assert_eq!(table.integer_bounds("id"), Some((id, id)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn local_parquet_snapshots_follow_files_and_authority() {
     let dir = TestDir::new("parquet-snapshot");
     let first = dir.join("a.parquet");

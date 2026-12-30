@@ -1113,8 +1113,8 @@ async fn cache_version_leases_share_heads_but_check_auth_and_invalidation() {
             1
         );
     }
-    // One origin HEAD to establish the lease and one uncached post-fill check.
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+    // One HEAD to establish the lease, then fresh probes on both sides of the fill.
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
     assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
     assert!(dir.join("metadata.cache").exists());
     assert!(!dir.join("blocks.cache").exists());
@@ -1130,25 +1130,25 @@ async fn cache_version_leases_share_heads_but_check_auth_and_invalidation() {
             .code,
         ErrorCode::AuthRequired
     );
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
     inner.denied.store(false, Ordering::Relaxed);
     let unrelated = "s3://fixture/pathology/item";
     view.file_len(unrelated).await.unwrap();
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 4);
     inner.version.store(2, Ordering::Relaxed);
     store.invalidate_version_prefix("s3://fixture/path/");
     view.file_len(unrelated).await.unwrap();
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 4);
     assert_eq!(
         view.get_with_hint(key, 0, 1, CacheHint::HotMetadata)
             .await
             .unwrap()[0],
         2
     );
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 5);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 6);
     store.invalidate_version(key);
     view.file_len(key).await.unwrap();
-    assert_eq!(inner.heads.load(Ordering::Relaxed), 6);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 7);
     store.close_warm().await.unwrap();
     drop(view);
     drop(store);
@@ -1223,7 +1223,7 @@ async fn cache_reads_same_length_goose_generations_without_reusing_a_lease() {
 }
 
 #[tokio::test]
-async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
+async fn cached_goose_reads_probe_once_for_hits_and_bracket_fills() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let inner = Arc::new(ProbeStore::new(true));
     inner.length.store(1 << 20, Ordering::Relaxed);
@@ -1254,20 +1254,20 @@ async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
     // A cached block needs one confirming probe and no range read.
     assert_eq!(read(0).await.as_ref(), &[1; 4]);
     assert_eq!(counts(), (3, 1));
-    // A missing block needs one range read and one probe after it.
+    // A missing block needs one range read and a probe on each side.
     assert_eq!(read(512 << 10).await.as_ref(), &[1; 4]);
-    assert_eq!(counts(), (4, 2));
+    assert_eq!(counts(), (5, 2));
     cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     // A changed object is read from the origin, and its new version is cached next time.
     inner.version.store(2, Ordering::Relaxed);
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
-    assert_eq!(counts(), (5, 3));
+    assert_eq!(counts(), (6, 3));
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
-    assert_eq!(counts(), (6, 4));
+    assert_eq!(counts(), (8, 4));
     // Flush the new version's fill before the confirming cached read.
     cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
-    assert_eq!(counts(), (7, 4));
+    assert_eq!(counts(), (9, 4));
     cache.close_warm().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1539,6 +1539,35 @@ async fn bypass_flight_serves_covered_followers_and_rereads_other_offsets() {
     assert_eq!(inner.gets.load(Ordering::Relaxed), 3);
     assert_eq!(inner.read_bytes.load(Ordering::Relaxed), 4 + 3 + 4);
     assert!(cache.flights_ref().lock().is_empty());
+    cache.close_warm().await.unwrap();
+}
+
+#[tokio::test]
+async fn sparse_fill_rejects_replacement_even_if_the_leased_version_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes as u64;
+    let inner = Arc::new(ProbeStore {
+        replace_after_first_get: true,
+        length: (3 * block).into(),
+        ..ProbeStore::new(true)
+    });
+    let cache = CachingObjectStore::open(dir.path(), &settings, inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/data";
+    cache.file_len(key).await.unwrap();
+    // A read of version 0 restores version 1 before the second GET and final probe.
+    inner.version.store(0, Ordering::Relaxed);
+    let result = cache
+        .get_ranges_coalesced(
+            key,
+            &[ByteRange::new(0, 1), ByteRange::new(2 * block, 1)],
+            Default::default(),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::CasConflict);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 0);
     cache.close_warm().await.unwrap();
 }
 

@@ -561,8 +561,13 @@ impl JobStore for ObjectStoreJobStore {
     }
 
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        if job.ephemeral || !job.state.terminal() {
+        if !job.state.terminal() {
             return self.hot.update(job);
+        }
+        if job.ephemeral {
+            self.hot.update(job)?;
+            self.results.prune_expired_files(&*self.hot);
+            return Ok(());
         }
         let (winner, error) = match self.publish(job) {
             Ok(None) => return self.hot.update(job),

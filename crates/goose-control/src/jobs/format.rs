@@ -131,15 +131,18 @@ fn io_error(e: impl std::fmt::Display) -> PageError {
 }
 fn delimited(
     out: &mut impl Write,
-    values: impl Iterator<Item = String>,
+    values: impl Iterator<Item = Option<String>>,
     delimiter: u8,
 ) -> std::io::Result<()> {
     for (i, s) in values.enumerate() {
         if i != 0 {
             out.write_all(&[delimiter])?;
         }
-        if s.bytes()
-            .any(|b| b == delimiter || matches!(b, b'"' | b'\r' | b'\n'))
+        let Some(s) = s else { continue };
+        if s.is_empty()
+            || s.eq_ignore_ascii_case("null")
+            || s.bytes()
+                .any(|b| b == delimiter || matches!(b, b'"' | b'\r' | b'\n'))
         {
             write!(out, "\"{}\"", s.replace('"', "\"\""))?;
         } else {
@@ -237,7 +240,7 @@ impl<W: Write> Encoder<W> {
         if matches!(format, Format::Csv | Format::Tsv) {
             delimited(
                 &mut out,
-                schema.fields.iter().map(|f| f.name.clone()),
+                schema.fields.iter().map(|f| Some(f.name.clone())),
                 delimiter,
             )
             .map_err(io_error)?;
@@ -319,9 +322,9 @@ impl<W: Write> Encoder<W> {
                 Format::Csv | Format::Tsv => delimited(
                     &mut out,
                     row.into_iter().map(|v| match v {
-                        Value::Null => String::new(),
-                        Value::String(s) => s,
-                        v => v.to_string(),
+                        Value::Null => None,
+                        Value::String(s) => Some(s),
+                        v => Some(v.to_string()),
                     }),
                     delimiter,
                 )
