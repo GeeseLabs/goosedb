@@ -17,15 +17,13 @@
 //! Installed in [`crate::engine::pipeline::stage`] after `variant_projection` so upstream
 //! planning passes (`grouping/*`, `FusedAggPlan`, `variant_projection`) continue observing
 //! unmodified `Filter`/`Project` steps. Evaluates consecutive `Filter+ -> Project` steps inside one
-//! [`LaneProgram`], computing projected expressions only on surviving lanes and compacting them
-//! directly into dense output vectors while restoring the exact `FilterExec -> ... -> ProjectExec`
-//! profile tree.
+//! [`LaneProgram`](crate::primitives::lane_ir::LaneProgram), computing projected expressions only
+//! on surviving lanes and compacting them directly into dense output vectors while restoring the
+//! exact `FilterExec -> ... -> ProjectExec` profile tree.
 
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
-use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -36,8 +34,6 @@ use crate::ProfileOperatorKind as Kind;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
-use crate::expr_compile::CompiledProgram;
-use crate::expr_compile::ExprCompiler;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::filter::FilterOp;
@@ -46,49 +42,28 @@ use crate::primitives::compact::compact_tile_mask;
 use crate::primitives::compact::decode_mask_lanes;
 use crate::primitives::lane_ir::FilterCounts;
 use crate::primitives::lane_ir::LaneLowerer;
-use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::lane_ir::eval_tile_masked;
 use crate::primitives::lane_ir::operators::KeptIndicesBuf;
 use crate::primitives::lane_ir::operators::LaneMaterializer;
-use crate::primitives::lane_ir::operators::LaneOutSpec;
-use crate::primitives::lane_ir::operators::UsedFieldSpec;
-use crate::primitives::lane_ir::operators::collect_used_field_specs;
+use crate::primitives::lane_ir::operators::LaneProjection;
 use crate::primitives::lane_ir::operators::initial_lane_cap;
 use crate::primitives::lane_ir::operators::lane_output_est_bytes;
-use crate::primitives::lane_ir::operators::matches_used_fields;
-use crate::primitives::lane_ir::operators::supports_lane_materialization;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::pipeline::pipeline_source_schema;
 use crate::primitives::pipeline::primitives_enabled_for_host;
 use crate::primitives::span::HostBatchView;
 
-#[derive(Clone, Debug)]
-enum FusedProjectSlot {
-    PassThrough(usize),
-    Constant(ScalarValue),
-    LaneOut(usize),
-    Fallback(usize),
-}
-
 /// Fused single-pass `Filter+ -> Project` operator.
 pub struct FusedFilterProjectOp {
-    input_schema: Arc<Schema>,
-    used_fields: Vec<UsedFieldSpec>,
+    projection: LaneProjection,
     /// Preserves `CompiledFilter`'s `O(dict_size)` fast path when the filter chain is a simple
     /// single-column predicate over a dictionary-encoded column.
     simple_single_dict_filter_col: Option<usize>,
-    /// Preserves `CompiledProgram`'s dictionary fast path when the full program is a tiny
-    /// single-output arithmetic chain over a dictionary-encoded column.
-    simple_single_dict_proj_cols: Option<Vec<usize>>,
-    program: LaneProgram,
-    lane_outputs: Vec<LaneOutSpec>,
-    slots: Vec<FusedProjectSlot>,
     need_kept_indices: bool,
-    fallback_program: Option<CompiledProgram>,
     compaction_threshold: f64,
     output_schema: Arc<Schema>,
     filters: Vec<(FilterOp, String)>,
@@ -110,10 +85,7 @@ impl FusedFilterProjectOp {
         project_name: String,
         host: Arc<goose_ir::GlobalContext>,
     ) -> Result<Box<Self>, Box<UnfusedParts>> {
-        if !primitives_enabled_for_host(&host)
-            || filters.is_empty()
-            || project.exprs.len() != project.output_schema.fields.len()
-        {
+        if !primitives_enabled_for_host(&host) || filters.is_empty() {
             return Err(Box::new((filters, project, project_name)));
         }
 
@@ -126,101 +98,17 @@ impl FusedFilterProjectOp {
                 return Err(Box::new((filters, project, project_name)));
             }
         }
-        let filter_prog = lowerer.clone().finish();
-        if filter_prog.insts.is_empty() {
+        let simple_single_dict_filter_col = lowerer.simple_filter_column();
+
+        let Some(projection) = LaneProjection::try_compile(
+            &project.exprs,
+            input_schema,
+            &project.output_schema,
+            Some(lowerer),
+        ) else {
             return Err(Box::new((filters, project, project_name)));
-        }
-        let filter_used_cols: Vec<usize> = filter_prog
-            .used_cols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &u)| u.then_some(i))
-            .collect();
-        let simple_single_dict_filter_col = (filter_used_cols.len() == 1
-            && filter_prog.insts.len() <= 5)
-            .then(|| filter_used_cols[0]);
-
-        let mut slots = Vec::with_capacity(project.exprs.len());
-        let mut lane_outputs = Vec::new();
-        let mut fallback_exprs = Vec::new();
-        let mut checked_cols = vec![false; input_schema.len()];
-
-        for (i, expr) in project.exprs.iter().enumerate() {
-            let out_dt = &project.output_schema.field(i).data_type;
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = expr
-                && let Some(col_idx) = input_schema.resolve_column(*id, qualifier.as_deref(), name)
-                && input_schema.field(col_idx).data_type == *out_dt
-            {
-                checked_cols[col_idx] = true;
-                slots.push(FusedProjectSlot::PassThrough(col_idx));
-                continue;
-            }
-            if let Expr::Literal(sv) = expr {
-                if sv.is_null() {
-                    slots.push(FusedProjectSlot::Constant(ScalarValue::Null(
-                        out_dt.clone(),
-                    )));
-                    continue;
-                }
-                if sv.data_type() == *out_dt {
-                    slots.push(FusedProjectSlot::Constant(sv.clone()));
-                    continue;
-                }
-            }
-            let checkpoint = lowerer.clone();
-            if supports_lane_materialization(out_dt)
-                && let Some(val) = lowerer.lower_expr(expr, &input_schema)
-                && val.data_type == *out_dt
-            {
-                let idx = lane_outputs.len();
-                lane_outputs.push(LaneOutSpec {
-                    reg: val.reg,
-                    data_type: out_dt.clone(),
-                });
-                slots.push(FusedProjectSlot::LaneOut(idx));
-            } else {
-                lowerer = checkpoint;
-                let fb_idx = fallback_exprs.len();
-                fallback_exprs.push(expr.clone());
-                slots.push(FusedProjectSlot::Fallback(fb_idx));
-            }
-        }
-
-        let program = lowerer.finish();
-        for (idx, &used) in program.used_cols.iter().enumerate() {
-            if used {
-                checked_cols[idx] = true;
-            }
-        }
-        let fallback_program = if fallback_exprs.is_empty() {
-            None
-        } else {
-            checked_cols.fill(true);
-            match ExprCompiler::compile_arc(&fallback_exprs, Arc::clone(&input_schema), None) {
-                Ok(prog) => Some(prog),
-                Err(_) => return Err(Box::new((filters, project, project_name))),
-            }
         };
-
-        let used_fields = collect_used_field_specs(&input_schema, &checked_cols);
-        let program_used_cols: Vec<usize> = program
-            .used_cols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &u)| u.then_some(i))
-            .collect();
-        let simple_single_dict_proj_cols =
-            (lane_outputs.len() == 1 && program.insts.len() <= 5).then_some(program_used_cols);
-        let need_kept_indices = lane_outputs.is_empty()
-            || fallback_program.is_some()
-            || slots
-                .iter()
-                .any(|s| matches!(s, FusedProjectSlot::PassThrough(_)));
+        let need_kept_indices = projection.needs_kept_indices();
         let compaction_threshold = filters
             .iter()
             .map(|(f, _)| f.compaction_threshold)
@@ -228,15 +116,9 @@ impl FusedFilterProjectOp {
         let output_schema = Arc::clone(&project.output_schema);
 
         Ok(Box::new(Self {
-            input_schema,
-            used_fields,
+            projection,
             simple_single_dict_filter_col,
-            simple_single_dict_proj_cols,
-            program,
-            lane_outputs,
-            slots,
             need_kept_indices,
-            fallback_program,
             compaction_threshold,
             output_schema,
             filters,
@@ -317,7 +199,7 @@ impl FusedFilterProjectOp {
     }
 
     pub(crate) fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
-        if !matches_used_fields(&self.input_schema, &self.used_fields, &batch) {
+        if !self.projection.matches_input(&batch) {
             return self.replay_original(batch);
         }
 
@@ -325,7 +207,7 @@ impl FusedFilterProjectOp {
         let t0_ns = global.monotonic_ns();
         let num_rows = batch.num_rows;
         let in_rows = batch.active_rows();
-        let mut counts = self.program.filter_counts();
+        let mut counts = self.projection.program.filter_counts();
         if num_rows == 0 || in_rows == 0 {
             let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
             self.record_fused_metrics(0, counts, 0, None, wall_ns);
@@ -339,17 +221,16 @@ impl FusedFilterProjectOp {
         {
             return self.replay_original(batch);
         }
-        if self
-            .simple_single_dict_proj_cols
-            .as_ref()
-            .is_some_and(|cols| {
-                cols.iter()
-                    .any(|&c| matches!(batch.columns[c], Vector::Dictionary(_)))
-            })
-        {
+        if self.projection.prefers_dictionary(&batch) {
             return self.replay_original(batch);
         }
 
+        let LaneProjection {
+            program,
+            lane_outputs,
+            fallback_program,
+            ..
+        } = &self.projection;
         let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= num_rows {
                 sel.bitmap()
@@ -359,7 +240,7 @@ impl FusedFilterProjectOp {
         });
         let Some(view) = HostBatchView::with_selection(
             &batch,
-            Some(&self.program.used_cols),
+            Some(&program.used_cols),
             batch.selection.as_ref().filter(|_| dense_sel_bm.is_none()),
         ) else {
             return self.replay_original(batch);
@@ -372,7 +253,7 @@ impl FusedFilterProjectOp {
         } else {
             0
         }
-        .saturating_add(lane_output_est_bytes(&self.lane_outputs, max_kept));
+        .saturating_add(lane_output_est_bytes(lane_outputs, max_kept));
         let mut scratch = EvalScratchGuard::default();
         if let Err(err) = scratch.try_reserve_total(est_bytes) {
             return Err(ExecError::from_vector(err));
@@ -387,7 +268,7 @@ impl FusedFilterProjectOp {
             None
         };
         let mut kept_rows = 0usize;
-        let num_regs = self.program.num_regs();
+        let num_regs = program.num_regs();
 
         let had_error = with_lane_regs(num_regs, |regs| {
             let mut lane_buf = [0u8; TILE_LANES];
@@ -399,7 +280,7 @@ impl FusedFilterProjectOp {
                     // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
                     let out = unsafe {
                         eval_tile(
-                            &self.program,
+                            program,
                             view.cols_slice(),
                             &mut [],
                             Some(sel_indices),
@@ -421,10 +302,10 @@ impl FusedFilterProjectOp {
                             decode_mask_lanes(mask, &mut lane_buf)
                         };
                         let lanes_opt = (!full_64).then_some(&lane_buf[..cnt]);
-                        if !self.lane_outputs.is_empty() {
+                        if !lane_outputs.is_empty() {
                             let bufs = mats.get_or_insert_with(|| {
                                 let init_cap = initial_lane_cap(cnt, max_kept);
-                                self.lane_outputs
+                                lane_outputs
                                     .iter()
                                     .map(|spec| {
                                         LaneMaterializer::with_compact_capacity(
@@ -435,7 +316,7 @@ impl FusedFilterProjectOp {
                                     })
                                     .collect()
                             });
-                            for (spec, mat) in self.lane_outputs.iter().zip(bufs.iter_mut()) {
+                            for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
                                 mat.append_compact_tile(
                                     kept_rows,
                                     mask,
@@ -472,7 +353,7 @@ impl FusedFilterProjectOp {
                         // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
                         let out = unsafe {
                             eval_tile_masked(
-                                &self.program,
+                                program,
                                 view.cols_slice(),
                                 &mut [],
                                 TileSlice {
@@ -491,7 +372,7 @@ impl FusedFilterProjectOp {
                         let mask = out.active_mask;
                         if mask != 0 {
                             let full_64 = mask == u64::MAX && tile_len == TILE_LANES;
-                            let cnt = if !self.lane_outputs.is_empty() {
+                            let cnt = if !lane_outputs.is_empty() {
                                 let cnt = if full_64 {
                                     TILE_LANES
                                 } else {
@@ -500,7 +381,7 @@ impl FusedFilterProjectOp {
                                 let lanes_opt = (!full_64).then_some(&lane_buf[..cnt]);
                                 let bufs = mats.get_or_insert_with(|| {
                                     let init_cap = initial_lane_cap(cnt, max_kept);
-                                    self.lane_outputs
+                                    lane_outputs
                                         .iter()
                                         .map(|spec| {
                                             LaneMaterializer::with_compact_capacity(
@@ -511,7 +392,7 @@ impl FusedFilterProjectOp {
                                         })
                                         .collect()
                                 });
-                                for (spec, mat) in self.lane_outputs.iter().zip(bufs.iter_mut()) {
+                                for (spec, mat) in lane_outputs.iter().zip(bufs.iter_mut()) {
                                     mat.append_compact_tile(
                                         kept_rows,
                                         mask,
@@ -568,26 +449,18 @@ impl FusedFilterProjectOp {
 
         // For pass-through / constant-only projections with high selectivity, keep zero-copy
         // columns with a lazy SelectivityVector instead of copying wide pass-through buffers.
-        if self.lane_outputs.is_empty()
-            && self.fallback_program.is_none()
+        if lane_outputs.is_empty()
+            && fallback_program.is_none()
             && !all_dense_survived
             && kept_rows.saturating_mul(4) >= num_rows
             && ((kept_rows as f64) / (num_rows as f64)) >= self.compaction_threshold
         {
-            let mut cols = Vec::with_capacity(self.slots.len());
-            for slot in &self.slots {
-                match slot {
-                    FusedProjectSlot::PassThrough(col_idx) => {
-                        cols.push(batch.columns[*col_idx].clone());
-                    }
-                    FusedProjectSlot::Constant(sv) => {
-                        cols.push(Vector::new_constant(sv.clone(), num_rows));
-                    }
-                    FusedProjectSlot::LaneOut(_) | FusedProjectSlot::Fallback(_) => {
-                        unreachable!()
-                    }
-                }
-            }
+            let cols = self.projection.assemble(
+                num_rows,
+                |idx| batch.columns[idx].clone(),
+                Vec::new(),
+                Vec::new(),
+            );
             let sel = SelectivityVector::from_sorted_u32_indices(num_rows, kept_slice);
             let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
                 .map_err(ExecError::from_vector)?
@@ -598,7 +471,7 @@ impl FusedFilterProjectOp {
             return Ok(Some(out));
         }
 
-        let mut fb_cols: Vec<Option<Vector>> = if let Some(fb) = &self.fallback_program {
+        let fb_cols = if let Some(fb) = fallback_program {
             let eval_res = if all_dense_survived {
                 fb.eval_checked_active(&batch, None)
             } else {
@@ -606,7 +479,7 @@ impl FusedFilterProjectOp {
                 fb.eval_checked_active(&compact_fb, None)
             };
             match eval_res {
-                Ok(cols) => cols.into_iter().map(Some).collect(),
+                Ok(cols) => cols,
                 Err(err)
                     if matches!(
                         err.code,
@@ -626,38 +499,22 @@ impl FusedFilterProjectOp {
             Vec::new()
         };
 
-        let mut lane_vecs: Vec<Option<Vector>> = mats
-            .map(|bufs| {
-                bufs.into_iter()
-                    .map(|m| Some(m.into_vector(kept_rows)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let share_passthrough_slabs = kept_rows.saturating_mul(4) >= num_rows;
-        let mut cols = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            match slot {
-                FusedProjectSlot::PassThrough(col_idx) => {
-                    if all_dense_survived {
-                        cols.push(batch.columns[*col_idx].clone());
-                    } else if share_passthrough_slabs {
-                        cols.push(batch.columns[*col_idx].take_shared(kept_slice));
-                    } else {
-                        cols.push(batch.columns[*col_idx].take(kept_slice));
-                    }
+        let cols = self.projection.assemble(
+            kept_rows,
+            |idx| {
+                let col = &batch.columns[idx];
+                if all_dense_survived {
+                    col.clone()
+                } else if share_passthrough_slabs {
+                    col.take_shared(kept_slice)
+                } else {
+                    col.take(kept_slice)
                 }
-                FusedProjectSlot::Constant(sv) => {
-                    cols.push(Vector::new_constant(sv.clone(), kept_rows));
-                }
-                FusedProjectSlot::LaneOut(idx) => {
-                    cols.push(lane_vecs[*idx].take().expect("lane output slot used once"));
-                }
-                FusedProjectSlot::Fallback(idx) => {
-                    cols.push(fb_cols[*idx].take().expect("fallback slot used once"));
-                }
-            }
-        }
+            },
+            mats.unwrap_or_default(),
+            fb_cols,
+        );
 
         let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, kept_rows)
             .map_err(ExecError::from_vector)?;

@@ -18,11 +18,15 @@
 use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionContext;
+use goose_exec::PhysicalPlan;
+use goose_exec::execute_physical_plan;
 use goose_exec::metrics::OperatorMetrics;
 use goose_exec::test_utils::operators::filter::FilterOp;
 use goose_exec::test_utils::operators::project::ProjectOp;
 use goose_exec::test_utils::primitives::compact::compact_tile_mask;
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -30,11 +34,13 @@ use goose_ir::Field;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
+use goose_ir::lit;
 use goose_session::SessionContext;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 fn norm_cell(v: V) -> (V, bool) {
@@ -208,6 +214,142 @@ fn standalone_lane_filter_and_project_match_baseline_across_shapes() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn repeated_lane_outputs_share_values_and_validity() {
+    let global = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build();
+    let _guard = global.enter();
+    let input = Arc::new(Schema::new(vec![
+        Field::nullable("x", DataType::Int64).with_id(ColumnId(1)),
+    ]));
+    let x = goose_ir::col_ref(input.field(0));
+    let next = x.clone() + lit(1i64);
+    let exprs = vec![next.clone(), next.clone() * lit(2i64), next];
+    let output = Schema::from_fields(
+        ["next", "twice", "again"].map(|name| Field::nullable(name, DataType::Int64)),
+    );
+    let project = ProjectOp::new_compiled(
+        exprs.clone(),
+        &input,
+        Arc::new(output.clone()),
+        OperatorMetrics::new_arc(),
+    );
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+    let catalog = Default::default();
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+
+    for (n, stride) in [(63usize, 1), (64, 1), (65, 1), (65, 8)] {
+        // Inactive inputs would overflow if either operator evaluated them.
+        let values: Vec<_> = (0..n)
+            .map(|i| {
+                if !i.is_multiple_of(stride) {
+                    V::Int64(i64::MAX)
+                } else if i.is_multiple_of(11) {
+                    V::Null(DataType::Int64)
+                } else {
+                    V::Int64((1 << 53) + i as i64)
+                }
+            })
+            .collect();
+        let indices: Vec<_> = (0..n as u32).step_by(stride).collect();
+        let batch = RowVector::new(
+            input.clone(),
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+        )
+        .unwrap();
+        let selected =
+            batch.with_selection(SelectivityVector::from_sorted_u32_indices(n, &indices));
+        let standalone = project.process(selected).unwrap();
+        assert!(standalone.active_indices().eq((0..n).step_by(stride)));
+
+        let plan = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Values {
+                    schema: (*input).clone(),
+                    rows: values.iter().map(|v| vec![v.clone()]).collect(),
+                }),
+                predicate: x.clone().lt(lit(i64::MAX)).or(goose_ir::is_null(x.clone())),
+            }),
+            exprs: exprs.clone(),
+            schema: output.clone(),
+        };
+        let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(batches.len(), 1);
+        for out in [&standalone, &batches[0]] {
+            assert_eq!(out.active_rows(), indices.len());
+            for (row, value) in out.active_indices().zip(values.iter().step_by(stride)) {
+                let expected = [1, 2, 1].map(|scale| match value {
+                    V::Int64(v) => V::Int64((v + 1) * scale),
+                    _ => V::Null(DataType::Int64),
+                });
+                assert_eq!(out.get_row(row), expected);
+            }
+            let first = out.column(0).storage_identity().unwrap();
+            assert_eq!(out.column(2).storage_identity(), Some(first));
+        }
+    }
+}
+
+#[test]
+fn mixed_projection_restores_the_active_mask_after_case_fallback() {
+    let global = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build();
+    let _guard = global.enter();
+    let batch = build_rich_batch(129);
+    let col = |idx| goose_ir::col_ref(batch.schema.field(idx));
+    // Lowering reaches the THEN mask before encountering the unsupported Utf8 load.
+    let case = Expr::Case {
+        operand: None,
+        when_then: vec![(col(0).lt(lit(64i64)), Expr::IsNull(Box::new(col(5))))],
+        else_expr: Some(Box::new(lit(false))),
+        data_type: DataType::Boolean,
+    };
+    let project = ProjectOp::new(
+        vec![
+            case,
+            lit(V::Null(DataType::Null)),
+            col(6),
+            col(0) + lit(1i64),
+            col(0).lt(lit(64i64)),
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("missing", DataType::Boolean, false),
+            Field::new("empty", DataType::Int64, true),
+            batch.schema.field(6).clone(),
+            Field::new("next", DataType::Int64, false),
+            Field::new("first_tile", DataType::Boolean, false),
+        ])),
+        OperatorMetrics::new_arc(),
+    );
+    for stride in [2, 8] {
+        let indices = (0..batch.num_rows as u32)
+            .step_by(stride)
+            .collect::<Vec<_>>();
+        let sel = SelectivityVector::from_sorted_u32_indices(batch.num_rows, &indices);
+        let out = project.process(batch.clone().with_selection(sel)).unwrap();
+        assert!(
+            project.compiled.get().is_none(),
+            "unexpected whole-project fallback"
+        );
+        assert_eq!(out.num_rows, batch.num_rows);
+        assert!(out.active_indices().eq(indices.iter().map(|&r| r as usize)));
+        assert_eq!(out.columns[1].data_type(), DataType::Int64);
+        assert!(matches!(out.columns[2], Vector::Dictionary(_)));
+        for r in out.active_indices() {
+            assert_eq!(
+                out.columns[0].get_scalar(r),
+                V::Boolean(r < 64 && batch.columns[5].get_scalar(r).is_null())
+            );
+            assert_eq!(out.columns[1].get_scalar(r), V::Null(DataType::Int64));
+            assert_eq!(out.columns[2].get_scalar(r), batch.columns[6].get_scalar(r));
+            assert_eq!(out.columns[3].get_scalar(r), V::Int64(r as i64 + 1));
+            assert_eq!(out.columns[4].get_scalar(r), V::Boolean(r < 64));
         }
     }
 }

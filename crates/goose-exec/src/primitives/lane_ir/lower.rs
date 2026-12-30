@@ -44,11 +44,9 @@ pub struct LoweredVal {
 
 /// Lowers `Filter* -> Project* -> (GroupExprs, AggArgExprs)` from `goose_ir::Expr` into
 /// a single deduplicated [`LaneProgram`] with automatic CSE.
-#[derive(Clone)]
 pub struct LaneLowerer {
     insts: Vec<LaneInst>,
     reg_types: Vec<LaneType>,
-    used_cols: Vec<bool>,
     /// Current logical column bindings (rebound across each `Project` step).
     env: Vec<Option<LoweredVal>>,
     /// Base input slot index for pass-through `Utf8` columns (survives column renames/swaps
@@ -61,7 +59,8 @@ pub struct LaneLowerer {
     str_pack_cache: HashMap<(u16, u8), Reg>,
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
-    expr_cache: HashMap<(Expr, DataType), LoweredVal>,
+    /// A cast can alias an older register, so roll back expression entries by insertion order.
+    expr_cache: HashMap<(Expr, DataType), (usize, LoweredVal)>,
     last_filter: Option<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
@@ -77,7 +76,6 @@ impl LaneLowerer {
         Self {
             insts: Vec::with_capacity(32),
             reg_types: Vec::with_capacity(32),
-            used_cols: vec![false; n],
             env: vec![None; n],
             env_base_utf8,
             base_schema: base_schema.clone(),
@@ -258,7 +256,6 @@ impl LaneLowerer {
             return None;
         }
         let col_idx = u16::try_from(base_slot).ok()?;
-        self.used_cols[base_slot] = true;
         let reg = if let Some(&r) = self.str_pack_cache.get(&(col_idx, max_bytes)) {
             r
         } else {
@@ -280,13 +277,49 @@ impl LaneLowerer {
         })
     }
 
+    /// Commit a projection slot only when its result matches the requested output type.
+    /// Scalar lowering appends instructions and registers without rebinding columns or filters.
+    pub(in crate::primitives) fn try_lower_output(
+        &mut self,
+        expr: &Expr,
+        schema: &Schema,
+        output: &DataType,
+    ) -> Option<Reg> {
+        let insts = self.insts.len();
+        let regs = self.reg_types.len();
+        let cached = self.expr_cache.len();
+        let depth = self.mask_depth;
+        if let Some(value) = self.lower_expr(expr, schema)
+            && value.data_type == *output
+        {
+            return Some(value.reg);
+        }
+
+        self.insts.truncate(insts);
+        self.mask_depth = depth;
+        if self.reg_types.len() != regs {
+            self.reg_types.truncate(regs);
+            self.col_cache.retain(|_, reg| usize::from(reg.0) < regs);
+            self.str_pack_cache
+                .retain(|_, reg| usize::from(reg.0) < regs);
+            self.const64_cache
+                .retain(|_, reg| usize::from(reg.0) < regs);
+            self.const128_cache
+                .retain(|_, reg| usize::from(reg.0) < regs);
+        }
+        if self.expr_cache.len() != cached {
+            self.expr_cache.retain(|_, (order, _)| *order < cached);
+        }
+        None
+    }
+
     /// Lowers a scalar expression against `schema` into an SSA register.
     pub fn lower_expr(&mut self, expr: &Expr, schema: &Schema) -> Option<LoweredVal> {
         let dt = expr.data_type(schema).ok()?;
         let cacheable = !matches!(expr, Expr::Column { .. });
         let cache_key = cacheable.then(|| (expr.clone(), dt.clone()));
         if let Some(key) = &cache_key
-            && let Some(hit) = self.expr_cache.get(key)
+            && let Some((_, hit)) = self.expr_cache.get(key)
         {
             return Some(hit.clone());
         }
@@ -307,7 +340,6 @@ impl LaneLowerer {
                             .resolve_column(*id, qualifier.as_deref(), name)?;
                     let lane_ty = Self::lane_type_of(&dt)?;
                     let col_idx = u16::try_from(base_idx).ok()?;
-                    self.used_cols[base_idx] = true;
                     let reg = if let Some(&r) = self.col_cache.get(&(col_idx, lane_ty)) {
                         r
                     } else {
@@ -526,7 +558,8 @@ impl LaneLowerer {
         if self.mask_depth == 0
             && let Some(key) = cache_key
         {
-            self.expr_cache.insert(key, lowered.clone());
+            self.expr_cache
+                .insert(key, (self.expr_cache.len(), lowered.clone()));
         }
         Some(lowered)
     }
@@ -1262,11 +1295,34 @@ impl LaneLowerer {
         self.emit(LaneInst::StoreCol { out_idx, src, ty });
     }
 
+    fn loaded_columns(&self) -> impl Iterator<Item = usize> {
+        self.insts.iter().filter_map(|inst| match inst {
+            LaneInst::LoadCol { col_idx, .. } | LaneInst::LoadStrPack64 { col_idx, .. } => {
+                Some(usize::from(*col_idx))
+            }
+            _ => None,
+        })
+    }
+
+    /// Inspect the filter prefix before projection loads can add more columns.
+    pub(in crate::primitives) fn simple_filter_column(&self) -> Option<usize> {
+        if self.insts.len() > 5 {
+            return None;
+        }
+        let mut cols = self.loaded_columns();
+        let first = cols.next()?;
+        cols.all(|col| col == first).then_some(first)
+    }
+
     pub fn finish(self) -> LaneProgram {
+        let mut used_cols = vec![false; self.base_schema.len()];
+        for col in self.loaded_columns() {
+            used_cols[col] = true;
+        }
         LaneProgram {
             insts: self.insts,
             reg_types: self.reg_types,
-            used_cols: self.used_cols,
+            used_cols,
             intermediate_filters: self.intermediate_filters,
         }
     }

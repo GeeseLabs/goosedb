@@ -241,10 +241,15 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     ))
                 })?;
             let field = schema.field(idx);
-            let resolved_id = if id.is_bound() {
-                *id
-            } else {
+            // A duplicate ID resolves to its first occurrence. Preserve a name
+            // binding when assigning that ID would redirect it to another slot.
+            let resolved_id = if !id.is_bound()
+                && field.column_id().is_bound()
+                && schema.index_of_id(field.column_id()) == Some(idx)
+            {
                 field.column_id()
+            } else {
+                *id
             };
             Ok(Expr::Column {
                 id: resolved_id,
