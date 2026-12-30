@@ -7,7 +7,7 @@ description: How GooseDB compiles physical plans into StageDags across stateless
 
 Scaling an analytical SQL engine out to 10 or 100 machines usually runs into three operational cliffs: stateful workers that turn node replacement into a rebalancing nightmare, brittle in-memory shuffles that OOM on unexpected data skew, and static query plans that guess a 10× wrong cardinality before reading a single byte.
 
-GooseDB's distributed runtime (`goose-exec/src/distributed/`, served by `goose-control` in [Ch. 13](./coordinator.md)) eliminates all three with one core rule: **workers are completely stateless between queries.** Every worker runs the identical binary, holds zero catalog or session state, and can execute any stage fragment—turning scan placement into a pure cache-locality optimization and turning worker failures into clean, isolated stage retries.
+GooseDB's distributed runtime (`crates/goose-distributed/`, served by `goose-control` in [Ch. 13](./coordinator.md)) eliminates all three with one core rule: **workers are completely stateless between queries.** Every worker runs the identical binary, holds zero catalog or session state, and can execute any stage fragment—turning scan placement into a pure cache-locality optimization and turning worker failures into clean, isolated stage retries.
 
 <ArchDiagram id="distributed-cluster" />
 
@@ -124,12 +124,12 @@ The root stage streams `RowVector` batches encoded as `GooseFrame`s to the coord
 
 ## Code Entry Points & Further Reading
 
-- `crates/goose-exec/src/distributed/cluster/stage_dag.rs`, `stage_join.rs`, `coordinator.rs`, `worker.rs`: `StageDag` compilation and dispatch.
-- `crates/goose-exec/src/distributed/protocol/`: TCP wire protocol v1.
-- `crates/goose-exec/src/distributed/cluster/stage_recovery.rs`: lease checks, checkpoint retries, and speculation.
+- `crates/goose-distributed/src/cluster/stage_dag.rs`, `stage_join.rs`, `coordinator.rs`, `worker.rs`: `StageDag` compilation and dispatch.
+- `crates/goose-distributed/src/protocol/`: TCP wire protocol v1.
+- `crates/goose-distributed/src/cluster/stage_recovery.rs`: lease checks, checkpoint retries, and speculation.
 - `crates/goose-exec/src/engine/affinity.rs`: bounded-load rendezvous placement (`c = 1.25`).
-- `crates/goose-exec/src/distributed/shuffle.rs`, `inbox.rs`, `transport.rs` and `crates/goose-io/src/shuffle_store.rs`: three-tier reservoir and object-store shuffle.
-- `crates/goose-exec/src/distributed/cluster/aqe.rs`, `join_filter.rs`, `result_stream.rs`: AQE, `KeyRange` filters, and credit streaming.
+- `crates/goose-distributed/src/shuffle.rs`, `partition_store.rs`, `transport.rs` and `crates/goose-io/src/shuffle_store.rs`: three-tier reservoir and object-store shuffle.
+- `crates/goose-distributed/src/cluster/aqe.rs`, `join_filter.rs`, `result_stream.rs`: AQE, `KeyRange` filters, and credit streaming.
 - `formal/memory-protocol/LeanMemoryProtocol/ShuffleProtocol.lean`: formal Lean safety proofs for the shuffle protocol.
 - Related engineering deep-dives:
   - [Performance, part 2: scaling 1 TB from one machine to an S3 cluster](../blog/2026/scaling-to-one-terabyte.md)
