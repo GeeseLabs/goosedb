@@ -1,0 +1,663 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Generic catalog tables: the pointer write is the only commit point of a sink, a purge deletes
+//! only what the table owns, and a dropped local table stays dropped.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use goose_io::CommitOutcome;
+use goose_io::DriverSinkWriter;
+use goose_io::PurgeOutcome;
+use goose_io::SinkCommitSummary;
+use goose_io::SinkConfig;
+use goose_io::SinkFormat;
+use goose_io::SinkWriteMode;
+use goose_io::StorageLocation;
+use goose_io::commit_sink;
+use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::s3_cas_catalog::GenericTablePointer;
+use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::sink::cleanup_aborted_remote_sink;
+use goose_io::sink::staging_dir_for_location;
+use goose_ir::CasGenericCatalogWrite;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::WriteOriginWire;
+use goose_vector::IoError;
+use goose_vector::RowVector;
+use goose_vector::Vector;
+
+use crate::remote_storage::mock_s3;
+use crate::remote_storage::mock_s3::MockS3Server;
+
+const BUCKET: &str = "generic-cas-bucket";
+const POINTER: &str = "wh/_catalog/tables/ns/t.json";
+
+fn schema() -> Schema {
+    Schema::new(vec![Field::new("id", DataType::Int64, false)])
+}
+
+fn ns() -> Vec<String> {
+    vec!["ns".to_owned()]
+}
+
+fn write_part(config: &SinkConfig, run: &str, id: i64) -> goose_io::DriverSinkOutcome {
+    let schema = schema();
+    let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(id)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
+    let staging = staging_dir_for_location(&config.target_location(), run);
+    let mut writer = DriverSinkWriter::new(config.clone(), schema, staging, 0, 0).unwrap();
+    writer.write_batch(&batch).unwrap();
+    writer.finish().unwrap()
+}
+
+struct Warehouse {
+    catalog: S3CasCatalogAdapter,
+    credentials: StorageCredentials,
+}
+
+impl Warehouse {
+    fn open(uri: &str, credentials: StorageCredentials) -> Self {
+        let catalog = S3CasCatalogAdapter::open(uri, credentials.clone()).unwrap();
+        catalog.ensure_namespace_path(&ns()).unwrap();
+        Self {
+            catalog,
+            credentials,
+        }
+    }
+
+    fn pointer(&self) -> GenericTablePointer {
+        self.catalog
+            .load_generic_table(&ns(), "t")
+            .unwrap()
+            .unwrap()
+            .pointer
+    }
+
+    fn config(&self, target: &str, mode: SinkWriteMode, cas: CasGenericCatalogWrite) -> SinkConfig {
+        SinkConfig {
+            format: SinkFormat::Csv,
+            write_mode: mode,
+            credentials: self.credentials.clone(),
+            cas_generic_catalog: Some(cas),
+            ..SinkConfig::new(PathBuf::from(target))
+        }
+    }
+
+    fn create(&self, location: &str) -> SinkConfig {
+        let bound = self
+            .catalog
+            .bind_generic_write(&ns(), "t", location, "csv", false)
+            .unwrap();
+        self.config(location, SinkWriteMode::ErrorIfExists, bound)
+    }
+
+    /// `CREATE OR REPLACE TABLE`, or `INSERT OVERWRITE` with `dml`.
+    fn overwrite(&self, dml: bool) -> SinkConfig {
+        let location = self.pointer().location;
+        let mut bound = self
+            .catalog
+            .bind_generic_write(&ns(), "t", &location, "csv", true)
+            .unwrap();
+        bound.is_dml_write = dml;
+        self.config(&location, SinkWriteMode::Overwrite, bound)
+    }
+
+    fn append(&self) -> SinkConfig {
+        let config = self.overwrite(true);
+        SinkConfig {
+            write_mode: SinkWriteMode::Append,
+            ..config
+        }
+    }
+
+    fn run(&self, config: &SinkConfig, id: i64) -> exn::Result<SinkCommitSummary, IoError> {
+        let run = goose_io::new_run_id();
+        commit_sink(config, &schema(), vec![write_part(config, &run, id)])
+    }
+
+    /// Changes the pointer revision the way a concurrent `ALTER TABLE` does.
+    fn touch(&self, value: &str) {
+        self.catalog
+            .update_generic_table_properties_with_origin(
+                &ns(),
+                "t",
+                None,
+                BTreeMap::from([("note".to_owned(), value.to_owned())]),
+                &[],
+                &WriteOriginWire::Adhoc,
+            )
+            .unwrap();
+    }
+}
+
+/// Every file below `root` with its content.
+fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn local_path(location: &str) -> PathBuf {
+    goose_io::local_path_from_location(location).unwrap()
+}
+
+#[test]
+fn local_overwrites_swap_versions_only_with_the_pointer() {
+    for dml in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+        let tables = dir.path().join("ns");
+        let root = tables.join("t").to_string_lossy().into_owned();
+        wh.run(&wh.create(&root), 1).unwrap();
+        wh.touch("kept");
+        let created = wh.pointer();
+
+        // A concurrent change of the pointer fails the commit and leaves the old version alone.
+        let stale = wh.overwrite(dml);
+        wh.touch("raced");
+        let before = tree(&tables);
+        let error = wh.run(&stale, 2).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(tree(&tables), before);
+
+        // A foreign table in the directory fails the statement before the pointer moves.
+        let log = local_path(&created.location).join("_delta_log");
+        std::fs::create_dir(&log).unwrap();
+        std::fs::write(log.join("0.json"), b"{}").unwrap();
+        let before = tree(&tables);
+        let error = wh.run(&wh.overwrite(dml), 2).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(tree(&tables), before);
+        assert_eq!(wh.pointer().location, created.location);
+        std::fs::remove_dir_all(&log).unwrap();
+
+        // Each success moves the pointer to one new sibling and deletes the version before it.
+        for id in 2..4 {
+            let old = wh.pointer().location;
+            let summary = wh.run(&wh.overwrite(dml), id).unwrap();
+            let current = wh.pointer();
+            assert_ne!(current.location, old);
+            assert!(!local_path(&old).exists());
+            assert_eq!(current.table_uuid, created.table_uuid);
+            assert_eq!(current.properties["note"], "raced");
+            assert_eq!(current.schema, created.schema);
+            let name = current.location.rsplit('/').next().unwrap();
+            assert_eq!(name.matches("-v-").count(), 1, "{name}");
+            let files = tree(&tables);
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(
+                files[&summary.output_files[0]],
+                format!("id\n{id}\n").as_bytes()
+            );
+        }
+        // The original LOCATION still names the table, and an empty result still has a file.
+        let bound = wh
+            .catalog
+            .bind_generic_write(&ns(), "t", &root, "csv", true)
+            .unwrap();
+        let config = wh.config(&root, SinkWriteMode::Overwrite, bound);
+        commit_sink(&config, &schema(), Vec::new()).unwrap();
+        assert_eq!(tree(&tables).into_values().collect::<Vec<_>>(), [b"id\n"]);
+
+        // An append that is overtaken by an overwrite leaves nothing behind.
+        let append = wh.append();
+        wh.run(&wh.overwrite(dml), 4).unwrap();
+        let before = tree(&tables);
+        let staged = write_part(&append, "append", 9);
+        let error = commit_sink(&append, &schema(), vec![staged]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert_eq!(tree(&tables), before);
+    }
+}
+
+#[test]
+fn a_losing_create_removes_only_its_own_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+    let root = dir.path().join("ns/shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("part-00000.csv"), b"id\n7\n").unwrap();
+    let location = root.to_str().unwrap();
+    let bind = || {
+        let bound = wh
+            .catalog
+            .bind_generic_write(&ns(), "t", location, "csv", true)
+            .unwrap();
+        assert!(bound.base.is_none());
+        wh.config(location, SinkWriteMode::Overwrite, bound)
+    };
+
+    // Another writer creates the table first.
+    let config = bind();
+    let before = tree(&root);
+    let staged = write_part(&config, "loser", 1);
+    let theirs =
+        GenericTablePointer::with_generated_uuid("csv", location, BTreeMap::new()).unwrap();
+    wh.catalog
+        .create_generic_table_with_origin(&ns(), "t", &theirs, &WriteOriginWire::Adhoc)
+        .unwrap();
+    let error = commit_sink(&config, &schema(), vec![staged]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+    assert_eq!(tree(&root), before);
+    wh.catalog
+        .drop_generic_table_with_origin(&ns(), "t", false, &WriteOriginWire::Adhoc)
+        .unwrap();
+
+    // When the pointer lock cannot even be opened, no pointer write is attempted, so the commit
+    // is known not to have landed and only this run's staged file is cleaned up.
+    let config = bind();
+    let blocker = dir.path().join("_catalog/tables/ns/.t.json.lock");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let run = goose_io::new_run_id();
+    let staged = write_part(&config, &run, 3);
+    let error = commit_sink(&config, &schema(), vec![staged]).unwrap_err();
+    assert_ne!(error.code, ErrorCode::CommitUnknown, "{error}");
+    assert_eq!(tree(&root), before);
+    std::fs::remove_dir(&blocker).unwrap();
+
+    // The winner replaces the files that were there.
+    wh.run(&bind(), 2).unwrap();
+    assert_eq!(tree(&root).into_values().collect::<Vec<_>>(), [b"id\n2\n"]);
+}
+
+async fn with_s3(test: impl FnOnce(Arc<MockS3Server>, Warehouse) + Send + 'static) {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let credentials = StorageCredentials::from_properties(
+            format!("s3://{BUCKET}"),
+            HashMap::from([
+                ("s3.endpoint".into(), format!("http://{addr}")),
+                ("s3.access-key-id".into(), "test-ak".into()),
+                ("s3.secret-access-key".into(), "test-sk".into()),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.path-style-access".into(), "true".into()),
+            ]),
+        )
+        .unwrap();
+        let warehouse = Warehouse::open(&format!("s3://{BUCKET}/wh"), credentials);
+        test(state, warehouse);
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_overwrites_settle_every_pointer_outcome() {
+    with_s3(|state, wh| {
+        let runtime = tokio::runtime::Handle::current();
+        let root = format!("s3://{BUCKET}/wh/ns/t");
+        wh.run(&wh.create(&root), 1).unwrap();
+        let data = || state.keys_with_prefix("wh/ns/");
+        for dml in [false, true] {
+            // Workers upload into the new version, never into the current one.
+            let old = data();
+            let config = wh.overwrite(dml);
+            let run = goose_io::new_run_id();
+            let staged = write_part(&config, &run, 2);
+            let uri = staged.staged_files[0].remote_uri.clone().unwrap();
+            assert!(uri.contains(&format!("-v-{run}/")), "{uri}");
+            cleanup_aborted_remote_sink(&config, &run);
+            assert_eq!(data(), old);
+
+            // Rejected: the new version goes away.
+            *state.put_errors.lock() = vec![(POINTER, Some("412 Precondition Failed"))];
+            let error = wh.run(&config, 2).unwrap_err();
+            assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+            assert_eq!(data(), old);
+
+            // Unknown: both versions stay, and the abort hook of the engine keeps the uploads.
+            *state.put_errors.lock() = vec![(POINTER, Some("403 Forbidden"))];
+            let run = goose_io::new_run_id();
+            let staged = write_part(&config, &run, 3);
+            let error = commit_sink(&config, &schema(), vec![staged]).unwrap_err();
+            state.put_errors.lock().clear();
+            assert_eq!(error.code, ErrorCode::CommitUnknown, "{error}");
+            let kept = data();
+            assert_eq!(kept.len(), old.len() + 1, "{kept:?}");
+            cleanup_aborted_remote_sink(&config, &run);
+            assert_eq!(data(), kept);
+            cleanup_aborted_remote_sink(&config, &run);
+            assert_eq!(data(), old);
+
+            // Landed: the first copy of the request took effect, and its repetition conflicts.
+            // A stray object of a failed attempt does not become part of the table.
+            let run = goose_io::new_run_id();
+            let staged = write_part(&config, &run, 4);
+            let uri = staged.staged_files[0].remote_uri.clone().unwrap();
+            let next = uri.rsplit_once('/').unwrap().0.to_owned();
+            let prefix = next.strip_prefix(&format!("s3://{BUCKET}/")).unwrap();
+            state.insert(
+                format!("{prefix}/part-{run}-w7-d0-00000.csv"),
+                b"id\n0\n".to_vec(),
+            );
+            let gate = state.pause_next("PUT", POINTER);
+            let mut pointer = wh.pointer();
+            pointer.location.clone_from(&next);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                runtime.block_on(gate.wait());
+                state.insert(POINTER, serde_json::to_vec(&pointer).unwrap());
+                gate.release.set();
+                writer.join().unwrap().unwrap();
+            });
+            assert_eq!(wh.pointer().location, next);
+            assert_eq!(
+                data(),
+                [uri.strip_prefix(&format!("s3://{BUCKET}/")).unwrap()]
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_creates_never_delete_a_winning_table() {
+    with_s3(|state, wh| {
+        let root = format!("s3://{BUCKET}/wh/ns/t");
+        let pointer =
+            GenericTablePointer::with_generated_uuid("csv", &root, BTreeMap::new()).unwrap();
+        let config = wh.create(&root);
+        // Another writer creates the table at the same location first.
+        *state.cas_inject_once.write().unwrap() =
+            Some((POINTER.to_owned(), serde_json::to_vec(&pointer).unwrap()));
+        let run = goose_io::new_run_id();
+        let staged = write_part(&config, &run, 1);
+        let error = commit_sink(&config, &schema(), vec![staged]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{error}");
+        assert!(state.keys_with_prefix("wh/ns/").is_empty());
+        state.insert("wh/ns/t/theirs.csv", b"id\n5\n".to_vec());
+        assert_eq!(wh.pointer().table_uuid, pointer.table_uuid);
+
+        let outcome =
+            wh.catalog
+                .create_generic_table_outcome(&ns(), "t", &pointer, &WriteOriginWire::Adhoc);
+        // The same table under the same UUID is this writer's own earlier request.
+        assert!(
+            matches!(outcome, CommitOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        *state.put_errors.lock() = vec![("ns/u.json", Some("403 Forbidden"))];
+        let lost =
+            GenericTablePointer::with_generated_uuid("csv", format!("{root}2"), BTreeMap::new())
+                .unwrap();
+        let outcome =
+            wh.catalog
+                .create_generic_table_outcome(&ns(), "u", &lost, &WriteOriginWire::Adhoc);
+        state.put_errors.lock().clear();
+        assert!(matches!(outcome, CommitOutcome::Unknown(_)), "{outcome:?}");
+        assert_eq!(state.keys_with_prefix("wh/ns/"), ["wh/ns/t/theirs.csv"]);
+    })
+    .await;
+}
+
+#[test]
+fn purge_deletes_owned_files_or_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+    let root = dir.path().join("ns/t");
+    let config = wh.create(root.to_str().unwrap());
+    wh.run(&config, 1).unwrap();
+    std::fs::write(root.join("_SUCCESS"), b"").unwrap();
+    let purge = || {
+        wh.catalog
+            .drop_generic_table_with_outcome(&ns(), "t", true, &WriteOriginWire::Adhoc)
+    };
+    for foreign in [
+        "_delta_log/0.json",
+        ".hoodie/hoodie.properties",
+        "_spark_metadata/0",
+        ".git/HEAD",
+        "metadata/v1.metadata.json",
+        "notes.txt",
+        "id=1$folder$",
+    ] {
+        let path = root.join(foreign);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"content").unwrap();
+        let before = tree(dir.path());
+        let error = purge().unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict, "{foreign}: {error}");
+        let mut after = tree(dir.path());
+        after.retain(|file, _| before.contains_key(file));
+        assert_eq!(after, before, "{foreign}");
+        assert_eq!(wh.pointer().format, "csv");
+        std::fs::remove_file(&path).unwrap();
+        if path.parent() != Some(root.as_path()) {
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+    }
+    assert_eq!(purge().unwrap(), PurgeOutcome::Purged { files_deleted: 2 });
+    assert!(!root.exists());
+    assert!(!wh.catalog.table_exists(&ns(), "t").unwrap());
+    assert!(purge().is_err());
+}
+
+#[test]
+fn a_dropped_local_table_stays_dropped_without_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = Warehouse::open(dir.path().to_str().unwrap(), StorageCredentials::default());
+    let location = format!("{}/ns/t", wh.catalog.warehouse());
+    let metadata = goose_iceberg_spec::TableMetadata::new(
+        2,
+        "11111111-1111-4111-8111-111111111111",
+        &location,
+        1_700_000_000_000,
+        &[goose_iceberg_spec::Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    let entries = dir.path().join("_catalog/tables/ns");
+    let tombstone = entries.join(".t.tombstone");
+    let locks = || {
+        std::fs::read_dir(&entries)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".lock"))
+            .count()
+    };
+    let legacy = dir.path().join("ns/t/metadata/v1.metadata.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, serde_json::to_vec(metadata.json()).unwrap()).unwrap();
+    let discover = || wh.catalog.discover(&ns(), "t").unwrap();
+    // A pre-tombstone legacy lock suppresses rediscovery of an unregistered local table directory;
+    // once removed, the unregistered directory is discoverable again until dropped with a
+    // tombstone.
+    std::fs::create_dir_all(&entries).unwrap();
+    let legacy_lock = entries.join(".t.json.lock");
+    std::fs::write(&legacy_lock, b"").unwrap();
+    assert_eq!(discover(), None);
+    std::fs::remove_file(&legacy_lock).unwrap();
+    assert!(discover().is_some());
+
+    wh.catalog.register_table(&ns(), "t", &location).unwrap();
+    wh.catalog.drop_table(&ns(), "t", false).unwrap();
+    assert_eq!(locks(), 0);
+    assert!(tombstone.exists());
+    assert_eq!(discover(), None);
+
+    wh.catalog.register_table(&ns(), "t", &location).unwrap();
+    assert!(!tombstone.exists());
+    wh.catalog
+        .rename_table(&ns(), "t", &ns(), "renamed")
+        .unwrap();
+    assert!(tombstone.exists());
+    assert_eq!(discover(), None);
+    wh.catalog
+        .rename_table(&ns(), "renamed", &ns(), "t")
+        .unwrap();
+    assert!(!tombstone.exists());
+
+    std::fs::write(dir.path().join("ns/t/.v1.metadata.json.lock"), b"").unwrap();
+    wh.catalog.drop_table(&ns(), "t", true).unwrap();
+    assert!(!dir.path().join("ns/t").exists());
+    assert!(!tombstone.exists());
+    assert_eq!(locks(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3a_spellings_name_the_same_table() {
+    let canonical = StorageLocation::parse(&format!("s3://{BUCKET}/wh/ns/t")).unwrap();
+    for spelling in ["s3a", "s3n", "S3"] {
+        let other = StorageLocation::parse(&format!("{spelling}://{BUCKET}/wh/ns/t/")).unwrap();
+        assert_eq!(other, canonical);
+        assert!(other.is_remote());
+    }
+    let warehouse = StorageLocation::parse_s3_warehouse(&format!("s3a://{BUCKET}/wh")).unwrap();
+    assert!(canonical.is_child_of(&warehouse));
+    assert!(!warehouse.is_child_of(&warehouse));
+    let sibling = StorageLocation::parse(&format!("s3://{BUCKET}/wh2/ns/t")).unwrap();
+    assert!(!sibling.is_child_of(&warehouse));
+    assert!(StorageLocation::parse_s3_warehouse("https://example.com/wh").is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let local = StorageLocation::parse(dir.path().to_str().unwrap()).unwrap();
+    assert_eq!(StorageLocation::parse(&format!("{local}/")).unwrap(), local);
+    assert!(!local.is_remote() && local.as_str().starts_with("file://"));
+
+    with_s3(|state, wh| {
+        // Another engine registered its table under an s3a:// location.
+        let location = format!("s3a://{BUCKET}/wh/ns/ice");
+        let metadata = goose_iceberg_spec::TableMetadata::new(
+            2,
+            "11111111-1111-4111-8111-111111111111",
+            &location,
+            1_700_000_000_000,
+            &[goose_iceberg_spec::Field::new(1, "id", "long", true)],
+        )
+        .unwrap();
+        state.insert(
+            "wh/ns/ice/metadata/v1.metadata.json",
+            serde_json::to_vec(metadata.json()).unwrap(),
+        );
+        wh.catalog.register_table(&ns(), "ice", &location).unwrap();
+        for (id, target) in [(1, &location), (2, &location.replace("s3a:", "s3:"))] {
+            let staging = tempfile::tempdir().unwrap();
+            let staged_path = staging.path().join(format!("{id}.parquet"));
+            let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(id)]).unwrap();
+            let batch = RowVector::new(Arc::new(schema()), vec![column]).unwrap();
+            goose_io::write_parquet_file_with_field_ids(&staged_path, &schema(), &[1], &[batch], 8)
+                .unwrap();
+            let bound = wh.catalog.bind_write(&ns(), "ice", target, true).unwrap();
+            goose_io::IcebergTableWriter::commit_parquet_files_location_with_options(
+                target,
+                &schema(),
+                &[],
+                &[goose_io::iceberg::writer::IcebergStagedFile {
+                    bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
+                    staged_path,
+                    relative_name: format!("{id}.parquet"),
+                    partition_values: HashMap::new(),
+                    rows_written: 1,
+                    remote_uri: None,
+                    precomputed_stats: None,
+                }],
+                SinkWriteMode::Append,
+                &goose_ir::SinkOptions {
+                    iceberg_catalog: Some(Box::new(bound)),
+                    ..Default::default()
+                },
+                &wh.credentials,
+            )
+            .unwrap();
+        }
+        let table = wh.catalog.load_table(&ns(), "ice").unwrap().unwrap();
+        assert_eq!(table.metadata.snapshots().len(), 2);
+        state.insert("wh/ns/ice2/data.parquet", b"other".to_vec());
+        wh.catalog.drop_table(&ns(), "ice", true).unwrap();
+        assert_eq!(
+            state.keys_with_prefix("wh/ns/ice"),
+            ["wh/ns/ice2/data.parquet"]
+        );
+
+        // A purge refuses the warehouse itself in every spelling.
+        let mut root = metadata.json().clone();
+        root["location"] = format!("s3a://{BUCKET}/wh").into();
+        state.insert(
+            "wh/metadata/v1.metadata.json",
+            serde_json::to_vec(&root).unwrap(),
+        );
+        let pointer = serde_json::json!({
+            "format_version": 1,
+            "table_uuid": root["table-uuid"],
+            "metadata_version": 1,
+            "metadata_location": format!("s3://{BUCKET}/wh/metadata/v1.metadata.json"),
+        });
+        state.insert(
+            "wh/_catalog/tables/ns/root.json",
+            serde_json::to_vec(&pointer).unwrap(),
+        );
+        let before = state.keys_with_prefix("wh/");
+        let error = wh.catalog.drop_table(&ns(), "root", true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AccessDenied, "{error}");
+        assert_eq!(state.keys_with_prefix("wh/"), before);
+        let mut objects = state.objects.write().unwrap();
+        objects.remove("wh/metadata/v1.metadata.json");
+        objects.remove("wh/_catalog/tables/ns/root.json");
+        drop(objects);
+
+        // The first append to a location outside any catalog finds no layout to follow.
+        let plain = SinkConfig {
+            format: SinkFormat::Csv,
+            write_mode: SinkWriteMode::Append,
+            credentials: wh.credentials.clone(),
+            ..SinkConfig::new(PathBuf::from(format!("s3a://{BUCKET}/plain")))
+        };
+        for files in 1..3 {
+            wh.run(&plain, 1).unwrap();
+            assert_eq!(state.keys_with_prefix("plain/").len(), files);
+        }
+
+        // A generic pointer written with s3a:// binds, appends and overwrites as well.
+        let root = format!("s3a://{BUCKET}/wh/ns/t");
+        let pointer =
+            GenericTablePointer::with_generated_uuid("csv", &root, BTreeMap::new()).unwrap();
+        state.insert("wh/ns/t/part-00000.csv", b"id\n1\n".to_vec());
+        wh.catalog
+            .create_generic_table_with_origin(&ns(), "t", &pointer, &WriteOriginWire::Adhoc)
+            .unwrap();
+        wh.run(&wh.append(), 2).unwrap();
+        assert_eq!(state.keys_with_prefix("wh/ns/t/").len(), 2);
+        // Rows of another type do not reach the table.
+        let config = wh.append();
+        let run = goose_io::new_run_id();
+        let staged = write_part(&config, &run, 5);
+        let text = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
+        let error = commit_sink(&config, &text, vec![staged]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TypeMismatch, "{error}");
+        assert_eq!(state.keys_with_prefix("wh/ns/t/").len(), 2);
+        wh.run(&wh.overwrite(true), 3).unwrap();
+        assert!(state.keys_with_prefix("wh/ns/t/").is_empty());
+        assert_eq!(state.keys_with_prefix("wh/ns/t-v-").len(), 1);
+    })
+    .await;
+}

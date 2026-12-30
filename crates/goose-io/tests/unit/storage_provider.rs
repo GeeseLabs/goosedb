@@ -60,6 +60,52 @@ fn named_iceberg_workers_receive_only_the_table_prefix() {
     );
 }
 
+/// Workers overwriting a catalog-owned generic table write the next version beside the current
+/// one. Appends and tables placed outside the namespace directory stay scoped to their own path.
+#[test]
+fn generic_table_workers_receive_the_namespace_or_their_own_directory() {
+    let warehouse = "s3://fixture/lake";
+    let entry = |root: &str| goose_io::WireGrantEntry::new(root, Vec::new(), None);
+    let credentials = StorageCredentials::from_wire_entries(vec![entry("s3://fixture")]).unwrap();
+    let provider = IoStorageProvider::with_credentials(credentials);
+    for (mode, target, granted) in [
+        (
+            goose_ir::SinkWriteMode::Overwrite,
+            "s3://fixture/lake/sales/events",
+            "s3://fixture/lake/sales",
+        ),
+        (
+            goose_ir::SinkWriteMode::Append,
+            "s3://fixture/lake/sales/events",
+            "s3://fixture/lake/sales/events",
+        ),
+        (
+            goose_ir::SinkWriteMode::Overwrite,
+            "s3://fixture/lake/imported",
+            "s3://fixture/lake/imported",
+        ),
+        (
+            goose_ir::SinkWriteMode::Overwrite,
+            "s3://fixture/ext/events",
+            "s3://fixture/ext/events",
+        ),
+    ] {
+        let mut spec = SinkSpec::new(target, goose_ir::SinkFormat::Parquet, mode);
+        spec.options.cas_generic_catalog = Some(Box::new(goose_ir::CasGenericCatalogWrite {
+            warehouse: warehouse.into(),
+            namespace: vec!["sales".into()],
+            name: "events".into(),
+            base: None,
+            is_dml_write: false,
+        }));
+        assert_eq!(
+            provider.sink_credentials_wire(&spec).unwrap(),
+            [entry(granted)],
+            "{mode:?} {target}"
+        );
+    }
+}
+
 #[test]
 fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
     let policy = goose_io::LocationPolicy::confined(Vec::new());

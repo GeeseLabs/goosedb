@@ -151,6 +151,12 @@ impl S3CasCatalogAdapter {
         error: exn::Exn<IoError>,
     ) -> CommitOutcome<LoadedGenericTable> {
         if !pointer_attempted {
+            let error = if error.code == ErrorCode::CommitUnknown {
+                let detail = error.message.clone();
+                error.raise(IoError::internal(detail))
+            } else {
+                error
+            };
             return CommitOutcome::NotCommitted(error);
         }
         let conflict = error.code == ErrorCode::CasConflict;
@@ -199,6 +205,28 @@ impl S3CasCatalogAdapter {
             Some(_) if unique => CommitOutcome::Unknown(error),
             _ => CommitOutcome::Unknown(ensure_commit_unknown(error)),
         }
+    }
+
+    /// Points `current` at `location` and keeps everything else about the table.
+    pub(crate) fn repoint_generic_table_outcome(
+        &self,
+        current: &LoadedGenericTable,
+        location: &str,
+        origin: &WriteOriginWire,
+    ) -> CommitOutcome {
+        let next = GenericTablePointer {
+            location: location.to_owned(),
+            ..current.pointer.clone()
+        };
+        self.replace_generic_table_outcome(
+            current.ident.namespace.levels(),
+            &current.ident.name,
+            &current.etag,
+            &next,
+            true,
+            origin,
+        )
+        .map(drop)
     }
 
     pub fn drop_generic_table_with_origin(

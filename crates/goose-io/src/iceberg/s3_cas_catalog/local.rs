@@ -62,7 +62,7 @@ impl S3CasCatalogAdapter {
     /// Rejects any symlink on `raw_location` or its ancestors inside the local warehouse before
     /// destructive operations touch the resolved target. Non-symlink external paths return `Ok(())`
     /// so `check_warehouse_child` preserves its `InvalidSql` contract.
-    pub(super) fn check_no_local_symlinks(&self, raw_location: &str) -> exn::Result<(), IoError> {
+    pub(crate) fn check_no_local_symlinks(&self, raw_location: &str) -> exn::Result<(), IoError> {
         if crate::is_remote_uri(raw_location) {
             return Ok(());
         }
