@@ -19,6 +19,7 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_ir::WindowExpr;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::OrderKey;
 
@@ -94,6 +95,23 @@ pub fn order_satisfies(
     true
 }
 
+/// Each window stage can reorder its input. Only a common, unpartitioned
+/// sort survives all stages of a complete single-stream window.
+pub(super) fn window_order(
+    exprs: &[WindowExpr],
+    partial: bool,
+    single: bool,
+) -> Option<&[SortExpr]> {
+    let first = exprs.first()?;
+    (!partial
+        && single
+        && !first.order_by.is_empty()
+        && exprs
+            .iter()
+            .all(|w| w.partition_by.is_empty() && w.order_by == first.order_by))
+    .then_some(&first.order_by)
+}
+
 impl PhysicalPlan {
     /// Order delivered by each executing stream. A sorted stream may expose no
     /// direct keys (e.g. ORDER BY a+b or a projection dropping its sort key).
@@ -116,15 +134,16 @@ impl PhysicalPlan {
             }
             Self::Filter { input, .. } | Self::Limit { input, .. } => input.delivered_ordering(),
             Self::Window {
+                input,
                 window_exprs,
-                partial: false,
-                schema,
+                partial,
                 ..
-            } if !window_exprs.is_empty()
-                && window_exprs[0].partition_by.is_empty()
-                && !window_exprs[0].order_by.is_empty() =>
-            {
-                Some(OrderKey::prefix(&window_exprs[0].order_by, schema))
+            } => {
+                // `delivered_ordering` describes each executing stream (like `Sort`/`TopN`),
+                // so local single-worker pipelines keep `ordered = true` over unpartitioned
+                // windows while `derive_delivered` gates global order on `Single` layout.
+                let keys = window_order(window_exprs, *partial, true)?;
+                Some(OrderKey::prefix(keys, &input.schema_ref()))
             }
             Self::HashJoin { .. } => self.merge_join_delivered_ordering(),
             // Receiving an exchange can interleave sorted producers.

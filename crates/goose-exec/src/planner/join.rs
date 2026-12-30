@@ -114,9 +114,9 @@ impl PhysicalPlanner<'_> {
         let probe_w = engine.optimize_any_winner(left, scope, cte_env, workers <= 1)?;
         let mut probe = (*probe_w.plan).clone();
         let probe_cost = probe_w.cost;
+        let probe_schema = probe.schema_ref();
         let build_schema = right.schema_ref();
-        let (keys, has_wide_float_key) =
-            coerce_join_keys(on, &probe.schema_ref(), &build_schema, None)?;
+        let (keys, has_wide_float_key) = coerce_join_keys(on, &probe_schema, &build_schema, None)?;
         let unique_build = || {
             let slots = keys
                 .iter()
@@ -165,7 +165,15 @@ impl PhysicalPlanner<'_> {
                     workers,
                     mem_limit,
                 )
-            } else if keys.is_empty() || has_wide_float_key {
+            } else if keys.is_empty()
+                || has_wide_float_key
+                || !keys.iter().all(|(l, r)| {
+                    l.data_type(&probe_schema)
+                        .ok()
+                        .zip(r.data_type(&build_schema).ok())
+                        .is_some_and(|(lt, rt)| properties::hash_types_compatible(&lt, &rt))
+                })
+            {
                 probe = wrap_single_exchange(probe, workers);
                 build = wrap_single_exchange(build, workers);
                 let single_net = CostProfile::scale_milli(

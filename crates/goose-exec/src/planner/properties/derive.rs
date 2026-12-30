@@ -332,6 +332,7 @@ fn derive_delivered_core(
             }
         }
         P::Window {
+            input,
             window_exprs,
             partial,
             ..
@@ -340,23 +341,13 @@ fn derive_delivered_core(
                 .first()
                 .cloned()
                 .unwrap_or_else(|| DeliveredProps::any(workers));
-            // WindowExec hash-groups non-empty PARTITION BY keys rather than globally sorting
-            // across partitions; only unpartitioned, non-partial single-stream windows deliver
-            // global order matching `order_by`.
-            let order = if !*partial
-                && (workers == 1 || matches!(child.dist, DeliveredDist::Single))
-                && !window_exprs.is_empty()
-                && window_exprs[0].partition_by.is_empty()
-                && !window_exprs[0].order_by.is_empty()
-            {
-                window_exprs[0]
-                    .order_by
-                    .iter()
-                    .map(|e| OrderKeyProp::from_sort_expr(e, &schema))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let single = workers == 1 || matches!(child.dist, DeliveredDist::Single);
+            let input_schema = input.schema_ref();
+            let order = super::ordering::window_order(window_exprs, *partial, single)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| OrderKeyProp::from_sort_expr(e, &input_schema))
+                .collect();
             DeliveredProps {
                 workers,
                 dist: child.dist,
@@ -493,6 +484,24 @@ fn derive_delivered_core(
                             workers: rw,
                         },
                     ) if lw == rw && l_keys.len() == r_keys.len() => {
+                        let ls = left.schema_ref();
+                        let rs = right.schema_ref();
+                        let aligned = l_keys.iter().zip(r_keys).all(|(lc, rc)| {
+                            on.iter().any(|(le, re)| {
+                                lc.contains(&PropKey::from_expr(le, &ls))
+                                    && rc.contains(&PropKey::from_expr(re, &rs))
+                                    && matches!((le.data_type(&ls), re.data_type(&rs)),
+                                        (Ok(lt), Ok(rt)) if hash_types_compatible(&lt, &rt))
+                            })
+                        });
+                        if !aligned {
+                            return DeliveredProps {
+                                workers,
+                                dist: DeliveredDist::Any,
+                                order: Vec::new(),
+                                local_only,
+                            };
+                        }
                         let merged = l_keys
                             .iter()
                             .zip(r_keys)

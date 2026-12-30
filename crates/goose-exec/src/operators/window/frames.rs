@@ -93,6 +93,49 @@ impl Column {
             value_memory: MemoryReservation::new(pool, "WindowExecValues"),
         }
     }
+
+    fn uses_values_output(dt: &DataType, expr: &WindowExpr) -> bool {
+        match dt {
+            DataType::Null => false,
+            _ if expr.func.is_offset() && expr.args.len() == 3 => true,
+            _ if expr.func.is_value() || matches!(expr.func, WindowFunc::Min | WindowFunc::Max) => {
+                false
+            }
+            DataType::Boolean
+            | DataType::Int64
+            | DataType::UInt64
+            | DataType::Float64
+            | DataType::Decimal(_, _) => false,
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when evaluating `w` may grow a `MemoryReservation` (via
+    /// dynamic `Output::Values` or per-partition frame scratch). When every
+    /// window expression returns `false`, `execute_charged` can release raw
+    /// input batches before hash/scatter without risking a lost-input retry.
+    pub(super) fn may_grow_memory(dt: &DataType, w: &PreparedWindow) -> bool {
+        if Self::uses_values_output(dt, w.expr) {
+            return true;
+        }
+        let func = w.expr.func;
+        if func.is_rank() {
+            return false;
+        }
+        if func.is_value() || func.is_offset() {
+            return w.expr.ignore_nulls;
+        }
+        if func == WindowFunc::Count {
+            return false;
+        }
+        if matches!(func, WindowFunc::Sum | WindowFunc::Avg) {
+            return w
+                .aggregate
+                .as_ref()
+                .is_none_or(|spec| !(spec.input_type.is_numeric() && !spec.input_type.is_float()));
+        }
+        true
+    }
     fn ensure_valid_bitmap(&mut self) -> &mut MutableBitmap {
         let len = self.len;
         let capacity = self.capacity.max(len);
@@ -292,6 +335,27 @@ struct FloatWindow {
 }
 
 impl FloatWindow {
+    // Precharge stack growth for the in-memory path. Spill has its own
+    // retention budget and can restart a frame instead.
+    fn reserve(
+        &mut self,
+        push: bool,
+        memory: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        let (stack, needed) = if push {
+            let len = self.back.len();
+            (&mut self.back, len + 1)
+        } else {
+            (&mut self.front, self.back.len())
+        };
+        if needed > stack.capacity() && (push || stack.is_empty()) {
+            let target = needed.max(stack.capacity().saturating_mul(2));
+            memory.try_grow((target - stack.capacity()).saturating_mul(size_of::<f64>()))?;
+            stack.reserve_exact(target - stack.len());
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, value: f64) {
         self.back_sum += value;
         if !self.unretained {
@@ -502,6 +566,11 @@ impl FrameBounds {
             }
             Some(WindowFrame::Range { start, end }) => (start, end),
         };
+        if row == base {
+            for offset in [lo.offset(), hi.offset()].into_iter().flatten() {
+                offset.validate().map_err(ExecError::from)?;
+            }
+        }
         if row != peer.start {
             return Ok(self.interval());
         }
@@ -578,30 +647,48 @@ pub fn compare_float_difference(a: f64, b: f64, n: u128, scale: i8) -> Ordering 
     compare_float_sum([a, -b, 0.0], n, scale)
 }
 
-/// Compare a - b with a finite offset without rounding a +/- offset. Infinite
+/// Compare a - b with an offset without rounding a +/- offset. Infinite
 /// and NaN keys only match their own peers.
 fn compare_float_offset(a: f64, b: f64, offset: f64) -> Ordering {
     if !a.is_finite() || !b.is_finite() {
         return OrderedF64(a).cmp(&OrderedF64(b));
     }
+    // Direct callers can bypass frame validation. A finite difference
+    // stays between the infinities even if subtracting in f64 would overflow.
+    if !offset.is_finite() {
+        return OrderedF64(0.0).cmp(&OrderedF64(offset));
+    }
     compare_float_sum([a, -b, -offset], 0, 0)
 }
 
-/// Compare the exact sum of finite doubles with n / 10^scale in integer units of
-/// 2^-1074 / 10^scale. Three doubles scaled by at most 10^38 need at most
-/// 1024 + 2 + 1074 + 127 bits. Signed accumulators leave room to add four terms
-/// before carrying.
+/// Scale the coarser side of the comparison in units of 2^-1074. Even at
+/// the extremes of i8, three doubles need at most 1024 + 1074 + 426 + 2 bits.
 fn compare_float_sum(terms: [f64; 3], n: u128, scale: i8) -> Ordering {
-    let mut limbs = [0i128; 35];
-    let mut add = |mantissa: u128, shift: usize, factor: u128, sign: i128| {
-        // The shifted 53-bit mantissa fits in u128. Keep both halves of the product.
-        let (lo, hi) = (mantissa << (shift % 64)).carrying_mul(factor, 0);
-        let words = [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64];
-        for (limb, word) in limbs[shift / 64..].iter_mut().zip(words) {
-            *limb += sign * i128::from(word);
+    let mut limbs = [0i128; 40];
+    let mut add = |value: u128, shift: usize, mut power: u8, sign: i128| {
+        // A 128-bit coefficient times 10^128 fits in nine words.
+        let mut words = [0u64; 9];
+        words[0] = value as u64;
+        words[1] = (value >> 64) as u64;
+        let mut len = if words[1] == 0 { 1 } else { 2 };
+        while power > 0 {
+            let digits = power.min(19);
+            let factor = 10u64.pow(u32::from(digits));
+            let mut carry = 0;
+            for word in &mut words[..len] {
+                (*word, carry) = word.carrying_mul(factor, carry);
+            }
+            words[len] = carry;
+            len += 1;
+            power -= digits;
+        }
+        for (i, &word) in words[..len].iter().enumerate() {
+            let bits = u128::from(word) << (shift % 64);
+            let pos = shift / 64 + i;
+            limbs[pos] += sign * i128::from(bits as u64);
+            limbs[pos + 1] += sign * (bits >> 64) as i128;
         }
     };
-    let factor = 10u128.pow(scale as u32);
     for value in terms {
         let bits = value.abs().to_bits();
         let exponent = (bits >> 52) as usize;
@@ -613,9 +700,14 @@ fn compare_float_sum(terms: [f64; 3], n: u128, scale: i8) -> Ordering {
             fraction | (1 << 52)
         };
         let sign = if value.is_sign_negative() { -1 } else { 1 };
-        add(mantissa.into(), exponent.saturating_sub(1), factor, sign);
+        add(
+            mantissa.into(),
+            exponent.saturating_sub(1),
+            scale.max(0) as u8,
+            sign,
+        );
     }
-    add(1, 1074, n, -1);
+    add(n, 1074, scale.min(0).unsigned_abs(), -1);
 
     let mut carry = 0;
     let mut remainder = 0u64;
@@ -669,7 +761,11 @@ pub fn compare_offset(
         let cur = temporal_micros(current).expect("temporal ORDER BY key");
         let cand = temporal_micros(candidate).expect("same temporal ORDER BY type");
         let shifted = if months != 0 {
-            let signed_months = if subtract { -months } else { months };
+            let signed_months = if subtract {
+                months.saturating_neg()
+            } else {
+                months
+            };
             match goose_function::temporal::date_add(
                 goose_ir::types::TemporalUnit::Month,
                 signed_months,
@@ -677,7 +773,7 @@ pub fn compare_offset(
             ) {
                 Ok(v) => v,
                 Err(_) => {
-                    return if subtract {
+                    return if signed_months < 0 {
                         Ordering::Greater
                     } else {
                         Ordering::Less
@@ -719,11 +815,19 @@ pub fn compare_offset(
     } else {
         match offset {
             RangeOffset::Exact(n, s) => {
-                let factor = 10u128.pow(u32::from(scale.abs_diff(s)));
+                let scaled = |v: u128, other: u128| {
+                    if v == 0 {
+                        return 0.cmp(&other);
+                    }
+                    10u128
+                        .checked_pow(u32::from(scale.abs_diff(s)))
+                        .and_then(|factor| v.checked_mul(factor))
+                        .map_or(Ordering::Greater, |x| x.cmp(&other))
+                };
                 if scale < s {
-                    distance.saturating_mul(factor).cmp(&(n as u128))
+                    scaled(distance, n as u128)
                 } else {
-                    distance.cmp(&(n as u128).saturating_mul(factor))
+                    scaled(n as u128, distance).reverse()
                 }
             }
             RangeOffset::Float(f) => compare_float_difference(f.0, 0.0, distance, scale).reverse(),
@@ -802,6 +906,7 @@ pub fn compute(
         }
         return Ok(());
     }
+    let mut scratch = MemoryReservation::new(out.value_memory.pool().cloned(), "WindowFrame");
     let mut bounds = FrameBounds::default();
     let mut frame = |i, peer: &std::ops::Range<usize>| {
         bounds.get(w.expr, i, peer, &(0..rows.len()), |_, at| {
@@ -833,9 +938,9 @@ pub fn compute(
             }
         };
         if w.expr.ignore_nulls {
-            let non_nulls: Vec<usize> = (0..rows.len())
-                .filter(|&j| !values.is_null(rows[j] as usize))
-                .collect();
+            scratch.try_grow(rows.len().saturating_mul(size_of::<usize>()))?;
+            let mut non_nulls = Vec::with_capacity(rows.len());
+            non_nulls.extend((0..rows.len()).filter(|&j| !values.is_null(rows[j] as usize)));
             let mut nn_lo = 0usize;
             let mut nn_hi = 0usize;
             let mut prev_a = 0usize;
@@ -919,7 +1024,12 @@ pub fn compute(
     let mut extremum_tree: Option<ExtremumSegmentTree> = None;
     let mut float_tree: Option<SlidingSegmentTree> = None;
     let mut seg_tree: Option<SlidingSegmentTree> = None;
-    let mut tree_memory = MemoryReservation::new(out.value_memory.pool().cloned(), "WindowMoments");
+    let tree_bytes = |width| {
+        rows.len()
+            .next_power_of_two()
+            .saturating_mul(2)
+            .saturating_mul(width)
+    };
     let mut seg_tree_tried = false;
     let compare_extremum = matches!(func, WindowFunc::Min | WindowFunc::Max).then(|| {
         crate::operators::ordering::column_comparator(
@@ -941,6 +1051,8 @@ pub fn compute(
                 let winner = if let Some(tree) = &extremum_tree {
                     tree.query(a, b, compare)
                 } else if regressed && rows.len() >= 64 {
+                    extremum = Default::default();
+                    scratch.try_resize(tree_bytes(size_of::<Option<u32>>()))?;
                     let tree = ExtremumSegmentTree::build(rows, valid, compare);
                     let w_row = tree.query(a, b, compare);
                     extremum_tree = Some(tree);
@@ -964,6 +1076,11 @@ pub fn compute(
                         {
                             extremum.pop_back();
                         }
+                        if extremum.len() == extremum.capacity() {
+                            let extra = extremum.len().max(1);
+                            scratch.try_grow(extra.saturating_mul(size_of::<usize>()))?;
+                            extremum.reserve_exact(extra);
+                        }
                         extremum.push_back(j);
                     }
                     extremum.front().map(|&p| rows[p])
@@ -984,26 +1101,37 @@ pub fn compute(
                     && regressed
                     && rows.len() >= 64
                     && let Some(vals_ref) = vals
-                    && let Some(tree) =
-                        SlidingSegmentTree::try_new(spec, vals_ref, rows, w.selected.as_ref())
                 {
+                    acc.reset_float();
+                    // Each float sum node holds a count and a sum.
+                    scratch.try_resize(tree_bytes(size_of::<(u64, f64)>()))?;
+                    let tree =
+                        SlidingSegmentTree::try_new(spec, vals_ref, rows, w.selected.as_ref())
+                            .ok_or_else(|| ExecError::internal("Invalid float window input"))?;
                     out.scalar(tree.query_scalar(a, b, spec)?)?;
                     float_tree = Some(tree);
                 } else {
                     if regressed {
                         acc = SlidingNumericAcc::default();
+                        scratch.try_resize(0)?;
                         start = a;
                         end = a;
                     }
                     for &r in &rows[start..a.min(end)] {
                         let r = r as usize;
                         if valid(r) {
+                            if is_float_sum_avg {
+                                acc.float.reserve(false, &mut scratch)?;
+                            }
                             acc.add_flat(func, vals, r, -1);
                         }
                     }
                     for &r in &rows[end.max(a)..b] {
                         let r = r as usize;
                         if valid(r) {
+                            if is_float_sum_avg {
+                                acc.float.reserve(true, &mut scratch)?;
+                            }
                             acc.add_flat(func, vals, r, 1);
                         }
                     }
@@ -1015,11 +1143,7 @@ pub fn compute(
                     seg_tree_tried = true;
                     if let Some(vals_ref) = vals {
                         if spec.func.uses_moments() {
-                            tree_memory.try_grow(
-                                rows.len()
-                                    .next_power_of_two()
-                                    .saturating_mul(2 * size_of::<MomentsNode>()),
-                            )?;
+                            scratch.try_grow(tree_bytes(size_of::<MomentsNode>()))?;
                         }
                         seg_tree =
                             SlidingSegmentTree::try_new(spec, vals_ref, rows, w.selected.as_ref());
@@ -1079,8 +1203,15 @@ fn offset_values(
     out: &mut Column,
 ) -> exn::Result<(), ExecError> {
     let source = w.values.as_ref().unwrap();
+    let mut scratch = MemoryReservation::new(out.value_memory.pool().cloned(), "WindowOffsets");
     let (non_nulls, prefix_non_null) = if w.expr.ignore_nulls {
-        let mut nn = Vec::new();
+        scratch.try_grow(
+            rows.len()
+                .saturating_mul(2)
+                .saturating_add(1)
+                .saturating_mul(size_of::<usize>()),
+        )?;
+        let mut nn = Vec::with_capacity(rows.len());
         let mut prefix = Vec::with_capacity(rows.len() + 1);
         prefix.push(0usize);
         for (i, &r) in rows.iter().enumerate() {

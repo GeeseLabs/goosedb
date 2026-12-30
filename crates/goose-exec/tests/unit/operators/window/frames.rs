@@ -59,6 +59,34 @@ fn numeric_range_compares_extreme_keys_without_wrapping() {
 }
 
 #[test]
+fn range_scaling_handles_the_full_scale_and_month_domains() {
+    use goose_ir::ScalarValue::*;
+    for scale in [i8::MIN, -1, 0, 39, i8::MAX] {
+        let x = Decimal128(1, 38, scale);
+        let zero = Decimal128(0, 38, scale);
+        let expected = 0.cmp(&scale);
+        assert_eq!(
+            compare_offset(&x, &zero, RangeOffset::Exact(1, 0), false),
+            expected
+        );
+        assert_eq!(
+            compare_offset(&x, &zero, RangeOffset::Float(OrderedF64(1.0)), false),
+            expected
+        );
+        assert_eq!(
+            compare_float_difference(1.0, 0.0, 1, scale),
+            expected.reverse()
+        );
+        assert!(compare_float_difference(f64::MAX, -f64::MAX, u128::MAX, scale).is_gt());
+        assert!(compare_offset(&x, &zero, RangeOffset::Exact(0, i8::MIN), false).is_gt());
+    }
+    for months in [i64::from(i32::MIN), i64::MIN] {
+        let offset = RangeOffset::Interval { months, micros: 0 };
+        assert!(compare_offset(&Date32(0), &Date32(0), offset, true).is_lt());
+    }
+}
+
+#[test]
 fn numeric_range_preserves_binary_extremes_and_cancellation() {
     let tiny = f64::from_bits(1);
     assert!(compare_float_difference(tiny, 0.0, 0, 38).is_gt());
@@ -68,6 +96,51 @@ fn numeric_range_preserves_binary_extremes_and_cancellation() {
     assert!(compare_float_difference(f64::MAX, -f64::MAX, u128::MAX, 38).is_gt());
     assert!(compare_float_difference(f64::MAX, f64::MAX, 1, 38).is_lt());
     assert!(compare_float_difference(f64::INFINITY, 0.0, u128::MAX, 0).is_gt());
+}
+
+#[test]
+fn execution_validates_raw_float_range_offsets() {
+    use goose_exec::test_utils::operators::window::execute_batches;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::SortExpr;
+    use goose_ir::col;
+    let input = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
+    let output = input.merge(&Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let keys = Vector::Flat(FlatVector::Float64 {
+        values: vec![-1.5e308, 1.5e308].into(),
+        nulls: None,
+    });
+    let batches = [RowVector::new(Arc::new(input.clone()), vec![keys]).unwrap()];
+    let run = |offset| {
+        let expr = WindowExpr {
+            func: WindowFunc::Count,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(col("x"), true, false)],
+            frame: Some(WindowFrame::Range {
+                start: Bound::Preceding(RangeOffset::Float(OrderedF64(offset))),
+                end: Bound::CurrentRow,
+            }),
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+        };
+        execute_batches(
+            &batches,
+            &input,
+            &[expr],
+            None,
+            &output,
+            &Default::default(),
+        )
+    };
+    for invalid in [f64::NAN, -1.0, f64::NEG_INFINITY, f64::INFINITY] {
+        assert_eq!(
+            run(invalid).unwrap_err().code,
+            goose_ir::ErrorCode::InvalidSql
+        );
+    }
 }
 
 #[test]
@@ -99,6 +172,12 @@ fn float_range_offsets_compare_exact_distances() {
             Ordering::Greater,
         ),
         (Float64(-1e308), Float64(1e308), 1e308, Ordering::Greater),
+        (
+            Float64(-1.5e308),
+            Float64(1.5e308),
+            f64::INFINITY,
+            Ordering::Less,
+        ),
         (
             Float64(f64::NEG_INFINITY),
             Float64(-1e308),

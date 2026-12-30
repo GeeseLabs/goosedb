@@ -26,7 +26,6 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::FrameBound;
 use goose_ir::ScalarValue;
@@ -286,10 +285,6 @@ pub(super) struct WindowOutput {
     pub(super) batches: Vec<RowVector>,
     pub(super) pre_filter_rows: u64,
     pub(super) pre_filter_batches: u64,
-}
-
-fn uses_values_output(dt: &goose_ir::DataType, expr: &WindowExpr) -> bool {
-    !matches!(dt, DataType::Null) && expr.func.is_offset() && expr.args.len() == 3
 }
 
 fn apply_post_filter(
@@ -565,6 +560,8 @@ fn execute_charged(
     if !deferred {
         prefiltered = None;
         dense = None;
+        // A frame reservation can fail after expression preparation. Retain
+        // the original batches until success whenever the caller may retry.
         if drop_input_early && !input_batches.is_empty() {
             input_batches.clear();
             input_batches.shrink_to_fit();
@@ -998,18 +995,17 @@ fn execute_charged(
         )));
     }
     // Once all input and prepared expression vectors are charged and no window column
-    // allocates dynamically sized output buffers, no further MemoryLimitExceeded
+    // can grow dynamic output or frame scratch reservations, no further MemoryLimitExceeded
     // can occur — drop the caller's raw input batches before allocating hash/scatter/output.
-    let has_values_output = fields
+    let may_grow_memory = fields
         .iter()
         .zip(&prepared)
-        .any(|(f, w)| uses_values_output(&f.data_type, w.expr));
-    if !deferred && !dropped_input && !has_values_output && !input_batches.is_empty() {
+        .any(|(f, w)| frames::Column::may_grow_memory(&f.data_type, w));
+    if !deferred && !dropped_input && !may_grow_memory && !input_batches.is_empty() {
         input_batches.clear();
         input_batches.shrink_to_fit();
         reservation.shrink(input_bytes.min(reservation.bytes()));
     }
-
     let nshards = if keys.is_empty() {
         1
     } else {

@@ -191,6 +191,77 @@ fn outer_aggregate_rejects_float_group_key_on_unique_inner_join_and_handles_deci
 }
 
 #[test]
+fn scalar_fusion_requires_plain_aggregates_and_repeatable_inputs() {
+    let random = || goose_ir::scalar_fn(goose_ir::ScalarFunc::Random, vec![]);
+    for case in [
+        "plain", "ignore", "order", "limit", "argument", "project", "truncate",
+    ] {
+        let branch = |name| {
+            let x = bind("x", DataType::Float64, false);
+            let schema = Schema::new(vec![x.clone()]);
+            let values = LogicalPlan::Values {
+                schema: schema.clone(),
+                rows: vec![
+                    vec![ScalarValue::Float64(1.0)],
+                    vec![ScalarValue::Float64(2.0)],
+                ],
+            };
+            let input = match case {
+                "project" => LogicalPlan::Project {
+                    input: Box::new(values),
+                    exprs: vec![random()],
+                    schema,
+                },
+                "truncate" => LogicalPlan::Limit {
+                    input: Box::new(values),
+                    skip: 0,
+                    fetch: Some(1),
+                },
+                _ => values,
+            };
+            let mut agg = sum(if case == "argument" {
+                random()
+            } else {
+                col_ref(&x)
+            });
+            let Expr::Aggregate {
+                ignore_nulls,
+                order_by,
+                limit,
+                ..
+            } = &mut agg
+            else {
+                unreachable!()
+            };
+            match case {
+                "ignore" => *ignore_nulls = true,
+                "order" => order_by.push(goose_ir::SortExpr::new(col_ref(&x), true, false)),
+                "limit" => *limit = Some(1),
+                _ => {}
+            }
+            LogicalPlan::Aggregate {
+                input: Box::new(input),
+                default_groups: vec![],
+                group_exprs: vec![],
+                grouping_sets: vec![],
+                aggr_exprs: vec![agg],
+                schema: Schema::new(vec![bind(name, DataType::Float64, true)]),
+            }
+        };
+        let (left, right) = (branch("a"), branch("b"));
+        let plan = LogicalPlan::Join {
+            schema: left.schema().merge(&right.schema()),
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: JoinKind::Regular(JoinType::Cross),
+            condition: None,
+        };
+        let (_, changed) = MergeSameTableAggregates.optimize(plan).unwrap();
+        assert_eq!(changed, case == "plain", "{case}");
+    }
+}
+
+#[test]
 fn merge_same_table_aggregates_rejects_duplicate_output_column_names_and_fuses_single_joins() {
     let x1 = bind("x", DataType::Int64, false);
     let s1 = Schema::new(vec![x1.clone()]);

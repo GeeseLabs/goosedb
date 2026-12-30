@@ -1600,6 +1600,95 @@ fn cte_coordinate_search_shares_broadcast_through_project_and_guards_non_broadca
 }
 
 #[test]
+fn asof_mixed_numeric_keys_preserve_total_order_without_incompatible_exchanges() {
+    use goose_ir::AsofMatchOp::GtEq;
+    use goose_ir::AsofMatchOp::LtEq;
+    use goose_ir::ScalarValue::Decimal128;
+    use goose_ir::ScalarValue::Float32;
+    use goose_ir::ScalarValue::Float64;
+
+    let catalog = HashMap::new();
+    let side = |name, key: ScalarValue, times: Vec<ScalarValue>| LogicalPlan::Values {
+        schema: Schema::new(vec![
+            bound_field(name, key.data_type()).0,
+            bound_field(&format!("{name}_time"), times[0].data_type()).0,
+        ]),
+        rows: times.into_iter().map(|t| vec![key.clone(), t]).collect(),
+    };
+    for float in [Float32(1.0), Float64(1.0)] {
+        let time = |f: f64| {
+            if matches!(float, Float32(_)) {
+                Float32(f as f32)
+            } else {
+                Float64(f)
+            }
+        };
+        let left = side(
+            "l",
+            Decimal128(10, 4, 1),
+            vec![time(1.0), time(2.0), time(f64::NAN)],
+        );
+        let right = side("r", float.clone(), vec![time(1.0), time(f64::NAN)]);
+        let (ls, rs) = (left.schema(), right.schema());
+        for op in [GtEq, LtEq] {
+            let logical = LogicalPlan::Join {
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+                kind: goose_ir::JoinKind::asof(
+                    goose_ir::AsofJoinType::Left,
+                    col_ref(ls.field(1)),
+                    col_ref(rs.field(1)),
+                    op,
+                ),
+                condition: Some(binary(
+                    col_ref(ls.field(0)),
+                    BinaryOp::Eq,
+                    col_ref(rs.field(0)),
+                )),
+                schema: ls.merge(&rs),
+            };
+            for workers in [1, 4] {
+                let mut cfg = ExecutionConfig {
+                    broadcast_threshold_bytes: 0,
+                    ..ExecutionConfig::default()
+                };
+                if workers > 1 {
+                    cfg = cfg.with_execution_mode(ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    });
+                }
+                let plan = PhysicalPlanner::new(&cfg, &catalog)
+                    .plan_for_workers(&logical, workers)
+                    .unwrap();
+                plan.verify_for_workers(workers).unwrap();
+                let rows = collect_rows(&Coordinator::execute(&plan, &cfg, &catalog).unwrap().0);
+                assert_eq!(rows.len(), 3);
+                for row in rows {
+                    let is_nan = matches!(row[1], Float32(f) if f.is_nan())
+                        || matches!(row[1], Float64(f) if f.is_nan());
+                    if is_nan {
+                        assert!(
+                            matches!(row[3], Float32(f) if f.is_nan())
+                                || matches!(row[3], Float64(f) if f.is_nan()),
+                            "op={op:?} workers={workers} row={row:?}"
+                        );
+                    } else if row[1] == time(1.0) || (op == GtEq && row[1] == time(2.0)) {
+                        assert_eq!(row[3], time(1.0), "op={op:?} workers={workers} row={row:?}");
+                    } else {
+                        // Under SQL total order (`2.0 <= NaN`), `LtEq` matches `NaN`.
+                        assert!(
+                            matches!(row[3], Float32(f) if f.is_nan())
+                                || matches!(row[3], Float64(f) if f.is_nan()),
+                            "op={op:?} workers={workers} row={row:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn asof_cte_isolation_keeps_sibling_cte_and_outer_query_distributed() {
     // `quotes` has duplicate (sym, ts) ties so ASOF build is non-unique and requires
     // `OrderedProducer`. `trades` is a sibling CTE used in a regular distributed join.
