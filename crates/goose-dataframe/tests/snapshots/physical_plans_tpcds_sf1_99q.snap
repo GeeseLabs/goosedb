@@ -15928,13 +15928,13 @@ FROM
 HashAggExec (Single): keys=[], aggs=[COUNT(__fused_arg_0), COUNT(__fused_arg_1), COUNT(__fused_arg_2), COUNT(__fused_arg_3), COUNT(__fused_arg_4), COUNT(__fused_arg_5), COUNT(__fused_arg_6), COUNT(__fused_arg_7)]
 └─ ProjectExec
    └─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(0+2), build=right
-      ├─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-      │  ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(2+0), build=right
+      ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+      │  ├─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+0), build=right
       │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
-      │  │  └─ ProjectExec
-      │  │     └─ FilterExec
-      │  │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
-      │  └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+      │  │  └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+      │  └─ ProjectExec
+      │     └─ FilterExec
+      │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), (hd_vehicle_count <= 6), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
       └─ FilterExec
          └─ MorselScanExec: time_dim projection=[t_time_sk, t_hour, t_minute], filters=[(t_hour >= 8), (t_hour <= 12), ((((((((t_hour = 9) AND (t_minute < 30)) OR ((t_hour = 10) AND (t_minute >= 30))) OR ((t_hour = 10) AND (t_minute < 30))) OR ((t_hour = 11) AND (t_minute >= 30))) OR ((t_hour = 11) AND (t_minute < 30))) OR ((t_hour = 12) AND (t_minute < 30))) OR ((t_minute >= 30) AND (t_hour IN (8, 9))))]
 ---- physical plan, workers=4
@@ -15943,17 +15943,16 @@ HashAggExec (Final): keys=[], aggs=[COUNT(__fused_arg_0), COUNT(__fused_arg_1), 
    └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__fused_arg_0), COUNT(__fused_arg_1), COUNT(__fused_arg_2), COUNT(__fused_arg_3), COUNT(__fused_arg_4), COUNT(__fused_arg_5), COUNT(__fused_arg_6), COUNT(__fused_arg_7)]
       └─ ProjectExec
          └─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(0+2), build=right
-            ├─ ShuffleExchangeExec: Hash([ss_sold_time_sk], 4)
-            │  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-            │     ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(2+0), build=right
-            │     │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
-            │     │  └─ ShuffleExchangeExec: Broadcast
-            │     │     └─ ProjectExec
-            │     │        └─ FilterExec
-            │     │           └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
-            │     └─ ShuffleExchangeExec: Broadcast
-            │        └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
-            └─ ShuffleExchangeExec: Hash([t_time_sk], 4)
+            ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+            │  ├─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+0), build=right
+            │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
+            │  │  └─ ShuffleExchangeExec: Broadcast
+            │  │     └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+            │  └─ ShuffleExchangeExec: Broadcast
+            │     └─ ProjectExec
+            │        └─ FilterExec
+            │           └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), (hd_vehicle_count <= 6), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
+            └─ ShuffleExchangeExec: Broadcast
                └─ FilterExec
                   └─ MorselScanExec: time_dim projection=[t_time_sk, t_hour, t_minute], filters=[(t_hour >= 8), (t_hour <= 12), ((((((((t_hour = 9) AND (t_minute < 30)) OR ((t_hour = 10) AND (t_minute >= 30))) OR ((t_hour = 10) AND (t_minute < 30))) OR ((t_hour = 11) AND (t_minute >= 30))) OR ((t_hour = 11) AND (t_minute < 30))) OR ((t_hour = 12) AND (t_minute < 30))) OR ((t_minute >= 30) AND (t_hour IN (8, 9))))]
 ---- physical plan, workers=16
@@ -15963,15 +15962,15 @@ HashAggExec (Final): keys=[], aggs=[COUNT(__fused_arg_0), COUNT(__fused_arg_1), 
       └─ ProjectExec
          └─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(0+2), build=right
             ├─ ShuffleExchangeExec: Hash([ss_sold_time_sk], 16)
-            │  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-            │     ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(2+0), build=right
+            │  └─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+            │     ├─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+0), build=right
             │     │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
             │     │  └─ ShuffleExchangeExec: Broadcast
-            │     │     └─ ProjectExec
-            │     │        └─ FilterExec
-            │     │           └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
+            │     │     └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
             │     └─ ShuffleExchangeExec: Broadcast
-            │        └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+            │        └─ ProjectExec
+            │           └─ FilterExec
+            │              └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[(hd_dep_count >= 0), (hd_dep_count <= 4), (hd_vehicle_count <= 6), ((((hd_dep_count = 0) AND (CAST(hd_vehicle_count AS Int64) <= 2)) OR ((hd_dep_count = 2) AND (CAST(hd_vehicle_count AS Int64) <= 4))) OR ((hd_dep_count = 4) AND (CAST(hd_vehicle_count AS Int64) <= 6)))]
             └─ ShuffleExchangeExec: Hash([t_time_sk], 16)
                └─ FilterExec
                   └─ MorselScanExec: time_dim projection=[t_time_sk, t_hour, t_minute], filters=[(t_hour >= 8), (t_hour <= 12), ((((((((t_hour = 9) AND (t_minute < 30)) OR ((t_hour = 10) AND (t_minute >= 30))) OR ((t_hour = 10) AND (t_minute < 30))) OR ((t_hour = 11) AND (t_minute >= 30))) OR ((t_hour = 11) AND (t_minute < 30))) OR ((t_hour = 12) AND (t_minute < 30))) OR ((t_minute >= 30) AND (t_hour IN (8, 9))))]
