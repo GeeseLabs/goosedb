@@ -98,9 +98,7 @@ impl Column {
         match dt {
             DataType::Null => false,
             _ if expr.func.is_offset() && expr.args.len() == 3 => true,
-            _ if expr.func.is_value()
-                || matches!(expr.func, WindowFunc::Min | WindowFunc::Max) =>
-            {
+            _ if expr.func.is_value() || matches!(expr.func, WindowFunc::Min | WindowFunc::Max) => {
                 false
             }
             DataType::Boolean
@@ -131,9 +129,10 @@ impl Column {
             return false;
         }
         if matches!(func, WindowFunc::Sum | WindowFunc::Avg) {
-            return w.aggregate.as_ref().is_none_or(|spec| {
-                !(spec.input_type.is_numeric() && !spec.input_type.is_float())
-            });
+            return w
+                .aggregate
+                .as_ref()
+                .is_none_or(|spec| !(spec.input_type.is_numeric() && !spec.input_type.is_float()));
         }
         true
     }
