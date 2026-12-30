@@ -197,3 +197,93 @@ fn join_domains_at_capacity_accept_constant_suffixes_and_reject_overflow() {
         assert!(probe.contains(0) && probe.contains(1));
     }
 }
+
+#[test]
+fn packed_word_roundtrips_u64_u128_and_u192_across_limb_boundaries() {
+    use goose_exec::test_utils::primitives::key_pack::PackedWord;
+    use goose_exec::test_utils::primitives::key_pack::U192;
+
+    let mut w64 = 0u64;
+    w64 |= u64::shifted(0xABCD, 12);
+    w64 |= u64::shifted(1, 63);
+    assert_eq!(w64.extract(12, 16), 0xABCD);
+    assert!(w64.bit_set(63));
+    assert!(!w64.bit_set(62));
+
+    let mut w128 = 0u128;
+    w128 |= u128::shifted(0xDEAD_BEEF_CAFE_BABEu128, 48);
+    w128 |= u128::shifted(1, 127);
+    assert_eq!(w128.extract(48, 64), 0xDEAD_BEEF_CAFE_BABE);
+    assert!(w128.bit_set(127));
+    assert!(!w128.bit_set(126));
+
+    // Exercise U192 shifts and extracts spanning both 64-bit limb boundaries (64 and 128).
+    let mut w192 = U192::default();
+    let low_span: u128 = 0x1234_5678_9ABC_DEF0;
+    let hi_span: u128 = 0x0FED_CBA9_8765_4321;
+    w192 |= U192::shifted(low_span, 56);
+    w192 |= U192::shifted(hi_span, 124);
+    w192 |= U192::shifted(1, 191);
+    assert_eq!(w192.extract(56, 64), low_span);
+    assert_eq!(w192.extract(124, 64), hi_span);
+    assert!(w192.bit_set(191));
+    assert!(!w192.bit_set(190));
+    assert_ne!(w192.hash(), U192::default().hash());
+}
+
+#[test]
+fn inline_string_packing_matches_across_key_pack_layout_and_hash_agg() {
+    use goose_vector::StringViewBuilder;
+
+    let mut builder = StringViewBuilder::with_capacity(5);
+    builder.append_str("");
+    builder.append_str("a");
+    builder.append_str("ab");
+    builder.append_str("xyz");
+    builder.append_null();
+    let flat = builder.finish();
+
+    // 1. KeyPackLayout (U64 3-byte inline string) round-trips all 0..=3 byte strings and NULL.
+    let layout = KeyPackLayout::plan(&[DataType::Utf8], &[false]).unwrap();
+    assert_eq!(layout.width(), PackedKeyWidth::U64);
+    let keys = vec![
+        KeyPackLayout::encode_inline_str(b"", 3).unwrap(),
+        KeyPackLayout::encode_inline_str(b"a", 3).unwrap(),
+        KeyPackLayout::encode_inline_str(b"ab", 3).unwrap(),
+        KeyPackLayout::encode_inline_str(b"xyz", 3).unwrap(),
+        0u64, // NULL (valid bit 26 == 0)
+    ];
+    let unpacked = layout.unpack_u64_keys(&keys, None);
+    assert_eq!(unpacked.len(), 1);
+    for (row, expected) in [Some(""), Some("a"), Some("ab"), Some("xyz"), None]
+        .into_iter()
+        .enumerate()
+    {
+        match expected {
+            Some(s) => assert_eq!(
+                unpacked[0].get_scalar(row),
+                goose_ir::ScalarValue::Utf8(s.to_owned())
+            ),
+            None => assert!(unpacked[0].is_null(row)),
+        }
+    }
+    assert!(KeyPackLayout::encode_inline_str(b"abcd", 3).is_none());
+    assert!(KeyPackLayout::encode_inline_str(b"1234567", 7).is_some());
+    assert!(KeyPackLayout::encode_inline_str(b"12345678", 7).is_none());
+
+    // 2. hash_agg::packed encodes the same canonical 26-bit payload bits as KeyPackLayout.
+    let reader = KeyColReader::from_flat(&flat);
+    let agg_layout = Layout::new(&[DataType::Utf8], &[reader], &[], vec![]).unwrap();
+    let mut agg_words = [0u64; 5];
+    encode(
+        &mut agg_words,
+        agg_layout.fields[0],
+        &KeyColReader::from_flat(&flat),
+    );
+    let payload_mask = (1u64 << 26) - 1;
+    for row in 0..4 {
+        assert_eq!(agg_words[row] & payload_mask, keys[row] & payload_mask);
+    }
+    // Row 4 is NULL: hash_agg marks the null bit at bit 26 with zeroed payload.
+    assert_eq!(agg_words[4], 1u64 << 26);
+}

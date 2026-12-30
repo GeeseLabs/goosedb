@@ -18,17 +18,516 @@
 //! explicit non-null tag bit or dedicated sentinel representation), so packed-word
 //! equality matches SQL `GROUP BY` equivalence (`NULL == NULL`, canonicalized floats).
 
+use std::mem::MaybeUninit;
+
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
+use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
+use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
 use crate::primitives::span::Wide128;
+
+/// Payload width in bits for 3-byte inline strings/binaries (`24` byte bits + `2` length bits).
+pub(crate) const INLINE_STR3_BITS: u32 = 26;
+
+/// Payload width in bits for 7-byte inline strings/binaries (`56` byte bits + `3` length bits).
+pub(crate) const INLINE_STR7_BITS: u32 = 59;
+
+/// Fixed 192-bit packed equality key word (`3 x u64` little-endian limbs).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct U192(pub(crate) [u64; 3]);
+
+impl U192 {
+    #[inline]
+    fn to_le_bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
+        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
+        out
+    }
+}
+
+impl std::ops::BitOrAssign for U192 {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0[0] |= rhs.0[0];
+        self.0[1] |= rhs.0[1];
+        self.0[2] |= rhs.0[2];
+    }
+}
+
+/// Bit-addressable fixed-width packed key word (`u64`, `u128`, [`U192`]) shared by hash
+/// aggregation and hash join packed-key kernels.
+pub trait PackedWord: Copy + Eq + Default + std::ops::BitOrAssign {
+    fn shifted(v: u128, shift: u32) -> Self;
+    fn bit_set(self, bit: u32) -> bool;
+    fn extract(self, offset: u32, width: u32) -> u128;
+    fn hash(self) -> u64;
+}
+
+impl PackedWord for u64 {
+    #[inline]
+    fn shifted(v: u128, shift: u32) -> Self {
+        (v as u64) << shift
+    }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        self & (1u64 << bit) != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let mask = u64::MAX >> (64 - width);
+        u128::from((self >> offset) & mask)
+    }
+    #[inline]
+    fn hash(self) -> u64 {
+        goose_ir::hash::hash_u64(self)
+    }
+}
+
+impl PackedWord for u128 {
+    #[inline]
+    fn shifted(v: u128, shift: u32) -> Self {
+        v << shift
+    }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        self & (1u128 << bit) != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let mask = u128::MAX >> (128 - width);
+        (self >> offset) & mask
+    }
+    #[inline]
+    fn hash(self) -> u64 {
+        goose_ir::hash::hash_bytes(&self.to_le_bytes())
+    }
+}
+
+impl PackedWord for U192 {
+    #[inline]
+    fn shifted(v: u128, shift: u32) -> Self {
+        let lo = v as u64;
+        let hi = (v >> 64) as u64;
+        let word_idx = (shift / 64) as usize;
+        let bit_off = shift % 64;
+        let mut out = [0u64; 3];
+        if word_idx < 3 {
+            out[word_idx] |= lo << bit_off;
+            if bit_off > 0 && word_idx + 1 < 3 {
+                out[word_idx + 1] |= lo >> (64 - bit_off);
+            }
+            if hi != 0 && word_idx + 1 < 3 {
+                out[word_idx + 1] |= hi << bit_off;
+                if bit_off > 0 && word_idx + 2 < 3 {
+                    out[word_idx + 2] |= hi >> (64 - bit_off);
+                }
+            }
+        }
+        Self(out)
+    }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        (self.0[(bit / 64) as usize] >> (bit % 64)) & 1 != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let w = (offset / 64) as usize;
+        let b = offset % 64;
+        let lo = if b == 0 {
+            self.0[w]
+        } else {
+            let hi_part = if w + 1 < 3 {
+                self.0[w + 1] << (64 - b)
+            } else {
+                0
+            };
+            (self.0[w] >> b) | hi_part
+        };
+        let hi = if width <= 64 {
+            0u64
+        } else if b == 0 {
+            if w + 1 < 3 { self.0[w + 1] } else { 0 }
+        } else {
+            let mid = if w + 1 < 3 { self.0[w + 1] >> b } else { 0 };
+            let top = if w + 2 < 3 {
+                self.0[w + 2] << (64 - b)
+            } else {
+                0
+            };
+            mid | top
+        };
+        let raw = u128::from(lo) | (u128::from(hi) << 64);
+        if width >= 128 {
+            raw
+        } else {
+            raw & ((1u128 << width) - 1)
+        }
+    }
+    #[inline]
+    fn hash(self) -> u64 {
+        goose_ir::hash::hash_bytes(&self.to_le_bytes())
+    }
+}
+
+/// Packs a 0..=3 byte [`StringView`] into a canonical 26-bit word (`bits[0..24]` = little-endian
+/// payload bytes with unused padding zeroed, `bits[24..26]` = length).
+#[inline]
+pub(crate) fn pack_inline_view3(view: StringView) -> u32 {
+    debug_assert!(view.len <= 3);
+    let mask = (1u32 << (view.len * 8)) - 1;
+    (view.len << 24) | (view.prefix_u32_le() & mask)
+}
+
+/// Unpacks a canonical 26-bit word produced by [`pack_inline_view3`] back into an inline
+/// [`StringView`].
+#[inline]
+pub(crate) fn unpack_inline_view3(word: u32) -> StringView {
+    let len = ((word >> 24) & 0x3) as usize;
+    StringView::new_inline(&word.to_le_bytes()[..len])
+}
+
+/// Packs a `0..=max_bytes` (`max_bytes` = `3` or `7`) byte slice into its canonical length-tagged
+/// payload bits (without a validity bit). Returns `None` when `bytes.len() > max_bytes`.
+#[inline(always)]
+pub(crate) fn pack_inline_bytes(bytes: &[u8], max_bytes: u8) -> Option<u64> {
+    let len = bytes.len();
+    if len > max_bytes as usize {
+        return None;
+    }
+    let mut payload = 0u64;
+    for (i, &b) in bytes.iter().enumerate() {
+        payload |= u64::from(b) << (i * 8);
+    }
+    let len_shift = if max_bytes == 3 { 24u32 } else { 56u32 };
+    Some(payload | ((len as u64) << len_shift))
+}
+
+/// Unpacks payload bits produced by [`pack_inline_bytes`] into `(raw_le_bytes, len)`.
+#[inline(always)]
+pub(crate) fn unpack_inline_bytes(word: u64, max_bytes: u8) -> ([u8; 8], usize) {
+    let (len_shift, len_mask) = if max_bytes == 3 {
+        (24u32, 0x3u64)
+    } else {
+        (56u32, 0x7u64)
+    };
+    let len = ((word >> len_shift) & len_mask) as usize;
+    (word.to_le_bytes(), len)
+}
+
+/// Dispatches over every flat integer/temporal vector whose elements embed losslessly in `i64`.
+macro_rules! with_i64_int_slice {
+    ($key:expr, |$slice:ident| $body:expr) => {
+        match $key {
+            goose_vector::FlatVector::Int8 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::Int16 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::Int32 { values, .. }
+            | goose_vector::FlatVector::Date32 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::Int64 { values, .. }
+            | goose_vector::FlatVector::TimestampMicros { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::UInt8 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::UInt16 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            goose_vector::FlatVector::UInt32 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            _ => unreachable!(),
+        }
+    };
+}
+pub(crate) use with_i64_int_slice;
+
+/// Returns true for every integer type whose values embed losslessly in `i64`.
+#[inline]
+pub(crate) fn is_i64_integer(dt: &DataType) -> bool {
+    dt.is_integer() && *dt != DataType::UInt64
+}
+
+/// Returns true when `probe` can be packed directly into an `i64` build domain of type `build`
+/// without precision loss or cross-domain aliasing (e.g. `Date32` stays separate from integers).
+#[inline]
+pub(crate) fn i64_domain_compatible(probe: &DataType, build: &DataType) -> bool {
+    probe == build || (is_i64_integer(probe) && is_i64_integer(build))
+}
+
+/// Strictly lossless primitive common key type backed by [`DataType::super_type`].
+///
+/// Covers lossless integer widenings (excluding `Int* <-> UInt64`, which requires `Decimal(20, 0)`)
+/// and `Float32 <-> Float64`. Returns `None` when types are already equal or have no lossless
+/// primitive common type.
+pub(crate) fn lossless_common_join_key_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    if left == right {
+        return None;
+    }
+    if left.is_integer() && right.is_integer() {
+        return DataType::super_type(left, right).filter(DataType::is_integer);
+    }
+    if left.is_float() && right.is_float() {
+        return DataType::super_type(left, right);
+    }
+    None
+}
+
+/// Per-column domain compression metadata for multi-key integer packing.
+/// Every value `v` in `[min, min + span]` maps bijectively via
+/// `delta = (v as u64).wrapping_sub(min as u64)` into `0..=span`, occupying
+/// `u64::BITS - span.leading_zeros()` bits at offset `shift` in a packed word.
+#[derive(Clone, Copy)]
+pub struct DomainField {
+    pub(crate) min: i64,
+    pub(crate) span: u64,
+    pub(crate) shift: u32,
+}
+
+/// Plans tightly bit-packed [`DomainField`] offsets up to 128 bits using [`KeyPacker`].
+pub(crate) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
+    let mut fields = Vec::with_capacity(bounds.len());
+    let mut packer = KeyPacker::new(128);
+    for &(min, max) in bounds {
+        let span = min.abs_diff(max);
+        let (shift, _) = packer.push(u64::BITS - span.leading_zeros(), false)?;
+        fields.push(DomainField { min, span, shift });
+    }
+    Some((fields, packer.bits))
+}
+
+/// Converts any `i64`-embeddable integer scalar into `i64` inside generic slice dispatch macros
+/// without triggering `clippy::useless_conversion` on the `i64` arm.
+#[inline(always)]
+pub(crate) fn to_i64<T: Into<i64>>(v: T) -> i64 {
+    v.into()
+}
+
+/// Packs a single `i64`-embeddable integer/temporal column directly into `u64` words.
+pub(crate) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
+    with_i64_int_slice!(key, |s| {
+        for (dst, &v) in out.iter_mut().zip(&s[start..]) {
+            *dst = to_i64(v) as u64;
+        }
+    });
+}
+
+/// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`) into
+/// [`PackedWord`] words (`u64` or `u128`).
+pub(crate) fn pack_domain_build<T: PackedWord>(
+    keys: &[FlatVector],
+    fields: &[DomainField],
+    start: usize,
+    out: &mut [T],
+) {
+    out.fill(T::default());
+    for (key, field) in keys.iter().zip(fields) {
+        if field.span == 0 {
+            continue;
+        }
+        let min = field.min as u64;
+        let shift = field.shift;
+        with_i64_int_slice!(key, |s| {
+            for (dst, &v) in out.iter_mut().zip(&s[start..]) {
+                let delta = (to_i64(v) as u64).wrapping_sub(min);
+                *dst |= T::shifted(u128::from(delta), shift);
+            }
+        });
+    }
+}
+
+/// Packs probe-side integer keys into [`PackedWord`] words and returns an optional validity bitmap
+/// excluding any row whose key falls outside the build domain `[min, min + span]`.
+pub(crate) fn pack_domain_probe<T: PackedWord>(
+    keys: &[FlatVector],
+    fields: &[DomainField],
+    out: &mut [T],
+    base_valid: Option<Bitmap>,
+) -> Option<Bitmap> {
+    let n = out.len();
+    out.fill(T::default());
+    let mut oob: Option<MutableBitmap> = None;
+    for (key, field) in keys.iter().zip(fields) {
+        let min = field.min as u64;
+        let span = field.span;
+        let shift = field.shift;
+        with_i64_int_slice!(key, |s| {
+            let slice = &s[..n];
+            if span == 0 {
+                for (r, &v) in slice.iter().enumerate() {
+                    if (to_i64(v) as u64).wrapping_sub(min) != 0 {
+                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                            .unset(r);
+                    }
+                }
+            } else if span == u64::MAX {
+                for (dst, &v) in out.iter_mut().zip(slice) {
+                    let delta = (to_i64(v) as u64).wrapping_sub(min);
+                    *dst |= T::shifted(u128::from(delta), shift);
+                }
+            } else {
+                for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
+                    let delta = (to_i64(v) as u64).wrapping_sub(min);
+                    if delta > span {
+                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                            .unset(r);
+                    } else {
+                        *dst |= T::shifted(u128::from(delta), shift);
+                    }
+                }
+            }
+        });
+    }
+    match (base_valid, oob.map(MutableBitmap::freeze)) {
+        (Some(a), Some(b)) => Some(a.bitwise_and(&b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Order-preserving fixed-width column encoder into `u64` words matching canonical SQL ordering
+/// (`KeyScalar::order_key` for signed/unsigned integers, temporal types, and canonicalized floats).
+#[derive(Clone, Copy)]
+pub enum OrderedKeyCol<'a> {
+    Int8(&'a [i8], bool),
+    Int16(&'a [i16], bool),
+    Int32(&'a [i32], bool),
+    Int64(&'a [i64], bool),
+
+    UInt8(&'a [u8], bool),
+    UInt16(&'a [u16], bool),
+    UInt32(&'a [u32], bool),
+    UInt64(&'a [u64], bool),
+
+    Float32(&'a [f32], bool),
+    Float64(&'a [f64], bool),
+}
+
+impl<'a> OrderedKeyCol<'a> {
+    /// Builds an encoder for a non-null fixed-width column.
+    pub fn from_flat(v: &'a FlatVector, asc: bool) -> Option<Self> {
+        if v.nulls().is_some() {
+            return None;
+        }
+        Self::from_flat_values(v, asc)
+    }
+
+    /// Builds an encoder over `v`'s value buffer without checking `v.nulls()` (caller handles
+    /// nulls separately).
+    pub(crate) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
+        Some(match v {
+            FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
+            FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
+            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                Self::Int32(values.as_slice(), asc)
+            }
+            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                Self::Int64(values.as_slice(), asc)
+            }
+            FlatVector::UInt8 { values, .. } => Self::UInt8(values.as_slice(), asc),
+            FlatVector::UInt16 { values, .. } => Self::UInt16(values.as_slice(), asc),
+            FlatVector::UInt32 { values, .. } => Self::UInt32(values.as_slice(), asc),
+            FlatVector::UInt64 { values, .. } => Self::UInt64(values.as_slice(), asc),
+            FlatVector::Float32 { values, .. } => Self::Float32(values.as_slice(), asc),
+            FlatVector::Float64 { values, .. } => Self::Float64(values.as_slice(), asc),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub fn key(&self, row: usize) -> u64 {
+        let (k, asc) = match *self {
+            Self::Int8(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int16(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int32(s, asc) => (i64::from(s[row]).order_key(), asc),
+            Self::Int64(s, asc) => (s[row].order_key(), asc),
+            Self::UInt8(s, asc) => (u64::from(s[row]), asc),
+            Self::UInt16(s, asc) => (u64::from(s[row]), asc),
+            Self::UInt32(s, asc) => (u64::from(s[row]), asc),
+            Self::UInt64(s, asc) => (s[row], asc),
+            Self::Float32(s, asc) => (u64::from(s[row].order_key()), asc),
+            Self::Float64(s, asc) => (s[row].order_key(), asc),
+        };
+        if asc { k } else { !k }
+    }
+}
+
+/// Bounds and monotonic-order summary collected while packing a chunk of `(u64, u32)` pairs.
+#[derive(Clone, Copy)]
+pub(crate) struct OrderedChunkStats {
+    pub(crate) min_key: u64,
+    pub(crate) max_key: u64,
+    pub(crate) first_key: u64,
+    pub(crate) last_key: u64,
+    pub(crate) first_row: u32,
+    pub(crate) last_row: u32,
+    pub(crate) sorted: bool,
+    pub(crate) rows_asc: bool,
+}
+
+/// Packs a non-empty `rows` slice into `dst` as `(ordered_key, row)` pairs, initializing every
+/// slot in `dst[..rows.len()]` and returning key bounds and monotonicity flags.
+pub(crate) fn pack_ordered_u64_chunk(
+    rows: &[u32],
+    col: &OrderedKeyCol<'_>,
+    dst: &mut [MaybeUninit<(u64, u32)>],
+) -> OrderedChunkStats {
+    debug_assert!(!rows.is_empty());
+    debug_assert_eq!(rows.len(), dst.len());
+    let first_row = rows[0];
+    let first_key = col.key(first_row as usize);
+    dst[0].write((first_key, first_row));
+    let mut min_key = first_key;
+    let mut max_key = first_key;
+    let mut prev_key = first_key;
+    let mut prev_row = first_row;
+    let mut sorted = true;
+    let mut rows_asc = true;
+    for i in 1..rows.len() {
+        let r = rows[i];
+        let k = col.key(r as usize);
+        dst[i].write((k, r));
+        min_key = min_key.min(k);
+        max_key = max_key.max(k);
+        sorted &= prev_key < k || (prev_key == k && prev_row <= r);
+        rows_asc &= prev_row < r;
+        prev_key = k;
+        prev_row = r;
+    }
+    OrderedChunkStats {
+        min_key,
+        max_key,
+        first_key,
+        last_key: prev_key,
+        first_row,
+        last_row: prev_row,
+        sorted,
+        rows_asc,
+    }
+}
 
 /// Bit budget for concatenated fields. Tags follow their payload. Aggregation marks
 /// nulls, lane registers mark valid values, and join domains filter nulls separately.
@@ -297,8 +796,8 @@ impl KeyPackLayout {
             let mut fields = Vec::with_capacity(key_types.len());
             for (i, dt) in key_types.iter().enumerate() {
                 let (payload, inline_max) = match dt {
-                    DataType::Utf8 if utf8_max == 3 => (26, 3),
-                    DataType::Utf8 => (59, 7),
+                    DataType::Utf8 if utf8_max == 3 => (INLINE_STR3_BITS, 3),
+                    DataType::Utf8 => (INLINE_STR7_BITS, 7),
                     _ => (lane_bits(dt)?, 0),
                 };
                 let has_null_bit = inline_max != 0 || !non_null.get(i).copied().unwrap_or(false);
@@ -341,21 +840,13 @@ impl KeyPackLayout {
     /// general hash agg).
     #[inline(always)]
     pub fn encode_inline_str(bytes: &[u8], max_bytes: u8) -> Option<u64> {
-        let len = bytes.len();
-        if len > max_bytes as usize {
-            return None;
-        }
-        let mut payload = 0u64;
-        for (i, &b) in bytes.iter().enumerate() {
-            payload |= u64::from(b) << (i * 8);
-        }
-        if max_bytes == 3 {
-            // bits [0..24] = bytes, bits [24..26] = len (0..=3), bit 26 = non-null (1)
-            Some(payload | ((len as u64) << 24) | (1u64 << 26))
+        let payload = pack_inline_bytes(bytes, max_bytes)?;
+        let valid_bit = if max_bytes == 3 {
+            1u64 << INLINE_STR3_BITS
         } else {
-            // bits [0..56] = bytes, bits [56..59] = len (0..=7), bit 59 = non-null (1)
-            Some(payload | ((len as u64) << 56) | (1u64 << 59))
-        }
+            1u64 << INLINE_STR7_BITS
+        };
+        Some(payload | valid_bit)
     }
 
     /// Unpacks a slice of `u64` packed keys (plus optional dedicated `null_group` index for
@@ -501,19 +992,13 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
 
     if field.inline_str_max_bytes > 0 {
         let mut builder = StringViewBuilder::with_capacity(len);
-        let (len_shift, len_mask) = if field.inline_str_max_bytes == 3 {
-            (24u32, 0x3u64)
-        } else {
-            (56u32, 0x7u64)
-        };
         for i in 0..len {
             let bits = extract(i);
             if field.has_null_bit && (bits & null_mask) == 0 {
                 builder.append_null();
                 continue;
             }
-            let slen = ((bits >> len_shift) & len_mask) as usize;
-            let raw = bits.to_le_bytes();
+            let (raw, slen) = unpack_inline_bytes(bits, field.inline_str_max_bytes);
             let s = std::str::from_utf8(&raw[..slen]).unwrap_or("");
             builder.append_str(s);
         }

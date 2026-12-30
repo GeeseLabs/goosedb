@@ -21,112 +21,23 @@ use goose_vector::MutableBitmap;
 use goose_vector::Vector;
 
 use crate::pool::MorselThreadPool;
-use crate::primitives::key_pack::KeyPacker;
+pub use crate::primitives::key_pack::DomainField;
+use crate::primitives::key_pack::PackedWord;
+pub(crate) use crate::primitives::key_pack::build_domain_fields;
 use crate::primitives::key_pack::fixed_bits;
-
-/// Per-column domain compression metadata for multi-key integer joins.
-/// Every build value `v` in `[min, min + span]` maps bijectively via
-/// `delta = (v as u64).wrapping_sub(min as u64)` into `0..=span`, occupying
-/// `bits` bits at offset `shift` in a packed `u64` or `u128` word.
-#[derive(Clone, Copy)]
-pub struct DomainField {
-    min: i64,
-    span: u64,
-    shift: u32,
-}
+pub(crate) use crate::primitives::key_pack::i64_domain_compatible;
+pub(crate) use crate::primitives::key_pack::is_i64_integer;
+pub(crate) use crate::primitives::key_pack::lossless_common_join_key_type;
+pub(crate) use crate::primitives::key_pack::pack_domain_build;
+pub(crate) use crate::primitives::key_pack::pack_domain_probe;
+pub(crate) use crate::primitives::key_pack::pack_single_u64;
+use crate::primitives::key_pack::to_i64;
+pub(crate) use crate::primitives::key_pack::with_i64_int_slice as with_int_slice;
 
 /// Proven injective layouts for the same eight-byte probe kernel.
 pub enum NarrowDomain {
     SingleInt,
     Integer(Vec<DomainField>),
-}
-
-#[inline(always)]
-fn to_i64<T: Into<i64>>(v: T) -> i64 {
-    v.into()
-}
-
-macro_rules! with_int_slice {
-    ($key:expr, |$slice:ident| $body:expr) => {
-        match $key {
-            FlatVector::Int8 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::Int16 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::UInt8 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::UInt16 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            FlatVector::UInt32 { values, .. } => {
-                let $slice = values.as_slice();
-                $body
-            }
-            _ => unreachable!(),
-        }
-    };
-}
-pub(crate) use with_int_slice;
-
-/// Returns true for every integer type whose values embed losslessly in `i64`.
-#[inline]
-pub(crate) fn is_i64_integer(dt: &DataType) -> bool {
-    dt.is_integer() && *dt != DataType::UInt64
-}
-
-/// Returns true when `probe` can be packed directly into an `i64` build domain of type `build`
-/// without precision loss or cross-domain aliasing (e.g. `Date32` stays separate from integers).
-#[inline]
-pub(crate) fn i64_domain_compatible(probe: &DataType, build: &DataType) -> bool {
-    probe == build || (is_i64_integer(probe) && is_i64_integer(build))
-}
-
-/// Single source of truth for strictly lossless equijoin key widening across all integer widths
-/// and `Float32 <-> Float64`. Returns `None` when types are already equal or have no lossless
-/// primitive common type (e.g. `Int64 <-> Float64`, `Int* <-> UInt64`, `Decimal`, `Utf8 <->
-/// Date32`).
-pub(crate) fn lossless_common_join_key_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    if left == right {
-        return None;
-    }
-    use DataType::*;
-    match (left, right) {
-        // Signed integer family
-        (Int8, Int16) | (Int16, Int8) => Some(Int16),
-        (Int8 | Int16, Int32) | (Int32, Int8 | Int16) => Some(Int32),
-        (Int8 | Int16 | Int32, Int64) | (Int64, Int8 | Int16 | Int32) => Some(Int64),
-        // Unsigned integer family
-        (UInt8, UInt16) | (UInt16, UInt8) => Some(UInt16),
-        (UInt8 | UInt16, UInt32) | (UInt32, UInt8 | UInt16) => Some(UInt32),
-        (UInt8 | UInt16 | UInt32, UInt64) | (UInt64, UInt8 | UInt16 | UInt32) => Some(UInt64),
-        // Strictly lossless signed + unsigned promotions
-        (Int8 | Int16, UInt8) | (UInt8, Int8 | Int16) => Some(Int16),
-        (Int32, UInt8) | (UInt8, Int32) => Some(Int32),
-        (Int64, UInt8) | (UInt8, Int64) => Some(Int64),
-        (Int8 | Int16 | Int32, UInt16) | (UInt16, Int8 | Int16 | Int32) => Some(Int32),
-        (Int64, UInt16) | (UInt16, Int64) => Some(Int64),
-        (Int8 | Int16 | Int32 | Int64, UInt32) | (UInt32, Int8 | Int16 | Int32 | Int64) => {
-            Some(Int64)
-        }
-        // Floating-point family
-        (Float32, Float64) | (Float64, Float32) => Some(Float64),
-        _ => None,
-    }
 }
 
 /// Microseconds in one calendar day, used to align `Date32` and `TimestampMicros` keys.
@@ -217,15 +128,6 @@ pub fn width(t: &DataType) -> Option<u32> {
     }
 }
 
-// Append fields in build-layout order for single-key integer packing.
-pub(crate) fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
-    with_int_slice!(key, |s| {
-        for (dst, &v) in out.iter_mut().zip(&s[start..]) {
-            *dst = to_i64(v) as u64;
-        }
-    });
-}
-
 /// Computes per-column `(min, max)` across all rows where every key column is non-null.
 /// Returns `None` when zero valid tuples exist.
 pub(crate) fn compute_domain_bounds(
@@ -303,96 +205,9 @@ pub(crate) fn compute_domain_bounds(
     any.then(|| mins.into_iter().zip(maxs).collect())
 }
 
-pub(crate) fn build_domain_fields(bounds: &[(i64, i64)]) -> Option<(Vec<DomainField>, u32)> {
-    let mut fields = Vec::with_capacity(bounds.len());
-    let mut packer = KeyPacker::new(128);
-    for &(min, max) in bounds {
-        let span = min.abs_diff(max);
-        let (shift, _) = packer.push(u64::BITS - span.leading_zeros(), false)?;
-        fields.push(DomainField { min, span, shift });
-    }
-    Some((fields, packer.bits))
-}
-
-/// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`).
-pub(crate) fn pack_domain_build<T>(
-    keys: &[FlatVector],
-    fields: &[DomainField],
-    start: usize,
-    out: &mut [T],
-) where
-    T: From<u64> + Copy + std::ops::Shl<u32, Output = T> + std::ops::BitOrAssign + Default,
-{
-    out.fill(T::default());
-    for (key, field) in keys.iter().zip(fields) {
-        if field.span == 0 {
-            continue;
-        }
-        let min = field.min as u64;
-        let shift = field.shift;
-        with_int_slice!(key, |s| {
-            for (dst, &v) in out.iter_mut().zip(&s[start..]) {
-                let delta = (to_i64(v) as u64).wrapping_sub(min);
-                *dst |= T::from(delta) << shift;
-            }
-        });
-    }
-}
-
-/// Packs probe-side integer keys and returns an optional validity bitmap excluding any
-/// row whose key falls outside the build domain `[min, min + span]`.
-pub(crate) fn pack_domain_probe<T>(
-    keys: &[FlatVector],
-    fields: &[DomainField],
-    out: &mut [T],
-    base_valid: Option<Bitmap>,
-) -> Option<Bitmap>
-where
-    T: From<u64> + Copy + std::ops::Shl<u32, Output = T> + std::ops::BitOrAssign + Default,
-{
-    let n = out.len();
-    out.fill(T::default());
-    let mut oob: Option<MutableBitmap> = None;
-    for (key, field) in keys.iter().zip(fields) {
-        let min = field.min as u64;
-        let span = field.span;
-        let shift = field.shift;
-        with_int_slice!(key, |s| {
-            let slice = &s[..n];
-            if span == 0 {
-                for (r, &v) in slice.iter().enumerate() {
-                    if (to_i64(v) as u64).wrapping_sub(min) != 0 {
-                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                            .unset(r);
-                    }
-                }
-            } else if span == u64::MAX {
-                for (dst, &v) in out.iter_mut().zip(slice) {
-                    let delta = (to_i64(v) as u64).wrapping_sub(min);
-                    *dst |= T::from(delta) << shift;
-                }
-            } else {
-                for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
-                    let delta = (to_i64(v) as u64).wrapping_sub(min);
-                    if delta > span {
-                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                            .unset(r);
-                    } else {
-                        *dst |= T::from(delta) << shift;
-                    }
-                }
-            }
-        });
-    }
-    match (base_valid, oob.map(MutableBitmap::freeze)) {
-        (Some(a), Some(b)) => Some(a.bitwise_and(&b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
+#[inline]
 pub(crate) fn hash_wide(v: u128) -> u64 {
-    goose_ir::hash::hash_bytes(&v.to_le_bytes())
+    v.hash()
 }
 
 pub fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {
