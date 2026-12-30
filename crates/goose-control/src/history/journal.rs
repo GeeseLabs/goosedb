@@ -26,9 +26,9 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
-use super::Entries;
-use super::QueryHistory;
-use super::QueryRecord;
+use crate::history::Entries;
+use crate::history::QueryHistory;
+use crate::history::QueryRecord;
 
 impl QueryHistory {
     /// Recover a private, single-writer directory before accepting queries.
@@ -111,7 +111,7 @@ fn open_file(path: &Path, fresh: bool) -> io::Result<File> {
     options.open(path)
 }
 
-pub(super) struct Writer {
+pub(crate) struct Writer {
     queued: AtomicBool,
     log: Mutex<Option<Log>>,
 }
@@ -119,7 +119,7 @@ pub(super) struct Writer {
 impl Writer {
     // The ring itself is the bounded queue. At most one follow-up flush can
     // wait behind an active write, even if storage stalls.
-    pub(super) fn schedule(self: &Arc<Self>, entries: &Entries) {
+    pub(crate) fn schedule(self: &Arc<Self>, entries: &Entries) {
         if self.queued.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -230,7 +230,7 @@ impl Log {
 fn write_batch(file: &mut File, batch: &[Arc<QueryRecord>]) -> io::Result<()> {
     let mut line = Vec::new();
     for record in batch {
-        let value = super::redaction::for_disk(record)?;
+        let value = crate::history::redaction::for_disk(record)?;
         line.clear();
         serde_json::to_writer(&mut line, &value)?;
         line.push(b'\n');

@@ -18,21 +18,21 @@ use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 
-use super::ClusterState;
-use super::WarmWorkerLease;
-use super::types::HeartbeatAt;
-use super::types::WorkerEntry;
-use super::types::WorkerHeartbeat;
-use super::types::WorkerLifecycleState;
-use super::types::WorkerRegistration;
-use super::types::WorkerTransport;
-use super::types::monotonic_now_ns;
-use super::types::simulation_active;
 use crate::ControlError;
+use crate::cluster::ClusterState;
+use crate::cluster::WarmWorkerLease;
+use crate::cluster::types::HeartbeatAt;
+use crate::cluster::types::WorkerEntry;
+use crate::cluster::types::WorkerHeartbeat;
+use crate::cluster::types::WorkerLifecycleState;
+use crate::cluster::types::WorkerRegistration;
+use crate::cluster::types::WorkerTransport;
+use crate::cluster::types::monotonic_now_ns;
+use crate::cluster::types::simulation_active;
 use crate::history::now_epoch_ms;
 
 impl HeartbeatAt {
-    pub(super) fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             now: Instant::now(),
             now_ns: monotonic_now_ns(),
@@ -609,7 +609,7 @@ impl ClusterState {
         evicted
     }
 
-    pub(super) fn stale_timeout(&self) -> std::time::Duration {
+    pub(crate) fn stale_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.stale_timeout_ms.load(Ordering::Relaxed))
     }
 
@@ -668,7 +668,7 @@ impl ClusterState {
             slot_capacity: capacity.1,
             memory_budget_bytes: None,
             instance_id,
-            build: super::types::WorkerBuildInfo::current(),
+            build: crate::cluster::types::WorkerBuildInfo::current(),
             transport: WorkerTransport::Direct {
                 rpc_addr,
                 observed_generation,

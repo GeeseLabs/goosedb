@@ -30,18 +30,18 @@ use crate::planning::PreparedStatement;
 
 #[derive(Clone)]
 pub(crate) struct SinkRegistration {
-    pub(super) table_name: Option<String>,
-    pub(super) target_location: String,
-    pub(super) format: SinkFormat,
-    pub(super) options: goose_ir::SinkOptions,
-    pub(super) partition_by: Vec<String>,
-    pub(super) credentials: goose_io::credentials::StorageCredentials,
+    pub(crate) table_name: Option<String>,
+    pub(crate) target_location: String,
+    pub(crate) format: SinkFormat,
+    pub(crate) options: goose_ir::SinkOptions,
+    pub(crate) partition_by: Vec<String>,
+    pub(crate) credentials: goose_io::credentials::StorageCredentials,
 }
 
-pub(super) struct CatalogSinkCommitter {
-    pub(super) control: ControlPlane,
-    pub(super) update: Option<Box<SinkRegistration>>,
-    pub(super) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+pub(crate) struct CatalogSinkCommitter {
+    pub(crate) control: ControlPlane,
+    pub(crate) update: Option<Box<SinkRegistration>>,
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl std::fmt::Debug for CatalogSinkCommitter {
@@ -93,7 +93,7 @@ impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
 }
 
 impl PreparedStatement {
-    pub(super) fn can_stage_create(&self) -> bool {
+    pub(crate) fn can_stage_create(&self) -> bool {
         let PreparedStatement::Plan(plan) = self else {
             return false;
         };
@@ -202,7 +202,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(super) fn register_committed_sink(&self, sink: SinkRegistration) {
+    pub(crate) fn register_committed_sink(&self, sink: SinkRegistration) {
         // Publication already advanced the storage epoch. Leave the reader epoch
         // behind on failure so the next statement retries the refresh.
         if let Err(error) = self.refresh_sink(sink) {
@@ -247,7 +247,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(super) fn prepare_durable_sink(
+    pub(crate) fn prepare_durable_sink(
         &self,
         state: &catalog::CatalogState,
         spec: &goose_ir::SinkSpec,
@@ -343,10 +343,10 @@ impl ControlPlane {
     }
 }
 
-pub(super) struct PreparedDurableSink {
-    pub(super) post_commit: Option<Box<SinkRegistration>>,
-    pub(super) runtime: Arc<dyn goose_vector::SinkRuntime>,
-    pub(super) staged_commit: Option<Arc<CatalogSinkCommitter>>,
+pub(crate) struct PreparedDurableSink {
+    pub(crate) post_commit: Option<Box<SinkRegistration>>,
+    pub(crate) runtime: Arc<dyn goose_vector::SinkRuntime>,
+    pub(crate) staged_commit: Option<Arc<CatalogSinkCommitter>>,
 }
 
 pub(crate) fn stateless_temp_error() -> ControlError {

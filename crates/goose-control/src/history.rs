@@ -232,12 +232,12 @@ pub(crate) fn default_tenant_weight() -> u32 {
     goose_ir::tenant::DEFAULT_TENANT_WEIGHT
 }
 
-struct Entry {
+pub(crate) struct Entry {
     record: Arc<QueryRecord>,
     pending: bool,
 }
 
-type Entries = Arc<Mutex<VecDeque<Entry>>>;
+pub(crate) type Entries = Arc<Mutex<VecDeque<Entry>>>;
 
 pub struct QueryHistory {
     pub(crate) max_entries: usize,
@@ -614,8 +614,8 @@ mod task_tails {
     use serde_json::Value;
     use serde_json::json;
 
-    use super::ProfileNodeDto;
-    use super::ShuffleProfileDto;
+    use crate::history::ProfileNodeDto;
+    use crate::history::ShuffleProfileDto;
 
     const STAGE_BYTES: usize = 16 * 1024;
     // Reserve space for the remote capture envelope and its query identifier.
@@ -780,7 +780,7 @@ mod task_tails {
         })
     }
 
-    pub(super) fn collect(
+    pub(crate) fn collect(
         profile: &mut ShuffleProfileDto,
         tails: &TaskTails,
         execution: &ExecutionProfile,
@@ -820,7 +820,7 @@ mod task_tails {
 
     /// Operator text can contain large literals. Bound the returned tree as well as
     /// the exchange section, and keep the root so older readers can still open it.
-    pub(super) fn limit_tree(root: &mut ProfileNodeDto) {
+    pub(crate) fn limit_tree(root: &mut ProfileNodeDto) {
         if size(root) <= QUERY_BYTES {
             return;
         }

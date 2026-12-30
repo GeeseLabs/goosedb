@@ -193,21 +193,21 @@ fn write_join_search(
     join_trace.1.append_to(out, scans);
 }
 
-pub(super) struct ExplainOnlyInput<'a> {
-    pub(super) query_id: &'a str,
-    pub(super) routing_mode: RoutingMode,
-    pub(super) wall_ms: f64,
-    pub(super) verbose: bool,
-    pub(super) rendered: RenderedPlans,
-    pub(super) join_trace: &'a (
+pub(crate) struct ExplainOnlyInput<'a> {
+    pub(crate) query_id: &'a str,
+    pub(crate) routing_mode: RoutingMode,
+    pub(crate) wall_ms: f64,
+    pub(crate) verbose: bool,
+    pub(crate) rendered: RenderedPlans,
+    pub(crate) join_trace: &'a (
         Option<goose_optimizer::JoinTrace>,
         goose_optimizer::JoinTrace,
     ),
-    pub(super) rbo_trace: Vec<RboTraceDto>,
-    pub(super) referenced_tables: Option<Vec<String>>,
+    pub(crate) rbo_trace: Vec<RboTraceDto>,
+    pub(crate) referenced_tables: Option<Vec<String>>,
 }
 
-pub(super) fn build_explain_only_response(input: ExplainOnlyInput<'_>) -> QueryExecutionResponse {
+pub(crate) fn build_explain_only_response(input: ExplainOnlyInput<'_>) -> QueryExecutionResponse {
     let mut trace = String::new();
     if input.verbose {
         let mut search = String::new();
@@ -246,26 +246,26 @@ pub(super) fn build_explain_only_response(input: ExplainOnlyInput<'_>) -> QueryE
     }
 }
 
-pub(super) struct ExplainAnalyzeInput<'a> {
-    pub(super) verbose: bool,
-    pub(super) format: ExplainFormat,
-    pub(super) routing_mode: RoutingMode,
-    pub(super) cardinality: goose_exec::CardinalityProfile,
-    pub(super) profile: &'a goose_exec::ExecutionProfile,
-    pub(super) pruning: &'a ScanPruning<'a>,
-    pub(super) join_trace: &'a (
+pub(crate) struct ExplainAnalyzeInput<'a> {
+    pub(crate) verbose: bool,
+    pub(crate) format: ExplainFormat,
+    pub(crate) routing_mode: RoutingMode,
+    pub(crate) cardinality: goose_exec::CardinalityProfile,
+    pub(crate) profile: &'a goose_exec::ExecutionProfile,
+    pub(crate) pruning: &'a ScanPruning<'a>,
+    pub(crate) join_trace: &'a (
         Option<goose_optimizer::JoinTrace>,
         goose_optimizer::JoinTrace,
     ),
-    pub(super) output_rows: usize,
-    pub(super) phases: &'a PlanningPhases,
-    pub(super) logical_plan: &'a str,
-    pub(super) optimized_plan: &'a str,
-    pub(super) physical_plan: &'a str,
-    pub(super) json_plans: Option<ExplainNode>,
+    pub(crate) output_rows: usize,
+    pub(crate) phases: &'a PlanningPhases,
+    pub(crate) logical_plan: &'a str,
+    pub(crate) optimized_plan: &'a str,
+    pub(crate) physical_plan: &'a str,
+    pub(crate) json_plans: Option<ExplainNode>,
 }
 
-pub(super) fn format_explain_analyze(input: ExplainAnalyzeInput<'_>) -> String {
+pub(crate) fn format_explain_analyze(input: ExplainAnalyzeInput<'_>) -> String {
     let mut tree = input.cardinality.explain_tree(
         input.profile,
         input.verbose,

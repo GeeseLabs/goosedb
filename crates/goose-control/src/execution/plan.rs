@@ -31,17 +31,6 @@ use goose_sql::ExplainOptions;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 
-use super::explain::ExplainAnalyzeInput;
-use super::explain::ExplainOnlyInput;
-use super::explain::FinalizePlanRequest;
-use super::explain::build_explain_only_response;
-use super::explain::format_explain_analyze;
-use super::explain::render_explain_plans;
-use super::sink::CatalogSinkCommitter;
-use super::sink::PreparedDurableSink;
-use super::sink::SinkRegistration;
-use super::sink::stateless_temp_error;
-use super::summarize_batches;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::QueryExecutionResponse;
@@ -50,6 +39,17 @@ use crate::RoutingMode;
 use crate::WorkerLifecycleState;
 use crate::aggregate_bytes_scanned;
 use crate::cluster::monotonic_now_ns;
+use crate::execution::explain::ExplainAnalyzeInput;
+use crate::execution::explain::ExplainOnlyInput;
+use crate::execution::explain::FinalizePlanRequest;
+use crate::execution::explain::build_explain_only_response;
+use crate::execution::explain::format_explain_analyze;
+use crate::execution::explain::render_explain_plans;
+use crate::execution::sink::CatalogSinkCommitter;
+use crate::execution::sink::PreparedDurableSink;
+use crate::execution::sink::SinkRegistration;
+use crate::execution::sink::stateless_temp_error;
+use crate::execution::summarize_batches;
 use crate::metrics::PlanningPhase;
 use crate::metrics::PlanningPhases;
 use crate::planning::PreparedSql;
@@ -57,7 +57,7 @@ use crate::planning::PreparedStatement;
 use crate::routing;
 
 #[derive(Clone, Copy)]
-pub(super) enum ExecutionDispatch<'a> {
+pub(crate) enum ExecutionDispatch<'a> {
     Auto,
     FixedWorkers {
         addrs: &'a [String],
@@ -66,20 +66,20 @@ pub(super) enum ExecutionDispatch<'a> {
     },
 }
 
-pub(super) struct SqlExecContext<'a> {
-    pub(super) query_id: &'a str,
-    pub(super) scheduling_tenant: &'a goose_ir::TenantTag,
-    pub(super) max_rows: Option<usize>,
-    pub(super) started_ns: u64,
-    pub(super) chosen_route: &'a mut RoutingMode,
-    pub(super) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub(super) track_job: bool,
-    pub(super) dispatch: ExecutionDispatch<'a>,
-    pub(super) stage_create: bool,
-    pub(super) max_scan_bytes: Option<u64>,
-    pub(super) evicted_workers: &'a std::cell::Cell<usize>,
-    pub(super) phases: &'a PlanningPhases,
-    pub(super) cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
+pub(crate) struct SqlExecContext<'a> {
+    pub(crate) query_id: &'a str,
+    pub(crate) scheduling_tenant: &'a goose_ir::TenantTag,
+    pub(crate) max_rows: Option<usize>,
+    pub(crate) started_ns: u64,
+    pub(crate) chosen_route: &'a mut RoutingMode,
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) track_job: bool,
+    pub(crate) dispatch: ExecutionDispatch<'a>,
+    pub(crate) stage_create: bool,
+    pub(crate) max_scan_bytes: Option<u64>,
+    pub(crate) evicted_workers: &'a std::cell::Cell<usize>,
+    pub(crate) phases: &'a PlanningPhases,
+    pub(crate) cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
 }
 
 struct LocatedPlan {
@@ -107,7 +107,7 @@ struct LocatedPlan {
 }
 
 impl ControlPlane {
-    pub(super) fn execute_sql_inner(
+    pub(crate) fn execute_sql_inner(
         &self,
         prepared: PreparedStatement,
         ctx: SqlExecContext<'_>,
@@ -135,7 +135,7 @@ impl ControlPlane {
         }
     }
 
-    pub(super) fn execute_planned_sql_inner(
+    pub(crate) fn execute_planned_sql_inner(
         &self,
         mut prepared: PreparedSql,
         ctx: SqlExecContext<'_>,

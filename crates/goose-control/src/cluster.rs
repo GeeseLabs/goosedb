@@ -135,7 +135,7 @@ impl WorkerRegistry {
 /// adaptive scale-up-first routing, and cluster metrics.
 pub struct ClusterState {
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
-    pub(super) generation: RwLock<crate::ServerGeneration>,
+    pub(crate) generation: RwLock<crate::ServerGeneration>,
     workers: RwLock<WorkerRegistry>,
     coordinator_id: RwLock<String>,
     shuffle_uri: RwLock<Option<String>>,

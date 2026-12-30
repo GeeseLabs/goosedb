@@ -133,11 +133,11 @@ pub struct TableRecord {
     pub(crate) registration: Registration,
     // Workspace readers need their grants even when catalog refresh is disabled.
     #[serde(skip)]
-    pub(super) external_credentials: Option<StorageCredentials>,
+    pub(crate) external_credentials: Option<StorageCredentials>,
     #[serde(skip)]
     pub(crate) sink_options: goose_ir::SinkOptions,
     #[serde(skip)]
-    pub(super) revision: String,
+    pub(crate) revision: String,
     pub name: String,
     pub kind: TableKind,
     #[serde(serialize_with = "serialize_uri")]
@@ -274,7 +274,7 @@ impl TableRecord {
         record
     }
 
-    pub(super) fn from_source(
+    pub(crate) fn from_source(
         name: String,
         location: String,
         source: &dyn TableSource,

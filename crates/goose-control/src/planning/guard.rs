@@ -21,12 +21,12 @@ use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 
-use super::schema_provider::PivotDiscovery;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::TableAccess;
 use crate::authz;
 use crate::catalog::CatalogState;
+use crate::planning::schema_provider::PivotDiscovery;
 
 /// Parses `goose_scan://<kind>?...` and returns `(is_iceberg_table_ref, uris)` where
 /// `is_iceberg_table_ref` is true for `iceberg_snapshot`, `iceberg_metadata`,

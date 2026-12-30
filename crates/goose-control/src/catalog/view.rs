@@ -23,11 +23,11 @@ use goose_io::mounts::MountSpec;
 use goose_session::SessionContext;
 use serde::Serialize;
 
-use super::TableKind;
-use super::TableRecord;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::TableAccess;
+use crate::catalog::TableKind;
+use crate::catalog::TableRecord;
 
 /// Registered and attached tables visible to a coordinator or SQL session.
 #[derive(Serialize)]

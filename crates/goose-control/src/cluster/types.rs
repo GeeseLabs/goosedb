@@ -18,8 +18,8 @@ use fastant::Instant;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::ClusterState;
 use crate::ControlError;
+use crate::cluster::ClusterState;
 
 /// Projected scan work, including filter-only columns and pushed predicate selectivity.
 pub const DEFAULT_SCALE_OUT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
@@ -246,9 +246,9 @@ impl WorkerShuffleReservoirStats {
 
 /// When a heartbeat arrived: `now` orders load samples, `now_ns` decides liveness.
 #[derive(Clone, Copy)]
-pub(super) struct HeartbeatAt {
-    pub(super) now: Instant,
-    pub(super) now_ns: u64,
+pub(crate) struct HeartbeatAt {
+    pub(crate) now: Instant,
+    pub(crate) now_ns: u64,
 }
 
 /// The current reading of the context's monotonic clock.
@@ -257,12 +257,12 @@ pub(crate) fn monotonic_now_ns() -> u64 {
 }
 
 /// Whether the current context runs under a simulation runtime.
-pub(super) fn simulation_active() -> bool {
+pub(crate) fn simulation_active() -> bool {
     goose_ir::runtime::simulation_installed()
         && goose_ir::GlobalContext::current().simulation().is_some()
 }
 
-pub(super) fn duration_ns(duration: std::time::Duration) -> u64 {
+pub(crate) fn duration_ns(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
@@ -299,19 +299,19 @@ pub struct WorkerEntry {
     #[serde(skip)]
     pub(crate) offline_reason: Option<&'static str>,
     #[serde(skip, default = "Instant::now")]
-    pub(super) last_seen: Instant,
+    pub(crate) last_seen: Instant,
     /// Liveness on the context's monotonic clock, so worker timeouts follow virtual
     /// time under a simulation runtime. `last_seen` orders load samples only.
     #[serde(skip, default = "monotonic_now_ns")]
-    pub(super) seen_ns: u64,
+    pub(crate) seen_ns: u64,
     #[serde(skip)]
-    pub(super) drain_sample: Option<Instant>,
+    pub(crate) drain_sample: Option<Instant>,
     #[serde(skip)]
-    pub(super) maintenance_leases: usize,
+    pub(crate) maintenance_leases: usize,
 }
 
 impl WorkerEntry {
-    pub(super) fn from_registration(
+    pub(crate) fn from_registration(
         reg: WorkerRegistration,
         state: WorkerLifecycleState,
         generation: u64,
@@ -356,13 +356,13 @@ impl WorkerEntry {
         }
     }
 
-    pub(super) fn touch_heartbeat(&mut self, at: HeartbeatAt, now_ms: u64) {
+    pub(crate) fn touch_heartbeat(&mut self, at: HeartbeatAt, now_ms: u64) {
         self.last_seen = at.now;
         self.seen_ns = at.now_ns;
         self.last_heartbeat_ms = now_ms;
     }
 
-    pub(super) fn mark_offline(&mut self, reason: &'static str) {
+    pub(crate) fn mark_offline(&mut self, reason: &'static str) {
         self.state = WorkerLifecycleState::Offline;
         self.offline_reason = Some(reason);
         goose_io::execution_log::warning("worker_offline", || {
@@ -377,11 +377,11 @@ impl WorkerEntry {
         self.active_tasks == 0 && self.maintenance_leases == 0
     }
 
-    pub(super) fn silent_longer_than(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
+    pub(crate) fn silent_longer_than(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
         now_ns.saturating_sub(self.seen_ns) > duration_ns(timeout)
     }
 
-    pub(super) fn stale_at(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
+    pub(crate) fn stale_at(&self, now_ns: u64, timeout: std::time::Duration) -> bool {
         matches!(
             self.state,
             WorkerLifecycleState::Healthy | WorkerLifecycleState::Draining
@@ -446,7 +446,7 @@ pub(crate) mod id_json {
     use serde::Serializer;
     use serde::de::Error;
 
-    pub use super::generation_json::serialize;
+    pub use crate::cluster::types::generation_json::serialize;
 
     #[derive(Deserialize)]
     #[serde(untagged)]
