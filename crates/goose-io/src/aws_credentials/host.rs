@@ -27,11 +27,11 @@ use reqsign_core::Error;
 use reqsign_core::FileRead;
 use reqsign_core::HttpSend;
 
-use super::chain::Source;
+use crate::aws_credentials::chain::Source;
 
 const LIMIT: usize = 1024 * 1024;
 
-pub(super) struct HostFiles(pub(super) Arc<GlobalContext>);
+pub(crate) struct HostFiles(pub(crate) Arc<GlobalContext>);
 
 impl fmt::Debug for HostFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,7 +244,7 @@ impl Env for HostEnv {
     }
 }
 
-pub(super) fn profile_context(host: &Arc<GlobalContext>) -> Context {
+pub(crate) fn profile_context(host: &Arc<GlobalContext>) -> Context {
     Context::new()
         .with_env(HostEnv {
             host: host.clone(),
@@ -254,10 +254,10 @@ pub(super) fn profile_context(host: &Arc<GlobalContext>) -> Context {
         .with_file_read(HostFiles(host.clone()))
 }
 
-pub(super) fn context(
+pub(crate) fn context(
     host: &Arc<GlobalContext>,
     target: Target,
-    sources: &[super::chain::Source],
+    sources: &[Source],
 ) -> reqsign_core::Result<Context> {
     let mut keys = Vec::new();
     let mut files = false;

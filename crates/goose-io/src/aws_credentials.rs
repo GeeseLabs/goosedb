@@ -17,8 +17,8 @@
 pub(crate) mod chain;
 use std::error::Error as _;
 mod host;
+/// In-memory AWS credential rotation fixture enabled strictly under `credential-test-fixtures`.
 #[cfg(feature = "credential-test-fixtures")]
-#[doc(hidden)]
 pub mod rotation_fixture;
 pub(crate) mod sigv4;
 pub(crate) mod transport;

@@ -21,9 +21,9 @@ use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
 use bytes::Bytes;
 
-use super::CachingObjectStore;
-use super::Leader;
-use super::RefillMode;
+use crate::caching::CachingObjectStore;
+use crate::caching::Leader;
+use crate::caching::RefillMode;
 
 // Limit optional writes independently of the number and size of running scans.
 pub const MAX_REFILL_BATCHES: usize = 8;

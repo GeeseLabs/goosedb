@@ -24,12 +24,12 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parquet::file::writer::SerializedFileWriter;
 
-use super::ActiveAdaptiveArrowWriter;
-use super::AdaptiveParquetWriter;
-use super::GROUP_BUFFER_MAX_BYTES;
-use super::WriterState;
-use super::estimate_batch_bytes;
 use crate::IoError;
+use crate::adaptive_encoder::ActiveAdaptiveArrowWriter;
+use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::GROUP_BUFFER_MAX_BYTES;
+use crate::adaptive_encoder::WriterState;
+use crate::adaptive_encoder::estimate_batch_bytes;
 use crate::arrow_batch::to_record_batch;
 use crate::io_channel::AsyncIoSignal;
 use crate::local_io::AdmittedFile;
@@ -37,7 +37,7 @@ use crate::parquet_writer::EncodedColumn;
 use crate::parquet_writer::GroupFactory;
 use crate::parquet_writer::append_group;
 
-pub(super) enum Output {
+pub(crate) enum Output {
     Remote(Box<SerializedFileWriter<crate::opendal_store::upload::Upload>>),
     File(AdmittedFile),
     Memory(Vec<u8>),
@@ -132,7 +132,7 @@ impl Ticket {
     }
 }
 
-pub(super) struct ParallelGroups {
+pub(crate) struct ParallelGroups {
     schema: Arc<ArrowSchema>,
     factory: Arc<GroupFactory>,
     commit: Arc<GroupCommit>,
@@ -149,15 +149,15 @@ enum GroupKind {
 }
 
 impl ParallelGroups {
-    pub(super) fn is_remote(&self) -> bool {
+    pub(crate) fn is_remote(&self) -> bool {
         self.kind == GroupKind::Remote
     }
 
-    pub(super) fn is_memory(&self) -> bool {
+    pub(crate) fn is_memory(&self) -> bool {
         self.kind == GroupKind::Memory
     }
 
-    pub(super) fn bytes_written(&self) -> u64 {
+    pub(crate) fn bytes_written(&self) -> u64 {
         match &self.commit.state.lock().file {
             Some(GroupFile::Remote(f)) => f.bytes_written() as u64,
             Some(GroupFile::File(f)) => f.bytes_written() as u64,
@@ -364,7 +364,7 @@ impl AdaptiveParquetWriter {
         Ok(Some(groups.task(batches, rows)))
     }
 
-    pub(super) fn finish_parallel(&mut self) -> exn::Result<Output, IoError> {
+    pub(crate) fn finish_parallel(&mut self) -> exn::Result<Output, IoError> {
         let WriterState::Parallel {
             mut groups,
             batches,

@@ -178,9 +178,9 @@ pub mod goose_db {
             pub use crate::goose_db::scan::tautology::stripe_always_true_by_predicates;
         }
         pub mod table_source {
-            pub use super::super::GooseTableSourceTestExt;
-            pub use super::super::ParquetMorselTestExt;
             pub use crate::goose_db::scan::GooseMorsel;
+            pub use crate::test_utils::formats::goose_db::GooseTableSourceTestExt;
+            pub use crate::test_utils::formats::goose_db::ParquetMorselTestExt;
         }
     }
 }

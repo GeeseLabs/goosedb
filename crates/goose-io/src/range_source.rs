@@ -43,11 +43,11 @@ use crate::stage_scan::encode_io_stage_scan;
 pub(crate) mod test_internal {
     #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     pub struct RangeStageScan {
-        pub(super) start: i64,
-        pub(super) stop: i64,
-        pub(super) step: i64,
-        pub(super) unit: Option<String>,
-        pub(super) inclusive: bool,
+        pub(crate) start: i64,
+        pub(crate) stop: i64,
+        pub(crate) step: i64,
+        pub(crate) unit: Option<String>,
+        pub(crate) inclusive: bool,
     }
 }
 pub(crate) use test_internal::RangeStageScan;

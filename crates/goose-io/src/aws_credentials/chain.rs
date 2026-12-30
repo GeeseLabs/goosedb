@@ -33,8 +33,8 @@ use reqsign_core::Error;
 use reqsign_core::ProvideCredential;
 use reqsign_core::Signer;
 
-pub use super::host::Target;
-use super::host::context;
+pub use crate::aws_credentials::host::Target;
+use crate::aws_credentials::host::context;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -98,7 +98,11 @@ async fn profile_chain(
         .map(str::to_owned)
         .or_else(|| ctx.env_var("AWS_PROFILE"))
         .unwrap_or_else(|| "default".into());
-    let inputs = super::profile_inputs(ctx, super::ProfileLookup::ExplicitSource).await?;
+    let inputs = crate::aws_credentials::profile_inputs(
+        ctx,
+        crate::aws_credentials::ProfileLookup::ExplicitSource,
+    )
+    .await?;
     let ctx = &inputs;
     let mut seen = HashSet::new();
     let mut roles = Vec::new();
@@ -311,7 +315,7 @@ impl Resolver {
         self.try_get_cached_with_clock(&self.now)
     }
 
-    pub(super) fn try_get_cached_with_clock(&self, now_ms: impl Fn() -> i64) -> Option<Lease> {
+    pub(crate) fn try_get_cached_with_clock(&self, now_ms: impl Fn() -> i64) -> Option<Lease> {
         let guard = self.cached.read();
         let (lease, next_refresh) = guard.as_ref()?;
         (now_ms() < *next_refresh).then(|| lease.clone())

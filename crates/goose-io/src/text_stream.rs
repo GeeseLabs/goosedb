@@ -33,8 +33,8 @@ pub enum TextCompression {
 }
 
 impl TextCompression {
+    /// Compresses `bytes` using `self` for streaming text-scan test fixtures.
     #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub fn encode_fixture(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         match self {
             Self::None => Ok(bytes.to_vec()),

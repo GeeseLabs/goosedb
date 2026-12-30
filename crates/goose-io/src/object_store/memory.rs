@@ -14,8 +14,8 @@
 
 //! In-memory single-key [`ObjectStore`] used for byte-backed table opens and tests.
 
-use super::ObjectStore;
 use crate::IoError;
+use crate::object_store::ObjectStore;
 
 pub(crate) struct MemoryBytesStore {
     pub(crate) key: String,

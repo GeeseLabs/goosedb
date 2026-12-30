@@ -18,16 +18,16 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
-use super::ARROW_EXTENSION_NAME_KEY;
-use super::ARROW_FLAG_NULLABLE;
-use super::ArrowSchema;
-use super::VARIANT_EXTENSION_NAME;
-use super::import_nested as nested;
-use super::raw::ArrowSchemaView;
 use crate::IoError;
+use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
+use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
+use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
+use crate::arrow_ffi::import_nested as nested;
+use crate::arrow_ffi::raw::ArrowSchemaView;
 
 #[derive(Debug, Clone)]
-pub(super) enum ImportedColKind {
+pub(crate) enum ImportedColKind {
     Nested(nested::Layout),
     Dictionary { index: Box<Self>, values: Box<Self> },
     Boolean,
@@ -73,7 +73,7 @@ impl ImportedColKind {
         )
     }
 
-    pub(super) fn is_map_key(&self) -> bool {
+    pub(crate) fn is_map_key(&self) -> bool {
         match self {
             Self::Dictionary { values, .. } => values.is_map_key(),
             Self::Utf8
@@ -86,7 +86,7 @@ impl ImportedColKind {
         }
     }
 
-    pub(super) fn data_type(&self) -> DataType {
+    pub(crate) fn data_type(&self) -> DataType {
         match self {
             Self::Nested(_) => DataType::Variant,
             Self::Dictionary { values, .. } => values.data_type(),
@@ -225,7 +225,7 @@ fn parse_arrow_field_format(
     }
 }
 
-pub(super) fn column_kind(
+pub(crate) fn column_kind(
     field: ArrowSchemaView<'_>,
     depth: usize,
 ) -> exn::Result<ImportedColKind, IoError> {
@@ -255,7 +255,7 @@ pub(super) fn column_kind(
 
 /// # Safety
 /// The schema tree must meet the requirements of [`import_arrow_schema`].
-pub(super) unsafe fn import_arrow_schema_internal(
+pub(crate) unsafe fn import_arrow_schema_internal(
     schema: &ArrowSchema,
     named_parameters: bool,
 ) -> exn::Result<(Schema, Vec<ImportedColKind>), IoError> {

@@ -31,18 +31,18 @@ use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::ArrowArray;
-use super::ArrowArrayStream;
-use super::ArrowSchema;
-use super::import_bytes::ByteColumnSink;
-use super::import_bytes::VariantJsonSink;
-use super::import_bytes::import_arrow_bytes;
-use super::import_bytes::import_views;
-use super::import_schema::ImportedColKind;
-pub use super::import_schema::import_arrow_schema;
-use super::import_schema::import_arrow_schema_internal;
-use super::raw::ArrowArrayView;
 use crate::IoError;
+use crate::arrow_ffi::ArrowArray;
+use crate::arrow_ffi::ArrowArrayStream;
+use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::import_bytes::ByteColumnSink;
+use crate::arrow_ffi::import_bytes::VariantJsonSink;
+use crate::arrow_ffi::import_bytes::import_arrow_bytes;
+use crate::arrow_ffi::import_bytes::import_views;
+use crate::arrow_ffi::import_schema::ImportedColKind;
+pub use crate::arrow_ffi::import_schema::import_arrow_schema;
+use crate::arrow_ffi::import_schema::import_arrow_schema_internal;
+use crate::arrow_ffi::raw::ArrowArrayView;
 
 fn decode_dictionary_indices<T: ArrowNativeType + TryInto<u32>>(
     array: ArrowArrayView<'_>,
@@ -66,7 +66,7 @@ fn decode_dictionary_indices<T: ArrowNativeType + TryInto<u32>>(
     Ok(result.freeze())
 }
 
-pub(super) fn import_arrow_column(
+pub(crate) fn import_arrow_column(
     array: ArrowArrayView<'_>,
     kind: &ImportedColKind,
     start: usize,

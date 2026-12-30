@@ -23,13 +23,13 @@ use goose_ir::Schema;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::custom::CustomStageScan;
 use crate::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::reader::TrackedFile;
+use crate::stage_scan::custom::CustomStageScan;
 use crate::text_source::TextFormat;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

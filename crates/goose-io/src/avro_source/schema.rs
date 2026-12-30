@@ -19,12 +19,12 @@ use std::sync::Arc;
 
 use goose_ir::DataType;
 
-use super::MAX_SCHEMA_DEPTH;
-use super::SYNC_MARKER_LEN;
 use crate::IoError;
+use crate::avro_source::MAX_SCHEMA_DEPTH;
+use crate::avro_source::SYNC_MARKER_LEN;
 
 #[derive(Debug, Clone)]
-pub(super) enum AvroCodec {
+pub(crate) enum AvroCodec {
     Null,
     Deflate,
     Snappy,
@@ -32,7 +32,7 @@ pub(super) enum AvroCodec {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum AvroType {
+pub(crate) enum AvroType {
     Null,
     Boolean,
     Int,
@@ -68,13 +68,13 @@ pub(super) enum AvroType {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct AvroField {
-    pub(super) name: String,
-    pub(super) ty: AvroType,
+pub(crate) struct AvroField {
+    pub(crate) name: String,
+    pub(crate) ty: AvroType,
 }
 
 impl AvroType {
-    pub(super) fn unwrap_nullable(&self) -> (&AvroType, bool) {
+    pub(crate) fn unwrap_nullable(&self) -> (&AvroType, bool) {
         if let Self::Union(branches) = self
             && branches.len() == 2
         {
@@ -88,7 +88,7 @@ impl AvroType {
         (self, matches!(self, Self::Null | Self::Union(_)))
     }
 
-    pub(super) fn to_goose_type(&self) -> (DataType, bool) {
+    pub(crate) fn to_goose_type(&self) -> (DataType, bool) {
         let (inner, nullable) = self.unwrap_nullable();
         let dt = match inner {
             Self::Null => DataType::Null,
@@ -114,7 +114,7 @@ impl AvroType {
 
     // Named records share storage, but decoding visits each occurrence. Bound
     // both the expanded tree and its depth before walking it for any rows.
-    pub(super) fn check_expansion(
+    pub(crate) fn check_expansion(
         &self,
         depth: usize,
         remaining: &mut usize,
@@ -142,7 +142,7 @@ impl AvroType {
         Ok(())
     }
 
-    pub(super) fn has_zero_byte_encoding(&self) -> bool {
+    pub(crate) fn has_zero_byte_encoding(&self) -> bool {
         match self {
             Self::Null => true,
             Self::Fixed { size } | Self::DecimalFixed { size, .. } => *size == 0,
@@ -153,28 +153,28 @@ impl AvroType {
 }
 
 #[derive(Debug)]
-pub(super) struct AvroFileHeader {
-    pub(super) fields: Arc<[AvroField]>,
-    pub(super) codec: AvroCodec,
-    pub(super) sync_marker: [u8; SYNC_MARKER_LEN],
-    pub(super) data_offset: u64,
+pub(crate) struct AvroFileHeader {
+    pub(crate) fields: Arc<[AvroField]>,
+    pub(crate) codec: AvroCodec,
+    pub(crate) sync_marker: [u8; SYNC_MARKER_LEN],
+    pub(crate) data_offset: u64,
 }
 
-pub(super) struct ByteCursor<'a> {
+pub(crate) struct ByteCursor<'a> {
     buf: &'a [u8],
-    pub(super) pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> ByteCursor<'a> {
-    pub(super) fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    pub(super) fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
-    pub(super) fn read_byte(&mut self) -> exn::Result<u8, IoError> {
+    pub(crate) fn read_byte(&mut self) -> exn::Result<u8, IoError> {
         let b = *self
             .buf
             .get(self.pos)
@@ -183,7 +183,7 @@ impl<'a> ByteCursor<'a> {
         Ok(b)
     }
 
-    pub(super) fn read_exact(&mut self, len: usize) -> exn::Result<&'a [u8], IoError> {
+    pub(crate) fn read_exact(&mut self, len: usize) -> exn::Result<&'a [u8], IoError> {
         let end = self
             .pos
             .checked_add(len)
@@ -196,7 +196,7 @@ impl<'a> ByteCursor<'a> {
         Ok(slice)
     }
 
-    pub(super) fn read_varint_u64(&mut self) -> exn::Result<u64, IoError> {
+    pub(crate) fn read_varint_u64(&mut self) -> exn::Result<u64, IoError> {
         let mut result = 0u64;
         let mut shift = 0u32;
         for _ in 0..10 {
@@ -213,30 +213,30 @@ impl<'a> ByteCursor<'a> {
         exn::bail!(IoError::data_corruption("Avro varint exceeds 10 bytes"))
     }
 
-    pub(super) fn read_long(&mut self) -> exn::Result<i64, IoError> {
+    pub(crate) fn read_long(&mut self) -> exn::Result<i64, IoError> {
         let raw = self.read_varint_u64()?;
         Ok(((raw >> 1) as i64) ^ (-((raw & 1) as i64)))
     }
 
-    pub(super) fn read_int(&mut self) -> exn::Result<i32, IoError> {
+    pub(crate) fn read_int(&mut self) -> exn::Result<i32, IoError> {
         let v = self.read_long()?;
         i32::try_from(v)
             .map_err(|_| IoError::data_corruption("Avro int out of 32-bit range").into())
     }
 
-    pub(super) fn read_len(&mut self) -> exn::Result<usize, IoError> {
+    pub(crate) fn read_len(&mut self) -> exn::Result<usize, IoError> {
         let n = self.read_long()?;
         usize::try_from(n).map_err(|_| {
             IoError::data_corruption(format!("Negative or oversized Avro length: {n}")).into()
         })
     }
 
-    pub(super) fn read_bytes(&mut self) -> exn::Result<&'a [u8], IoError> {
+    pub(crate) fn read_bytes(&mut self) -> exn::Result<&'a [u8], IoError> {
         let len = self.read_len()?;
         self.read_exact(len)
     }
 
-    pub(super) fn read_string(&mut self) -> exn::Result<String, IoError> {
+    pub(crate) fn read_string(&mut self) -> exn::Result<String, IoError> {
         let bytes = self.read_bytes()?;
         std::str::from_utf8(bytes).map(str::to_owned).map_err(|e| {
             IoError::data_corruption(format!("Invalid UTF-8 in Avro string: {e}")).into()
@@ -254,7 +254,7 @@ fn qualify_name(name: &str, namespace: Option<&str>) -> String {
     }
 }
 
-pub(super) fn parse_avro_schema(
+pub(crate) fn parse_avro_schema(
     value: &serde_json::Value,
     namespace: Option<&str>,
     named: &mut HashMap<String, AvroType>,

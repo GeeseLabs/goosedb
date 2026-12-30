@@ -33,15 +33,15 @@ use std::task::Waker;
 use asyncband::event::ManualResetEvent;
 use parking_lot::Mutex;
 
-use super::BoxFuture;
-use super::JoinAllResults;
-use super::io_deadline;
-use super::query_read;
-use super::query_scan;
-use super::spawn_io;
 use crate::IoError;
 use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;
+use crate::object_store::BoxFuture;
+use crate::object_store::JoinAllResults;
+use crate::object_store::io_deadline;
+use crate::object_store::query_read;
+use crate::object_store::query_scan;
+use crate::object_store::spawn_io;
 
 const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;

@@ -131,8 +131,8 @@ impl Drop for PooledChunkBuf {
 pub(crate) mod test_internal {
     #[derive(Debug)]
     pub struct CachedFd {
-        pub(super) file: std::sync::Arc<std::fs::File>,
-        pub(super) referenced: std::sync::atomic::AtomicBool,
+        pub(crate) file: std::sync::Arc<std::fs::File>,
+        pub(crate) referenced: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(target_os = "linux")]
@@ -145,20 +145,20 @@ pub(crate) mod test_internal {
     #[derive(Debug)]
     pub struct FdPool {
         pub entries: Vec<std::sync::Arc<CachedFd>>,
-        pub(super) clock_hand: usize,
-        pub(super) capacity: usize,
+        pub(crate) clock_hand: usize,
+        pub(crate) capacity: usize,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FileIdentity {
         #[cfg(unix)]
-        pub(super) dev_ino: (u64, u64),
+        pub(crate) dev_ino: (u64, u64),
         #[cfg(windows)]
-        pub(super) file_id: crate::windows_file::WindowsFileId,
+        pub(crate) file_id: crate::windows_file::WindowsFileId,
         #[cfg(windows)]
-        pub(super) creation_time: u64,
-        pub(super) len: u64,
-        pub(super) modified: Option<std::time::SystemTime>,
+        pub(crate) creation_time: u64,
+        pub(crate) len: u64,
+        pub(crate) modified: Option<std::time::SystemTime>,
     }
 }
 pub(crate) use test_internal::CachedFd;

@@ -30,7 +30,7 @@ use opendal::HttpTransporter;
 use opendal::raw::oio::ReadStream;
 use reqsign_core::SignRequest;
 
-use super::chain::Resolver;
+use crate::aws_credentials::chain::Resolver;
 
 pub struct WorkloadTransport {
     pub inner: HttpTransporter,
@@ -97,7 +97,7 @@ fn refreshable_code(status: StatusCode, code: &str) -> bool {
 
 /// Reads the `Code` element of an XML error body or the `code`/`__type`
 /// member of a JSON error body.
-pub(super) fn error_code(body: &[u8]) -> Option<String> {
+pub(crate) fn error_code(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct XmlError {
         #[serde(rename = "Code")]

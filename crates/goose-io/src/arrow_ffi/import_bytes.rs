@@ -31,11 +31,11 @@ use goose_vector::StringView;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::vector::StringViewBuilder;
 
-use super::import_schema::ImportedColKind;
-use super::raw::ArrowArrayView;
 use crate::IoError;
+use crate::arrow_ffi::import_schema::ImportedColKind;
+use crate::arrow_ffi::raw::ArrowArrayView;
 
-pub(super) trait ArrowOffset: ArrowNativeType {
+pub(crate) trait ArrowOffset: ArrowNativeType {
     const LABEL: &'static str;
     fn into_non_neg_usize(self) -> Option<usize>;
 }
@@ -54,7 +54,7 @@ impl ArrowOffset for i64 {
     }
 }
 
-pub(super) trait ByteColumnSink {
+pub(crate) trait ByteColumnSink {
     fn append_null(&mut self);
     fn append_bytes(&mut self, bytes: &[u8], offset_label: &str) -> exn::Result<(), IoError>;
     fn finish(self) -> FlatVector;
@@ -91,9 +91,9 @@ impl ByteColumnSink for BinaryViewBuilder {
     }
 }
 
-pub(super) struct VariantJsonSink {
-    pub(super) builder: VariantVectorBuilder,
-    pub(super) scratch: VariantBuilder,
+pub(crate) struct VariantJsonSink {
+    pub(crate) builder: VariantVectorBuilder,
+    pub(crate) scratch: VariantBuilder,
 }
 
 impl ByteColumnSink for VariantJsonSink {
@@ -127,7 +127,7 @@ struct ViewSlab<'a> {
 
 type ImportedViews<T> = (AlignedBuffer<T>, Arc<Vec<StringBuffer>>);
 
-pub(super) fn import_views<T: Copy + Default + Send + Sync + 'static>(
+pub(crate) fn import_views<T: Copy + Default + Send + Sync + 'static>(
     array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     text: bool,
@@ -252,7 +252,7 @@ fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
     Ok(sink.finish())
 }
 
-pub(super) fn import_arrow_bytes<O: ArrowOffset>(
+pub(crate) fn import_arrow_bytes<O: ArrowOffset>(
     array: ArrowArrayView<'_>,
     nulls: Option<&Bitmap>,
     kind: &ImportedColKind,

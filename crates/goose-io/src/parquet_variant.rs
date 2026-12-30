@@ -34,7 +34,7 @@ pub(crate) mod test_internal {
     #[derive(Debug, Default, Clone)]
     pub struct ArrowScanCache {
         pub inner: goose_parquet::variant::ArrowScanCache,
-        pub(super) iceberg_fields: std::collections::HashMap<
+        pub(crate) iceberg_fields: std::collections::HashMap<
             usize,
             std::sync::Arc<crate::iceberg::reader::variant_evolution::EvolvedField>,
         >,

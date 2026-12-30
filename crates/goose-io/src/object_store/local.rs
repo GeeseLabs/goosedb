@@ -24,18 +24,20 @@ use bytes::Bytes;
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
-use super::BoxFuture;
-use super::ByteRange;
-use super::CoalesceOptions;
-use super::ObjectReadMetadata;
-use super::ObjectStore;
-use super::ObjectStoreMetrics;
-use super::prepare_coalesced_requests;
-use super::reassemble_span_into_outputs;
-use super::verify_pinned_metadata;
-use super::verify_pinned_ranges;
 use crate::IoError;
 use crate::caching::CacheHint;
+use crate::object_store::BoxFuture;
+use crate::object_store::ByteRange;
+use crate::object_store::CoalesceOptions;
+use crate::object_store::IoRequestContext;
+use crate::object_store::ObjectReadMetadata;
+use crate::object_store::ObjectStore;
+use crate::object_store::ObjectStoreMetrics;
+use crate::object_store::prepare_coalesced_requests;
+use crate::object_store::reassemble_span_into_outputs;
+use crate::object_store::spawn_blocking_at;
+use crate::object_store::verify_pinned_metadata;
+use crate::object_store::verify_pinned_ranges;
 
 #[derive(Default)]
 pub struct LocalFileStore {
@@ -246,9 +248,9 @@ impl ObjectStore for LocalFileStore {
             let path = self.checked_path(key)?;
             let pread = self.open_pread(&path)?;
             let t0 = fastant::Instant::now();
-            let request = super::IoRequestContext::for_poll().await;
+            let request = IoRequestContext::for_poll().await;
             let pread = pread.with_tenant(request.tenant.clone());
-            let data = super::spawn_blocking_at(request.deadline, move || {
+            let data = spawn_blocking_at(request.deadline, move || {
                 pread
                     .read_column_chunk(start, len)
                     .map(|slice| slice.data().clone())
@@ -295,26 +297,25 @@ impl ObjectStore for LocalFileStore {
             };
             let count = ranges.len();
             let t0 = fastant::Instant::now();
-            let request = super::IoRequestContext::for_poll().await;
+            let request = IoRequestContext::for_poll().await;
             let reader = pread.clone().with_tenant(request.tenant.clone());
-            let result =
-                super::spawn_blocking_at(request.deadline, move || -> exn::Result<_, IoError> {
-                    let mut stripes = vec![Vec::new(); plan.spans.len()];
-                    let mut transferred = 0;
-                    let requests = plan.requests.len();
-                    for (span, _, start, len) in plan.requests {
-                        let bytes = reader.read_column_chunk(start, len)?.data().clone();
-                        stripes[span].push((start, bytes));
-                        transferred += len as u64;
-                    }
-                    let mut outputs = vec![Bytes::new(); count];
-                    for (span, stripes) in plan.spans.iter().zip(&stripes) {
-                        reassemble_span_into_outputs(span, stripes, &mut outputs)?;
-                    }
-                    Ok((outputs, transferred, requests))
-                })
-                .await
-                .map_err(|e| IoError::transport(e.to_string()))?;
+            let result = spawn_blocking_at(request.deadline, move || -> exn::Result<_, IoError> {
+                let mut stripes = vec![Vec::new(); plan.spans.len()];
+                let mut transferred = 0;
+                let requests = plan.requests.len();
+                for (span, _, start, len) in plan.requests {
+                    let bytes = reader.read_column_chunk(start, len)?.data().clone();
+                    stripes[span].push((start, bytes));
+                    transferred += len as u64;
+                }
+                let mut outputs = vec![Bytes::new(); count];
+                for (span, stripes) in plan.spans.iter().zip(&stripes) {
+                    reassemble_span_into_outputs(span, stripes, &mut outputs)?;
+                }
+                Ok((outputs, transferred, requests))
+            })
+            .await
+            .map_err(|e| IoError::transport(e.to_string()))?;
             let elapsed_ns = t0.elapsed().as_nanos() as u64;
             verify_pinned_metadata(fd_metadata(), expected)?;
             verify_pinned_metadata(file_version(&path).map(as_metadata), expected)?;

@@ -21,15 +21,15 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::VariantVectorBuilder;
 
-use super::import::import_arrow_column;
-use super::import_schema::ImportedColKind;
-use super::import_schema::column_kind;
-use super::raw::ArrowArrayView;
-use super::raw::ArrowSchemaView;
 use crate::IoError;
+use crate::arrow_ffi::import::import_arrow_column;
+use crate::arrow_ffi::import_schema::ImportedColKind;
+use crate::arrow_ffi::import_schema::column_kind;
+use crate::arrow_ffi::raw::ArrowArrayView;
+use crate::arrow_ffi::raw::ArrowSchemaView;
 
 #[derive(Debug, Clone)]
-pub(super) enum Layout {
+pub(crate) enum Layout {
     Struct(Vec<(String, ImportedColKind)>),
     List {
         child: Box<ImportedColKind>,
@@ -42,14 +42,14 @@ pub(super) enum Layout {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Offsets {
+pub(crate) enum Offsets {
     I32,
     I64,
     Fixed(usize),
 }
 
 impl Layout {
-    pub(super) fn parse(
+    pub(crate) fn parse(
         fmt: &str,
         field: ArrowSchemaView<'_>,
         depth: usize,
@@ -110,7 +110,7 @@ impl Layout {
         }))
     }
 
-    pub(super) fn import(
+    pub(crate) fn import(
         &self,
         array: ArrowArrayView<'_>,
         nulls: Option<&Bitmap>,

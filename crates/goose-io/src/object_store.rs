@@ -45,10 +45,8 @@ pub(crate) mod wire_reads;
 pub use local::LocalFileStore;
 pub use local::file_version;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use sim::SimulatedObjectStore;
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub use sim::SimulatedObjectStoreConfig;
 pub use wire_reads::WireReadSnapshot;
 pub use wire_reads::WireReads;
@@ -797,7 +795,7 @@ struct ReadyState {
     parent: Option<Waker>,
 }
 
-struct ReadyQueue {
+pub(crate) struct ReadyQueue {
     state: Mutex<ReadyState>,
 }
 
@@ -830,12 +828,13 @@ pub(crate) mod test_internal {
     /// Zero-dependency concurrent future join combinator for borrowed futures (`Pin<Box<dyn Future
     /// + Send + '_>>`) with O(1)-per-wakeup readiness tracking.
     pub struct JoinAllResults<'a, T> {
-        pub(super) futures: Vec<Option<super::BoxFuture<'a, exn::Result<T, crate::IoError>>>>,
-        pub(super) results: Vec<Option<T>>,
-        pub(super) wakers: Vec<std::task::Waker>,
-        pub(super) ready: std::sync::Arc<super::ReadyQueue>,
-        pub(super) remaining: usize,
-        pub(super) started: bool,
+        pub(crate) futures:
+            Vec<Option<crate::object_store::BoxFuture<'a, exn::Result<T, crate::IoError>>>>,
+        pub(crate) results: Vec<Option<T>>,
+        pub(crate) wakers: Vec<std::task::Waker>,
+        pub(crate) ready: std::sync::Arc<crate::object_store::ReadyQueue>,
+        pub(crate) remaining: usize,
+        pub(crate) started: bool,
     }
 }
 pub(crate) use test_internal::JoinAllResults;

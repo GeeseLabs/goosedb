@@ -27,12 +27,12 @@ use reqsign_core::SignRequest;
 use reqsign_core::hash::hex_sha256;
 use serde_json::Value;
 
-use super::AwsCredentials;
-use super::chain::Lease;
-use super::chain::Resolver;
-use super::transport::error_code;
 use crate::IoError;
 use crate::auth::CallerIdentity;
+use crate::aws_credentials::AwsCredentials;
+use crate::aws_credentials::chain::Lease;
+use crate::aws_credentials::chain::Resolver;
+use crate::aws_credentials::transport::error_code;
 use crate::http_client::HttpResponse;
 use crate::http_client::validate_http_url;
 use crate::mounts::MountSpec;
