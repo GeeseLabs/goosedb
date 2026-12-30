@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
+use goose_test_utils::fuzz::setting;
 use goose_test_utils::sql_fixture::SqlFixture;
 
 struct Case {
@@ -219,13 +219,6 @@ fn run_seeds(start: u64, count: u64) {
             coverage.fallbacks
         );
     }
-}
-
-fn setting(key: &str, default: u64) -> u64 {
-    GlobalContext::global().env_var(key).map_or(default, |s| {
-        s.parse()
-            .unwrap_or_else(|_| panic!("{key} must be an unsigned integer"))
-    })
 }
 
 #[test]

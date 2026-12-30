@@ -27,13 +27,23 @@ without a fuzzing toolchain:
 
 ```sh
 cargo test -p goose-test-utils --test fuzz_smoke
-cargo test -p goose-control --test it fuzzing
+cargo test -p goose-control --test unit fuzzing
 # A different mutation stream, or more cases per target:
 GOOSE_FUZZ_SMOKE_SEED=7 GOOSE_FUZZ_SMOKE_CASES=20000 cargo test --release -p goose-test-utils --test fuzz_smoke
 ```
 
-A failing smoke case reports its case number and the input bytes in hex. Save the bytes to a
-file and pass the file to the matching fuzz target to replay it.
+A failing smoke case reports the zero-based case number, user seed, derived seed and exact
+input bytes in hex. Set `GOOSE_FUZZ_SMOKE_SEED` to the decimal **user seed** to repeat the
+stream. The runner XORs that seed with the target ID. Corpus entries run first and do not
+count toward `GOOSE_FUZZ_SMOKE_CASES`. Both settings also apply to HTTP.
+
+To replay just the bytes, substitute the reported hex and target in this example.
+
+```sh
+cd fuzz
+python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex("010203"))' > case.bin
+cargo +nightly fuzz run fuzz_variant case.bin
+```
 
 Almost every byte of a `.goose` file is covered by a CRC32. `fuzz_goose_v2` therefore treats an
 input that starts with the file magic as a whole file, read both as is and after

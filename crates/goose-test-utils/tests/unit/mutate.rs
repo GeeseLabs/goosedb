@@ -13,8 +13,10 @@
 // limitations under the License.
 
 mod tests {
-    use std::panic::catch_unwind;
+    use std::process::Command;
 
+    use goose_ir::GlobalContext;
+    use goose_test_utils::fuzz::Smoke;
     use goose_test_utils::fuzz::smoke;
     use goose_test_utils::test_utils::MAX_INPUT_BYTES;
 
@@ -33,11 +35,35 @@ mod tests {
 
     #[test]
     fn panics_report_the_failing_input() {
-        let err = catch_unwind(|| smoke(1, 0, &[vec![0xAB]], |_| panic!("boom"))).unwrap_err();
-        let message = err.downcast_ref::<String>().unwrap();
-        assert!(
-            message.contains("boom") && message.ends_with("input: ab"),
-            "{message}"
-        );
+        const CHILD: &str = "GOOSE_SMOKE_PANIC_CHILD";
+        if let Some(mode) = GlobalContext::current().env_var(CHILD) {
+            let corpus = [vec![1, 2, 3]];
+            if mode == "raw" {
+                smoke(12, 1, &corpus, |_| panic!("original"));
+            } else {
+                Smoke::from_env(5, 1).run(&corpus, |_| panic!("original"));
+            }
+            return;
+        }
+
+        for (mode, derived) in [("raw", 12), ("target", 9)] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mutate::tests::panics_report_the_failing_input"])
+                .env_remove("RUST_TEST_NOCAPTURE")
+                .env(CHILD, mode)
+                .env("GOOSE_FUZZ_SMOKE_SEED", "12")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(log.contains("original"), "{log}");
+            assert!(
+                log.contains(&format!(
+                    "fuzz case 0 (user seed 12, derived seed {derived})"
+                )),
+                "{log}"
+            );
+            assert!(log.contains("input: 010203"), "{log}");
+        }
     }
 }
