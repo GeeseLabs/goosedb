@@ -58,6 +58,7 @@ tikv-jemalloc-sys = { workspace = true }
 [dev-dependencies]
 fastant = { workspace = true }
 goose-dataframe = { workspace = true, features = ["test-utils"] }
+goose-distributed = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = [
   "credential-test-fixtures",

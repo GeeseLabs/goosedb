@@ -45,7 +45,7 @@ impl DriverSignal {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn notify(&self) {
+    pub fn notify(&self) {
         let subscribers = {
             let mut listeners = self.pools.lock();
             self.generation.fetch_add(1, Ordering::Release);

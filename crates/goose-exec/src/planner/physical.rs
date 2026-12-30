@@ -281,7 +281,7 @@ pub enum PhysicalPlan {
 // Read and write traversal share the exhaustive classification and the same child order.
 macro_rules! physical_inputs {
     ($unary:ident, $each:ident $(, $mutable:ident)?) => {
-        pub(crate) fn $unary(&$($mutable)? self) -> Option<&$($mutable)? Self> {
+        pub fn $unary(&$($mutable)? self) -> Option<&$($mutable)? Self> {
             match self {
                 Self::Filter { input, .. }
                 | Self::Project { input, .. }
@@ -318,7 +318,7 @@ macro_rules! physical_inputs {
     };
 }
 impl PhysicalPlan {
-    pub(crate) fn take(&mut self) -> Self {
+    pub fn take(&mut self) -> Self {
         std::mem::replace(
             self,
             Self::EmptyRelation {

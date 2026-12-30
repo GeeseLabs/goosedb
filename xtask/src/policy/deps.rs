@@ -93,6 +93,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "exn",
             "goose-control",
             "goose-dataframe",
+            "goose-distributed",
             "goose-exec",
             "goose-io",
             "goose-ir",
@@ -119,6 +120,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "bytes",
             "exn",
             "fastant",
+            "goose-distributed",
             "goose-exec",
             "goose-io",
             "goose-ir",
@@ -145,12 +147,23 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "parking_lot",
             "tikv-jemallocator",
         ]),
+        "goose-distributed" => Some(&[
+            "exn",
+            "fastant",
+            "goose-exec",
+            "goose-format",
+            "goose-function",
+            "goose-ir",
+            "goose-vector",
+            "parking_lot",
+            "rkyv",
+            "stacksafe",
+        ]),
         "goose-exec" => Some(&[
             "crossbeam-deque",
             "datasketches",
             "exn",
             "fastant",
-            "goose-format",
             "goose-function",
             "goose-ir",
             "goose-vector",
@@ -258,6 +271,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
         "goose-sample" => Some(&["exn", "goose-ir", "goose-vector", "serde", "serde_json"]),
         "goose-session" => Some(&[
             "exn",
+            "goose-distributed",
             "goose-exec",
             "goose-io",
             "goose-ir",
@@ -279,6 +293,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
         "goose-test-utils" => Some(&[
             "exn",
             "goose-dataframe",
+            "goose-distributed",
             "goose-exec",
             "goose-function",
             "goose-io",
@@ -329,6 +344,8 @@ pub fn check_normal_dependencies(
             | "goose-exec"
     ) {
         for forbidden in [
+            "goose-distributed",
+            "goose-format",
             "goose-io",
             "goose-parquet",
             "goose-sample",
@@ -348,12 +365,32 @@ pub fn check_normal_dependencies(
                 ));
             }
         }
-        // `goose-format` is pure in-memory encoding with no I/O or async runtime, so
-        // `goose-exec` may depend on it directly while lower core crates keep it out.
-        if package_name != "goose-exec" && normal.contains("goose-format") {
-            return Err(format!(
-                "{package_name} must not have normal dependency on goose-format"
-            ));
+    }
+
+    if package_name == "goose-distributed" {
+        for forbidden in [
+            "goose-io",
+            "goose-parquet",
+            "goose-sample",
+            "goose-session",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "tokio",
+            "serde",
+            "arrow-array",
+            "arrow-buffer",
+            "arrow-schema",
+            "parquet",
+        ]
+        .into_iter()
+        .chain(IO_ONLY)
+        {
+            if normal.contains(forbidden) {
+                return Err(format!(
+                    "goose-distributed must not have normal dependency on {forbidden}"
+                ));
+            }
         }
     }
 
@@ -363,6 +400,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-distributed",
             "goose-session",
             "goose-dataframe",
             "goose-control",
@@ -411,6 +449,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-distributed",
             "goose-session",
             "goose-dataframe",
             "goose-control",
@@ -433,6 +472,7 @@ pub fn check_normal_dependencies(
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
+            "goose-distributed",
             "goose-session",
             "goose-dataframe",
             "goose-control",

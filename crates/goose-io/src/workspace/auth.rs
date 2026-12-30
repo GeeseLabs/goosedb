@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use goose_iceberg_workspace as shared;
 use goose_ir::GlobalContext;
@@ -25,6 +26,7 @@ use crate::workspace::TrustPosture;
 use crate::workspace::codec::map_workspace_error;
 
 fn resolve(
+    host: &GlobalContext,
     auth_name: &str,
     value: &SecretValue,
     posture: &TrustPosture,
@@ -33,7 +35,6 @@ fn resolve(
     if shared_secret.is_host_bound() && *posture != TrustPosture::TrustedHost {
         exn::bail!(IoError::access_denied("Host credentials require trust"));
     }
-    let host = GlobalContext::current();
     shared_secret
         .resolve_with(
             auth_name,
@@ -47,6 +48,16 @@ fn resolve(
 }
 
 pub fn compile_auth(
+    name: &str,
+    auth: &AuthSpec,
+    posture: &TrustPosture,
+) -> exn::Result<Option<SecretSpec>, IoError> {
+    let host = crate::workspace::ambient_host();
+    compile_auth_for_host(&host, name, auth, posture)
+}
+
+pub fn compile_auth_for_host(
+    host: &Arc<GlobalContext>,
     name: &str,
     auth: &AuthSpec,
     posture: &TrustPosture,
@@ -75,10 +86,10 @@ pub fn compile_auth(
             if *internal {
                 props.insert("internal", "true".into());
             }
-            props.insert("key_id", resolve(name, access_key_id, posture)?);
-            props.insert("secret", resolve(name, secret_access_key, posture)?);
+            props.insert("key_id", resolve(host, name, access_key_id, posture)?);
+            props.insert("secret", resolve(host, name, secret_access_key, posture)?);
             if let Some(token) = session_token {
-                props.insert("session_token", resolve(name, token, posture)?);
+                props.insert("session_token", resolve(host, name, token, posture)?);
             }
             "s3"
         }
@@ -92,7 +103,8 @@ pub fn compile_auth(
             if *posture != TrustPosture::TrustedHost {
                 exn::bail!(IoError::access_denied("AWS credentials require trust"));
             }
-            return Ok(Some(SecretSpec::aws_chain(
+            return Ok(Some(SecretSpec::aws_chain_for_host(
+                Arc::clone(host),
                 name,
                 *internal,
                 profile.clone(),
@@ -116,7 +128,7 @@ pub fn compile_auth(
                 );
             }
             if let Some(token) = token {
-                props.insert("token", resolve(name, token, posture)?);
+                props.insert("token", resolve(host, name, token, posture)?);
             }
             "gcs"
         }
@@ -131,15 +143,15 @@ pub fn compile_auth(
             put("endpoint", endpoint);
             props.insert("account_name", account_name.clone());
             if let Some(token) = sas_token {
-                props.insert("sas_token", resolve(name, token, posture)?);
+                props.insert("sas_token", resolve(host, name, token, posture)?);
             }
             if let Some(key) = access_key {
-                props.insert("secret", resolve(name, key, posture)?);
+                props.insert("secret", resolve(host, name, key, posture)?);
             }
             "azure"
         }
         AuthSpec::Bearer { token } => {
-            props.insert("token", resolve(name, token, posture)?);
+            props.insert("token", resolve(host, name, token, posture)?);
             "bearer"
         }
         AuthSpec::OAuth2 {
@@ -152,8 +164,11 @@ pub fn compile_auth(
             put("audience", audience);
             put("oauth2_scope", scope);
             props.insert("token_url", token_url.clone());
-            props.insert("client_id", resolve(name, client_id, posture)?);
-            props.insert("client_secret", resolve(name, client_secret, posture)?);
+            props.insert("client_id", resolve(host, name, client_id, posture)?);
+            props.insert(
+                "client_secret",
+                resolve(host, name, client_secret, posture)?,
+            );
             "oauth2"
         }
         // Delegated per-caller auth modes do not compile to static SecretSpecs; they attach

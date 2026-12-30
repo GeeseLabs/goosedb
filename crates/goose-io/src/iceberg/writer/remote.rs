@@ -56,7 +56,7 @@ use crate::iceberg::writer::prepare::idempotent_commit_result;
 use crate::iceberg::writer::prepare::prepare_commit_state;
 use crate::iceberg::writer::prepare::validate_bound_table;
 use crate::iceberg::writer::publish::RemoteMetadataPublish;
-use crate::iceberg::writer::publish::current_timestamp_ms;
+use crate::iceberg::writer::publish::current_timestamp_ms_for_host;
 use crate::iceberg::writer::publish::publish_remote_metadata_cas;
 use crate::iceberg::writer::publish::serialize_iceberg_metadata_json;
 use crate::iceberg::writer::publish::write_remote_version_hint;
@@ -71,8 +71,8 @@ use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 use crate::sink::SinkWriteMode;
+use crate::sink::lock::new_run_id_for_host;
 use crate::sink::lock_sink_target;
-use crate::sink::new_run_id;
 
 /// Maximum optimistic CAS retry attempts for concurrent remote Iceberg `Append` commits.
 const MAX_REMOTE_CAS_ATTEMPTS: usize = 3;
@@ -154,6 +154,7 @@ impl IcebergTableWriter {
         options: &SinkOptions,
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
+        let (host, io) = crate::object_store::ambient_host_and_io();
         let (mode, error_if_exists) = commit_mode(write_mode);
         validate_format_version(options.effective_iceberg_format_version())?;
         let staged_fallback_fmt = staged_files
@@ -258,6 +259,7 @@ impl IcebergTableWriter {
                     find_idempotent_snapshot(&existing_meta, idempotency_key)
                 {
                     cleanup_uncommitted_remote_staged(
+                        &io,
                         &store,
                         &obj_store,
                         &base_uri,
@@ -273,7 +275,7 @@ impl IcebergTableWriter {
                 }
             }
             // A replay can refer to worker files that the existing table already publishes.
-            crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+            io.retain_uncertain_uploads(worker_uris());
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
                 "Iceberg table already exists at '{}'",
                 redact_uri(&base_uri)
@@ -315,6 +317,7 @@ impl IcebergTableWriter {
                 {
                     if uploaded.is_some() {
                         protect_committed_worker_files(
+                            &io,
                             &obj_store,
                             &base_uri,
                             existing_meta,
@@ -325,6 +328,7 @@ impl IcebergTableWriter {
                         cleanup_uncommitted_local_paths(staged_files);
                     } else {
                         cleanup_uncommitted_remote_staged(
+                            &io,
                             &store,
                             &obj_store,
                             &base_uri,
@@ -340,7 +344,7 @@ impl IcebergTableWriter {
                     ));
                 }
             }
-            let now_ms = current_timestamp_ms();
+            let now_ms = current_timestamp_ms_for_host(&host);
             let state = prepare_commit_state(
                 existing,
                 retry_id,
@@ -360,7 +364,7 @@ impl IcebergTableWriter {
             )
             .inspect_err(|_| {
                 if options.expected_version.is_checked() {
-                    crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                    io.retain_uncertain_uploads(worker_uris());
                 }
             })?;
 
@@ -370,20 +374,21 @@ impl IcebergTableWriter {
                 Some(files) => files,
                 None => {
                     let files = upload_staged_files(
+                        &host,
                         &store,
                         &base_uri,
                         staged_files,
                         &mut uploaded_data_artifacts,
                     )?;
                     if matches!(&catalog, Some(CatalogCommit::S3Cas(commit)) if commit.is_stale()) {
-                        retain_worker_files(worker_uris(), &mut uploaded_data_artifacts.keys);
+                        retain_worker_files(&io, worker_uris(), &mut uploaded_data_artifacts.keys);
                     }
                     uploaded.insert(files)
                 }
             };
             let prepared = prepare_uploaded_entries(uploaded_files, schema, &state.active_schema)?;
 
-            let attempt_id = new_run_id();
+            let attempt_id = new_run_id_for_host(&host);
             let attempt_base_snapshot_id = state.parent_snapshot_id;
             let prior_log = state.prior_meta_log_entry.clone();
             let next_ver = state.next_version;
@@ -419,12 +424,13 @@ impl IcebergTableWriter {
                         if err.code != goose_ir::ErrorCode::CasConflict =>
                     {
                         attempt_artifacts.keys = attempts;
-                        retain_worker_files(worker_uris(), &mut uploads);
+                        retain_worker_files(&io, worker_uris(), &mut uploads);
                         uploaded_data_artifacts.keys = uploads;
                         return Err(err);
                     }
                     CommitOutcome::NotCommitted(err) => {
                         let ctx = IdempotentConflictCtx {
+                            io: &io,
                             s3_cas: Some(commit),
                             rest: None,
                             store: &store,
@@ -454,7 +460,7 @@ impl IcebergTableWriter {
                                     retry_id = Some(result.snapshot_id);
                                     continue;
                                 }
-                                retain_worker_files(worker_uris(), &mut uploads);
+                                retain_worker_files(&io, worker_uris(), &mut uploads);
                                 uploaded_data_artifacts.keys = uploads;
                                 return Err(rebased.unwrap_err());
                             }
@@ -466,7 +472,7 @@ impl IcebergTableWriter {
                                 match reloaded {
                                     Ok(true) => {
                                         if let Err(backoff_err) = commit_backoff(attempt) {
-                                            retain_worker_files(worker_uris(), &mut uploads);
+                                            retain_worker_files(&io, worker_uris(), &mut uploads);
                                             uploaded_data_artifacts.keys = uploads;
                                             return Err(backoff_err);
                                         }
@@ -476,14 +482,14 @@ impl IcebergTableWriter {
                                     }
                                     Ok(false) => {}
                                     Err(reload_err) => {
-                                        retain_worker_files(worker_uris(), &mut uploads);
+                                        retain_worker_files(&io, worker_uris(), &mut uploads);
                                         uploaded_data_artifacts.keys = uploads;
                                         return Err(reload_err);
                                     }
                                 }
                             }
                         }
-                        retain_worker_files(worker_uris(), &mut uploads);
+                        retain_worker_files(&io, worker_uris(), &mut uploads);
                         uploaded_data_artifacts.keys = uploads;
                         if options.expected_version.is_checked()
                             && let Ok(latest) = commit.load_latest_existing()
@@ -505,6 +511,7 @@ impl IcebergTableWriter {
                     CommitOutcome::Unknown(err) => {
                         if err.code == goose_ir::ErrorCode::CasConflict {
                             let ctx = IdempotentConflictCtx {
+                                io: &io,
                                 s3_cas: Some(commit),
                                 rest: None,
                                 store: &store,
@@ -533,7 +540,7 @@ impl IcebergTableWriter {
                         err
                     }
                 };
-                crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                io.retain_uncertain_uploads(worker_uris());
                 if err.code == goose_ir::ErrorCode::CommitUnknown {
                     let detail = err.message.clone();
                     return Err(err.raise(IoError::commit_unknown(format!(
@@ -568,6 +575,7 @@ impl IcebergTableWriter {
                         _ => None,
                     };
                     let ctx = IdempotentConflictCtx {
+                        io: &io,
                         s3_cas: None,
                         rest: rest_commit,
                         store: &store,
@@ -608,7 +616,11 @@ impl IcebergTableWriter {
                                     ) {
                                         Ok(true) => {
                                             if let Err(backoff_err) = commit_backoff(attempt) {
-                                                retain_worker_files(worker_uris(), &mut uploads);
+                                                retain_worker_files(
+                                                    &io,
+                                                    worker_uris(),
+                                                    &mut uploads,
+                                                );
                                                 uploaded_data_artifacts.keys = uploads;
                                                 return Err(backoff_err);
                                             }
@@ -616,7 +628,7 @@ impl IcebergTableWriter {
                                         }
                                         Ok(false) => false,
                                         Err(reload_err) => {
-                                            retain_worker_files(worker_uris(), &mut uploads);
+                                            retain_worker_files(&io, worker_uris(), &mut uploads);
                                             uploaded_data_artifacts.keys = uploads;
                                             return Err(reload_err);
                                         }
@@ -640,7 +652,7 @@ impl IcebergTableWriter {
                         }
                     }
                     if error_if_exists || options.expected_version.is_checked() {
-                        retain_worker_files(worker_uris(), &mut uploads);
+                        retain_worker_files(&io, worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;
                     if options.expected_version.is_checked() {
@@ -664,8 +676,7 @@ impl IcebergTableWriter {
                     return Err(error);
                 }
                 RemoteMetadataPublish::Ambiguous(error) => {
-                    crate::IoGlobalContext::current()
-                        .retain_uncertain_uploads(uploads.iter().map(String::as_str));
+                    io.retain_uncertain_uploads(uploads.iter().map(String::as_str));
                     let detail = error.message.clone();
                     return Err(error.raise(IoError::commit_unknown(format!(
                         "Iceberg commit outcome unknown for snapshot_id={} at '{}': {detail}",
@@ -685,13 +696,18 @@ impl IcebergTableWriter {
 
 /// Drops worker files from the cleanup list `uploads`. A stale replay may refer to files that
 /// the table already publishes.
-fn retain_worker_files<'a>(workers: impl Iterator<Item = &'a str>, uploads: &mut Vec<String>) {
+fn retain_worker_files<'a>(
+    io: &crate::IoGlobalContext,
+    workers: impl Iterator<Item = &'a str>,
+    uploads: &mut Vec<String>,
+) {
     let workers = workers.collect::<HashSet<_>>();
-    crate::IoGlobalContext::current().retain_uncertain_uploads(workers.iter().copied());
+    io.retain_uncertain_uploads(workers.iter().copied());
     uploads.retain(|uri| !workers.contains(uri.as_str()));
 }
 
 struct IdempotentConflictCtx<'a> {
+    io: &'a crate::IoGlobalContext,
     s3_cas: Option<&'a crate::iceberg::s3_cas_catalog::S3CasCommit>,
     rest: Option<&'a crate::iceberg::rest_table::RestCommit>,
     store: &'a OpenDalObjectStore,
@@ -741,6 +757,7 @@ fn try_resolve_idempotent_after_conflict(
         return Ok(PostConflictIdempotency::NotMatched);
     };
     protect_committed_worker_files(
+        ctx.io,
         ctx.obj_store,
         ctx.base_uri,
         &latest_meta,
@@ -819,6 +836,7 @@ fn collect_referenced_data_keys(
 /// Keeps any worker-uploaded URI that is already referenced by `metadata` out of `uploads` so
 /// uncommitted staged files are deleted on drop while committed files are never touched.
 fn protect_committed_worker_files(
+    io: &crate::IoGlobalContext,
     obj_store: &Arc<dyn ObjectStore>,
     base_uri: &str,
     metadata: &IcebergTableMetadata,
@@ -834,7 +852,7 @@ fn protect_committed_worker_files(
         return;
     }
     let Ok(live_keys) = collect_referenced_data_keys(obj_store, metadata, matched_snap) else {
-        retain_worker_files(worker_uris.into_iter(), uploads);
+        retain_worker_files(io, worker_uris.into_iter(), uploads);
         return;
     };
     let prefix = format!("{}/", base_uri.trim_end_matches('/'));
@@ -853,6 +871,7 @@ fn protect_committed_worker_files(
 /// Cleans up newly staged uncommitted local and remote worker files on an idempotent replay
 /// detected before `upload_staged_files`.
 fn cleanup_uncommitted_remote_staged(
+    io: &crate::IoGlobalContext,
     store: &Arc<OpenDalObjectStore>,
     obj_store: &Arc<dyn ObjectStore>,
     base_uri: &str,
@@ -869,7 +888,7 @@ fn cleanup_uncommitted_remote_staged(
         return;
     }
     let Ok(live_keys) = collect_referenced_data_keys(obj_store, metadata, matched_snap) else {
-        crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris);
+        io.retain_uncertain_uploads(worker_uris);
         return;
     };
     let prefix = format!("{}/", base_uri.trim_end_matches('/'));
@@ -907,12 +926,13 @@ struct UploadedStagedFile<'a> {
 /// already uploaded inside the table location. Every stored URI is recorded in `artifacts`,
 /// which removes them unless the caller disarms it after publishing.
 fn upload_staged_files<'a>(
+    host: &goose_ir::GlobalContext,
     store: &OpenDalObjectStore,
     base_uri: &str,
     staged_files: &'a [IcebergStagedFile],
     artifacts: &mut RemoteCommitArtifacts,
 ) -> exn::Result<(Vec<UploadedStagedFile<'a>>, Vec<PathBuf>), IoError> {
-    let upload_id = new_run_id();
+    let upload_id = new_run_id_for_host(host);
     let mut uploaded_files = Vec::with_capacity(staged_files.len());
     let mut committed_files = Vec::with_capacity(staged_files.len());
     let prefix = format!("{base_uri}/");

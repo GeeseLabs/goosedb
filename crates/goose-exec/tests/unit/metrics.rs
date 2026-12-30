@@ -14,5 +14,4 @@
 
 mod analysis_tree;
 mod cardinality;
-mod shuffle;
 mod tails;

@@ -147,7 +147,7 @@ impl PhysicalLayout {
         }
     }
 
-    pub(crate) fn remap_for_consumer(self, producer: &Schema, consumer: &Schema) -> Self {
+    pub fn remap_for_consumer(self, producer: &Schema, consumer: &Schema) -> Self {
         if producer == consumer {
             return self;
         }
@@ -217,7 +217,7 @@ pub fn delivered_distribution(plan: &P) -> PhysicalLayout {
 
 /// Derive a node's layout from its actual child layouts. The stage dispatcher
 /// supplies the committed or inlined sources after adaptive decisions.
-pub(crate) fn distribution_from_children(
+pub fn distribution_from_children(
     plan: &P,
     mut child: impl FnMut(usize, &P) -> PhysicalLayout,
 ) -> PhysicalLayout {
@@ -400,7 +400,7 @@ pub(crate) fn distribution_from_children(
 
 /// Layout a unary operator needs from its input to complete its groups or
 /// partitions on one worker, whether a key subset suffices, and its name.
-pub(crate) fn input_layout_requirement(
+pub fn input_layout_requirement(
     plan: &P,
     workers: usize,
 ) -> Option<(Partitioning, bool, &'static str)> {

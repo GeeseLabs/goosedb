@@ -22,7 +22,6 @@ use goose_exec::memory_pool::MemoryPool;
 use goose_exec::memory_pool::MemoryReservation;
 use goose_exec::metrics::OperatorMetrics;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
-use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::operators::exchange::KeyPrograms;
 use goose_exec::test_utils::operators::hash_join::HashJoinTable;
 use goose_exec::test_utils::operators::hash_join::spill::*;

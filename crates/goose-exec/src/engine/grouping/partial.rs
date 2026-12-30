@@ -21,8 +21,6 @@ use goose_vector::RowVector;
 use crate::ProfileHashAggMode;
 use crate::ProfileOperatorKind;
 use crate::config::FastPath;
-use crate::distributed::shuffle::DriverShuffleWriter;
-use crate::distributed::shuffle::StreamingShuffle;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::GroupingOutput;
 use crate::engine::grouping::GroupingRequest;
@@ -39,10 +37,12 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
+use crate::stage::StageDriverWriter;
+use crate::stage::StageShuffleSink;
 
 #[derive(Clone, Copy)]
 pub enum PartialSink<'a> {
-    Shuffle(&'a StreamingShuffle<'a>),
+    Shuffle(&'a dyn StageShuffleSink),
     Pull(&'a PhysicalPullSink),
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn try_streaming_partial(
 }
 
 enum PartialOutput<'a> {
-    Shuffle(Box<DriverShuffleWriter<'a>>),
+    Shuffle(Box<dyn StageDriverWriter + 'a>),
     Pull(&'a PhysicalPullSink),
 }
 
@@ -199,7 +199,7 @@ impl<'a> DriverPartialAgg<'a> {
             .as_ref()
             .map_or(usize::MAX, |p| p.limit_bytes());
         let output = match target {
-            PartialSink::Shuffle(shuffle) => PartialOutput::Shuffle(Box::new(shuffle.writer())),
+            PartialSink::Shuffle(shuffle) => PartialOutput::Shuffle(shuffle.boxed_writer()),
             PartialSink::Pull(sink) => PartialOutput::Pull(sink),
         };
         let flush_before_ingest =
@@ -374,10 +374,10 @@ fn outside_drivers(
 }
 
 /// Executes a root `HashAggMode::Partial` stage whose materialized groups feed a distributed
-/// `StreamingShuffle`.
+/// [`StageShuffleSink`].
 pub(crate) fn try_execute_partial_for_shuffle(
     plan: &PhysicalPlan,
-    stream: &StreamingShuffle<'_>,
+    stream: &dyn StageShuffleSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Option<ExecutionProfileNode>, ExecError> {
     let PhysicalPlan::HashAgg {

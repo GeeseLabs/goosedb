@@ -63,11 +63,8 @@ impl DropWorklist {
 fn push_expr_drop_children(node: &mut Expr, stack: &mut DropWorklist) {
     // Ordinary child traversal respects lexical scopes. Destruction owns the
     // nested query itself as well, so transfer it to the same iterative worklist.
-    match node {
-        Expr::ScalarSubquery(plan)
-        | Expr::Exists { subquery: plan, .. }
-        | Expr::InSubquery { subquery: plan, .. } => stack.push_plan(plan.take()),
-        _ => {}
+    if let Some(plan) = node.subquery_plan_mut() {
+        stack.push_plan(plan.take());
     }
     let Ok(()) = node.try_for_each_child_mut(|child| {
         stack.push_expr(child.take());
@@ -183,7 +180,19 @@ impl LogicalPlan {
 }
 
 impl Expr {
-    pub(crate) fn subquery_plan(&self) -> Option<&LogicalPlan> {
+    /// Returns the nested [`LogicalPlan`] if `self` is a `ScalarSubquery`, `Exists`, or
+    /// `InSubquery`.
+    pub fn subquery_plan(&self) -> Option<&LogicalPlan> {
+        match self {
+            Self::InSubquery { subquery, .. }
+            | Self::Exists { subquery, .. }
+            | Self::ScalarSubquery(subquery) => Some(subquery),
+            _ => None,
+        }
+    }
+
+    /// Mutable counterpart of [`Self::subquery_plan`].
+    pub fn subquery_plan_mut(&mut self) -> Option<&mut LogicalPlan> {
         match self {
             Self::InSubquery { subquery, .. }
             | Self::Exists { subquery, .. }

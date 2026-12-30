@@ -335,6 +335,35 @@ fn non_deterministic_uuid_and_random_never_constant_fold_and_stay_distinct() {
         bits.insert(x.to_bits());
     }
     assert!(bits.len() > 1);
+
+    let run_sim = |seed: u64, micros: i64| {
+        let sim = goose_ir::runtime::SimRuntime::from_seed(seed);
+        let host = goose_ir::GlobalContext::isolated()
+            .unix_micros(micros)
+            .simulation(sim)
+            .build();
+        let u4 = reg()
+            .eval_scalar_for_host(&host, ScalarFunc::Uuid, &[], None, &DataType::Utf8, 4)
+            .unwrap();
+        let u7 = reg()
+            .eval_scalar_for_host(&host, ScalarFunc::UuidV7, &[], None, &DataType::Utf8, 4)
+            .unwrap();
+        let rf = reg()
+            .eval_scalar_for_host(&host, ScalarFunc::Random, &[], None, &DataType::Float64, 4)
+            .unwrap();
+        (u4, u7, rf)
+    };
+    let (u4_a, u7_a, rf_a) = run_sim(42, 1_700_000_000_000_000);
+    let (u4_b, u7_b, rf_b) = run_sim(42, 1_700_000_000_000_000);
+    let (u4_c, u7_c, rf_c) = run_sim(99, 1_800_000_000_000_000);
+    for i in 0..4 {
+        assert_eq!(u4_a.get_scalar(i), u4_b.get_scalar(i));
+        assert_eq!(u7_a.get_scalar(i), u7_b.get_scalar(i));
+        assert_eq!(rf_a.get_scalar(i), rf_b.get_scalar(i));
+        assert_ne!(u4_a.get_scalar(i), u4_c.get_scalar(i));
+        assert_ne!(u7_a.get_scalar(i), u7_c.get_scalar(i));
+        assert_ne!(rf_a.get_scalar(i), rf_c.get_scalar(i));
+    }
 }
 
 #[test]

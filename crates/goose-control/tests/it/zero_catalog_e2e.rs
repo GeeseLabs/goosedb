@@ -157,7 +157,7 @@ async fn run_sql(
         .expect("execute_sql")
 }
 
-fn spawn_two_workers(control: &ControlPlane, prefix: &str) -> Vec<goose_exec::WorkerNode> {
+fn spawn_two_workers(control: &ControlPlane, prefix: &str) -> Vec<goose_distributed::WorkerNode> {
     (0..2)
         .map(|i| crate::common::registered_worker(control, &format!("{prefix}-{i}"), None))
         .collect()

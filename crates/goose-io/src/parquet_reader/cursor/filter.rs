@@ -283,6 +283,7 @@ impl ParquetMorselCursor {
                 }
                 if !ranges.is_empty() {
                     let slot = spawn_object_ranges_fetch(
+                        &self.io,
                         ctx,
                         &self.morsel.file_key,
                         ranges,
@@ -331,6 +332,7 @@ impl ParquetMorselCursor {
                         dictionary_first_range(column, &dt, ctx.file_len, ctx.opts.coalesce)
                 {
                     let slot = spawn_object_chunk_fetch(
+                        &self.io,
                         ctx,
                         &self.morsel.file_key,
                         range.start,
@@ -351,14 +353,19 @@ impl ParquetMorselCursor {
                     max_gap_bytes: 0,
                     ..ctx.opts.coalesce
                 };
-                let slot =
-                    spawn_object_ranges_fetch(ctx, &self.morsel.file_key, ranges, sparse_opts)?;
+                let slot = spawn_object_ranges_fetch(
+                    &self.io,
+                    ctx,
+                    &self.morsel.file_key,
+                    ranges,
+                    sparse_opts,
+                )?;
                 fp.pending_io = Some(PendingFilterIo::Sparse { slot, rows });
                 self.phase = CursorPhase::FilterStages(fp);
                 return Ok(None);
             }
             let (start, len) = self.checked_col_byte_range(idx)?;
-            let slot = spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?;
+            let slot = spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?;
             fp.pending_io = Some(PendingFilterIo::Whole { col_idx: idx, slot });
             self.phase = CursorPhase::FilterStages(fp);
             return Ok(None);
@@ -579,7 +586,7 @@ impl ParquetMorselCursor {
                         }
                     }
                     if !reqs.is_empty() {
-                        let slot = spawn_payload_fetch(ctx, &self.morsel.file_key, reqs)?;
+                        let slot = spawn_payload_fetch(&self.io, ctx, &self.morsel.file_key, reqs)?;
                         self.phase = CursorPhase::PrefetchPayload {
                             active,
                             cached,

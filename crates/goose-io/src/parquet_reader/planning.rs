@@ -230,7 +230,8 @@ impl ParquetTableSource {
                 whole_groups,
                 file_prefetch: false,
             };
-            let planned = crate::parquet_reader::metadata::try_map(
+            let planned = crate::parquet_reader::metadata::try_map_for_host(
+                &self.host,
                 &files,
                 parallel_workers,
                 || (PageIndexProbeState::default(), Vec::new(), HashMap::new()),
@@ -917,7 +918,9 @@ impl ParquetTableSource {
                 .object_store
                 .as_ref()
                 .expect("prefetch requires a store");
-            MorselPrefetchHub::new_deferred_with_sparse(
+            MorselPrefetchHub::new_deferred_with_sparse_in(
+                &self.host,
+                Arc::clone(&self.io),
                 Arc::clone(store),
                 self.object_store_opts.clone(),
                 rg_plans,

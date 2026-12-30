@@ -36,7 +36,12 @@ pub mod auth {
         jwt: impl Into<std::sync::Arc<str>>,
         expires: u64,
     ) -> crate::auth::CallerIdentity {
-        caller_identity_for_host(goose_ir::GlobalContext::current(), subject, jwt, expires)
+        caller_identity_for_host(
+            goose_ir::GlobalContext::builder_from_host().build(),
+            subject,
+            jwt,
+            expires,
+        )
     }
 
     pub fn caller_identity_for_host(
@@ -99,7 +104,8 @@ pub mod aws_credentials {
         impl SigV4Verifier {
             /// Verifies an HTTP/1.1 request, given as its head, an empty line and its body.
             pub fn verify(&self, request: &str) -> Result<(), &'static str> {
-                self.verify_for_host(&goose_ir::GlobalContext::current(), request)
+                let host = goose_ir::GlobalContext::builder_from_host().build();
+                self.verify_for_host(&host, request)
             }
 
             pub fn verify_for_host(

@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use goose_exec::ExecutionProfile;
 use goose_io::MemoryTableSource;
-use goose_io::TableSource;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -76,16 +75,15 @@ impl SessionContext {
                 )));
             }
             if mode == SinkWriteMode::Append {
-                let source = existing
-                    .as_any()
-                    .downcast_ref::<MemoryTableSource>()
+                let existing_batches = existing
+                    .memory_batches()
                     .ok_or_else(|| DataFrameError::invalid_sql("Invalid TEMP table source"))?;
-                if !source.schema().same_layout(&schema) {
+                if !existing.schema().same_layout(&schema) {
                     exn::bail!(DataFrameError::invalid_sql(
                         "TEMP append schema does not match the table"
                     ));
                 }
-                staged.extend_from_slice(source.batches());
+                staged.extend_from_slice(existing_batches);
             }
         }
         for batch in batches {
@@ -125,8 +123,8 @@ impl SessionContext {
             if name == omit {
                 continue;
             }
-            if let Some(table) = source.as_any().downcast_ref::<MemoryTableSource>() {
-                for batch in table.batches() {
+            if let Some(batches) = source.memory_batches() {
+                for batch in batches {
                     batch.visit_allocations(|ptr, bytes| {
                         if seen.insert(ptr) {
                             used = used.saturating_add(bytes);

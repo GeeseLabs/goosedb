@@ -491,6 +491,7 @@ fn core_io_is_confined_to_edges_and_tests() {
         assert!(check_source(&path, "use std::io::Write; // std::net").is_ok());
     }
     for path in [
+        "crates/goose-distributed/src/lib.rs",
         "crates/goose-session/src/context.rs",
         "crates/goose-exec/tests/io.rs",
     ] {
@@ -500,6 +501,7 @@ fn core_io_is_confined_to_edges_and_tests() {
 
 #[test]
 fn tcp_allowances_are_exact_and_never_permit_filesystem_access() {
+    assert!(CORE_NET_ALLOWLIST.is_empty());
     assert!(CORE_NET_ALLOWLIST.is_sorted_by(|a, b| a.0 < b.0));
     for &(path, count) in CORE_NET_ALLOWLIST {
         let source = "use std::net::TcpStream;".repeat(count);

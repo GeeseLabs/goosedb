@@ -52,9 +52,9 @@ use crate::text_source::document;
 use crate::text_source::jsonl::read_jsonl_aligned_stripe;
 use crate::text_source::layout::resolve_compression;
 use crate::text_source::layout::resolve_file_len;
-use crate::text_source::options::open_text_file;
-use crate::text_source::options::read_byte_range;
-use crate::text_source::options::read_sample_prefix;
+use crate::text_source::options::open_text_file_in;
+use crate::text_source::options::read_byte_range_in;
+use crate::text_source::options::read_sample_prefix_in;
 use crate::text_source::options::wrap_csv_error;
 use crate::text_source::output::TextOutput;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
@@ -110,7 +110,8 @@ impl TextTableSource {
         if !self.options.has_header() {
             let mut row = Vec::new();
             for &(start, end) in stripes {
-                let raw = read_byte_range(
+                let raw = read_byte_range_in(
+                    &self.io,
                     &entry.key,
                     self.store.as_ref(),
                     start,
@@ -139,7 +140,13 @@ impl TextTableSource {
         let header_len = stripes
             .first()
             .map_or(resolve_file_len(entry, self.store.as_ref())?, |s| s.0);
-        let raw = read_byte_range(&entry.key, self.store.as_ref(), 0, header_len as usize)?;
+        let raw = read_byte_range_in(
+            &self.io,
+            &entry.key,
+            self.store.as_ref(),
+            0,
+            header_len as usize,
+        )?;
         let mut cursor = CsvCursor::new(&raw, delimiter, &self.options);
         cursor
             .skip_records(
@@ -286,16 +293,23 @@ impl TextTableSource {
                 stats.pruned_files += 1;
                 continue;
             }
-            let compression = resolve_compression(entry, self.store.as_ref())?;
+            let compression = resolve_compression(&self.io, entry, self.store.as_ref())?;
             if self.format == TextFormat::Jsonl && entry.json_document.get().is_none() {
                 // Schema sampling may skip this file. Check its framing only after Hive pruning.
                 let len = resolve_file_len(entry, self.store.as_ref())?;
                 let max_bytes = 8192;
                 let (sample, _) = if compression == TextCompression::None {
-                    read_sample_prefix(&entry.key, self.store.as_ref(), len, max_bytes)?
+                    read_sample_prefix_in(
+                        &self.io,
+                        &entry.key,
+                        self.store.as_ref(),
+                        len,
+                        max_bytes,
+                    )?
                 } else {
                     read_prefix(
-                        compression.decode(open_text_file(
+                        compression.decode(open_text_file_in(
+                            &self.io,
                             &entry.key,
                             self.store.as_ref(),
                             len,
@@ -685,7 +699,7 @@ impl TableSource for TextTableSource {
             let input: Box<dyn Read + Send> = if let Some(bytes) = &self.stdin {
                 Box::new(Cursor::new(bytes.clone()))
             } else {
-                open_text_file(&tm.file_key, self.store.as_ref(), tm.file_len)?
+                open_text_file_in(&self.io, &tm.file_key, self.store.as_ref(), tm.file_len)?
             };
             // Remote reads charge ranges and compressed streams charge decoded
             // bytes. Local files and stdin replay charge the executing scan here.
@@ -768,7 +782,8 @@ impl TableSource for TextTableSource {
                 if tm.byte_start == tm.byte_end {
                     return Ok(());
                 }
-                loaded = read_byte_range(
+                loaded = read_byte_range_in(
+                    &self.io,
                     &tm.file_key,
                     self.store.as_ref(),
                     tm.byte_start,

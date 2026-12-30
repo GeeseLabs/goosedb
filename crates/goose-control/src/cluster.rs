@@ -180,7 +180,7 @@ impl ClusterState {
     pub fn new(scale_out_threshold_bytes: u64) -> Self {
         Self::with_global_context(
             scale_out_threshold_bytes,
-            Arc::clone(goose_ir::GlobalContext::global()),
+            goose_ir::GlobalContext::builder_from_host().build(),
         )
     }
 
@@ -456,10 +456,11 @@ pub fn estimate_physical_scan_bytes(
     bytes
 }
 
-/// Reads the process-global monotonic clock in nanoseconds for cluster timing tests.
+/// Reads the host monotonic clock in nanoseconds for cluster timing tests.
 #[cfg(feature = "test-utils")]
 pub fn monotonic_now_ns_for_test() -> u64 {
-    monotonic_now_ns(goose_ir::GlobalContext::global())
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    monotonic_now_ns(&host)
 }
 
 /// Converts `duration` to saturating nanoseconds for cluster timing tests.

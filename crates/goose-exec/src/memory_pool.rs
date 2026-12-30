@@ -20,11 +20,12 @@
 //! `ExecError::memory_limit_exceeded` (`ErrorCode::MemoryLimitExceeded`), and dropping the guard
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
+mod collect_compact;
 mod reservation;
 mod rss;
 mod slabs;
-pub(crate) mod spill_arbiter;
-pub(crate) mod spill_buffer;
+pub mod spill_arbiter;
+pub mod spill_buffer;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -36,7 +37,7 @@ use goose_vector::RowVector;
 pub use reservation::MemoryReservation;
 use rss::RssSampleState;
 use slabs::SLAB_SHARDS;
-pub(crate) use slabs::SharedSlabs;
+pub use slabs::SharedSlabs;
 use slabs::SlabKey;
 use slabs::SlabShard;
 use slabs::new_slab_shards;
@@ -69,7 +70,7 @@ const QUANTUM_POOL_DIVISOR: usize = 256;
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 pub struct MemoryPool {
-    pub(crate) spill_arbiter: Arc<SpillArbiter>,
+    pub spill_arbiter: Arc<SpillArbiter>,
     /// Executions below this pool arbitrate with its consumers instead of a fresh arbiter,
     /// so a worker job's stages and shuffle decoders can spill each other's state.
     inherit_arbiter: bool,
@@ -104,7 +105,12 @@ impl std::fmt::Debug for MemoryPool {
 
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
-        Self::with_container(limit_bytes, None, goose_vector::ContainerMemory::current())
+        let host = Self::resolve_host(None);
+        Self::with_container(
+            limit_bytes,
+            None,
+            goose_vector::ContainerMemory::current_for_host(&host),
+        )
     }
 
     /// Creates a pool explicitly bound to `host` so admission, fault injection, and
@@ -126,11 +132,20 @@ impl MemoryPool {
             .unwrap_or_else(crate::pool::active_driver_host)
     }
 
-    pub(crate) fn worker_root(limit_bytes: usize) -> Arc<Self> {
+    pub fn worker_root_for_host(
+        limit_bytes: usize,
+        host: Arc<goose_ir::GlobalContext>,
+    ) -> Arc<Self> {
+        let container = goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes);
+        Self::with_container(limit_bytes, Some(host), container)
+    }
+
+    pub fn worker_root(limit_bytes: usize) -> Arc<Self> {
+        let host = Self::resolve_host(None);
         Self::with_container(
             limit_bytes,
             None,
-            goose_vector::ContainerMemory::for_worker(limit_bytes),
+            goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes),
         )
     }
 
@@ -183,7 +198,7 @@ impl MemoryPool {
 
     /// Limits a group's retained state while charging every reservation to the
     /// enclosing query. The parent remains available for transient source work.
-    pub(crate) fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
+    pub fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
         self.subpool(
             limit_bytes,
             self.spill_arbiter.clone(),
@@ -193,7 +208,7 @@ impl MemoryPool {
 
     /// Like [`Self::child`], but every descendant, including each execution's pool,
     /// registers its spillable consumers with `arbiter`.
-    pub(crate) fn child_with_arbiter(
+    pub fn child_with_arbiter(
         self: &Arc<Self>,
         limit_bytes: usize,
         arbiter: Arc<SpillArbiter>,
@@ -288,7 +303,7 @@ impl MemoryPool {
 
     /// Current headroom for spill planning. Admission still checks every ancestor
     /// atomically because other stages may consume this space concurrently.
-    pub(crate) fn available_bytes(&self) -> usize {
+    pub fn available_bytes(&self) -> usize {
         let local = self.limit_bytes.saturating_sub(self.reserved_bytes());
         self.parent
             .as_ref()
@@ -608,7 +623,7 @@ impl goose_vector::eval_memory::EvalMemoryTracker for PrepaidEvalTracker {
 
 /// Estimates total heap bytes held by a slice of [`RowVector`]s, deduplicating shared
 /// underlying allocations (such as sliced batches) across the entire slice.
-pub(crate) fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
+pub fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
     let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for b in batches {

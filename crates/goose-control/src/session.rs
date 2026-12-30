@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_exec::Coordinator;
+use goose_distributed::Coordinator;
 use goose_exec::ExecutionConfig;
 
 use crate::ClusterState;
@@ -302,7 +302,8 @@ impl ControlPlane {
                 let policy = overlay.table_policy();
                 let principal = self.principal.clone();
                 let locations: std::collections::BTreeMap<_, _> = state
-                    .registrations
+                    .session
+                    .table_stamps()
                     .iter()
                     .map(|(name, stamp)| (name.clone(), stamp.location.clone()))
                     .collect();
@@ -365,7 +366,7 @@ impl ControlPlane {
         let tunnel_multi = worker_addrs.len() > 1
             && worker_addrs
                 .iter()
-                .any(|addr| goose_exec::distributed::transport::is_tunnel_addr(addr));
+                .any(|addr| goose_distributed::transport::is_tunnel_addr(addr));
         if config.shuffle_mode == goose_exec::ShuffleMode::Auto && tunnel_multi {
             config.shuffle_mode = goose_exec::ShuffleMode::ObjectStore;
         }
@@ -649,7 +650,7 @@ impl ControlPlane {
         expected_instance: Option<u64>,
         build: cluster::WorkerBuildInfo,
     ) -> exn::Result<WorkerEntry, ControlError> {
-        use goose_exec::distributed::protocol::WireMessage;
+        use goose_distributed::protocol::WireMessage;
         let _context = self.global.enter();
         if !self.allows_remote_workers() {
             exn::bail!(ControlError::access_denied(
@@ -659,8 +660,8 @@ impl ControlPlane {
         ClusterState::validate_worker_endpoint(&worker_id, &rpc_addr)?;
         let observed = self.cluster.registration_snapshot(&worker_id);
         let auth = self.cluster.rpc_auth();
-        let _scope = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
-        let probe = goose_exec::distributed::transport::send_rpc(&rpc_addr, &WireMessage::ping())
+        let _scope = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
+        let probe = goose_distributed::transport::send_rpc(&rpc_addr, &WireMessage::ping())
             .map_err(ControlError::from_distributed)
             .and_then(|response| match response {
                 WireMessage::Pong {

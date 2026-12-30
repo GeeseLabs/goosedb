@@ -54,7 +54,7 @@ pub fn ranks(spec: &AggSpec) -> bool {
 
 /// The bytes [`update_with`] allocates to rank the ARG_MIN / ARG_MAX
 /// accumulators among `specs` over `rows` input rows: one entry per ranked
-/// accumulator, plus the window buffers of [`BatchGroups`] and one winner per
+/// accumulator, plus the window buffers of `BatchGroups` and one winner per
 /// window row when `grouped`. A global aggregate keeps its single winner on the
 /// stack. Callers that cannot reserve these bytes pass `rank_args = false`,
 /// which updates the same accumulators row at a time without any scratch.

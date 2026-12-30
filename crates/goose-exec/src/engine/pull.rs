@@ -1077,7 +1077,7 @@ impl BoundedBatchCollector {
         self.extend_reserved(batches, None)
     }
 
-    pub(crate) fn extend_reserved(
+    pub fn extend_reserved(
         &mut self,
         batches: impl IntoIterator<Item = RowVector>,
         mut donor: Option<&mut MemoryReservation>,
@@ -1106,8 +1106,9 @@ impl BoundedBatchCollector {
     pub(crate) fn collect(
         stream: &BatchStream,
         pool: &Arc<MemoryPool>,
+        max_batch_rows: usize,
         check: crate::spill_buffer::CheckCancelled<'_>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
-        stream.collect_bounded(pool, "ResultCollect", check)
+        stream.collect_bounded(pool, max_batch_rows, "ResultCollect", check)
     }
 }

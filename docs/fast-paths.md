@@ -98,7 +98,7 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
-| `shuffle-column-encoding` | `crates/goose-exec/src/distributed/shuffle.rs:451` | Remote or compressed shuffle buckets when a single-pass O(N) column probe yields `>= 12.5%` savings (`ForBitPack`, `DeltaBitPack`, `PforFastLanes1024`, or `Rle`) using `goose_format::FormatWireColumnCodec`. | Unencoded flat columns inside `GooseFrame` (with outer LZ4 only under `Always` / object-store shuffle). | Distributed exchanges (TPC-H / TPC-DS). |
+| `shuffle-column-encoding` | `crates/goose-distributed/src/shuffle.rs` | Remote or compressed shuffle buckets when a single-pass O(N) column probe yields `>= 12.5%` savings (`ForBitPack`, `DeltaBitPack`, `PforFastLanes1024`, or `Rle`) using `goose_format::FormatWireColumnCodec`. | Unencoded flat columns inside `GooseFrame` (with outer LZ4 only under `Always` / object-store shuffle). | Distributed exchanges (TPC-H / TPC-DS). |
 
 ## Paths without a switch
 

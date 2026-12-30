@@ -159,7 +159,18 @@ pub fn load_from_path(
     profile: Option<&str>,
     posture: TrustPosture,
 ) -> exn::Result<LoadedWorkspace, IoError> {
-    let (loaded, _) = load(path.as_ref(), profile, posture, false)?;
+    let host = crate::workspace::ambient_host();
+    load_from_path_for_host(&host, path, profile, posture)
+}
+
+/// [`load_from_path`] reading host files through an explicit [`GlobalContext`].
+pub fn load_from_path_for_host(
+    host: &GlobalContext,
+    path: impl AsRef<Path>,
+    profile: Option<&str>,
+    posture: TrustPosture,
+) -> exn::Result<LoadedWorkspace, IoError> {
+    let (loaded, _) = load(host, path.as_ref(), profile, posture, false)?;
     Ok(loaded)
 }
 
@@ -169,10 +180,22 @@ pub fn load_with_sources(
     profile: Option<&str>,
     posture: TrustPosture,
 ) -> exn::Result<(LoadedWorkspace, BTreeMap<String, String>), IoError> {
-    load(path, profile, posture, true)
+    let host = crate::workspace::ambient_host();
+    load_with_sources_for_host(&host, path, profile, posture)
+}
+
+/// [`load_with_sources`] reading host files through an explicit [`GlobalContext`].
+pub fn load_with_sources_for_host(
+    host: &GlobalContext,
+    path: &Path,
+    profile: Option<&str>,
+    posture: TrustPosture,
+) -> exn::Result<(LoadedWorkspace, BTreeMap<String, String>), IoError> {
+    load(host, path, profile, posture, true)
 }
 
 fn load(
+    host: &GlobalContext,
     path: &Path,
     profile: Option<&str>,
     posture: TrustPosture,
@@ -187,7 +210,7 @@ fn load(
     let read_docs: std::cell::RefCell<Vec<(crate::workspace::WorkspaceFormat, String)>> =
         std::cell::RefCell::new(Vec::new());
     let mut read_file = |file: &Path| -> shared::Result<String> {
-        let bytes = GlobalContext::current()
+        let bytes = host
             .read_host_file_limited(file, shared::MAX_GOOSEFILE_BYTES + 1)
             .map_err(|err| {
                 let io_err = crate::local_access_error(file, err);
@@ -284,9 +307,17 @@ fn load(
 }
 
 pub fn discover_in_dir(dir: impl AsRef<Path>) -> exn::Result<Option<PathBuf>, IoError> {
+    let host = crate::workspace::ambient_host();
+    discover_in_dir_for_host(&host, dir)
+}
+
+pub fn discover_in_dir_for_host(
+    host: &GlobalContext,
+    dir: impl AsRef<Path>,
+) -> exn::Result<Option<PathBuf>, IoError> {
     let mut hook_err: Option<exn::Exn<IoError>> = None;
-    let res = shared::discover_in_dir_with_check(dir, |path| {
-        match GlobalContext::current().host_file_regular_status(path) {
+    let res =
+        shared::discover_in_dir_with_check(dir, |path| match host.host_file_regular_status(path) {
             Ok(is_file) => Ok(is_file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => {
@@ -295,8 +326,7 @@ pub fn discover_in_dir(dir: impl AsRef<Path>) -> exn::Result<Option<PathBuf>, Io
                 hook_err = Some(io_err.into());
                 Err(shared::WorkspaceError::io(msg))
             }
-        }
-    });
+        });
     match res {
         Ok(found) => Ok(found),
         Err(err) => Err(hook_err.unwrap_or_else(|| map_workspace_error(err, None))),

@@ -195,7 +195,7 @@ impl MemoryReservation {
         total
     }
 
-    pub(crate) fn pool(&self) -> Option<&Arc<MemoryPool>> {
+    pub fn pool(&self) -> Option<&Arc<MemoryPool>> {
         self.pool.as_ref()
     }
 
@@ -274,7 +274,7 @@ impl MemoryReservation {
 
     /// Replaces both parts of a live operator's charge in one transaction.
     /// On admission failure the previous private bytes and slab references stay held.
-    pub(crate) fn resize_state(
+    pub fn resize_state(
         &mut self,
         private: usize,
         next: SharedSlabs,
@@ -508,7 +508,7 @@ impl MemoryReservation {
             .expect("shrinking a reservation cannot require growth");
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.shrink_to(0, SharedSlabs::default());
         self.flush_slack();
     }
@@ -575,11 +575,7 @@ impl MemoryReservation {
     }
 
     /// Moves ownership of an already-charged buffer without reopening a reservation race.
-    pub(crate) fn take_charge(
-        &mut self,
-        donor: &mut Self,
-        bytes: usize,
-    ) -> exn::Result<(), ExecError> {
+    pub fn take_charge(&mut self, donor: &mut Self, bytes: usize) -> exn::Result<(), ExecError> {
         debug_assert!(self.same_pool(donor) || (self.pool.is_none() && donor.pool.is_none()));
         let shared = donor.bytes.min(bytes);
         let mut remaining = bytes - shared;

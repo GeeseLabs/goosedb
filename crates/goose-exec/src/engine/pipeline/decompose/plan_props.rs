@@ -74,7 +74,7 @@ pub(crate) fn scan_is_statically_non_empty(
 }
 
 #[stacksafe::stacksafe]
-pub(crate) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
+pub fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
     let is_non_det = |e: &goose_ir::Expr| !e.is_deterministic();
     match plan {
         PhysicalPlan::ExchangeSource { .. } => true,
@@ -171,7 +171,7 @@ pub(crate) fn plan_is_volatile_or_oneshot(plan: &PhysicalPlan) -> bool {
 }
 
 #[stacksafe::stacksafe]
-pub(crate) fn plan_may_error(plan: &PhysicalPlan) -> bool {
+pub fn plan_may_error(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan { spec } => {
             let schema = &spec.schema;

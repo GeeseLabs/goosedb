@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goose_dataframe::Database;
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::ExecutionMode;
@@ -29,7 +30,6 @@ use goose_exec::ExecutionProfileNode;
 use goose_exec::MemoryPool;
 use goose_exec::ProfileOperatorKind;
 use goose_exec::ShuffleMode;
-use goose_exec::WorkerNode;
 use goose_exec::execute_physical_plan_stream;
 use goose_io::DiskSpillRuntime;
 use goose_io::IcebergTableSource;

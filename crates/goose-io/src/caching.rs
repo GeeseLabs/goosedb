@@ -111,13 +111,21 @@ impl Drop for CachingObjectStore {
     }
 }
 
+pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
+    crate::object_store::ambient_host()
+}
+
+pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
+    crate::object_store::ambient_io()
+}
+
 impl CachingObjectStore {
     pub async fn open(
         dir: &Path,
         settings: &CacheSettings,
         inner: Arc<dyn ObjectStore>,
     ) -> exn::Result<Self, IoError> {
-        Self::open_for_host(goose_ir::GlobalContext::current(), dir, settings, inner).await
+        Self::open_for_host(ambient_host(), dir, settings, inner).await
     }
 
     pub async fn open_for_host(
@@ -1231,19 +1239,27 @@ pub fn process_stats_in(io: &crate::IoGlobalContext) -> Option<CacheStats> {
     ObjectStoreMetrics::snapshot_for(cache.as_ref()).1
 }
 pub fn process_cache() -> Option<Arc<CachingObjectStore>> {
-    process_cache_in(&crate::IoGlobalContext::current())
+    process_cache_in(&ambient_io())
 }
 pub fn process_cache_in(io: &crate::IoGlobalContext) -> Option<Arc<CachingObjectStore>> {
     io.object_cache.read().clone()
 }
 pub(crate) fn invalidate_process_cache_version(key: &str) {
-    if let Some(cache) = process_cache() {
+    invalidate_process_cache_version_in(&ambient_io(), key);
+}
+
+pub(crate) fn invalidate_process_cache_version_in(io: &crate::IoGlobalContext, key: &str) {
+    if let Some(cache) = process_cache_in(io) {
         cache.invalidate_version(key);
     }
 }
 
 pub(crate) fn invalidate_process_cache_version_prefix(key: &str) {
-    if let Some(cache) = process_cache() {
+    invalidate_process_cache_version_prefix_in(&ambient_io(), key);
+}
+
+pub(crate) fn invalidate_process_cache_version_prefix_in(io: &crate::IoGlobalContext, key: &str) {
+    if let Some(cache) = process_cache_in(io) {
         cache.invalidate_version_prefix(key);
     }
 }
@@ -1372,7 +1388,7 @@ pub fn install_process_cache_in(
     Ok(())
 }
 pub async fn close_process_cache() -> exn::Result<(), IoError> {
-    close_process_cache_in(&crate::IoGlobalContext::current()).await
+    close_process_cache_in(&ambient_io()).await
 }
 pub async fn close_process_cache_in(context: &crate::IoGlobalContext) -> exn::Result<(), IoError> {
     let cache = context.object_cache.write().take();
@@ -1382,14 +1398,7 @@ pub async fn close_process_cache_in(context: &crate::IoGlobalContext) -> exn::Re
     Ok(())
 }
 pub fn hot_reader(path: &Path) -> exn::Result<Box<dyn Read>, IoError> {
-    let Some(cache) = process_cache() else {
-        return crate::local_io::AdmittedFile::open(path)
-            .map(|f| Box::new(f) as Box<dyn Read>)
-            .map_err(|e| exn::Exn::new(crate::local_access_error(path, e)));
-    };
-    let io = Arc::clone(&cache.io);
-    let store: Arc<dyn ObjectStore> = cache;
-    hot_reader_from_store_in(io, &store, &path.to_string_lossy())
+    hot_reader_in(&ambient_io(), path)
 }
 pub fn hot_reader_in(
     io: &Arc<crate::IoGlobalContext>,
@@ -1408,15 +1417,7 @@ pub fn hot_reader_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> exn::Result<Box<dyn Read>, IoError> {
-    let length = crate::object_store::admitted_file_len(store, key)?;
-    let reader = crate::CachedObjectReader::new(Arc::clone(store), key.to_owned())
-        .with_cache_hint(CacheHint::HotMetadata)
-        .with_read_options(crate::ReadOptions {
-            stream_buffer_bytes: 128 << 10,
-            ..Default::default()
-        })
-        .without_scan_byte_budget();
-    Ok(Box::new(crate::CachedObjectStream::new(reader, length)))
+    hot_reader_from_store_in(ambient_io(), store, key)
 }
 pub fn hot_reader_from_store_in(
     io: Arc<crate::IoGlobalContext>,

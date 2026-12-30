@@ -218,6 +218,24 @@ pub(crate) fn open_parquet_or_hive_cursor(
     batch_size: usize,
     max_window_bytes: usize,
 ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+    open_parquet_or_hive_cursor_in(
+        None,
+        morsel,
+        local_prefetched,
+        local_uring,
+        batch_size,
+        max_window_bytes,
+    )
+}
+
+pub(crate) fn open_parquet_or_hive_cursor_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
+    morsel: &IoMorsel,
+    local_prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
+    local_uring: Option<Arc<Mutex<crate::uring::PooledUring>>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
     if let Some(row) = morsel.downcast_custom::<crate::parquet_reader::aggregates::FooterRow>() {
         return Ok(Some(Box::new(VecBatchCursor {
             batches: VecDeque::from([row.0.clone()]),
@@ -233,7 +251,8 @@ pub(crate) fn open_parquet_or_hive_cursor(
     let pages = plan.and_then(|p| p.pages.clone());
     let arrow_cache = plan.and_then(|p| p.arrow_cache.as_deref());
     let alignment = plan.and_then(|p| p.alignment.as_ref());
-    let inner = open_planned_parquet_cursor(
+    let inner = open_planned_parquet_cursor_in(
+        io,
         pm.clone(),
         pages,
         arrow_cache,
@@ -257,7 +276,12 @@ pub(crate) fn open_parquet_or_hive_cursor(
     Ok(Some(inner))
 }
 
-pub(crate) fn open_planned_parquet_cursor(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cursor constructor forwards optional IoGlobalContext alongside morsel, page plan, arrow cache, and local prefetch state"
+)]
+pub(crate) fn open_planned_parquet_cursor_in(
+    io: Option<Arc<crate::IoGlobalContext>>,
     morsel: ParquetMorsel,
     pages: Option<Arc<PageScanPlan>>,
     arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,
@@ -302,17 +326,28 @@ pub(crate) fn open_planned_parquet_cursor(
         }));
     }
 
+    let io = io
+        .or_else(|| {
+            morsel
+                .object_store
+                .as_deref()
+                .and_then(|ctx| ctx.prefetch_ticket.as_ref())
+                .map(|ticket| Arc::clone(ticket.io()))
+        })
+        .unwrap_or_else(crate::parquet_reader::ambient_io);
+
     let (meta, local_state) = if let Some(os_ctx) = morsel.object_store.as_deref() {
         (Arc::clone(&os_ctx.file_metadata), None)
     } else {
         let pread = match &morsel.pread_file {
             Some(p) => p.clone(),
-            None => PreadFile::open(Path::new(&*morsel.file_key))?,
+            None => PreadFile::open_for_context(&io, Path::new(&*morsel.file_key))?,
         };
         let meta = if let Some(meta) = &morsel.cached_metadata {
             Arc::clone(meta)
         } else {
-            crate::parquet_reader::metadata::read_local_parquet_metadata(
+            crate::parquet_reader::metadata::read_local_parquet_metadata_in(
+                &io,
                 &pread,
                 Path::new(&*morsel.file_key),
             )?
@@ -385,6 +420,7 @@ pub(crate) fn open_planned_parquet_cursor(
             CursorPhase::PrepareFallback { pending_io: None }
         };
         return Ok(Box::new(ParquetMorselCursor {
+            io,
             morsel,
             meta,
             pages,
@@ -441,6 +477,7 @@ pub(crate) fn open_planned_parquet_cursor(
     };
 
     Ok(Box::new(ParquetMorselCursor {
+        io,
         morsel,
         meta,
         pages,
@@ -506,6 +543,7 @@ enum CursorPhase {
 }
 
 struct ParquetMorselCursor {
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) morsel: ParquetMorsel,
     pub(crate) meta: Arc<ParquetMetaData>,
     pub(crate) pages: Option<Arc<PageScanPlan>>,
@@ -678,7 +716,8 @@ impl ParquetMorselCursor {
                                     len,
                                 });
                             }
-                            let slot = spawn_payload_fetch(ctx, &self.morsel.file_key, reqs)?;
+                            let slot =
+                                spawn_payload_fetch(&self.io, ctx, &self.morsel.file_key, reqs)?;
                             self.phase = CursorPhase::PrepareFallback {
                                 pending_io: Some(slot),
                             };

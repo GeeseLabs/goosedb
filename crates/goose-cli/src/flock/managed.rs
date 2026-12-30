@@ -29,7 +29,7 @@ use goose_control::ControlPlane;
 use goose_control::HttpControlServer;
 use goose_control::PgWireServer;
 use goose_control::pgwire::serve_listeners;
-use goose_exec::distributed::transport::RpcAuthToken;
+use goose_distributed::transport::RpcAuthToken;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
 use goose_io::auth::generate_dev_token;

@@ -48,11 +48,6 @@ pub fn default_max_input_bytes_for_host(host: &goose_ir::GlobalContext) -> usize
         .unwrap_or(DEFAULT_MAX_INPUT_BYTES)
 }
 
-/// Default inline input limit, capped at one eighth of memory with a 16 MiB floor.
-pub fn default_max_input_bytes() -> usize {
-    default_max_input_bytes_for_host(goose_ir::GlobalContext::global())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobState {
@@ -850,18 +845,10 @@ impl JobOptions {
         )
     }
 
-    pub fn effective_max_concurrent_jobs(&self) -> usize {
-        self.effective_max_concurrent_jobs_for_host(goose_ir::GlobalContext::global())
-    }
-
     pub fn effective_max_queued_jobs_for_host(&self, host: &goose_ir::GlobalContext) -> usize {
         self.max_queued_jobs.unwrap_or_else(|| {
             default_max_queued_jobs(self.effective_max_concurrent_jobs_for_host(host))
         })
-    }
-
-    pub fn effective_max_queued_jobs(&self) -> usize {
-        self.effective_max_queued_jobs_for_host(goose_ir::GlobalContext::global())
     }
 
     pub(crate) fn memory_job_store_capacity(&self, host: &goose_ir::GlobalContext) -> usize {
@@ -880,13 +867,24 @@ impl JobOptions {
     }
 
     /// Keep two full waves of admitted jobs, with the previous history size as a floor.
+    /// When `max_concurrent_jobs` is unset, `JobManager` scales the store to the bound host
+    /// capacity on attachment.
     pub fn memory_job_store(&self) -> crate::jobs::MemoryJobStore {
-        if self.max_concurrent_jobs.is_none() {
-            crate::jobs::MemoryJobStore::auto_scaled(
-                self.memory_job_store_capacity(goose_ir::GlobalContext::global()),
-            )
-        } else {
-            self.memory_job_store_for_host(goose_ir::GlobalContext::global())
+        match self.max_concurrent_jobs {
+            Some(n) => {
+                let conc = n.max(1);
+                let queued = self
+                    .max_queued_jobs
+                    .unwrap_or_else(|| default_max_queued_jobs(conc));
+                let cap = conc.saturating_add(queued).saturating_mul(2).max(200);
+                crate::jobs::MemoryJobStore::new(cap)
+            }
+            None => {
+                let initial = self
+                    .max_queued_jobs
+                    .map_or(200, |q| q.saturating_add(1).saturating_mul(2).max(200));
+                crate::jobs::MemoryJobStore::auto_scaled(initial)
+            }
         }
     }
 
@@ -915,7 +913,7 @@ impl Default for JobOptions {
             max_upload_bytes: None,
             max_cached_result_bytes: 64 << 20,
             max_input_rows: DEFAULT_MAX_INPUT_ROWS,
-            max_input_bytes: default_max_input_bytes(),
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             auth: None,
             cluster_auth: ClusterTokens::default(),
             authenticator: None,
@@ -930,8 +928,9 @@ impl Default for JobOptions {
 
 #[cfg(feature = "test-utils")]
 impl JobRecord {
-    /// Creates an initial queued [`JobRecord`] using the process-global clock for unit tests.
+    /// Creates an initial queued [`JobRecord`] using a fresh host context for unit tests.
     pub fn new_for_test(id: String, q: &JobRequest) -> Self {
-        Self::new(id, q, goose_ir::GlobalContext::global())
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        Self::new(id, q, &host)
     }
 }

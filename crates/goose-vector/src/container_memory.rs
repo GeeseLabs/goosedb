@@ -167,12 +167,11 @@ impl ContainerMemory {
         Self::current_for_host(&GlobalContext::current())
     }
 
-    /// Register a worker root for its lifetime. Several workers share the
+    /// Register a worker root on `host` for its lifetime. Several workers share the
     /// largest active budget, never the sum. Existing cache and codec handles
     /// see the same aggregate ceiling, while automatic pool sizes stay fixed.
-    pub fn for_worker(requested: usize) -> Option<Self> {
-        let host = GlobalContext::current();
-        let mut budget = Self::for_host(&host).0.clone()?;
+    pub fn for_worker_for_host(host: &GlobalContext, requested: usize) -> Option<Self> {
+        let mut budget = Self::for_host(host).0.clone()?;
         let limit = requested.min(host.memory_capacity_bytes()?);
         if limit > budget.limit {
             let charged = &budget.charged;

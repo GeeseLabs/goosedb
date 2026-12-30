@@ -632,13 +632,84 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         logical: &LogicalPlan,
         scope: ScopeId,
     ) -> size::PlanSizeEstimate {
+        if let Some(demand) = &self.demand {
+            let scan_target = match logical {
+                LogicalPlan::TableScan(s) => Some((logical, s, None)),
+                LogicalPlan::Filter { input, predicate } => {
+                    let (node, filters) =
+                        goose_ir::stats::cardinality::filter_chain(input, predicate);
+                    match node {
+                        LogicalPlan::TableScan(s) => Some((node, s, Some(filters))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((scan_node, s, extra_filters)) = scan_target
+                && self
+                    .planner
+                    .catalog
+                    .get(&s.table_name)
+                    .is_some_and(|ts| ts.supports_unprojected_filters())
+            {
+                let scan_id = self.memo.intern(scan_node);
+                if let Some(mask) = demand.demanded_slots(scan_id, scope) {
+                    let current_len = s.projection.as_ref().map_or(s.schema.len(), Vec::len);
+                    if mask.len() == current_len && mask.iter().any(|&kept| !kept) {
+                        let projection = match &s.projection {
+                            Some(indices) => indices
+                                .iter()
+                                .zip(mask)
+                                .filter_map(|(&idx, &kept)| kept.then_some(idx))
+                                .collect(),
+                            None => mask
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, &kept)| kept.then_some(idx))
+                                .collect(),
+                        };
+                        let mut pruned = s.clone();
+                        pruned.projection = Some(projection);
+                        return match extra_filters {
+                            Some(mut filters) => {
+                                filters.extend_from_slice(&s.filters);
+                                self.sizes.scan(&pruned, &filters)
+                            }
+                            None => self.sizes.scan(&pruned, &s.filters),
+                        };
+                    }
+                }
+            }
+        }
         let est = self.sizes.size(logical);
-        if matches!(logical, LogicalPlan::Join { .. })
-            && let Some(demand) = &self.demand
-        {
-            let plan_id = self.memo.intern(logical);
-            let schema = logical.schema_ref();
-            if let Some(demanded_bytes) = demand.demanded_row_bytes(plan_id, scope, &schema) {
+        let join_target = match logical {
+            LogicalPlan::Join { .. } => Some(logical),
+            LogicalPlan::Filter { input, predicate } => {
+                let (node, _) = goose_ir::stats::cardinality::filter_chain(input, predicate);
+                matches!(node, LogicalPlan::Join { .. }).then_some(node)
+            }
+            _ => None,
+        };
+        if let (Some(join_node), Some(demand)) = (join_target, &self.demand) {
+            let plan_id = self.memo.intern(join_node);
+            let schema = join_node.schema_ref();
+            if let Some(demanded_bytes) = demand.demanded_row_bytes(plan_id, scope, &schema)
+                && let Some(mask) = demand.demanded_slots(plan_id, scope)
+                && mask.iter().any(|&kept| !kept)
+            {
+                let has_varwidth = schema
+                    .fields
+                    .iter()
+                    .zip(mask)
+                    .any(|(field, &kept)| kept && field.data_type.is_variable_width());
+                if !has_varwidth {
+                    let bytes = (est.est_rows * demanded_bytes.max(1) as f64).ceil() as u64;
+                    return size::PlanSizeEstimate {
+                        est_bytes: bytes,
+                        broadcast_bytes: bytes,
+                        ..est
+                    };
+                }
                 return size::PlanSizer::scale_by_demanded_width(
                     est,
                     demanded_bytes,

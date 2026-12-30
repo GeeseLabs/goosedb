@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
 use goose_exec::test_utils::morsel::*;
 use goose_vector::IoWakeSignal;
 use goose_vector::MorselIoState;

@@ -39,6 +39,7 @@ use crate::binder::etl::options::normalize_partition_cols;
 use crate::binder::expr::object_name_str;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
+use crate::binder::scope::exact_relation_name;
 use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -146,7 +147,7 @@ impl SqlBinder<'_> {
         let scan = LogicalPlan::TableScan(TableScanSpec::new(table_name.clone(), scan_schema));
         let mut scope = BindScope::from_scan_schema(Some(qualifier), &scan.schema(), visible_len);
         if alias.is_none() {
-            scope.qualify_relation(&ident_parts(name), table_name != object_name_str(name));
+            scope.qualify_relation(&ident_parts(name), table_name != exact_relation_name(name));
         }
         // Keep synthetic locator/lineage columns in `scope` so `scope.schema() == plan.schema()`
         // across all Join/Subquery/Decorrelate/Reorder passes while making them unresolvable by

@@ -22,12 +22,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::thread;
 
+use goose_distributed::verify_plan_layouts;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
-use goose_exec::distributed::verify_plan_layouts;
 use goose_exec::planner::BuildSide;
 use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;

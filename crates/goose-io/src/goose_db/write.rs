@@ -291,8 +291,39 @@ impl GooseFileWriter {
         Self::create_with_options(path, schema, options, &[], SinkWriteMode::Overwrite)
     }
 
+    /// Creates a new local `.goose` writer bound to `io` that atomically replaces `path` on
+    /// [`Self::finish`].
+    pub fn create_in(
+        io: &crate::IoGlobalContext,
+        path: impl AsRef<Path>,
+        schema: &Schema,
+        options: GooseWriteOptions,
+    ) -> Result<Self, IoError> {
+        Self::create_with_options_in(io, path, schema, options, &[], SinkWriteMode::Overwrite)
+    }
+
     /// Creates a new local `.goose` writer with explicit sort keys and publication mode.
     pub fn create_with_options(
+        path: impl AsRef<Path>,
+        schema: &Schema,
+        options: GooseWriteOptions,
+        sort_keys: &[GooseSortKey],
+        mode: SinkWriteMode,
+    ) -> Result<Self, IoError> {
+        Self::create_with_options_in(
+            &crate::object_store::ambient_io(),
+            path,
+            schema,
+            options,
+            sort_keys,
+            mode,
+        )
+    }
+
+    /// Creates a new local `.goose` writer bound to `io` with explicit sort keys and publication
+    /// mode.
+    pub fn create_with_options_in(
+        io: &crate::IoGlobalContext,
         path: impl AsRef<Path>,
         schema: &Schema,
         options: GooseWriteOptions,
@@ -314,7 +345,7 @@ impl GooseFileWriter {
         let resolved_sort_keys = resolve_sort_keys(schema, sort_keys)?;
         let (file, staging) = TemporaryFile::create(&path)?;
         let admitted = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-        let parallelism = crate::IoGlobalContext::current().available_parallelism();
+        let parallelism = io.available_parallelism();
         let inner = FormatFileWriter::new(
             admitted,
             schema,
@@ -391,8 +422,18 @@ impl<W> GooseFragment<W> {
 }
 
 impl<W: Write> GooseFragment<W> {
+    #[cfg(feature = "test-utils")]
     pub fn new(out: W, schema: &Schema, options: &GooseWriteOptions) -> Result<Self, IoError> {
-        let parallelism = crate::IoGlobalContext::current().available_parallelism();
+        Self::new_in(&crate::object_store::ambient_io(), out, schema, options)
+    }
+
+    pub fn new_in(
+        io: &crate::IoGlobalContext,
+        out: W,
+        schema: &Schema,
+        options: &GooseWriteOptions,
+    ) -> Result<Self, IoError> {
+        let parallelism = io.available_parallelism();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
@@ -412,7 +453,24 @@ impl<W: Write> GooseFragment<W> {
         options: &GooseWriteOptions,
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
-        let parallelism = crate::IoGlobalContext::current().available_parallelism();
+        Self::new_with_field_ids_in(
+            &crate::object_store::ambient_io(),
+            out,
+            schema,
+            options,
+            field_ids,
+        )
+    }
+
+    /// Starts a `.goose` file bound to `io` whose columns carry caller-assigned field IDs.
+    pub fn new_with_field_ids_in(
+        io: &crate::IoGlobalContext,
+        out: W,
+        schema: &Schema,
+        options: &GooseWriteOptions,
+        field_ids: &[i32],
+    ) -> Result<Self, IoError> {
+        let parallelism = io.available_parallelism();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,

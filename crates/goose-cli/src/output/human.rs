@@ -24,23 +24,23 @@ use goose_vector::RowVector;
 use unicode_width::UnicodeWidthChar as _;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::RenderOptions;
-use super::cell::Cell;
-use super::cell::OutputColumn;
-use super::cell::cell;
-use super::cell::cell_text_human;
-use super::cell::clipped;
-use super::cell::display_text;
-use super::cell::rows;
-use super::tty_columns;
 use crate::cli::OutputFormat;
+use crate::output::RenderOptions;
+use crate::output::cell::Cell;
+use crate::output::cell::OutputColumn;
+use crate::output::cell::cell;
+use crate::output::cell::cell_text_human;
+use crate::output::cell::clipped;
+use crate::output::cell::display_text;
+use crate::output::cell::rows;
+use crate::output::tty_columns;
 
 pub struct HumanRows<'a> {
     batches: &'a [RowVector],
     limit: usize,
     head: Vec<Vec<Option<String>>>,
     tail: VecDeque<Vec<Option<String>>>,
-    pub(super) total: usize,
+    pub(crate) total: usize,
 }
 
 impl<'a> HumanRows<'a> {
@@ -72,7 +72,7 @@ impl<'a> HumanRows<'a> {
         }
     }
 
-    pub(super) fn from_batches(batches: &'a [RowVector], limit: usize) -> Self {
+    pub(crate) fn from_batches(batches: &'a [RowVector], limit: usize) -> Self {
         let total = batches.iter().map(RowVector::active_rows).sum();
         Self {
             batches,
@@ -81,7 +81,7 @@ impl<'a> HumanRows<'a> {
         }
     }
 
-    pub(super) fn shown(&self) -> usize {
+    pub(crate) fn shown(&self) -> usize {
         if self.limit == 0 {
             self.total
         } else {

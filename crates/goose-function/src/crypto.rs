@@ -80,10 +80,6 @@ impl BatchRng {
         }
     }
 
-    pub(crate) fn new(domain: EntropyDomain) -> Self {
-        Self::for_host(&GlobalContext::current(), domain)
-    }
-
     #[inline]
     pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -623,10 +619,19 @@ pub(crate) fn eval_uuid(
     _out: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
+    let host = GlobalContext::builder_from_host().build();
+    eval_uuid_for_host(&host, active, len)
+}
+
+pub(crate) fn eval_uuid_for_host(
+    host: &GlobalContext,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
     if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let mut rng = BatchRng::new(EntropyDomain::Ids);
+    let mut rng = BatchRng::for_host(host, EntropyDomain::Ids);
     let mut out = StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     let mut buf = String::with_capacity(36);
     for row in 0..len {
@@ -652,12 +657,20 @@ pub(crate) fn eval_uuid_v7(
     _out: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
+    let host = GlobalContext::builder_from_host().build();
+    eval_uuid_v7_for_host(&host, active, len)
+}
+
+pub(crate) fn eval_uuid_v7_for_host(
+    host: &GlobalContext,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
     if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let host = GlobalContext::current();
     let mut ms = host.now_unix_millis().max(0) as u64;
-    let mut rng = BatchRng::for_host(&host, EntropyDomain::Ids);
+    let mut rng = BatchRng::for_host(host, EntropyDomain::Ids);
     // Start a 12-bit monotonic sequence in the lower half so rows within one batch
     // stay strictly time-ordered without overflowing into the next millisecond too early.
     let mut seq = (rng.next_u64() & 0x07ff) as u16;

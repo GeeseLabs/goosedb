@@ -29,14 +29,14 @@ use crate::planner::PhysicalPlan;
 /// Side of a join whose emptiness is tested to decide whether the opposite (potentially
 /// fallible) side can be skipped without evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JoinEmptySide {
+pub enum JoinEmptySide {
     Left,
     Right,
 }
 
 /// Whether a join with 0 left (probe) rows is guaranteed to produce 0 output rows.
 #[inline]
-pub(crate) fn empty_left_means_empty_output(join_type: JoinType) -> bool {
+pub fn empty_left_means_empty_output(join_type: JoinType) -> bool {
     !matches!(
         join_type,
         JoinType::Right | JoinType::Full | JoinType::RightSemi
@@ -45,7 +45,7 @@ pub(crate) fn empty_left_means_empty_output(join_type: JoinType) -> bool {
 
 /// Whether a join with 0 right (build) rows is guaranteed to produce 0 output rows.
 #[inline]
-pub(crate) fn empty_right_means_empty_output(join_type: JoinType) -> bool {
+pub fn empty_right_means_empty_output(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Inner
@@ -162,13 +162,13 @@ pub(crate) fn join_empty_side_needs_error_guard(
     join_empty_side_needs_error_guard_with_ctes(join_type, empty_side, skipped_plan, None)
 }
 
-pub(crate) enum ResolvedCteGuard {
+pub enum ResolvedCteGuard {
     Plan(Arc<PhysicalPlan>),
     Known(bool),
 }
 
 #[inline]
-pub(crate) fn join_empty_side_needs_error_guard_for_fallible_with<F, M>(
+pub fn join_empty_side_needs_error_guard_for_fallible_with<F, M>(
     join_type: JoinType,
     empty_side: JoinEmptySide,
     skipped_plan: &PhysicalPlan,
@@ -297,7 +297,7 @@ fn is_hoisted_one_row_single(mut plan: &PhysicalPlan) -> bool {
 ///
 /// Ordinary user `WITH ... AS MATERIALIZED` CTEs and local `WithCtes` blocks nested inside
 /// `plan` return `false`, so an empty outer join side still short-circuits them cleanly.
-pub(crate) fn plan_has_external_permission_cte_guard_with<F, M>(
+pub fn plan_has_external_permission_cte_guard_with<F, M>(
     plan: &PhysicalPlan,
     allow_infallible_sibling: bool,
     resolve_cte: &F,
@@ -646,7 +646,7 @@ where
 }
 
 /// Centralized SSOT short-circuit decision for stream-based join entrypoints.
-pub(crate) fn should_short_circuit_empty_join_side(
+pub fn should_short_circuit_empty_join_side(
     join_type: JoinType,
     empty_side: JoinEmptySide,
     skipped_plan: &PhysicalPlan,

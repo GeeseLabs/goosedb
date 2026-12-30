@@ -251,8 +251,36 @@ impl Offsets {
         array: ArrowArrayView<'_>,
         child_len: usize,
     ) -> exn::Result<Vec<usize>, IoError> {
-        if array.len() == 0 {
-            return Ok(vec![0]);
+        match self {
+            Self::Fixed(width) => {
+                array.require_buffers(1)?;
+                if array.len() == 0 {
+                    if array
+                        .offset()
+                        .checked_mul(width)
+                        .is_none_or(|n| n > child_len)
+                    {
+                        exn::bail!(IoError::data_corruption(
+                            "Invalid Arrow nested array offsets"
+                        ));
+                    }
+                    return Ok(vec![0]);
+                }
+            }
+            Self::I32 => {
+                array.require_buffers(2)?;
+                if array.len() == 0 {
+                    array.check_elem_extent(size_of::<i32>(), 1)?;
+                    return Ok(vec![0]);
+                }
+            }
+            Self::I64 => {
+                array.require_buffers(2)?;
+                if array.len() == 0 {
+                    array.check_elem_extent(size_of::<i64>(), 1)?;
+                    return Ok(vec![0]);
+                }
+            }
         }
         let mut bounds = Vec::new();
         let mut push = |n: Option<usize>| -> exn::Result<(), IoError> {

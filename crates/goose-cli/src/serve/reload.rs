@@ -28,10 +28,6 @@ use goose_control::ControlPlane;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
-use super::auth::cluster_tokens;
-use super::auth::server_auth;
-use super::config::StartupServeSnapshot;
-use super::config::resolve_serve_config_with_console;
 use crate::cli::ConfigFiles;
 use crate::cli::ServeArgs;
 use crate::config;
@@ -40,6 +36,11 @@ use crate::error::CliError;
 use crate::execution_log::ConsoleLog;
 use crate::platform::BackgroundReconciler;
 use crate::platform::resolve_size;
+use crate::serve::auth::cluster_tokens;
+use crate::serve::auth::server_auth;
+use crate::serve::config::ResolvedServeConfig;
+use crate::serve::config::StartupServeSnapshot;
+use crate::serve::config::resolve_serve_config_with_console;
 use crate::workspace;
 
 const SPILL_RECONCILE_INTERVAL_SECS: u64 = 30;
@@ -147,11 +148,11 @@ pub(crate) async fn reconcile_shutdown_blocking(
     .map_err(|e| CliError::internal(format!("Spill cleanup failed: {e}")).into())
 }
 
-pub(super) fn serve_sleep(duration: Duration) -> tokio::time::Sleep {
+pub(crate) fn serve_sleep(duration: Duration) -> tokio::time::Sleep {
     tokio::time::sleep(duration)
 }
 
-pub(super) fn spawn_auto_compact(
+pub(crate) fn spawn_auto_compact(
     control: ControlPlane,
     interval_secs: u64,
     watch: async_shutdown::ShutdownWatch,
@@ -233,8 +234,8 @@ pub(crate) fn spawn_reloader_task(
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
             let has_pending_shuffle = clock
-                .extension::<goose_exec::ExecGlobalContext>()
-                .is_some_and(|exec| exec.pending_shuffle_cleanups() > 0)
+                .extension::<goose_distributed::DistributedGlobalContext>()
+                .is_some_and(|dist| dist.pending_shuffle_cleanups() > 0)
                 || clock
                     .extension::<goose_io::IoGlobalContext>()
                     .is_some_and(|io| io.pending_segment_aborts() > 0);
@@ -412,7 +413,7 @@ pub(crate) async fn serve_workspace(
 
 struct ServeReloadConfig {
     file: config::ServerConfigFile,
-    resolved: super::config::ResolvedServeConfig,
+    resolved: ResolvedServeConfig,
     auth: AuthState,
     access: Option<goose_control::CatalogAccessPolicy>,
 }

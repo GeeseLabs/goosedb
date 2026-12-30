@@ -26,7 +26,6 @@ use goose_vector::Vector;
 
 use crate::ExecError;
 use crate::MemoryReservation;
-use crate::spill_arbiter::SpillArbiter;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillWork;
 
@@ -68,10 +67,7 @@ pub mod config {
 
     pub trait ExecutionConfigTestExt {
         fn target_morsel_bytes(&self) -> usize;
-        fn stage_split_policy(
-            &self,
-            num_participants: usize,
-        ) -> crate::distributed::dispatch::StageSplitPolicy;
+        fn stage_split_policy(&self, num_participants: usize) -> crate::stage::StageSplitPolicy;
         fn effective_morsel_size(
             &self,
             schema: &Schema,
@@ -85,10 +81,7 @@ pub mod config {
             self.target_morsel_bytes()
         }
 
-        fn stage_split_policy(
-            &self,
-            num_participants: usize,
-        ) -> crate::distributed::dispatch::StageSplitPolicy {
+        fn stage_split_policy(&self, num_participants: usize) -> crate::stage::StageSplitPolicy {
             self.stage_split_policy(num_participants)
         }
 
@@ -249,10 +242,13 @@ pub mod global {
 }
 
 pub mod memory_pool {
-    pub use crate::memory_pool::*;
-    use crate::test_utils::*;
+    use std::sync::Arc;
 
-    pub type SharedSlabs = goose_ir::hash::TableMap<(usize, usize), usize>;
+    use goose_vector::RowVector;
+
+    use crate::ExecError;
+    pub use crate::memory_pool::*;
+    use crate::spill_arbiter::SpillArbiter;
 
     pub fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
         crate::memory_pool::estimate_batches_bytes(batches)
@@ -972,8 +968,6 @@ pub mod fault {
         MemoryPool::new(budget_bytes)
     }
 }
-
-pub mod distributed;
 
 pub mod engine;
 

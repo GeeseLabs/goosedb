@@ -24,7 +24,6 @@ mod topn_budget_tests {
     use goose_exec::metrics::OperatorMetrics;
     use goose_exec::test_utils::ext::CompiledProgramTestExt;
     use goose_exec::test_utils::ext::MemoryPoolTestExt;
-    use goose_exec::test_utils::ext::MemoryReservationTestExt;
     use goose_exec::test_utils::operators::sort::*;
     use goose_io::DiskSpillRuntime;
     use goose_ir::DataType;
@@ -2345,7 +2344,6 @@ mod topn_selection_tests {
     use goose_exec::memory_pool::MemoryPool;
     use goose_exec::memory_pool::MemoryReservation;
     use goose_exec::metrics::OperatorMetrics;
-    use goose_exec::test_utils::ext::MemoryPoolTestExt;
     use goose_exec::test_utils::operators::sort::*;
     use goose_exec::test_utils::spill_buffer::BatchStream;
     use goose_ir::DataType;

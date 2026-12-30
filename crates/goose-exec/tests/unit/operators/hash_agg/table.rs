@@ -384,4 +384,44 @@ mod slot_hash_tests {
         }
         assert!(mean_probe_length(&strings, hash) < 2.0);
     }
+
+    #[test]
+    fn paged_row_blocks_quota_admission_is_atomic_and_releases_on_clear() {
+        use goose_exec::MemoryPool;
+
+        let pool = MemoryPool::new(4096);
+        let mut blocks =
+            arena::PagedRowBlocks::with_row_width_and_pool(32, true, Some(pool.clone()));
+        assert!(blocks.is_empty());
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // Grow through initial 16-row and 32-row page steps; reservation matches footprint.
+        for i in 0u32..40 {
+            let slot = blocks.try_alloc_row().unwrap();
+            slot[0..4].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(pool.reserved_bytes(), blocks.allocated_bytes());
+        }
+        assert_eq!(blocks.len(), 40);
+        for i in 0u32..40 {
+            assert_eq!(&blocks.row_bytes(i as usize)[0..4], &i.to_le_bytes());
+        }
+
+        // Denied bulk reserve leaves len, existing rows, and reservation intact.
+        let held = pool.reserved_bytes();
+        let err = blocks.try_reserve(1024).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(blocks.len(), 40);
+        assert_eq!(pool.reserved_bytes(), held);
+        for i in 0u32..40 {
+            assert_eq!(&blocks.row_bytes(i as usize)[0..4], &i.to_le_bytes());
+        }
+
+        // Moderate reserve succeeds atomically and matches footprint.
+        blocks.try_reserve(24).unwrap();
+        assert_eq!(pool.reserved_bytes(), blocks.allocated_bytes());
+
+        blocks.clear();
+        assert!(blocks.is_empty());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

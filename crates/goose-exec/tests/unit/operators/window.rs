@@ -24,7 +24,6 @@ use goose_exec::error::ExecError;
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::memory_pool::MemoryReservation;
 use goose_exec::pool::MorselThreadPool;
-use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
 use goose_exec::test_utils::operators::ordering::comparator;
 use goose_exec::test_utils::operators::ordering::concat_batches;

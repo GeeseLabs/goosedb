@@ -217,12 +217,6 @@ pub struct JobRequests {
     state: parking_lot::Mutex<JobRequestState>,
 }
 
-impl Default for JobRequests {
-    fn default() -> Self {
-        Self::with_global_context(Arc::clone(goose_ir::GlobalContext::global()))
-    }
-}
-
 #[derive(Default)]
 struct JobRequestState {
     active: usize,
@@ -232,7 +226,7 @@ struct JobRequestState {
 pub(crate) struct JobRequestGuard(Arc<JobRequests>);
 
 impl JobRequests {
-    pub(crate) fn with_global_context(global: Arc<goose_ir::GlobalContext>) -> Self {
+    pub fn with_global_context(global: Arc<goose_ir::GlobalContext>) -> Self {
         Self {
             global: parking_lot::RwLock::new(global),
             state: parking_lot::Mutex::default(),

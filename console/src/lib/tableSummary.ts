@@ -274,10 +274,6 @@ export function relationPartsForSystemEntry(
   if (isImplicitDefaultSchema(catalogType, schemaName, hasRootSchema)) {
     return [catalogName, tableName];
   }
-  if (hasNamedSchemas(catalogType)) {
-    const ns = schemaName ? schemaName.replaceAll(".", "\x1f") : "default";
-    return [catalogName, ns, tableName];
-  }
   const schemaSegments = schemaName ? schemaName.split(".") : ["default"];
   return [catalogName, ...schemaSegments, tableName];
 }

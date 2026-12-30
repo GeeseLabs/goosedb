@@ -400,29 +400,51 @@ pub(crate) fn open_text_file(
     store: Option<&Arc<dyn ObjectStore>>,
     len: u64,
 ) -> exn::Result<Box<dyn Read + Send>, IoError> {
+    open_text_file_in(&crate::text_source::ambient_io(), key, store, len)
+}
+
+pub(crate) fn open_text_file_in(
+    io: &Arc<crate::IoGlobalContext>,
+    key: &str,
+    store: Option<&Arc<dyn ObjectStore>>,
+    len: u64,
+) -> exn::Result<Box<dyn Read + Send>, IoError> {
     if let Some(store) = store.filter(|_| is_remote_uri(key)) {
         Ok(Box::new(CachedObjectStream::new(
-            CachedObjectReader::new(store.clone(), key).without_scan_byte_budget(),
+            CachedObjectReader::new_in(Arc::clone(io), store.clone(), key)
+                .without_scan_byte_budget(),
             len,
         )))
     } else {
-        Ok(Box::new(AdmittedFile::open(key).map_err(|e| {
-            crate::local_access_error(Path::new(key), e)
-        })?))
+        Ok(Box::new(
+            AdmittedFile::open_in(io, Path::new(key))
+                .map_err(|e| crate::local_access_error(Path::new(key), e))?,
+        ))
     }
 }
 
-pub(crate) fn read_sample_prefix(
+pub(crate) fn read_sample_prefix_in(
+    io: &crate::IoGlobalContext,
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     file_len: u64,
     max_bytes: usize,
 ) -> exn::Result<(Vec<u8>, bool), IoError> {
-    let raw = read_byte_range(key, store, 0, file_len.min(max_bytes as u64) as usize)?;
+    let raw = read_byte_range_in(io, key, store, 0, file_len.min(max_bytes as u64) as usize)?;
     Ok((raw, file_len > max_bytes as u64))
 }
 
 pub(crate) fn read_byte_range(
+    key: &str,
+    store: Option<&Arc<dyn ObjectStore>>,
+    start: u64,
+    len: usize,
+) -> exn::Result<Vec<u8>, IoError> {
+    read_byte_range_in(&crate::text_source::ambient_io(), key, store, start, len)
+}
+
+pub(crate) fn read_byte_range_in(
+    io: &crate::IoGlobalContext,
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     start: u64,
@@ -435,8 +457,8 @@ pub(crate) fn read_byte_range(
         let bytes = crate::object_store::admitted_range(st, key, start, len)?;
         return Ok(bytes.to_vec());
     }
-    let mut f =
-        AdmittedFile::open(key).map_err(|e| crate::local_access_error(Path::new(key), e))?;
+    let mut f = AdmittedFile::open_in(io, Path::new(key))
+        .map_err(|e| crate::local_access_error(Path::new(key), e))?;
     f.seek(SeekFrom::Start(start))
         .map_err(|e| IoError::transport(format!("Failed to seek '{key}': {e}")))?;
     let mut buf = vec![0u8; len];

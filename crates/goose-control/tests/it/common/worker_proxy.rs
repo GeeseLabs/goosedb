@@ -21,8 +21,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_exec::distributed::protocol::WireMessage;
-use goose_exec::distributed::transport::send_rpc;
+use goose_distributed::protocol::WireMessage;
+use goose_distributed::transport::send_rpc;
 
 #[derive(Default)]
 pub struct WorkerRpcCounts {

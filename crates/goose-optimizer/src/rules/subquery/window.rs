@@ -34,7 +34,7 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::scalar_fn;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 
 use crate::rules::constant_folding::fold_expr;
 use crate::rules::subquery::Rewrite;
@@ -255,7 +255,7 @@ fn aggregate_window(agg: &Expr) -> Option<WindowExpr> {
 #[derive(Default)]
 struct JoinBag<'a> {
     inputs: Vec<&'a LogicalPlan>,
-    predicates: Vec<Expr>,
+    predicates: Vec<&'a Expr>,
 }
 
 impl<'a> JoinBag<'a> {
@@ -274,12 +274,12 @@ impl<'a> JoinBag<'a> {
                 self.collect(left)?;
                 self.collect(right)?;
                 if let Some(cond) = condition {
-                    self.predicates.extend(split_conjunction(cond.clone()));
+                    self.predicates.extend(split_conjunction_ref(cond));
                 }
             }
             LogicalPlan::Filter { input, predicate } => {
                 self.collect(input)?;
-                self.predicates.extend(split_conjunction(predicate.clone()));
+                self.predicates.extend(split_conjunction_ref(predicate));
             }
             LogicalPlan::TableScan(_) | LogicalPlan::CteRef { .. } => self.inputs.push(plan),
             _ => return None,

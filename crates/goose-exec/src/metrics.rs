@@ -609,12 +609,47 @@ impl ExecutionProfileNode {
         })
     }
 
-    pub(crate) fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
+    pub fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
         self.sum_metric(|node| match node.kind {
             ProfileOperatorKind::Scan { .. } => field(&node.metrics),
             _ => 0,
         })
     }
+}
+
+/// Merges two structurally aligned operator profile trees in place.
+pub fn merge_profile_trees(dst: &mut ExecutionProfileNode, src: &ExecutionProfileNode) {
+    fn merge(
+        dst: &mut ExecutionProfileNode,
+        src: &ExecutionProfileNode,
+        joins: &mut Vec<(u64, u64)>,
+    ) {
+        if dst.kind != src.kind {
+            return;
+        }
+        dst.metrics.merge_from(&src.metrics);
+        let local = &mut dst.rf_meta;
+        let remote = &src.rf_meta;
+        local.elided_exact_rf |= remote.elided_exact_rf;
+        for producer in &remote.applied_producer_join_ids {
+            if let Some((_, id)) = joins.iter().rev().find(|(remote, _)| remote == producer)
+                && !local.applied_producer_join_ids.contains(id)
+            {
+                local.applied_producer_join_ids.push(*id);
+            }
+        }
+        let join = remote.join_id != 0 && local.join_id != 0;
+        if join {
+            joins.push((remote.join_id, local.join_id));
+        }
+        for (dc, sc) in dst.children.iter_mut().zip(&src.children) {
+            merge(dc, sc, joins);
+        }
+        if join {
+            joins.pop();
+        }
+    }
+    merge(dst, src, &mut Vec::new());
 }
 
 /// Memory request sent to a remote worker and its reported stage pool ceiling.

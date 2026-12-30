@@ -133,7 +133,10 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
     };
     let input = memory.reserve(input_size, "Puffin deletion vector input")?;
     if file_len <= 512 * 1024 {
-        let all = crate::IoGlobalContext::current()
+        let (_, io) = crate::object_store::IoRequestContext::for_poll()
+            .await
+            .resolved_host_and_io();
+        let all = io
             .read_transferred(
                 store.as_ref(),
                 file_len,

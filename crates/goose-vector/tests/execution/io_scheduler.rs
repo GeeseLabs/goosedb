@@ -135,3 +135,76 @@ fn host_io_scheduler_follows_host_context_and_env_override() {
         .build();
     assert_eq!(HostIoScheduler::for_host(&invalid).object_capacity(), 256);
 }
+
+#[test]
+fn weighted_io_limiter_for_host_uses_explicit_host_clock_without_entering_tls() {
+    use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+
+    let sim = goose_ir::runtime::SimRuntime::from_seed(7);
+    let host = GlobalContext::isolated()
+        .unix_micros(1_000_000)
+        .simulation(Arc::clone(&sim))
+        .build();
+
+    let limiter = WeightedIoLimiter::for_host(Arc::clone(&host), 1);
+    let tenant = TenantTag::default();
+    let held = limiter.try_acquire(&tenant, 4096).unwrap();
+
+    let mut queued = Box::pin(limiter.acquire(&tenant, 4096));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        std::future::Future::poll(queued.as_mut(), &mut cx),
+        Poll::Pending
+    ));
+
+    // Advance the explicit host clock by 2,500 us (2,500,000 ns) without calling `host.enter()`.
+    sim.advance_by(2_500_000);
+    drop(held);
+    let Poll::Ready(permit) = std::future::Future::poll(queued.as_mut(), &mut cx) else {
+        panic!("expected permit after slot release");
+    };
+    drop(permit);
+
+    assert_eq!(limiter.statistics().wait_micros, 2_500);
+}
+
+#[test]
+fn wire_chunk_compression_for_host_isolates_per_host_codec_without_tls() {
+    use std::sync::Arc;
+
+    struct MarkerCodec(u8);
+    impl WireChunkCompression for MarkerCodec {
+        fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.push(self.0);
+            out.extend_from_slice(raw);
+            Some(out)
+        }
+        fn decompress(
+            &self,
+            compressed: &[u8],
+            _uncompressed_len: usize,
+        ) -> exn::Result<Vec<u8>, VectorError> {
+            Ok(compressed[1..].to_vec())
+        }
+    }
+
+    let host_a = GlobalContext::isolated().build();
+    let host_b = GlobalContext::isolated().build();
+    install_wire_chunk_compression_for_host(&host_a, Arc::new(MarkerCodec(0xA)));
+    install_wire_chunk_compression_for_host(&host_b, Arc::new(MarkerCodec(0xB)));
+
+    let encoded_a = wire_chunk_compression_for_host(&host_a)
+        .unwrap()
+        .compress(b"abc")
+        .unwrap();
+    let encoded_b = wire_chunk_compression_for_host(&host_b)
+        .unwrap()
+        .compress(b"abc")
+        .unwrap();
+    assert_eq!(encoded_a[0], 0xA);
+    assert_eq!(encoded_b[0], 0xB);
+}

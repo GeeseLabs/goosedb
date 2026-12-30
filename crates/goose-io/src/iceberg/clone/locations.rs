@@ -322,10 +322,9 @@ pub(crate) fn publish_via_catalog_guarded(
     }
     match guard {
         ManifestWriteGuard::Local { artifacts, .. } => artifacts.paths.clear(),
-        ManifestWriteGuard::Remote { artifacts, .. } => {
+        ManifestWriteGuard::Remote { io, artifacts, .. } => {
             if matches!(outcome, CommitOutcome::Unknown(_)) {
-                crate::IoGlobalContext::current()
-                    .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
+                io.retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
             }
             artifacts.keys.clear();
         }
@@ -395,7 +394,8 @@ pub(crate) fn pin_clone_source(
             .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
         let guard = match backend {
             CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-            CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
+            CompactBackend::Remote { io, store, .. } => ManifestWriteGuard::remote_in(
+                std::sync::Arc::clone(io),
                 store.clone(),
                 RemoteCommitArtifacts::new(store.clone()),
                 head.catalog_base,

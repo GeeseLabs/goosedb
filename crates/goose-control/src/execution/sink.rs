@@ -263,7 +263,8 @@ impl ControlPlane {
             .or_else(|| {
                 let location = spec.target_path.trim_end_matches('/');
                 let (name, _) = state
-                    .registrations
+                    .session
+                    .table_stamps()
                     .iter()
                     .find(|(_, stamp)| stamp.location.trim_end_matches('/') == location)?;
                 state.table_record(name)

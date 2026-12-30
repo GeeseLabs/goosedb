@@ -114,7 +114,7 @@ impl S3CasCatalogAdapter {
     /// and guarded by the created pointer's ETag so a concurrent drop's tombstone is never removed.
     pub(crate) fn unbury_if_unchanged(&self, ident: &TableIdent, expected_etag: &str) {
         if let Ok(Some(paths)) = self.local_entry_paths(ident) {
-            let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
+            let _ = store::with_local_pointer_lock(&self.io, &paths.pointer, |current_etag| {
                 if current_etag == Some(expected_etag) {
                     remove_marker(&paths.tombstone);
                 }
@@ -127,13 +127,13 @@ impl S3CasCatalogAdapter {
     /// of an older table could still be discovered under the name.
     pub(crate) fn cleanup_purged_entry(&self, ident: &TableIdent) {
         if let Ok(Some(paths)) = self.local_entry_paths(ident) {
-            let _ = store::with_local_pointer_lock(&paths.pointer, |current_etag| {
+            let _ = store::with_local_pointer_lock(&self.io, &paths.pointer, |current_etag| {
                 if current_etag.is_none() && !paths.table_dir.join("metadata").exists() {
                     remove_marker(&paths.tombstone);
                 }
                 Ok(())
             });
-            store::cleanup_local_pointer_lock(&paths.pointer);
+            store::cleanup_local_pointer_lock(&self.io, &paths.pointer);
         }
     }
 }

@@ -18,8 +18,8 @@ use goose_cli::test_utils as api;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
-use goose_exec::distributed::WorkerNode;
 
 #[tokio::test]
 async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_url() {

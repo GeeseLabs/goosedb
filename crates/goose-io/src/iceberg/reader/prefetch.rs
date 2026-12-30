@@ -232,7 +232,7 @@ impl IcebergTableSource {
                 .object_store_opts
                 .effective_max_prefetch_bytes(memory.as_ref());
             let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
-            let io = crate::IoGlobalContext::current();
+            let io = Arc::clone(&self.io);
 
             let fetch_ctx = (
                 Arc::clone(store),

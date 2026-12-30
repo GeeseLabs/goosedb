@@ -19,12 +19,12 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::complete::Completion;
-use super::complete::CompletionKind;
-use super::complete::completion_with_detail;
-use super::complete::plural;
-use super::complete::starts;
-use super::ident::split_dotted_first;
+use crate::repl::complete::Completion;
+use crate::repl::complete::CompletionKind;
+use crate::repl::complete::completion_with_detail;
+use crate::repl::complete::plural;
+use crate::repl::complete::starts;
+use crate::repl::ident::split_dotted_first;
 
 pub const REMOTE_DISCOVERY_SQL: &str = "\
 SELECT 'catalog' AS kind, catalog_name, '' AS schema_name, '' AS table_name, '' AS column_name, catalog_type AS detail, CAST(0 AS BIGINT) AS ord FROM system.catalogs \
@@ -224,7 +224,7 @@ impl CatalogSnapshot {
         snapshot
     }
 
-    pub(super) fn table_completions(&self, prefix: &str) -> Vec<Completion> {
+    pub(crate) fn table_completions(&self, prefix: &str) -> Vec<Completion> {
         let mut namespaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
         let mut direct_tables: Vec<Completion> = Vec::new();
 
@@ -301,7 +301,7 @@ impl CatalogSnapshot {
         result
     }
 
-    pub(super) fn table_col_detail(&self, name: &str) -> String {
+    pub(crate) fn table_col_detail(&self, name: &str) -> String {
         self.column_types_by_table
             .get(name)
             .filter(|cols| !cols.is_empty())

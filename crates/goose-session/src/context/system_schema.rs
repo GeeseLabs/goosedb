@@ -16,10 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::path::Path;
 
-use goose_io::IcebergTableSource;
 use goose_io::TableSource;
+use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::IcebergTableMetadata;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountSpec;
@@ -291,10 +290,8 @@ pub(crate) fn table_properties_rows(
                     );
                 }
             }
-            if let Some(src) = ctx.registered_source(table)
-                && let Some(iceberg) = src.as_any().downcast_ref::<IcebergTableSource>()
-            {
-                for (k, v) in load_iceberg_properties(iceberg) {
+            if let Some(src) = ctx.registered_source(table) {
+                for (k, v) in load_iceberg_properties(ctx, src.as_ref()) {
                     entries.insert(
                         (catalog.to_owned(), schema_name.clone(), table.to_owned(), k),
                         v,
@@ -352,17 +349,11 @@ pub(crate) fn table_properties_rows(
         ) else {
             continue;
         };
-        if let Some(iceberg) = resolved
-            .source
-            .as_any()
-            .downcast_ref::<IcebergTableSource>()
-        {
-            for (k, v) in load_iceberg_properties(iceberg) {
-                entries.insert(
-                    (catalog.to_owned(), schema_name.clone(), table.to_owned(), k),
-                    v,
-                );
-            }
+        for (k, v) in load_iceberg_properties(ctx, resolved.source.as_ref()) {
+            entries.insert(
+                (catalog.to_owned(), schema_name.clone(), table.to_owned(), k),
+                v,
+            );
         }
     }
 
@@ -381,11 +372,36 @@ pub(crate) fn table_properties_rows(
         .collect())
 }
 
-fn load_iceberg_properties(iceberg: &IcebergTableSource) -> HashMap<String, String> {
-    let loaded = match (iceberg.object_store(), iceberg.metadata_location()) {
-        (Some(store), Some(loc)) => IcebergTableMetadata::load_from_store(store, loc),
-        (None, Some(loc)) => IcebergTableMetadata::load_from_file(Path::new(loc)),
-        _ => IcebergTableMetadata::load_from_table_dir(iceberg.table_dir()),
+fn load_iceberg_properties(
+    ctx: &SessionContext,
+    source: &dyn TableSource,
+) -> HashMap<String, String> {
+    let TableStorage::Iceberg {
+        location,
+        metadata_location,
+        ..
+    } = source.storage()
+    else {
+        return HashMap::new();
+    };
+    let target = metadata_location.unwrap_or(location);
+    let loaded = if goose_io::is_remote_uri(target) {
+        let wire = StorageCredentials::from_wire_entries(source.storage_credentials_wire())
+            .ok()
+            .map(|c| c.with_location_policy(ctx.location_policy().clone()));
+        let creds = match wire {
+            Some(c) if !c.is_empty() => Ok(c),
+            _ => ctx.credentials_for_location(target),
+        };
+        creds
+            .and_then(|c| goose_io::open_store_for_location(target, c))
+            .and_then(|store| IcebergTableMetadata::load_from_store(&store, target))
+    } else if let Some(loc) = metadata_location {
+        goose_io::local_path_from_location(loc)
+            .and_then(|path| IcebergTableMetadata::load_from_file(&path))
+    } else {
+        goose_io::local_path_from_location(location)
+            .and_then(|path| IcebergTableMetadata::load_from_table_dir(&path))
     };
     loaded.map(|meta| meta.properties).unwrap_or_default()
 }

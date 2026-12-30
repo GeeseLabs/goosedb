@@ -43,6 +43,7 @@ MATRIX_DIR = REPO_ROOT / "docs" / ".vitepress" / "data" / "m8gd-history"
 
 PERF_PREFIXES = (
     "crates/goose-exec/",
+    "crates/goose-distributed/",
     "crates/goose-optimizer/",
     "crates/goose-ir/",
     "crates/goose-io/",
@@ -58,6 +59,7 @@ PERF_EXACT_FILES = ("Cargo.lock", "Cargo.toml")
 
 SF1000_TRIGGER_PREFIXES = (
     "crates/goose-exec/",
+    "crates/goose-distributed/",
     "crates/goose-optimizer/",
     "crates/goose-ir/",
     "crates/goose-io/",
@@ -65,7 +67,7 @@ SF1000_TRIGGER_PREFIXES = (
     "crates/goose-storage/",
     "crates/goose-dist/",
 )
-DIST_TRIGGER_PREFIXES = ("crates/goose-dist/",)
+DIST_TRIGGER_PREFIXES = ("crates/goose-distributed/", "crates/goose-dist/")
 
 HARDWARE_PROFILES: dict[str, dict] = {
     "m8gd.8xlarge": {

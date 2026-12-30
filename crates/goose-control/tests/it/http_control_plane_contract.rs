@@ -36,9 +36,9 @@ use goose_control::worker_channel::WorkerChannelClientMsg;
 use goose_control::worker_channel::WorkerChannelServerMsg;
 use goose_control::worker_channel::ws::WsMessage;
 use goose_control::worker_channel::ws::connect_websocket;
-use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
-use goose_exec::distributed::transport::decode_tunnel_frame;
-use goose_exec::distributed::transport::encode_tunnel_frame;
+use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_distributed::transport::decode_tunnel_frame;
+use goose_distributed::transport::encode_tunnel_frame;
 use serde_json::Value;
 use serde_json::json;
 
@@ -982,11 +982,11 @@ async fn worker_undrain_requires_cluster_auth_when_configured() {
     let server = TestHttpServer::start(control).await;
     let base = server.url();
 
-    let mut worker = goose_exec::distributed::WorkerNode::start_with_storage_and_token(
+    let mut worker = goose_distributed::WorkerNode::start_with_storage_and_token(
         "127.0.0.1:0",
         goose_exec::ExecutionConfig::default().with_num_drivers(1),
         goose_io::io_storage_provider(),
-        Some(goose_exec::distributed::transport::RpcAuthToken::new(
+        Some(goose_distributed::transport::RpcAuthToken::new(
             "cluster-secret-token",
         )),
     )

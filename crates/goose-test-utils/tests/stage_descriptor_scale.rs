@@ -18,13 +18,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_distributed::WorkerNode;
+use goose_distributed::protocol::EncodedStageScan;
+use goose_distributed::protocol::WireMessage;
+use goose_distributed::test_utils::ext::*;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
-use goose_exec::WorkerNode;
-use goose_exec::distributed::protocol::EncodedStageScan;
-use goose_exec::distributed::protocol::WireMessage;
-use goose_exec::test_utils::ext::*;
 use goose_io::GooseFileWriter;
 use goose_io::GooseTableSource;
 use goose_io::GooseWriteOptions;

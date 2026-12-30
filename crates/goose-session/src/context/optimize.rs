@@ -21,11 +21,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_exec::DistributedError;
-use goose_exec::distributed::cluster::next_distributed_job_id;
-use goose_exec::distributed::protocol::WireMessage;
-use goose_exec::distributed::transport::send_rpc;
-use goose_exec::distributed::transport::spawn_rpc;
+use goose_distributed::DistributedError;
+use goose_distributed::cluster::next_distributed_job_id;
+use goose_distributed::protocol::WireMessage;
+use goose_distributed::transport::send_rpc;
+use goose_distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_exec::pool::QuantumStep;
 use goose_io::credentials::StorageCredentials;
@@ -347,7 +347,8 @@ impl SessionContext {
         options.data_config.write_origin = self.write_origin.clone();
         let target = self.resolve_optimize_location(kind, target.as_ref())?;
         let mut committed = false;
-        let result = execute_optimize_target_with_cancel(
+        let result = execute_optimize_target_with_cancel_for_host(
+            &self.global,
             &target,
             &options,
             &[],
@@ -390,6 +391,16 @@ impl SessionContext {
         } else {
             self.storage_committed(&target.location);
         }
+        self.table_stamps.retain(|_, stamp| {
+            matches!(
+                stamp.kind,
+                crate::context::TableRegistrationKind::Iceberg {
+                    pinned: Some(_),
+                    ..
+                }
+            ) || !goose_io::same_storage_location(&stamp.location, &target.location)
+        });
+        self.catalog_changed();
         Ok(())
     }
 }
@@ -427,6 +438,33 @@ pub fn optimize_output(
 }
 
 pub fn execute_optimize_target_with_cancel(
+    target: &OptimizeLocation,
+    options: &OptimizeOptions,
+    worker_addrs: &[String],
+    local_threads: usize,
+    tenant: &goose_ir::TenantTag,
+    cancel: Option<&AtomicBool>,
+    committed: &mut bool,
+) -> exn::Result<MaintenanceCounts, DataFrameError> {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    execute_optimize_target_with_cancel_for_host(
+        &host,
+        target,
+        options,
+        worker_addrs,
+        local_threads,
+        tenant,
+        cancel,
+        committed,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit host context threads alongside existing optimize execution inputs"
+)]
+pub fn execute_optimize_target_with_cancel_for_host(
+    global: &goose_ir::GlobalContext,
     target: &OptimizeLocation,
     options: &OptimizeOptions,
     worker_addrs: &[String],
@@ -561,7 +599,7 @@ pub fn execute_optimize_target_with_cancel(
         *committed |= counts.committed;
     }
     let cutoff = options.older_than_secs.map(|seconds| {
-        let epoch_ms = goose_ir::GlobalContext::current()
+        let epoch_ms = global
             .now_system_time()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

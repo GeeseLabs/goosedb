@@ -15,7 +15,7 @@
 use std::fmt;
 
 use exn::Exn;
-use goose_exec::DistributedError;
+use goose_distributed::DistributedError;
 use goose_exec::ExecError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;

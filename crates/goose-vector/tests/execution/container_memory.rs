@@ -23,8 +23,7 @@ fn isolated_budget(limit: usize) -> ContainerMemory {
     let host = GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(limit / 4 * 5))
         .build();
-    let _guard = host.enter();
-    ContainerMemory::current().unwrap()
+    ContainerMemory::current_for_host(&host).unwrap()
 }
 
 #[test]
@@ -32,11 +31,10 @@ fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
     let host = GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(5000))
         .build();
-    let _host = host.enter();
-    let io = ContainerMemory::current().unwrap();
-    let small = ContainerMemory::for_worker(4500).unwrap();
-    let large = ContainerMemory::for_worker(10_000).unwrap();
-    let same = ContainerMemory::for_worker(5000).unwrap();
+    let io = ContainerMemory::current_for_host(&host).unwrap();
+    let small = ContainerMemory::for_worker_for_host(&host, 4500).unwrap();
+    let large = ContainerMemory::for_worker_for_host(&host, 10_000).unwrap();
+    let same = ContainerMemory::for_worker_for_host(&host, 5000).unwrap();
     assert_eq!(io.limit(), 4000);
     assert_eq!(large.limit(), 5000);
     small.try_reserve(4500, "stage").unwrap();
@@ -98,13 +96,11 @@ fn independent_hosts_and_sibling_databases_have_distinct_ownership() {
             scope.spawn(move || {
                 let left = ContainerMemory::fork_database_host(host);
                 let right = ContainerMemory::fork_database_host(host);
-                let _left = left.enter();
-                let budget = ContainerMemory::current().unwrap();
+                let budget = ContainerMemory::current_for_host(&left).unwrap();
                 budget.try_reserve(80, "first database").unwrap();
                 barrier.wait();
-                let _right = right.enter();
                 assert!(
-                    ContainerMemory::current()
+                    ContainerMemory::current_for_host(&right)
                         .unwrap()
                         .try_reserve(1, "sibling database")
                         .is_err()
@@ -156,9 +152,9 @@ fn non_cgroup_host_memory_enables_container_budget() {
     let host = GlobalContext::isolated()
         .host_file("/proc/meminfo", b"MemTotal:        102400 kB\n")
         .build();
-    let _guard = host.enter();
     assert_eq!(host.cgroup_memory_limit_bytes(), None);
-    let budget = ContainerMemory::current().expect("non-cgroup host must expose ContainerMemory");
+    let budget = ContainerMemory::current_for_host(&host)
+        .expect("non-cgroup host must expose ContainerMemory");
     // 102400 KiB = 100 MiB -> 80% = 80 MiB.
     assert_eq!(budget.limit(), 80 * 1024 * 1024);
     let headroom = (budget.limit() / 16).min(64 << 20) & !4095;
@@ -173,8 +169,7 @@ fn non_cgroup_host_memory_enables_container_budget() {
     let large_host = GlobalContext::isolated()
         .host_file("/proc/meminfo", b"MemTotal:        16777216 kB\n")
         .build();
-    let _large_guard = large_host.enter();
-    let large_budget = ContainerMemory::current().unwrap();
+    let large_budget = ContainerMemory::current_for_host(&large_host).unwrap();
     assert_eq!(large_budget.spill_limit(), 64 << 20);
     assert_eq!(
         large_budget.data_limit() + large_budget.spill_limit(),
@@ -185,8 +180,7 @@ fn non_cgroup_host_memory_enables_container_budget() {
 #[test]
 fn hermetic_host_without_memory_info_has_no_container_budget() {
     let host = GlobalContext::isolated().build();
-    let _guard = host.enter();
-    assert!(ContainerMemory::current().is_none());
+    assert!(ContainerMemory::current_for_host(&host).is_none());
 }
 
 #[test]

@@ -367,8 +367,7 @@ fn scenario_saturated_data_pool_isolation() -> (Vec<TraceFrame>, String) {
     let host = GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(1280 << 10))
         .build();
-    let _guard = host.enter();
-    let budget = ContainerMemory::current().unwrap();
+    let budget = ContainerMemory::current_for_host(&host).unwrap();
     let data_limit = budget.data_limit();
     let spill_limit = budget.spill_limit();
 

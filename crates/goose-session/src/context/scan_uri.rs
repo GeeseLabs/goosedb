@@ -502,7 +502,6 @@ impl SessionContext {
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 pub fn scan_uri_key_for_test(
     format: &str,
     location: &str,
@@ -512,7 +511,6 @@ pub fn scan_uri_key_for_test(
 }
 
 #[cfg(feature = "test-utils")]
-#[doc(hidden)]
 impl SessionContext {
     pub fn inspect_adhoc_location_for_test(
         &self,

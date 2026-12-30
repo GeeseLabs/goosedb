@@ -14,8 +14,8 @@
 
 //! Join orientation, key coercion and input distribution.
 
-pub(crate) mod build_side;
-pub(crate) mod keys;
+pub mod build_side;
+pub mod keys;
 pub(crate) mod sorted;
 
 use std::collections::HashMap;
@@ -31,9 +31,9 @@ use goose_ir::properties::LogicalProperties;
 use keys::FlipJoinSpec;
 use keys::JoinPrefCtx;
 use keys::MIN_BUSHY_FLIP_RIGHT_BYTES;
-pub(crate) use keys::can_partition_uncorrelated_mark_in;
+pub use keys::can_partition_uncorrelated_mark_in;
 use keys::coerce_join_keys;
-pub(crate) use keys::distribution_keys;
+pub use keys::distribution_keys;
 use keys::extract_null_join_keys;
 use keys::filtered_group_keys;
 use keys::flip_join;
@@ -41,12 +41,12 @@ use keys::float_hash_keys;
 use keys::forced_join_distribution;
 use keys::is_broadcast_cte_subtree;
 use keys::is_join_subtree;
-pub(crate) use keys::is_unfiltered_membership;
+pub use keys::is_unfiltered_membership;
 use keys::map_preferred_to_join_side;
 use keys::preferred_join_indices;
 use keys::should_flip_local_join;
 use keys::should_flip_semi_join;
-pub(crate) use keys::swap_build_side;
+pub use keys::swap_build_side;
 
 use crate::error::ExecError;
 use crate::planner::PhysicalCost;

@@ -1843,3 +1843,14 @@ fn distributed_spill_preserves_join_matches() {
         }
     }
 }
+
+#[test]
+fn widened_integer_between_join_distinct_preserves_pruning() {
+    for width in [15, 55] {
+        let sql = format!(
+            "SELECT DISTINCT c.nation, i.grp FROM facts f JOIN customers c ON f.cust = c.id \
+             JOIN items i ON f.item = i.id WHERE f.day BETWEEN 58 AND 58 + {width}"
+        );
+        reproduce("mixed", 1, 1, &sql);
+    }
+}

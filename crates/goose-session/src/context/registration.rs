@@ -22,6 +22,7 @@ use goose_io::IcebergTableSource;
 use goose_io::MemoryTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_sql::SinkTableTarget;
@@ -34,6 +35,45 @@ use crate::error::DataFrameError;
 
 // Bound both retained export paths and the work under the shared catalog lock.
 const MAX_STORAGE_REVISIONS: usize = 4096;
+
+/// A `(location, byte_len, version)` file freshness stamp used for catalog refresh and result
+/// caching.
+pub type FileStamp = (String, u64, u64);
+
+/// Storage-kind-specific metadata carried alongside a registered table in `SessionContext`.
+#[derive(Debug, Clone, Default)]
+pub enum TableRegistrationKind {
+    /// Memory, view, sample, or external registration without refresh-specific metadata.
+    #[default]
+    Other,
+    /// Registered Parquet file set or directory roots with optional file freshness stamps.
+    Parquet {
+        roots: Vec<String>,
+        files: Option<Vec<FileStamp>>,
+        credentials: StorageCredentials,
+    },
+    /// Registered Apache Iceberg table with optional pinned snapshot and metadata stamp.
+    Iceberg {
+        pinned: Option<i64>,
+        metadata: Option<FileStamp>,
+        credentials: StorageCredentials,
+    },
+    /// Registered native `.goose` table.
+    Goose { credentials: StorageCredentials },
+    /// Registered CSV, TSV, or JSONL text table.
+    Text { credentials: StorageCredentials },
+    /// Registered custom-format table.
+    Custom { credentials: StorageCredentials },
+}
+
+/// Authoritative registration metadata stored on `SessionSnapshot` alongside each registered table.
+#[derive(Clone)]
+pub struct RegisteredTableStamp {
+    pub location: String,
+    pub explicit_location: bool,
+    pub revision: String,
+    pub kind: TableRegistrationKind,
+}
 
 #[derive(Clone)]
 pub(crate) enum SinkOrigin {
@@ -289,27 +329,24 @@ impl SessionContext {
     /// `default.<leaf>` (when the active catalog is `memory` and no external mount shadows
     /// `default`) to `<leaf>`.
     pub(crate) fn memory_relation_leaf<'a>(&self, name: &'a str) -> Option<&'a str> {
-        if name.contains(['/', '\\', ':']) {
-            return None;
-        }
-        let mut parts = name.split('.');
-        let first = parts.next()?;
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(schema), Some(leaf), None)
+        let rel = goose_ir::RelationRef::parse(name)?;
+        match rel.parts() {
+            [first, schema, _]
                 if first.eq_ignore_ascii_case("memory")
                     && schema.eq_ignore_ascii_case("default")
-                    && !leaf.is_empty()
                     && self.runtime.mounts().resolve("memory").is_none() =>
             {
-                Some(leaf)
+                let after_first = name.split_once('.')?.1;
+                let leaf = after_first.split_once('.')?.1;
+                (!leaf.is_empty()).then_some(leaf)
             }
-            (Some(leaf), None, None)
+            [first, _]
                 if first.eq_ignore_ascii_case("default")
-                    && !leaf.is_empty()
                     && self.runtime.database().is_none()
                     && self.runtime.mounts().resolve("default").is_none() =>
             {
-                Some(leaf)
+                let leaf = name.split_once('.')?.1;
+                (!leaf.is_empty()).then_some(leaf)
             }
             _ => None,
         }
@@ -345,22 +382,47 @@ impl SessionContext {
     }
 
     /// Returns the canonical registered table key in `self.catalog` / `self.pending_tables`,
-    /// resolving `memory.default.<leaf>` and `default.<leaf>` to `<leaf>` when `<leaf>` is a
-    /// table belonging to the built-in `memory` catalog.
-    pub fn canonical_registered_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+    /// resolving `memory.default.<leaf>`, `default.<leaf>`, and single-segment quoted identifiers
+    /// (e.g. `"literal.dot"` -> `literal.dot`) to their registered key.
+    pub fn canonical_registered_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         self.resolve_registered_key(name)
     }
 
-    pub(crate) fn resolve_registered_key<'a>(&self, name: &'a str) -> Option<&'a str> {
-        if self.registered_source_direct(name).is_some() {
-            return Some(name);
+    fn resolve_single_segment_key<'a>(&'a self, candidate: &'a str) -> Option<&'a str> {
+        if self.registered_source_direct(candidate).is_some() {
+            return Some(candidate);
+        }
+        let rel = goose_ir::RelationRef::parse(candidate)?;
+        let [single] = rel.parts() else {
+            return None;
+        };
+        if single == candidate {
+            return None;
+        }
+        if let Some((key, _)) = self.catalog.get_key_value(single)
+            && self.registered_source_direct(key).is_some()
+        {
+            return Some(key.as_str());
+        }
+        // Handle pending-only registrations with no escaped quotes by slicing the inner text.
+        if let Some(inner) = candidate
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            && inner == single
+            && self.registered_source_direct(inner).is_some()
+        {
+            return Some(inner);
+        }
+        None
+    }
+
+    pub(crate) fn resolve_registered_key<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if let Some(key) = self.resolve_single_segment_key(name) {
+            return Some(key);
         }
         let leaf = self.memory_relation_leaf(name)?;
-        if self.registered_source_direct(leaf).is_some() && self.is_memory_catalog_table(leaf) {
-            Some(leaf)
-        } else {
-            None
-        }
+        let key = self.resolve_single_segment_key(leaf)?;
+        self.is_memory_catalog_table(key).then_some(key)
     }
 
     pub(crate) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
@@ -379,12 +441,10 @@ impl SessionContext {
         if let Some(target) = self.registered_target_direct(name) {
             return Some(target);
         }
-        let leaf = self.memory_relation_leaf(name)?;
-        if self.is_memory_catalog_table(leaf) {
-            self.registered_target_direct(leaf)
-        } else {
-            None
+        if let Some(key) = self.resolve_registered_key(name) {
+            return self.registered_target_direct(key);
         }
+        None
     }
 
     pub(crate) fn registered_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
@@ -494,8 +554,8 @@ impl SessionContext {
         }
     }
 
-    fn catalog_changed(&mut self) {
-        self.catalog_revision += 1;
+    pub(crate) fn catalog_changed(&mut self) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
         self.inherited_revision = None;
     }
 
@@ -508,6 +568,9 @@ impl SessionContext {
         );
         if let Some(owner) = other.sink_origins.get(name) {
             self.sink_origins.insert(name.into(), owner.clone());
+        }
+        if let Some(stamp) = other.table_stamps.get(name) {
+            self.table_stamps.insert(name.into(), stamp.clone());
         }
     }
 
@@ -646,7 +709,9 @@ impl SessionContext {
     }
 
     pub fn unregister_table(&mut self, name: &str) {
-        if self.catalog.remove(name).is_some() {
+        let removed_catalog = self.catalog.remove(name).is_some();
+        let removed_stamp = self.table_stamps.remove(name).is_some();
+        if removed_catalog || removed_stamp {
             self.catalog_changed();
         }
         self.file_snapshots.get_mut().remove(name);
@@ -682,6 +747,7 @@ impl SessionContext {
         self.file_snapshots.get_mut().remove(&name);
         self.pending_tables.get_mut().remove(&name);
         self.sink_origins.remove(&name);
+        self.table_stamps.remove(&name);
         match target {
             Some(t) => {
                 self.sink_targets.insert(name.clone(), t);

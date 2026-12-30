@@ -386,25 +386,6 @@ impl SecretSpec {
 
     /// Builds a dynamic AWS credential chain secret backed by environment variables,
     /// web identity tokens, shared profiles, ECS container credentials, and EC2 IMDSv2.
-    pub(crate) fn aws_chain(
-        name: &str,
-        internal: bool,
-        profile: Option<String>,
-        region: Option<String>,
-        endpoint: Option<String>,
-        scope: Option<String>,
-    ) -> exn::Result<Self, IoError> {
-        Self::aws_chain_for_host(
-            goose_ir::GlobalContext::current(),
-            name,
-            internal,
-            profile,
-            region,
-            endpoint,
-            scope,
-        )
-    }
-
     pub(crate) fn aws_chain_for_host(
         host: Arc<goose_ir::GlobalContext>,
         name: &str,

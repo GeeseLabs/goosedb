@@ -59,15 +59,15 @@ pub use keys::complete_rows;
 pub(crate) use keys::partition_keys_of;
 pub use keys::rows_already_distinct;
 pub use layout::delivered_distribution;
-pub(crate) use layout::distribution_from_children;
+pub use layout::distribution_from_children;
 pub use layout::hash_partitioning;
 pub(crate) use layout::inline_projection;
-pub(crate) use layout::input_layout_requirement;
+pub use layout::input_layout_requirement;
 pub(crate) use layout::remap_columns;
 pub(crate) use layout::remap_cte_partitioning;
 pub use ordering::order_satisfies;
 
-pub(crate) use crate::planner::filter_lineage::join_input_slots;
+pub use crate::planner::filter_lineage::join_input_slots;
 
 /// Bit-exact expression key for non-column property keys (e.g. `COALESCE`/`CAST`/arithmetic).
 ///

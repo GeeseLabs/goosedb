@@ -1108,7 +1108,8 @@ impl SessionContext {
         if let Some((store, id, alias)) = target {
             let schema = goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
                 .map_err(DataFrameError::from_io)?;
-            let now = goose_ir::GlobalContext::current()
+            let now = self
+                .global
                 .now_system_time()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

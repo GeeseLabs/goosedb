@@ -78,8 +78,12 @@ impl DecodedCaches {
         }
     }
 
+    pub(crate) fn of(io: &crate::IoGlobalContext) -> &Self {
+        &io.decoded
+    }
+
     pub(crate) fn current() -> Self {
-        crate::IoGlobalContext::current().decoded.clone()
+        crate::caching::ambient_io().decoded.clone()
     }
 
     pub(crate) fn metadata(&self) -> &Arc<Cache<Arc<ParquetMetaData>>> {
@@ -92,12 +96,6 @@ impl DecodedCaches {
 
     pub(crate) fn dictionaries(&self) -> &Arc<Cache<Vector>> {
         &self.dictionaries
-    }
-}
-
-impl Cache<Arc<ParquetMetaData>> {
-    pub(crate) fn current() -> Arc<Self> {
-        Arc::clone(DecodedCaches::current().metadata())
     }
 }
 
@@ -159,4 +157,12 @@ pub(crate) fn insert_dictionary(key: Key, vector: &Vector) {
     let mut bytes = 0usize;
     vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
     Cache::<Vector>::current().insert(key, vector.clone(), bytes);
+}
+
+pub(crate) fn insert_dictionary_in(io: &crate::IoGlobalContext, key: Key, vector: &Vector) {
+    let mut bytes = 0usize;
+    vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
+    DecodedCaches::of(io)
+        .dictionaries()
+        .insert(key, vector.clone(), bytes);
 }

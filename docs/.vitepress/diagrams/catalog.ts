@@ -79,7 +79,7 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
         id: 'execute',
         step: '05',
         title: 'Vectorized Execute',
-        tag: 'goose-exec · goose-control',
+        tag: 'goose-exec · goose-distributed · goose-control',
         tone: 'accent',
         subItems: [
           {
@@ -129,7 +129,7 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
     subtitle: 'Enforced by cargo x lint (xtask/src/policy.rs)',
     badge: 'LAYERS',
     description:
-      'Six-layer Cargo workspace architecture showing surface crates (goose-cli, goose-control, goose-dataframe), the shared session/I/O/SQL edge (goose-session, goose-io, goose-sql), the strict no-I/O boundary into the engine core crates (goose-optimizer, goose-exec, goose-vector, goose-function, goose-ir), and unchecked test and benchmark crates.',
+      'Six-layer Cargo workspace architecture showing surface crates (goose-cli, goose-control, goose-dataframe), the shared session/distributed/I/O/SQL edge (goose-session, goose-distributed, goose-io, goose-sql), the strict no-I/O boundary into the engine core crates (goose-optimizer, goose-exec, goose-vector, goose-function, goose-ir), and unchecked test and benchmark crates.',
     caption:
       'Five core crates forbid goose-io, tokio, serde, Arrow/Parquet, and all 11 IO_ONLY crates; storage is trait-injected.',
     legend: [
@@ -179,7 +179,15 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
             title: 'goose-session',
             tag: 'Shared runtime',
             detail: 'SessionContext · catalog · streams',
-            weight: 1.1,
+            weight: 1.05,
+            tone: 'surface',
+          },
+          {
+            id: 'goose-distributed',
+            title: 'goose-distributed',
+            tag: 'Stages & shuffle',
+            detail: 'StageDag · AQE · reservoir · TCP v1',
+            weight: 1.15,
             tone: 'surface',
           },
           {
@@ -217,7 +225,7 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
             id: 'goose-exec',
             title: 'goose-exec',
             tag: 'No I/O',
-            detail: 'Morsel · MemoryPool · spill · stages',
+            detail: 'Morsel · MemoryPool · spill · local kernel',
             weight: 1.25,
             tone: 'accent',
           },
@@ -298,9 +306,12 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
       { from: 'goose-cli', to: 'goose-control', style: 'solid' },
       { from: 'goose-cli', to: 'goose-dataframe', style: 'solid' },
       { from: 'goose-control', to: 'goose-session', style: 'solid' },
+      { from: 'goose-control', to: 'goose-distributed', style: 'solid' },
       { from: 'goose-dataframe', to: 'goose-session', style: 'solid' },
+      { from: 'goose-session', to: 'goose-distributed', style: 'solid' },
       { from: 'goose-session', to: 'goose-io', style: 'solid' },
       { from: 'goose-session', to: 'goose-sql', style: 'solid' },
+      { from: 'goose-distributed', to: 'goose-exec', side: 'right', style: 'accent', label: 'stage seams' },
       { from: 'goose-session', to: 'goose-exec', side: 'right', style: 'accent', label: 'wires core' },
       { from: 'goose-io', to: 'goose-vector', side: 'left', style: 'accent', label: 'storage traits' },
       { from: 'goose-sql', to: 'goose-function', side: 'right', style: 'dashed', label: 'overloads' },
@@ -379,7 +390,7 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
     subtitle: 'Control plane (TCP v1) · direct TCP mux · object-store shuffle',
     badge: 'TOPOLOGY',
     description:
-      'Distributed cluster topology showing a client submitting SQL to the Coordinator (goose-control and goose-exec), the Coordinator dispatching StageDag plans over TCP protocol v1 to a homogeneous stateless worker pool, workers exchanging shuffled rows via direct TCP multiplexing or object-store shuffle segments, affinity-pinned table scans from shared storage, and credit-paced StageResultBatch streaming back to the Coordinator.',
+      'Distributed cluster topology showing a client submitting SQL to the Coordinator (goose-control and goose-distributed), the Coordinator dispatching StageDag plans over TCP protocol v1 to a homogeneous stateless worker pool, workers exchanging shuffled rows via direct TCP multiplexing or object-store shuffle segments, affinity-pinned table scans from shared storage, and credit-paced StageResultBatch streaming back to the Coordinator.',
     caption:
       'Identical stateless workers run any stage; failed stages retry from scan checkpoints or shuffle segments.',
     legend: [
@@ -423,7 +434,7 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
       {
         id: 'coordinator',
         title: 'Coordinator',
-        tag: 'goose-control · goose-exec',
+        tag: 'goose-control · goose-distributed',
         detail: 'StageDag · rendezvous (c = 1.25) · AQE · credentials',
         col: 1,
         row: 0,

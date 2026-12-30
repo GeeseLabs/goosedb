@@ -134,9 +134,9 @@ pub type ShuffleCounters = BTreeMap<ShuffleMetric, u64>;
 // to less than 16 KiB of JSON even with every counter set to u64::MAX. The cap
 // admits an edge to every peer of a 256-worker exchange with headroom for the
 // coordinator and concurrent exchanges.
-pub(crate) const MAX_PEERS: usize = 512;
+pub const MAX_PEERS: usize = 512;
 const PER_EXCHANGE: usize = 8;
-pub(crate) const HASH_SAMPLE: usize = 256;
+pub const HASH_SAMPLE: usize = 256;
 
 fn admit<T>(edges: &BTreeMap<ShuffleEdge, T>, edge: ShuffleEdge) -> bool {
     if edges.contains_key(&edge) {
@@ -160,12 +160,12 @@ fn admit<T>(edges: &BTreeMap<ShuffleEdge, T>, edge: ShuffleEdge) -> bool {
 pub struct OmittedEdges {
     // Keep the k smallest consistent hashes for a mergeable distinct count.
     #[rkyv(with = goose_ir::rkyv_ext::UniqueBTreeSet)]
-    pub(crate) smallest: BTreeSet<u64>,
-    pub(crate) approximate: bool,
+    pub smallest: BTreeSet<u64>,
+    pub approximate: bool,
 }
 
 impl OmittedEdges {
-    pub(crate) fn insert(&mut self, hash: u64) {
+    pub fn insert(&mut self, hash: u64) {
         if self.smallest.len() < HASH_SAMPLE {
             self.smallest.insert(hash);
             return;
@@ -311,13 +311,13 @@ struct PeerMap {
 /// Peer handles are resolved per stream; observations after the detail cap
 /// accumulate in the shared counter set without growing the worker reply.
 #[derive(Default)]
-pub(crate) struct ShuffleRecorder {
+pub struct ShuffleRecorder {
     peers: Mutex<PeerMap>,
 }
-pub(crate) type PeerCounters = Arc<Mutex<ShuffleCounters>>;
+pub type PeerCounters = Arc<Mutex<ShuffleCounters>>;
 
 impl ShuffleRecorder {
-    pub(crate) fn peer(&self, edge: ShuffleEdge) -> PeerCounters {
+    pub fn peer(&self, edge: ShuffleEdge) -> PeerCounters {
         let mut peers = self.peers.lock();
         if admit(&peers.details, edge) {
             return peers.details.entry(edge).or_default().clone();
@@ -326,7 +326,7 @@ impl ShuffleRecorder {
         peers.omitted.clone()
     }
 
-    pub(crate) fn snapshot(&self) -> ShuffleProfile {
+    pub fn snapshot(&self) -> ShuffleProfile {
         let peers = self.peers.lock();
         let omitted = peers.omitted.lock().clone();
         ShuffleProfile {
@@ -345,7 +345,7 @@ impl ShuffleRecorder {
     }
 }
 
-pub(crate) fn record(peer: &PeerCounters, values: &[(ShuffleMetric, u64)]) {
+pub fn record(peer: &PeerCounters, values: &[(ShuffleMetric, u64)]) {
     let mut counters = peer.lock();
     for &(metric, value) in values {
         let count = counters.entry(metric).or_default();
@@ -353,15 +353,15 @@ pub(crate) fn record(peer: &PeerCounters, values: &[(ShuffleMetric, u64)]) {
     }
 }
 
-pub(crate) fn cpu_now_for_host(host: &goose_ir::GlobalContext) -> Option<u64> {
+pub fn cpu_now_for_host(host: &goose_ir::GlobalContext) -> Option<u64> {
     host.thread_cpu_time_ns()
 }
 
-pub(crate) fn cpu_now() -> Option<u64> {
+pub fn cpu_now() -> Option<u64> {
     cpu_now_for_host(&crate::pool::active_driver_host())
 }
 
-pub(crate) fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMetric, u64) {
+pub fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMetric, u64) {
     match start.and_then(|start| cpu_now()?.checked_sub(start)) {
         Some(ns) => (metric, ns),
         None => (ShuffleMetric::UnavailableCpuSamples, 1),
@@ -370,15 +370,15 @@ pub(crate) fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMe
 
 /// Distributed profiles collect exchange counters by default. A coordinator
 /// can disable the collector when measuring its overhead on the same plan.
-pub(crate) fn enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
+pub fn enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
     host.env_var("GOOSE_SHUFFLE_PROFILE").as_deref() != Some("0")
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     enabled_for_host(&crate::pool::active_driver_host())
 }
 
-pub(crate) fn observe_store(
+pub fn observe_store(
     store: &Arc<dyn goose_vector::ShuffleStore>,
     peer: Option<PeerCounters>,
 ) -> Arc<dyn goose_vector::ShuffleStore> {

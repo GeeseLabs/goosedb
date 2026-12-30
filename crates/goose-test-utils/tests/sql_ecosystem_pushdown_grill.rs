@@ -18,11 +18,11 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_distributed::verify_plan_layouts;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlanner;
-use goose_exec::distributed::verify_plan_layouts;
 use goose_io::IcebergTableWriter;
 use goose_io::iceberg::writer::IcebergCommitMode;
 use goose_io::iceberg::writer::IcebergStagedFile;

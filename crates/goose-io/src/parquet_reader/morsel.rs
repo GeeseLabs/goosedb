@@ -386,7 +386,8 @@ pub(crate) fn stream_planned_parquet_morsel(
     max_window_bytes: usize,
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    let cursor = crate::parquet_reader::cursor::open_planned_parquet_cursor(
+    let cursor = crate::parquet_reader::cursor::open_planned_parquet_cursor_in(
+        None,
         morsel.clone(),
         pages,
         arrow_cache,

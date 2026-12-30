@@ -441,7 +441,7 @@ impl BackgroundReconciler {
         _owner_label: Option<&str>,
     ) {
         if let Some(task) = goose_control::background_reconcile_task(&self.inflight, spill_due) {
-            ctx.service_or_init(goose_exec::ExecGlobalContext::for_host)
+            ctx.service_or_init(goose_distributed::DistributedGlobalContext::for_host)
                 .spawn_background_reconcile(task);
         }
     }
@@ -454,8 +454,8 @@ pub(crate) fn reconcile_shutdown(ctx: &goose_ir::GlobalContext) {
         io.spill_governor().drain_cleanup();
         let _ = io.reconcile_aborted_uploads();
     }
-    if let Some(exec) = ctx.extension::<goose_exec::ExecGlobalContext>() {
-        let _ = exec.reconcile_shuffle_cleanup();
+    if let Some(dist) = ctx.extension::<goose_distributed::DistributedGlobalContext>() {
+        let _ = dist.reconcile_shuffle_cleanup_for_host(ctx);
     }
 }
 

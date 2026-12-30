@@ -401,9 +401,9 @@ async fn concurrent_cancellation_discards_partial_spill() {
 }
 
 async fn partial_result(mode: Option<&str>, cancel: bool) {
-    use goose_exec::distributed::protocol::WireMessage;
-    use goose_exec::distributed::transport::read_frame;
-    use goose_exec::distributed::transport::write_frame;
+    use goose_distributed::protocol::WireMessage;
+    use goose_distributed::transport::read_frame;
+    use goose_distributed::transport::write_frame;
     use tokio::net::TcpListener;
 
     async fn accept(listener: &TcpListener) -> std::net::TcpStream {

@@ -106,7 +106,7 @@ impl fmt::Debug for CachedObjectReader {
 impl CachedObjectReader {
     /// Constructs a reader without issuing object requests.
     pub fn new(store: Arc<dyn ObjectStore>, location: impl Into<Arc<str>>) -> Self {
-        Self::new_in(crate::IoGlobalContext::current(), store, location)
+        Self::new_in(crate::caching::ambient_io(), store, location)
     }
 
     pub fn new_in(
@@ -132,11 +132,20 @@ impl CachedObjectReader {
         location: impl Into<Arc<str>>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        Self::open_for_host(crate::opendal_store::ambient_host(), location, credentials)
+    }
+
+    pub fn open_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        location: impl Into<Arc<str>>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let location = location.into();
         let policy = credentials.location_policy();
         policy.check_read_path(&location)?;
-        let store = crate::opendal_store::open_reader_store(&location, credentials)?;
-        Ok(Self::new(store, location))
+        let io = crate::IoGlobalContext::of(&host);
+        let store = crate::opendal_store::open_reader_store_for_host(host, &location, credentials)?;
+        Ok(Self::new_in(io, store, location))
     }
 
     pub fn open_in(
@@ -147,7 +156,7 @@ impl CachedObjectReader {
         let location = location.into();
         let policy = credentials.location_policy();
         policy.check_read_path(&location)?;
-        let store = crate::opendal_store::open_reader_store(&location, credentials)?;
+        let store = crate::opendal_store::open_reader_store_in(&io, &location, credentials)?;
         Ok(Self::new_in(io, store, location))
     }
 

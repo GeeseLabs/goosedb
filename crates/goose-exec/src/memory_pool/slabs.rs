@@ -21,7 +21,7 @@ use parking_lot::RwLockWriteGuard;
 
 use crate::memory_pool::MemoryPool;
 
-pub(crate) type SharedSlabs = TableMap<SlabKey, usize>;
+pub type SharedSlabs = TableMap<SlabKey, usize>;
 pub(crate) type SlabKey = (usize, usize);
 pub(crate) type AcquiredAndMissing = (Vec<SlabKey>, Vec<(SlabKey, usize)>);
 type ShardEntryMap = TableMap<SlabKey, (AtomicUsize, usize)>;

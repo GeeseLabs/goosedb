@@ -354,7 +354,7 @@ test("system.* and iceberg_* builders/parsers preserve >2^53 snapshot IDs, UTC t
     [
       { name: "local_orders", format: "parquet", kind: "parquet", readOnly: false },
       { name: "lake.sales.events", format: "iceberg", kind: "iceberg", readOnly: false },
-      { name: "remote.analytics\x1fevents_db.clicks", format: "iceberg", kind: "iceberg", readOnly: false },
+      { name: "remote.analytics.events_db.clicks", format: "iceberg", kind: "iceberg", readOnly: false },
       { name: "top_orders", format: "view", kind: "view", readOnly: true },
     ],
   );
@@ -440,8 +440,9 @@ test("relation names quote mixed case and keywords, and preserve named-schema ca
     assert.deepEqual(mixed, ["lake", "Sales", "UpperIce"]);
     assert.equal(quoteRelation("unused", mixed), 'lake."Sales"."UpperIce"');
     const nested = relationPartsForSystemEntry("lake", type, "a.B c", "UpperIce");
-    assert.deepEqual(nested, ["lake", "a\x1fB c", "UpperIce"]);
-    assert.equal(quoteRelation("unused", nested), 'lake."a\x1fB c"."UpperIce"');
+    assert.deepEqual(nested, ["lake", "a", "B c", "UpperIce"]);
+    assert.equal(quoteRelation("unused", nested), 'lake.a."B c"."UpperIce"');
+    assert.equal(nested.some((part) => part.includes("\x1f")), false);
   }
   assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "", "t", true), ["raw", "t"]);
   assert.deepEqual(relationPartsForSystemEntry("raw", "directory", "default", "t", true), ["raw", "default", "t"]);

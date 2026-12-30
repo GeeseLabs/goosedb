@@ -404,7 +404,7 @@ impl ControlPlane {
             .unwrap_or_default();
         let threads = self.catalog.execution_config().num_drivers;
         let auth = self.cluster.rpc_auth();
-        let _auth = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
+        let _auth = goose_distributed::transport::RpcAuthScope::enter(auth.as_ref());
         let execute = |workers: &[String], committed: &mut bool| {
             goose_session::context::optimize::execute_optimize_target_with_cancel(
                 target, options, workers, threads, &tenant, cancel, committed,
@@ -616,11 +616,13 @@ impl ControlPlane {
                                 encode_reports: Vec::new(),
                             });
                             let opt_target = outcome.target.as_optimize_location();
-                            let epoch_before = self.catalog.read_state().memory_epoch;
+                            let revision_before =
+                                self.catalog.read_state().session.catalog_revision;
                             let (staged, staged_names, staged_refreshes) =
                                 self.stage_location_refreshes(&opt_target.location, label);
                             let _publish = self.catalog_update.write();
-                            let race = self.catalog.read_state().memory_epoch != epoch_before
+                            let race = self.catalog.read_state().session.catalog_revision
+                                != revision_before
                                 || staged_refreshes.iter().any(
                                     |(expected_loc, expected_rev, fresh)| {
                                         self.catalog.get_table(&fresh.name).is_none_or(|cur| {
@@ -642,7 +644,7 @@ impl ControlPlane {
                             if race {
                                 // Another commit or catalog refresh updated registrations while
                                 // we staged lock-free. Re-read storage under the catalog write
-                                // gate so both `session.catalog` and `registrations` advance
+                                // gate so both `session.catalog` and `session.table_stamps` advance
                                 // strictly monotonically to the latest committed snapshot.
                                 let (fresh_staged, _, fresh_refreshes) =
                                     self.stage_location_refreshes(&opt_target.location, label);
@@ -664,7 +666,7 @@ impl ControlPlane {
                                 }
                             }
                             let mut state = self.catalog.write_state();
-                            state.memory_epoch = state.memory_epoch.wrapping_add(1);
+                            state.session.bump_catalog_revision();
                             let has_sink_target_at_location =
                                 state.session.catalog().keys().any(|name| {
                                     state.session.sink_target(name).is_some_and(|t| {
@@ -677,10 +679,10 @@ impl ControlPlane {
                                 });
                             // Every unpinned sink-backed Iceberg table at `opt_target.location`
                             // has already been refreshed into both `session.catalog` and
-                            // `state.registrations` by `install_refreshed_sources` above (which
+                            // `session.table_stamps` by `install_refreshed_sources` above (which
                             // also invalidates mounted readers). Skip `refresh_optimized_target`
                             // when sink targets exist so we neither reopen S3 under
-                            // `catalog_update.write()` nor desynchronize `registrations`.
+                            // `catalog_update.write()` nor drop the freshly installed stamps.
                             let refreshed = if has_sink_target_at_location {
                                 Ok(())
                             } else {
@@ -700,15 +702,15 @@ impl ControlPlane {
             }
             direct => {
                 let mut state = self.catalog.write_state();
-                let changed = match &direct {
-                    SqlStatement::DropTable { name, .. }
-                    | SqlStatement::CreateTable { name, .. }
-                    | SqlStatement::CloneTable { name, .. }
-                    | SqlStatement::AlterTable { name, .. }
-                    | SqlStatement::RenameTable { name, .. } => Some(name.clone()),
-                    SqlStatement::DropSchema { name, .. } => Some(name.join(".")),
-                    _ => None,
-                };
+                let publishes_storage = matches!(
+                    &direct,
+                    SqlStatement::DropTable { .. }
+                        | SqlStatement::CreateTable { .. }
+                        | SqlStatement::CloneTable { .. }
+                        | SqlStatement::AlterTable { .. }
+                        | SqlStatement::RenameTable { .. }
+                        | SqlStatement::DropSchema { .. }
+                );
                 let (label, mutates_catalog) = match &direct {
                     SqlStatement::CreateTable { .. } => ("CreateTable", true),
                     SqlStatement::CloneTable { .. } => ("CloneTable", true),
@@ -726,17 +728,8 @@ impl ControlPlane {
                 let (output, paths) = state.session.track_storage_commits(|session| {
                     session.execute_direct_ddl_or_metadata(direct, |_| None)
                 });
-                if output.is_ok() {
-                    if let Some(name) = changed.as_ref() {
-                        // Registration stamps belong to the previous source.
-                        state.registrations.remove(name);
-                    }
-                    if mutates_catalog {
-                        state.memory_epoch = state.memory_epoch.wrapping_add(1);
-                    }
-                }
                 drop(state);
-                if changed.is_some() {
+                if publishes_storage {
                     self.publish_storage_changes(paths);
                 }
                 let output = output
@@ -781,7 +774,7 @@ impl ControlPlane {
         let matching_names: Vec<String> = {
             let state = self.catalog.read_state();
             let mut names = std::collections::BTreeSet::new();
-            for (name, stamp) in &state.registrations {
+            for (name, stamp) in state.session.table_stamps() {
                 if goose_io::same_storage_location(&stamp.location, location) {
                     names.insert(name.clone());
                 }

@@ -20,24 +20,17 @@
 //! slab adoption.
 
 use crate::operators::hash_agg::Arc;
-use crate::operators::hash_agg::Bitmap;
 use crate::operators::hash_agg::DataType;
-use crate::operators::hash_agg::FlatVector;
-use crate::operators::hash_agg::MutableBitmap;
-use crate::operators::hash_agg::MutableBuffer;
 use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
 use crate::operators::hash_agg::canonical_f32_bits;
 use crate::operators::hash_agg::canonical_f64_bits;
-use crate::operators::hash_agg::table::BinaryView;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::SharedSlabs;
 use crate::operators::hash_agg::table::StoredKeyCol;
 use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
-use crate::operators::hash_agg::table::VariantVectorBuilder;
-use crate::operators::hash_agg::table::eq_bytes_fast;
 use crate::operators::hash_agg::table::eq_stored_str_view;
 use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_bytes_paged;
@@ -50,8 +43,13 @@ use crate::operators::row_layout::read_fixed_word;
 use crate::operators::row_layout::read_string_view_at as read_view;
 use crate::operators::row_layout::write_fixed_word;
 use crate::operators::row_layout::write_string_view_at as write_view;
+use crate::primitives::tuple_arena::ColumnGatherer;
+use crate::primitives::tuple_arena::GatherColSpec;
 use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES as VAR_PAGE_BYTES;
+use crate::primitives::tuple_arena::PagedRowBlocks;
+use crate::primitives::tuple_arena::VariantBacking;
 use crate::primitives::tuple_arena::bitmap_bytes;
+use crate::primitives::tuple_arena::eq_arena_views;
 use crate::primitives::tuple_arena::read_bit as is_null_bit;
 use crate::primitives::tuple_arena::set_bit as set_null_bit;
 use crate::primitives::tuple_arena::write_bit;
@@ -66,15 +64,10 @@ pub(crate) struct RowTupleLayout {
     /// Byte offset where variable-length `StringView` slots begin.
     /// `row[..var_start]` holds the null bitmap and all fixed fields contiguously.
     pub(crate) var_start: usize,
-    pub(crate) row_width: usize,
-    pub(crate) rows_per_page: usize,
-    pub(crate) page_shift: u32,
-    pub(crate) page_mask: usize,
-    pub(crate) has_var_cols: bool,
 }
 
 impl RowTupleLayout {
-    pub(crate) fn new(key_types: &[DataType]) -> Self {
+    pub(crate) fn new(key_types: &[DataType]) -> (Self, PagedRowGeometry) {
         let num_cols = key_types.len();
         let null_bytes = bitmap_bytes(num_cols);
         let kinds: Vec<RowKeyKind> = key_types.iter().map(RowKeyKind::from_data_type).collect();
@@ -99,19 +92,21 @@ impl RowTupleLayout {
             offset += kinds[i].slot_width(16);
         }
         let geom = PagedRowGeometry::compute(offset, true);
-        let has_var_cols = !var_cols.is_empty();
-        Self {
-            kinds,
-            col_offsets,
-            fixed_cols,
-            var_cols,
-            var_start,
-            row_width: geom.row_width,
-            rows_per_page: geom.rows_per_page,
-            page_shift: geom.page_shift,
-            page_mask: geom.page_mask,
-            has_var_cols,
-        }
+        (
+            Self {
+                kinds,
+                col_offsets,
+                fixed_cols,
+                var_cols,
+                var_start,
+            },
+            geom,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_var_cols(&self) -> bool {
+        !self.var_cols.is_empty()
     }
 }
 
@@ -357,8 +352,7 @@ struct AdoptedBase {
 /// Paged row-major store for multi-column and variable-length grouping keys.
 pub struct RowTupleStore {
     pub(crate) layout: RowTupleLayout,
-    pub(crate) pages: Vec<Vec<u8>>,
-    pub(crate) len: usize,
+    pub(crate) rows: PagedRowBlocks,
     pub(crate) col_has_null: Vec<bool>,
     pub var_arena: StringArena,
     adopted_bases: Vec<Option<AdoptedBase>>,
@@ -366,12 +360,12 @@ pub struct RowTupleStore {
 
 impl RowTupleStore {
     pub(crate) fn new(key_types: &[DataType]) -> Self {
-        let layout = RowTupleLayout::new(key_types);
+        let (layout, geom) = RowTupleLayout::new(key_types);
+        let rows = PagedRowBlocks::new(geom);
         let n = key_types.len();
         Self {
             layout,
-            pages: Vec::new(),
-            len: 0,
+            rows,
             col_has_null: vec![false; n],
             var_arena: StringArena::default(),
             adopted_bases: vec![None; n],
@@ -380,19 +374,17 @@ impl RowTupleStore {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.rows.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.rows.is_empty()
     }
 
     #[inline(always)]
     pub(crate) fn row_bytes(&self, gid: usize) -> &[u8] {
-        let page = gid >> self.layout.page_shift;
-        let off = (gid & self.layout.page_mask) * self.layout.row_width;
-        &self.pages[page][off..off + self.layout.row_width]
+        self.rows.row_bytes(gid)
     }
 
     pub(crate) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
@@ -416,11 +408,9 @@ impl RowTupleStore {
                 .var_cols
                 .capacity()
                 .saturating_mul(size_of::<usize>());
-        let page_bytes = self.pages.capacity().saturating_mul(size_of::<Vec<u8>>())
-            + self.pages.iter().map(Vec::capacity).sum::<usize>();
         size_of::<Self>()
             .saturating_add(layout_bytes)
-            .saturating_add(page_bytes)
+            .saturating_add(self.rows.allocated_bytes())
             .saturating_add(self.var_arena.allocated_bytes(slabs))
             .saturating_add(self.col_has_null.capacity())
             .saturating_add(self.adopted_bases.capacity() * size_of::<Option<AdoptedBase>>())
@@ -432,55 +422,7 @@ impl RowTupleStore {
     }
 
     pub(crate) fn reserve(&mut self, extra: usize) {
-        if extra == 0 {
-            return;
-        }
-        let target_rows = self.len.saturating_add(extra);
-        let rpp = self.layout.rows_per_page;
-        let rw = self.layout.row_width;
-        let needed_pages = target_rows.div_ceil(rpp);
-        if self.pages.len() < needed_pages {
-            self.pages.reserve(needed_pages - self.pages.len());
-        }
-        if !self.pages.is_empty() {
-            let page_idx = self.pages.len() - 1;
-            let last = &mut self.pages[page_idx];
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            let want_bytes = page_rows * rw;
-            if last.capacity() < want_bytes {
-                last.reserve_exact(want_bytes - last.len());
-            }
-        }
-        while self.pages.len() < needed_pages {
-            let page_idx = self.pages.len();
-            let page_rows = target_rows.saturating_sub(page_idx * rpp).min(rpp);
-            self.pages.push(Vec::with_capacity(page_rows * rw));
-        }
-    }
-
-    #[inline]
-    fn alloc_row_slot<'a>(
-        pages: &'a mut Vec<Vec<u8>>,
-        len: &mut usize,
-        layout: &RowTupleLayout,
-    ) -> &'a mut [u8] {
-        let rpp = layout.rows_per_page;
-        let rw = layout.row_width;
-        let page_idx = *len >> layout.page_shift;
-        if page_idx == pages.len() {
-            let cap_rows = if page_idx <= 1 { rpp.min(16) } else { rpp };
-            pages.push(Vec::with_capacity(cap_rows * rw));
-        }
-        let page = &mut pages[page_idx];
-        let off = page.len();
-        if off + rw > page.capacity() {
-            let max_bytes = rpp * rw;
-            let next_cap = (page.capacity() * 2).max(16 * rw).min(max_bytes);
-            page.reserve_exact(next_cap - off);
-        }
-        page.resize(off + rw, 0);
-        *len += 1;
-        &mut page[off..off + rw]
+        self.rows.reserve(extra);
     }
 
     pub(crate) fn prepare_batch_readers(
@@ -489,7 +431,7 @@ impl RowTupleStore {
         headroom: usize,
         key_cols: &mut [StoredKeyCol],
     ) {
-        if self.len == 0 {
+        if self.rows.is_empty() {
             for col in key_cols.iter_mut() {
                 if let StoredKeyCol::Bytes { arena, .. } = col
                     && (!arena.buffers.is_empty() || !arena.tail.is_empty())
@@ -828,7 +770,7 @@ impl RowTupleStore {
             }
         }
 
-        let slot = Self::alloc_row_slot(&mut self.pages, &mut self.len, &self.layout);
+        let slot = self.rows.alloc_row();
 
         for &col in &self.layout.fixed_cols {
             let kind = self.layout.kinds[col];
@@ -868,7 +810,7 @@ impl RowTupleStore {
     pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         let a = self.row_bytes(gid);
         let b = other.row_bytes(o_gid);
-        if !self.layout.has_var_cols {
+        if !self.layout.has_var_cols() {
             return a == b;
         }
         if a[..self.layout.var_start] != b[..self.layout.var_start] {
@@ -887,19 +829,8 @@ impl RowTupleStore {
                 }
                 continue;
             }
-            if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
+            if !eq_arena_views(sa, &self.var_arena, sb, &other.var_arena) {
                 return false;
-            }
-            if sa.is_inline() {
-                if !sa.eq_inline(&sb) {
-                    return false;
-                }
-            } else {
-                let bytes_a = stored_view_bytes(&sa, &self.var_arena);
-                let bytes_b = stored_view_bytes(&sb, &other.var_arena);
-                if !eq_bytes_fast(bytes_a, bytes_b) {
-                    return false;
-                }
             }
         }
         true
@@ -914,9 +845,9 @@ impl RowTupleStore {
         key_cols: &mut [StoredKeyCol],
     ) {
         let src = other.row_bytes(o_gid);
-        let dst = Self::alloc_row_slot(&mut self.pages, &mut self.len, &self.layout);
+        let dst = self.rows.alloc_row();
         dst.copy_from_slice(src);
-        if var_base != 0 && self.layout.has_var_cols {
+        if var_base != 0 && self.layout.has_var_cols() {
             for &col in &self.layout.var_cols {
                 if !is_null_bit(dst, col) {
                     let off = self.layout.col_offsets[col];
@@ -944,7 +875,7 @@ impl RowTupleStore {
     /// packed fixed-width mode into general row-major mode.
     pub(crate) fn backfill_from_key_cols(&mut self, key_cols: &mut [StoredKeyCol], count: usize) {
         self.adopted_bases.fill(None);
-        if self.len >= count {
+        if self.rows.len() >= count {
             return;
         }
         let mut col_bases = vec![0u32; key_cols.len()];
@@ -955,9 +886,10 @@ impl RowTupleStore {
                 col_bases[i] = base;
             }
         }
-        self.reserve(count - self.len);
-        for gid in self.len..count {
-            let slot = Self::alloc_row_slot(&mut self.pages, &mut self.len, &self.layout);
+        let start = self.rows.len();
+        self.reserve(count - start);
+        for gid in start..count {
+            let slot = self.rows.alloc_row();
             for (col_idx, col) in key_cols.iter().enumerate() {
                 let kind = self.layout.kinds[col_idx];
                 let off = self.layout.col_offsets[col_idx];
@@ -988,46 +920,6 @@ impl RowTupleStore {
         }
     }
 
-    #[inline(always)]
-    fn for_each_row_in_range(&self, start: usize, end: usize, mut f: impl FnMut(&[u8])) {
-        let rpp = self.layout.rows_per_page;
-        let rw = self.layout.row_width;
-        let mut gid = start;
-        while gid < end {
-            let page_idx = gid >> self.layout.page_shift;
-            let in_page = gid & self.layout.page_mask;
-            let take = (end - gid).min(rpp - in_page);
-            let bytes = &self.pages[page_idx][in_page * rw..(in_page + take) * rw];
-            for slot in bytes.chunks_exact(rw) {
-                f(slot);
-            }
-            gid += take;
-        }
-    }
-
-    #[inline(always)]
-    fn try_for_each_row_in_range<E>(
-        &self,
-        start: usize,
-        end: usize,
-        mut f: impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let rpp = self.layout.rows_per_page;
-        let rw = self.layout.row_width;
-        let mut gid = start;
-        while gid < end {
-            let page_idx = gid >> self.layout.page_shift;
-            let in_page = gid & self.layout.page_mask;
-            let take = (end - gid).min(rpp - in_page);
-            let bytes = &self.pages[page_idx][in_page * rw..(in_page + take) * rw];
-            for slot in bytes.chunks_exact(rw) {
-                f(slot)?;
-            }
-            gid += take;
-        }
-        Ok(())
-    }
-
     pub(crate) fn emit_slice(
         &self,
         start: usize,
@@ -1036,232 +928,36 @@ impl RowTupleStore {
     ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         let end = start + len;
         let num_cols = self.layout.kinds.len();
+        let rw = self.rows.row_width();
+        let backing_slice = backing.as_slice();
+        let variant_backing = VariantBacking::StringViews(backing_slice);
         let mut out = Vec::with_capacity(num_cols);
         for col_idx in 0..num_cols {
             let kind = self.layout.kinds[col_idx];
             let off = self.layout.col_offsets[col_idx];
             let may_null = self.col_has_null[col_idx];
-            let build_nulls = || -> Option<Bitmap> {
-                if !may_null {
-                    return None;
-                }
-                let mut bm = MutableBitmap::with_capacity(len);
-                let mut any_null = false;
-                self.for_each_row_in_range(start, end, |s| {
-                    let valid = !is_null_bit(s, col_idx);
-                    any_null |= !valid;
-                    bm.push(valid);
-                });
-                any_null.then(|| bm.freeze())
+            let mut gatherer = ColumnGatherer::new(kind, len, may_null, true);
+            let col = GatherColSpec {
+                slot: col_idx,
+                off,
+                nullable: may_null,
             };
-
-            let vec = match kind {
-                RowKeyKind::Null => Vector::new_null(DataType::Null, len),
-                RowKeyKind::Boolean => {
-                    let mut vals = MutableBitmap::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(s[off] != 0);
-                    });
-                    Vector::Flat(FlatVector::Boolean {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Int8 => {
-                    let mut vals = MutableBuffer::<i8>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(s[off] as i8);
-                    });
-                    Vector::Flat(FlatVector::Int8 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::UInt8 => {
-                    let mut vals = MutableBuffer::<u8>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(s[off]);
-                    });
-                    Vector::Flat(FlatVector::UInt8 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Int16 => {
-                    let mut vals = MutableBuffer::<i16>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i16::from_le_bytes(s[off..off + 2].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::Int16 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::UInt16 => {
-                    let mut vals = MutableBuffer::<u16>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(u16::from_le_bytes(s[off..off + 2].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::UInt16 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Int32 => {
-                    let mut vals = MutableBuffer::<i32>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i32::from_le_bytes(s[off..off + 4].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::Int32 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Date32 => {
-                    let mut vals = MutableBuffer::<i32>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i32::from_le_bytes(s[off..off + 4].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::Date32 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::UInt32 => {
-                    let mut vals = MutableBuffer::<u32>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(u32::from_le_bytes(s[off..off + 4].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::UInt32 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Float32 => {
-                    let mut vals = MutableBuffer::<f32>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(f32::from_bits(u32::from_le_bytes(
-                            s[off..off + 4].try_into().unwrap(),
-                        )));
-                    });
-                    Vector::Flat(FlatVector::Float32 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Int64 => {
-                    let mut vals = MutableBuffer::<i64>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i64::from_le_bytes(s[off..off + 8].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::Int64 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::TimestampMicros => {
-                    let mut vals = MutableBuffer::<i64>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i64::from_le_bytes(s[off..off + 8].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::TimestampMicros {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::UInt64 => {
-                    let mut vals = MutableBuffer::<u64>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(u64::from_le_bytes(s[off..off + 8].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::UInt64 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Float64 => {
-                    let mut vals = MutableBuffer::<f64>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(f64::from_bits(u64::from_le_bytes(
-                            s[off..off + 8].try_into().unwrap(),
-                        )));
-                    });
-                    Vector::Flat(FlatVector::Float64 {
-                        values: vals.freeze(),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Decimal128 { precision, scale } => {
-                    let mut vals = MutableBuffer::<i128>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        vals.push(i128::from_le_bytes(s[off..off + 16].try_into().unwrap()));
-                    });
-                    Vector::Flat(FlatVector::Decimal128 {
-                        values: vals.freeze(),
-                        precision,
-                        scale,
-                        nulls,
-                    })
-                }
-                RowKeyKind::Utf8 => {
-                    let mut views = MutableBuffer::<StringView>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        views.push(read_view(s, off));
-                    });
-                    Vector::Flat(FlatVector::Utf8 {
-                        views: views.freeze(),
-                        buffers: Arc::clone(backing),
-                        nulls,
-                        is_ascii: false,
-                    })
-                }
-                RowKeyKind::Binary => {
-                    let mut views = MutableBuffer::<BinaryView>::with_capacity(len);
-                    let nulls = build_nulls();
-                    self.for_each_row_in_range(start, end, |s| {
-                        views.push(BinaryView(read_view(s, off)));
-                    });
-                    Vector::Flat(FlatVector::Binary {
-                        views: views.freeze(),
-                        buffers: Arc::clone(backing),
-                        nulls,
-                    })
-                }
-                RowKeyKind::Variant => {
-                    let mut builder = VariantVectorBuilder::with_capacity(len);
-                    self.try_for_each_row_in_range(start, end, |s| {
-                        if may_null && is_null_bit(s, col_idx) {
-                            builder.append_null();
-                            Ok(())
-                        } else {
-                            let v = read_view(s, off);
-                            builder.try_append_variant_bytes(v.as_bytes(backing))
-                        }
-                    })
-                    .map_err(crate::error::ExecError::from_vector)?;
-                    Vector::Flat(
-                        builder
-                            .try_finish()
-                            .map_err(crate::error::ExecError::from_vector)?,
+            self.rows
+                .for_each_page_slice(start, end, |slice| {
+                    gatherer.gather_contiguous_slice::<false>(
+                        slice,
+                        rw,
+                        col,
+                        backing_slice,
+                        variant_backing,
                     )
-                }
-            };
-            out.push(vec);
+                })
+                .map_err(crate::error::ExecError::from_vector)?;
+            out.push(
+                gatherer
+                    .finish(backing)
+                    .map_err(crate::error::ExecError::from_vector)?,
+            );
         }
         Ok(out)
     }

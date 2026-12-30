@@ -28,11 +28,11 @@ use crate::binder::TableFunctionSpec;
 use crate::binder::etl::dml::InsertColumns;
 use crate::binder::etl::lookup_catalog_name;
 use crate::binder::etl::options::EtlOptionBuilder;
-use crate::binder::expr::object_name_str;
 use crate::binder::scan::custom_format_spec;
 use crate::binder::scan::supports_bool_file_option;
 use crate::binder::scan::validate_sample_size;
 use crate::binder::scan::validate_single_byte_option;
+use crate::binder::scope::exact_relation_name;
 use crate::binder::scope::fold_unquoted_parts;
 use crate::error::SqlError;
 use crate::syntax::ast::CopySource;
@@ -98,7 +98,7 @@ impl SqlBinder<'_> {
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
             CopySource::Table(id) => {
-                let name = object_name_str(&id);
+                let name = exact_relation_name(&id);
                 let folded = fold_unquoted_parts(&id);
                 let (table, schema) = self.schema_for_etl(&name, &folded)?.ok_or_else(|| {
                     SqlError::table_not_found(self.provider.missing_table_message(&name))

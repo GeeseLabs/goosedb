@@ -19,12 +19,12 @@
 //! and `physical` defines the resulting tree. Output pruning and build-side
 //! preparation run once on the selected plan.
 
-pub(crate) mod aggregate;
+pub mod aggregate;
 pub(crate) mod cost;
-pub(crate) mod filter_lineage;
+pub mod filter_lineage;
 pub(crate) mod join;
 pub(crate) mod physical;
-pub(crate) mod properties;
+pub mod properties;
 pub(crate) mod prune;
 pub(crate) mod recursive;
 pub(crate) mod search;
@@ -35,7 +35,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 pub use cost::PhysicalCost;
-pub(crate) use cost::cardinality;
+pub use cost::cardinality;
 pub use cost::profile as cost_profile;
 pub use cost::profile::CostProfile;
 pub use cost::scan_work::estimate_joined_scan_work;
@@ -52,19 +52,19 @@ use goose_ir::SinkFormat;
 use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::split_conjunction;
+use goose_ir::split_conjunction_ref;
 use goose_vector::TableSource;
-pub(crate) use join::build_side;
+pub use join::build_side;
 pub use join::build_side::BuildSide;
 pub use join::build_side::LeftBuild;
 pub use join::build_side::WitnessSpec;
-pub(crate) use join::can_partition_uncorrelated_mark_in;
-pub(crate) use join::distribution_keys;
-pub(crate) use join::is_unfiltered_membership;
-pub(crate) use join::keys as join_keys;
+pub use join::can_partition_uncorrelated_mark_in;
+pub use join::distribution_keys;
+pub use join::is_unfiltered_membership;
+pub use join::keys as join_keys;
 pub(crate) use join::sorted::MergeJoinOrder;
 pub(crate) use join::sorted::SortedJoinPlan;
-pub(crate) use join::swap_build_side;
+pub use join::swap_build_side;
 pub use physical::PhysicalCteDef;
 pub use physical::PhysicalPlan;
 pub use physical::ScanPruning;
@@ -76,7 +76,7 @@ pub use properties::EnforceAction;
 use properties::OutputLayout;
 pub(crate) use properties::PropKey;
 pub(crate) use properties::RequiredProps;
-pub(crate) use properties::hash_partitioning;
+pub use properties::hash_partitioning;
 pub(crate) use prune::prune_join_outputs;
 pub use search::trace::CandidateStatus;
 pub use search::trace::PhysicalCandidateTrace;
@@ -113,7 +113,7 @@ fn default_key_positions(default_groups: &[Vec<ScalarValue>], positions: &[usize
     }
 }
 
-pub(crate) fn wrap_single_exchange(plan: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
+pub fn wrap_single_exchange(plan: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
     OutputLayout::partition(Partitioning::Single, num_workers, false).enforce(plan)
 }
 
@@ -502,13 +502,13 @@ impl<'a> PhysicalPlanner<'a> {
         }
         let mut residual = Vec::new();
         let mut elided_any = false;
-        for c in split_conjunction(predicate.clone()) {
-            let covered = scan_slots_match(&c)
-                && normalize_in_scan(&c).is_some_and(|norm| exact_pushed.contains(&norm));
+        for c in split_conjunction_ref(predicate) {
+            let covered = scan_slots_match(c)
+                && normalize_in_scan(c).is_some_and(|norm| exact_pushed.contains(&norm));
             if covered {
                 elided_any = true;
             } else {
-                residual.push(c);
+                residual.push(c.clone());
             }
         }
         if !elided_any {

@@ -758,7 +758,7 @@ fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued(
 
     // Start a static pool with 1 single-slot worker and hold its slot so the query pauses
     // between admission_plan (snapshot S1) and execution (snapshot S2).
-    let mut worker = goose_exec::WorkerNode::start_with_storage(
+    let mut worker = goose_distributed::WorkerNode::start_with_storage(
         "127.0.0.1:0",
         goose_exec::ExecutionConfig::default().with_num_drivers(1),
         goose_io::io_storage_provider(),

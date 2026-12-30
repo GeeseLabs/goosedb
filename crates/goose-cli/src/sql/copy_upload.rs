@@ -104,7 +104,7 @@ impl InputBindings {
     }
 }
 
-pub(super) async fn describe_remote_column_types(
+pub(crate) async fn describe_remote_column_types(
     remote: &mut client::Remote,
     quoted_target: &str,
 ) -> exn::Result<BTreeMap<String, goose_ir::DataType>, CliError> {
@@ -141,7 +141,7 @@ pub(super) async fn describe_remote_column_types(
     Ok(column_types)
 }
 
-pub(super) fn stage_typed_csv_as_parquet(
+pub(crate) fn stage_typed_csv_as_parquet(
     source_path: &str,
     format: CopyFormat,
     column_types: BTreeMap<String, goose_ir::DataType>,
@@ -220,7 +220,7 @@ pub(crate) fn input_format(
     .into())
 }
 
-pub(super) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
+pub(crate) fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
     let file = if path == "-" {
         #[cfg(unix)]
         {
@@ -289,7 +289,7 @@ pub(crate) async fn stage(
 
 /// Derives a deterministic `idempotency_key` for a Phase 2 commit job referencing staged uploads,
 /// combining the SQL text, statement index, upload IDs, and verified SHA-256 content digests.
-pub(super) fn upload_commit_idempotency_key(
+pub(crate) fn upload_commit_idempotency_key(
     sql: &str,
     inputs: &InputBindings,
     statement_index: usize,
@@ -320,7 +320,7 @@ pub(super) fn upload_commit_idempotency_key(
     Some(format!("upl-{}", &hasher.finalize_hex()[..32]))
 }
 
-pub(super) fn parse_inputs(
+pub(crate) fn parse_inputs(
     ctx: &goose_ir::GlobalContext,
     raw: &[String],
     remote: bool,

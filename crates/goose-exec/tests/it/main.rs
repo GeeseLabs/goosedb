@@ -12,30 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod build_dict_and_broadcast_regressions;
 mod common;
-mod cross_stage_filter_parity;
-mod distributed_and_exchange;
-mod distributed_c1;
-mod distributed_c3;
-mod distributed_execution;
-mod distributed_fault_recovery;
-mod distributed_spill_hardening;
 mod eager;
 mod exec_perf_regressions;
 mod filter_sample;
 mod grouping_admission;
-mod hash_agg_edge_cases;
-mod heterogeneous_workers;
-mod memory_pool;
-mod operators_and_rf;
-mod parallel_sink;
-mod pull_shuffle;
 #[path = "../common/rows.rs"]
 mod rows;
 mod scale_components;
-mod scan_filter_perf_regressions;
-mod shuffle_reservoir;
-mod tests_wire_codec;
-mod window_join_setops_edge_cases;
-mod work_lease_and_dag;

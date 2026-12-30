@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
+use goose_distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
-use goose_exec::WorkerNode;
 use goose_io::WorkerStorageProvider;
 
 pub fn start_worker(

@@ -21,17 +21,18 @@ use std::sync::atomic::Ordering;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
 use goose_dataframe::SessionOptions;
+use goose_distributed::dispatch::StageSplitPolicy;
+use goose_distributed::dispatch::WorkLeaseSpec;
+use goose_distributed::dispatch::WorkLeaseUnitKind;
+use goose_distributed::work_lease::ControlLaneWorkLeaseOpener;
+use goose_distributed::work_lease::LeaseConfig;
+use goose_distributed::work_lease::WorkLeaseQueue;
+use goose_distributed::work_lease::WorkLeaseServer;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::MemoryPool;
 use goose_exec::PhysicalPlan;
-use goose_exec::distributed::dispatch::StageSplitPolicy;
-use goose_exec::distributed::dispatch::WorkLeaseSpec;
-use goose_exec::distributed::dispatch::WorkLeaseUnitKind;
-use goose_exec::distributed::work_lease::LeaseConfig;
-use goose_exec::distributed::work_lease::WorkLeaseQueue;
-use goose_exec::distributed::work_lease::WorkLeaseServer;
 use goose_exec::engine::execute_physical_plan;
 use goose_exec::planner::BuildSide;
 use goose_ir::BinaryOp;
@@ -290,10 +291,12 @@ fn r5_02_multi_subdivision_parquet_rf_vs_no_rf_work_lease_parity() {
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let (batches_rf, _) = execute_physical_plan(&plan_rf, &ctx_rf).unwrap();
         let (batches_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
@@ -568,10 +571,12 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let (b_rf, _) = execute_physical_plan(&plan_rf, &ctx_rf).unwrap();
         let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
@@ -1239,10 +1244,12 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
         let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_rf.worker_shard = Some((0, 2));
         ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
+        ctx_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
         ctx_no_rf.worker_shard = Some((1, 2));
         ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
+        ctx_no_rf.work_lease_opener = Some(Arc::new(ControlLaneWorkLeaseOpener));
 
         let (b_rf, prof_rf) = execute_physical_plan(&plan_elided, &ctx_rf).unwrap();
         let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();

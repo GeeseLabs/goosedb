@@ -35,11 +35,11 @@ use goose_vector::SelectivityVector;
 use goose_vector::TableSource;
 use goose_vector::source::TableStorage;
 
-use crate::distributed::dispatch::StageScanBloom;
+use crate::stage::StageScanBloom;
 
 /// Converts a committed exchange [`goose_ir::ScanKeySet`] into a typed [`RuntimeFilter`]
 /// supporting `Int32`, `Int64`, `Date32`, `TimestampMicros`, and `i64`-fitting `Decimal`.
-pub(crate) fn runtime_filter_from_scan_key_set(
+pub fn runtime_filter_from_scan_key_set(
     field: &goose_ir::Field,
     set: &goose_ir::ScanKeySet,
 ) -> Option<RuntimeFilter> {
@@ -48,7 +48,7 @@ pub(crate) fn runtime_filter_from_scan_key_set(
 
 /// Converts a single-column `Utf8` [`StageScanBloom`] with bounds into a native
 /// `RuntimeFilterKind::Utf8` so storage readers can prune dictionaries and pages directly.
-pub(crate) fn utf8_runtime_filter_from_scan_bloom(
+pub fn utf8_runtime_filter_from_scan_bloom(
     field: &goose_ir::Field,
     bloom: &StageScanBloom,
 ) -> Option<RuntimeFilter> {

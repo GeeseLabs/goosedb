@@ -22,9 +22,9 @@ use std::path::PathBuf;
 
 use goose_control::ControlError;
 use goose_control::ControlPlane;
+use goose_distributed::WorkerNode;
+use goose_distributed::transport::RpcAuthToken;
 use goose_exec::ExecutionConfig;
-use goose_exec::WorkerNode;
-use goose_exec::distributed::transport::RpcAuthToken;
 use parking_lot::Mutex;
 
 pub(crate) use self::managed::handle_command;
