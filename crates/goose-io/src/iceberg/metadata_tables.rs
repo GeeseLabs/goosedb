@@ -43,6 +43,7 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::parse_manifest_list_bytes;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -788,9 +789,9 @@ impl TableSource for IcebergFilesTableSource {
             });
         }
         let total = self.manifest_list.iter().try_fold(0_u64, |acc, m| {
-            let added = u64::try_from(m.added_files_count).ok()?;
-            let existing = u64::try_from(m.existing_files_count).ok()?;
-            let deleted = u64::try_from(m.deleted_files_count).ok()?;
+            let added = u64::try_from(m.added_files_count?).ok()?;
+            let existing = u64::try_from(m.existing_files_count?).ok()?;
+            let deleted = u64::try_from(m.deleted_files_count?).ok()?;
             if added == 0 && existing == 0 && deleted == 0 {
                 return None;
             }
@@ -816,12 +817,13 @@ impl TableSource for IcebergFilesTableSource {
         for (manifest_idx, manifest) in self.manifest_list.iter().enumerate() {
             let live_files = manifest
                 .added_files_count
+                .unwrap_or(-1)
                 .max(0)
-                .saturating_add(manifest.existing_files_count.max(0))
+                .saturating_add(manifest.existing_files_count.unwrap_or(-1).max(0))
                 as usize;
-            if manifest.added_files_count == 0
-                && manifest.existing_files_count == 0
-                && manifest.deleted_files_count > 0
+            if manifest.added_files_count == Some(0)
+                && manifest.existing_files_count == Some(0)
+                && manifest.deleted_files_count.is_some_and(|n| n > 0)
             {
                 continue;
             }
@@ -1003,12 +1005,12 @@ fn manifests_col_value(col_idx: usize, m: &ManifestListEntry) -> exn::Result<Sca
         2 => ScalarValue::Int64(m.manifest_length),
         3 => ScalarValue::Int32(m.partition_spec_id),
         4 => ScalarValue::Int64(m.added_snapshot_id),
-        5 => ScalarValue::Int32(m.added_files_count),
-        6 => ScalarValue::Int32(m.existing_files_count),
-        7 => ScalarValue::Int32(m.deleted_files_count),
+        5 => ScalarValue::Int32(m.added_files_count.unwrap_or(-1)),
+        6 => ScalarValue::Int32(m.existing_files_count.unwrap_or(-1)),
+        7 => ScalarValue::Int32(m.deleted_files_count.unwrap_or(-1)),
         8 => optional(m.added_rows_count),
         9 => optional(m.existing_rows_count),
-        10 => ScalarValue::Int64(m.deleted_rows_count),
+        10 => ScalarValue::Int64(m.deleted_rows_count.unwrap_or(-1)),
         11 => json_variant(&serde_json::Value::Array(
             m.partitions
                 .iter()

@@ -61,6 +61,7 @@ use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::snapshot_counter;
 use crate::iceberg::reader::deletes::PartitionBucketKey;
 use crate::iceberg::reader::deletes::partition_bucket_key;
 use crate::iceberg::reader::pos_delete_applies;
@@ -589,13 +590,13 @@ fn commit_data_compaction_once(
     metadata.snapshots.push(IcebergSnapshot {
         snapshot_id: ids.next_snap,
         parent_snapshot_id: Some(prev_snap.snapshot_id),
-        sequence_number: ids.next_seq,
+        sequence_number: snapshot_counter(ids.next_seq)?,
         timestamp_ms: ids.now_ms,
         manifest_list: ml_uri,
         schema_id: Some(active_schema.schema_id),
         summary,
-        first_row_id: snapshot_first_row_id,
-        added_rows: allocated_rows,
+        first_row_id: snapshot_first_row_id.map(snapshot_counter).transpose()?,
+        added_rows: allocated_rows.map(snapshot_counter).transpose()?,
     });
 
     if plan.verify_rowset_equivalence {
@@ -1156,13 +1157,13 @@ fn rewrite_manifests_once(
     metadata.snapshots.push(IcebergSnapshot {
         snapshot_id: ids.next_snap,
         parent_snapshot_id: Some(prev_snap.snapshot_id),
-        sequence_number: ids.next_seq,
+        sequence_number: snapshot_counter(ids.next_seq)?,
         timestamp_ms: ids.now_ms,
         manifest_list: ml_uri,
         schema_id: Some(active_schema.schema_id),
         summary,
-        first_row_id: snapshot_first_row_id,
-        added_rows: allocated_rows,
+        first_row_id: snapshot_first_row_id.map(snapshot_counter).transpose()?,
+        added_rows: allocated_rows.map(snapshot_counter).transpose()?,
     });
 
     let published = guard.commit_metadata(
@@ -1189,7 +1190,7 @@ fn rewrite_manifests_once(
 /// Copies non-reserved custom snapshot summary entries (such as `gooseflow.*` watermarks) from
 /// `prev` onto a physical `replace` maintenance snapshot while excluding standard Iceberg metrics
 /// that are freshly computed for the replacement snapshot.
-fn carry_forward_custom_summary(prev: &HashMap<String, String>) -> HashMap<String, String> {
+fn carry_forward_custom_summary(prev: &goose_iceberg_spec::Summary) -> goose_iceberg_spec::Summary {
     prev.iter()
         .filter(|(key, _)| {
             !goose_ir::SinkOptions::is_reserved_commit_property_key(key)

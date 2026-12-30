@@ -89,7 +89,6 @@ goose-variant = { path = "crates/goose-variant", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
 annotate-snippets = "0.12"
-anyhow = "1"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
 arrow-ipc = "60.2"
@@ -123,9 +122,9 @@ exn = "0.4.0-rc.1"
 fastant = "0.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-core = "0.3"
-goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "0d67e88a88a7866628592ae4f273838a2e5be94a", version = "0.1.0", default-features = false }
-goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "0d67e88a88a7866628592ae4f273838a2e5be94a", version = "0.1.0" }
-goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "0d67e88a88a7866628592ae4f273838a2e5be94a", version = "0.1.0" }
+goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "9361256f93cd66443feef940947a680fb01c5ee5", version = "0.1.0", default-features = false }
+goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "9361256f93cd66443feef940947a680fb01c5ee5", version = "0.1.0" }
+goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "9361256f93cd66443feef940947a680fb01c5ee5", version = "0.1.0" }
 hashcrew = { version = "0.3", features = ["xxhash"] }
 http = "1"
 insta = { version = "1", default-features = false }

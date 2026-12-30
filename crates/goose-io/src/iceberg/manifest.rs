@@ -21,40 +21,22 @@ use goose_iceberg_spec::Literal as SpecLiteral;
 pub(crate) use goose_iceberg_spec::ROW_ID;
 pub(crate) use goose_iceberg_spec::UPDATED_ID as LAST_UPDATED_SEQUENCE;
 pub use goose_iceberg_spec::manifest::PartitionFieldSummary;
+use goose_iceberg_spec::manifest::decimal_fixed_width;
 use goose_iceberg_spec::manifest::raw as spec_raw;
 use goose_ir::DataType;
 use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
+pub use spec_raw::RawManifestListEntry as ManifestListEntry;
 
 use crate::IoError;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionField;
+use crate::iceberg::metadata::PartitionFieldExt;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::legacy_partition_fields;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
-
-#[derive(Debug, Clone)]
-pub struct ManifestListEntry {
-    pub manifest_path: String,
-    pub manifest_length: i64,
-    pub partition_spec_id: i32,
-    pub content: i32, // 0 = data, 1 = deletes
-    pub sequence_number: i64,
-    pub min_sequence_number: i64,
-    pub added_snapshot_id: i64,
-    pub added_files_count: i32,
-    pub existing_files_count: i32,
-    pub deleted_files_count: i32,
-    pub added_rows_count: Option<i64>,
-    pub existing_rows_count: Option<i64>,
-    pub deleted_rows_count: i64,
-    /// Per-partition-field lower/upper bounds for manifest pruning (`field-id: 507`).
-    pub partitions: Option<Vec<PartitionFieldSummary>>,
-    /// Iceberg v3 Row Lineage: starting row ID assigned to rows in this manifest (`field-id:
-    /// 520`).
-    pub first_row_id: Option<i64>,
-}
 
 #[derive(Debug, Clone)]
 pub struct DataFileEntry {
@@ -209,80 +191,6 @@ pub(crate) fn normalize_partition_value<'a>(
     }))
 }
 
-fn decimal_fixed_size(precision: u8) -> usize {
-    goose_ir::decimal::minimal_be_bytes(10i128.pow(u32::from(precision)) - 1).len()
-}
-
-fn partition_field_avro_type(pf: &PartitionField, ice_schema: &IcebergSchema) -> serde_json::Value {
-    let tr = pf.transform.to_ascii_lowercase();
-    if tr == "day" {
-        return serde_json::json!({"type": "int", "logicalType": "date"});
-    }
-    if matches!(tr.as_str(), "year" | "month" | "hour") || tr.starts_with("bucket[") {
-        return serde_json::json!("int");
-    }
-    if let Some(f) = pf.source(&ice_schema.fields)
-        && let Some(pt) = f.primitive_type()
-    {
-        if let Ok(DataType::Decimal(p, s)) =
-            crate::iceberg::metadata::iceberg_type_to_ir(&f.field_type)
-        {
-            let bytes = decimal_fixed_size(p);
-            return serde_json::json!({
-                "type": "fixed",
-                "name": format!("decimal_{}", pf.field_id),
-                "size": bytes,
-                "logicalType": "decimal",
-                "precision": p,
-                "scale": s,
-            });
-        }
-        match f.stored_type() {
-            Some(StoredType::Uuid) => {
-                return serde_json::json!({
-                    "type": "fixed",
-                    "name": format!("uuid_{}", pf.field_id),
-                    "size": 16,
-                    "logicalType": "uuid",
-                });
-            }
-            Some(StoredType::Fixed(width)) => {
-                return serde_json::json!({
-                    "type": "fixed",
-                    "name": format!("fixed_{}", pf.field_id),
-                    "size": width,
-                });
-            }
-            Some(StoredType::TimestampNanos { utc }) => {
-                return serde_json::json!({
-                    "type": "long",
-                    "logicalType": "timestamp-nanos",
-                    "adjust-to-utc": utc,
-                });
-            }
-            None => {}
-        }
-        return match pt.to_ascii_lowercase().as_str() {
-            "boolean" => serde_json::json!("boolean"),
-            "int" => serde_json::json!("int"),
-            "date" => serde_json::json!({"type": "int", "logicalType": "date"}),
-            "long" => serde_json::json!("long"),
-            "time" => serde_json::json!({"type": "long", "logicalType": "time-micros"}),
-            "timestamp" => {
-                serde_json::json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": false})
-            }
-            "timestamptz" => {
-                serde_json::json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true})
-            }
-            "float" => serde_json::json!("float"),
-            "double" => serde_json::json!("double"),
-            "binary" => serde_json::json!("bytes"),
-            _ => serde_json::json!("string"),
-        };
-    }
-    serde_json::json!("string")
-}
-
 pub fn write_manifest_list_with_meta(
     path: &Path,
     entries: &[ManifestListEntry],
@@ -314,28 +222,8 @@ pub fn write_manifest_list_to_bytes(
     parent_snapshot_id: Option<i64>,
     sequence_number: i64,
 ) -> exn::Result<Vec<u8>, IoError> {
-    let raw_entries: Vec<spec_raw::RawManifestListEntry> = entries
-        .iter()
-        .map(|e| spec_raw::RawManifestListEntry {
-            manifest_path: e.manifest_path.clone(),
-            manifest_length: e.manifest_length,
-            partition_spec_id: e.partition_spec_id,
-            content: e.content,
-            sequence_number: e.sequence_number,
-            min_sequence_number: e.min_sequence_number,
-            added_snapshot_id: e.added_snapshot_id,
-            added_files_count: Some(e.added_files_count),
-            existing_files_count: Some(e.existing_files_count),
-            deleted_files_count: Some(e.deleted_files_count),
-            added_rows_count: e.added_rows_count,
-            existing_rows_count: e.existing_rows_count,
-            deleted_rows_count: Some(e.deleted_rows_count),
-            partitions: e.partitions.clone(),
-            first_row_id: e.first_row_id,
-        })
-        .collect();
     spec_raw::encode_manifest_list(
-        &raw_entries,
+        entries,
         format_version,
         snapshot_id,
         parent_snapshot_id,
@@ -387,32 +275,9 @@ pub(crate) fn parse_manifest_list_bytes(
     bytes: &[u8],
     label: &str,
 ) -> exn::Result<Vec<ManifestListEntry>, IoError> {
-    let raw = spec_raw::decode_manifest_list(bytes).map_err(|e| {
-        IoError::data_corruption(format!("Failed to parse manifest list {label}: {e}"))
-    })?;
-    Ok(raw
-        .into_iter()
-        .map(|e| ManifestListEntry {
-            manifest_path: e.manifest_path,
-            manifest_length: e.manifest_length,
-            partition_spec_id: e.partition_spec_id,
-            content: e.content,
-            sequence_number: e.sequence_number,
-            min_sequence_number: e.min_sequence_number,
-            added_snapshot_id: e.added_snapshot_id,
-            // Optional in a v1 manifest list; -1 means "not stated", distinct from 0.
-            // Preserve negative row counts as Some(n) so downstream checks distinguish invalid
-            // negative counters from absent optional v1 fields.
-            added_files_count: e.added_files_count.unwrap_or(-1),
-            existing_files_count: e.existing_files_count.unwrap_or(-1),
-            deleted_files_count: e.deleted_files_count.unwrap_or(-1),
-            added_rows_count: e.added_rows_count,
-            existing_rows_count: e.existing_rows_count,
-            deleted_rows_count: e.deleted_rows_count.unwrap_or(-1),
-            partitions: e.partitions,
-            first_row_id: e.first_row_id,
-        })
-        .collect())
+    spec_raw::decode_manifest_list(bytes).map_err(|e| {
+        IoError::data_corruption(format!("Failed to parse manifest list {label}: {e}")).into()
+    })
 }
 
 pub fn write_manifest_file(
@@ -496,7 +361,7 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
     let result_types: Vec<_> = fields
         .iter()
         .map(|field| {
-            let (source, transform, ty) = field.resolve(&partition_schema.fields)?;
+            let (source, transform, ty) = field.resolve_field(&partition_schema.fields)?;
             Some((ty, identity_stored_type(source, transform)))
         })
         .collect();
@@ -506,7 +371,7 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
         .map(|(pf, name)| spec_raw::RawPartitionFieldSpec {
             avro_name: name.clone(),
             field_id: pf.field_id,
-            avro_type: partition_field_avro_type(pf, partition_schema),
+            avro_type: pf.avro_type(&partition_schema.fields),
         })
         .collect();
 
@@ -666,7 +531,7 @@ fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
     match sv {
         ScalarValue::Decimal128(v, precision, _) => {
             let bytes = v.to_be_bytes();
-            let size = decimal_fixed_size(*precision);
+            let size = decimal_fixed_width(*precision);
             // Iceberg partition decimals use Avro `fixed` logicalType=decimal (no length prefix).
             spec_raw::RawPartitionValue::Fixed(bytes[bytes.len() - size..].to_vec())
         }
@@ -686,7 +551,6 @@ fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
     }
 }
 
-/// Resolve inherited IDs in manifest order before skipping deleted or unselected files.
 /// Resolves a manifest entry's effective data sequence number per the Iceberg v2/v3 spec:
 /// only `ADDED` (`status == 1`) entries inherit `manifest.sequence_number`; `EXISTING`
 /// (`status == 0`) entries with a missing sequence number belong to v1/pre-sequence snapshots
@@ -702,6 +566,7 @@ pub(crate) fn effective_entry_sequence_number(
     }
 }
 
+/// Resolve IDs before filtering files. Deleted entries must not consume inherited IDs.
 pub(crate) fn resolve_file_row_ids(
     entries: &mut [ManifestEntry],
     content: i32,
@@ -941,27 +806,11 @@ pub(crate) fn check_manifest_entry_count(
     manifest: &ManifestListEntry,
     entries: &[ManifestEntry],
 ) -> exn::Result<(), IoError> {
-    let (added, existing, deleted) = (
-        manifest.added_files_count,
-        manifest.existing_files_count,
-        manifest.deleted_files_count,
-    );
-    if added < -1 || existing < -1 || deleted < -1 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Iceberg manifest {key} has invalid negative file counts ({added}, {existing}, {deleted})"
-        ))));
-    }
-    if added == -1 || existing == -1 || deleted == -1 {
-        return Ok(());
-    }
-    let expected = (added as u64) + (existing as u64) + (deleted as u64);
-    if (entries.len() as u64) < expected {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Iceberg manifest {key} has {} entries, but the manifest list records {expected}",
-            entries.len()
-        ))));
-    }
-    Ok(())
+    spec_raw::check_manifest_entry_counts(manifest, entries.len()).map_err(|e| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "Iceberg manifest {key}: {e}"
+        )))
+    })
 }
 
 pub(crate) fn parse_manifest_file_bytes(
@@ -990,7 +839,16 @@ pub(crate) fn parse_manifest_file_bytes_with_schemas(
         let schema: Option<ManifestSchema> = header
             .metadata
             .get("schema")
-            .map(|raw| serde_json::from_slice(raw))
+            .map(|raw| {
+                let mut val: serde_json::Value = serde_json::from_slice(raw)?;
+                if let Some(fields) = val
+                    .get_mut("fields")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    crate::iceberg::metadata::normalize_iceberg_fields_json(fields);
+                }
+                serde_json::from_value(val)
+            })
             .transpose()
             .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
         let mut ordered_historical: Vec<&IcebergSchema> = historical_schemas.iter().collect();
@@ -1000,22 +858,25 @@ pub(crate) fn parse_manifest_file_bytes_with_schemas(
             .get("format-version")
             .is_none_or(|version| version.as_slice() == b"1")
         {
-            serde_json::from_slice(spec).and_then(legacy_partition_fields)
+            let val: serde_json::Value = serde_json::from_slice(spec)
+                .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
+            legacy_partition_fields(val)
+                .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?
         } else {
             serde_json::from_slice(spec)
-        }
-        .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
+                .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?
+        };
         for field in fields {
             let transform = field
                 .single_source_id()
                 .and_then(|_| PartitionTransform::parse(&field.transform));
             let result_type = schema
                 .as_ref()
-                .and_then(|s| field.resolve(&s.fields))
+                .and_then(|s| field.resolve_field(&s.fields))
                 .or_else(|| {
                     ordered_historical
                         .iter()
-                        .find_map(|s| field.resolve(&s.fields))
+                        .find_map(|s| field.resolve_field(&s.fields))
                 })
                 .map(|(_, _, ty)| ty);
             let stored = schema

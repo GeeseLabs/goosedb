@@ -215,13 +215,13 @@ pub(crate) fn micros_to_nanos(micros: i64) -> Option<i64> {
     micros.checked_mul(NANOS_PER_MICRO)
 }
 
-impl IcebergField {
-    pub(crate) fn stored_type(&self) -> Option<StoredType> {
-        StoredType::parse(self.primitive_type()?)
-    }
-
+pub trait IcebergBounds {
+    fn decode_bound(&self, bytes: &[u8], dt: &DataType) -> Option<ScalarValue>;
+    fn encode_bound(&self, value: &ScalarValue, upper: bool) -> Option<Vec<u8>>;
+}
+impl IcebergBounds for IcebergField {
     /// Decodes a manifest bound of this field into the execution type `dt`.
-    pub fn decode_bound(&self, bytes: &[u8], dt: &DataType) -> Option<ScalarValue> {
+    fn decode_bound(&self, bytes: &[u8], dt: &DataType) -> Option<ScalarValue> {
         match self.stored_type() {
             Some(stored) => stored.decode(bytes),
             None => decode_iceberg_bound(bytes, dt),
@@ -230,28 +230,31 @@ impl IcebergField {
 
     /// Encodes an inclusive manifest bound of this field. A staged file can hold nanoseconds
     /// that its microsecond statistics dropped, so an upper bound covers the whole microsecond.
-    pub fn encode_bound(&self, value: &ScalarValue, upper: bool) -> Option<Vec<u8>> {
+    fn encode_bound(&self, value: &ScalarValue, upper: bool) -> Option<Vec<u8>> {
         match (self.stored_type(), value) {
             (Some(StoredType::TimestampNanos { .. }), ScalarValue::TimestampMicros(micros)) => {
-                let nanos = i128::from(*micros) * i128::from(NANOS_PER_MICRO);
-                let nanos = if upper {
-                    nanos + i128::from(NANOS_PER_MICRO - 1)
-                } else {
-                    nanos
-                };
-                // Rounding down the first or last representable value can leave the range.
-                let nanos = nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+                let nanos = goose_iceberg_spec::timestamp_micros_to_nanos_bound(*micros, upper);
                 Some(nanos.to_le_bytes().to_vec())
             }
             (Some(stored), value) => stored.encode(value),
             (None, value) => encode_iceberg_bound(value),
         }
     }
+}
+
+pub(crate) trait StoredFieldExt {
+    fn stored_type(&self) -> Option<StoredType>;
+    fn supports_transform(&self, transform: PartitionTransform) -> bool;
+}
+impl StoredFieldExt for IcebergField {
+    fn stored_type(&self) -> Option<StoredType> {
+        StoredType::parse(self.ty.as_primitive()?)
+    }
 
     /// Whether the Iceberg specification defines `transform` for this field.
-    pub(crate) fn supports_transform(&self, transform: PartitionTransform) -> bool {
+    fn supports_transform(&self, transform: PartitionTransform) -> bool {
         !matches!(transform, PartitionTransform::Truncate(_))
-            || (self.stored_type().is_none() && self.primitive_type() != Some("time"))
+            || (self.stored_type().is_none() && self.ty.as_primitive() != Some("time"))
     }
 }
 

@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 
+use goose_iceberg_spec::IcebergType;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -24,7 +25,6 @@ use goose_ir::VariantBuilder;
 use goose_ir::VariantBuilderExt;
 
 use crate::IoError;
-use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::nanos_to_micros;
@@ -42,6 +42,15 @@ pub fn iceberg_type_to_ir(t: &serde_json::Value) -> exn::Result<DataType, IoErro
             "Unsupported complex Iceberg type {t}"
         ))));
     };
+    primitive_to_ir(s)
+}
+
+pub(crate) fn typed_to_ir(t: &goose_iceberg_spec::IcebergType) -> exn::Result<DataType, IoError> {
+    t.as_primitive()
+        .map_or(Ok(DataType::Variant), primitive_to_ir)
+}
+
+fn primitive_to_ir(s: &str) -> exn::Result<DataType, IoError> {
     match s.to_ascii_lowercase().as_str() {
         "boolean" => Ok(DataType::Boolean),
         "int" => Ok(DataType::Int32),
@@ -111,7 +120,7 @@ pub fn iceberg_schema_to_ir(
     let mut fields = Vec::with_capacity(schema.fields.len());
     let mut id_to_idx = HashMap::with_capacity(schema.fields.len());
     for (idx, f) in schema.fields.iter().enumerate() {
-        let dt = iceberg_type_to_ir(&f.field_type)?;
+        let dt = typed_to_ir(&f.ty)?;
         fields.push(Field::new(f.name.clone(), dt, !f.required));
         id_to_idx.insert(f.id, idx);
     }
@@ -233,13 +242,13 @@ pub fn parse_iceberg_default_value(
 /// schema type (handling `time`, stored primitives such as `uuid`/`fixed`/`timestamp_ns`, and
 /// nested `struct`/`list`/`map` schemas).
 pub(crate) fn parse_iceberg_typed_default(
-    field_type: &serde_json::Value,
+    field_type: &IcebergType,
     value: &serde_json::Value,
 ) -> exn::Result<ScalarValue, IoError> {
     if value.is_null() {
-        return Ok(ScalarValue::Null(iceberg_type_to_ir(field_type)?));
+        return Ok(ScalarValue::Null(typed_to_ir(field_type)?));
     }
-    if let Some(type_str) = field_type.as_str() {
+    if let Some(type_str) = field_type.as_primitive() {
         return parse_primitive_iceberg_default(type_str, value);
     }
     let mut vb = VariantBuilder::new();
@@ -310,7 +319,7 @@ fn parse_primitive_iceberg_default(
 }
 
 fn format_iceberg_map_key_default(
-    key_type: &serde_json::Value,
+    key_type: &IcebergType,
     value: &serde_json::Value,
 ) -> exn::Result<String, IoError> {
     if value.is_null() {
@@ -318,7 +327,7 @@ fn format_iceberg_map_key_default(
             "Iceberg map default key cannot be null"
         ));
     }
-    let Some(type_str) = key_type.as_str() else {
+    let Some(type_str) = key_type.as_primitive() else {
         exn::bail!(IoError::data_corruption(format!(
             "Unsupported non-primitive Iceberg map key type {key_type}"
         )));
@@ -371,7 +380,7 @@ fn format_iceberg_map_key_default(
 }
 
 fn encode_iceberg_default_to_variant(
-    field_type: &serde_json::Value,
+    field_type: &IcebergType,
     value: &serde_json::Value,
     vb: &mut VariantBuilder,
 ) -> exn::Result<(), IoError> {
@@ -379,20 +388,16 @@ fn encode_iceberg_default_to_variant(
         vb.add_json_null();
         return Ok(());
     }
-    if let Some(type_str) = field_type.as_str() {
+    if let Some(type_str) = field_type.as_primitive() {
         let scalar = parse_primitive_iceberg_default(type_str, value)?;
         vb.add_scalar(&scalar).map_err(IoError::from)?;
         return Ok(());
     }
-    match field_type.get("type").and_then(serde_json::Value::as_str) {
-        Some("struct") => {
+    match field_type {
+        IcebergType::Struct { fields } => {
             let obj = value.as_object().ok_or_else(|| {
                 IoError::data_corruption(format!("Invalid Iceberg struct default {value}"))
             })?;
-            let fields: Vec<IcebergField> = serde_json::from_value(field_type["fields"].clone())
-                .map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Iceberg struct schema: {e}"))
-                })?;
             let valid_ids: std::collections::HashSet<i32> = fields.iter().map(|f| f.id).collect();
             for key in obj.keys() {
                 let id = key.parse::<i32>().map_err(|_| {
@@ -407,7 +412,7 @@ fn encode_iceberg_default_to_variant(
                 }
             }
             vb.begin_object();
-            for child in &fields {
+            for child in fields {
                 let id_key = child.id.to_string();
                 if let Some(child_val) = obj.get(&id_key) {
                     if child_val.is_null() && child.required {
@@ -417,10 +422,11 @@ fn encode_iceberg_default_to_variant(
                         )));
                     }
                     vb.add_string(&child.name).map_err(IoError::from)?;
-                    encode_iceberg_default_to_variant(&child.field_type, child_val, vb)?;
-                } else if let Some(default) = &child.initial_default {
+                    encode_iceberg_default_to_variant(&child.ty, child_val, vb)?;
+                } else if !child.initial_default.is_null() {
+                    let default = &child.initial_default;
                     vb.add_string(&child.name).map_err(IoError::from)?;
-                    encode_iceberg_default_to_variant(&child.field_type, default, vb)?;
+                    encode_iceberg_default_to_variant(&child.ty, default, vb)?;
                 } else if !child.required {
                     vb.add_string(&child.name).map_err(IoError::from)?;
                     vb.add_json_null();
@@ -434,20 +440,17 @@ fn encode_iceberg_default_to_variant(
             vb.end_object().map_err(IoError::from)?;
             Ok(())
         }
-        Some("list") => {
+        IcebergType::List {
+            element: elem_type,
+            element_required: elem_required,
+            ..
+        } => {
             let items = value.as_array().ok_or_else(|| {
                 IoError::data_corruption(format!("Invalid Iceberg list default {value}"))
             })?;
-            let elem_type = field_type.get("element").ok_or_else(|| {
-                IoError::data_corruption("Iceberg list type missing 'element' schema")
-            })?;
-            let elem_required = field_type
-                .get("element-required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
             vb.begin_array();
             for item in items {
-                if item.is_null() && elem_required {
+                if item.is_null() && *elem_required {
                     exn::bail!(IoError::data_corruption(
                         "Required Iceberg list element cannot be null in default"
                     ));
@@ -457,7 +460,12 @@ fn encode_iceberg_default_to_variant(
             vb.end_array().map_err(IoError::from)?;
             Ok(())
         }
-        Some("map") => {
+        IcebergType::Map {
+            key: key_type,
+            value: val_type,
+            value_required: val_required,
+            ..
+        } => {
             let obj = value.as_object().ok_or_else(|| {
                 IoError::data_corruption(format!("Invalid Iceberg map default {value}"))
             })?;
@@ -479,19 +487,9 @@ fn encode_iceberg_default_to_variant(
                     values.len()
                 )));
             }
-            let key_type = field_type
-                .get("key")
-                .ok_or_else(|| IoError::data_corruption("Iceberg map type missing 'key' schema"))?;
-            let val_type = field_type.get("value").ok_or_else(|| {
-                IoError::data_corruption("Iceberg map type missing 'value' schema")
-            })?;
-            let val_required = field_type
-                .get("value-required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
             vb.begin_object();
             for (k_json, v_json) in keys.iter().zip(values.iter()) {
-                if v_json.is_null() && val_required {
+                if v_json.is_null() && *val_required {
                     exn::bail!(IoError::data_corruption(
                         "Required Iceberg map value cannot be null in default"
                     ));

@@ -39,6 +39,7 @@ use crate::child_uri;
 use crate::goose_db::GooseFragment;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::conform_batch;
 use crate::iceberg::stored_type::transform_stored_value;
@@ -298,7 +299,7 @@ impl DriverSinkWriter {
                 .fields
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, field)| (field.primitive_type() == Some("time")).then_some(idx))
+                .filter_map(|(idx, field)| (field.ty.as_primitive() == Some("time")).then_some(idx))
                 .collect();
             let stored_types = write_schema
                 .fields

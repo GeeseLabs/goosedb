@@ -40,7 +40,6 @@ test-utils = [
 workspace-schema = ["dep:schemars"]
 
 [dependencies]
-anyhow = { workspace = true }
 asyncband = { workspace = true, features = ["once-cell"] }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }

@@ -41,6 +41,7 @@ use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::nested_parquet::VARIANT_EXTENSION;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::CrcWriter;
@@ -359,9 +360,12 @@ impl AdaptiveParquetWriter {
             .iter()
             .zip(&self.arrow_schema.fields)
             .any(|(c, field)| {
-                c.primitive_type().is_none()
+                c.ty.as_primitive().is_none()
                     || c.stored_type().is_some()
-                    || matches!(c.primitive_type(), Some("time" | "timestamptz" | "variant"))
+                    || matches!(
+                        c.ty.as_primitive(),
+                        Some("time" | "timestamptz" | "variant")
+                    )
                     || matches!(field_extension(field), Some(LogicalType::Variant(_)))
             })
         {
@@ -377,14 +381,14 @@ impl AdaptiveParquetWriter {
             {
                 exn::bail!(IoError::invalid_sql(format!(
                     "Parquet encoding '{}' is unsupported for Iceberg column '{}' ({})",
-                    decision.fallback_encoding, column.name, column.field_type
+                    decision.fallback_encoding, column.name, column.ty
                 )));
             }
         }
         let schema = Arc::make_mut(&mut self.arrow_schema);
         let mut fields = schema.fields.to_vec();
         for (field, column) in fields.iter_mut().zip(columns) {
-            if matches!(column.primitive_type(), None | Some("variant")) {
+            if matches!(column.ty.as_primitive(), None | Some("variant")) {
                 if !matches!(
                     field_extension(field),
                     Some(LogicalType::Json | LogicalType::Variant(_))
@@ -395,7 +399,7 @@ impl AdaptiveParquetWriter {
                     Arc::new(crate::iceberg::nested_parquet::iceberg_field_to_arrow_field(column)?);
                 continue;
             }
-            let ty = match (column.primitive_type(), field.data_type()) {
+            let ty = match (column.ty.as_primitive(), field.data_type()) {
                 (Some(name), ty) if let Some(stored) = StoredType::parse(name) => {
                     match (stored, ty) {
                         (StoredType::Uuid, ArrowDataType::Utf8) => {

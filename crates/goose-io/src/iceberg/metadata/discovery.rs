@@ -17,16 +17,40 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_iceberg_spec::SpecError;
+pub(crate) use goose_iceberg_spec::child_mapping_key;
+pub(crate) use goose_iceberg_spec::discovery::is_metadata_marker;
+pub(crate) use goose_iceberg_spec::discovery::parse_catalog_staged_metadata_version as catalog_metadata_version;
+pub use goose_iceberg_spec::discovery::parse_metadata_filename_version;
+pub(crate) use goose_iceberg_spec::discovery::physical_metadata_version;
+
 use crate::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 
-/// Child names are scoped to a parent field ID. The separator distinguishes them from root names.
-pub(crate) fn child_mapping_key(parent: i32, name: &str) -> String {
-    format!("\0{parent}/{name}")
+enum SelectMetadataErr {
+    Spec(SpecError),
+    Io(exn::Exn<IoError>),
 }
 
-pub(crate) fn is_metadata_marker(name: &str) -> bool {
-    name == "version-hint.text" || name.ends_with(".metadata.json")
+impl From<SpecError> for SelectMetadataErr {
+    fn from(err: SpecError) -> Self {
+        Self::Spec(err)
+    }
+}
+
+impl From<exn::Exn<IoError>> for SelectMetadataErr {
+    fn from(err: exn::Exn<IoError>) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl SelectMetadataErr {
+    fn into_io(self) -> exn::Exn<IoError> {
+        match self {
+            Self::Spec(err) => IoError::data_corruption(err.to_string()).into(),
+            Self::Io(err) => err,
+        }
+    }
 }
 
 /// Returns `true` if `dir` looks like a local Apache Iceberg table directory
@@ -58,47 +82,6 @@ pub fn try_is_iceberg_table_dir(dir: &Path) -> exn::Result<bool, IoError> {
     Ok(false)
 }
 
-/// Parses an Iceberg metadata filename into its numeric metadata version.
-/// Supports:
-/// - `v1.metadata.json`, `v42.metadata.json` (Hadoop catalog / Goose)
-/// - `00001-<uuid>.metadata.json`
-/// - `1.metadata.json`
-pub fn parse_metadata_filename_version(name: &str) -> Option<u64> {
-    let stem = name.strip_suffix(".metadata.json")?;
-    if let Some(rest) = stem.strip_prefix('v')
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return rest.parse::<u64>().ok();
-    }
-    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
-        return stem.parse::<u64>().ok();
-    }
-    if let Some((prefix, _suffix)) = stem.split_once('-')
-        && !prefix.is_empty()
-        && prefix.bytes().all(|b| b.is_ascii_digit())
-    {
-        return prefix.parse::<u64>().ok();
-    }
-    None
-}
-
-// Catalog metadata is staged before the conditional commit. Its version is
-// eligible for directory discovery only when the winning commit names it.
-pub(crate) fn catalog_metadata_version(name: &str) -> Option<u64> {
-    let stem = name
-        .strip_prefix("catalog-v")?
-        .strip_suffix(".metadata.json")?;
-    stem.split_once('-')?.0.parse().ok()
-}
-
-/// A staged catalog file reserves its number even before it becomes readable.
-pub(crate) fn physical_metadata_version(name: &str) -> Option<u64> {
-    parse_metadata_filename_version(name).or_else(|| catalog_metadata_version(name))
-}
-
-/// Select by numeric version first. A hint can identify a file within a version
-/// or supply a candidate if the listing is empty.
 fn select_metadata_file(
     names: impl Iterator<Item = String>,
     hint: Option<&str>,
@@ -106,57 +89,14 @@ fn select_metadata_file(
     exists: impl Fn(&str) -> exn::Result<bool, IoError>,
     timestamp: impl Fn(&str) -> exn::Result<i64, IoError>,
 ) -> exn::Result<Option<(u64, String)>, IoError> {
-    let mut hinted = Vec::new();
-    if let Some(hint) = hint.map(str::trim) {
-        if hint.contains(['/', '\\']) {
-            exn::bail!(IoError::data_corruption(format!(
-                "Iceberg metadata hint in {hint_path} must be a filename"
-            )));
-        }
-        if hint.ends_with(".metadata.json") {
-            hinted.push(hint.to_owned());
-        } else if let Ok(version) = hint.strip_prefix('v').unwrap_or(hint).parse::<u64>() {
-            hinted.push(format!("v{version}.metadata.json"));
-            hinted.push(format!("{version}.metadata.json"));
-        }
-    }
-    let mut candidates: Vec<_> = names
-        .filter_map(|name| {
-            let version = parse_metadata_filename_version(&name).or_else(|| {
-                hinted
-                    .contains(&name)
-                    .then(|| catalog_metadata_version(&name).unwrap_or(0))
-            })?;
-            Some((version, name))
-        })
-        .collect();
-    if candidates.is_empty() {
-        for name in hinted {
-            if exists(&name)? {
-                return Ok(Some((physical_metadata_version(&name).unwrap_or(0), name)));
-            }
-        }
-        return Ok(None);
-    }
-    let version = candidates.iter().map(|(v, _)| *v).max().unwrap();
-    candidates.retain(|(v, _)| *v == version);
-    for hint in hinted {
-        if candidates.iter().any(|(_, name)| *name == hint) {
-            return Ok(Some((version, hint)));
-        }
-    }
-    if candidates.len() == 1 {
-        return Ok(candidates.pop());
-    }
-
-    let mut latest = None;
-    for (_, name) in candidates {
-        let key = (timestamp(&name)?, name);
-        if latest.as_ref().is_none_or(|prev| prev < &key) {
-            latest = Some(key);
-        }
-    }
-    Ok(latest.map(|(_, name)| (version, name)))
+    goose_iceberg_spec::discovery::select_metadata_file::<SelectMetadataErr, _, _, _>(
+        names,
+        hint,
+        hint_path,
+        |name| exists(name).map_err(SelectMetadataErr::Io),
+        |name| timestamp(name).map_err(SelectMetadataErr::Io),
+    )
+    .map_err(SelectMetadataErr::into_io)
 }
 
 pub(crate) fn local_metadata_names(

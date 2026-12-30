@@ -23,10 +23,11 @@ use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
-use serde_json::Value;
 
 use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergFieldExt;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::local_iceberg_path;
 use crate::iceberg::metadata::resolve_iceberg_location;
@@ -42,26 +43,13 @@ use crate::table_source::TableSource;
 
 /// Iceberg stores column sizes under primitive field IDs, including list elements
 /// and map keys and values. An incomplete type cannot establish the set of leaves.
-fn collect_leaf_ids(id: i32, ty: &Value, ids: &mut HashSet<i32>) -> Option<()> {
-    let field_id = |v: &Value| i32::try_from(v.as_i64()?).ok();
-    if ty.is_string() {
-        ids.insert(id);
-    } else {
-        match ty.get("type")?.as_str()? {
-            "struct" => {
-                for field in ty.get("fields")?.as_array()? {
-                    collect_leaf_ids(field_id(&field["id"])?, &field["type"], ids)?;
-                }
-            }
-            "list" => collect_leaf_ids(field_id(&ty["element-id"])?, &ty["element"], ids)?,
-            "map" => {
-                collect_leaf_ids(field_id(&ty["key-id"])?, &ty["key"], ids)?;
-                collect_leaf_ids(field_id(&ty["value-id"])?, &ty["value"], ids)?;
-            }
-            _ => return None,
+fn collect_leaf_ids(field: &crate::iceberg::metadata::IcebergField, ids: &mut HashSet<i32>) {
+    field.any_field(|id, ty| {
+        if ty.as_primitive().is_some() {
+            ids.insert(id);
         }
-    }
-    Some(())
+        false
+    });
 }
 
 #[derive(Default)]
@@ -111,7 +99,7 @@ impl IcebergTableSource {
         let schema = self.snapshot_schema(snapshot_id)?;
         let mut ids = HashSet::new();
         for field in &schema.fields {
-            collect_leaf_ids(field.id, &field.field_type, &mut ids)?;
+            collect_leaf_ids(field, &mut ids);
         }
         Some(ids)
     }
@@ -391,12 +379,12 @@ impl IcebergTableSource {
         let multi_schema = self.all_schemas.len() > 1;
         for index in columns {
             let field = self.ice_fields.get(index)?;
-            if multi_schema && !field.field_type.is_string() {
+            if multi_schema && field.ty.as_primitive().is_none() {
                 if !nested_root_ids.contains(&field.id) {
                     nested_root_ids.push(field.id);
                 }
             } else {
-                collect_leaf_ids(field.id, &field.field_type, &mut base_ids)?;
+                collect_leaf_ids(field, &mut base_ids);
             }
         }
         let resident_eq_deletes = self.resident_eq_deletes(filters)?;
@@ -418,7 +406,7 @@ impl IcebergTableSource {
                 let ids = file_ids.get_or_insert_with(|| base_ids.clone());
                 for &root_id in &nested_root_ids {
                     if let Some(orig_field) = orig_schema.fields.iter().find(|f| f.id == root_id) {
-                        collect_leaf_ids(orig_field.id, &orig_field.field_type, ids)?;
+                        collect_leaf_ids(orig_field, ids);
                     }
                 }
             }

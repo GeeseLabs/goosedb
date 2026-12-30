@@ -84,6 +84,7 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::PartitionFieldExt;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::TrackedFile;
@@ -708,15 +709,7 @@ impl SnapshotFileIndex {
                 schema
                     .fields
                     .push(goose_ir::Field::new(name, goose_ir::DataType::Int64, true));
-                ice_fields.push(IcebergField {
-                    id,
-                    name: name.into(),
-                    required: false,
-                    field_type: serde_json::json!("long"),
-                    doc: None,
-                    initial_default: None,
-                    write_default: None,
-                });
+                ice_fields.push(IcebergField::new(id, name, "long", false));
             }
         }
         let mut scan = IcebergStageScan {
@@ -856,7 +849,7 @@ impl LoadedSnapshotEntries {
                 .fields
                 .iter()
                 .filter_map(|f| {
-                    let (_, _, ty) = f.resolve(&lookup.fields)?;
+                    let (_, _, ty) = f.resolve_field(&lookup.fields)?;
                     Some((&f.name, ty))
                 })
                 .collect::<Vec<_>>();

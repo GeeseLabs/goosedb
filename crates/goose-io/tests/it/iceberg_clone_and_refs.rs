@@ -946,14 +946,14 @@ fn remove_orphan_files_aborts_on_manifest_length_or_entry_count_mismatch() {
     let orig_mf_bytes = std::fs::read(&mf_path).unwrap();
 
     // 1. Entry count mismatch (valid manifest length, but manifest list claims more entries).
-    list[0].added_files_count += 5;
+    *list[0].added_files_count.as_mut().unwrap() += 5;
     goose_io::iceberg::manifest::write_manifest_list_with_meta(
         &ml_path,
         &list,
         3,
         snap.snapshot_id,
         snap.parent_snapshot_id,
-        snap.sequence_number,
+        snap.sequence_number.try_into().unwrap(),
     )
     .unwrap();
     let creds = StorageCredentials::default();

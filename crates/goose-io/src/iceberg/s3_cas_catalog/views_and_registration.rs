@@ -35,8 +35,8 @@ use crate::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::build_ident;
 use crate::iceberg::s3_cas_catalog::build_namespace;
-use crate::iceberg::s3_cas_catalog::errors::is_view_not_found;
-use crate::iceberg::s3_cas_catalog::errors::map_cas_error;
+use crate::iceberg::s3_cas_catalog::is_view_not_found;
+use crate::iceberg::s3_cas_catalog::map_cas_error;
 
 /// Parameters for [`S3CasCatalogAdapter::register_generic_table`].
 pub struct GenericTableRegistration<'a> {

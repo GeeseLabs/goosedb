@@ -388,7 +388,7 @@ impl IcebergTableSource {
                     column_sources.iter_mut().zip(&target_fields).enumerate()
                 {
                     if let evolution::FileColumnSource::Nested { root, leaves } = source
-                        && field.field_type.is_object()
+                        && field.ty.as_primitive().is_none()
                     {
                         let first = leaves.first().copied().ok_or_else(|| {
                             IoError::data_corruption("Iceberg nested root has no leaves")

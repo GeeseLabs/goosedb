@@ -249,55 +249,58 @@ fn nested_iceberg_and_parquet_sql_null_grouping_and_dml_roundtrip() {
                 id: 1,
                 name: "id".into(),
                 required: true,
-                field_type: serde_json::json!("long"),
+                ty: "long".into(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 2,
                 name: "s".into(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "struct",
                     "fields": [
                         {"id": 3, "name": "b", "required": false, "type": "int"},
                         {"id": 4, "name": "a", "required": false, "type": "string"}
                     ]
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 5,
                 name: "m".into(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "map",
                     "key-id": 6,
                     "key": "int",
                     "value-id": 7,
                     "value": "string",
                     "value-required": false
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 8,
                 name: "l".into(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "list",
                     "element-id": 9,
                     "element": "int",
                     "element-required": false
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
         ],
     };

@@ -38,11 +38,15 @@ use crate::iceberg::manifest::identity_stored_type;
 use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::write_manifest_file_to_bytes;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
+use crate::iceberg::metadata::IcebergBounds;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::PartitionFieldExt;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::snapshot_counter;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::transform_stored_value;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergCommitResult;
@@ -108,8 +112,8 @@ pub(crate) fn build_commit_summary(
     added_bytes: i64,
     totals: SnapshotTotals,
     custom_summary: &BTreeMap<String, String>,
-) -> exn::Result<HashMap<String, String>, IoError> {
-    let mut summary = HashMap::new();
+) -> exn::Result<goose_iceberg_spec::Summary, IoError> {
+    let mut summary = goose_iceberg_spec::Summary::new();
     summary.insert(
         "operation".to_string(),
         match mode {
@@ -161,7 +165,7 @@ pub(crate) fn apply_snapshot_to_metadata(
     snapshot: IcebergSnapshot,
     next_row_id: Option<i64>,
 ) {
-    metadata.last_sequence_number = snapshot.sequence_number;
+    metadata.last_sequence_number = snapshot.sequence_number as i64;
     metadata.last_updated_ms = snapshot.timestamp_ms;
     metadata.current_snapshot_id = Some(snapshot.snapshot_id);
     if let Some(next_id) = next_row_id {
@@ -220,7 +224,7 @@ pub(crate) fn validate_staged_partition_map_with_lookup(
     for pf in expected_part_fields {
         let raw = &partition_values[&pf.name];
         let sv = raw.as_ref().filter(|v| !v.is_null());
-        let resolved = pf.resolve(&partition_schema.fields);
+        let resolved = pf.resolve_field(&partition_schema.fields);
         let normalized = match (sv, &resolved) {
             (Some(value), Some((_, _, target))) => Some(
                 crate::iceberg::manifest::normalize_partition_value(value, target)?,
@@ -263,7 +267,7 @@ pub(crate) fn validate_staged_partition_map_with_lookup(
                 normalized.as_deref(),
                 stats.lower_bounds.get(&source_field.id),
                 stats.upper_bounds.get(&source_field.id),
-                crate::iceberg::metadata::iceberg_type_to_ir(&source_field.field_type),
+                crate::iceberg::metadata::typed_to_ir(&source_field.ty),
             ) {
                 let stored = source_field.stored_type();
                 if lo == hi {
@@ -435,12 +439,12 @@ pub(crate) fn build_snapshot_artifacts(
             sequence_number: state.next_seq,
             min_sequence_number,
             added_snapshot_id: state.next_snapshot_id,
-            added_files_count: added_files as i32,
-            existing_files_count: existing_files as i32,
-            deleted_files_count: 0,
+            added_files_count: Some(added_files as i32),
+            existing_files_count: Some(existing_files as i32),
+            deleted_files_count: Some(0),
             added_rows_count: Some(total_added_rows),
             existing_rows_count: Some(existing_rows),
-            deleted_rows_count: 0,
+            deleted_rows_count: Some(0),
             partitions: part_summaries,
             first_row_id: state.next_row_id_after(inherited_rows)?,
         });
@@ -485,13 +489,16 @@ pub(crate) fn build_snapshot_artifacts(
         IcebergSnapshot {
             snapshot_id: state.next_snapshot_id,
             parent_snapshot_id: state.parent_snapshot_id,
-            sequence_number: state.next_seq,
+            sequence_number: snapshot_counter(state.next_seq)?,
             timestamp_ms: state.now_ms,
             manifest_list: ml_uri,
             schema_id: Some(state.active_schema.schema_id),
             summary,
-            first_row_id: snapshot_first_row_id,
-            added_rows: is_v3.then_some(assigned_rows),
+            first_row_id: snapshot_first_row_id.map(snapshot_counter).transpose()?,
+            added_rows: is_v3
+                .then_some(assigned_rows)
+                .map(snapshot_counter)
+                .transpose()?,
         },
         new_next_row_id,
     );
@@ -527,7 +534,7 @@ pub fn compute_partition_summaries(
     };
     let mut summaries = Vec::with_capacity(ps.fields.len());
     for pf in &ps.fields {
-        let Some((source, transform, target)) = pf.resolve(&schema.fields) else {
+        let Some((source, transform, target)) = pf.resolve_field(&schema.fields) else {
             // An unknown result type cannot supply trustworthy bounds.
             return Ok(None);
         };

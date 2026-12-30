@@ -23,7 +23,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 
 use goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
 use goose_iceberg_spec::SUMMARY_IDEMPOTENCY_KEY;
@@ -87,7 +86,7 @@ impl PhysicalHealthWatermarks {
     }
 
     /// Writes all four canonical `goose.*` health watermarks into an Iceberg snapshot summary.
-    pub(crate) fn write_to_summary(&self, summary: &mut HashMap<String, String>) {
+    pub(crate) fn write_to_summary(&self, summary: &mut goose_iceberg_spec::Summary) {
         summary.insert(
             SUMMARY_SMALL_DATA_FILES.to_owned(),
             self.small_data_files.to_string(),

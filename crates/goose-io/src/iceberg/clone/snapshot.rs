@@ -36,6 +36,7 @@ use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_checked_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::metadata::snapshot_counter;
 use crate::iceberg::writer::allocate_snapshot_id;
 use crate::opendal_store::is_remote_uri;
 use crate::sink::new_run_id;
@@ -215,7 +216,7 @@ pub(crate) fn attach_cloned_snapshot(
     let base_seq = dst_meta
         .last_sequence_number
         .max(src_meta.last_sequence_number)
-        .max(src_snap.map_or(0, |s| s.sequence_number));
+        .max(src_snap.map_or(0, |s| s.sequence_number as i64));
     let dst_seq = base_seq
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg sequence number overflow"))?;
@@ -320,7 +321,7 @@ pub(crate) fn attach_cloned_snapshot(
         }
     }
 
-    let mut summary = HashMap::new();
+    let mut summary = goose_iceberg_spec::Summary::new();
     let op = if parent_snapshot_id.is_some() {
         "overwrite"
     } else {
@@ -360,13 +361,19 @@ pub(crate) fn attach_cloned_snapshot(
     dst_meta.snapshots.push(IcebergSnapshot {
         snapshot_id: dst_snap_id,
         parent_snapshot_id,
-        sequence_number: dst_seq,
+        sequence_number: snapshot_counter(dst_seq)?,
         timestamp_ms: now_ms,
         manifest_list: ml_uri,
         schema_id: Some(dst_meta.current_schema_id),
         summary,
-        first_row_id: is_v3.then_some(first_row_id_before.unwrap_or(0)),
-        added_rows: is_v3.then_some(assigned_rows.unwrap_or(0)),
+        first_row_id: is_v3
+            .then_some(first_row_id_before.unwrap_or(0))
+            .map(snapshot_counter)
+            .transpose()?,
+        added_rows: is_v3
+            .then_some(assigned_rows.unwrap_or(0))
+            .map(snapshot_counter)
+            .transpose()?,
     });
     let mut refs = dst_meta
         .extra

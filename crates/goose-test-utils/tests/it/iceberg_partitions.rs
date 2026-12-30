@@ -163,7 +163,9 @@ pub(super) fn check_transforms(root: &str, credentials: StorageCredentials) {
         (9, "truncate[2]", Binary(vec![0, 1]), Binary(vec![255, 0])),
     ];
     assert_eq!(
-        metadata.current_schema().unwrap().fields[5].primitive_type(),
+        metadata.current_schema().unwrap().fields[5]
+            .ty
+            .as_primitive(),
         Some("time")
     );
     assert_eq!(spec.fields.len(), expected.len());
@@ -318,7 +320,7 @@ fn check_pruning(ctx: &mut SessionContext, root: &str, credentials: &StorageCred
         2,
         snapshot.snapshot_id,
         snapshot.parent_snapshot_id,
-        snapshot.sequence_number,
+        snapshot.sequence_number.try_into().unwrap(),
     )
     .unwrap();
     let list_path = format!("{location}/metadata/no-stats-list.avro");
@@ -440,7 +442,7 @@ fn schema_only_create_keeps_not_null_from_either_declaration() {
         assert_eq!(schema.fields.len(), 1);
         let field = &schema.fields[0];
         assert_eq!(field.name, "clock");
-        assert_eq!(field.primitive_type(), Some("time"));
+        assert_eq!(field.ty.as_primitive(), Some("time"));
         assert!(field.required, "{column}, {partition}");
     }
 }
@@ -476,7 +478,7 @@ fn inferred_ctas_enforces_not_null_partition_before_publishing() {
     let metadata = IcebergTableMetadata::load_from_table_dir(&table).unwrap();
     let field = &metadata.current_schema().unwrap().fields[0];
     assert!(field.required);
-    assert_eq!(field.primitive_type(), Some("time"));
+    assert_eq!(field.ty.as_primitive(), Some("time"));
     assert_eq!(rows(&mut ctx, "SELECT clock FROM clocks"), [vec![Int64(1)]]);
 }
 
@@ -502,7 +504,7 @@ fn inferred_ctas_enforces_partition_time_and_rejects_negative_values() {
     let table =
         IcebergTableMetadata::load_from_table_dir(&root.path().join("valid_clock")).unwrap();
     assert_eq!(
-        table.current_schema().unwrap().fields[0].primitive_type(),
+        table.current_schema().unwrap().fields[0].ty.as_primitive(),
         Some("time")
     );
     assert_eq!(
@@ -584,7 +586,7 @@ fn check_temporal_files(root: &str, credentials: &StorageCredentials) {
     .unwrap();
     let metadata = load_metadata(&location, credentials);
     let instant = &metadata.current_schema().unwrap().fields[1];
-    assert_eq!(instant.primitive_type(), Some("timestamp"));
+    assert_eq!(instant.ty.as_primitive(), Some("timestamp"));
     let src =
         IcebergTableSource::open_location("clocks", &location, None, credentials.clone()).unwrap();
     let files = src.try_data_files().unwrap();

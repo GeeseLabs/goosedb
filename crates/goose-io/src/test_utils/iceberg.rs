@@ -171,55 +171,58 @@ pub fn write_nested_iceberg_table_fixture(table_dir: &Path) -> exn::Result<(), I
                 id: 1,
                 name: "id".to_owned(),
                 required: false,
-                field_type: serde_json::json!("long"),
+                ty: "long".into(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 2,
                 name: "tags".to_owned(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "list",
                     "element-id": 3,
                     "element": "int",
                     "element-required": false,
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 4,
                 name: "profile".to_owned(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "struct",
                     "fields": [
                         {"id": 5, "name": "name", "required": false, "type": "string"},
                         {"id": 6, "name": "score", "required": false, "type": "int"},
                     ],
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 id: 7,
                 name: "attrs".to_owned(),
                 required: false,
-                field_type: serde_json::json!({
+                ty: serde_json::from_value(serde_json::json!({
                     "type": "map",
                     "key-id": 8,
                     "key": "string",
                     "value-id": 9,
                     "value": "int",
                     "value-required": false,
-                }),
+                }))
+                .unwrap(),
                 doc: None,
-                initial_default: None,
-                write_default: None,
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
         ],
         identifier_field_ids: Vec::new(),
@@ -263,12 +266,12 @@ pub fn write_nested_iceberg_table_fixture(table_dir: &Path) -> exn::Result<(), I
         sequence_number: 1,
         min_sequence_number: 1,
         added_snapshot_id: 1,
-        added_files_count: 1,
-        existing_files_count: 0,
-        deleted_files_count: 0,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
         added_rows_count: Some(2),
         existing_rows_count: Some(0),
-        deleted_rows_count: 0,
+        deleted_rows_count: Some(0),
         partitions: Some(Vec::new()),
         first_row_id: None,
     };
@@ -504,9 +507,8 @@ pub mod reader {
         fn data_manifest_indices_ref(&self) -> &[usize];
         fn delete_manifest_indices_ref(&self) -> &[usize];
         fn delete_manifest_indices_mut(&mut self) -> &mut Vec<usize>;
-        fn active_snapshot_summary_ref(&self) -> &std::collections::HashMap<String, String>;
-        fn active_snapshot_summary_mut(&mut self)
-        -> &mut std::collections::HashMap<String, String>;
+        fn active_snapshot_summary_ref(&self) -> &goose_iceberg_spec::Summary;
+        fn active_snapshot_summary_mut(&mut self) -> &mut goose_iceberg_spec::Summary;
         fn all_data_files_ref(
             &self,
         ) -> &parking_lot::RwLock<Option<Vec<crate::iceberg::manifest::DataFileEntry>>>;
@@ -606,12 +608,10 @@ pub mod reader {
         fn delete_manifest_indices_mut(&mut self) -> &mut Vec<usize> {
             &mut self.delete_manifest_indices
         }
-        fn active_snapshot_summary_ref(&self) -> &std::collections::HashMap<String, String> {
+        fn active_snapshot_summary_ref(&self) -> &goose_iceberg_spec::Summary {
             &self.active_snapshot_summary
         }
-        fn active_snapshot_summary_mut(
-            &mut self,
-        ) -> &mut std::collections::HashMap<String, String> {
+        fn active_snapshot_summary_mut(&mut self) -> &mut goose_iceberg_spec::Summary {
             &mut self.active_snapshot_summary
         }
         fn all_data_files_ref(

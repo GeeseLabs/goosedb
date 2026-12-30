@@ -106,7 +106,10 @@ pub fn iceberg_v3(smoke: Smoke) {
     assert_eq!(meta.next_row_id, Some(ROWS as i64));
     let snapshot = meta.resolve_snapshot(None).unwrap().unwrap();
     assert_eq!(snapshot.first_row_id, Some(0));
-    assert_eq!(snapshot.added_rows, meta.next_row_id);
+    assert_eq!(
+        snapshot.added_rows,
+        meta.next_row_id.map(|n| u64::try_from(n).unwrap())
+    );
 
     let read = |uri: &str| fs::read(resolve_iceberg_path(&table, uri)).unwrap();
     let list = exercise(smoke.derive(1), read(&snapshot.manifest_list), |bytes| {

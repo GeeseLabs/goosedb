@@ -433,7 +433,11 @@ impl<'a> Client<'a> {
             sequence = snapshot.sequence_number;
         }
         assert_eq!(table.metadata.current_snapshot_id, parent, "seed {seed}");
-        assert_eq!(table.metadata.last_sequence_number, sequence, "seed {seed}");
+        assert_eq!(
+            table.metadata.last_sequence_number,
+            i64::try_from(sequence).unwrap(),
+            "seed {seed}"
+        );
         for (_, outcome) in batches {
             if let Ok(id) = outcome {
                 assert!(

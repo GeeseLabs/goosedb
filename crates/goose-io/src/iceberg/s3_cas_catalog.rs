@@ -15,7 +15,6 @@
 //! Iceberg catalog pointers on local filesystems and S3, shared through `S3CasCatalog`.
 
 mod commit;
-mod errors;
 mod generic;
 mod local;
 mod store;
@@ -29,15 +28,13 @@ use std::sync::Arc;
 pub(crate) use commit::S3CasCommit;
 pub(crate) use commit::goose_metadata;
 pub(crate) use commit::pinned_write_metadata;
-pub(crate) use errors::ensure_commit_unknown;
-pub(crate) use errors::io_to_anyhow;
-use errors::is_catalog_error;
-use errors::is_namespace_already_exists;
-use errors::map_cas_error;
 pub use generic::CAS_MANAGED_LOCATION_PROPERTY;
 pub(crate) use generic::pointer_has_managed_location;
 use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::CatalogError;
 pub use goose_iceberg_catalog::CatalogMeta;
+use goose_iceberg_catalog::CatalogStoreError;
+use goose_iceberg_catalog::CatalogStoreErrorKind;
 pub use goose_iceberg_catalog::CatalogTableEntry;
 pub use goose_iceberg_catalog::CatalogTablePointer;
 pub use goose_iceberg_catalog::GenericColumnSpec;
@@ -45,6 +42,7 @@ pub use goose_iceberg_catalog::GenericTablePointer;
 pub use goose_iceberg_catalog::GenericTablePropertiesUpdate;
 pub use goose_iceberg_catalog::LoadedGenericTable;
 use goose_iceberg_catalog::S3CasCatalog;
+use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::s3_cas::LoadedNamespace;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::NamespacePropertiesUpdate;
@@ -57,7 +55,6 @@ use store::PointerWriteTracker;
 pub use store::WINDOWS_FS_RETRY_DELAYS_MS;
 #[cfg(feature = "test-utils")]
 pub use store::is_transient_windows_fs_error;
-use store::json_str;
 #[cfg(feature = "test-utils")]
 pub use store::retry_windows_transient_op;
 pub use views_and_registration::GenericTableRegistration;
@@ -125,18 +122,9 @@ impl S3CasCatalogAdapter {
 
     pub(crate) fn with_cas_err<T>(
         &self,
-        f: impl FnOnce(&S3CasCatalog) -> anyhow::Result<T>,
+        f: impl FnOnce(&S3CasCatalog) -> goose_iceberg_catalog::Result<T>,
     ) -> exn::Result<T, IoError> {
         f(&self.inner).map_err(map_cas_error)
-    }
-
-    pub(crate) fn with_table_err<T>(
-        &self,
-        ident: &TableIdent,
-        is_load: bool,
-        f: impl FnOnce(&S3CasCatalog) -> anyhow::Result<T>,
-    ) -> exn::Result<T, IoError> {
-        f(&self.inner).map_err(|err| self.map_table_error(ident, err, is_load))
     }
 
     pub fn open(warehouse: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
@@ -425,70 +413,6 @@ impl S3CasCatalogAdapter {
         Ok(strip_uuid_v4_suffix(relative).to_owned())
     }
 
-    fn table_metadata_location(&self, ident: &TableIdent) -> Option<String> {
-        let relative = self.encoded_table_relative_path(ident).ok()?;
-        let pointer_path = format!("{}/_catalog/tables/{relative}.json", self.warehouse);
-        let obj = self.inner.store().get_with_etag(&pointer_path).ok()??;
-        json_str(&obj.bytes, "metadata_location")
-    }
-
-    pub(crate) fn map_table_error(
-        &self,
-        ident: &TableIdent,
-        err: anyhow::Error,
-        is_load: bool,
-    ) -> exn::Exn<IoError> {
-        if is_catalog_error(&err) {
-            return map_cas_error(err);
-        }
-        let mut io_not_found = false;
-        let mut has_other_io = false;
-        let mut has_json_err = false;
-        for cause in err.chain() {
-            if cause.is::<serde_json::Error>() {
-                has_json_err = true;
-            }
-            if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-                if io_err.kind() == std::io::ErrorKind::NotFound {
-                    io_not_found = true;
-                } else {
-                    has_other_io = true;
-                }
-            }
-        }
-        if has_other_io || (!is_load && !has_json_err) {
-            return map_cas_error(err);
-        }
-        if let Some(meta_loc) = self.table_metadata_location(ident) {
-            let detail = format!("{err:#}");
-            let label = crate::redact_uri(&meta_loc);
-            let local_path = crate::local_path_from_location(&meta_loc)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let already_has_path = detail.contains(&meta_loc)
-                || detail.contains(&label)
-                || local_path.as_deref().is_some_and(|p| {
-                    // File URIs use forward slashes, but the local store reports
-                    // the canonical Windows path with native separators.
-                    detail.contains(p) || (cfg!(windows) && detail.contains(&p.replace('/', "\\")))
-                });
-            let prefix = if has_json_err {
-                "Failed to parse Iceberg TableMetadata"
-            } else if io_not_found {
-                "Missing Iceberg TableMetadata"
-            } else {
-                "Failed to load Iceberg TableMetadata"
-            };
-            let msg = if already_has_path {
-                format!("{prefix}: {detail}")
-            } else {
-                format!("{prefix} {label}: {detail}")
-            };
-            return IoError::data_corruption(msg).into();
-        }
-        map_cas_error(err)
-    }
-
     pub(crate) fn check_not_catalog_metadata(
         &self,
         location: &StorageLocation,
@@ -585,7 +509,135 @@ pub(crate) fn build_ident(namespace: &[String], name: &str) -> exn::Result<Table
     TableIdent::new(ns, name).map_err(map_cas_error)
 }
 
+const fn error_code_to_store_kind(code: ErrorCode) -> CatalogStoreErrorKind {
+    match code {
+        ErrorCode::InvalidSql
+        | ErrorCode::AmbiguousColumn
+        | ErrorCode::TypeMismatch
+        | ErrorCode::Overflow
+        | ErrorCode::DivisionByZero
+        | ErrorCode::InvalidRequest => CatalogStoreErrorKind::InvalidInput,
+        ErrorCode::TableNotFound => CatalogStoreErrorKind::NotFound,
+        ErrorCode::AuthRequired => CatalogStoreErrorKind::AuthRequired,
+        ErrorCode::AccessDenied => CatalogStoreErrorKind::AccessDenied,
+        ErrorCode::CasConflict | ErrorCode::Conflict => CatalogStoreErrorKind::Conflict,
+        ErrorCode::Expired => CatalogStoreErrorKind::Expired,
+        ErrorCode::QuotaExceeded => CatalogStoreErrorKind::QuotaExceeded,
+        ErrorCode::Timeout => CatalogStoreErrorKind::Timeout,
+        ErrorCode::Cancelled => CatalogStoreErrorKind::Cancelled,
+        ErrorCode::MemoryLimitExceeded => CatalogStoreErrorKind::MemoryLimitExceeded,
+        ErrorCode::Transport => CatalogStoreErrorKind::Transport,
+        ErrorCode::DataCorruption => CatalogStoreErrorKind::DataCorruption,
+        ErrorCode::CommitUnknown => CatalogStoreErrorKind::CommitUnknown,
+        _ => CatalogStoreErrorKind::Internal,
+    }
+}
+
+pub(crate) const fn store_kind_to_error_code(kind: CatalogStoreErrorKind) -> ErrorCode {
+    match kind {
+        CatalogStoreErrorKind::InvalidInput => ErrorCode::InvalidSql,
+        CatalogStoreErrorKind::NotFound => ErrorCode::TableNotFound,
+        CatalogStoreErrorKind::AuthRequired => ErrorCode::AuthRequired,
+        CatalogStoreErrorKind::AccessDenied => ErrorCode::AccessDenied,
+        CatalogStoreErrorKind::Conflict => ErrorCode::CasConflict,
+        CatalogStoreErrorKind::Expired => ErrorCode::Expired,
+        CatalogStoreErrorKind::QuotaExceeded => ErrorCode::QuotaExceeded,
+        CatalogStoreErrorKind::Timeout => ErrorCode::Timeout,
+        CatalogStoreErrorKind::Cancelled => ErrorCode::Cancelled,
+        CatalogStoreErrorKind::MemoryLimitExceeded => ErrorCode::MemoryLimitExceeded,
+        CatalogStoreErrorKind::Transport => ErrorCode::Transport,
+        CatalogStoreErrorKind::DataCorruption => ErrorCode::DataCorruption,
+        CatalogStoreErrorKind::CommitUnknown => ErrorCode::CommitUnknown,
+        CatalogStoreErrorKind::Internal => ErrorCode::Internal,
+    }
+}
+
+pub(crate) fn io_to_store_err(err: exn::Exn<IoError>) -> CatalogStoreError {
+    CatalogStoreError::with_code(
+        error_code_to_store_kind(err.code),
+        u32::from(err.code.as_u8()),
+        err.message.clone(),
+    )
+}
+
+pub(crate) fn is_namespace_already_exists(err: &CatalogStoreError) -> bool {
+    matches!(
+        err.as_s3_cas_error(),
+        Some(S3CasError::NamespaceAlreadyExists(_))
+    )
+}
+
+pub(crate) fn is_table_not_found(err: &CatalogStoreError) -> bool {
+    matches!(err.as_s3_cas_error(), Some(S3CasError::TableNotFound(_)))
+}
+
+pub(crate) fn is_view_not_found(err: &CatalogStoreError) -> bool {
+    matches!(err.as_catalog_error(), Some(CatalogError::NotFound(_)))
+}
+
+/// Ensures an unresolved commit failure is surfaced as non-retryable [`ErrorCode::CommitUnknown`]
+/// while preserving the original error frame as its cause.
+pub(crate) fn ensure_commit_unknown(error: exn::Exn<IoError>) -> exn::Exn<IoError> {
+    if error.code == ErrorCode::CommitUnknown {
+        return error;
+    }
+    let detail = error.message.clone();
+    error.raise(IoError::commit_unknown(format!(
+        "Commit outcome unknown: {detail}"
+    )))
+}
+
+fn format_metadata_corruption(prefix: &str, meta_loc: &str, detail: &str) -> IoError {
+    let label = crate::redact_uri(meta_loc);
+    let local_path = crate::local_path_from_location(meta_loc)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let already_has_path = detail.contains(meta_loc)
+        || detail.contains(&label)
+        || local_path.as_deref().is_some_and(|p| {
+            // File URIs use forward slashes, but the local store reports
+            // the canonical Windows path with native separators.
+            detail.contains(p) || (cfg!(windows) && detail.contains(&p.replace('/', "\\")))
+        });
+    let msg = if already_has_path {
+        format!("{prefix}: {detail}")
+    } else {
+        format!("{prefix} {label}: {detail}")
+    };
+    IoError::data_corruption(msg)
+}
+
+pub(crate) fn map_cas_error(err: CatalogStoreError) -> exn::Exn<IoError> {
+    if err.is_uncertain() {
+        return IoError::commit_unknown(err.to_string()).into();
+    }
+    if let Some(catalog) = err.as_catalog_error() {
+        return crate::iceberg::ownership::catalog_error(catalog).into();
+    }
+    match err.as_s3_cas_error() {
+        Some(S3CasError::MissingMetadata {
+            metadata_location,
+            detail,
+            ..
+        }) => {
+            format_metadata_corruption("Missing Iceberg TableMetadata", metadata_location, detail)
+                .into()
+        }
+        Some(S3CasError::InvalidMetadata { path, detail }) => {
+            format_metadata_corruption("Failed to parse Iceberg TableMetadata", path, detail).into()
+        }
+        _ => {
+            let code = err
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .and_then(ErrorCode::from_u8)
+                .unwrap_or_else(|| store_kind_to_error_code(err.kind()));
+            IoError::new(code, err.to_string()).into()
+        }
+    }
+}
+
 #[cfg(feature = "test-utils")]
-pub fn map_cas_error_for_test(err: anyhow::Error) -> exn::Exn<IoError> {
+pub fn map_cas_error_for_test(err: CatalogStoreError) -> exn::Exn<IoError> {
     map_cas_error(err)
 }

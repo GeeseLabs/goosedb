@@ -3772,9 +3772,9 @@ mod iceberg_tables {
             id,
             name: name.into(),
             required,
-            field_type: serde_json::json!(ty),
-            initial_default: None,
-            write_default: None,
+            ty: ty.into(),
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         }
     }
 
@@ -4026,12 +4026,12 @@ mod iceberg_tables {
                 sequence_number: seq,
                 min_sequence_number: min_seq,
                 added_snapshot_id: snapshot_id,
-                added_files_count: entries.len() as i32,
-                existing_files_count: 0,
-                deleted_files_count: 0,
+                added_files_count: Some(entries.len() as i32),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
                 added_rows_count: Some(rows),
                 existing_rows_count: Some(0),
-                deleted_rows_count: 0,
+                deleted_rows_count: Some(0),
                 partitions: Some(summaries),
                 first_row_id: None,
             }
@@ -4060,11 +4060,14 @@ mod iceberg_tables {
             IcebergSnapshot {
                 snapshot_id,
                 parent_snapshot_id: parent,
-                sequence_number,
+                sequence_number: sequence_number.try_into().unwrap(),
                 timestamp_ms: 1_700_000_000_000 + snapshot_id,
                 manifest_list: uri,
                 schema_id: Some(schema_id),
-                summary: HashMap::from([("operation".to_string(), "overwrite".to_string())]),
+                summary: std::collections::BTreeMap::from([(
+                    "operation".to_string(),
+                    "overwrite".to_string(),
+                )]),
                 first_row_id: None,
                 added_rows: None,
             }
@@ -4083,7 +4086,7 @@ mod iceberg_tables {
                 location: self.uri.clone(),
                 last_sequence_number: snapshots
                     .iter()
-                    .map(|s| s.sequence_number)
+                    .map(|s| i64::try_from(s.sequence_number).unwrap())
                     .max()
                     .unwrap_or(0),
                 last_updated_ms: 1_700_000_000_000,
@@ -5073,11 +5076,12 @@ mod iceberg_tables {
             id: 1,
             name: "payload".into(),
             required: true,
-            field_type: serde_json::json!({
+            ty: serde_json::from_value(serde_json::json!({
                 "type": "struct", "fields": [ice_field(2, "n", true, "long")]
-            }),
-            initial_default: None,
-            write_default: None,
+            }))
+            .unwrap(),
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         };
         let nested = ice_schema(0, vec![clock.clone(), payload]);
         let layout = spec(0, &[(3, 1000, "clock_bucket", "bucket[8]")]);
@@ -5446,7 +5450,7 @@ mod iceberg_tables {
             .unwrap()
             .fields
             .iter()
-            .map(|f| f.field_type.as_str().unwrap().to_string())
+            .map(|f| f.ty.as_str().to_string())
             .collect();
         assert_eq!(types, ["long", "decimal(10, 2)", "timestamptz", "string"]);
     }

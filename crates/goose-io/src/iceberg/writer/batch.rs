@@ -39,6 +39,7 @@ use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::snapshot_counter;
 use crate::iceberg::partition::transform_value;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergTableWriter;
@@ -295,12 +296,12 @@ impl IcebergTableWriter {
                 sequence_number: 1,
                 min_sequence_number: 1,
                 added_snapshot_id: snapshot_id,
-                added_files_count: entries.len() as i32,
-                existing_files_count: 0,
-                deleted_files_count: 0,
+                added_files_count: Some(entries.len() as i32),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
                 added_rows_count: Some(entries.iter().map(|e| e.data_file.record_count).sum()),
                 existing_rows_count: Some(0),
-                deleted_rows_count: 0,
+                deleted_rows_count: Some(0),
                 partitions: part_summaries,
                 first_row_id: (is_v3 && content == 0).then_some(0),
             });
@@ -364,7 +365,10 @@ impl IcebergTableWriter {
                 schema_id: Some(0),
                 summary,
                 first_row_id: is_v3.then_some(0),
-                added_rows: is_v3.then_some(total_rows),
+                added_rows: is_v3
+                    .then_some(total_rows)
+                    .map(snapshot_counter)
+                    .transpose()?,
             },
             is_v3.then_some(total_rows),
         );

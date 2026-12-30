@@ -118,7 +118,7 @@ pub fn build_s3_iceberg_v3(
         3,
         snap.snapshot_id,
         snap.parent_snapshot_id,
-        snap.sequence_number,
+        snap.sequence_number.try_into().unwrap(),
     )
     .unwrap();
 

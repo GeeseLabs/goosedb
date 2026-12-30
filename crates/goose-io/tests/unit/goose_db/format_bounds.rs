@@ -25,7 +25,7 @@ fn staged_goose_time_requires_complete_bounds_within_one_day() {
     let schema = Schema::new(vec![Field::new("clock", DataType::Int64, true)]);
     let long = iceberg_schema_for_write(&schema, &[1]).unwrap();
     let mut time = long.clone();
-    time.fields[0].field_type = "time".into();
+    time.fields[0].ty = "time".into();
     let stage = |name: &str, values| {
         let path = dir.path().join(name);
         write_single(&path, &schema, &[batch(&schema, &[values])]);

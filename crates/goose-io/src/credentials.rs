@@ -74,7 +74,7 @@ impl std::ops::Deref for CredentialProperties {
         &self.0
     }
 }
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ScopedGrant {
     pub prefix: String,
     pub config: CredentialProperties,

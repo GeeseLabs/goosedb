@@ -73,7 +73,7 @@ impl ArrowScanCache {
             let source = self.iceberg_fields.get(root)?;
             let mut field = source.logical.clone();
             let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            variant_evolution::project_struct(&mut field.field_type, &paths);
+            variant_evolution::project_struct(&mut field.ty, &paths);
             cache
                 .select_iceberg_children(
                     meta,

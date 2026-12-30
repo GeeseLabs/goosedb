@@ -16,6 +16,15 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use goose_iceberg_spec::Field as IcebergField;
+use goose_iceberg_spec::IcebergType;
+pub use goose_iceberg_spec::PartitionField;
+pub use goose_iceberg_spec::PartitionSpec;
+pub use goose_iceberg_spec::Schema as IcebergSchema;
+pub use goose_iceberg_spec::Snapshot as IcebergSnapshot;
+pub use goose_iceberg_spec::SnapshotRefKind as IcebergRefKind;
+pub use goose_iceberg_spec::SnapshotSelector as IcebergSnapshotSelector;
+pub(crate) use goose_iceberg_spec::legacy_partition_fields;
 use goose_ir::DataType;
 use goose_ir::PartitionConfig;
 use goose_ir::PartitionTransform;
@@ -28,23 +37,9 @@ use serde_json::Value;
 
 use crate::IoError;
 pub use crate::child_uri;
+pub use crate::iceberg::stored_type::IcebergBounds;
+use crate::iceberg::stored_type::StoredFieldExt;
 use crate::iceberg::stored_type::StoredType;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct IcebergField {
-    pub id: i32,
-    pub name: String,
-    pub required: bool,
-    #[serde(rename = "type")]
-    pub field_type: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_default: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_default: Option<serde_json::Value>,
-}
 
 pub(crate) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, IcebergTemporalType> {
     fields
@@ -55,7 +50,7 @@ pub(crate) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, Iceb
 
 /// Nested fields read as Variant, whose primitive encoding cannot retain their field IDs.
 pub(crate) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
-    if let Some(field) = fields.iter().find(|f| f.primitive_type().is_none()) {
+    if let Some(field) = fields.iter().find(|f| f.ty.as_primitive().is_none()) {
         exn::bail!(IoError::invalid_sql(format!(
             "Cannot write nested Iceberg column '{}' as Variant",
             field.name
@@ -69,7 +64,7 @@ pub(crate) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(
     if let Some(field) = fields.iter().find(|field| {
         field.any_field(|_, ty| {
             matches!(
-                ty.as_str().and_then(StoredType::parse),
+                ty.as_primitive().and_then(StoredType::parse),
                 Some(StoredType::TimestampNanos { .. })
             )
         })
@@ -83,87 +78,58 @@ pub(crate) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(
     Ok(())
 }
 
-impl IcebergField {
-    /// Visit only schema nodes, excluding names, documentation and default values.
-    pub(crate) fn any_field(&self, predicate: impl Fn(Option<i32>, &Value) -> bool) -> bool {
+pub trait IcebergFieldExt {
+    fn any_field(&self, predicate: impl FnMut(i32, &IcebergType) -> bool) -> bool;
+    fn temporal_type(&self) -> Option<IcebergTemporalType>;
+    fn scalar_default(&self, value: &Value) -> exn::Result<ScalarValue, IoError>;
+}
+
+impl IcebergFieldExt for IcebergField {
+    fn any_field(&self, mut predicate: impl FnMut(i32, &IcebergType) -> bool) -> bool {
         fn visit(
-            id: Option<i32>,
-            ty: &Value,
-            predicate: &impl Fn(Option<i32>, &Value) -> bool,
+            id: i32,
+            ty: &IcebergType,
+            predicate: &mut impl FnMut(i32, &IcebergType) -> bool,
         ) -> bool {
-            if predicate(id, ty) {
-                return true;
-            }
-            let child = |node: &Value, id: &str, kind: &str| {
-                let id = node[id].as_i64().and_then(|v| i32::try_from(v).ok());
-                visit(id, &node[kind], predicate)
-            };
-            match ty.get("type").and_then(Value::as_str) {
-                Some("struct") => ty["fields"]
-                    .as_array()
-                    .is_some_and(|fields| fields.iter().any(|f| child(f, "id", "type"))),
-                Some("list") => child(ty, "element-id", "element"),
-                Some("map") => child(ty, "key-id", "key") || child(ty, "value-id", "value"),
-                _ => false,
-            }
+            predicate(id, ty)
+                || match ty {
+                    IcebergType::Primitive(_) => false,
+                    IcebergType::Struct { fields } => {
+                        fields.iter().any(|f| visit(f.id, &f.ty, predicate))
+                    }
+                    IcebergType::List {
+                        element_id,
+                        element,
+                        ..
+                    } => visit(*element_id, element, predicate),
+                    IcebergType::Map {
+                        key_id,
+                        key,
+                        value_id,
+                        value,
+                        ..
+                    } => visit(*key_id, key, predicate) || visit(*value_id, value, predicate),
+                }
         }
-        visit(Some(self.id), &self.field_type, &predicate)
+        visit(self.id, &self.ty, &mut predicate)
     }
-
-    pub fn primitive_type(&self) -> Option<&str> {
-        self.field_type.as_str()
+    fn temporal_type(&self) -> Option<IcebergTemporalType> {
+        IcebergTemporalType::parse(self.ty.as_primitive()?)
     }
-
-    pub(crate) fn temporal_type(&self) -> Option<IcebergTemporalType> {
-        IcebergTemporalType::parse(self.primitive_type()?)
-    }
-
-    /// Decode an initial or write default before losing the distinction between time, stored
-    /// primitive types, and Iceberg Appendix D nested (`struct`/`list`/`map`) schemas.
-    pub fn parse_default(&self, value: &serde_json::Value) -> exn::Result<ScalarValue, IoError> {
-        parse_iceberg_typed_default(&self.field_type, value)
+    fn scalar_default(&self, value: &Value) -> exn::Result<ScalarValue, IoError> {
+        parse_iceberg_typed_default(&self.ty, value)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct IcebergSchema {
-    #[serde(rename = "type", default = "default_struct_type")]
-    pub schema_type: String,
-    pub schema_id: i32,
-    pub fields: Vec<IcebergField>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub identifier_field_ids: Vec<i32>,
+pub(crate) trait PartitionFieldExt {
+    fn resolve_field<'a>(
+        &self,
+        sources: &'a [IcebergField],
+    ) -> Option<(&'a IcebergField, PartitionTransform, DataType)>;
 }
 
-fn default_struct_type() -> String {
-    "struct".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct PartitionField {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_id: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_ids: Option<Vec<i32>>,
-    pub field_id: i32,
-    pub name: String,
-    pub transform: String,
-}
-
-impl PartitionField {
-    /// Only single-source transforms can be projected onto a source column.
-    pub(crate) fn single_source_id(&self) -> Option<i32> {
-        self.source_id.filter(|_| self.source_ids.is_none())
-    }
-
-    pub(crate) fn source<'a>(&self, sources: &'a [IcebergField]) -> Option<&'a IcebergField> {
-        let id = self.single_source_id()?;
-        sources.iter().find(|field| field.id == id)
-    }
-
-    pub(crate) fn resolve<'a>(
+impl PartitionFieldExt for PartitionField {
+    fn resolve_field<'a>(
         &self,
         sources: &'a [IcebergField],
     ) -> Option<(&'a IcebergField, PartitionTransform, DataType)> {
@@ -179,48 +145,23 @@ impl PartitionField {
         if lossy || !source.supports_transform(transform) {
             return None;
         }
-        let result = transform
-            .result_type(&iceberg_type_to_ir(&source.field_type).ok()?)
-            .ok()?;
+        let result = transform.result_type(&typed_to_ir(&source.ty).ok()?).ok()?;
         Some((source, transform, result))
     }
 }
 
-/// V1 assigns partition field IDs by position, starting at 1000. Both table
-/// metadata and manifest headers may omit these IDs.
-fn fill_legacy_partition_field_ids(fields: &mut serde_json::Value) {
-    if let Some(items) = fields.as_array_mut() {
-        for (index, item) in items.iter_mut().enumerate() {
-            if let Some(field) = item.as_object_mut() {
-                field
-                    .entry("field-id")
-                    .or_insert_with(|| (1000 + index).into());
-            }
-        }
-    }
+pub(crate) trait PartitionSpecExt {
+    fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>>;
+    fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError>;
 }
 
-pub(crate) fn legacy_partition_fields(
-    mut fields: serde_json::Value,
-) -> serde_json::Result<Vec<PartitionField>> {
-    fill_legacy_partition_field_ids(&mut fields);
-    serde_json::from_value(fields)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct PartitionSpec {
-    pub spec_id: i32,
-    pub fields: Vec<PartitionField>,
-}
-
-impl PartitionSpec {
+impl PartitionSpecExt for PartitionSpec {
     /// An empty spec is writable. A spec with even one unknown field is read-only.
-    pub(crate) fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>> {
+    fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>> {
         self.fields
             .iter()
             .map(|field| {
-                let (source, transform, _) = field.resolve(sources)?;
+                let (source, transform, _) = field.resolve_field(sources)?;
                 Some(PartitionConfig {
                     source_col: source.name.clone(),
                     partition_field_name: field.name.clone(),
@@ -230,11 +171,11 @@ impl PartitionSpec {
             .collect()
     }
 
-    pub(crate) fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError> {
+    fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError> {
         if let Some(field) = self
             .fields
             .iter()
-            .find(|field| field.resolve(&schema.fields).is_none())
+            .find(|field| field.resolve_field(&schema.fields).is_none())
         {
             exn::bail!(IoError::invalid_sql(format!(
                 "Cannot write unsupported Iceberg partition spec {} (field '{}', transform '{}')",
@@ -245,26 +186,13 @@ impl PartitionSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct IcebergSnapshot {
-    pub snapshot_id: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_snapshot_id: Option<i64>,
-    #[serde(default)]
-    pub sequence_number: i64,
-    pub timestamp_ms: i64,
-    pub manifest_list: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_id: Option<i32>,
-    #[serde(default)]
-    pub summary: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_row_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub added_rows: Option<i64>,
+pub(crate) fn snapshot_counter(value: i64) -> exn::Result<u64, IoError> {
+    u64::try_from(value)
+        .map_err(|_| IoError::data_corruption("Negative Iceberg snapshot counter").into())
 }
 
+/// Mutable commit state. Retain unknown properties and schema history through edits,
+/// including v1 tables with no UUID, which cannot be bound as catalog write targets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct IcebergTableMetadata {
@@ -292,16 +220,6 @@ pub struct IcebergTableMetadata {
     /// Retain table-level metadata that this reader does not interpret.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct MappedFieldEntry {
-    #[serde(default)]
-    fields: Vec<MappedFieldEntry>,
-    field_id: Option<i32>,
-    #[serde(default)]
-    names: Vec<String>,
 }
 
 pub(crate) fn read_write_options(
@@ -475,33 +393,6 @@ pub(crate) fn validate_iceberg_write_options(
     }
 }
 
-/// Kind of named Apache Iceberg reference (`branch` or `tag`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IcebergRefKind {
-    Branch,
-    Tag,
-}
-
-impl IcebergRefKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Branch => "branch",
-            Self::Tag => "tag",
-        }
-    }
-}
-
-/// Selects which Iceberg snapshot to open for reading or cloning.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum IcebergSnapshotSelector {
-    #[default]
-    Current,
-    SnapshotId(i64),
-    TimestampMs(i64),
-    Branch(String),
-    Tag(String),
-}
-
 impl IcebergTableMetadata {
     /// A removed spec can hold the highest ID ever assigned to a partition field.
     pub(crate) fn last_partition_id(&self) -> exn::Result<i32, IoError> {
@@ -611,27 +502,98 @@ impl IcebergTableMetadata {
     }
 
     pub(crate) fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "kebab-case")]
-        struct MetadataHeader {
-            format_version: i32,
-            default_spec_id: Option<i32>,
-            partition_specs: Option<serde::de::IgnoredAny>,
-        }
+        // A plain Value would silently keep the last of two current snapshot IDs.
+        struct TableObject;
+        impl<'de> serde::de::Visitor<'de> for TableObject {
+            type Value = Value;
 
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an Iceberg metadata object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    fields.insert(key, map.next_value()?);
+                }
+                Ok(Value::Object(fields))
+            }
+        }
+        let mut decoder = serde_json::Deserializer::from_str(raw);
+        let json = serde::Deserializer::deserialize_map(&mut decoder, TableObject)
+            .and_then(|json| decoder.end().map(|()| json))
+            .map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Failed to parse Iceberg TableMetadata {}: {e}",
+                    crate::redact_uri(label)
+                ))
+            })?;
+        Self::from_json(json, label)
+    }
+
+    pub(crate) fn from_json(mut json: Value, label: &str) -> exn::Result<Self, IoError> {
         let label = crate::redact_uri(label);
-        let invalid = |e: serde_json::Error| {
+        let invalid = |e: &dyn std::fmt::Display| {
             IoError::data_corruption(format!(
                 "Failed to parse Iceberg TableMetadata {label}: {e}"
             ))
         };
-        let header: MetadataHeader = serde_json::from_str(raw).map_err(invalid)?;
-        let metadata: Self = if header.format_version == 1 {
-            Self::parse_v1(raw)
-        } else {
-            serde_json::from_str(raw)
+
+        if let Some(fields) = json
+            .get_mut("schema")
+            .and_then(|schema| schema.get_mut("fields"))
+            .and_then(Value::as_array_mut)
+        {
+            normalize_iceberg_fields_json(fields);
         }
-        .map_err(invalid)?;
+        if let Some(schemas) = json.get_mut("schemas").and_then(Value::as_array_mut) {
+            for schema in schemas {
+                if let Some(fields) = schema.get_mut("fields").and_then(Value::as_array_mut) {
+                    normalize_iceberg_fields_json(fields);
+                }
+            }
+        }
+
+        // Normalize the legacy schema and partition layout without upgrading the table,
+        // synthesizing a write identity, or renumbering v1 snapshots.
+        if json["format-version"] == 1 {
+            let uuid = json
+                .get("table-uuid")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            let snapshots = json.get_mut("snapshots").map(Value::take);
+            json = goose_iceberg_spec::normalize_v1_metadata_json(json).map_err(|e| invalid(&e))?;
+            json["format-version"] = 1.into();
+            json["table-uuid"] = uuid;
+            if let Some(snapshots) = snapshots {
+                json["snapshots"] = snapshots;
+            }
+        }
+        let has_default = json.get("default-spec-id").is_some();
+        let has_specs = json.get("partition-specs").is_some();
+        if let Some(snapshots) = json.get_mut("snapshots").and_then(Value::as_array_mut) {
+            for snapshot in snapshots.iter_mut().filter_map(Value::as_object_mut) {
+                snapshot.entry("sequence-number").or_insert(0.into());
+                snapshot
+                    .entry("summary")
+                    .or_insert_with(|| serde_json::json!({}));
+                for key in ["sequence-number", "first-row-id", "added-rows"] {
+                    if snapshot
+                        .get(key)
+                        .is_some_and(|v| !v.is_null() && v.as_i64().is_none())
+                    {
+                        return Err(invalid(&format!("Invalid Iceberg snapshot {key}")).into());
+                    }
+                }
+            }
+        }
+        let metadata: Self = serde_json::from_value(json).map_err(|e| invalid(&e))?;
         if !(1..=3).contains(&metadata.format_version) {
             return Err(exn::Exn::new(IoError::data_corruption(format!(
                 "Unsupported Iceberg format version {} in {label}",
@@ -639,13 +601,13 @@ impl IcebergTableMetadata {
             ))));
         }
         if metadata.format_version >= 2 {
-            if header.default_spec_id.is_none() {
+            if !has_default {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
                     "Iceberg v{} TableMetadata is missing required field 'default-spec-id' in {label}",
                     metadata.format_version
                 ))));
             }
-            if header.partition_specs.is_none() {
+            if !has_specs {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
                     "Iceberg v{} TableMetadata is missing required field 'partition-specs' in {label}",
                     metadata.format_version
@@ -659,43 +621,6 @@ impl IcebergTableMetadata {
             return Err(exn::Exn::new(IoError::data_corruption(format!(
                 "Invalid or missing Iceberg next-row-id in {label}"
             ))));
-        }
-        Ok(metadata)
-    }
-
-    fn parse_v1(raw: &str) -> serde_json::Result<Self> {
-        let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
-        // A v1 table without a UUID can be read but cannot supply a bound write target.
-        object.entry("table-uuid").or_insert_with(|| "".into());
-        if !object.contains_key("schemas")
-            && let Some(mut schema) = object.remove("schema")
-            && let Some(fields) = schema.as_object_mut()
-        {
-            let id = fields
-                .entry("schema-id")
-                .or_insert_with(|| 0.into())
-                .clone();
-            object.entry("current-schema-id").or_insert(id);
-            object.insert("schemas".into(), serde_json::Value::Array(vec![schema]));
-        }
-        if let Some(specs) = object
-            .get_mut("partition-specs")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for spec in specs {
-                if let Some(fields) = spec.as_object_mut().and_then(|s| s.get_mut("fields")) {
-                    fill_legacy_partition_field_ids(fields);
-                }
-            }
-        }
-        let mut metadata: Self = serde_json::from_value(serde_json::Value::Object(object))?;
-        if let Some(fields) = metadata.extra.remove("partition-spec")
-            && metadata.partition_specs.is_empty()
-        {
-            metadata.partition_specs.push(PartitionSpec {
-                spec_id: metadata.default_spec_id,
-                fields: legacy_partition_fields(fields)?,
-            });
         }
         Ok(metadata)
     }
@@ -980,26 +905,65 @@ impl IcebergTableMetadata {
         let Some(raw) = self.properties.get("schema.name-mapping.default") else {
             return Ok(None);
         };
-        let entries: Vec<MappedFieldEntry> = serde_json::from_str(raw).map_err(|e| {
-            IoError::data_corruption(format!("Invalid schema.name-mapping.default JSON: {e}"))
+        let parsed = goose_iceberg_spec::parse_name_mapping(raw).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("Conflicting Iceberg name mapping") {
+                IoError::cas_conflict(msg)
+            } else {
+                IoError::data_corruption(msg)
+            }
         })?;
-        let mut map = HashMap::new();
-        let mut pending: Vec<_> = entries.into_iter().map(|entry| (None, entry)).collect();
-        while let Some((parent, entry)) = pending.pop() {
-            if let Some(fid) = entry.field_id {
-                for name in entry.names {
-                    let key =
-                        parent.map_or_else(|| name.clone(), |id| child_mapping_key(id, &name));
-                    if map.insert(key, fid).is_some_and(|existing| existing != fid) {
-                        return Err(exn::Exn::new(IoError::cas_conflict(format!(
-                            "Conflicting Iceberg name mapping for {name}"
-                        ))));
+        Ok(Some(parsed.into_iter().collect()))
+    }
+}
+
+/// Fills omitted `element-required` (`list`) and `value-required` (`map`) flags with `false`
+/// before strongly typed `goose_iceberg_spec::IcebergType` deserialization.
+pub(crate) fn normalize_iceberg_fields_json(fields: &mut [Value]) {
+    let mut stack: Vec<&mut Value> = fields
+        .iter_mut()
+        .filter_map(|field| field.get_mut("type"))
+        .collect();
+    while let Some(ty) = stack.pop() {
+        let Some(obj) = ty.as_object_mut() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("struct") => {
+                if let Some(children) = obj.get_mut("fields").and_then(Value::as_array_mut) {
+                    stack.extend(
+                        children
+                            .iter_mut()
+                            .filter_map(|field| field.get_mut("type")),
+                    );
+                }
+            }
+            Some("list") => {
+                obj.entry("element-required").or_insert(Value::Bool(false));
+                if let Some(element) = obj.get_mut("element") {
+                    stack.push(element);
+                }
+            }
+            Some("map") => {
+                obj.entry("value-required").or_insert(Value::Bool(false));
+                let mut key_slot = None;
+                let mut val_slot = None;
+                for (k, v) in obj.iter_mut() {
+                    if k == "key" {
+                        key_slot = Some(v);
+                    } else if k == "value" {
+                        val_slot = Some(v);
                     }
                 }
-                pending.extend(entry.fields.into_iter().map(|field| (Some(fid), field)));
+                if let Some(k) = key_slot {
+                    stack.push(k);
+                }
+                if let Some(v) = val_slot {
+                    stack.push(v);
+                }
             }
+            _ => {}
         }
-        Ok(Some(map))
     }
 }
 
@@ -1027,3 +991,4 @@ pub use types::iceberg_type_to_ir;
 pub use types::ir_type_to_iceberg;
 pub use types::parse_iceberg_default_value;
 use types::parse_iceberg_typed_default;
+pub(crate) use types::typed_to_ir;

@@ -128,9 +128,9 @@ fn partition_avro_names_are_valid_and_distinct_even_when_escapes_collide() {
                 id: f.source_id.unwrap(),
                 name: format!("date_{}", f.source_id.unwrap()),
                 required: true,
-                field_type: "date".into(),
-                initial_default: None,
-                write_default: None,
+                ty: "date".into(),
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             })
             .collect(),
     };
@@ -265,9 +265,9 @@ fn a_manifest_list_without_counts_reports_them_as_unstated() {
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
     assert_eq!(entry.manifest_length, 128);
-    assert_eq!(entry.added_files_count, -1);
-    assert_eq!(entry.existing_files_count, -1);
-    assert_eq!(entry.deleted_files_count, -1);
+    assert_eq!(entry.added_files_count, None);
+    assert_eq!(entry.existing_files_count, None);
+    assert_eq!(entry.deleted_files_count, None);
     check_manifest_entry_count("snap-1.avro", entry, &[]).unwrap();
 }
 
@@ -319,12 +319,12 @@ mod manifest_length_tests {
             sequence_number: 0,
             min_sequence_number: 0,
             added_snapshot_id: 0,
-            added_files_count: 0,
-            existing_files_count: 0,
-            deleted_files_count: 0,
+            added_files_count: Some(0),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
             added_rows_count: Some(0),
             existing_rows_count: Some(0),
-            deleted_rows_count: 0,
+            deleted_rows_count: Some(0),
             partitions: None,
             first_row_id: None,
         }
@@ -336,9 +336,9 @@ mod manifest_length_tests {
         counts: (i32, i32, i32),
     ) -> exn::Result<Vec<ManifestEntry>, IoError> {
         let mut list_entry = entry(recorded as i64);
-        list_entry.added_files_count = counts.0;
-        list_entry.existing_files_count = counts.1;
-        list_entry.deleted_files_count = counts.2;
+        list_entry.added_files_count = Some(counts.0);
+        list_entry.existing_files_count = Some(counts.1);
+        list_entry.deleted_files_count = Some(counts.2);
         let store: Arc<dyn goose_io::ObjectStore> = Arc::new(FixedStore {
             bytes: bytes::Bytes::from(vec![0u8; stored]),
         });
@@ -364,7 +364,7 @@ mod manifest_length_tests {
     #[test]
     fn a_truncated_manifest_is_reported_against_the_recorded_counts() {
         let mut list_entry = entry(1024);
-        list_entry.added_files_count = 2;
+        list_entry.added_files_count = Some(2);
         let error = check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap_err();
         assert_eq!(
             error.code,
@@ -375,19 +375,19 @@ mod manifest_length_tests {
         assert!(
             error
                 .message
-                .contains("has 0 entries, but the manifest list records 2"),
+                .contains("has 0 entries, but manifest list records 2"),
             "{}",
             error.message
         );
-        list_entry.added_files_count = 0;
+        list_entry.added_files_count = Some(0);
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
-        list_entry.added_files_count = -1;
-        list_entry.existing_files_count = -1;
-        list_entry.deleted_files_count = -1;
+        list_entry.added_files_count = Some(-1);
+        list_entry.existing_files_count = Some(-1);
+        list_entry.deleted_files_count = Some(-1);
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
-        list_entry.added_files_count = 0;
-        list_entry.existing_files_count = 0;
-        list_entry.deleted_files_count = 0;
+        list_entry.added_files_count = Some(0);
+        list_entry.existing_files_count = Some(0);
+        list_entry.deleted_files_count = Some(0);
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
     }
 }
@@ -403,9 +403,9 @@ fn day_partition_writes_avro_date_logical_type() {
             id: 1,
             name: "ts".into(),
             required: false,
-            field_type: "timestamp".into(),
-            initial_default: None,
-            write_default: None,
+            ty: "timestamp".into(),
+            initial_default: serde_json::Value::Null,
+            write_default: serde_json::Value::Null,
         }],
     };
     let spec = PartitionSpec {
@@ -481,27 +481,27 @@ fn timestamp_nanos_encodes_as_avro_long_and_decodes_after_drop_column() {
                 id: 1,
                 name: "id".into(),
                 required: true,
-                field_type: "long".into(),
-                initial_default: None,
-                write_default: None,
+                ty: "long".into(),
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 doc: None,
                 id: 2,
                 name: "ts_ns".into(),
                 required: false,
-                field_type: "timestamp_ns".into(),
-                initial_default: None,
-                write_default: None,
+                ty: "timestamp_ns".into(),
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
             IcebergField {
                 doc: None,
                 id: 3,
                 name: "uid".into(),
                 required: false,
-                field_type: "uuid".into(),
-                initial_default: None,
-                write_default: None,
+                ty: "uuid".into(),
+                initial_default: serde_json::Value::Null,
+                write_default: serde_json::Value::Null,
             },
         ],
     };

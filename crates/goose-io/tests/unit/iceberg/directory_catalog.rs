@@ -560,8 +560,7 @@ fn truncated_catalog_metadata_error_includes_metadata_path() {
     let raw = std::fs::read(&meta_path).unwrap();
     assert!(raw.len() > 100);
 
-    // 1. Transition failure on commit_table must stay ErrorCode::Internal (not misclassified as
-    //    existing metadata corruption).
+    // 1. The catalog classifies an invalid proposed location as invalid input.
     let mut bad_next_json = committed.metadata.json().clone();
     bad_next_json["location"] = serde_json::json!("file:///wrong/location");
     let bad_next =
@@ -572,7 +571,7 @@ fn truncated_catalog_metadata_error_includes_metadata_path() {
         .unwrap_err();
     assert_eq!(
         commit_err.code,
-        goose_ir::ErrorCode::Internal,
+        goose_ir::ErrorCode::InvalidSql,
         "{commit_err}"
     );
 

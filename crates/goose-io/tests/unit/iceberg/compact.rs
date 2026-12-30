@@ -81,7 +81,7 @@ fn compaction_resolves_unrecorded_size_of_untouched_partition() {
         3,
         snapshot.snapshot_id,
         snapshot.parent_snapshot_id,
-        snapshot.sequence_number,
+        snapshot.sequence_number.try_into().unwrap(),
     )
     .unwrap();
 

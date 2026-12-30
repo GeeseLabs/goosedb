@@ -1054,7 +1054,8 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
         child.snapshot_id = base_snap.snapshot_id + 100;
         child.parent_snapshot_id = Some(base_snap.snapshot_id);
         child.sequence_number = base_snap.sequence_number + 1;
-        child.summary = HashMap::from([("operation".to_owned(), "replace".to_owned())]);
+        child.summary =
+            std::collections::BTreeMap::from([("operation".to_owned(), "replace".to_owned())]);
         match case {
             "delete_op" => {
                 child
@@ -1093,7 +1094,7 @@ fn logical_cas_expected_snapshot_allows_pure_replace_chains_and_rejects_mutation
             _ => unreachable!(),
         }
         meta.current_snapshot_id = Some(child.snapshot_id);
-        meta.last_sequence_number = child.sequence_number;
+        meta.last_sequence_number = child.sequence_number.try_into().unwrap();
         meta.snapshots.push(child);
         std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
 
