@@ -18,26 +18,15 @@ use goose_ir::SortExpr;
 use goose_vector::FlatVector;
 use goose_vector::StringView;
 
-use super::super::super::ordering::encode_f32_ord;
-use super::super::super::ordering::encode_f64_ord;
 use super::MAX_KEY_BYTES;
+use crate::primitives::key_pack::fixed_bits;
+use crate::primitives::key_pack::order_tag;
+use crate::primitives::key_pack::write_ordered;
 
 /// Encoding scheme for a single sort key column.
 #[derive(Clone, Copy, Debug)]
 pub enum ColEncoding {
-    Boolean,
-    Int8,
-    UInt8,
-    Int16,
-    UInt16,
-    Int32,
-    UInt32,
-    Int64,
-    UInt64,
-
-    Float32,
-    Float64,
-    Decimal128,
+    Fixed(usize),
 
     /// Lossless short `Utf8`/`Binary`: `prefix_len` zero-padded bytes followed by 1 length byte.
     BytesExact {
@@ -59,11 +48,7 @@ impl ColEncoding {
     #[inline]
     pub fn value_bytes(self) -> usize {
         match self {
-            Self::Boolean | Self::Int8 | Self::UInt8 => 1,
-            Self::Int16 | Self::UInt16 => 2,
-            Self::Int32 | Self::UInt32 | Self::Float32 => 4,
-            Self::Int64 | Self::UInt64 | Self::Float64 => 8,
-            Self::Decimal128 => 16,
+            Self::Fixed(bytes) => bytes,
             Self::BytesExact { prefix_len, .. } => {
                 if prefix_len == 0 {
                     0
@@ -132,47 +117,7 @@ impl KeyLayout {
         specs: &[SortExpr],
         max_bytes: usize,
     ) -> Option<Self> {
-        let mut cols = Vec::with_capacity(specs.len());
-        let mut offset = 0usize;
-        for (col_idx, spec) in specs.iter().enumerate() {
-            let encoding = match keys.get(col_idx)? {
-                FlatVector::Boolean { .. } => ColEncoding::Boolean,
-                FlatVector::Int8 { .. } => ColEncoding::Int8,
-                FlatVector::UInt8 { .. } => ColEncoding::UInt8,
-                FlatVector::Int16 { .. } => ColEncoding::Int16,
-                FlatVector::UInt16 { .. } => ColEncoding::UInt16,
-                FlatVector::Int32 { .. } | FlatVector::Date32 { .. } => ColEncoding::Int32,
-                FlatVector::UInt32 { .. } => ColEncoding::UInt32,
-                FlatVector::Int64 { .. } | FlatVector::TimestampMicros { .. } => ColEncoding::Int64,
-                FlatVector::UInt64 { .. } => ColEncoding::UInt64,
-                FlatVector::Float32 { .. } => ColEncoding::Float32,
-                FlatVector::Float64 { .. } => ColEncoding::Float64,
-                FlatVector::Decimal128 { .. } => ColEncoding::Decimal128,
-                _ => break,
-            };
-            let width = 1 + encoding.value_bytes();
-            if offset + width > max_bytes {
-                break;
-            }
-            cols.push(ColKeyLayout {
-                col_index: col_idx,
-                offset,
-                has_nulls: true,
-                asc: spec.asc,
-                nulls_first: spec.nulls_first,
-                encoding,
-            });
-            offset += width;
-        }
-        if cols.is_empty() {
-            return None;
-        }
-        Some(Self {
-            exact: cols.len() == specs.len(),
-            cols,
-            total_bytes: offset,
-            lcp_prefix: Vec::new(),
-        })
+        Self::plan_prefix(std::slice::from_ref(&keys), specs, max_bytes, true)
     }
 
     /// Plans a unified normalized sort key layout across multiple batches of flat sort key columns.
@@ -180,6 +125,15 @@ impl KeyLayout {
         batch_keys: &[S],
         specs: &[SortExpr],
         max_bytes: usize,
+    ) -> Option<Self> {
+        Self::plan_prefix(batch_keys, specs, max_bytes, false)
+    }
+
+    fn plan_prefix<S: AsRef<[FlatVector]>>(
+        batch_keys: &[S],
+        specs: &[SortExpr],
+        max_bytes: usize,
+        fixed_nullable: bool,
     ) -> Option<Self> {
         if specs.is_empty() || batch_keys.is_empty() {
             return None;
@@ -191,9 +145,10 @@ impl KeyLayout {
 
         for (col_idx, spec) in specs.iter().enumerate() {
             let first = batch_keys[0].as_ref().get(col_idx)?;
-            let has_nulls = batch_keys
-                .iter()
-                .any(|bk| bk.as_ref()[col_idx].nulls().is_some());
+            let has_nulls = fixed_nullable
+                || batch_keys
+                    .iter()
+                    .any(|bk| bk.as_ref()[col_idx].nulls().is_some());
             let null_bytes = usize::from(has_nulls);
             let remaining = max_bytes.saturating_sub(offset);
             if remaining < null_bytes {
@@ -202,27 +157,7 @@ impl KeyLayout {
             }
             let val_budget = remaining - null_bytes;
             let (encoding, col_exact) = match first {
-                FlatVector::Boolean { .. } if val_budget >= 1 => (ColEncoding::Boolean, true),
-                FlatVector::Int8 { .. } if val_budget >= 1 => (ColEncoding::Int8, true),
-                FlatVector::UInt8 { .. } if val_budget >= 1 => (ColEncoding::UInt8, true),
-                FlatVector::Int16 { .. } if val_budget >= 2 => (ColEncoding::Int16, true),
-                FlatVector::UInt16 { .. } if val_budget >= 2 => (ColEncoding::UInt16, true),
-                FlatVector::Int32 { .. } | FlatVector::Date32 { .. } if val_budget >= 4 => {
-                    (ColEncoding::Int32, true)
-                }
-                FlatVector::UInt32 { .. } if val_budget >= 4 => (ColEncoding::UInt32, true),
-                FlatVector::Int64 { .. } | FlatVector::TimestampMicros { .. }
-                    if val_budget >= 8 =>
-                {
-                    (ColEncoding::Int64, true)
-                }
-                FlatVector::UInt64 { .. } if val_budget >= 8 => (ColEncoding::UInt64, true),
-                FlatVector::Float32 { .. } if val_budget >= 4 => (ColEncoding::Float32, true),
-                FlatVector::Float64 { .. } if val_budget >= 8 => (ColEncoding::Float64, true),
-                FlatVector::Decimal128 { .. } if val_budget >= 16 => {
-                    (ColEncoding::Decimal128, true)
-                }
-                FlatVector::Utf8 { .. } | FlatVector::Binary { .. } => {
+                FlatVector::Utf8 { .. } | FlatVector::Binary { .. } if !fixed_nullable => {
                     let is_binary = matches!(first, FlatVector::Binary { .. });
                     let max_len = max_byte_view_len(batch_keys, col_idx);
                     if max_len == 0 {
@@ -282,8 +217,14 @@ impl KeyLayout {
                     }
                 }
                 _ => {
-                    exact = false;
-                    break;
+                    let Some(bits) = fixed_bits(&first.data_type()) else {
+                        break;
+                    };
+                    let bytes = bits.div_ceil(8) as usize;
+                    if bytes > val_budget {
+                        break;
+                    }
+                    (ColEncoding::Fixed(bytes), true)
                 }
             };
             let layout = ColKeyLayout {
@@ -326,11 +267,7 @@ impl KeyLayout {
             let mut pos = col.offset;
             let is_null = col.has_nulls && vec.nulls().is_some_and(|m| !m.is_set(row));
             if col.has_nulls {
-                dst[pos] = if is_null {
-                    if col.nulls_first { 0x00 } else { 0xFF }
-                } else {
-                    0x80
-                };
+                dst[pos] = order_tag(is_null, col.nulls_first);
                 pos += 1;
             }
             let val_len = col.encoding.value_bytes();
@@ -343,83 +280,7 @@ impl KeyLayout {
             }
             let slice = &mut dst[pos..pos + val_len];
             match col.encoding {
-                ColEncoding::Boolean => {
-                    let FlatVector::Boolean { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = u8::from(values.is_set(row));
-                }
-                ColEncoding::Int8 => {
-                    let FlatVector::Int8 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = (values[row] as u8) ^ 0x80;
-                }
-                ColEncoding::UInt8 => {
-                    let FlatVector::UInt8 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = values[row];
-                }
-                ColEncoding::Int16 => {
-                    let FlatVector::Int16 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&((values[row] as u16) ^ 0x8000).to_be_bytes());
-                }
-                ColEncoding::UInt16 => {
-                    let FlatVector::UInt16 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                ColEncoding::Int32 => {
-                    let v = match vec {
-                        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                            values[row]
-                        }
-                        _ => unreachable!(),
-                    };
-                    slice.copy_from_slice(&((v as u32) ^ 0x8000_0000).to_be_bytes());
-                }
-                ColEncoding::UInt32 => {
-                    let FlatVector::UInt32 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                ColEncoding::Int64 => {
-                    let v = match vec {
-                        FlatVector::Int64 { values, .. }
-                        | FlatVector::TimestampMicros { values, .. } => values[row],
-                        _ => unreachable!(),
-                    };
-                    slice.copy_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
-                }
-                ColEncoding::UInt64 => {
-                    let FlatVector::UInt64 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                ColEncoding::Float32 => {
-                    let FlatVector::Float32 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&encode_f32_ord(values[row]).to_be_bytes());
-                }
-                ColEncoding::Float64 => {
-                    let FlatVector::Float64 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&encode_f64_ord(values[row]).to_be_bytes());
-                }
-                ColEncoding::Decimal128 => {
-                    let FlatVector::Decimal128 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&((values[row] as u128) ^ (1u128 << 127)).to_be_bytes());
-                }
+                ColEncoding::Fixed(_) => write_ordered(vec, row, slice),
                 ColEncoding::BytesExact {
                     prefix_len,
                     is_binary,

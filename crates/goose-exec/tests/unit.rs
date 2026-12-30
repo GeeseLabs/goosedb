@@ -18,6 +18,7 @@ mod unit {
     mod expr_compile;
     mod expr_eval;
     mod flow;
+    mod key_pack;
     mod memory_pool;
     mod metrics;
     mod morsel;

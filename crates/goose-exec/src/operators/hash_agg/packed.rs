@@ -21,13 +21,15 @@ use crate::operators::hash_agg::FlatVector;
 use crate::operators::hash_agg::GenericAggTable;
 use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
-use crate::operators::hash_agg::canonical_f32_bits;
-use crate::operators::hash_agg::canonical_f64_bits;
 use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
-use crate::operators::hash_agg::table::scalar_integer_bits;
+use crate::primitives::key_pack::KeyPacker;
+use crate::primitives::key_pack::KeyScalar;
+use crate::primitives::key_pack::fixed_bits;
+use crate::primitives::key_pack::scalar_key_word;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntEnc {
     /// `Int64`/`TimestampMicros` known in `[0, 2^8 - 1]` — occupies 8 value bits.
@@ -46,6 +48,17 @@ pub struct FieldBits {
     offset: u32,
     null_bit: Option<u32>,
     pub enc: IntEnc,
+}
+
+impl FieldBits {
+    #[inline]
+    fn payload(self, bits: u128) -> u128 {
+        if self.enc == IntEnc::I32 {
+            bits as u32 as u128
+        } else {
+            bits
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -234,40 +247,23 @@ impl Layout {
         if types.len() < 2 {
             return None;
         }
-        let max_bits = if types.len() >= 3 { 192 } else { 128 };
+        let mut packer = KeyPacker::new(if types.len() == 2 { 64 } else { 192 });
         let mut fields = Vec::with_capacity(types.len());
-        let mut bits = 0u32;
         let mut min_dynamic_bits = 0u32;
         for ty in types {
-            let (width, min_width) = match ty {
-                DataType::Boolean => (1, 1),
-                DataType::Int8 | DataType::UInt8 => (8, 8),
-                DataType::Int16 | DataType::UInt16 => (16, 16),
-                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => {
-                    (32, 32)
-                }
-                DataType::Int64 | DataType::TimestampMicros => (64, 8),
-                DataType::UInt64 | DataType::Float64 => (64, 64),
-                DataType::Decimal(..) => (128, 128),
-                _ => return None,
+            let width = fixed_bits(ty)?;
+            min_dynamic_bits += match ty {
+                DataType::Int64 | DataType::TimestampMicros => 8,
+                _ => width,
             };
-            let offset = bits;
-            bits += width;
-            min_dynamic_bits += min_width;
-            let null_bit = Some(bits);
-            bits += 1;
-            if bits > max_bits {
-                return None;
-            }
+            let (offset, null_bit) = packer.push(width, true)?;
             fields.push(FieldBits {
                 offset,
                 null_bit,
                 enc: IntEnc::Full,
             });
         }
-        if types.len() == 2 && bits > 64 {
-            return None;
-        }
+        let bits = packer.bits;
         // Only emit a >128-bit static layout when even dynamically narrowed non-null
         // keys cannot fit in 128 bits (`Words::Large`). Otherwise defer to dynamic
         // `Layout::new` so narrow `Int64` keys stay on the 128-bit `Words::Large` path.
@@ -322,12 +318,9 @@ impl Layout {
             return None;
         }
         fields.clear();
-        let mut bits = 0;
+        let mut packer = KeyPacker::new(if types.len() >= 3 { 192 } else { 128 });
         for (i, (ty, reader)) in types.iter().zip(readers).enumerate() {
-            let (width, enc) = match ty {
-                DataType::Boolean => (1, IntEnc::Full),
-                DataType::Int8 | DataType::UInt8 => (8, IntEnc::Full),
-                DataType::Int16 | DataType::UInt16 => (16, IntEnc::Full),
+            let enc = match ty {
                 DataType::UInt32 | DataType::Int32 | DataType::Date32 => {
                     let mut enc = match reader {
                         KeyColReader::Integer(FlatVector::UInt32 { values, nulls }) => {
@@ -350,10 +343,8 @@ impl Layout {
                             enc = widen_enc(enc, int_enc_from_bits(*or_bits, false));
                         }
                     }
-                    (enc.width(32), enc)
+                    enc
                 }
-                DataType::UInt64 | DataType::Float64 => (64, IntEnc::Full),
-                DataType::Float32 => (32, IntEnc::Full),
                 DataType::Int64 | DataType::TimestampMicros => {
                     let mut enc = match reader {
                         KeyColReader::I64 { values, nulls } => i64_slice_enc(values, *nulls),
@@ -371,9 +362,8 @@ impl Layout {
                             enc = widen_enc(enc, int_enc_from_bits(*or_bits, *i32_ok));
                         }
                     }
-                    (enc.width(64), enc)
+                    enc
                 }
-                DataType::Decimal(..) => (128, IntEnc::Full),
                 DataType::Utf8 | DataType::Binary => {
                     let fits = match reader {
                         KeyColReader::Utf8 { views, .. } => views.iter().all(|v| v.len <= 3),
@@ -391,9 +381,13 @@ impl Layout {
                     {
                         return None;
                     }
-                    (26, IntEnc::Full)
+                    IntEnc::Full
                 }
-                _ => return None,
+                _ => IntEnc::Full,
+            };
+            let width = match ty {
+                DataType::Utf8 | DataType::Binary => 26,
+                _ => enc.width(fixed_bits(ty)?),
             };
             let mut nullable = match reader {
                 KeyColReader::Const(v) => v.is_null(),
@@ -411,20 +405,14 @@ impl Layout {
                 StoredKeyCol::Fixed { values, .. } => values.has_null(),
                 StoredKeyCol::Bytes { has_null, .. } => *has_null,
             });
-            let max_bits = if types.len() >= 3 { 192 } else { 128 };
-            let offset = bits;
-            bits += width;
-            let null_bit = nullable.then_some(bits);
-            bits += u32::from(nullable);
-            if bits > max_bits {
-                return None;
-            }
+            let (offset, null_bit) = packer.push(width, nullable)?;
             fields.push(FieldBits {
                 offset,
                 null_bit,
                 enc,
             });
         }
+        let mut bits = packer.bits;
         // Only narrow signed 64-bit keys to U8/U16 when doing so actually fits the
         // layout into a smaller word tier (`<= 64` vs `> 64`, or `<= 128` vs unpacked).
         // Otherwise promote U8/U16 to U31 up front so high-cardinality streams never
@@ -441,7 +429,7 @@ impl Layout {
             u31_bits += w + u32::from(field.null_bit.is_some());
         }
         if has_narrow && ((bits <= 64 && u31_bits <= 64) || (bits > 64 && u31_bits <= 128)) {
-            let mut next_bits = 0u32;
+            let mut next = KeyPacker::new(u31_bits);
             for i in 0..fields.len() {
                 let has_null = fields[i].null_bit.is_some();
                 let (w, enc) = if matches!(fields[i].enc, IntEnc::U8 | IntEnc::U16) {
@@ -449,17 +437,14 @@ impl Layout {
                 } else {
                     (field_width(&fields, bits, i), fields[i].enc)
                 };
-                let offset = next_bits;
-                next_bits += w;
-                let null_bit = has_null.then_some(next_bits);
-                next_bits += u32::from(has_null);
+                let (offset, null_bit) = next.push(w, has_null)?;
                 fields[i] = FieldBits {
                     offset,
                     null_bit,
                     enc,
                 };
             }
-            bits = next_bits;
+            bits = next.bits;
         }
         Some(Self { fields, bits })
     }
@@ -601,65 +586,47 @@ pub fn encode<T: Word>(out: &mut [T], field: FieldBits, reader: &KeyColReader<'_
     }
     match reader {
         KeyColReader::I32 { values, nulls } => {
-            column(out, field, *nulls, |r| values[r] as u32 as u128)
+            column(out, field, *nulls, |r| values[r].key_bits().into())
         }
         KeyColReader::I64 { values, nulls } => match field.enc {
             IntEnc::U8 | IntEnc::U16 | IntEnc::U31 | IntEnc::Full => {
-                column(out, field, *nulls, |r| values[r] as u64 as u128)
+                column(out, field, *nulls, |r| values[r].key_bits().into())
             }
-            IntEnc::I32 => column(out, field, *nulls, |r| values[r] as i32 as u32 as u128),
+            IntEnc::I32 => column(out, field, *nulls, |r| (values[r] as i32).key_bits().into()),
         },
         KeyColReader::Boolean { values, nulls } => {
             column(out, field, *nulls, |r| u128::from(values.is_set(r)))
         }
         KeyColReader::F32 { values, nulls } => {
-            column(out, field, *nulls, |r| canonical_f32_bits(values[r]).into())
+            column(out, field, *nulls, |r| values[r].key_bits().into())
         }
         KeyColReader::F64 { values, nulls } => {
-            column(out, field, *nulls, |r| canonical_f64_bits(values[r]).into())
+            column(out, field, *nulls, |r| values[r].key_bits().into())
         }
         KeyColReader::Decimal { values, nulls } => {
-            column(out, field, *nulls, |r| values[r] as u128)
+            column(out, field, *nulls, |r| values[r].key_bits())
         }
-        KeyColReader::Integer(flat) => {
-            super::table::narrow_keys!(flat, |bits, valid| column(out, field, valid, |r| {
-                u128::from(bits(r))
-            }));
-        }
+        KeyColReader::Integer(flat) => goose_vector::for_each_int_flat!(
+            flat,
+            |values, nulls| column(out, field, nulls.as_ref(), |r| values[r].key_bits().into()),
+            unreachable!("expected integer grouping key"),
+        ),
         KeyColReader::Utf8 { views, nulls, .. } => {
             column(out, field, *nulls, |r| u128::from(inline_word(views[r])))
         }
         KeyColReader::Const(v) => {
             let bits = match v {
-                ScalarValue::Boolean(v) => u128::from(*v),
-                ScalarValue::Int32(v) | ScalarValue::Date32(v) => *v as u32 as u128,
-                ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => match field.enc {
-                    IntEnc::U8 | IntEnc::U16 | IntEnc::U31 | IntEnc::Full => *v as u64 as u128,
-                    IntEnc::I32 => *v as i32 as u32 as u128,
-                },
-                ScalarValue::Float32(v) => canonical_f32_bits(*v).into(),
-                ScalarValue::Float64(v) => canonical_f64_bits(*v).into(),
-                ScalarValue::Decimal128(v, ..) => *v as u128,
-                ScalarValue::Null(_) => 0,
-                ScalarValue::Int8(_)
-                | ScalarValue::Int16(_)
-                | ScalarValue::UInt8(_)
-                | ScalarValue::UInt16(_)
-                | ScalarValue::UInt32(_)
-                | ScalarValue::UInt64(_) => u128::from(scalar_integer_bits(v)),
-                ScalarValue::Utf8(s) => u128::from(inline_word(
+                ScalarValue::Utf8(s) => Some(u128::from(inline_word(
                     goose_vector::StringView::new_inline(s.as_bytes()),
-                )),
-                ScalarValue::Binary(b) => {
-                    u128::from(inline_word(goose_vector::StringView::new_inline(b)))
-                }
-                ScalarValue::Variant(_) => unreachable!(),
-                _ => unreachable!("unsupported ScalarValue in packed key: {v:?}"),
+                ))),
+                ScalarValue::Binary(b) => Some(u128::from(inline_word(
+                    goose_vector::StringView::new_inline(b),
+                ))),
+                _ => scalar_key_word(v),
             };
-            let lane = if v.is_null() {
-                T::shifted(1, field.null_bit.unwrap())
-            } else {
-                T::shifted(bits, field.offset)
+            let lane = match bits {
+                Some(bits) => T::shifted(field.payload(bits), field.offset),
+                None => T::shifted(1, field.null_bit.expect("nullable constant")),
             };
             for key in out {
                 *key |= lane;
@@ -853,14 +820,7 @@ impl GenericAggTable {
                             .then(|| u128::from(inline_word(views[row]))),
                     };
                     *key |= match value {
-                        Some(bits) => T::shifted(
-                            if matches!(field.enc, IntEnc::I32) {
-                                bits as u32 as u128
-                            } else {
-                                bits
-                            },
-                            field.offset,
-                        ),
+                        Some(bits) => T::shifted(field.payload(bits), field.offset),
                         None => T::shifted(1, field.null_bit.expect("nullable stored key")),
                     };
                 }

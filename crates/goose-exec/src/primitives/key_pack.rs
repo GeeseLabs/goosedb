@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fixed-width and short inline-string key packing into `u64` or [`Wide128`] words.
+//! Equality words and order-preserving keys for grouping, joins, windows and radix sorting.
 //!
 //! SQL `NULL` values are encoded deterministically (each nullable key field carries an
 //! explicit non-null tag bit or dedicated sentinel representation), so packed-word
 //! equality matches SQL `GROUP BY` equivalence (`NULL == NULL`, canonicalized floats).
 
 use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_ir::types::canonical_f32_bits;
+use goose_ir::types::canonical_f64_bits;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -26,6 +29,136 @@ use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
 use crate::primitives::span::Wide128;
+
+/// Bit budget for concatenated fields. Tags follow their payload. Aggregation marks
+/// nulls, lane registers mark valid values, and join domains filter nulls separately.
+pub(crate) struct KeyPacker {
+    limit: u32,
+    pub bits: u32,
+}
+
+impl KeyPacker {
+    pub fn new(limit: u32) -> Self {
+        Self { limit, bits: 0 }
+    }
+
+    /// Reserve a payload and optional tag, returning their offsets without advancing on failure.
+    pub fn push(&mut self, payload: u32, tagged: bool) -> Option<(u32, Option<u32>)> {
+        let start = self.bits;
+        let end = start.checked_add(payload)?;
+        let next = end.checked_add(u32::from(tagged))?;
+        if next > self.limit {
+            return None;
+        }
+        self.bits = next;
+        Some((start, tagged.then_some(end)))
+    }
+}
+
+/// Exact payload width before domain compression. Booleans use one bit in equality
+/// words and a whole byte in radix keys. Decimal coefficients occupy their full width.
+pub(crate) fn fixed_bits(dt: &DataType) -> Option<u32> {
+    goose_vector::match_primitive_types!(|Kind, Prim|
+        match dt {
+            #(DataType::Kind => Some(size_of::<Prim>() as u32 * 8),)*
+            DataType::Boolean => Some(1),
+            DataType::Decimal(..) => Some(i128::BITS),
+            _ => None,
+        }
+    )
+}
+
+/// Native-width unsigned words keep signed payloads from extending into adjacent fields.
+/// Both encodings use SQL equality, including a single zero and a single NaN per float type.
+pub(crate) trait KeyScalar: Copy {
+    type Bits;
+    fn key_bits(self) -> Self::Bits;
+    fn order_key(self) -> Self::Bits;
+}
+
+macro_rules! integer_keys {
+    ($($signed:ty => $unsigned:ty),*) => {$(
+        impl KeyScalar for $signed {
+            type Bits = $unsigned;
+            #[inline]
+            fn key_bits(self) -> Self::Bits { self.cast_unsigned() }
+            #[inline]
+            fn order_key(self) -> Self::Bits { (self ^ Self::MIN).cast_unsigned() }
+        }
+        impl KeyScalar for $unsigned {
+            type Bits = Self;
+            #[inline]
+            fn key_bits(self) -> Self { self }
+            #[inline]
+            fn order_key(self) -> Self { self }
+        }
+    )*};
+}
+integer_keys!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128);
+
+macro_rules! float_key {
+    ($float:ty, $word:ty, $canonical:ident) => {
+        impl KeyScalar for $float {
+            type Bits = $word;
+            #[inline]
+            fn key_bits(self) -> Self::Bits {
+                $canonical(self)
+            }
+            #[inline]
+            fn order_key(self) -> Self::Bits {
+                let bits = self.key_bits();
+                let signed = bits.cast_signed();
+                if signed < 0 {
+                    !bits
+                } else {
+                    signed.order_key()
+                }
+            }
+        }
+    };
+}
+float_key!(f32, u32, canonical_f32_bits);
+float_key!(f64, u64, canonical_f64_bits);
+
+pub(crate) fn scalar_key_word(value: &ScalarValue) -> Option<u128> {
+    goose_vector::match_primitive_types!(|Kind, Prim|
+        match value {
+            #(ScalarValue::Kind(v) => Some(u128::from(v.key_bits())),)*
+            ScalarValue::Boolean(v) => Some(u128::from(*v)),
+            ScalarValue::Decimal128(v, ..) => Some(v.key_bits()),
+            ScalarValue::Null(_) => None,
+            _ => unreachable!("variable-width key has no fixed word"),
+        }
+    )
+}
+
+/// Sort tags precede the payload and are independent of ascending or descending order.
+#[inline]
+pub(crate) fn order_tag(is_null: bool, nulls_first: bool) -> u8 {
+    match (is_null, nulls_first) {
+        (false, _) => 0x80,
+        (true, true) => 0,
+        (true, false) => 0xff,
+    }
+}
+
+/// Write the ascending payload of a non-null field. Descending order complements
+/// only these bytes, leaving the independent null placement unchanged.
+#[inline]
+pub(crate) fn write_ordered(vec: &FlatVector, row: usize, dst: &mut [u8]) {
+    goose_vector::match_primitive_types!(|Kind, Prim|
+        match vec {
+            #(FlatVector::Kind { values, .. } => {
+                dst.copy_from_slice(&values[row].order_key().to_be_bytes());
+            },)*
+            FlatVector::Boolean { values, .. } => dst[0] = u8::from(values.is_set(row)),
+            FlatVector::Decimal128 { values, .. } => {
+                dst.copy_from_slice(&values[row].order_key().to_be_bytes());
+            }
+            _ => unreachable!("expected fixed-width sort key"),
+        }
+    )
+}
 
 /// Target packed word width for a group-key tuple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,90 +266,54 @@ impl KeyPackLayout {
         }
         // Fast path: single full-width 64-bit or 128-bit key packs directly without shifting;
         // nullable single keys route SQL NULL to the table's dedicated `null_group` slot.
-        if key_types.len() == 1 {
-            let is_non_null = non_null.first().copied().unwrap_or(false);
-            match &key_types[0] {
-                DataType::Int64
-                | DataType::UInt64
-                | DataType::Float64
-                | DataType::TimestampMicros
-                | DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, _) => {
-                    return Some(Self {
-                        kind: PackedKeyKind::Direct64,
-                        fields: vec![PackedKeyField {
-                            data_type: key_types[0].clone(),
-                            bit_offset: 0,
-                            bit_width: 64,
-                            has_null_bit: !is_non_null,
-                            inline_str_max_bytes: 0,
-                        }],
-                    });
-                }
-                DataType::Decimal(19..=38, _) => {
-                    return Some(Self {
-                        kind: PackedKeyKind::Direct128,
-                        fields: vec![PackedKeyField {
-                            data_type: key_types[0].clone(),
-                            bit_offset: 0,
-                            bit_width: 128,
-                            has_null_bit: !is_non_null,
-                            inline_str_max_bytes: 0,
-                        }],
-                    });
-                }
-                _ => {}
-            }
+        let lane_bits = |dt: &DataType| match dt {
+            dt if dt.is_narrow_decimal() => Some(64),
+            DataType::Decimal(19..=38, _) => Some(128),
+            DataType::Decimal(..) => None,
+            _ => fixed_bits(dt),
+        };
+        if let [dt] = key_types
+            && let Some(width @ (64 | 128)) = lane_bits(dt)
+        {
+            return Some(Self {
+                kind: if width == 64 {
+                    PackedKeyKind::Direct64
+                } else {
+                    PackedKeyKind::Direct128
+                },
+                fields: vec![PackedKeyField {
+                    data_type: dt.clone(),
+                    bit_offset: 0,
+                    bit_width: width as u8,
+                    has_null_bit: !non_null.first().copied().unwrap_or(false),
+                    inline_str_max_bytes: 0,
+                }],
+            });
         }
 
-        // Compute per-field payload widths.
-        // For `Utf8` columns (e.g. TPC-H Q01 `l_returnflag`, `l_linestatus`):
-        // - If 2+ fields and a 3-byte inline slot (24 payload bits + 2 len bits + 1 null bit = 27
-        //   bits, rounded to 32 bits: [null:1, len:2, pad:5, b0:8, b1:8, b2:8]) lets the whole
-        //   tuple fit in `u64`, use 3-byte inline packing (covers all 1-3 byte CHAR codes like
-        //   flags/status/currency!).
-        // - Otherwise, use 7-byte inline packing in 64 bits ([null:1, len:3, pad:4, b0..b6:56]) in
-        //   `W128`.
-        let try_pack = |utf8_max: u8, max_bits: u8| -> Option<Vec<PackedKeyField>> {
-            let mut offset = 0u8;
+        // Short strings reserve a validity bit even for proven non-null columns.
+        let try_pack = |utf8_max: u8, max_bits| -> Option<Vec<PackedKeyField>> {
+            let mut packer = KeyPacker::new(max_bits);
             let mut fields = Vec::with_capacity(key_types.len());
             for (i, dt) in key_types.iter().enumerate() {
-                let is_non_null = non_null.get(i).copied().unwrap_or(false);
-                let (payload_bits, inline_max, force_null_bit) = match dt {
-                    DataType::Boolean => (1u8, 0u8, false),
-                    DataType::Int8 | DataType::UInt8 => (8, 0, false),
-                    DataType::Int16 | DataType::UInt16 => (16, 0, false),
-                    DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => {
-                        (32, 0, false)
-                    }
-                    DataType::Int64
-                    | DataType::UInt64
-                    | DataType::TimestampMicros
-                    | DataType::Float64
-                    | DataType::Decimal(1..=DataType::MAX_NARROW_DECIMAL_PRECISION, _) => {
-                        (64, 0, false)
-                    }
-                    DataType::Utf8 if utf8_max == 3 => (26, 3, true),
-                    DataType::Utf8 if utf8_max == 7 => (59, 7, true),
-                    _ => return None,
+                let (payload, inline_max) = match dt {
+                    DataType::Utf8 if utf8_max == 3 => (26, 3),
+                    DataType::Utf8 => (59, 7),
+                    _ => (lane_bits(dt)?, 0),
                 };
-                let has_null_bit = force_null_bit || !is_non_null;
-                let width = payload_bits.checked_add(u8::from(has_null_bit))?;
-                // Align single 64-bit field after a header bit to bit 64 when in 128-bit mode so
-                // lo/hi extraction never crosses the 64-bit word boundary.
-                if offset < 64 && offset.checked_add(width)? > 64 {
-                    offset = 64;
+                let has_null_bit = inline_max != 0 || !non_null.get(i).copied().unwrap_or(false);
+                // Lane instructions read a field from exactly one half of Wide128.
+                if packer.bits < 64 && packer.bits + payload + u32::from(has_null_bit) > 64 {
+                    packer.bits = 64;
                 }
-                if offset.checked_add(width)? > max_bits {
-                    return None;
-                }
+                let (offset, _) = packer.push(payload, has_null_bit)?;
                 fields.push(PackedKeyField {
                     data_type: dt.clone(),
-                    bit_offset: offset,
-                    bit_width: width,
+                    bit_offset: offset as u8,
+                    bit_width: (packer.bits - offset) as u8,
                     has_null_bit,
                     inline_str_max_bytes: inline_max,
                 });
-                offset += width;
             }
             Some(fields)
         };

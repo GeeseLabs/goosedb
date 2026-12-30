@@ -46,6 +46,7 @@ use super::table::RowKeyStore;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::primitives::key_pack::KeyScalar;
 
 /// Maximum joint domain size (including per-column NULL slots) eligible for direct-indexed
 /// perfect hash aggregation (`65,536 * 4 B = 256 KiB` L2-resident slot map).
@@ -771,83 +772,38 @@ fn dict_values_strictly_unique(values: &FlatVector) -> bool {
     if n == 0 {
         return false;
     }
-    macro_rules! check_unique_slice {
-        ($slice:expr) => {{
+    fn unique<T: Copy + Eq + std::hash::Hash>(values: &[T]) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(values.len());
+        values.iter().all(|&v| seen.insert(v))
+    }
+    macro_rules! unique_floats {
+        ($values:expr) => {{
             let mut seen = std::collections::HashSet::with_capacity(n);
-            $slice.iter().all(|&v| seen.insert(v))
+            $values
+                .iter()
+                .all(|&v| !(v == 0.0 && v.is_sign_negative()) && seen.insert(v.key_bits()))
         }};
     }
-    match values {
-        FlatVector::Boolean { values, .. } => {
-            if n == 1 {
-                true
-            } else if n == 2 {
-                values.is_set(0) != values.is_set(1)
-            } else {
-                false
+    goose_vector::for_each_ord_int_flat!(
+        values,
+        |values, _| unique(values.as_slice()),
+        match values {
+            FlatVector::Boolean { values, .. } =>
+                n == 1 || (n == 2 && values.is_set(0) != values.is_set(1)),
+            FlatVector::Decimal128 { values, .. } => unique(values.as_slice()),
+            FlatVector::Float32 { values, .. } => unique_floats!(values),
+            FlatVector::Float64 { values, .. } => unique_floats!(values),
+            FlatVector::Utf8 { views, buffers, .. } => {
+                let mut seen = std::collections::HashSet::with_capacity(n);
+                views.iter().all(|v| seen.insert(v.as_bytes(buffers)))
             }
-        }
-        FlatVector::Int8 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::Int16 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-            check_unique_slice!(values.as_slice())
-        }
-        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-            check_unique_slice!(values.as_slice())
-        }
-        FlatVector::UInt8 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::UInt16 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::UInt32 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::UInt64 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::Decimal128 { values, .. } => check_unique_slice!(values.as_slice()),
-        FlatVector::Float32 { values, .. } => {
-            let mut seen = std::collections::HashSet::with_capacity(n);
-            for &v in values.as_slice() {
-                if v == 0.0 && v.is_sign_negative() {
-                    return false;
-                }
-                let bits = if v.is_nan() {
-                    f32::NAN.to_bits()
-                } else if v == 0.0 {
-                    0.0f32.to_bits()
-                } else {
-                    v.to_bits()
-                };
-                if !seen.insert(bits) {
-                    return false;
-                }
+            FlatVector::Binary { views, buffers, .. } => {
+                let mut seen = std::collections::HashSet::with_capacity(n);
+                views.iter().all(|v| seen.insert(v.0.as_bytes(buffers)))
             }
-            true
+            _ => false,
         }
-        FlatVector::Float64 { values, .. } => {
-            let mut seen = std::collections::HashSet::with_capacity(n);
-            for &v in values.as_slice() {
-                if v == 0.0 && v.is_sign_negative() {
-                    return false;
-                }
-                let bits = if v.is_nan() {
-                    f64::NAN.to_bits()
-                } else if v == 0.0 {
-                    0.0f64.to_bits()
-                } else {
-                    v.to_bits()
-                };
-                if !seen.insert(bits) {
-                    return false;
-                }
-            }
-            true
-        }
-        FlatVector::Utf8 { views, buffers, .. } => {
-            let mut seen = std::collections::HashSet::with_capacity(n);
-            views.iter().all(|v| seen.insert(v.as_bytes(buffers)))
-        }
-        FlatVector::Binary { views, buffers, .. } => {
-            let mut seen = std::collections::HashSet::with_capacity(n);
-            views.iter().all(|v| seen.insert(v.0.as_bytes(buffers)))
-        }
-        _ => false,
-    }
+    )
 }
 
 fn scalar_to_i128(v: &ScalarValue) -> Option<i128> {

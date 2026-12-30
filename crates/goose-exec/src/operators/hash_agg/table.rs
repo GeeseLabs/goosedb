@@ -50,8 +50,6 @@ pub use self::key_col::GroupKeyStore;
 pub use self::key_col::KeyColReader;
 pub use self::key_col::ResolvedKeyVec;
 pub use self::key_col::StoredKeyCol;
-pub(super) use self::key_col::narrow_keys;
-pub(super) use self::key_col::scalar_integer_bits;
 pub use self::row_store::RowTupleStore;
 pub use self::stores::GenericAggTable;
 pub use self::stores::I64AggTable;

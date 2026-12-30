@@ -570,10 +570,9 @@ impl BuildShape<'_> {
         if !self.fast_paths.enabled(FastPath::JoinPackedKeys) {
             return Ok(Layout::Salted(SaltedPlan::Generic));
         }
-        let (fields, total_bits) = build_domain_fields(&bounds);
-        Ok(Layout::Salted(match total_bits {
-            0..=64 => SaltedPlan::DomainU64(NarrowDomain::Integer(fields)),
-            65..=128 => SaltedPlan::DomainU128(fields),
+        Ok(Layout::Salted(match build_domain_fields(&bounds) {
+            Some((fields, 0..=64)) => SaltedPlan::DomainU64(NarrowDomain::Integer(fields)),
+            Some((fields, _)) => SaltedPlan::DomainU128(fields),
             _ => SaltedPlan::Generic,
         }))
     }

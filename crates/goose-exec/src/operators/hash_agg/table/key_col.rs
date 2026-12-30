@@ -42,29 +42,6 @@ impl<'a> ResolvedKeyVec<'a> {
     }
 }
 
-/// Dispatch once per column, keeping the key's physical width inside inner loops.
-macro_rules! narrow_keys {
-    ($flat:expr, |$bits:ident, $valid:ident| $work:expr) => {{
-        macro_rules! typed {
-            ($values:expr, $nulls:expr, $unsigned:ty) => {{
-                let $valid = $nulls.as_ref();
-                let $bits = |row: usize| $values[row] as $unsigned as u64;
-                $work
-            }};
-        }
-        match $flat {
-            FlatVector::Int8 { values, nulls } => typed!(values, nulls, u8),
-            FlatVector::UInt8 { values, nulls } => typed!(values, nulls, u8),
-            FlatVector::Int16 { values, nulls } => typed!(values, nulls, u16),
-            FlatVector::UInt16 { values, nulls } => typed!(values, nulls, u16),
-            FlatVector::UInt32 { values, nulls } => typed!(values, nulls, u32),
-            FlatVector::UInt64 { values, nulls } => typed!(values, nulls, u64),
-            _ => unreachable!("expected narrow or unsigned grouping key"),
-        }
-    }};
-}
-pub(crate) use narrow_keys;
-
 use crate::operators::hash_agg::Arc;
 use crate::operators::hash_agg::Bitmap;
 use crate::operators::hash_agg::ColumnarAccs;
@@ -73,8 +50,6 @@ use crate::operators::hash_agg::FlatVector;
 use crate::operators::hash_agg::MutableBuffer;
 use crate::operators::hash_agg::ScalarValue;
 use crate::operators::hash_agg::Vector;
-use crate::operators::hash_agg::canonical_f32_bits;
-use crate::operators::hash_agg::canonical_f64_bits;
 use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::AlignedBuffer;
@@ -93,22 +68,8 @@ use crate::operators::hash_agg::table::store_str_bytes;
 use crate::operators::hash_agg::table::store_str_view_with_base;
 use crate::operators::hash_agg::table::stored_variant;
 use crate::operators::hash_agg::table::stored_view_bytes;
-
-pub(in super::super) fn integer_bits(flat: &FlatVector, row: usize) -> u64 {
-    narrow_keys!(flat, |bits, _valid| bits(row))
-}
-
-pub(in super::super) fn scalar_integer_bits(value: &ScalarValue) -> u64 {
-    match value {
-        ScalarValue::Int8(v) => *v as u8 as u64,
-        ScalarValue::Int16(v) => *v as u16 as u64,
-        ScalarValue::UInt8(v) => (*v).into(),
-        ScalarValue::UInt16(v) => (*v).into(),
-        ScalarValue::UInt32(v) => (*v).into(),
-        ScalarValue::UInt64(v) => *v,
-        _ => 0,
-    }
-}
+use crate::primitives::key_pack::KeyScalar;
+use crate::primitives::key_pack::scalar_key_word;
 
 pub enum KeyColReader<'a> {
     Integer(&'a FlatVector),
@@ -250,19 +211,6 @@ pub enum StoredKeyCol {
     },
 }
 
-fn scalar_key_word(value: &ScalarValue) -> Option<u128> {
-    Some(match value {
-        ScalarValue::Null(_) => return None,
-        ScalarValue::Boolean(v) => u128::from(*v),
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => u128::from(*v as u32),
-        ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => u128::from(*v as u64),
-        ScalarValue::Float32(v) => u128::from(canonical_f32_bits(*v)),
-        ScalarValue::Float64(v) => u128::from(canonical_f64_bits(*v)),
-        ScalarValue::Decimal128(v, ..) => *v as u128,
-        _ => u128::from(scalar_integer_bits(value)),
-    })
-}
-
 impl KeyColReader<'_> {
     #[inline(always)]
     pub(in super::super) fn word(&self, row: usize) -> Option<u128> {
@@ -272,17 +220,21 @@ impl KeyColReader<'_> {
             };
         }
         match self {
-            Self::Integer(flat) => valid!(flat.nulls(), u128::from(integer_bits(flat, row))),
+            Self::Integer(flat) => goose_vector::for_each_int_flat!(
+                flat,
+                |values, nulls| valid!(nulls.as_ref(), u128::from(values[row].key_bits())),
+                unreachable!("expected integer grouping key"),
+            ),
             Self::Boolean { values, nulls } => valid!(nulls, u128::from(values.is_set(row))),
-            Self::I32 { values, nulls } => valid!(nulls, u128::from(values[row] as u32)),
-            Self::I64 { values, nulls } => valid!(nulls, u128::from(values[row] as u64)),
+            Self::I32 { values, nulls } => valid!(nulls, u128::from(values[row].key_bits())),
+            Self::I64 { values, nulls } => valid!(nulls, u128::from(values[row].key_bits())),
             Self::F32 { values, nulls } => {
-                valid!(nulls, u128::from(canonical_f32_bits(values[row])))
+                valid!(nulls, u128::from(values[row].key_bits()))
             }
             Self::F64 { values, nulls } => {
-                valid!(nulls, u128::from(canonical_f64_bits(values[row])))
+                valid!(nulls, u128::from(values[row].key_bits()))
             }
-            Self::Decimal { values, nulls } => valid!(nulls, values[row] as u128),
+            Self::Decimal { values, nulls } => valid!(nulls, values[row].key_bits()),
             Self::Const(v) => scalar_key_word(v),
             _ => unreachable!("variable-width key has no fixed word"),
         }

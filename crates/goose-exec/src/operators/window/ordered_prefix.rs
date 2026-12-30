@@ -54,6 +54,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::order_tag;
 
 pub(super) const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
 pub(super) const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
@@ -406,11 +407,9 @@ impl<'a> NullableOrderKey<'a> {
 
     #[inline(always)]
     fn key(&self, row: usize) -> (u8, u64) {
-        if self.nulls.is_some_and(|bm| !bm.is_set(row)) {
-            if self.nulls_first { (0, 0) } else { (2, 0) }
-        } else {
-            (1, self.packed.key(row))
-        }
+        let is_null = self.nulls.is_some_and(|bm| !bm.is_set(row));
+        let value = if is_null { 0 } else { self.packed.key(row) };
+        (order_tag(is_null, self.nulls_first), value)
     }
 }
 
@@ -428,7 +427,8 @@ fn check_batch_sorted(ok: &NullableOrderKey<'_>, len: usize) -> Option<((u8, u64
             }
             prev = cur;
         }
-        return Some(((1, first), (1, prev)));
+        let tag = order_tag(false, ok.nulls_first);
+        return Some(((tag, first), (tag, prev)));
     }
     let first = ok.key(0);
     let mut prev = first;
