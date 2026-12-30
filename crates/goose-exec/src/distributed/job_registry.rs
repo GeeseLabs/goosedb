@@ -26,15 +26,26 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fastant::Instant;
 use goose_ir::GlobalContext;
 use goose_vector::SpillRuntime;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use super::DistributedError;
+use super::partition_store::ShufflePartitionStore;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::shuffle::ShuffleRecorder;
 use crate::spill_arbiter::SpillArbiter;
+
+// Allow long gaps between stages on different workers. Progress polls,
+// transfers and stage completion all renew the job.
+const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Use the worker's monotonic epoch, including under a simulated clock.
+pub(super) fn lease_now() -> Instant {
+    Instant::ZERO + Duration::from_nanos(GlobalContext::current().monotonic_ns())
+}
 
 struct PipelineSeat {
     expires_ns: u64,
@@ -42,6 +53,7 @@ struct PipelineSeat {
 }
 
 struct Job {
+    last_activity: Instant,
     cancelled: Arc<AtomicBool>,
     /// Stop flags of attempts that are running, or that were cancelled before they arrived.
     attempts: HashMap<u64, Arc<AtomicBool>>,
@@ -63,6 +75,7 @@ impl Job {
         let static_progress =
             goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancelled.clone()));
         Self {
+            last_activity: lease_now(),
             cancelled,
             attempts: HashMap::new(),
             deadline: None,
@@ -90,6 +103,7 @@ impl Job {
 #[derive(Default)]
 struct JobsInner {
     jobs: HashMap<u64, Job>,
+    store: Weak<ShufflePartitionStore>,
     reaping_pipeline: bool,
 }
 
@@ -116,8 +130,15 @@ impl JobsInner {
         Ok(Arc::clone(&job.cancelled))
     }
 
-    fn clear(&mut self, job_id: u64) -> Option<Job> {
-        self.jobs.remove(&job_id)
+    fn clear(&mut self, job_id: u64) -> impl FnOnce() + use<> {
+        let job = self.jobs.remove(&job_id);
+        let drain = self.store.upgrade().map(|store| store.retire(job_id));
+        move || {
+            if let Some(drain) = drain {
+                drain();
+            }
+            drop(job);
+        }
     }
 }
 
@@ -140,11 +161,12 @@ impl Drop for WorkerStageGuard<'_> {
         let mut inner = self.inbox.inner.lock();
         let job = inner.jobs.get_mut(&self.job_id).expect("active job");
         job.active_stages -= 1;
+        job.last_activity = lease_now();
         if job.active_stages == 0 {
             if job.cancelled.load(Ordering::Acquire) {
-                let removed = inner.clear(self.job_id);
+                let drain = inner.clear(self.job_id);
                 drop(inner);
-                drop(removed);
+                drain();
             }
             self.inbox.stage_done_cv.notify_all();
         }
@@ -236,6 +258,7 @@ impl WorkerJobRegistry {
                 "Pipeline reservation job generation changed",
             ));
         }
+        self.start_reaper(&mut inner)?;
         let tickets = &mut inner
             .jobs
             .get_mut(&job)
@@ -255,33 +278,78 @@ impl WorkerJobRegistry {
             expires_ns,
             ticket: Some(ticket),
         });
-        if !inner.reaping_pipeline {
-            let inbox = self.clone();
-            if let Err(err) = std::thread::Builder::new()
-                .name("goose-pipeline-leases".into())
-                .spawn(move || inbox.expire_pipeline_tickets())
-            {
-                inner
-                    .jobs
-                    .get_mut(&job)
-                    .expect("active job")
-                    .pipeline_tickets
-                    .remove(&stage);
-                return Err(DistributedError::internal(format!(
-                    "Cannot start pipeline lease timer: {err}"
-                )));
-            }
-            inner.reaping_pipeline = true;
-        }
         self.pipeline_changed.notify_one();
         Ok(())
     }
 
-    fn expire_pipeline_tickets(&self) {
+    pub(super) fn watch_shuffle(
+        self: &Arc<Self>,
+        store: &Arc<ShufflePartitionStore>,
+    ) -> Result<(), DistributedError> {
         let mut inner = self.inner.lock();
+        inner.store = Arc::downgrade(store);
+        self.start_reaper(&mut inner)
+    }
+
+    fn start_reaper(self: &Arc<Self>, inner: &mut JobsInner) -> Result<(), DistributedError> {
+        if !inner.reaping_pipeline {
+            let inbox = self.clone();
+            let context = GlobalContext::current();
+            std::thread::Builder::new()
+                .name("goose-worker-leases".into())
+                .spawn(move || {
+                    let _context = context.enter();
+                    inbox.expire_pipeline_tickets();
+                })
+                .map_err(|err| {
+                    DistributedError::internal(format!("Cannot start worker lease timer: {err}"))
+                })?;
+            inner.reaping_pipeline = true;
+        }
+        Ok(())
+    }
+
+    /// Reclaim an idle generation only after both stage and shuffle activity stop.
+    pub fn reap_idle(&self) {
+        let now = lease_now();
+        let mut inner = self.inner.lock();
+        let Some(store) = inner.store.upgrade() else {
+            return;
+        };
+        store.expire_cancellations(now);
+        let expired: Vec<_> = inner
+            .jobs
+            .iter()
+            .filter_map(|(&id, job)| {
+                (job.active_stages == 0
+                    && (job.cancelled.load(Ordering::Acquire)
+                        || (now.saturating_duration_since(job.last_activity) >= IDLE_TTL
+                            && store.idle(id, now, IDLE_TTL))))
+                .then_some(id)
+            })
+            .collect();
+        let drains: Vec<_> = expired
+            .into_iter()
+            .map(|id| {
+                inner.jobs[&id].cancel();
+                inner.clear(id)
+            })
+            .collect();
+        drop(inner);
+        for drain in drains {
+            drain();
+        }
+    }
+
+    fn expire_pipeline_tickets(&self) {
         loop {
+            self.reap_idle();
+            let mut inner = self.inner.lock();
             let now_ns = GlobalContext::current().monotonic_ns();
-            let mut next_ns: Option<u64> = None;
+            let mut next_ns = inner
+                .store
+                .upgrade()
+                .map(|_| now_ns.saturating_add(super::transport::FRAME_TIMEOUT.as_nanos() as u64));
             for seat in inner
                 .jobs
                 .values_mut()
@@ -338,11 +406,10 @@ impl WorkerJobRegistry {
     }
 
     pub fn static_progress(&self, id: u64) -> Option<goose_vector::ScanByteBudget> {
-        self.inner
-            .lock()
-            .jobs
-            .get(&id)
-            .map(|j| j.static_progress.clone())
+        self.inner.lock().jobs.get_mut(&id).map(|j| {
+            j.last_activity = lease_now();
+            j.static_progress.clone()
+        })
     }
 
     pub(crate) fn register_stage_resources(
@@ -441,11 +508,15 @@ impl WorkerJobRegistry {
             .entry(job_id)
             .or_insert_with(|| Job::new(spill_runtime));
         job.static_progress.set_read_limits(limits)?;
+        job.last_activity = lease_now();
         if profile_shuffle {
             job.shuffle_profile.get_or_insert_with(Default::default);
         }
         if scan_charge.is_some() {
             job.scan_charge = scan_charge;
+        }
+        if let Some(store) = guard.store.upgrade() {
+            store.open_job(job_id);
         }
         Ok(())
     }
@@ -479,8 +550,9 @@ impl WorkerJobRegistry {
         &self,
         job_id: u64,
     ) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> {
-        let inner = self.inner.lock();
-        let job = inner.jobs.get(&job_id)?;
+        let mut inner = self.inner.lock();
+        let job = inner.jobs.get_mut(&job_id)?;
+        job.last_activity = lease_now();
         Some((Arc::clone(&job.cancelled), job.deadline.unwrap_or_default()))
     }
 
@@ -521,6 +593,9 @@ impl WorkerJobRegistry {
     fn clear_with_timeout(&self, job_id: u64, timeout: Duration) -> Result<(), DistributedError> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get(&job_id) else {
+            let drain = inner.clear(job_id);
+            drop(inner);
+            drain();
             return Ok(());
         };
         let cancelled = Arc::clone(&job.cancelled);
@@ -528,7 +603,10 @@ impl WorkerJobRegistry {
         self.stage_done_cv.notify_all();
         let start_ns = GlobalContext::current().monotonic_ns();
         let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
-        while let Some(job) = inner.jobs.get(&job_id) {
+        loop {
+            let Some(job) = inner.jobs.get(&job_id) else {
+                return Ok(());
+            };
             if !Arc::ptr_eq(&cancelled, &job.cancelled) {
                 return Ok(());
             }
@@ -546,9 +624,9 @@ impl WorkerJobRegistry {
             self.stage_done_cv
                 .wait_for(&mut inner, Duration::from_nanos(timeout_ns - elapsed_ns));
         }
-        let removed = inner.clear(job_id);
+        let drain = inner.clear(job_id);
         drop(inner);
-        drop(removed);
+        drain();
         Ok(())
     }
 }

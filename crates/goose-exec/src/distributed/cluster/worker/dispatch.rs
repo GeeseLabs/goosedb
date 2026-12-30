@@ -254,6 +254,13 @@ fn dispatch_worker_request(
         return WireMessage::error(ErrorCode::Cancelled, "Query deadline expired");
     }
     let wire_err = |e: DistributedError| WireMessage::from_distributed(e);
+    if matches!(
+        msg,
+        WireMessage::OpenJob { .. } | WireMessage::CancelJob { .. } | WireMessage::ClearJob { .. }
+    ) && let Err(err) = state.inbox.watch_shuffle(&state.partition_store)
+    {
+        return wire_err(err);
+    }
     let io_err = |e: Exn<IoError>| WireMessage::from_distributed(DistributedError::from_io_exn(&e));
     let require_storage = || -> exn::Result<&Arc<dyn WorkerStorageProvider>, IoError> {
         state.storage.as_ref().ok_or_else(|| {
@@ -374,7 +381,6 @@ fn dispatch_worker_request(
                 Arc::clone(lease)
             };
             let charge = Arc::new(move |bytes| lease.charge(bytes));
-            state.partition_store.open_job(job_id);
             state
                 .inbox
                 .open_with_read_limits(job_id, spill, Some(charge), read_limits, profile_shuffle)
@@ -390,7 +396,6 @@ fn dispatch_worker_request(
                 Ok(rt) => rt,
                 Err(e) => return wire_err(e),
             };
-            state.partition_store.open_job(job_id);
             state
                 .inbox
                 .open_with_read_limits(job_id, spill_rt, None, read_limits, profile_shuffle)
@@ -400,10 +405,9 @@ fn dispatch_worker_request(
             let profile = state.inbox.shuffle_profile(job_id);
             // Wake any blocked pipelined producers or consumers before draining active stages.
             state.partition_store.cancel_job(job_id);
+            // The registry unlinks shuffle data when the last stage leaves,
+            // even if this RPC times out waiting for it.
             let drained = state.inbox.clear(job_id);
-            if matches!(msg, WireMessage::ClearJob { .. }) {
-                state.partition_store.clear_job(job_id);
-            }
             let lease = state.scan_credits.lock().remove(&job_id);
             if drained.is_ok()
                 && matches!(msg, WireMessage::ClearJob { .. })
