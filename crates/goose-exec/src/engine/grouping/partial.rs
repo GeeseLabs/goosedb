@@ -154,14 +154,17 @@ impl PartialOutput<'_> {
     }
 }
 
+fn streaming_partial_driver_cap_for_memory(host_memory_bytes: Option<usize>) -> usize {
+    host_memory_bytes
+        .map(|bytes| (bytes / 64).clamp(32 << 20, 256 << 20))
+        .unwrap_or(64 << 20)
+}
+
 /// Bytes a streaming partial keeps per driver before emitting groups. A partial only
 /// pre-reduces shuffle volume, so a larger table mainly holds memory that an overlapped
 /// consumer stage on the same worker needs for its decoders and final aggregation.
-pub fn streaming_partial_driver_cap() -> usize {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
-        .map(|bytes| (bytes / 64).clamp(32 << 20, 256 << 20))
-        .unwrap_or(64 << 20)
+pub fn streaming_partial_driver_cap(host: &goose_ir::GlobalContext) -> usize {
+    streaming_partial_driver_cap_for_memory(host.memory_capacity_bytes())
 }
 
 /// True when the query pool has less than a quarter of its limit left. The partial then
@@ -201,13 +204,16 @@ impl<'a> DriverPartialAgg<'a> {
         };
         let flush_before_ingest =
             hard_limit != usize::MAX && exec.partial_accumulates_multiple_values();
+        let driver_cap = match ctx.memory_pool.as_ref().and_then(|pool| pool.host()) {
+            Some(host) => streaming_partial_driver_cap(host),
+            None => streaming_partial_driver_cap_for_memory(ctx.config.host_memory_bytes),
+        };
         Self {
             exec,
             state,
             reservation: MemoryReservation::new(ctx.memory_pool.clone(), "HashAggStreamingPartial"),
             output,
-            soft_limit: (hard_limit / effective_drivers.max(1) / 2)
-                .clamp(1, streaming_partial_driver_cap()),
+            soft_limit: (hard_limit / effective_drivers.max(1) / 2).clamp(1, driver_cap),
             flush_before_ingest,
             batch_size: ctx.config.batch_size.max(1),
             flushed_any: false,

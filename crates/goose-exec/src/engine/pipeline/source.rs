@@ -37,14 +37,6 @@ use goose_vector::Vector;
 use goose_vector::source::PrefetchLimit;
 use parking_lot::Mutex;
 
-use super::Rank;
-use super::scan_bloom::BloomFilteredTableSource;
-use super::scan_bloom::CompiledScanBloom;
-pub(crate) use super::scan_bloom::runtime_filter_from_scan_key_set;
-pub(crate) use super::scan_bloom::utf8_runtime_filter_from_scan_bloom;
-pub use super::scan_topn::ScanTopN;
-use super::sorted_join_source::build_asof_source;
-use super::union::execute_filtered_union;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
@@ -59,6 +51,14 @@ use crate::engine::execute_node_stream;
 use crate::engine::grouping::GroupingRequest;
 use crate::engine::grouping::compute_step_needed_cols;
 use crate::engine::grouping::execute_grouping_filtered;
+use crate::engine::pipeline::Rank;
+use crate::engine::pipeline::scan_bloom::BloomFilteredTableSource;
+use crate::engine::pipeline::scan_bloom::CompiledScanBloom;
+pub(crate) use crate::engine::pipeline::scan_bloom::runtime_filter_from_scan_key_set;
+pub(crate) use crate::engine::pipeline::scan_bloom::utf8_runtime_filter_from_scan_bloom;
+pub use crate::engine::pipeline::scan_topn::ScanTopN;
+use crate::engine::pipeline::sorted_join_source::build_asof_source;
+use crate::engine::pipeline::union::execute_filtered_union;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
@@ -1051,7 +1051,7 @@ pub fn build_scan_source(
     })
 }
 
-pub(super) fn build_pipeline_source<'plan>(
+pub(crate) fn build_pipeline_source<'plan>(
     plan: &'plan PhysicalPlan,
     steps: &mut Vec<StreamStep>,
     runtime_filters: Vec<RuntimeFilter>,

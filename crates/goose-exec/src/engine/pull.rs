@@ -853,8 +853,12 @@ pub fn execute_physical_plan_stream(
 }
 
 impl LocalStreamContext {
-    /// Capture cancellation, budgets, runtimes and tenant scopes without retaining catalog borrows.
-    pub fn capture(context: &ExecutionContext<'_>) -> exn::Result<Self, ExecError> {
+    /// Capture cancellation, budgets, runtimes and tenant scopes against an explicit host
+    /// [`GlobalContext`] without retaining catalog borrows.
+    pub fn capture_for_host(
+        context: &ExecutionContext<'_>,
+        host: Arc<GlobalContext>,
+    ) -> exn::Result<Self, ExecError> {
         let mut config = context.config.clone();
         // The stream runs on other threads and after this call returns, so it keeps the
         // tighter of the configured deadline and the one active here.
@@ -872,9 +876,15 @@ impl LocalStreamContext {
             pool,
             parent_cancelled: context.shared_cancelled(),
             cancelled: Arc::new(AtomicBool::new(false)),
-            global: GlobalContext::current(),
+            global: host,
             ctes: CteResults::default(),
         })
+    }
+
+    /// Capture cancellation, budgets, runtimes and tenant scopes without retaining catalog borrows.
+    pub fn capture(context: &ExecutionContext<'_>) -> exn::Result<Self, ExecError> {
+        let host = MemoryPool::resolve_host(context.memory_pool.as_ref());
+        Self::capture_for_host(context, host)
     }
 
     /// Transfer a bound physical plan and its catalog snapshot into the stream.

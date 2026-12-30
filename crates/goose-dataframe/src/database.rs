@@ -27,8 +27,8 @@ use goose_io::ArrowArrayStream;
 use goose_io::LocalFileStore;
 use goose_io::LocationPolicy;
 use goose_io::caching::CachingObjectStore;
-use goose_io::caching::close_process_cache;
-use goose_io::caching::install_process_cache;
+use goose_io::caching::close_process_cache_in;
+use goose_io::caching::install_process_cache_in;
 use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -50,6 +50,7 @@ use crate::DataFrameError;
 
 #[non_exhaustive]
 pub struct DatabaseOptions {
+    host: Option<Arc<GlobalContext>>,
     /// Pre-parsed workspace specification applied before any `workspace_dsl` override.
     pub workspace: Option<WorkspaceSpec>,
     pub workspace_dsl: Option<String>,
@@ -67,6 +68,13 @@ pub struct DatabaseOptions {
 impl DatabaseOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets an explicit parent [`GlobalContext`] for the opened database instead of the
+    /// default process host context.
+    pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     pub fn with_workspace(mut self, dsl: impl Into<String>) -> Self {
@@ -126,6 +134,7 @@ impl DatabaseOptions {
 impl Default for DatabaseOptions {
     fn default() -> Self {
         Self {
+            host: None,
             workspace: None,
             workspace_dsl: None,
             scratch_dir: None,
@@ -192,17 +201,31 @@ pub struct Database {
 impl Database {
     pub fn open(
         uri_or_path: &str,
+        mut opts: DatabaseOptions,
+    ) -> exn::Result<Arc<Self>, DataFrameError> {
+        let explicit = opts.host.take();
+        let host = explicit
+            .as_deref()
+            .unwrap_or_else(|| GlobalContext::global().as_ref());
+        Self::open_for_host(host, uri_or_path, opts)
+    }
+
+    /// Opens an embedded database forked from an explicit parent [`GlobalContext`].
+    pub fn open_for_host(
+        host: &GlobalContext,
+        uri_or_path: &str,
         opts: DatabaseOptions,
     ) -> exn::Result<Arc<Self>, DataFrameError> {
         crate::register_allocator_purge_hook();
-        let global = goose_vector::ContainerMemory::fork_database_host(&GlobalContext::current());
+        let global = goose_vector::ContainerMemory::fork_database_host(host);
         let _scope = global.enter();
         // Keep the baseline for table admission. A pool capped at the host ceiling
         // still has no tighter query budget.
-        let memory_limit_bytes = opts
-            .memory_limit_bytes
-            .or_else(|| goose_vector::ContainerMemory::current().map(|host| host.limit()));
-        let mut config = ExecutionConfig::default().with_memory_limit_bytes(memory_limit_bytes);
+        let memory_limit_bytes = opts.memory_limit_bytes.or_else(|| {
+            goose_vector::ContainerMemory::current_for_host(&global).map(|host| host.limit())
+        });
+        let mut config =
+            ExecutionConfig::for_host(&global).with_memory_limit_bytes(memory_limit_bytes);
         if let Some(n) = opts.num_threads {
             config = config.with_num_drivers(n);
         }
@@ -273,7 +296,9 @@ impl Database {
             }
         };
         restricted |= policy != LocationPolicy::default();
-        let mut ctx = SessionContext::with_config(config).with_location_policy(policy);
+        let mut ctx = SessionContext::with_config(config)
+            .with_global_context(Arc::clone(&global))
+            .with_location_policy(policy);
         let mut workspace = opts.workspace.unwrap_or_default();
         if let Some(dsl) = opts.workspace_dsl {
             workspace =
@@ -314,7 +339,7 @@ impl Database {
         ctx = ctx.with_restricted_runtime(restricted);
         ctx.apply_workspace(&workspace, posture.clone())?;
         let settings = opts.cache_settings.unwrap_or_else(|| {
-            let defaults = goose_io::CacheSettings::default();
+            let defaults = goose_io::CacheSettings::for_host(&global);
             goose_io::CacheSettings {
                 cache_disk_bytes: defaults.cache_disk_bytes.min(64 << 20),
                 cache_memory_bytes: defaults.cache_memory_bytes.min(96 << 20),
@@ -353,11 +378,19 @@ impl Database {
             let inner_store: Arc<dyn goose_io::ObjectStore> = Arc::new(
                 LocalFileStore::with_policy(ctx.location_policy().local.clone()),
             );
+            let io = goose_io::IoGlobalContext::of(&global);
+            let cache_host = Arc::clone(&global);
             let cache = goose_io::run_io(async move {
-                CachingObjectStore::open(&dir_owned, &settings_owned, inner_store).await
+                CachingObjectStore::open_for_host(
+                    cache_host,
+                    &dir_owned,
+                    &settings_owned,
+                    inner_store,
+                )
+                .await
             })
             .map_err(DataFrameError::from_io)?;
-            install_process_cache(Arc::new(cache)).map_err(DataFrameError::from_io)?;
+            install_process_cache_in(&io, Arc::new(cache)).map_err(DataFrameError::from_io)?;
         }
         Ok(Arc::new(Self {
             global,
@@ -432,12 +465,11 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        let _scope = self.global.enter();
-        goose_io::IoGlobalContext::current()
-            .spill_governor()
-            .drain_cleanup();
+        let io = goose_io::IoGlobalContext::of(&self.global);
+        io.spill_governor().drain_cleanup();
         if self.owns_cache {
-            let _ = goose_io::run_io(close_process_cache());
+            let _scope = self.global.enter();
+            let _ = goose_io::run_io(async move { close_process_cache_in(&io).await });
         }
     }
 }

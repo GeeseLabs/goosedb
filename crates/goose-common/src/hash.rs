@@ -37,26 +37,11 @@ pub fn hash_value(value: impl Hash) -> u64 {
     hasher.digest()
 }
 
-/// Seed for process-local tables: random per process, or derived from the master seed
-/// when the calling thread runs under a simulation runtime.
-fn ambient_seed() -> Option<u64> {
-    if !crate::runtime::simulation_installed() {
-        return None;
-    }
-    crate::GlobalContext::current()
-        .simulation()
-        .map(|runtime| runtime.hash_seed())
-}
+const DEFAULT_TABLE_SEED: u64 = 0;
 
 fn process_builder() -> &'static Xxh3_64Builder {
-    static BUILDER: LazyLock<Xxh3_64Builder> = LazyLock::new(|| {
-        let current = crate::GlobalContext::current();
-        let seed = match current.simulation() {
-            Some(runtime) => runtime.hash_seed(),
-            None => current.entropy_u64(crate::runtime::EntropyDomain::Hash),
-        };
-        Xxh3_64Builder::with_seed(seed)
-    });
+    static BUILDER: LazyLock<Xxh3_64Builder> =
+        LazyLock::new(|| Xxh3_64Builder::with_seed(DEFAULT_TABLE_SEED));
     &BUILDER
 }
 
@@ -84,12 +69,11 @@ fn seeded_hasher(seed: Option<u64>) -> Xxh3_64 {
     }
 }
 
-/// Hashes with the process seed, which never changes for the life of the process.
+/// Hashes with the fixed process seed, which never changes for the life of the process.
 /// A map, probe table or fingerprint built under one context therefore agrees with
-/// lookups from any other context, including one with a simulation runtime. Being a
-/// unit value it cannot carry a simulation seed, so use it only where the seed never
-/// reaches a result (lookups and equality). Tables whose iteration order is observable
-/// use [`TableHashState`], which captures a simulation's seed at construction.
+/// lookups from any other context, including one with a simulation runtime. Tables whose
+/// iteration order should follow an explicit seed or host simulation runtime use
+/// [`TableHashState::with_seed`] or [`TableHashState::for_host`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TableHashBuilder;
 
@@ -102,20 +86,42 @@ impl BuildHasher for TableHashBuilder {
     }
 }
 
-/// Table hasher captured at construction: the process seed, or the simulation seed
-/// when the table was created under a simulation runtime. A table never changes
-/// hashers after construction, even if it moves to another thread or context.
+/// Table hasher with an explicit seed, or the deterministic default seed when constructed
+/// via [`Default`]. Use [`TableHashState::for_host`] or [`TableHashState::with_seed`] when
+/// a table should follow a specific simulation runtime or explicit seed; a table never
+/// changes hashers after construction, even if it moves to another thread or context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableHashState {
-    /// Zero selects the process seed; simulation seeds are never zero.
+    /// Zero selects the fixed default builder; simulation seeds are never zero.
     seed: u64,
 }
 
-impl Default for TableHashState {
-    fn default() -> Self {
+impl TableHashState {
+    #[inline]
+    pub const fn new() -> Self {
         Self {
-            seed: ambient_seed().unwrap_or(0),
+            seed: DEFAULT_TABLE_SEED,
         }
+    }
+
+    #[inline]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { seed }
+    }
+
+    #[inline]
+    pub fn for_host(host: &crate::GlobalContext) -> Self {
+        let seed = host
+            .simulation()
+            .map_or(DEFAULT_TABLE_SEED, |runtime| runtime.hash_seed());
+        Self { seed }
+    }
+}
+
+impl Default for TableHashState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -124,7 +130,7 @@ impl BuildHasher for TableHashState {
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        seeded_hasher((self.seed != 0).then_some(self.seed))
+        seeded_hasher((self.seed != DEFAULT_TABLE_SEED).then_some(self.seed))
     }
 }
 

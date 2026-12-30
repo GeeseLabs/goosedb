@@ -33,11 +33,10 @@ fn streaming_partial_driver_cap_scales_with_memory_capacity() {
         (None, 64 << 20),
     ];
     for &(capacity, cap) in cases {
-        let _guard = goose_ir::GlobalContext::isolated()
+        let host = goose_ir::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(capacity)
-            .build()
-            .enter();
-        assert_eq!(streaming_partial_driver_cap(), cap);
+            .build();
+        assert_eq!(streaming_partial_driver_cap(&host), cap);
     }
 }
 
@@ -48,7 +47,6 @@ fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
     let host = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(None)
         .build();
-    let _host = host.enter();
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let count = goose_ir::count_star();
     let spec = crate::operators::hash_agg::AggSpec::from_expr(&count, &schema).unwrap();
@@ -75,7 +73,7 @@ fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
         )
         .unwrap()
     };
-    let cfg = ExecutionConfig::default();
+    let cfg = ExecutionConfig::for_host(&host);
     let catalog = std::collections::HashMap::new();
     let emitted = Arc::new(parking_lot::Mutex::new(0usize));
     let sink = |pool: &Arc<MemoryPool>| {
@@ -91,14 +89,14 @@ fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
     };
 
     // A large worker budget no longer lets each driver hold half of it.
-    let large = MemoryPool::new(1 << 40);
+    let large = MemoryPool::for_host(1 << 40, Arc::clone(&host));
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(large.clone());
     let output = sink(&large);
     let agg = DriverPartialAgg::new(exec.clone(), PartialSink::Pull(&output), 4, &ctx);
-    assert_eq!(agg.soft_limit, streaming_partial_driver_cap());
+    assert_eq!(agg.soft_limit, streaming_partial_driver_cap(&host));
     drop(agg);
 
-    let pool = MemoryPool::new(64 << 20);
+    let pool = MemoryPool::for_host(64 << 20, Arc::clone(&host));
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
     let output = sink(&pool);
     let mut agg = DriverPartialAgg::new(exec.clone(), PartialSink::Pull(&output), 1, &ctx);
