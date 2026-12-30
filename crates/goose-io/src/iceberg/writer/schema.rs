@@ -21,7 +21,6 @@ use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_ir::plan::IcebergTemporalType;
 
-use super::prepare::validate_bound_table;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergDataFormat;
@@ -37,6 +36,7 @@ use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::writer::prepare::validate_bound_table;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -144,7 +144,7 @@ fn overwrite_reusable_field<'a>(
     })
 }
 
-pub(super) fn evolve_overwrite_schema(
+pub(crate) fn evolve_overwrite_schema(
     updated: &mut IcebergTableMetadata,
     schema: &Schema,
     options: &SinkOptions,
@@ -267,7 +267,7 @@ pub fn evolve_overwrite_partition_spec(
 }
 
 /// Nanosecond timestamps exist from format version 3.
-pub(super) fn validate_type_versions(
+pub(crate) fn validate_type_versions(
     schema: &IcebergSchema,
     format_version: u8,
 ) -> exn::Result<(), IoError> {
@@ -285,7 +285,7 @@ pub(super) fn validate_type_versions(
     Ok(())
 }
 
-pub(super) fn ir_schema_to_iceberg(
+pub(crate) fn ir_schema_to_iceberg(
     schema: &Schema,
     schema_id: i32,
     options: &SinkOptions,
@@ -438,7 +438,7 @@ pub fn build_partition_spec(
     Ok(PartitionSpec { spec_id, fields })
 }
 
-pub(super) fn validate_inherited_schema(
+pub(crate) fn validate_inherited_schema(
     current: &IcebergSchema,
     incoming: &Schema,
     options: &SinkOptions,

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local, remote, and snapshot-reopening constructors for [`super::IcebergTableSource`].
+//! Local, remote, and snapshot-reopening constructors for
+//! [`crate::iceberg::reader::IcebergTableSource`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -24,12 +25,6 @@ use std::sync::atomic::AtomicUsize;
 use goose_ir::DataType;
 use parking_lot::RwLock;
 
-use super::GooseFileCache;
-use super::IcebergTableSource;
-use super::LazyDeleteCache;
-use super::ParquetFooterCache;
-use super::ResolvedDirs;
-use super::statistics;
 use crate::IoError;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
@@ -42,6 +37,12 @@ use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::local_iceberg_path;
 use crate::iceberg::metadata::resolve_checked_iceberg_location;
+use crate::iceberg::reader::GooseFileCache;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::LazyDeleteCache;
+use crate::iceberg::reader::ParquetFooterCache;
+use crate::iceberg::reader::ResolvedDirs;
+use crate::iceberg::reader::statistics;
 use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::table_source::ScanPlanStats;

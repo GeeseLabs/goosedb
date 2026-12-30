@@ -19,18 +19,18 @@ use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
-use super::metadata::IcebergTableMetadata;
-use super::rest_table::MAX_COMMIT_ATTEMPTS;
-use super::rest_table::RestCommit;
-use super::rest_table::RestTable;
-use super::rest_table::commit_backoff;
-use super::s3_cas_catalog::S3CasCatalogAdapter;
-use super::s3_cas_catalog::S3CasCommit;
-use super::s3_cas_catalog::S3CasTableTarget;
-use super::writer::serialize_iceberg_metadata_json;
 use crate::CommitOutcome;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
+use crate::iceberg::rest_table::RestCommit;
+use crate::iceberg::rest_table::RestTable;
+use crate::iceberg::rest_table::commit_backoff;
+use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use crate::iceberg::s3_cas_catalog::S3CasCommit;
+use crate::iceberg::s3_cas_catalog::S3CasTableTarget;
+use crate::iceberg::writer::serialize_iceberg_metadata_json;
 
 /// Rebase rules applied when opening a bound catalog table whose pointer advanced since bind time.
 #[derive(Clone, Copy)]

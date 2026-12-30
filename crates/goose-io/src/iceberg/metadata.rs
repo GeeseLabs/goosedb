@@ -26,9 +26,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::stored_type::StoredType;
 use crate::IoError;
 pub use crate::child_uri;
+use crate::iceberg::stored_type::StoredType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,7 +46,7 @@ pub struct IcebergField {
     pub write_default: Option<serde_json::Value>,
 }
 
-pub(super) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, IcebergTemporalType> {
+pub(crate) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, IcebergTemporalType> {
     fields
         .iter()
         .filter_map(|field| field.temporal_type().map(|ty| (field.name.clone(), ty)))
@@ -54,7 +54,7 @@ pub(super) fn temporal_columns(fields: &[IcebergField]) -> BTreeMap<String, Iceb
 }
 
 /// Nested fields read as Variant, whose primitive encoding cannot retain their field IDs.
-pub(super) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
+pub(crate) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
     if let Some(field) = fields.iter().find(|f| f.primitive_type().is_none()) {
         exn::bail!(IoError::invalid_sql(format!(
             "Cannot write nested Iceberg column '{}' as Variant",
@@ -65,7 +65,7 @@ pub(super) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), I
 }
 
 /// Values execute in microseconds, so rewriting data files would drop stored nanoseconds.
-pub(super) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
+pub(crate) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
     if let Some(field) = fields.iter().find(|field| {
         field.any_field(|_, ty| {
             matches!(
@@ -85,7 +85,7 @@ pub(super) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(
 
 impl IcebergField {
     /// Visit only schema nodes, excluding names, documentation and default values.
-    pub(super) fn any_field(&self, predicate: impl Fn(Option<i32>, &Value) -> bool) -> bool {
+    pub(crate) fn any_field(&self, predicate: impl Fn(Option<i32>, &Value) -> bool) -> bool {
         fn visit(
             id: Option<i32>,
             ty: &Value,
@@ -114,7 +114,7 @@ impl IcebergField {
         self.field_type.as_str()
     }
 
-    pub(super) fn temporal_type(&self) -> Option<IcebergTemporalType> {
+    pub(crate) fn temporal_type(&self) -> Option<IcebergTemporalType> {
         IcebergTemporalType::parse(self.primitive_type()?)
     }
 
@@ -154,16 +154,16 @@ pub struct PartitionField {
 
 impl PartitionField {
     /// Only single-source transforms can be projected onto a source column.
-    pub(super) fn single_source_id(&self) -> Option<i32> {
+    pub(crate) fn single_source_id(&self) -> Option<i32> {
         self.source_id.filter(|_| self.source_ids.is_none())
     }
 
-    pub(super) fn source<'a>(&self, sources: &'a [IcebergField]) -> Option<&'a IcebergField> {
+    pub(crate) fn source<'a>(&self, sources: &'a [IcebergField]) -> Option<&'a IcebergField> {
         let id = self.single_source_id()?;
         sources.iter().find(|field| field.id == id)
     }
 
-    pub(super) fn resolve<'a>(
+    pub(crate) fn resolve<'a>(
         &self,
         sources: &'a [IcebergField],
     ) -> Option<(&'a IcebergField, PartitionTransform, DataType)> {
@@ -200,7 +200,7 @@ fn fill_legacy_partition_field_ids(fields: &mut serde_json::Value) {
     }
 }
 
-pub(super) fn legacy_partition_fields(
+pub(crate) fn legacy_partition_fields(
     mut fields: serde_json::Value,
 ) -> serde_json::Result<Vec<PartitionField>> {
     fill_legacy_partition_field_ids(&mut fields);
@@ -216,7 +216,7 @@ pub struct PartitionSpec {
 
 impl PartitionSpec {
     /// An empty spec is writable. A spec with even one unknown field is read-only.
-    pub(super) fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>> {
+    pub(crate) fn write_fields(&self, sources: &[IcebergField]) -> Option<Vec<PartitionConfig>> {
         self.fields
             .iter()
             .map(|field| {
@@ -230,7 +230,7 @@ impl PartitionSpec {
             .collect()
     }
 
-    pub(super) fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError> {
+    pub(crate) fn validate_for_write(&self, schema: &IcebergSchema) -> exn::Result<(), IoError> {
         if let Some(field) = self
             .fields
             .iter()
@@ -304,7 +304,7 @@ struct MappedFieldEntry {
     names: Vec<String>,
 }
 
-pub(super) fn read_write_options(
+pub(crate) fn read_write_options(
     properties: &HashMap<String, String>,
 ) -> exn::Result<SinkOptions, IoError> {
     fn number<T: std::str::FromStr>(value: &str, property: &str) -> exn::Result<T, IoError> {
@@ -450,7 +450,7 @@ impl IcebergDataFormat {
 
 /// Validates `options` against `schema` for an Iceberg write whose data files use either the
 /// format named in `options.format_options["write.format.default"]` or `fallback_format`.
-pub(super) fn validate_iceberg_write_options(
+pub(crate) fn validate_iceberg_write_options(
     options: &SinkOptions,
     schema: &goose_ir::Schema,
     fallback_format: Option<IcebergDataFormat>,
@@ -531,7 +531,7 @@ impl IcebergTableMetadata {
 
     /// Records the data file format a writer requested through the `write.format.default`
     /// entry of `options.format_options`, rejecting a format this engine cannot write.
-    pub(super) fn apply_requested_data_format(
+    pub(crate) fn apply_requested_data_format(
         &mut self,
         options: &SinkOptions,
     ) -> exn::Result<(), IoError> {
@@ -545,7 +545,7 @@ impl IcebergTableMetadata {
         Ok(())
     }
 
-    pub(super) fn set_write_options(&mut self, options: &SinkOptions) {
+    pub(crate) fn set_write_options(&mut self, options: &SinkOptions) {
         let keep_profile = self.properties.contains_key("goose.write.profile")
             && options.profile == Default::default();
         let mut put = |key: &str, value: String| {
@@ -610,7 +610,7 @@ impl IcebergTableMetadata {
         Self::parse_and_validate(raw, key)
     }
 
-    pub(super) fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
+    pub(crate) fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
         struct MetadataHeader {

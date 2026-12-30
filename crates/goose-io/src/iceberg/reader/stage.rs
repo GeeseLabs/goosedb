@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Distributed stage-scan serialization and reconstruction for [`super::IcebergTableSource`].
+//! Distributed stage-scan serialization and reconstruction for
+//! [`crate::iceberg::reader::IcebergTableSource`].
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,21 +25,21 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use parking_lot::RwLock;
 
-use super::FileOrigin;
-use super::GooseFileCache;
-use super::IcebergTableSource;
-use super::LazyDeleteCache;
-use super::ParquetFooterCache;
-use super::ParsedManifest;
-use super::PrunedManifestScan;
-use super::ResolvedDirs;
-use super::TrackedFile;
-use super::deletes;
-use super::pos_delete_applies;
 use crate::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::resolve_checked_iceberg_location;
+use crate::iceberg::reader::FileOrigin;
+use crate::iceberg::reader::GooseFileCache;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::LazyDeleteCache;
+use crate::iceberg::reader::ParquetFooterCache;
+use crate::iceberg::reader::ParsedManifest;
+use crate::iceberg::reader::PrunedManifestScan;
+use crate::iceberg::reader::ResolvedDirs;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes;
+use crate::iceberg::reader::pos_delete_applies;
 use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::stage_scan::IcebergStageDataEntry;
@@ -256,7 +257,7 @@ impl IcebergTableSource {
         })
     }
 
-    pub(super) fn encode_stage_source_impl(
+    pub(crate) fn encode_stage_source_impl(
         &self,
         filters: &[Expr],
     ) -> exn::Result<Option<Vec<u8>>, IoError> {

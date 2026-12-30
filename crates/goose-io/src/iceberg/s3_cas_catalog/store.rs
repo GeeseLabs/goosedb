@@ -37,17 +37,17 @@ use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
 use goose_ir::ErrorCode;
 
-use super::io_to_anyhow;
-use super::is_s3_warehouse_uri;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::s3_cas_catalog::io_to_anyhow;
+use crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri;
 use crate::object_store::run_cleanup_io;
 use crate::run_io;
 
 /// A string field of a JSON object.
-pub(super) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
+pub(crate) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     value.get(field)?.as_str().map(str::to_owned)
 }
@@ -56,7 +56,7 @@ pub(super) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
 /// post-error settlement can tell pre-write rejections apart from errors raised after the pointer
 /// `PUT` was attempted.
 #[derive(Clone)]
-pub(super) struct PointerWriteTracker(Arc<[AtomicU64; 64]>);
+pub(crate) struct PointerWriteTracker(Arc<[AtomicU64; 64]>);
 
 impl Default for PointerWriteTracker {
     fn default() -> Self {
@@ -69,18 +69,18 @@ impl PointerWriteTracker {
         (digest(&SHA256, key.as_bytes()).as_ref()[0] & 63) as usize
     }
 
-    pub(super) fn record(&self, key: &str) {
+    pub(crate) fn record(&self, key: &str) {
         if key.contains("/_catalog/tables/") {
             self.0[Self::slot(key)].fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    pub(super) fn count(&self, key: &str) -> u64 {
+    pub(crate) fn count(&self, key: &str) -> u64 {
         self.0[Self::slot(key)].load(Ordering::Acquire)
     }
 }
 
-pub(super) struct OpenDalCasStore {
+pub(crate) struct OpenDalCasStore {
     warehouse: String,
     store: OpenDalObjectStore,
     credentials: StorageCredentials,
@@ -89,7 +89,7 @@ pub(super) struct OpenDalCasStore {
 }
 
 impl OpenDalCasStore {
-    pub(super) fn new(
+    pub(crate) fn new(
         warehouse: String,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
@@ -104,7 +104,7 @@ impl OpenDalCasStore {
         }
     }
 
-    pub(super) fn new_for_maintain(
+    pub(crate) fn new_for_maintain(
         warehouse: String,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
@@ -717,7 +717,7 @@ fn try_cleanup_local_lock_file(data_path: &Path, lock_path: &Path) {
 
 /// Removes the advisory `.{name}.lock` sidecar for a dropped local CAS pointer file once the
 /// pointer itself has been deleted and no table data remains to be rediscovered.
-pub(super) fn cleanup_local_pointer_lock(path: &Path) {
+pub(crate) fn cleanup_local_pointer_lock(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -733,7 +733,7 @@ pub(super) fn cleanup_local_pointer_lock(path: &Path) {
 /// Runs `f` while holding the per-pointer shard mutex and flock for `pointer_path`, passing the
 /// pointer file's current SHA-256 etag (`None` when the pointer file does not exist). Cleans up
 /// the lock file afterward if the pointer file does not exist.
-pub(super) fn with_local_pointer_lock<T>(
+pub(crate) fn with_local_pointer_lock<T>(
     pointer_path: &Path,
     f: impl FnOnce(Option<&str>) -> exn::Result<T, IoError>,
 ) -> exn::Result<T, IoError> {
@@ -767,7 +767,7 @@ impl LocalFsCasStore {
         Self::new_with_tracker(root, credentials, PointerWriteTracker::default())
     }
 
-    pub(super) fn new_with_tracker(
+    pub(crate) fn new_with_tracker(
         root: &str,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
@@ -786,7 +786,7 @@ impl LocalFsCasStore {
         })
     }
 
-    pub(super) fn new_for_maintain_with_tracker(
+    pub(crate) fn new_for_maintain_with_tracker(
         root: &str,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,

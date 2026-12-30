@@ -21,24 +21,6 @@ use fastant::Instant;
 use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 
-use super::COMPACTION_STAGING;
-use super::CompactionGroupOutcome;
-use super::CompactionGroupTask;
-use super::CompactionRequest;
-use super::CompactionStagedOutput;
-use super::CompactionStrategy;
-use super::DEFAULT_COMPACT_TARGET_FILE_BYTES;
-use super::FileRefKey;
-use super::RUN_LOCK;
-use super::SnapshotPin;
-use super::open_run_lock;
-use super::remote_compaction_staging_dir;
-use super::sort::SortSpec;
-use super::sort::compact_sorted;
-use super::sort::curve_bounds;
-use super::validate_compaction_staging;
-use super::validate_maintenance_layout;
-use super::validate_output_spec;
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
@@ -46,6 +28,24 @@ use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
+use crate::iceberg::compact::COMPACTION_STAGING;
+use crate::iceberg::compact::CompactionGroupOutcome;
+use crate::iceberg::compact::CompactionGroupTask;
+use crate::iceberg::compact::CompactionRequest;
+use crate::iceberg::compact::CompactionStagedOutput;
+use crate::iceberg::compact::CompactionStrategy;
+use crate::iceberg::compact::DEFAULT_COMPACT_TARGET_FILE_BYTES;
+use crate::iceberg::compact::FileRefKey;
+use crate::iceberg::compact::RUN_LOCK;
+use crate::iceberg::compact::SnapshotPin;
+use crate::iceberg::compact::open_run_lock;
+use crate::iceberg::compact::remote_compaction_staging_dir;
+use crate::iceberg::compact::sort::SortSpec;
+use crate::iceberg::compact::sort::compact_sorted;
+use crate::iceberg::compact::sort::curve_bounds;
+use crate::iceberg::compact::validate_compaction_staging;
+use crate::iceberg::compact::validate_maintenance_layout;
+use crate::iceberg::compact::validate_output_spec;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
@@ -71,9 +71,9 @@ type Scope<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'a;
 #[derive(Clone, Copy)]
 pub struct CompactionExecution<'a> {
     task: &'a CompactionGroupTask,
-    pub(super) strategy: CompactionStrategy,
-    pub(super) directions: &'a [(bool, bool)],
-    pub(super) parallel: Option<(usize, &'a Scope<'a>)>,
+    pub(crate) strategy: CompactionStrategy,
+    pub(crate) directions: &'a [(bool, bool)],
+    pub(crate) parallel: Option<(usize, &'a Scope<'a>)>,
 }
 
 impl<'a> From<&'a CompactionGroupTask> for CompactionExecution<'a> {
@@ -105,7 +105,7 @@ impl<'a> CompactionExecution<'a> {
     }
 }
 
-pub(super) fn checkpoint() -> exn::Result<(), IoError> {
+pub(crate) fn checkpoint() -> exn::Result<(), IoError> {
     if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
         || goose_vector::ScanByteBudget::current()
             .read_cancellation()
@@ -648,7 +648,7 @@ impl<'a> PartOutputSink<'a> {
     }
 }
 
-pub(super) struct RollingPartWriter<'a, 's> {
+pub(crate) struct RollingPartWriter<'a, 's> {
     src: &'a IcebergTableSource,
     field_ids: &'a [i32],
     format: IcebergDataFormat,
@@ -702,7 +702,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         }
     }
 
-    pub(super) fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
         checkpoint()?;
         let mut start = 0;
         while start < batch.num_rows {
@@ -760,7 +760,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         Ok(())
     }
 
-    pub(super) fn flush_encoders(&mut self) -> exn::Result<(), IoError> {
+    pub(crate) fn flush_encoders(&mut self) -> exn::Result<(), IoError> {
         if !self.pending.is_empty() {
             let (_, scope) = self.parallel.unwrap();
             let count = self.pending.len();
@@ -794,7 +794,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         Ok(())
     }
 
-    pub(super) fn finish_all(
+    pub(crate) fn finish_all(
         mut self,
     ) -> exn::Result<(Vec<CompactionStagedOutput>, u64, u64), IoError> {
         if let Some((w, rel)) = self.active.take() {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Manifest/partition/file-stats pruning and delete-to-data path matching for
-//! [`super::IcebergTableSource`].
+//! [`crate::iceberg::reader::IcebergTableSource`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -28,34 +28,34 @@ use goose_ir::PartitionTransform as Transform;
 use goose_ir::ScalarValue;
 use parking_lot::RwLock;
 
-use super::IcebergTableSource;
-use super::ParsedManifest;
-use super::TrackedFile;
-use super::deletes::CanonicalPartitionValue as PartitionValue;
-use super::live_entries;
-use super::partition::PartitionPruner;
 use crate::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::ParsedManifest;
+use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes::CanonicalPartitionValue as PartitionValue;
+use crate::iceberg::reader::live_entries;
+use crate::iceberg::reader::partition::PartitionPruner;
 use crate::table_source::ScanPlanStats;
 
-pub(super) struct SurvivingDataEntry<'a> {
-    pub(super) file_key: String,
-    pub(super) tracked: &'a TrackedFile,
-    pub(super) lineage: (Option<i64>, i64),
+pub(crate) struct SurvivingDataEntry<'a> {
+    pub(crate) file_key: String,
+    pub(crate) tracked: &'a TrackedFile,
+    pub(crate) lineage: (Option<i64>, i64),
 }
 
-pub(super) struct PrunedManifestScan<'a> {
-    pub(super) surviving: Vec<SurvivingDataEntry<'a>>,
-    pub(super) legacy_pos_deletes: Vec<TrackedFile>,
-    pub(super) legacy_eq_deletes: Vec<TrackedFile>,
+pub(crate) struct PrunedManifestScan<'a> {
+    pub(crate) surviving: Vec<SurvivingDataEntry<'a>>,
+    pub(crate) legacy_pos_deletes: Vec<TrackedFile>,
+    pub(crate) legacy_eq_deletes: Vec<TrackedFile>,
 }
 
 impl IcebergTableSource {
-    pub(super) fn is_data_file_pruned(&self, tracked: &TrackedFile, zone_filters: &[Expr]) -> bool {
+    pub(crate) fn is_data_file_pruned(&self, tracked: &TrackedFile, zone_filters: &[Expr]) -> bool {
         let part_spec = self.partition_specs.get(&tracked.spec_id);
         let file_stats = self.build_data_file_stats(&tracked.file);
         can_prune_with_filters(zone_filters, &self.schema, &file_stats)
@@ -95,7 +95,7 @@ impl IcebergTableSource {
         pruner.can_prune(zone_filters)
     }
 
-    pub(super) fn can_prune_data_manifest(
+    pub(crate) fn can_prune_data_manifest(
         &self,
         manifest: &ManifestListEntry,
         filters: &[Expr],
@@ -117,7 +117,7 @@ impl IcebergTableSource {
 
     // Legacy writers could mix deletes into data manifests. A list count is usable
     // only when separate delete manifests account for all live deletes.
-    pub(super) fn data_manifests_may_mix_deletes(&self) -> bool {
+    pub(crate) fn data_manifests_may_mix_deletes(&self) -> bool {
         let Some(deletes) = self
             .active_snapshot_summary
             .get("total-delete-files")
@@ -128,7 +128,7 @@ impl IcebergTableSource {
         self.listed_delete_file_count() != Some(deletes)
     }
 
-    pub(super) fn live_data_file_count(&self, idx: usize, may_mix_deletes: bool) -> Option<usize> {
+    pub(crate) fn live_data_file_count(&self, idx: usize, may_mix_deletes: bool) -> Option<usize> {
         if let Some(parsed) = self.manifest_cache.read().get(&idx) {
             return Some(parsed.data.len());
         }
@@ -136,7 +136,7 @@ impl IcebergTableSource {
         (count == 0 || !may_mix_deletes).then_some(count)
     }
 
-    pub(super) fn prune_data_manifests(
+    pub(crate) fn prune_data_manifests(
         &self,
         zone_filters: &[Expr],
         has_empty_rf: bool,
@@ -172,7 +172,7 @@ impl IcebergTableSource {
         Ok((surviving_manifests, stats))
     }
 
-    pub(super) fn collect_surviving_data_entries<'a>(
+    pub(crate) fn collect_surviving_data_entries<'a>(
         &self,
         surviving_manifests: &'a [Arc<ParsedManifest>],
         zone_filters: &[Expr],
@@ -218,7 +218,7 @@ impl IcebergTableSource {
         })
     }
 
-    pub(super) fn can_prune_data_partition(
+    pub(crate) fn can_prune_data_partition(
         &self,
         file: &DataFileEntry,
         spec: &PartitionSpec,
@@ -242,7 +242,7 @@ impl IcebergTableSource {
         pruner.can_prune(filters)
     }
 
-    pub(super) fn build_data_file_stats(&self, df: &DataFileEntry) -> Vec<Option<ColumnStats>> {
+    pub(crate) fn build_data_file_stats(&self, df: &DataFileEntry) -> Vec<Option<ColumnStats>> {
         let mut out = vec![None; self.schema.len()];
 
         for &col_idx in self.id_to_col_idx.values() {
@@ -334,7 +334,7 @@ pub(crate) fn normalize_data_file_key(
 /// of its components; a file that is not a symbolic link resolves to its resolved directory
 /// joined with its name, so a scan resolves each directory once and checks each file once.
 #[derive(Default)]
-pub(super) struct ResolvedDirs(RwLock<HashMap<PathBuf, Option<PathBuf>>>);
+pub(crate) struct ResolvedDirs(RwLock<HashMap<PathBuf, Option<PathBuf>>>);
 
 impl ResolvedDirs {
     /// The resolved form of an absolute `path` whose last component is an existing entry
@@ -364,7 +364,7 @@ impl ResolvedDirs {
 
 impl IcebergTableSource {
     /// [`normalize_data_file_key`] of `location`, resolving each directory once per source.
-    pub(super) fn data_file_key(&self, location: &str) -> String {
+    pub(crate) fn data_file_key(&self, location: &str) -> String {
         let resolved =
             resolve_iceberg_location(&self.table_dir, Some(&self.table_location), location);
         if crate::is_remote_uri(&resolved) {

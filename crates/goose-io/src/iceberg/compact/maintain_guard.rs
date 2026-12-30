@@ -34,10 +34,10 @@ use std::sync::Arc;
 use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 
-use super::CompactBackend;
-use super::FileRefKey;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::compact::CompactBackend;
+use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::reader::IcebergTableSource;
@@ -98,7 +98,7 @@ impl RowsetDigest {
         }
     }
 
-    pub(super) fn update_row(&mut self, batch: &RowVector, row: usize, col_indices: &[usize]) {
+    pub(crate) fn update_row(&mut self, batch: &RowVector, row: usize, col_indices: &[usize]) {
         let mut hasher = blake3::Hasher::new_keyed(&self.key);
         hasher.update(b"goosedb-maintain-row-v1");
         hasher.update(&(col_indices.len() as u64).to_le_bytes());
@@ -370,23 +370,23 @@ fn verify_mixed_v3_rowset_and_lineage(
     Ok(())
 }
 
-pub(super) struct RowsetVerifyCtx<'a> {
-    pub(super) backend: &'a CompactBackend,
-    pub(super) metadata: &'a IcebergTableMetadata,
-    pub(super) prev_snapshot_id: i64,
-    pub(super) next_snapshot_id: i64,
-    pub(super) input_keys: &'a HashSet<FileRefKey>,
-    pub(super) output_keys: &'a HashSet<FileRefKey>,
-    pub(super) manifest_list: &'a [ManifestListEntry],
-    pub(super) manifest_unassigned_rows: &'a [i64],
-    pub(super) snapshot_first_row_id: Option<i64>,
-    pub(super) input_has_complete_lineage: bool,
+pub(crate) struct RowsetVerifyCtx<'a> {
+    pub(crate) backend: &'a CompactBackend,
+    pub(crate) metadata: &'a IcebergTableMetadata,
+    pub(crate) prev_snapshot_id: i64,
+    pub(crate) next_snapshot_id: i64,
+    pub(crate) input_keys: &'a HashSet<FileRefKey>,
+    pub(crate) output_keys: &'a HashSet<FileRefKey>,
+    pub(crate) manifest_list: &'a [ManifestListEntry],
+    pub(crate) manifest_unassigned_rows: &'a [i64],
+    pub(crate) snapshot_first_row_id: Option<i64>,
+    pub(crate) input_has_complete_lineage: bool,
 }
 
 /// Verifies at the commit boundary that compacted output files in `next_snapshot_id` contain the
 /// exact logical rowset (and preserved Iceberg v3 row lineage when inputs carry lineage) of the
 /// replaced input files in `prev_snapshot_id` after applying all active deletes.
-pub(super) fn verify_compaction_rowset_equivalence(
+pub(crate) fn verify_compaction_rowset_equivalence(
     ctx: &RowsetVerifyCtx<'_>,
 ) -> exn::Result<(), IoError> {
     let RowsetVerifyCtx {

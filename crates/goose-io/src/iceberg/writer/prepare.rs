@@ -29,15 +29,6 @@ use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_ir::WriteOriginWire;
 
-use super::IcebergCommitMode;
-use super::IcebergCommitResult;
-use super::allocate_snapshot_id;
-use super::schema::build_partition_spec;
-use super::schema::evolve_overwrite_partition_spec;
-use super::schema::evolve_overwrite_schema;
-use super::schema::ir_schema_to_iceberg;
-use super::schema::validate_inherited_schema;
-use super::schema::validate_type_versions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogRebasePolicy;
@@ -58,6 +49,15 @@ use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::temporal_columns;
+use crate::iceberg::writer::IcebergCommitMode;
+use crate::iceberg::writer::IcebergCommitResult;
+use crate::iceberg::writer::allocate_snapshot_id;
+use crate::iceberg::writer::schema::build_partition_spec;
+use crate::iceberg::writer::schema::evolve_overwrite_partition_spec;
+use crate::iceberg::writer::schema::evolve_overwrite_schema;
+use crate::iceberg::writer::schema::ir_schema_to_iceberg;
+use crate::iceberg::writer::schema::validate_inherited_schema;
+use crate::iceberg::writer::schema::validate_type_versions;
 use crate::object_store::ObjectStore;
 
 /// Maximum number of recent snapshots scanned when matching `goose.idempotency_key`.
@@ -65,16 +65,16 @@ pub(crate) const MAX_IDEMPOTENCY_HISTORY_SCAN: usize = 1024;
 
 /// Running totals that a snapshot summary reports for the whole table.
 #[derive(Clone, Copy)]
-pub(super) struct SnapshotTotals {
-    pub(super) files: i64,
-    pub(super) records: i64,
-    pub(super) bytes: Option<i64>,
-    pub(super) delete_files: Option<i64>,
-    pub(super) pos_deletes: Option<i64>,
-    pub(super) eq_deletes: Option<i64>,
-    pub(super) small_data_files: u64,
-    pub(super) puffin_dv_files: u64,
-    pub(super) unclustered_bytes: u64,
+pub(crate) struct SnapshotTotals {
+    pub(crate) files: i64,
+    pub(crate) records: i64,
+    pub(crate) bytes: Option<i64>,
+    pub(crate) delete_files: Option<i64>,
+    pub(crate) pos_deletes: Option<i64>,
+    pub(crate) eq_deletes: Option<i64>,
+    pub(crate) small_data_files: u64,
+    pub(crate) puffin_dv_files: u64,
+    pub(crate) unclustered_bytes: u64,
 }
 
 impl SnapshotTotals {
@@ -93,42 +93,42 @@ impl SnapshotTotals {
 
 /// The metadata and identifiers a commit builds its snapshot on. An append carries the
 /// current manifests and totals; an overwrite starts from an evolved schema and spec.
-pub(super) struct PreparedCommitState {
-    pub(super) metadata: IcebergTableMetadata,
-    pub(super) mode: IcebergCommitMode,
-    pub(super) now_ms: i64,
-    pub(super) effective_format_version: u8,
-    pub(super) next_version: u64,
-    pub(super) next_snapshot_id: i64,
-    pub(super) next_seq: i64,
-    pub(super) parent_snapshot_id: Option<i64>,
-    pub(super) active_schema: IcebergSchema,
-    pub(super) active_part_spec: Option<PartitionSpec>,
-    pub(super) existing_entries: Vec<ManifestEntry>,
-    pub(super) prior_manifests: Vec<ManifestListEntry>,
-    pub(super) prior_meta_log_entry: Option<(i64, String)>,
-    pub(super) prior_totals: SnapshotTotals,
+pub(crate) struct PreparedCommitState {
+    pub(crate) metadata: IcebergTableMetadata,
+    pub(crate) mode: IcebergCommitMode,
+    pub(crate) now_ms: i64,
+    pub(crate) effective_format_version: u8,
+    pub(crate) next_version: u64,
+    pub(crate) next_snapshot_id: i64,
+    pub(crate) next_seq: i64,
+    pub(crate) parent_snapshot_id: Option<i64>,
+    pub(crate) active_schema: IcebergSchema,
+    pub(crate) active_part_spec: Option<PartitionSpec>,
+    pub(crate) existing_entries: Vec<ManifestEntry>,
+    pub(crate) prior_manifests: Vec<ManifestListEntry>,
+    pub(crate) prior_meta_log_entry: Option<(i64, String)>,
+    pub(crate) prior_totals: SnapshotTotals,
 }
 
 /// Target storage location for [`prepare_commit_state`].
-pub(super) struct CommitStorageTarget<'a> {
-    pub(super) store: Option<&'a Arc<dyn ObjectStore>>,
-    pub(super) table_dir: &'a Path,
-    pub(super) table_uri: &'a str,
-    pub(super) force_file_uri_location: bool,
+pub(crate) struct CommitStorageTarget<'a> {
+    pub(crate) store: Option<&'a Arc<dyn ObjectStore>>,
+    pub(crate) table_dir: &'a Path,
+    pub(crate) table_uri: &'a str,
+    pub(crate) force_file_uri_location: bool,
 }
 
 /// Write schema, partitioning, mode, options, and timestamp for [`prepare_commit_state`].
-pub(super) struct CommitWriteSpec<'a> {
-    pub(super) schema: &'a Schema,
-    pub(super) partition_by: &'a [String],
-    pub(super) mode: IcebergCommitMode,
-    pub(super) options: &'a SinkOptions,
-    pub(super) now_ms: i64,
+pub(crate) struct CommitWriteSpec<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) partition_by: &'a [String],
+    pub(crate) mode: IcebergCommitMode,
+    pub(crate) options: &'a SinkOptions,
+    pub(crate) now_ms: i64,
 }
 
 impl PreparedCommitState {
-    pub(super) fn next_row_id_after(&self, rows: i64) -> exn::Result<Option<i64>, IoError> {
+    pub(crate) fn next_row_id_after(&self, rows: i64) -> exn::Result<Option<i64>, IoError> {
         if self.effective_format_version < 3 {
             return Ok(None);
         }
@@ -174,7 +174,7 @@ pub fn new_empty_metadata(
 /// `goose.managed_by` owner, and naming a different owner is rejected. Ad-hoc writers cannot
 /// squat `goose.managed_by` on table creation; only a matching `Managed` writer or `Override`
 /// may create a managed table.
-pub(super) fn apply_new_table_properties(
+pub(crate) fn apply_new_table_properties(
     metadata: &mut IcebergTableMetadata,
     location: &str,
     options: &SinkOptions,
@@ -199,7 +199,7 @@ pub(super) fn apply_new_table_properties(
     check_write_origin(Some(metadata), location, options)
 }
 
-pub(super) fn replace_properties(
+pub(crate) fn replace_properties(
     metadata: &mut IcebergTableMetadata,
     location: &str,
     options: &SinkOptions,
@@ -217,7 +217,7 @@ pub(super) fn replace_properties(
 
 /// Rejects a write that would replace `existing` metadata of a table owned by another
 /// writer. A new table has no owner yet.
-pub(super) fn check_write_origin(
+pub(crate) fn check_write_origin(
     existing: Option<&IcebergTableMetadata>,
     location: &str,
     options: &SinkOptions,
@@ -251,7 +251,7 @@ pub(crate) fn new_table_uuid() -> String {
 
 /// Assign missing table identity only to the metadata being published. A v1 read
 /// must not invent a different UUID each time the table is opened.
-pub(super) fn upgrade_table_format(metadata: &mut IcebergTableMetadata, requested: u8) -> u8 {
+pub(crate) fn upgrade_table_format(metadata: &mut IcebergTableMetadata, requested: u8) -> u8 {
     let version = requested.max(metadata.format_version as u8);
     metadata.format_version = i32::from(version);
     if metadata.table_uuid.is_empty() {
@@ -599,9 +599,11 @@ pub(crate) fn preflight_existing_overwrite(
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
         find_latest_metadata_location_in_store(&store, location)?
     } else {
-        super::load_existing_metadata_version(&crate::local_path_from_location(location)?)?
-            .map(|(version, path, meta)| path_to_file_uri(&path).map(|uri| (version, uri, meta)))
-            .transpose()?
+        crate::iceberg::writer::load_existing_metadata_version(&crate::local_path_from_location(
+            location,
+        )?)?
+        .map(|(version, path, meta)| path_to_file_uri(&path).map(|uri| (version, uri, meta)))
+        .transpose()?
     };
     let Some((_, _, meta)) = &existing else {
         return Ok(false);
@@ -628,7 +630,7 @@ pub(crate) fn preflight_existing_overwrite(
             partition_by,
             mode: IcebergCommitMode::Overwrite,
             options,
-            now_ms: super::current_timestamp_ms(),
+            now_ms: crate::iceberg::writer::current_timestamp_ms(),
         },
     )?;
     let rows = i64::try_from(expected_rows)
@@ -639,7 +641,7 @@ pub(crate) fn preflight_existing_overwrite(
 
 /// A write bound by INSERT must still target the same table and layout when
 /// staging starts and on every attempt to publish the snapshot.
-pub(super) fn validate_bound_table(
+pub(crate) fn validate_bound_table(
     metadata: Option<&IcebergTableMetadata>,
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
@@ -872,7 +874,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     )
 }
 
-pub(super) fn prepare_commit_state(
+pub(crate) fn prepare_commit_state(
     existing: Option<(u64, String, IcebergTableMetadata)>,
     retry_id: Option<i64>,
     target: CommitStorageTarget<'_>,
@@ -921,7 +923,7 @@ pub(super) fn prepare_commit_state(
             schema.len() as i32,
         );
         apply_new_table_properties(&mut metadata, table_uri, options)?;
-        super::publish::set_new_sort_order(&mut metadata, &options.sort_order)?;
+        crate::iceberg::writer::publish::set_new_sort_order(&mut metadata, &options.sort_order)?;
         metadata.set_write_options(options);
         metadata.apply_requested_data_format(options)?;
         return Ok(PreparedCommitState {

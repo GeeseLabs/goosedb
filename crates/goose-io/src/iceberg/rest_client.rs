@@ -789,7 +789,7 @@ impl IcebergRestClient {
         let path = self.namespaces_path().await?;
         let enc_ns = encode_uri_segment(namespace.as_bytes());
         let draft = ViewMetadata::create(
-            super::writer::prepare::new_table_uuid(),
+            crate::iceberg::writer::prepare::new_table_uuid(),
             request
                 .location
                 .clone()

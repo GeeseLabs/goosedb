@@ -81,7 +81,7 @@ pub fn load_existing_metadata_version(
 }
 
 /// Only called when creating metadata. Existing table orders survive later writes.
-pub(super) fn set_new_sort_order(
+pub(crate) fn set_new_sort_order(
     metadata: &mut IcebergTableMetadata,
     keys: &[goose_ir::SinkSortField],
 ) -> exn::Result<(), IoError> {
@@ -284,7 +284,7 @@ pub(crate) enum RemoteMetadataPublish {
     Ambiguous(exn::Exn<IoError>),
 }
 
-pub(super) fn publish_remote_metadata_cas(
+pub(crate) fn publish_remote_metadata_cas(
     store: &OpenDalObjectStore,
     meta_uri: &str,
     meta_bytes: Vec<u8>,
@@ -349,7 +349,7 @@ pub(crate) fn is_definite_publish_rejection(code: goose_ir::ErrorCode) -> bool {
     )
 }
 
-pub(super) fn write_remote_version_hint(
+pub(crate) fn write_remote_version_hint(
     store: &OpenDalObjectStore,
     publish_root: &str,
     version: u64,
@@ -399,7 +399,7 @@ pub(crate) fn write_remote_metadata_and_hint(
     Ok(meta_uri)
 }
 
-pub(super) fn local_file_len(path: &Path) -> exn::Result<i64, IoError> {
+pub(crate) fn local_file_len(path: &Path) -> exn::Result<i64, IoError> {
     Ok(std::fs::metadata(path)
         .map_err(|e| IoError::internal(format!("Failed to stat {}: {e}", path.display())))?
         .len() as i64)

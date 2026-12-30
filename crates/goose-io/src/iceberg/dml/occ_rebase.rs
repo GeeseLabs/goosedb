@@ -23,12 +23,12 @@ use std::collections::HashSet;
 
 use roaring::RoaringTreemap;
 
-use super::DmlConflictPolicy;
 use crate::IoError;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::LoadedSnapshotEntries;
 use crate::iceberg::compact::TrackedManifestEntry;
+use crate::iceberg::dml::DmlConflictPolicy;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
@@ -60,13 +60,13 @@ const REPLACE_FORBIDDEN_ADDED_DELETE_KEYS: &[&str] = &[
 
 /// Validated intervening snapshot lineage between a DML request's `base_snapshot_id` and the
 /// current table head.
-pub(super) struct RebaseContext {
-    pub(super) base_snapshot_id: i64,
-    pub(super) base_seq: i64,
-    pub(super) intervening_snaps: HashSet<i64>,
-    pub(super) intervening_ordered: Vec<i64>,
-    pub(super) allow_intervening_deletes: bool,
-    pub(super) all_intervening_pure_replace: bool,
+pub(crate) struct RebaseContext {
+    pub(crate) base_snapshot_id: i64,
+    pub(crate) base_seq: i64,
+    pub(crate) intervening_snaps: HashSet<i64>,
+    pub(crate) intervening_ordered: Vec<i64>,
+    pub(crate) allow_intervening_deletes: bool,
+    pub(crate) all_intervening_pure_replace: bool,
 }
 
 fn summary_zero(snap: &IcebergSnapshot, key: &str) -> bool {
@@ -98,7 +98,7 @@ fn is_disjoint_dml_op(snap: &IcebergSnapshot) -> bool {
 
 /// Validates that every intervening snapshot strictly between `base_snapshot_id` and
 /// `metadata.current_snapshot_id` satisfies `policy` on an unchanged schema.
-pub(super) fn validate_dml_rebase_chain(
+pub(crate) fn validate_dml_rebase_chain(
     metadata: &IcebergTableMetadata,
     base_snapshot_id: i64,
     base_schema_id: Option<i32>,
@@ -184,7 +184,7 @@ pub(super) fn validate_dml_rebase_chain(
 /// head snapshot and that any intervening deletes affecting a targeted data file are strictly
 /// disjoint Puffin deletion vectors (`delta_dv ∩ req_pos == ∅`) under
 /// `DmlConflictPolicy::Disjoint`.
-pub(super) fn validate_dml_rebase_disjointness(
+pub(crate) fn validate_dml_rebase_disjointness(
     ctx: &RebaseContext,
     metadata: &IcebergTableMetadata,
     backend: &CompactBackend,
@@ -246,7 +246,7 @@ pub(super) fn validate_dml_rebase_disjointness(
             continue;
         }
         let all_target_dvs = applicable_intervening.iter().all(|del| {
-            super::is_puffin_dv(&del.entry)
+            crate::iceberg::dml::is_puffin_dv(&del.entry)
                 && del
                     .entry
                     .data_file
@@ -261,7 +261,7 @@ pub(super) fn validate_dml_rebase_disjointness(
         }
         let record_count = u64::try_from(data.entry.data_file.record_count)
             .map_err(|_| IoError::data_corruption("Negative Iceberg data file record count"))?;
-        let (dv_head, head_has_non_dv) = super::load_existing_dv(
+        let (dv_head, head_has_non_dv) = crate::iceberg::dml::load_existing_dv(
             backend,
             base_uri,
             &key,
@@ -292,7 +292,7 @@ pub(super) fn validate_dml_rebase_disjointness(
                 base_loaded.insert(entries)
             }
         };
-        let (dv_base, _) = super::load_existing_dv(
+        let (dv_base, _) = crate::iceberg::dml::load_existing_dv(
             backend,
             base_uri,
             &key,
@@ -320,7 +320,7 @@ pub(super) fn validate_dml_rebase_disjointness(
     clippy::too_many_arguments,
     reason = "mirrors validate_dml_rebase_disjointness inputs plus the missing target key set"
 )]
-pub(super) fn missing_targets_replaced_solely_by_pure_replace(
+pub(crate) fn missing_targets_replaced_solely_by_pure_replace(
     ctx: &RebaseContext,
     metadata: &IcebergTableMetadata,
     backend: &CompactBackend,

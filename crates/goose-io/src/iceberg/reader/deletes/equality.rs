@@ -33,15 +33,15 @@ use goose_vector::SpillFileWriter;
 use goose_vector::SpillWriterCharge;
 use goose_vector::Vector;
 
-use super::EqKeyValue;
-use super::MAX_DELETE_CACHE_BYTES;
 use crate::IoError;
+use crate::iceberg::reader::deletes::EqKeyValue;
+use crate::iceberg::reader::deletes::MAX_DELETE_CACHE_BYTES;
 use crate::local_io::IoMemoryCharge;
 
 // The key schema is fixed by the equality field IDs. Flat byte keys live in one
 // allocation; the open-addressed directory stores four-byte arena offsets.
 #[derive(Default)]
-pub(super) struct ByteKeys {
+pub(crate) struct ByteKeys {
     bytes: Vec<u8>,
     slots: Vec<u32>,
     count: usize,
@@ -144,7 +144,7 @@ impl<'a> Key<'a> {
     }
 }
 
-pub(super) enum Keys {
+pub(crate) enum Keys {
     Int32(TableSet<i32>),
     Int64(TableSet<i64>),
     Integer(TableSet<i128>),
@@ -152,7 +152,7 @@ pub(super) enum Keys {
 }
 
 impl Keys {
-    pub(super) fn new(single: Option<&DataType>) -> Self {
+    pub(crate) fn new(single: Option<&DataType>) -> Self {
         match single {
             Some(DataType::Int32 | DataType::Date32) => Self::Int32(TableSet::default()),
             Some(DataType::Int64 | DataType::TimestampMicros) => Self::Int64(TableSet::default()),
@@ -203,7 +203,7 @@ impl Keys {
         }
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         match self {
             Self::Int32(s) => s.capacity() * 6,
             Self::Int64(s) => s.capacity() * 11,
@@ -230,7 +230,7 @@ impl Keys {
 
 const SPILL_BLOCK: usize = 64 << 10;
 
-pub(super) struct SpillWriter {
+pub(crate) struct SpillWriter {
     writer: crate::spill::DiskSpillFileWriter,
     root: tempfile::TempDir,
     chunks: Vec<Vec<usize>>,
@@ -238,7 +238,7 @@ pub(super) struct SpillWriter {
     charge: SpillWriterCharge,
 }
 
-pub(super) struct SpillKeys {
+pub(crate) struct SpillKeys {
     reader: crate::spill::DiskSpillFileReader,
     _root: tempfile::TempDir,
     chunks: Vec<Vec<usize>>,
@@ -313,7 +313,7 @@ impl SpillWriter {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> exn::Result<SpillKeys, IoError> {
+    pub(crate) fn finish(mut self) -> exn::Result<SpillKeys, IoError> {
         for part in 0..self.buffers.len() {
             self.flush(part)?;
         }
@@ -392,9 +392,9 @@ impl SpillKeys {
 
 pub struct EqualityDeleteSet {
     pub equality_ids: Vec<i32>,
-    pub(super) keys: Keys,
+    pub(crate) keys: Keys,
     has_null: bool,
-    pub(super) spill: Option<Box<SpillKeys>>,
+    pub(crate) spill: Option<Box<SpillKeys>>,
     charge: IoMemoryCharge,
 }
 
@@ -408,14 +408,14 @@ impl std::fmt::Debug for EqualityDeleteSet {
     }
 }
 
-pub(super) fn delete_budget() -> usize {
+pub(crate) fn delete_budget() -> usize {
     ContainerMemory::current().map_or(MAX_DELETE_CACHE_BYTES, |b| {
         (b.effective_limit() / 8).min(MAX_DELETE_CACHE_BYTES)
     })
 }
 
 impl EqualityDeleteSet {
-    pub(super) fn new(equality_ids: Vec<i32>, keys: Keys) -> Self {
+    pub(crate) fn new(equality_ids: Vec<i32>, keys: Keys) -> Self {
         Self {
             equality_ids,
             keys,
@@ -425,11 +425,11 @@ impl EqualityDeleteSet {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         !self.has_null && self.keys.len() == 0 && self.spill.is_none()
     }
 
-    pub(super) fn append(
+    pub(crate) fn append(
         &mut self,
         columns: &[Vector],
         rows: usize,
@@ -476,7 +476,7 @@ impl EqualityDeleteSet {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, writer: Option<SpillWriter>) -> exn::Result<Self, IoError> {
+    pub(crate) fn finish(mut self, writer: Option<SpillWriter>) -> exn::Result<Self, IoError> {
         if let Some(writer) = writer {
             self.spill = Some(Box::new(writer.finish()?));
         }
@@ -510,9 +510,9 @@ impl EqualityDeleteSet {
 
 #[derive(Debug)]
 pub struct BoundEqualityDelete {
-    pub(in crate::iceberg::reader) table_col_indices: Vec<usize>,
+    pub(crate) table_col_indices: Vec<usize>,
     sets: Vec<Arc<EqualityDeleteSet>>,
-    pub(super) nested: Vec<(usize, Vec<String>, DataType)>,
+    pub(crate) nested: Vec<(usize, Vec<String>, DataType)>,
 }
 
 impl BoundEqualityDelete {
@@ -633,7 +633,7 @@ fn collapse_same_id_delete_sets(sets: Vec<Arc<EqualityDeleteSet>>) -> Vec<Arc<Eq
     result
 }
 
-pub(super) fn collapse_file_equality_deletes(
+pub(crate) fn collapse_file_equality_deletes(
     sets: Vec<Arc<EqualityDeleteSet>>,
 ) -> Vec<Arc<EqualityDeleteSet>> {
     if sets.len() <= 1 {
@@ -645,7 +645,7 @@ pub(super) fn collapse_file_equality_deletes(
         .collect()
 }
 
-pub(super) fn group_by_ids(
+pub(crate) fn group_by_ids(
     sets: impl IntoIterator<Item = Arc<EqualityDeleteSet>>,
 ) -> Vec<Vec<Arc<EqualityDeleteSet>>> {
     let mut groups = Vec::new();

@@ -17,8 +17,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::IcebergTableMetadata;
 use crate::IoError;
+use crate::iceberg::metadata::IcebergTableMetadata;
 
 /// Child names are scoped to a parent field ID. The separator distinguishes them from root names.
 pub(crate) fn child_mapping_key(parent: i32, name: &str) -> String {

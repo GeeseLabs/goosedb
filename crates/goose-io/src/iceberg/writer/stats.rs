@@ -597,7 +597,7 @@ fn staged_leaf_columns(
         .collect()
 }
 
-pub(super) fn is_nan_scalar(value: &ScalarValue) -> bool {
+pub(crate) fn is_nan_scalar(value: &ScalarValue) -> bool {
     match value {
         ScalarValue::Float32(v) => v.is_nan(),
         ScalarValue::Float64(v) => v.is_nan(),
@@ -605,14 +605,14 @@ pub(super) fn is_nan_scalar(value: &ScalarValue) -> bool {
     }
 }
 
-pub(super) type ColumnBounds = (
+pub(crate) type ColumnBounds = (
     HashMap<i32, Vec<u8>>,
     HashMap<i32, Vec<u8>>,
     HashMap<i32, i64>,
     HashMap<i32, i64>,
 );
 
-pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
+pub(crate) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
     let mut lower = HashMap::new();
     let mut upper = HashMap::new();
     let mut nulls = HashMap::new();

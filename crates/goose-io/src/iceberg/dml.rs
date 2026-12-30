@@ -168,7 +168,7 @@ impl IcebergDmlRequest {
 type Scope<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'a;
 
 #[derive(Default)]
-struct Execution<'a> {
+pub(crate) struct Execution<'a> {
     memory: Option<&'a goose_vector::SinkMemoryReservations>,
     parallel: Option<(usize, &'a Scope<'a>)>,
 }
@@ -469,7 +469,7 @@ pub fn is_retryable_physical_replace_conflict(err: &exn::Exn<IoError>) -> bool {
             .any(|cause| cause.error().is::<PhysicalReplaceConflict>())
 }
 
-pub(super) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
+pub(crate) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
     crate::iceberg::health::is_puffin_dv_entry(entry)
 }
 
@@ -1079,7 +1079,7 @@ fn commit_once(
     }
 }
 
-pub(super) fn load_existing_dv(
+pub(crate) fn load_existing_dv(
     backend: &CompactBackend,
     base_uri: &str,
     key: &FileRefKey,

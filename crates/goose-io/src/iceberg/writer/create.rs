@@ -19,23 +19,6 @@ use std::path::Path;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
-use super::IcebergTableWriter;
-use super::commit::validate_format_version;
-use super::prepare::apply_new_table_properties;
-use super::prepare::check_write_origin;
-use super::prepare::new_empty_metadata;
-use super::prepare::upgrade_table_format;
-use super::prepare::validate_bound_table;
-use super::prepare::validate_expected_snapshot_id;
-use super::publish::current_timestamp_ms;
-use super::publish::load_existing_metadata_version;
-use super::publish::serialize_iceberg_metadata_json;
-use super::publish::write_metadata_and_hint;
-use super::publish::write_remote_metadata_and_hint;
-use super::schema::build_partition_spec;
-use super::schema::evolve_overwrite_partition_spec;
-use super::schema::evolve_overwrite_schema;
-use super::schema::ir_schema_to_iceberg;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -44,6 +27,23 @@ use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::rest_table::LoadedRestTable;
 use crate::iceberg::rest_table::RestTable;
 use crate::iceberg::rest_table::UNASSIGNED_LOCATION;
+use crate::iceberg::writer::IcebergTableWriter;
+use crate::iceberg::writer::commit::validate_format_version;
+use crate::iceberg::writer::prepare::apply_new_table_properties;
+use crate::iceberg::writer::prepare::check_write_origin;
+use crate::iceberg::writer::prepare::new_empty_metadata;
+use crate::iceberg::writer::prepare::upgrade_table_format;
+use crate::iceberg::writer::prepare::validate_bound_table;
+use crate::iceberg::writer::prepare::validate_expected_snapshot_id;
+use crate::iceberg::writer::publish::current_timestamp_ms;
+use crate::iceberg::writer::publish::load_existing_metadata_version;
+use crate::iceberg::writer::publish::serialize_iceberg_metadata_json;
+use crate::iceberg::writer::publish::write_metadata_and_hint;
+use crate::iceberg::writer::publish::write_remote_metadata_and_hint;
+use crate::iceberg::writer::schema::build_partition_spec;
+use crate::iceberg::writer::schema::evolve_overwrite_partition_spec;
+use crate::iceberg::writer::schema::evolve_overwrite_schema;
+use crate::iceberg::writer::schema::ir_schema_to_iceberg;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -272,7 +272,11 @@ fn build_empty_table_metadata(
             .checked_add(1)
             .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
         let mut updated = prev_meta;
-        super::prepare::replace_properties(&mut updated, &spec.table_uri, spec.options)?;
+        crate::iceberg::writer::prepare::replace_properties(
+            &mut updated,
+            &spec.table_uri,
+            spec.options,
+        )?;
         updated.apply_requested_data_format(spec.options)?;
         upgrade_table_format(&mut updated, spec.options.format_version.unwrap_or(2));
         if spec.force_file_uri_location && !updated.location.starts_with("file://") {
@@ -310,7 +314,10 @@ fn build_empty_table_metadata(
             spec.schema.len() as i32,
         );
         apply_new_table_properties(&mut metadata, &spec.table_uri, spec.options)?;
-        super::publish::set_new_sort_order(&mut metadata, &spec.options.sort_order)?;
+        crate::iceberg::writer::publish::set_new_sort_order(
+            &mut metadata,
+            &spec.options.sort_order,
+        )?;
         metadata.set_write_options(spec.options);
         metadata.apply_requested_data_format(spec.options)?;
         Ok(BuiltTableMetadata {

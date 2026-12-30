@@ -106,7 +106,7 @@ pub(crate) enum IcebergParquetReader {
 }
 
 impl IcebergParquetReader {
-    pub(super) fn get_row_group(
+    pub(crate) fn get_row_group(
         &self,
         rg_idx: usize,
     ) -> exn::Result<Box<dyn RowGroupReader + '_>, IoError> {
@@ -300,8 +300,9 @@ impl IcebergTableSource {
         let Some(fields) = spec.write_fields(&self.ice_fields) else {
             return Ok(None);
         };
-        let mut options = super::metadata::read_write_options(&self.properties)?;
-        options.iceberg_temporal_columns = super::metadata::temporal_columns(&self.ice_fields);
+        let mut options = crate::iceberg::metadata::read_write_options(&self.properties)?;
+        options.iceberg_temporal_columns =
+            crate::iceberg::metadata::temporal_columns(&self.ice_fields);
         options.iceberg_base_spec = Some(Box::new(goose_ir::IcebergBaseSpec {
             spec_id: spec.spec_id,
             table_uuid: uuid.clone(),
@@ -844,7 +845,7 @@ impl IcebergTableSource {
         Ok(self.store_cached_footer(resolved_key.to_owned(), footer))
     }
 
-    pub(super) fn open_parquet_reader(
+    pub(crate) fn open_parquet_reader(
         &self,
         key: &str,
     ) -> exn::Result<(Arc<ParquetMetaData>, IcebergParquetReader), IoError> {

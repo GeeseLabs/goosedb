@@ -28,8 +28,6 @@ use goose_vector::TableSource;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
-use super::Execution;
-use super::checkpoint;
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
@@ -41,6 +39,8 @@ use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::ManifestWriteGuard;
 use crate::iceberg::compact::SnapshotFileIndex;
 use crate::iceberg::compact::TrackedManifestEntry;
+use crate::iceberg::dml::Execution;
+use crate::iceberg::dml::checkpoint;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ROW_ID;
@@ -50,19 +50,19 @@ use crate::iceberg::metadata::reject_nanosecond_fields;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::compute_parquet_footer_stats_from_metadata;
 
-pub(super) struct CowRewriteCtx<'a> {
-    pub(super) index: &'a SnapshotFileIndex,
-    pub(super) execution: &'a Execution<'a>,
-    pub(super) backend: &'a CompactBackend,
-    pub(super) metadata: &'a IcebergTableMetadata,
-    pub(super) active_schema: &'a IcebergSchema,
-    pub(super) ir_schema: &'a Schema,
-    pub(super) base_snapshot_id: i64,
-    pub(super) base_uri: &'a str,
-    pub(super) next_snap: i64,
-    pub(super) next_seq: i64,
-    pub(super) commit_id: &'a str,
-    pub(super) credentials: &'a StorageCredentials,
+pub(crate) struct CowRewriteCtx<'a> {
+    pub(crate) index: &'a SnapshotFileIndex,
+    pub(crate) execution: &'a Execution<'a>,
+    pub(crate) backend: &'a CompactBackend,
+    pub(crate) metadata: &'a IcebergTableMetadata,
+    pub(crate) active_schema: &'a IcebergSchema,
+    pub(crate) ir_schema: &'a Schema,
+    pub(crate) base_snapshot_id: i64,
+    pub(crate) base_uri: &'a str,
+    pub(crate) next_snap: i64,
+    pub(crate) next_seq: i64,
+    pub(crate) commit_id: &'a str,
+    pub(crate) credentials: &'a StorageCredentials,
 }
 
 fn unique_locator_names(schema: &Schema) -> (String, String) {
@@ -89,7 +89,7 @@ fn unique_locator_names(schema: &Schema) -> (String, String) {
 type Rewrite = (Option<TrackedManifestEntry>, u64);
 type Job<'a> = (FileRefKey, &'a RoaringTreemap);
 
-pub(super) fn rewrite_files(
+pub(crate) fn rewrite_files(
     ctx: &CowRewriteCtx<'_>,
     jobs: &[Job<'_>],
     guard: &mut ManifestWriteGuard<'_>,

@@ -25,16 +25,16 @@ use std::sync::Arc;
 use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
 
-use super::FileRefKey;
-use super::LoadedSnapshotEntries;
-use super::TrackedManifestEntry;
-use super::validate_maintenance_layout;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::Attempt;
 use crate::iceberg::catalog::CatalogBase;
 use crate::iceberg::catalog::CatalogTableTarget;
+use crate::iceberg::compact::FileRefKey;
+use crate::iceberg::compact::LoadedSnapshotEntries;
+use crate::iceberg::compact::TrackedManifestEntry;
+use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::map_manifest_files_with_schemas;
@@ -92,7 +92,7 @@ pub(crate) struct LoadedTable {
     pub(crate) catalog_base: Option<CatalogBase>,
 }
 
-pub(super) fn validate_maintenance_version(
+pub(crate) fn validate_maintenance_version(
     metadata: &IcebergTableMetadata,
 ) -> exn::Result<(), IoError> {
     if metadata.format_version < 2 {
@@ -303,7 +303,7 @@ impl CompactBackend {
     }
 
     /// Whether commits go through a REST catalog, which lets a conflicting commit rebase.
-    pub(super) fn is_rest(&self) -> bool {
+    pub(crate) fn is_rest(&self) -> bool {
         matches!(
             self,
             Self::Remote {
@@ -519,7 +519,7 @@ fn partition_spec(
         })
 }
 
-pub(super) fn validate_output_spec(
+pub(crate) fn validate_output_spec(
     metadata: &IcebergTableMetadata,
     id: i32,
 ) -> exn::Result<(), IoError> {
@@ -535,7 +535,7 @@ pub(super) fn validate_output_spec(
     spec.validate_for_write(&lookup_schema)
 }
 
-pub(super) fn validate_output_specs(
+pub(crate) fn validate_output_specs(
     metadata: &IcebergTableMetadata,
     spec_ids: impl IntoIterator<Item = i32>,
 ) -> exn::Result<(), IoError> {
@@ -709,7 +709,7 @@ impl<'a> ManifestWriteGuard<'a> {
         }
     }
 
-    pub(super) fn write_manifest(
+    pub(crate) fn write_manifest(
         &mut self,
         ctx: &SnapshotManifestWriteCtx<'_>,
         rel_path: &str,
@@ -898,7 +898,7 @@ pub(crate) struct SnapshotManifestWriteCtx<'a> {
     pub(crate) naming: ManifestFileNaming,
 }
 
-pub(super) fn partition_lookup_schema<'a>(
+pub(crate) fn partition_lookup_schema<'a>(
     active_schema: &'a IcebergSchema,
     all_schemas: &[IcebergSchema],
     spec: &PartitionSpec,

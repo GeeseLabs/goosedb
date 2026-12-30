@@ -31,11 +31,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use self::ReadError::Ignored;
-use super::super::deletion_vector::PUFFIN_MAGIC;
-use super::super::deletion_vector::validate_puffin_tail;
-use super::IcebergTableSource;
 use crate::IoError;
+use crate::iceberg::deletion_vector::PUFFIN_MAGIC;
+use crate::iceberg::deletion_vector::validate_puffin_tail;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::reader::IcebergTableSource;
 
 const THETA: &str = "apache-datasketches-theta-v1";
 // Limit each compressed and decompressed metadata allocation during preparation.
@@ -44,7 +44,7 @@ const MAX_BYTES: usize = 8 << 20;
 const PLANNING_MANIFEST_BYTES: i64 = 256 * 1024;
 
 impl IcebergTableSource {
-    pub(super) fn manifest_file_pruning(
+    pub(crate) fn manifest_file_pruning(
         &self,
         filters: &[Expr],
     ) -> exn::Result<Option<PlannedFilePruning>, IoError> {
@@ -104,7 +104,7 @@ impl IcebergTableSource {
     }
 }
 
-pub(super) struct SnapshotStatistics {
+pub(crate) struct SnapshotStatistics {
     snapshot: i64,
     files: Vec<Value>,
     preparing: Mutex<()>,
@@ -112,10 +112,10 @@ pub(super) struct SnapshotStatistics {
 }
 
 #[derive(Default)]
-pub(super) struct Prepared {
-    pub(super) distinct_counts: HashMap<i32, Estimate<u64>>,
-    pub(super) bounds: HashMap<usize, ColumnStatistics>,
-    pub(super) ignored: Vec<&'static str>,
+pub(crate) struct Prepared {
+    pub(crate) distinct_counts: HashMap<i32, Estimate<u64>>,
+    pub(crate) bounds: HashMap<usize, ColumnStatistics>,
+    pub(crate) ignored: Vec<&'static str>,
 }
 
 impl Prepared {
@@ -127,7 +127,7 @@ impl Prepared {
 }
 
 impl SnapshotStatistics {
-    pub(super) fn new(snapshot: i64, metadata: &IcebergTableMetadata) -> Self {
+    pub(crate) fn new(snapshot: i64, metadata: &IcebergTableMetadata) -> Self {
         let files = metadata
             .extra
             .get("statistics")
@@ -145,11 +145,11 @@ impl SnapshotStatistics {
         }
     }
 
-    pub(super) fn get(&self) -> Option<&Prepared> {
+    pub(crate) fn get(&self) -> Option<&Prepared> {
         self.prepared.get()
     }
 
-    pub(super) fn prepare(&self, table: &IcebergTableSource) -> exn::Result<(), IoError> {
+    pub(crate) fn prepare(&self, table: &IcebergTableSource) -> exn::Result<(), IoError> {
         if self.get().is_some() {
             return Ok(());
         }
