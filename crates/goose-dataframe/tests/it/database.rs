@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goose_io::test_utils::sink::lock::lock_sink_target;
 use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -25,6 +26,9 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::TenantTag;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::SelectivityVector;
 
 use crate::prelude::*;
 
@@ -1227,6 +1231,79 @@ fn retain_last_requires_snapshot_expiration() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn first_create_reserves_the_name_before_writing_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let db = Database::open("", Default::default()).unwrap();
+    let a = db.session(Default::default()).unwrap();
+    let b = db.session(Default::default()).unwrap();
+    let create = |path: &std::path::Path| {
+        format!(
+            "CREATE TABLE t (n BIGINT) USING ICEBERG LOCATION '{}'",
+            path.display()
+        )
+    };
+    std::thread::scope(|scope| {
+        let gate = lock_sink_target(&first).unwrap();
+        let winner = scope.spawn(|| rows(&a, &create(&first)));
+        let start = fastant::Instant::now();
+        while a.progress().phase != "running" {
+            assert!(!winner.is_finished() && start.elapsed() < Duration::from_secs(30));
+            std::thread::yield_now();
+        }
+        let path = second.display();
+        for sql in [
+            create(&second),
+            format!("CREATE TABLE t USING PARQUET LOCATION '{path}' AS SELECT 1 AS x"),
+        ] {
+            let error = b.query(&sql, &[]).err().expect("name is reserved");
+            assert_eq!(error.code, ErrorCode::CasConflict);
+            assert!(!second.exists());
+        }
+        drop(gate);
+        winner.join().unwrap();
+    });
+    assert!(rows(&b, "SELECT n FROM t").is_empty());
+    rows(&b, "DROP TABLE t");
+    // The old directory still exists. A failed create must release its reservation.
+    assert!(b.query(&create(&first), &[]).is_err());
+    rows(&a, &create(&second));
+}
+
+#[test]
+fn register_checks_non_null_fields_before_replacing_the_table() {
+    let db = Database::open("", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::non_null("x", DataType::Int64)]));
+    let batch = |v| RowVector::new(schema.clone(), vec![v]).unwrap();
+    let values = Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Int64(7), ScalarValue::Null(DataType::Int64)],
+    )
+    .unwrap();
+    let selected =
+        batch(values.clone()).with_selection(SelectivityVector::from_sorted_u32_indices(2, &[0]));
+    session.register("t", [selected.clone()]).unwrap();
+    let dictionary = |code, mask| {
+        Vector::from_dictionary(AlignedBuffer::from_slice(&[code]), values.clone(), mask).unwrap()
+    };
+    for invalid in [
+        values.clone(),
+        Vector::new_null(DataType::Int64, 1),
+        dictionary(1, None),
+        dictionary(0, Some(Bitmap::new_all_unset(1))),
+    ] {
+        let error = session
+            .register("t", [selected.clone(), batch(invalid)])
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::TypeMismatch);
+    }
+    assert_eq!(rows(&session, "SELECT x FROM t"), [[ScalarValue::Int64(7)]]);
+    session.register("t", [batch(dictionary(0, None))]).unwrap();
 }
 
 #[test]

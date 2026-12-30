@@ -776,48 +776,33 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         let commit_props = std::mem::take(&mut spec.options.commit_properties);
         let idempotency_key = spec.options.idempotency_key.take();
-        let create = |credentials| {
-            goose_io::IcebergTableWriter::create_empty_table_with_options(
-                "",
-                schema,
-                &spec.partition_by,
-                &spec.options,
-                false,
-                &credentials,
-            )
-        };
-        self.credentials_for_sink("", Some(&name))
-            .and_then(create)
-            .map_err(DataFrameError::from_io)?;
         let loaded = rest
-            .load()
-            .map_err(DataFrameError::from_io)?
-            .ok_or_else(|| {
-                DataFrameError::table_not_found(format!("Table '{name}' was dropped meanwhile"))
-            })?;
-        let created = rest.created(loaded.metadata.table_uuid);
-        let target = goose_sql::SchemaProvider::resolve_write_target(self, &name)
-            .and_then(|target| target.implicit_target(&name))
-            .map_err(DataFrameError::from_sql)?
-            .ok_or_else(|| {
-                DataFrameError::table_not_found(format!("Table '{name}' was dropped meanwhile"))
-            })?;
-        let requested = std::mem::replace(&mut spec.options, target.options);
+            .create_assigned(schema, &spec.partition_by, &spec.options)
+            .map_err(DataFrameError::from_io)?;
+        let created = rest.created(loaded.metadata.table_uuid.clone());
+        let binding = rest.bind(Some(&loaded));
+        let source = loaded
+            .into_source(&name, |location, grants| {
+                self.location_policy().check_read_path(location)?;
+                self.rest_credentials(mount, location, grants)
+            })
+            .map_err(DataFrameError::from_io)?;
+        let options = source.write_options().map_err(DataFrameError::from_io)?;
+        let requested = std::mem::replace(&mut spec.options, options);
+        spec.options.iceberg_catalog = Some(Box::new(binding));
         spec.options.commit_properties = commit_props;
         spec.options.idempotency_key = idempotency_key;
         spec.options.expected_version = requested.expected_version;
         spec.options.write_origin = requested.write_origin;
         spec.options.sort_order = requested.sort_order;
-        spec.target_path = target.path;
-        spec.partition_by = target.partition_by;
+        spec.target_path = source.table_location().to_owned();
+        spec.partition_by = source.partition_columns();
         spec.write_mode = SinkWriteMode::Append;
         Ok(Some(created))
     }
 }
 
-/// Keeps or removes a table made by [`SessionContext::create_assigned_table`], depending on
-/// whether its first write committed. Returns a note for the error of a failed write when the
-/// table could not be removed.
+/// Reports a possible leftover table when the first write failed.
 pub fn settle_created_table(created: Option<CreatedRestTable>, committed: bool) -> Option<String> {
     let created = created?;
     if committed {
@@ -827,7 +812,7 @@ pub fn settle_created_table(created: Option<CreatedRestTable>, committed: bool) 
     let label = created.label();
     created.discard().err().map(|_| {
         format!(
-            "The empty table '{label}' created for this statement could not be removed; run DROP TABLE before retrying"
+            "The table '{label}' created for this statement may remain. Verify its identity and contents before retrying"
         )
     })
 }

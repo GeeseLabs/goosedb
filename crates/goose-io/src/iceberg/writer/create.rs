@@ -41,6 +41,8 @@ use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::rest_table::LoadedRestTable;
+use crate::iceberg::rest_table::RestTable;
 use crate::iceberg::rest_table::UNASSIGNED_LOCATION;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
@@ -48,6 +50,44 @@ use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
+
+impl RestTable {
+    /// Create an empty CTAS target and retain the revision assigned by this POST.
+    pub fn create_assigned(
+        &self,
+        schema: &Schema,
+        partition_by: &[String],
+        options: &SinkOptions,
+    ) -> exn::Result<LoadedRestTable, IoError> {
+        if options.iceberg_catalog.as_deref() != Some(&self.bind(None)) {
+            exn::bail!(IoError::cas_conflict(
+                "Expected an absent Iceberg REST table"
+            ));
+        }
+        let built = build_empty_table_metadata(
+            None,
+            EmptyTableBuildSpec {
+                table_uri: UNASSIGNED_LOCATION.to_owned(),
+                options,
+                force_file_uri_location: false,
+                schema,
+                partition_by,
+                format_version: validate_create_options(options, schema)?,
+                replace: false,
+                now_ms: current_timestamp_ms(),
+                conflict_label: &self.label(),
+            },
+        )?;
+        self.create_unlocated(&serialize_iceberg_metadata_json(&built.metadata, None)?)
+    }
+}
+
+fn validate_create_options(options: &SinkOptions, schema: &Schema) -> exn::Result<u8, IoError> {
+    let version = options.effective_iceberg_format_version();
+    validate_format_version(version)?;
+    crate::iceberg::metadata::validate_iceberg_write_options(options, schema, None)?;
+    Ok(version)
+}
 
 impl IcebergTableWriter {
     /// Creates an empty Apache Iceberg v2 or v3 table at a local path or remote object-storage URI
@@ -83,9 +123,7 @@ impl IcebergTableWriter {
         replace: bool,
         credentials: &StorageCredentials,
     ) -> exn::Result<String, IoError> {
-        let format_version = options.effective_iceberg_format_version();
-        validate_format_version(format_version)?;
-        crate::iceberg::metadata::validate_iceberg_write_options(options, schema, None)?;
+        let format_version = validate_create_options(options, schema)?;
         if replace && !location.is_empty() {
             crate::validate_dataset_ancestors(location, credentials)?;
         }

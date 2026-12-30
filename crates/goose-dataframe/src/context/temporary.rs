@@ -29,6 +29,27 @@ use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 
 impl SessionContext {
+    pub(crate) fn validate_memory_batch(
+        batch: &RowVector,
+        schema: &Schema,
+    ) -> exn::Result<(), DataFrameError> {
+        batch
+            .validate_schema(schema)
+            .map_err(|e| DataFrameError::new(e.code, e.message.clone()))?;
+        for (field, column) in schema.fields.iter().zip(&batch.columns) {
+            if !field.nullable
+                && column.may_have_nulls()
+                && batch.active_indices().any(|row| column.is_null(row))
+            {
+                exn::bail!(DataFrameError::type_mismatch(format!(
+                    "Non-nullable column '{}' contains NULL",
+                    field.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn write_temp_table(
         &mut self,
         name: &str,
@@ -68,24 +89,10 @@ impl SessionContext {
             }
         }
         for batch in batches {
-            let batch = batch.compact();
-            if batch.columns.len() != schema.len()
-                || batch
-                    .columns
-                    .iter()
-                    .zip(&schema.fields)
-                    .any(|(col, field)| {
-                        col.data_type() != field.data_type
-                            || (!field.nullable
-                                && col.may_have_nulls()
-                                && (0..batch.num_rows).any(|row| col.is_null(row)))
-                    })
-            {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "TEMP data does not match the table schema"
-                ));
-            }
-            staged.push(batch);
+            Self::validate_memory_batch(&batch, &schema).map_err(|_| {
+                DataFrameError::invalid_sql("TEMP data does not match the table schema")
+            })?;
+            staged.push(batch.into_compact());
         }
         let source = MemoryTableSource::new(&canonical, schema, staged);
         self.check_memory_table_size(&canonical, source.batches())?;

@@ -996,16 +996,43 @@ fn check_owned_storage(lake: &Lake, stages: bool) {
         );
     }
 
-    // The table of a failed query or commit does not stay behind.
+    // A replacement between POST and the first load must never receive the CTAS rows.
+    let rival = lake.rival();
+    catalog.after_create(move || {
+        rival
+            .execute_sql("DROP TABLE lake.s.raced PURGE", None)
+            .unwrap();
+        rival
+            .execute_sql("CREATE TABLE lake.s.raced (id BIGINT)", None)
+            .unwrap();
+    });
+    lake.fails("CREATE TABLE lake.s.raced AS SELECT 1 AS id", "");
+    assert!(lake.ok("SELECT id FROM lake.s.raced").is_empty());
+
+    // A failed CTAS cannot safely remove its empty table by name.
+    catalog.take_changes();
     let files = lake.data_files();
     lake.fails(
         "CREATE TABLE lake.s.bad AS SELECT CAST(note AS INT) AS n FROM (VALUES ('x')) v(note)",
         "",
     );
-    assert!(catalog.table("s", "bad").is_none());
     catalog.inject([CommitFault::Reject(403)]);
-    lake.fails("CREATE TABLE lake.s.bad AS SELECT 1 AS id", "");
-    assert!(catalog.table("s", "bad").is_none());
+    lake.fails(
+        "CREATE TABLE lake.s.rejected AS SELECT 1 AS id",
+        "may remain",
+    );
+    assert!(
+        catalog.table("s", "rejected").unwrap().1["snapshots"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        catalog
+            .take_changes()
+            .iter()
+            .all(|(target, _)| !target.starts_with("DELETE"))
+    );
     assert_eq!(lake.data_files(), files);
     // A commit whose response was lost did fill the table.
     catalog.inject([CommitFault::LoseResponse]);
@@ -1034,12 +1061,18 @@ fn check_owned_storage(lake: &Lake, stages: bool) {
         .execute_etl_sql("CREATE TABLE lake.s.embedded AS SELECT 7 AS id")
         .unwrap();
     assert_eq!(lake.ok("SELECT id FROM lake.s.embedded"), [[json!(7)]]);
+    catalog.take_changes();
     session
         .execute_etl_sql(
-            "CREATE TABLE lake.s.bad AS SELECT CAST(note AS INT) AS n FROM (VALUES ('x')) v(note)",
+            "CREATE TABLE lake.s.invalid AS SELECT CAST(note AS INT) AS n FROM (VALUES ('x')) v(note)",
         )
         .unwrap_err();
-    assert!(catalog.table("s", "bad").is_none());
+    assert!(
+        catalog
+            .take_changes()
+            .iter()
+            .all(|(target, _)| !target.starts_with("DELETE"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
