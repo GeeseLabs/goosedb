@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression checks for the data passed to the Rust result comparator."""
+"""Regression checks for microbenchmark reporting."""
 
 import json
 import tempfile
@@ -20,10 +20,34 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.bench.microbench_report import compare_bundles, load_goose_bench_json
+from scripts.bench.microbench_report import compare_bundles, load_goose_bench_json, parse_divan_log
 
 
 class BundleTest(unittest.TestCase):
+    def test_divan_counters_preserve_workload_paths(self):
+        log = """operators           fastest     │ slowest     │ median       │ mean        │ samples │ iters
+╰─ lane_ir                      │             │              │             │         │
+   ├─ eval_tile                 │             │              │             │         │
+   │  ├─ dense      100 ns      │ 160 ns      │ 125 ns       │ 128 ns      │ 100     │ 102400
+   │  │             640 Mitem/s │ 400 Mitem/s │ 512 Mitem/s  │ 500 Mitem/s │         │
+   │  ╰─ sparse     1 µs        │ 2 µs        │ 1.25 µs      │ 1.28 µs     │ 100     │ 12800
+   │                64 Mitem/s  │ 32 Mitem/s  │ 51.2 Mitem/s │ 50 Mitem/s  │         │
+   ╰─ lower                     │             │              │             │         │
+      ╰─ dense      1 ms        │ 1.5 ms      │ 1.2 ms       │ 1.3 ms      │ 100     │ 100
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "operators.txt"
+            path.write_text(log)
+            rows = parse_divan_log(path)
+        self.assertEqual(
+            [(w["name"], w["median_ms"]) for w in rows],
+            [
+                ("lane_ir/eval_tile/dense", 0.000125),
+                ("lane_ir/eval_tile/sparse", 0.00125),
+                ("lane_ir/lower/dense", 1.2),
+            ],
+        )
+
     def test_answer_identity_and_legacy_bundles(self):
         row = dict(name="q1", rows_out=1, exact_checksum="a", checksum="b",
                    float_values=[{"f64": 10.0}], median_ms=1.0)
