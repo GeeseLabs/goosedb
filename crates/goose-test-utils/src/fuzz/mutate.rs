@@ -19,6 +19,7 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
 
+use goose_ir::GlobalContext;
 use goose_ir::runtime::SplitMix64;
 
 /// Largest mutated input; keeps one smoke case cheap even after repeated insertions.
@@ -119,42 +120,113 @@ impl Mutator {
     }
 }
 
-/// Runs `fuzz_once` on every corpus entry, then on `iterations` inputs mutated from the corpus
-/// (or generated from scratch) with a [`Mutator`] seeded by `seed`.
-///
-/// A panic is re-raised with the case number and the hex-encoded input so the failure can be
-/// replayed directly through the corresponding fuzz target.
-pub fn smoke(seed: u64, iterations: usize, corpus: &[Vec<u8>], mut fuzz_once: impl FnMut(&[u8])) {
-    let mut run = |case: usize, input: &[u8]| {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| fuzz_once(input))) {
-            let mut hex = String::with_capacity(input.len() * 2);
-            for byte in input {
-                write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-            }
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("non-string panic payload");
-            resume_unwind(Box::new(format!(
-                "fuzz case {case} (seed {seed:#x}) panicked: {message}\ninput: {hex}"
-            )));
+/// Parse a decimal seed or case count. Invalid overrides must not silently run the default stream.
+pub fn setting(key: &str, default: u64) -> u64 {
+    GlobalContext::current().env_var(key).map_or(default, |s| {
+        s.parse()
+            .unwrap_or_else(|_| panic!("{key} must be an unsigned integer"))
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Smoke {
+    user_seed: u64,
+    pub seed: u64,
+    pub cases: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Coverage {
+    pub corpus: usize,
+    pub mutations: usize,
+}
+
+impl Coverage {
+    pub fn total(&self) -> usize {
+        self.corpus + self.mutations
+    }
+}
+
+impl Smoke {
+    pub const DEFAULT_SEED: u64 = 0x600D_F00D;
+
+    pub fn new(seed: u64, cases: usize) -> Self {
+        Self {
+            user_seed: seed,
+            seed,
+            cases,
         }
-    };
-    for (case, input) in corpus.iter().enumerate() {
-        run(case, input);
     }
-    let mut mutator = Mutator::new(seed);
-    for case in 0..iterations {
-        let mut input = if corpus.is_empty() || mutator.below(8) == 0 {
-            let len = mutator.below(64);
-            mutator.bytes(len)
-        } else {
-            corpus[mutator.below(corpus.len())].clone()
+
+    pub fn from_env(target: u64, default_cases: u64) -> Self {
+        let seed = setting("GOOSE_FUZZ_SMOKE_SEED", Self::DEFAULT_SEED);
+        let cases = setting("GOOSE_FUZZ_SMOKE_CASES", default_cases);
+        Self::new(seed, usize::try_from(cases).expect("case count fits usize")).derive(target)
+    }
+
+    /// Keep the original seed through target and component-specific XORs.
+    pub fn derive(self, target: u64) -> Self {
+        Self {
+            seed: self.seed ^ target,
+            ..self
+        }
+    }
+
+    pub fn run(self, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) -> Coverage {
+        self.run_with(
+            corpus,
+            |mutator, _| {
+                let mut input = if corpus.is_empty() || mutator.below(8) == 0 {
+                    let len = mutator.below(64);
+                    mutator.bytes(len)
+                } else {
+                    corpus[mutator.below(corpus.len())].clone()
+                };
+                mutator.mutate(&mut input, corpus);
+                input
+            },
+            fuzz_once,
+        )
+    }
+
+    /// Replay pristine inputs first. Only generated cases consume random draws.
+    pub fn run_with(
+        self,
+        corpus: &[Vec<u8>],
+        mut generate: impl FnMut(&mut Mutator, usize) -> Vec<u8>,
+        mut fuzz_once: impl FnMut(&[u8]),
+    ) -> Coverage {
+        let mut run = |case: usize, input: &[u8]| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| fuzz_once(input))) {
+                let mut hex = String::with_capacity(input.len() * 2);
+                for byte in input {
+                    write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+                }
+                // libtest captures this output. Resuming the original panic skips the hook.
+                eprintln!(
+                    "fuzz case {case} (user seed {}, derived seed {})\ninput: {hex}",
+                    self.user_seed, self.seed
+                );
+                resume_unwind(payload);
+            }
         };
-        mutator.mutate(&mut input, corpus);
-        run(corpus.len() + case, &input);
+        let mut coverage = Coverage::default();
+        for input in corpus {
+            run(coverage.total(), input);
+            coverage.corpus += 1;
+        }
+        let mut mutator = Mutator::new(self.seed);
+        for index in 0..self.cases {
+            run(coverage.total(), &generate(&mut mutator, index));
+            coverage.mutations += 1;
+        }
+        coverage
     }
+}
+
+/// Replay a raw seed with no target XOR.
+pub fn smoke(seed: u64, iterations: usize, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) {
+    Smoke::new(seed, iterations).run(corpus, fuzz_once);
 }
 
 /// Exercise every prefix and boundary offset, then combine edits with a fixed xorshift64* stream.

@@ -21,7 +21,6 @@ pub mod dst;
 pub mod error;
 pub mod fault;
 pub mod fixtures;
-#[cfg(feature = "fuzz")]
 pub mod fuzz;
 pub mod oracle;
 pub mod slt;

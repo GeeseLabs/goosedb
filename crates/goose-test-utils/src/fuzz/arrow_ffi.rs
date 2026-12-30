@@ -32,11 +32,14 @@ use std::os::raw::c_void;
 use std::ptr;
 
 use goose_io::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
+use goose_io::arrow_ffi::ARROW_FLAG_NULLABLE;
 use goose_io::arrow_ffi::ArrowArray;
 use goose_io::arrow_ffi::ArrowSchema;
 use goose_io::arrow_ffi::VARIANT_EXTENSION_NAME;
 use goose_io::arrow_ffi::import_arrow_batch;
 use goose_io::arrow_ffi::import_arrow_schema;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
 
 /// Formats the importer understands, plus near misses it must reject.
 const FORMATS: &[&str] = &[
@@ -134,6 +137,103 @@ pub fn fuzz_once(data: &[u8]) {
     }
 }
 
+/// Check known-good descriptors independently of the arbitrary-input generator.
+pub fn check_valid_imports() {
+    use ScalarValue::*;
+
+    let ints = [7_i32, -8, 9, 10, i32::MAX];
+    let offsets = [0_i32, 1, 3, 3, 4, 6];
+    for (format, data, values) in [
+        (
+            "i",
+            vec![ints.into_iter().flat_map(i32::to_ne_bytes).collect()],
+            [
+                Int32(7),
+                Int32(-8),
+                Int32(9),
+                Null(DataType::Int32),
+                Int32(i32::MAX),
+            ],
+        ),
+        (
+            "b",
+            vec![vec![0b1_0010]],
+            [
+                Boolean(false),
+                Boolean(true),
+                Boolean(false),
+                Null(DataType::Boolean),
+                Boolean(true),
+            ],
+        ),
+        (
+            "u",
+            vec![
+                offsets.into_iter().flat_map(i32::to_ne_bytes).collect(),
+                "aéxyz".as_bytes().to_vec(),
+            ],
+            [
+                Utf8("a".into()),
+                Utf8("é".into()),
+                Utf8(String::new()),
+                Null(DataType::Utf8),
+                Utf8("yz".into()),
+            ],
+        ),
+    ] {
+        let schema = OwnedSchema::new(&SchemaSpec {
+            format: b"+s".to_vec(),
+            flags: ARROW_FLAG_NULLABLE,
+            children: vec![SchemaSpec {
+                format: format.as_bytes().to_vec(),
+                flags: ARROW_FLAG_NULLABLE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // SAFETY: `OwnedSchema` owns a valid, null-terminated Arrow C schema tree for the call.
+        let imported = unsafe { import_arrow_schema(&schema.raw) }.expect("valid schema");
+        assert_eq!(imported.field(0).data_type, values[0].data_type());
+
+        // Physical row 3 is null in the child. Sliced parents also mask physical row 2.
+        for (root, child, nulls) in [(0, 0, 0), (1, 0, 1), (0, 1, -1), (1, 1, 1)] {
+            let start = root + child;
+            let array = OwnedArray::new(&ArraySpec {
+                length: 5 - start,
+                offset: root,
+                null_count: nulls,
+                buffers: vec![(nulls != 0).then(|| vec![0b1_1011 >> child])],
+                children: vec![ArraySpec {
+                    length: 5 - child,
+                    offset: child,
+                    null_count: 1,
+                    buffers: std::iter::once(Some(vec![0b1_0111]))
+                        .chain(data.iter().cloned().map(Some))
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            // SAFETY: The owned descriptors keep all slots and buffers live. Both offsets
+            // together leave at most five values, with six UTF-8 offsets into six bytes.
+            let batch =
+                unsafe { import_arrow_batch(&schema.raw, &array.raw) }.expect("valid batch");
+            assert_eq!(*batch.schema, imported);
+            assert_eq!(batch.num_rows, values.len() - start as usize);
+            let column = batch.column(0);
+            for (row, value) in values[start as usize..].iter().enumerate() {
+                let expected = if nulls != 0 && row + start as usize == 2 {
+                    Null(value.data_type())
+                } else {
+                    value.clone()
+                };
+                assert_eq!(column.is_null(row), expected.is_null());
+                assert_eq!(column.get_scalar(row), expected);
+            }
+        }
+    }
+}
+
 /// Reads generator choices from the fuzz input, yielding zeros once it is exhausted.
 struct Input<'a> {
     data: &'a [u8],
@@ -225,6 +325,7 @@ fn layout(format: &[u8]) -> Layout {
     }
 }
 
+#[derive(Default)]
 struct SchemaSpec {
     format: Vec<u8>,
     name: Option<Vec<u8>>,
@@ -347,6 +448,7 @@ fn metadata(input: &mut Input<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[derive(Default)]
 struct ArraySpec {
     length: i64,
     offset: i64,

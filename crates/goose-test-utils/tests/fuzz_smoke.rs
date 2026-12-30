@@ -38,45 +38,27 @@ use goose_ir::Schema;
 use goose_ir::variant::VariantValue;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::fuzz;
+use goose_test_utils::fuzz::Smoke;
 use goose_test_utils::fuzz::goose_file::Depth;
+use goose_test_utils::fuzz::setting;
 use goose_vector::AlignedSlab;
 use goose_vector::GooseFrame;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-fn setting(key: &str, default: u64) -> u64 {
-    GlobalContext::global().env_var(key).map_or(default, |s| {
-        s.parse()
-            .unwrap_or_else(|_| panic!("{key} must be an unsigned integer"))
-    })
-}
-
-fn settings(target: u64, default_cases: u64) -> (u64, usize) {
-    let seed = setting("GOOSE_FUZZ_SMOKE_SEED", 0x600D_F00D) ^ target;
-    let cases = setting("GOOSE_FUZZ_SMOKE_CASES", default_cases);
-    (seed, cases as usize)
-}
-
-fn run(target: u64, default_cases: u64, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) {
-    let (seed, cases) = settings(target, default_cases);
-    fuzz::smoke(seed, cases, corpus, fuzz_once);
-}
-
 #[test]
 fn iceberg_v3_survives_mutations() {
-    let (seed, cases) = settings(6, 100);
-    fuzz::iceberg_parquet::iceberg_v3(seed, cases);
+    fuzz::iceberg_parquet::iceberg_v3(Smoke::from_env(6, 100));
 }
 
 #[test]
 fn parquet_page_indexes_survive_mutations() {
-    let (seed, cases) = settings(7, 200);
-    fuzz::iceberg_parquet::parquet_page_indexes(seed, cases);
+    fuzz::iceberg_parquet::parquet_page_indexes(Smoke::from_env(7, 200));
 }
 
 #[test]
 fn parquet_layout_pushdown_and_pruning_differential() {
-    let (seed, cases) = settings(8, 150);
+    let Smoke { seed, cases, .. } = Smoke::from_env(8, 150);
     let report = fuzz::iceberg_parquet::parquet_layout_differential(seed, cases);
     println!(
         "swept {} Parquet layouts, {} differential queries, {} structure-aware mutations",
@@ -88,7 +70,7 @@ fn parquet_layout_pushdown_and_pruning_differential() {
 
 #[test]
 fn variant_decoding_survives_mutations() {
-    run(1, 2000, &fuzz::variant::corpus(), fuzz::variant::fuzz_once);
+    Smoke::from_env(1, 2000).run(&fuzz::variant::corpus(), fuzz::variant::fuzz_once);
 }
 
 #[test]
@@ -138,13 +120,13 @@ fn goose_page_resealing_reaches_sub_block_decoder() {
 
 #[test]
 fn goose_file_decoding_survives_mutations() {
-    let (mut cases, mut scanned) = (0usize, 0usize);
-    run(2, 600, &fuzz::goose_file::corpus(), |input| {
-        cases += 1;
+    let mut scanned = 0;
+    let coverage = Smoke::from_env(2, 600).run(&fuzz::goose_file::corpus(), |input| {
         if fuzz::goose_file::decode_depth(input) == Depth::Scanned {
             scanned += 1;
         }
     });
+    let cases = coverage.total();
     println!("{scanned} of {cases} goose file cases reached morsel and page decoding");
     // Re-sealed checksums must let most edits reach page decoding instead of stopping at a CRC.
     assert!(
@@ -183,12 +165,17 @@ fn sql_seeds_parse_and_bind_in_isolated_catalogs() {
 
 #[test]
 fn wire_codecs_survive_mutations() {
-    run(3, 1500, &fuzz::wire::corpus(), fuzz::wire::fuzz_once);
+    Smoke::from_env(3, 1500).run(&fuzz::wire::corpus(), fuzz::wire::fuzz_once);
 }
 
 #[test]
 fn sql_front_end_survives_mutations() {
-    run(4, 1000, &fuzz::sql::corpus(), fuzz::sql::fuzz_once);
+    Smoke::from_env(4, 1000).run(&fuzz::sql::corpus(), fuzz::sql::fuzz_once);
+}
+
+#[test]
+fn arrow_ffi_valid_imports() {
+    fuzz::arrow_ffi::check_valid_imports();
 }
 
 #[test]
@@ -223,12 +210,7 @@ fn arrow_ffi_root_validity_widens_required_child() {
 
 #[test]
 fn arrow_c_import_survives_mutations() {
-    run(
-        5,
-        2000,
-        &fuzz::arrow_ffi::corpus(),
-        fuzz::arrow_ffi::fuzz_once,
-    );
+    Smoke::from_env(5, 2000).run(&fuzz::arrow_ffi::corpus(), fuzz::arrow_ffi::fuzz_once);
 }
 
 /// Writes each target's seed corpus to `$GOOSE_FUZZ_CORPUS_DIR/<target>/` for `cargo fuzz`, and
@@ -241,7 +223,7 @@ fn write_seed_corpora() {
         ("fuzz_wire_codec", fuzz::wire::corpus()),
         ("fuzz_sql_parser", fuzz::sql::corpus()),
         ("fuzz_arrow_ffi", fuzz::arrow_ffi::corpus()),
-        ("fuzz_http_parser", http_seed_requests()),
+        ("fuzz_http_parser", fuzz::http_corpus()),
     ];
     assert!(corpora.iter().all(|(_, corpus)| !corpus.is_empty()));
     let Some(dir) = GlobalContext::global().env_var("GOOSE_FUZZ_CORPUS_DIR") else {
@@ -254,22 +236,6 @@ fn write_seed_corpora() {
             std::fs::write(target_dir.join(format!("seed-{index:03}")), input).unwrap();
         }
     }
-}
-
-/// Well-formed requests for `fuzz_http_parser`. The parser lives in goose-control, which this
-/// crate does not depend on; its seeded run is `goose_control::fuzzing`'s unit test.
-fn http_seed_requests() -> Vec<Vec<u8>> {
-    [
-        "GET /api/v1/jobs?limit=5&q=%41+b HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
-        "POST /api/v1/jobs HTTP/1.1\r\nHost: [::1]:9000\r\nAuthorization: Bearer t\r\nContent-Length: 11\r\n\r\n{\"sql\":\"1\"}",
-        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
-        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-        "PUT /a%2Fb HTTP/1.0\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
-        "DELETE /metrics HTTP/1.1\r\nHost: goose.internal.\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok",
-    ]
-    .iter()
-    .map(|request| request.as_bytes().to_vec())
-    .collect()
 }
 
 fn sweep(seed: &[u8], at: usize, bomb: &[u8], decode: impl Fn(&[u8]) -> bool) {

@@ -44,8 +44,8 @@ pub use queries::ParquetFuzzReport;
 pub use queries::parquet_layout_differential;
 pub use queries::verify_parquet_file_seed;
 
+use super::Smoke;
 use super::goose_file::seed_batch;
-use super::smoke;
 use crate::ResultPolicy;
 use crate::comparison::compare_rows;
 use crate::fixtures::TestDir;
@@ -64,8 +64,7 @@ fn batch() -> RowVector {
 }
 
 fn exercise<T>(
-    seed: u64,
-    cases: usize,
+    smoke: Smoke,
     mut bytes: Vec<u8>,
     decode: impl Fn(&[u8]) -> exn::Result<T, IoError>,
 ) -> T {
@@ -75,14 +74,14 @@ fn exercise<T>(
     bytes[mid] ^= 1;
     let _ = decode(&bytes);
     bytes[mid] ^= 1;
-    smoke(seed, cases, &[bytes], |input| {
+    smoke.run(&[bytes], |input| {
         let _ = decode(input);
     });
     pristine
 }
 
 /// Round-trip a v3 snapshot, both Avro manifest kinds and its deletion vector.
-pub fn iceberg_v3(seed: u64, cases: usize) {
+pub fn iceberg_v3(smoke: Smoke) {
     let table = TestDir::new("fuzz-v3");
     let batch = batch();
     let deleted = vec![0, 31, 32, 255];
@@ -97,7 +96,7 @@ pub fn iceberg_v3(seed: u64, cases: usize) {
     .unwrap();
 
     let json = fs::read(table.join("metadata/v1.metadata.json")).unwrap();
-    let meta = exercise(seed, cases, json, |bytes| {
+    let meta = exercise(smoke, json, |bytes| {
         let dir = TestDir::new("fuzz-metadata");
         let path = dir.join("metadata.json");
         fs::write(&path, bytes).unwrap();
@@ -110,7 +109,7 @@ pub fn iceberg_v3(seed: u64, cases: usize) {
     assert_eq!(snapshot.added_rows, meta.next_row_id);
 
     let read = |uri: &str| fs::read(resolve_iceberg_path(&table, uri)).unwrap();
-    let list = exercise(seed ^ 1, cases, read(&snapshot.manifest_list), |bytes| {
+    let list = exercise(smoke.derive(1), read(&snapshot.manifest_list), |bytes| {
         parse_manifest_list_bytes(bytes, "list.avro")
     });
     assert_eq!(list.len(), 2);
@@ -119,12 +118,9 @@ pub fn iceberg_v3(seed: u64, cases: usize) {
         assert_eq!(manifest.added_snapshot_id, snapshot.snapshot_id);
         let bytes = read(&manifest.manifest_path);
         assert_eq!(manifest.manifest_length, bytes.len() as i64);
-        let mut entries = exercise(
-            seed ^ (2 + manifest.content as u64),
-            cases,
-            bytes,
-            |bytes| parse_manifest_file_bytes(bytes, "manifest.avro"),
-        );
+        let mut entries = exercise(smoke.derive(2 + manifest.content as u64), bytes, |bytes| {
+            parse_manifest_file_bytes(bytes, "manifest.avro")
+        });
         assert_eq!(entries.len(), 1);
         let entry = entries.pop().unwrap();
         assert_eq!(entry.data_file.content, manifest.content);
@@ -141,7 +137,7 @@ pub fn iceberg_v3(seed: u64, cases: usize) {
     assert_eq!(dv.file_format, "PUFFIN");
     assert_eq!(dv.referenced_data_file.as_ref(), Some(&data.file_path));
     assert_eq!(dv.record_count, deleted.len() as i64);
-    let positions = exercise(seed ^ 4, cases, read(&dv.file_path), |bytes| {
+    let positions = exercise(smoke.derive(4), read(&dv.file_path), |bytes| {
         let dir = TestDir::new("fuzz-puffin");
         let path = dir.join("dv.puffin");
         fs::write(&path, bytes).unwrap();
@@ -155,7 +151,7 @@ pub fn iceberg_v3(seed: u64, cases: usize) {
 }
 
 /// Force both column and offset index reads inside a single overlapping row group.
-pub fn parquet_page_indexes(seed: u64, cases: usize) {
+pub fn parquet_page_indexes(smoke: Smoke) {
     let (bytes, metadata) = indexed_parquet(&batch(), PAGE_ROWS);
     let (full, _) = scan(&bytes, &[]).unwrap();
     assert_eq!(full.len(), ROWS);
@@ -169,7 +165,7 @@ pub fn parquet_page_indexes(seed: u64, cases: usize) {
         mutated[range.start as usize] ^= 0xff;
         let _ = pruned(&mutated);
     }
-    let (actual, planned) = exercise(seed, cases, bytes, pruned);
+    let (actual, planned) = exercise(smoke, bytes, pruned);
     assert_eq!(planned, PAGE_ROWS);
     let expected: Vec<_> = full
         .into_iter()
