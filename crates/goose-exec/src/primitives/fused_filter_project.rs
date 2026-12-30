@@ -378,13 +378,14 @@ impl FusedFilterProjectOp {
             && kept_rows.saturating_mul(4) >= num_rows
             && ((kept_rows as f64) / (num_rows as f64)) >= self.compaction_threshold
         {
-            let cols = self.projection.assemble(
-                num_rows,
-                |idx| batch.columns[idx].clone(),
-                Vec::new(),
-                Vec::new(),
-            )?;
-            let sel = SelectivityVector::from_sorted_u32_indices(num_rows, kept_slice);
+            let sel =
+                SelectivityVector::try_from_sorted_u32_indices(num_rows, kept_slice, |bytes| {
+                    scratch.try_reserve_additional(bytes)
+                })
+                .map_err(ExecError::from_vector)?;
+            let cols = self
+                .projection
+                .assemble(num_rows, &batch, None, Vec::new(), Vec::new())?;
             let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
                 .map_err(ExecError::from_vector)?
                 .with_selection(sel);
@@ -394,14 +395,22 @@ impl FusedFilterProjectOp {
             return Ok(Some(out));
         }
 
+        // The fallback can return an input by reference. Keep its gathered buffers
+        // charged through assembly and reuse those same columns for pass-through.
+        let compact = if fallback_program.is_some() && !all_dense_survived {
+            let bytes = batch.columns.iter().fold(0usize, |total, col| {
+                total.saturating_add(col.gather_buffer_bytes(kept_rows))
+            });
+            scratch
+                .try_reserve_additional(bytes)
+                .map_err(ExecError::from_vector)?;
+            Some(batch.take_shared(kept_slice))
+        } else {
+            None
+        };
+        let source = compact.as_ref().unwrap_or(&batch);
         let fb_cols = if let Some(fb) = fallback_program {
-            let eval_res = if all_dense_survived {
-                fb.eval(&batch, None, false)
-            } else {
-                let compact_fb = batch.take_shared(kept_slice);
-                fb.eval(&compact_fb, None, false)
-            };
-            match eval_res {
+            match fb.eval(source, None, false) {
                 Ok(cols) => cols,
                 Err(err)
                     if matches!(
@@ -412,6 +421,7 @@ impl FusedFilterProjectOp {
                     return Err(err);
                 }
                 Err(_) => {
+                    drop(compact);
                     drop(mats);
                     drop(kept_buf);
                     drop(scratch);
@@ -422,19 +432,12 @@ impl FusedFilterProjectOp {
             Vec::new()
         };
 
-        let share_passthrough_slabs = kept_rows.saturating_mul(4) >= num_rows;
+        let gather = (!all_dense_survived && compact.is_none() && self.need_kept_indices)
+            .then_some(kept_slice);
         let cols = self.projection.assemble(
             kept_rows,
-            |idx| {
-                let col = &batch.columns[idx];
-                if all_dense_survived {
-                    col.clone()
-                } else if share_passthrough_slabs {
-                    col.take_shared(kept_slice)
-                } else {
-                    col.take(kept_slice)
-                }
-            },
+            source,
+            gather,
             mats.unwrap_or_default(),
             fb_cols,
         )?;

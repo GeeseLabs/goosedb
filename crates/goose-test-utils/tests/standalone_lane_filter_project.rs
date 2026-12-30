@@ -346,15 +346,14 @@ fn repeated_lane_outputs_share_values_and_validity() {
 }
 
 #[test]
-fn narrow_decimal_aliases_reserve_one_widened_dictionary() {
+fn narrow_decimal_aliases_reserve_one_widened_buffer() {
     let _guard = GlobalContext::isolated()
         .env("GOOSE_EXEC_PRIMITIVES", "1")
         .build()
         .enter();
-    let n = 4096;
     let decimal = DataType::Decimal(8, 2);
     let schema = Arc::new(Schema::from_fields([
-        Field::new("d", decimal.clone(), false),
+        Field::new("d", decimal.clone(), true),
         Field::new("x", DataType::Int64, false),
     ]));
     let d = goose_ir::col_ref(schema.field(0));
@@ -366,8 +365,8 @@ fn narrow_decimal_aliases_reserve_one_widened_dictionary() {
         ],
         &schema,
         Arc::new(Schema::from_fields([
-            Field::new("a", decimal.clone(), false),
-            Field::new("b", decimal, false),
+            Field::new("a", decimal.clone(), true),
+            Field::new("b", decimal, true),
             Field::new("next", DataType::Int64, false),
         ])),
         OperatorMetrics::new_arc(),
@@ -378,17 +377,38 @@ fn narrow_decimal_aliases_reserve_one_widened_dictionary() {
             nulls: None,
         })
     };
-    let lane_bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
-        + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
-    for entries in [2048, 2049] {
+    // A masked sentinel needs a new validity bitmap only when flattened.
+    // At 4,095 rows the extra entry still fits the same slab as the rows.
+    for (n, entries, flatten) in [
+        (4096usize, 2048, false),
+        (4096, 2049, false),
+        (4095, 4096, false),
+        (4096, 8193, true),
+    ] {
+        let lane_bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
+            + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+        let sparse = entries > n;
         let dictionary = Vector::from_dictionary(
-            AlignedBuffer::from_fn(n, |i| (i % entries) as u32),
+            AlignedBuffer::from_fn(n, |i| {
+                if sparse && i == 0 {
+                    u32::MAX
+                } else {
+                    (i % entries) as u32
+                }
+            }),
             coefficients(entries),
-            None,
+            sparse.then(|| Bitmap::from_bools(&(0..n).map(|i| i != 0).collect::<Vec<_>>())),
         )
         .unwrap();
         let batch = RowVector::new(schema.clone(), vec![dictionary, coefficients(n)]).unwrap();
-        let bytes = lane_bytes + MutableBuffer::<i128>::allocation_bytes_for_capacity(entries);
+        let count = if flatten { n } else { entries };
+        let bytes = lane_bytes
+            + MutableBuffer::<i128>::allocation_bytes_for_capacity(count)
+            + if flatten {
+                MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64))
+            } else {
+                0
+            };
         for limit in [bytes - 1, bytes] {
             let pool = goose_exec::MemoryPool::new(limit);
             let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
@@ -403,10 +423,10 @@ fn narrow_decimal_aliases_reserve_one_widened_dictionary() {
                 assert_eq!(pool.peak_bytes(), bytes);
                 let id = cols[0].storage_identity().unwrap();
                 assert_eq!(cols[1].storage_identity(), Some(id));
-                assert_eq!(
-                    cols[0].get_scalar(entries - 1),
-                    V::Decimal128((entries - 1) as i128, 8, 2)
-                );
+                assert_eq!(cols[0].is_null(0), sparse);
+                assert_eq!(matches!(cols[0], Vector::Flat(_)), flatten);
+                let last = entries.min(n) - 1;
+                assert_eq!(cols[0].get_scalar(last), V::Decimal128(last as i128, 8, 2));
                 assert_eq!(cols[2].get_scalar(n - 1), V::Int64(n as i64));
             }
             drop(scope);

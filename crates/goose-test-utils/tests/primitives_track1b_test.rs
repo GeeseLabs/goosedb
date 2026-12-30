@@ -914,6 +914,123 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
 }
 
 #[test]
+fn passthrough_admits_the_live_buffers_once() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Alias,
+        Decimal,
+        Dictionary,
+        Fallback,
+    }
+
+    let _guard = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let n = 100;
+    let kept = n * size_of::<u32>();
+    let slab = MutableBuffer::<i64>::allocation_bytes_for_capacity(1);
+    for (end, case, bytes) in [
+        (1, Case::Alias, kept + slab),
+        (
+            99,
+            Case::Alias,
+            kept + MutableBuffer::<u16>::allocation_bytes_for_capacity(99),
+        ),
+        (1, Case::Decimal, kept + 3 * slab),
+        (1, Case::Dictionary, kept + 3 * slab),
+        (1, Case::Fallback, kept + 2 * slab),
+    ] {
+        let fallback = matches!(case, Case::Fallback);
+        let ty = match case {
+            Case::Decimal | Case::Dictionary => DataType::Decimal(10, 2),
+            Case::Alias | Case::Fallback => DataType::Int64,
+        };
+        let schema = Schema::from_fields([
+            Field::new("x", DataType::Int64, ty.is_narrow_decimal()),
+            Field::new("y", ty.clone(), false),
+        ]);
+        // One byte below the peak, the last gather must fail after widening succeeds.
+        let x = Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(n, |row| row as i64),
+            nulls: ty.is_narrow_decimal().then(|| {
+                goose_vector::Bitmap::from_bools(
+                    &(0..n).map(|row| row + 1 != n).collect::<Vec<_>>(),
+                )
+            }),
+        });
+        let y = |len| {
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_fn(len, |row| 42 + row as i64),
+                nulls: None,
+            })
+        };
+        let y = if matches!(case, Case::Dictionary) {
+            // One selected row costs one slab if widened directly,
+            // two if we allocate codes and widen the single entry.
+            Vector::from_dictionary(AlignedBuffer::from_fn(n, |_| 0), y(1), None).unwrap()
+        } else {
+            y(n)
+        };
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![x, y]).unwrap();
+        let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
+        let tables = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+        let config = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(n);
+        let ctx = ExecutionContext::local(&config, &tables);
+        let x = col_ref(schema.field(0));
+        let y = col_ref(schema.field(1));
+        let (expressions, expected) = if fallback {
+            (
+                vec![Expr::Try(Box::new(y.clone())), y],
+                [V::Int64(42), V::Int64(42)],
+            )
+        } else if ty.is_narrow_decimal() {
+            (vec![y, x.clone()], [V::Decimal128(42, 10, 2), V::Int64(0)])
+        } else {
+            (vec![y.clone(), y], [V::Int64(42), V::Int64(42)])
+        };
+        let plan = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("t", schema.clone()),
+                }),
+                predicate: x.lt(lit(end as i64)),
+            }),
+            exprs: expressions,
+            schema: Schema::from_fields([
+                Field::new("a", ty.clone(), fallback),
+                Field::new("b", DataType::Int64, ty.is_narrow_decimal()),
+            ]),
+        };
+        for limit in [bytes - 1, bytes] {
+            let pool = goose_exec::MemoryPool::new(limit);
+            let scope = EvalMemoryScope::enter(pool.clone());
+            let result = execute_physical_plan(&plan, &ctx);
+            if limit < bytes {
+                assert!(
+                    result.is_err_and(|e| e.code == ErrorCode::MemoryLimitExceeded),
+                    "end={end} type={ty} limit={limit}"
+                );
+                assert_eq!(pool.reserved_bytes(), 0);
+            } else {
+                let (out, _) = result.unwrap();
+                assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), end);
+                assert_eq!(out[0].get_row(0), expected);
+                if end == 1 && ty == DataType::Int64 {
+                    let first = out[0].column(0).storage_identity().unwrap();
+                    assert_eq!(out[0].column(1).storage_identity(), Some(first));
+                }
+                assert_eq!(pool.peak_bytes(), limit);
+            }
+            drop(scope);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn compacted_projection_stays_within_its_output_reservation() {
     // A sparse first surviving tile can be followed by full ones.
     let n = 200usize;
@@ -954,8 +1071,11 @@ fn compacted_projection_stays_within_its_output_reservation() {
                     .gt(lit(first as i64 - 1))
                     .and(x.clone().lt(lit(end as i64))),
             }),
-            exprs: vec![x.clone().add(lit(1i64))],
-            schema: Schema::from_fields([Field::new("next", DataType::Int64, false)]),
+            exprs: vec![x.clone().add(lit(1i64)), lit(true)],
+            schema: Schema::from_fields([
+                Field::new("next", DataType::Int64, false),
+                Field::new("flag", DataType::Boolean, false),
+            ]),
         };
         let pool = goose_exec::MemoryPool::new(limit);
         let scope = EvalMemoryScope::enter(pool.clone());
@@ -970,7 +1090,10 @@ fn compacted_projection_stays_within_its_output_reservation() {
                 .visit_allocations(&mut |_, bytes| retained += bytes);
             for row in batch.active_indices() {
                 expected += 1;
-                assert_eq!(batch.column(0).get_scalar(row), V::Int64(expected as i64));
+                assert_eq!(
+                    batch.get_row(row),
+                    [V::Int64(expected as i64), V::Boolean(true)]
+                );
             }
         }
         assert_eq!(expected, end);

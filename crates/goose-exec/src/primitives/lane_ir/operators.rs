@@ -36,8 +36,8 @@ use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
+use crate::expr_compile::eval::project_column;
 use crate::expr_compile::filter::schedule;
-use crate::expr_compile::widen_column;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
@@ -170,29 +170,12 @@ pub(crate) struct LaneOutSpec {
 
 #[inline]
 pub(crate) fn lane_output_est_bytes(specs: &[LaneOutSpec], max_rows: usize) -> usize {
-    let bitmap = MutableBuffer::<u64>::allocation_bytes_for_capacity(max_rows.div_ceil(TILE_LANES));
-    let mut est = 0usize;
-    for spec in specs {
-        let val_bytes = match spec.data_type {
-            DataType::Boolean => bitmap,
-            DataType::Int8 | DataType::UInt8 => {
-                MutableBuffer::<u8>::allocation_bytes_for_capacity(max_rows)
-            }
-            DataType::Int16 | DataType::UInt16 => {
-                MutableBuffer::<u16>::allocation_bytes_for_capacity(max_rows)
-            }
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
-                MutableBuffer::<u32>::allocation_bytes_for_capacity(max_rows)
-            }
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => {
-                MutableBuffer::<u64>::allocation_bytes_for_capacity(max_rows)
-            }
-            DataType::Decimal(..) => MutableBuffer::<i128>::allocation_bytes_for_capacity(max_rows),
-            _ => unreachable!("checked by supports_lane_materialization"),
-        };
-        est = est.saturating_add(val_bytes).saturating_add(bitmap);
-    }
-    est
+    let bitmap = FlatVector::values_buffer_bytes(&DataType::Boolean, max_rows);
+    specs.iter().fold(0usize, |total, spec| {
+        total
+            .saturating_add(FlatVector::values_buffer_bytes(&spec.data_type, max_rows))
+            .saturating_add(bitmap)
+    })
 }
 
 #[inline(always)]
@@ -755,16 +738,21 @@ impl LaneFilterEval {
                 if had_error {
                     return None;
                 }
-                Some(Ok(SelectivityVector::from_sorted_u32_indices(
-                    n,
-                    &out_indices[..out_pos],
-                )))
+                Some(
+                    SelectivityVector::try_from_sorted_u32_indices(
+                        n,
+                        &out_indices[..out_pos],
+                        |bytes| scratch.try_reserve_additional(bytes),
+                    )
+                    .map_err(ExecError::from_vector),
+                )
             })
         } else {
             let num_words = n.div_ceil(64);
             let mut scratch = EvalScratchGuard::default();
-            if let Err(err) = scratch.try_reserve_total(num_words.saturating_mul(size_of::<u64>()))
-            {
+            if let Err(err) = scratch.try_reserve_total(
+                MutableBuffer::<u64>::allocation_bytes_for_capacity(num_words),
+            ) {
                 return Some(Err(ExecError::from_vector(err)));
             }
             let mut words = MutableBuffer::<u64>::zeroed(num_words);
@@ -976,24 +964,27 @@ impl LaneProjection {
     pub(in crate::primitives) fn assemble(
         &self,
         rows: usize,
-        mut passthrough: impl FnMut(usize) -> Vector,
+        batch: &RowVector,
+        selected: Option<&[u32]>,
         lanes: Vec<LaneMaterializer>,
         fallback: Vec<Vector>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
+        // Computed-only projections can omit row indices even when filtered.
+        debug_assert!(selected.is_none_or(|indices| indices.len() == rows));
+        let mut gathered = EvalScratchGuard::default();
+        let mut widened = EvalScratchGuard::default();
         let mut lanes = lanes.into_iter();
         let mut fallback = fallback.into_iter();
         let mut cols: Vec<Vector> = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             let col = match slot {
-                ProjectSlot::PassThrough(idx) => {
-                    let col = passthrough(*idx);
-                    let dt = &self.program.input_schema.field(*idx).data_type;
-                    if dt.is_narrow_decimal() {
-                        widen_column(&col, dt)?
-                    } else {
-                        col
-                    }
-                }
+                ProjectSlot::PassThrough(idx) => project_column(
+                    batch.column(*idx),
+                    &self.program.input_schema.field(*idx).data_type,
+                    selected,
+                    &mut gathered,
+                    &mut widened,
+                )?,
                 ProjectSlot::Constant(sv) => Vector::new_constant(sv.clone(), rows),
                 ProjectSlot::LaneOut => lanes.next().expect("lane output").into_vector(rows)?,
                 ProjectSlot::Reuse(first) => cols[*first].clone(),
@@ -1003,6 +994,7 @@ impl LaneProjection {
         }
         debug_assert_eq!(lanes.len(), 0);
         debug_assert_eq!(fallback.len(), 0);
+        widened.transfer_to_scope();
         Ok(cols)
     }
 
@@ -1192,9 +1184,6 @@ impl LaneProjectEval {
             Vec::new()
         };
 
-        Some(
-            self.0
-                .assemble(num_rows, |idx| batch.columns[idx].clone(), mats, fb_cols),
-        )
+        Some(self.0.assemble(num_rows, batch, None, mats, fb_cols))
     }
 }
