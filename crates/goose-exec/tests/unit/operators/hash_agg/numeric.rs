@@ -23,6 +23,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
+use goose_exec::test_utils::primitives::FusedDriverOutcome;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
 use goose_ir::AggFunc;
@@ -33,6 +34,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::avg;
 use goose_ir::col;
+use goose_ir::col_ref;
+use goose_ir::count;
+use goose_ir::count_star;
 use goose_ir::max;
 use goose_ir::min;
 use goose_ir::sum;
@@ -893,6 +897,154 @@ fn fused_aggregates_share_bound_arguments_across_count_star() {
     assert_eq!(out[0].get_row(0), [195, 65, 3, 4].map(ScalarValue::Int64));
 }
 
+fn filtered(mut agg: Expr, predicate: Expr) -> Expr {
+    let Expr::Aggregate { filter, .. } = &mut agg else {
+        unreachable!()
+    };
+    *filter = Some(Box::new(predicate));
+    agg
+}
+
+fn filtered_input(schema: &Schema, active: usize, stride: usize, replay: bool) -> RowVector {
+    use ScalarValue::Boolean;
+    use ScalarValue::Int64;
+    use ScalarValue::Null;
+
+    let rows = active * stride;
+    let [mut keys, mut x, mut p, mut q] = std::array::from_fn(|_| Vec::with_capacity(rows));
+    for i in 0..rows {
+        let lane = i / stride;
+        let key = if active == 63 { lane / 32 } else { lane % 2 };
+        keys.push(Int64(key as i64));
+        x.push(if i % 7 == 6 {
+            Null(DataType::Int64)
+        } else {
+            Int64(i as i64 - 17)
+        });
+        // Group 1 never passes p, but every selected row still counts.
+        p.push(if i % 5 == 3 {
+            Null(DataType::Boolean)
+        } else {
+            Boolean(key == 0)
+        });
+        q.push(Boolean(i.is_multiple_of(3)));
+    }
+    let mut input = schema.clone();
+    if replay {
+        // The last tile cannot encode a newly nullable group key.
+        input.fields[0] = schema.field(0).clone().with_nullable(true);
+        keys[(active - 1) * stride] = Null(DataType::Int64);
+    }
+    let batch = goose_test_kit::fixtures::row_batch(&input, &[keys, x, p, q]);
+    if stride == 1 {
+        return batch;
+    }
+    let selected = (0..rows as u32).step_by(stride).collect::<Vec<_>>();
+    batch.with_selection(SelectivityVector::from_sorted_u32_indices(rows, &selected))
+}
+
+#[test]
+fn aggregate_filters_share_values_without_removing_groups() {
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::nullable("x", DataType::Int64),
+        Field::nullable("p", DataType::Boolean),
+        Field::nullable("q", DataType::Boolean),
+    ])
+    .with_global_ids();
+    let x = || col_ref(schema.field(1));
+    let p = || col_ref(schema.field(2));
+    let q = || col_ref(schema.field(3));
+    for unsupported in [
+        filtered(count_star(), p()),
+        filtered(goose_ir::count_distinct(x()), p()),
+        filtered(min(x()), p()),
+        filtered(count(q()), p()),
+        filtered(sum(x() + goose_ir::lit(1_i64)), p()),
+        filtered(sum(x()), x().gte(goose_ir::lit(1_i64))),
+    ] {
+        let agg = single_aggregate(&schema, vec![], &[unsupported]);
+        assert!(aggregate_plan(&agg, &schema).is_none());
+    }
+
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let tables = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables);
+    let first = filtered_input(&schema, 1, 1, false);
+    for grouped in [false, true] {
+        let groups = if grouped {
+            vec![col_ref(schema.field(0))]
+        } else {
+            vec![]
+        };
+        let agg = single_aggregate(
+            &schema,
+            groups,
+            &[
+                filtered(sum(x()), p()),
+                count_star(),
+                filtered(count(x()), p()),
+                count(x()),
+                filtered(sum(x()), q()),
+            ],
+        );
+        let plan = aggregate_plan(&agg, &schema).unwrap();
+        let regs = &plan.agg_arg_regs;
+        assert!(
+            matches!(regs.as_slice(), [Some(a), None, Some(b), Some(c), Some(d)]
+            if a == b && a != c && a != d && c != d)
+        );
+        for (active, stride, replay) in [
+            (63, 1, false),
+            (64, 1, false),
+            (65, 2, false),
+            (65, 1, true),
+            (65, 2, true),
+        ] {
+            let batch = filtered_input(&schema, active, stride, replay);
+            let pool = goose_exec::MemoryPool::new(1 << 20);
+            let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
+            sink.ingest(batch.clone(), None).unwrap();
+            assert_eq!(
+                matches!(sink.finish().unwrap(), FusedDriverOutcome::Fallback(..)),
+                grouped && replay
+            );
+            assert_eq!(pool.reserved_bytes(), 0);
+
+            let mut state = agg.new_driver_state();
+            agg.ingest_batch(&mut state, &first).unwrap();
+            agg.ingest_batch(&mut state, &batch).unwrap();
+            let ordinary = agg.finalize_parallel(vec![state], 1, 1024).unwrap();
+            let fused = agg.fused_merge(vec![first.clone(), batch], &ctx).unwrap();
+            let sorted = |batches: &[RowVector]| {
+                let mut rows = goose_test_kit::fixtures::batches_to_rows(batches);
+                rows.sort_unstable();
+                rows
+            };
+            let actual = sorted(&fused);
+            assert_eq!(
+                actual,
+                sorted(&ordinary),
+                "grouped={grouped} active={active} replay={replay}"
+            );
+            if grouped {
+                let skipped = actual
+                    .iter()
+                    .find(|r| r[0] == ScalarValue::Int64(1))
+                    .unwrap();
+                assert_eq!(
+                    &skipped[1..4],
+                    &[
+                        ScalarValue::Null(DataType::Int64),
+                        ScalarValue::Int64((active / 2) as i64),
+                        ScalarValue::Int64(0)
+                    ]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
     let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
@@ -1051,21 +1203,34 @@ fn fused_merge_charges_the_merged_tables() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Int64, false),
+        Field::new("p", DataType::Boolean, false),
     ]));
     let input = |keys: std::ops::Range<i64>| {
+        let p: Vec<_> = keys
+            .clone()
+            .map(|k| ScalarValue::Boolean(k % 3 == 0))
+            .collect();
         let keys: Vec<_> = keys.map(ScalarValue::Int64).collect();
         let column = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
-        RowVector::new(schema.clone(), vec![column.clone(), column]).unwrap()
+        let predicate = Vector::from_scalars(&DataType::Boolean, &p).unwrap();
+        RowVector::new(schema.clone(), vec![column.clone(), column, predicate]).unwrap()
     };
     // One key packs into 64 bits and two into 128.
     for (key_bytes, group_exprs) in [(8, vec![col("a")]), (16, vec![col("a"), col("b")])] {
         let mut fields: Vec<_> = schema.fields[..group_exprs.len()].to_vec();
         fields.push(Field::new("n", DataType::Int64, false));
         fields.push(Field::new("s", DataType::Int64, true));
+        // Exercise both raw and filtered partial sums across the same spill boundary.
+        let value = sum(col_ref(schema.field(1)));
+        let total = if key_bytes == 16 {
+            filtered(value, col_ref(schema.field(2)))
+        } else {
+            value
+        };
         let agg = Arc::new(
             HashAggExec::new(
                 group_exprs,
-                &[goose_ir::count_star(), goose_ir::sum(col("b"))],
+                &[count_star(), total],
                 &schema,
                 HashAggMode::Single,
                 Arc::new(Schema::new(fields)),
@@ -1140,6 +1305,13 @@ fn fused_merge_charges_the_merged_tables() {
             };
             let expected = run(1 << 30, false).0.unwrap();
             assert_eq!(expected.len(), groups, "{label}");
+            if key_bytes == 16 {
+                assert_eq!(expected[1][3], ScalarValue::Null(DataType::Int64));
+                assert_eq!(
+                    expected[3][3],
+                    ScalarValue::Int64(if inputs[1].start == 0 { 6 } else { 3 })
+                );
+            }
             if inputs[0].end == 4000 {
                 assert!(run(merged_bytes, false).0.unwrap() == expected, "{label}");
             }

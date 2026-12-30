@@ -851,6 +851,8 @@ pub mod pool {
 }
 
 pub mod primitives {
+    pub use crate::primitives::pipeline_finalize::FusedDriverOutcome;
+
     pub mod compact {
         pub use crate::primitives::compact::*;
     }

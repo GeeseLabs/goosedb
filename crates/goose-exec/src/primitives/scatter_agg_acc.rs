@@ -59,10 +59,15 @@ impl PrimitiveAccSpec {
     /// Returns the primitive accumulator descriptor for an `AggSpec`, or `None` if
     /// the aggregate requires the general `HashAggExec` path.
     pub fn from_agg_spec(spec: &AggSpec) -> Option<Self> {
-        if spec.distinct
-            || !spec.order_by.is_empty()
-            || spec.filter_expr.is_some()
-            || spec.extra_arg.is_some()
+        if spec.distinct || !spec.order_by.is_empty() || spec.extra_arg.is_some() {
+            return None;
+        }
+        // The fused plan encodes a failed FILTER as a NULL argument. COUNT(*)
+        // has no argument and must still visit every active row.
+        if spec.filter_expr.is_some()
+            && (spec.arg_expr.is_none()
+                || spec.input_type != DataType::Int64
+                || !matches!(spec.func, AggFunc::Sum | AggFunc::Count))
         {
             return None;
         }
